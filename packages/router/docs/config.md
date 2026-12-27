@@ -133,9 +133,10 @@ penalty = 25.0
 ## `[[router.rules]]`
 
 - `name` string
-- `when_contains` array of substrings matched against the latest user message
-- `intent` optional string; detected from the latest user message, not system/developer context
-- `objective` optional routing objective
+- `when_contains` array of substrings, of which the message must contain one, ignoring case
+- `intent` optional string; detected from the message
+- `whole_conversation` optional boolean. If `false`, the rule checks only the text of the latest user message. If `true`, it applies as soon as any one message in the request meets all its conditions. That covers user and assistant messages, tool results, tool call arguments, text documents, refusals and reasoning, and system and developer messages except those at the start. It then keeps applying to the session, if the client sends a session ID. The default is `true` for a rule that has `when_contains` and either the objective `local_only` or `local` in `require_capabilities`, and `false` for others. If the latest user message has no text, all messages together are checked too.
+- `objective` optional routing objective; the last matching rule that has one wins. In a rule with `when_contains` or `intent`, `local_only` excludes other models even if a later rule, a profile or a preference sets another objective.
 - `prefer_capabilities` array
 - `require_capabilities` array
 - `prefer_attributes` map of attribute names to preferred values

@@ -238,6 +238,10 @@ pub struct RoutingOptions {
     /// Context size of the session so far, used as a floor according to the
     /// [`ContextPolicy`].
     pub session_context_tokens: Option<u32>,
+    /// Names of rules that matched a message earlier in the session. Those that check
+    /// the whole conversation apply again, even if the message is gone.
+    #[serde(default)]
+    pub session_rules: Vec<String>,
     /// Exclusions and penalties applied to matching candidates.
     pub dynamic_policy_effects: Vec<DynamicPolicyEffect>,
 }
@@ -318,7 +322,15 @@ pub struct RoutingRule {
     pub when_contains: Vec<String>,
     /// When set, the rule only matches prompts with this intent.
     pub intent: Option<PromptIntent>,
+    /// Lets any message of the request match, not only the latest user message.
+    /// The system and developer messages at its start do not count. One message
+    /// must meet all conditions.
+    #[serde(default)]
+    pub whole_conversation: bool,
     /// Replaces the router's default objective; the last matching rule wins.
+    ///
+    /// If the rule has a condition, [`RoutingObjective::LocalOnly`] also requires
+    /// the local capability, so that no other rule, profile or preference can lift it.
     pub objective: Option<RoutingObjective>,
     pub prefer_capabilities: Vec<ModelCapability>,
     pub require_capabilities: Vec<ModelCapability>,
@@ -331,6 +343,17 @@ pub struct RoutingRule {
     /// [`JudgeTrigger::rule_triggered`].
     #[serde(default)]
     pub llm_judge: bool,
+}
+
+/// The message for which a routing rule matched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchedMessage {
+    /// Name of the rule.
+    pub rule: String,
+    /// Position in the messages of the request, starting at 0.
+    pub index: usize,
+    /// Role of the message, such as `user` or `tool`.
+    pub role: String,
 }
 
 /// Prompt features extracted before candidate scoring.
@@ -353,6 +376,15 @@ pub struct PromptFeatures {
     pub preferred_attributes: BTreeMap<String, String>,
     /// Names of the routing rules that matched.
     pub matched_rules: Vec<String>,
+    /// The first message that each matching rule matched. Rules without a
+    /// condition have none, nor do those that matched all messages together
+    /// because the latest user message has no text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_messages: Vec<MatchedMessage>,
+    /// Names of the rules in `matched_rules` that match nothing in this request and
+    /// apply only because they matched earlier in the session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_rules: Vec<String>,
     pub is_first_message: bool,
 }
 

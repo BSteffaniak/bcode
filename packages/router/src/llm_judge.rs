@@ -530,6 +530,8 @@ mod tests {
             required_attributes: BTreeMap::new(),
             preferred_attributes: BTreeMap::new(),
             matched_rules: Vec::new(),
+            matched_messages: Vec::new(),
+            session_rules: Vec::new(),
             is_first_message: true,
         };
         let question = |prompt| {

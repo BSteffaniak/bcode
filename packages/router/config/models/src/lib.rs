@@ -573,14 +573,20 @@ const fn default_hard_deny() -> bool {
 #[serde(deny_unknown_fields)]
 pub struct RouterRuleConfig {
     pub name: String,
-    /// The rule matches only if the latest user message contains one of these, ignoring case.
-    /// Empty means no text condition.
+    /// The rule matches only if the message contains one of these, ignoring case. Empty means no
+    /// text condition.
     #[serde(default)]
     pub when_contains: Vec<String>,
-    /// The rule matches only this detected prompt intent.
+    /// The rule matches only this intent, detected from the message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent: Option<String>,
-    /// Replaces the default objective on a match; the last matching rule with one wins.
+    /// Whether the whole conversation is checked, instead of only the latest user message. Unset
+    /// means so for rules that have `when_contains` and require local models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole_conversation: Option<bool>,
+    /// Replaces the default objective on a match; the last matching rule with one wins. If the
+    /// rule has a condition, local-only also excludes other models when a profile, a preference or a
+    /// later rule sets the objective.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub objective: Option<String>,
     #[serde(default)]

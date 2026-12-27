@@ -263,7 +263,7 @@ timeout_ms = 60000
 provider = "ollama"
 model = "qwen2.5-coder:7b"
 context_window = 32768
-capabilities = ["chat", "code", "local"]
+capabilities = ["chat", "code", "local", "tools"]
 ```
 
 Unset the API key variables named in [Build and run](#build-and-run) first.
@@ -309,9 +309,32 @@ timeout_ms = 60000
 # max_estimated_cost = 0.05
 ```
 
-Rules read only the latest user message. After a private prompt, a follow-up without
-these words can go to a cloud model, with the whole conversation. To keep a
-conversation local, send `metadata.brouter_preference = "local"` with each request.
+Each request carries the whole conversation. A rule that has `when_contains` and
+requires a local model, like this one, therefore applies as soon as any message in the
+request matches, so follow-ups stay local too. That includes assistant messages, tool
+results and the arguments of tool calls, but not the system prompt at the start. The
+judge and fallbacks after errors keep to the same models.
+
+If no local model can answer, the request is rejected, and the error names the rule and
+the message. This happens when the conversation outgrows the context window, or when the
+client sends tools and the local model lacks the `tools` capability.
+
+Other rules check only the latest user message. Set `whole_conversation` to `true` or
+`false` on a rule to choose.
+
+If the client shortens the conversation and the words are gone, brouter remembers the
+match only by session ID, which the client sends in the `x-brouter-session` header or as
+`metadata.session_id`. The rule then applies to all later requests of the session. After
+a restart, brouter knows it from the recorded route decisions, unless telemetry or its
+events are disabled. Without a session ID, the rule no longer matches.
+
+Rules apply to chat completions only. `POST /v1/embeddings` sends its input to the
+requested embeddings model, or to the first one, whatever the input says.
+
+The decision that `POST /v1/brouter/route/explain` returns, and the recorded one, name
+the first message that each rule matched in `features.matched_messages`, by its index
+and role and without its text. Rules that apply only because of an earlier match in the
+session are in `features.session_rules`.
 
 Embeddings model:
 

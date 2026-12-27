@@ -235,12 +235,25 @@ impl TelemetryStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<RoutingEvent>, TelemetryError> {
-        Ok(self
-            .routing_events()
-            .await?
-            .into_iter()
-            .filter(|event| event.session_id.as_deref() == Some(session_id))
-            .collect())
+        match &self.backend {
+            TelemetryBackend::Memory(memory) => Ok(memory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .routing_events
+                .iter()
+                .filter(|event| event.session_id.as_deref() == Some(session_id))
+                .cloned()
+                .collect()),
+            TelemetryBackend::Database(database) => Ok(database
+                .select("routing_events")
+                .where_eq("session_id", session_id)
+                .sort("id", SortDirection::Asc)
+                .execute(&***database)
+                .await?
+                .iter()
+                .map(row_to_routing_event)
+                .collect()),
+        }
     }
 
     /// Returns summaries of sessions that have routing events.
@@ -839,6 +852,11 @@ mod tests {
             .await
             .expect("routing events should load");
         assert_eq!(routing_events, vec![routing_event]);
+        let other_events = store
+            .routing_events_for_session("session-b")
+            .await
+            .expect("routing events should load");
+        assert_eq!(other_events, Vec::new());
         let sessions = store.sessions().await.expect("sessions should load");
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session_id, "session-a");

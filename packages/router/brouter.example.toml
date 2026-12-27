@@ -91,6 +91,9 @@ policy_penalty = 30.0
 # output = { structured = true, max_tokens = 4096, temperature = 0.3 }
 # budget = { max_estimated_cost = 0.01 } # per judgement; unset means no limit
 
+# A rule with when_contains that requires a local model applies once any message of the
+# conversation matches. Other rules check only the latest user message. whole_conversation
+# overrides that.
 [[router.rules]]
 name = "private-local"
 when_contains = ["secret", "private key", "credentials"]
@@ -198,7 +201,8 @@ context_window = 32768
 input_cost_per_million = 0.0
 output_cost_per_million = 0.0
 quality = 60
-capabilities = ["chat", "code", "local"]
+# Agents send tools with each request, so without "tools" a rule for local models rejects them.
+capabilities = ["chat", "code", "local", "tools"]
 
 [models.cheap_cloud]
 provider = "openai"

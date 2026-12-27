@@ -820,6 +820,10 @@ fn deny_selector(deny: &DenyRuleConfig) -> CandidateSelectorConfig {
 /// A rule with an unrecognized intent is dropped, as it would match other prompts
 /// than it says. Unrecognized capability names are dropped too, and unrecognized
 /// objective names become `balanced`. [`validate_config`] rejects all of them.
+///
+/// A rule that does not say whether it checks the whole conversation does so if it
+/// looks for words and requires local models, as each request carries all earlier
+/// messages.
 #[must_use]
 pub fn routing_rules(config: &BrouterConfig) -> Vec<RoutingRule> {
     config
@@ -831,23 +835,32 @@ pub fn routing_rules(config: &BrouterConfig) -> Vec<RoutingRule> {
                 .as_ref()
                 .is_none_or(|intent| intent.parse::<PromptIntent>().is_ok())
         })
-        .map(|rule| RoutingRule {
-            name: rule.name.clone(),
-            when_contains: rule
-                .when_contains
-                .iter()
-                .map(|value| value.to_lowercase())
-                .collect(),
-            intent: rule
-                .intent
-                .as_deref()
-                .and_then(|intent| intent.parse().ok()),
-            objective: rule.objective.as_deref().map(RoutingObjective::from_name),
-            prefer_capabilities: parse_capabilities(&rule.prefer_capabilities),
-            require_capabilities: parse_capabilities(&rule.require_capabilities),
-            prefer_attributes: rule.prefer_attributes.clone(),
-            require_attributes: rule.require_attributes.clone(),
-            llm_judge: rule.llm_judge,
+        .map(|rule| {
+            let objective = rule.objective.as_deref().map(RoutingObjective::from_name);
+            let prefer_capabilities = parse_capabilities(&rule.prefer_capabilities);
+            let require_capabilities = parse_capabilities(&rule.require_capabilities);
+            let keeps_words_local = !rule.when_contains.is_empty()
+                && (objective == Some(RoutingObjective::LocalOnly)
+                    || require_capabilities.contains(&ModelCapability::Local));
+            RoutingRule {
+                name: rule.name.clone(),
+                when_contains: rule
+                    .when_contains
+                    .iter()
+                    .map(|value| value.to_lowercase())
+                    .collect(),
+                intent: rule
+                    .intent
+                    .as_deref()
+                    .and_then(|intent| intent.parse().ok()),
+                whole_conversation: rule.whole_conversation.unwrap_or(keeps_words_local),
+                objective,
+                prefer_capabilities,
+                require_capabilities,
+                prefer_attributes: rule.prefer_attributes.clone(),
+                require_attributes: rule.require_attributes.clone(),
+                llm_judge: rule.llm_judge,
+            }
         })
         .collect()
 }
@@ -1896,6 +1909,40 @@ mod tests {
                 Some("https://api.anthropic.com/v1")
             )
         );
+    }
+
+    #[test]
+    fn rules_that_keep_words_local_check_the_whole_conversation_by_default() {
+        for (settings, expected) in [
+            ("objective = \"local_only\"", true),
+            ("objective = \"local_only\"\nintent = \"planning\"", true),
+            ("require_capabilities = [\"local\"]", true),
+            ("prefer_capabilities = [\"local\"]", false),
+            (
+                "prefer_capabilities = [\"local\"]\nwhole_conversation = true",
+                true,
+            ),
+            (
+                "objective = \"local_only\"\nwhole_conversation = false",
+                false,
+            ),
+            ("objective = \"cheapest\"", false),
+            ("prefer_capabilities = [\"reasoning\"]", false),
+            ("objective = \"strongest\"\nwhole_conversation = true", true),
+        ] {
+            let config = parsed(&format!(
+                "[[router.rules]]\nname = \"r\"\nwhen_contains = [\"x\"]\n{settings}"
+            ));
+            let rules = routing_rules(&config);
+            assert_eq!(rules[0].whole_conversation, expected, "{settings}");
+        }
+        for condition in ["", "intent = \"planning\""] {
+            let config = parsed(&format!(
+                "[[router.rules]]\nname = \"r\"\nobjective = \"local_only\"\n{condition}"
+            ));
+            let rules = routing_rules(&config);
+            assert!(!rules[0].whole_conversation, "{condition}");
+        }
     }
 
     #[test]

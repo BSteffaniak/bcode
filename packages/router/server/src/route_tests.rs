@@ -197,9 +197,9 @@ fn state(config: &BrouterConfig) -> AppState {
 async fn planned_by(state: &AppState, request: &ChatCompletionRequest) -> Route {
     let session = SessionRoutingState {
         is_first_message: true,
-        context_tokens: None,
+        ..SessionRoutingState::default()
     };
-    plan_route(state, &HeaderMap::new(), request, session, false, None)
+    plan_route(state, &HeaderMap::new(), request, &session, false, None)
         .await
         .expect("a model should be selected")
 }
@@ -1057,4 +1057,132 @@ fn the_example_config_sends_code_to_its_strong_model() {
     for prompt in ["Hello there", "Write a Rust function"] {
         assert_eq!(picked(&config, prompt), "gpt-4.1", "{prompt}");
     }
+}
+
+/// The rule of the README, a cloud model that is ahead of two local ones, and a
+/// conversation whose first message matches the rule.
+fn private_conversation(cloud: &Provider, local: &Provider) -> (BrouterConfig, Value) {
+    let mut base = config(cloud, local);
+    base["models"]["good"]["quality"] = json!(90);
+    base["models"]["fair"]["capabilities"] = json!(["chat", "reasoning", "local"]);
+    base["models"]["spare"] = base["models"]["fair"].clone();
+    base["models"]["spare"]["provider"] = json!("third");
+    base["models"]["spare"]["quality"] = json!(10);
+    let settings = json!({
+        "router": {
+            "default_judge": false,
+            "llm_judge": {"model": "good", "trigger": {"score_gap_threshold": 1000.0}},
+            "rules": [{
+                "name": "private-local",
+                "when_contains": ["secret"],
+                "objective": "local_only",
+                "require_capabilities": ["local"],
+            }],
+        },
+        "providers": {"third": {"base_url": local.url}},
+    });
+    let messages = json!([
+        {"role": "user", "content": "my secret is 42"},
+        {"role": "assistant", "content": "noted"},
+        {"role": "user", "content": "hello there, zebra"},
+    ]);
+    (parse(base, &settings), messages)
+}
+
+#[tokio::test]
+async fn a_private_conversation_stays_local_and_its_route_says_why() {
+    let cloud = Provider::choosing("good").await;
+    let local = Provider::choosing("fair").await;
+    let (config, messages) = private_conversation(&cloud, &local);
+    let telemetry = TelemetryStore::memory();
+    let app = build_app(&config, telemetry.clone());
+    let follow_up = request(&json!({"messages": messages}));
+
+    let explained = post_json(&app, "/v1/brouter/route/explain", &follow_up).await;
+    let explained: Value =
+        serde_json::from_str(&body_text(explained).await).expect("decision should be JSON");
+    let response = chat(&app, &follow_up).await;
+
+    assert_eq!(header(&response, "x-brouter-selected-model"), Some("fair"));
+    assert_eq!(cloud.requests(), Vec::<Value>::new(), "nor does it judge");
+    let matched = json!([{"rule": "private-local", "index": 0, "role": "user"}]);
+    assert_eq!(explained["features"]["matched_messages"], matched);
+    let recorded = route_decision(&telemetry).await;
+    assert_eq!(recorded["features"]["matched_messages"], matched);
+    assert!(!recorded.to_string().contains("secret is 42"));
+
+    let other = chat(&app, &request(&json!({}))).await;
+    assert_eq!(header(&other, "x-brouter-selected-model"), Some("good"));
+}
+
+#[tokio::test]
+async fn a_private_session_stays_local_without_the_words() {
+    let cloud = Provider::choosing("good").await;
+    let local = Provider::choosing("fair").await;
+    let (config, messages) = private_conversation(&cloud, &local);
+    let telemetry = TelemetryStore::memory();
+    let ask = async |app: &AxumRouter, session: &str, messages: Option<&Value>| {
+        let mut changes = json!({"metadata": {"session_id": session}});
+        if let Some(messages) = messages {
+            changes["messages"] = messages.clone();
+        }
+        let response = chat(app, &request(&changes)).await;
+        header(&response, "x-brouter-selected-model").map(ToOwned::to_owned)
+    };
+    let (good, fair) = (Some("good".to_string()), Some("fair".to_string()));
+
+    let app = build_app(&config, telemetry.clone());
+    assert_eq!(ask(&app, "a", None).await, good, "nothing has matched yet");
+    assert_eq!(ask(&app, "a", Some(&messages)).await, fair);
+    assert_eq!(ask(&app, "a", None).await, fair);
+    assert_eq!(ask(&app, "b", None).await, good, "another session");
+
+    let restarted = build_app(&config, telemetry);
+    let summary = request(&json!({"metadata": {"session_id": "a"}}));
+    let explained = post_json(&restarted, "/v1/brouter/route/explain", &summary).await;
+    let explained: Value =
+        serde_json::from_str(&body_text(explained).await).expect("decision should be JSON");
+    assert_eq!(
+        explained["features"]["session_rules"],
+        json!(["private-local"])
+    );
+    assert_eq!(ask(&restarted, "a", None).await, fair);
+    assert_eq!(ask(&restarted, "b", None).await, good);
+}
+
+#[tokio::test]
+async fn a_fallback_of_a_private_conversation_stays_local() {
+    let cloud = Provider::choosing("good").await;
+    for stream in [false, true] {
+        let failing = AxumRouter::new().route(
+            "/v1/chat/completions",
+            post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "{}") }),
+        );
+        let failing = Provider::serve(failing, Arc::default()).await;
+        let local = Provider::choosing("fair").await;
+        let (mut config, messages) = private_conversation(&cloud, &failing);
+        let changes = json!({"messages": messages, "stream": stream});
+
+        let response = chat(
+            &build_app(&config, TelemetryStore::memory()),
+            &request(&changes),
+        )
+        .await;
+        assert!(response.status().is_server_error());
+
+        config
+            .providers
+            .get_mut("third")
+            .expect("the provider is configured")
+            .base_url = Some(local.url.clone());
+        let response = chat(
+            &build_app(&config, TelemetryStore::memory()),
+            &request(&changes),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(header(&response, "x-brouter-selected-model"), Some("spare"));
+        assert_eq!(header(&response, "x-brouter-fallback-used"), Some("true"));
+    }
+    assert_eq!(cloud.requests(), Vec::<Value>::new());
 }

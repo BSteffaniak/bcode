@@ -10,7 +10,7 @@ mod judge;
 #[cfg(test)]
 mod route_tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,8 +46,8 @@ use brouter_provider::{ProviderClient, ProviderError, ProviderRegistry};
 use brouter_provider_models::{ModelCapability, ModelId, ProviderId, RouteableModel};
 use brouter_router::{Router, RouterError};
 use brouter_router_models::{
-    JudgeConfig, RoutingDecision, RoutingObjective, RoutingOptions, RoutingPreference,
-    SelectedRequestControls,
+    JudgeConfig, PromptFeatures, RoutingDecision, RoutingObjective, RoutingOptions,
+    RoutingPreference, SelectedRequestControls,
 };
 use brouter_telemetry::{TelemetryError, TelemetryStore, now_millis};
 use brouter_telemetry_models::{RoutingEvent, RoutingEventKind, SessionSummary, UsageEvent};
@@ -134,12 +134,16 @@ struct ProviderHealth {
 struct SessionState {
     seen: bool,
     context_tokens: u32,
+    /// Names of the routing rules that matched a message of the session.
+    rules: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Default)]
 struct SessionRoutingState {
     is_first_message: bool,
     context_tokens: Option<u32>,
+    /// Names of the routing rules that matched a message earlier in the session.
+    rules: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -322,13 +326,13 @@ pub async fn explain(
     let state = app_state(config, TelemetryStore::memory(), None, snapshots);
     let session = SessionRoutingState {
         is_first_message: options.first_message,
-        context_tokens: None,
+        ..SessionRoutingState::default()
     };
     plan_route(
         &state,
         &HeaderMap::new(),
         request,
-        session,
+        &session,
         options.force_judge,
         None,
     )
@@ -816,7 +820,7 @@ async fn route_explain(
         .await
         .map_err(|error| telemetry_error_response(&error))?;
     maybe_refresh_stale_runtime(&state).await;
-    plan_route(&state, &headers, &request.0, session, false, None)
+    plan_route(&state, &headers, &request.0, &session, false, None)
         .await
         .map(|route| Json(route.decision))
         .map_err(|error| router_error_response(&error))
@@ -1757,11 +1761,12 @@ async fn route_request(
         .await
         .map_err(|error| telemetry_error_response(&error))?;
     maybe_refresh_stale_runtime(state).await;
-    let route = plan_route(state, headers, request, session, false, Some(request_id))
+    let route = plan_route(state, headers, request, &session, false, Some(request_id))
         .await
         .map_err(|error| router_error_response(&error))?;
     let decision = &route.decision;
     let updated_context_tokens = session_id.as_deref().map(|session_id| {
+        remember_matched_rules(state, session_id, &decision.features);
         update_session_context_tokens(state, session_id, decision.features.required_context_tokens)
     });
     tracing::info!(
@@ -1789,7 +1794,7 @@ async fn plan_route(
     state: &AppState,
     headers: &HeaderMap,
     request: &ChatCompletionRequest,
-    session: SessionRoutingState,
+    session: &SessionRoutingState,
     force_judge: bool,
     request_id: Option<&str>,
 ) -> Result<Route, RouterError> {
@@ -1804,6 +1809,7 @@ async fn plan_route(
                 profile: requested_profile(state, headers, request),
                 preference: requested_preference(request),
                 session_context_tokens: session.context_tokens,
+                session_rules: session.rules.clone(),
                 dynamic_policy_effects: Vec::new(),
             },
             force_judge,
@@ -1887,7 +1893,7 @@ async fn session_routing_state(
     let Some(session_id) = session_id else {
         return Ok(SessionRoutingState {
             is_first_message: true,
-            context_tokens: None,
+            ..SessionRoutingState::default()
         });
     };
     if let Ok(mut sessions) = state.session_state.lock()
@@ -1898,29 +1904,55 @@ async fn session_routing_state(
         return Ok(SessionRoutingState {
             is_first_message,
             context_tokens: nonzero_context_tokens(session.context_tokens),
+            rules: session.rules.iter().cloned().collect(),
         });
     }
 
     let has_session = state.telemetry.has_session(session_id).await?;
     let persisted_context_tokens = persisted_session_context_tokens(state, session_id).await?;
+    let persisted_rules = if has_session {
+        persisted_session_rules(state, session_id).await?
+    } else {
+        BTreeSet::new()
+    };
     let mut context_tokens = persisted_context_tokens;
     if mark_seen && let Ok(mut sessions) = state.session_state.lock() {
         let session = sessions.entry(session_id.to_string()).or_default();
         if let Some(persisted_context_tokens) = persisted_context_tokens {
             session.context_tokens = session.context_tokens.max(persisted_context_tokens);
         }
+        session.rules.extend(persisted_rules);
         let is_first_message = !session.seen && !has_session;
         session.seen = true;
         context_tokens = nonzero_context_tokens(session.context_tokens);
         return Ok(SessionRoutingState {
             is_first_message,
             context_tokens,
+            rules: session.rules.iter().cloned().collect(),
         });
     }
     Ok(SessionRoutingState {
         is_first_message: !has_session,
         context_tokens,
+        rules: persisted_rules.into_iter().collect(),
     })
+}
+
+/// Notes the rules that matched a message of a request, for the later ones of its session.
+fn remember_matched_rules(state: &AppState, session_id: &str, features: &PromptFeatures) {
+    if features.matched_messages.is_empty() {
+        return;
+    }
+    let matched = features.matched_messages.iter();
+    let mut sessions = state
+        .session_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    sessions
+        .entry(session_id.to_string())
+        .or_default()
+        .rules
+        .extend(matched.map(|matched| matched.rule.clone()));
 }
 
 fn update_session_context_tokens(
@@ -1950,6 +1982,25 @@ async fn persisted_session_context_tokens(
         .filter_map(|event| event.context_tokens)
         .filter_map(|tokens| u32::try_from(tokens).ok())
         .max())
+}
+
+/// Returns the names of the rules that matched a message of the session, as far as its
+/// route decisions are recorded.
+async fn persisted_session_rules(
+    state: &AppState,
+    session_id: &str,
+) -> Result<BTreeSet<String>, TelemetryError> {
+    let events = state
+        .telemetry
+        .routing_events_for_session(session_id)
+        .await?;
+    Ok(events
+        .iter()
+        .filter(|event| event.kind == RoutingEventKind::RouteDecision)
+        .filter_map(|event| event.payload["features"]["matched_messages"].as_array())
+        .flatten()
+        .filter_map(|matched| matched["rule"].as_str().map(ToOwned::to_owned))
+        .collect())
 }
 
 fn nonzero_context_tokens(context_tokens: u32) -> Option<u32> {
@@ -1986,7 +2037,7 @@ fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 fn router_error_response(error: &RouterError) -> (StatusCode, Json<ErrorResponse>) {
     match error {
-        RouterError::NoCandidate | RouterError::UnknownGroup { .. } => {
+        RouterError::NoCandidate { .. } | RouterError::UnknownGroup { .. } => {
             error_response(StatusCode::BAD_REQUEST, error.to_string(), "routing_error")
         }
         RouterError::OverBudget => error_response(
@@ -2464,6 +2515,8 @@ async fn record_route_decision_event(
             "required_attributes": decision.features.required_attributes,
             "preferred_attributes": decision.features.preferred_attributes,
             "matched_rules": decision.features.matched_rules,
+            "matched_messages": decision.features.matched_messages,
+            "session_rules": decision.features.session_rules,
             "is_first_message": decision.features.is_first_message,
             "prompt_chars": decision.features.original_prompt.chars().count(),
         },

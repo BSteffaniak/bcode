@@ -6,17 +6,20 @@
 
 mod llm_judge;
 
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use brouter_api_models::{ChatCompletionRequest, ReasoningEffort};
+use brouter_api_models::{ChatCompletionRequest, ChatMessage, MessageContent, ReasoningEffort};
 use brouter_introspection_models::{DynamicPolicyEffect, ResourceSelector};
 use brouter_provider_models::{ModelCapability, ModelId, RouteableModel};
 use brouter_router_models::{
-    CandidateDenyRule, CandidateSelector, ContextPolicy, ExcludedCandidate, PromptFeatures,
-    PromptIntent, ReasoningLevel, RoutingDecision, RoutingObjective, RoutingOptions,
-    RoutingPreference, RoutingProfile, RoutingRule, ScoredCandidate, ScoringWeights,
+    CandidateDenyRule, CandidateSelector, ContextPolicy, ExcludedCandidate, MatchedMessage,
+    PromptFeatures, PromptIntent, ReasoningLevel, RoutingDecision, RoutingObjective,
+    RoutingOptions, RoutingPreference, RoutingProfile, RoutingRule, ScoredCandidate,
+    ScoringWeights,
 };
+use serde_json::Value;
 use thiserror::Error;
 
 // Judge helpers for use by the server package.
@@ -28,8 +31,13 @@ pub use llm_judge::{
 /// Reason why a request has no route.
 #[derive(Debug, Error)]
 pub enum RouterError {
-    #[error("no configured model can satisfy the request")]
-    NoCandidate,
+    /// No model that the request and the matching rules allow can serve it.
+    #[error("no configured model can satisfy the request{}", rule_list(.rules))]
+    NoCandidate {
+        /// The matching rules that require something of the model. Each entry names
+        /// a rule and the message it matched, without its text.
+        rules: Vec<String>,
+    },
     /// There are eligible models, but each is over its
     /// [`RouteableModel::max_estimated_cost`].
     #[error("every eligible model exceeds its configured max estimated cost")]
@@ -38,6 +46,13 @@ pub enum RouterError {
     /// not know the groups itself; its caller resolves them.
     #[error("unknown model group {group:?}")]
     UnknownGroup { group: String },
+}
+
+fn rule_list(rules: &[String]) -> String {
+    if rules.is_empty() {
+        return String::new();
+    }
+    format!("; the choice is limited by {}", rules.join(", "))
 }
 
 /// Deterministic prompt router.
@@ -171,6 +186,7 @@ impl Router {
                 profile: None,
                 preference: None,
                 session_context_tokens: None,
+                session_rules: Vec::new(),
                 dynamic_policy_effects: Vec::new(),
             },
         )
@@ -193,12 +209,28 @@ impl Router {
         options: RoutingOptions,
     ) -> Result<RoutingDecision, RouterError> {
         let prompt_text = request_prompt_text(request);
-        let latest_user_text = request_latest_user_text(request);
-        let classification_text = latest_user_text.as_deref().unwrap_or(prompt_text.as_str());
+        let latest_user = latest_user_message(request);
+        let classification_text = latest_user
+            .as_ref()
+            .map_or(prompt_text.as_str(), |(_, text)| text.as_str());
         let mut features =
             analyze_prompt_texts(classification_text, &prompt_text, request, is_first_message);
         let profile = self.profile(&options);
-        let rule_objective = self.apply_rules(&classification_text.to_lowercase(), &mut features);
+        let latest = RuleText::new(
+            latest_user.as_ref().map(|(index, _)| (*index, "user")),
+            classification_text,
+        );
+        let conversation = if self.rules.iter().any(|rule| rule.whole_conversation) {
+            conversation_texts(request)
+        } else {
+            Vec::new()
+        };
+        let rule_objective = self.apply_rules(
+            &latest,
+            &conversation,
+            &options.session_rules,
+            &mut features,
+        );
         let objective = options.preference.map_or_else(
             || {
                 profile
@@ -296,7 +328,12 @@ impl Router {
     /// [`RouterError::OverBudget`] when all eligible models cost too much.
     pub fn route_features(&self, features: PromptFeatures) -> Result<RoutingDecision, RouterError> {
         let mut features = features;
-        let objective = self.apply_rules("", &mut features);
+        let prompt = RuleText {
+            message: None,
+            lower: String::new(),
+            intent: features.intent.into(),
+        };
+        let objective = self.apply_rules(&prompt, &[], &[], &mut features);
         apply_context_policy(&mut features, self.context_policy, None);
         self.route_features_with_objective(features, objective, None, None, &[])
     }
@@ -317,10 +354,14 @@ impl Router {
             dynamic_policy_effects,
         );
         candidates.sort_by(compare_candidate_scores);
-        let selected = candidates.first().ok_or(if over_budget {
-            RouterError::OverBudget
-        } else {
-            RouterError::NoCandidate
+        let selected = candidates.first().ok_or_else(|| {
+            if over_budget {
+                RouterError::OverBudget
+            } else {
+                RouterError::NoCandidate {
+                    rules: self.limiting_rules(&features),
+                }
+            }
         })?;
         let selected_model = selected.model_id.clone();
         let reasons = selected.reasons.clone();
@@ -334,6 +375,33 @@ impl Router {
             request_controls: brouter_router_models::SelectedRequestControls::default(),
             reasoning: None,
         })
+    }
+
+    /// Describes the matching rules that require something of the model.
+    fn limiting_rules(&self, features: &PromptFeatures) -> Vec<String> {
+        self.rules
+            .iter()
+            .filter(|rule| {
+                rule.objective == Some(RoutingObjective::LocalOnly)
+                    || !rule.require_capabilities.is_empty()
+                    || !rule.require_attributes.is_empty()
+            })
+            .filter(|rule| features.matched_rules.contains(&rule.name))
+            .map(|rule| {
+                let name = &rule.name;
+                let message = features
+                    .matched_messages
+                    .iter()
+                    .find(|matched| matched.rule == *name);
+                if let Some(MatchedMessage { index, role, .. }) = message {
+                    format!("rule {name:?}, which matched message {index} ({role})")
+                } else if features.session_rules.contains(name) {
+                    format!("rule {name:?}, which matched earlier in this session")
+                } else {
+                    format!("rule {name:?}")
+                }
+            })
+            .collect()
     }
 
     /// Returns the candidates, the excluded models, and whether a model was
@@ -385,13 +453,42 @@ impl Router {
         (candidates, excluded, over_budget)
     }
 
-    fn apply_rules(&self, lower_prompt: &str, features: &mut PromptFeatures) -> RoutingObjective {
+    /// Applies the rules that match `latest`. A rule that checks the whole conversation
+    /// also applies if it matches one of `conversation` or is in `session_rules`.
+    fn apply_rules(
+        &self,
+        latest: &RuleText<'_>,
+        conversation: &[RuleText<'_>],
+        session_rules: &[String],
+        features: &mut PromptFeatures,
+    ) -> RoutingObjective {
         let mut objective = self.objective;
         for rule in &self.rules {
-            if !rule_matches(rule, lower_prompt, features.intent) {
-                continue;
+            let earlier = if rule.whole_conversation {
+                conversation
+            } else {
+                &[]
+            };
+            let matched = earlier
+                .iter()
+                .chain([latest])
+                .find(|text| rule_matches(rule, text));
+            if matched.is_none() {
+                if !rule.whole_conversation || !session_rules.contains(&rule.name) {
+                    continue;
+                }
+                features.session_rules.push(rule.name.clone());
             }
             features.matched_rules.push(rule.name.clone());
+            let has_condition = !rule.when_contains.is_empty() || rule.intent.is_some();
+            let message = matched.and_then(|text| text.message);
+            if let Some((index, role)) = message.filter(|_| has_condition) {
+                features.matched_messages.push(MatchedMessage {
+                    rule: rule.name.clone(),
+                    index,
+                    role: role.to_lowercase(),
+                });
+            }
             append_unique_capabilities(
                 &mut features.required_capabilities,
                 &rule.require_capabilities,
@@ -404,6 +501,15 @@ impl Router {
             append_attributes(&mut features.preferred_attributes, &rule.prefer_attributes);
             if let Some(rule_objective) = rule.objective {
                 objective = rule_objective;
+                // A preference, a profile or a later rule can replace the objective,
+                // but shall not send elsewhere what this rule keeps local. Without a
+                // condition the rule only sets a default, which they may replace.
+                if rule_objective == RoutingObjective::LocalOnly && has_condition {
+                    append_unique_capabilities(
+                        &mut features.required_capabilities,
+                        &[ModelCapability::Local],
+                    );
+                }
             }
         }
         features
@@ -425,16 +531,18 @@ pub fn analyze_chat_request(
     is_first_message: bool,
 ) -> PromptFeatures {
     let prompt_text = request_prompt_text(request);
-    let latest_user_text = request_latest_user_text(request);
-    let classification_text = latest_user_text.as_deref().unwrap_or(prompt_text.as_str());
+    let latest_user = latest_user_message(request);
+    let classification_text = latest_user
+        .as_ref()
+        .map_or(prompt_text.as_str(), |(_, text)| text.as_str());
     analyze_prompt_texts(classification_text, &prompt_text, request, is_first_message)
 }
 
-/// Returns the text that decides the route of a request: the latest user
-/// message or, if that has no text, all messages.
+/// Returns the text that a request is classified by: the latest user message or,
+/// if that has no text, all messages.
 #[must_use]
 pub fn deciding_prompt_text(request: &ChatCompletionRequest) -> String {
-    request_latest_user_text(request).unwrap_or_else(|| request_prompt_text(request))
+    latest_user_message(request).map_or_else(|| request_prompt_text(request), |(_, text)| text)
 }
 
 const fn preference_objective(preference: RoutingPreference) -> RoutingObjective {
@@ -497,15 +605,131 @@ fn request_prompt_text(request: &ChatCompletionRequest) -> String {
         .join("\n")
 }
 
-/// Returns the text of the latest user message, unless it is empty.
-fn request_latest_user_text(request: &ChatCompletionRequest) -> Option<String> {
+/// Returns the index and text of the latest user message, unless it has no text.
+fn latest_user_message(request: &ChatCompletionRequest) -> Option<(usize, String)> {
     request
         .messages
         .iter()
+        .enumerate()
         .rev()
-        .find(|message| message.role.eq_ignore_ascii_case("user"))
-        .map(|message| message.content.as_text())
-        .filter(|text| !text.is_empty())
+        .find(|(_, message)| message.role.eq_ignore_ascii_case("user"))
+        .map(|(index, message)| (index, message.content.as_text()))
+        .filter(|(_, text)| !text.is_empty())
+}
+
+/// A text that routing rules are matched against. It is prepared once for all rules,
+/// so that a long conversation stays cheap to match.
+struct RuleText<'a> {
+    /// Index and role of the message; `None` for all messages together.
+    message: Option<(usize, &'a str)>,
+    lower: String,
+    intent: OnceCell<PromptIntent>,
+}
+
+impl<'a> RuleText<'a> {
+    fn new(message: Option<(usize, &'a str)>, text: &str) -> Self {
+        Self {
+            message,
+            lower: text.to_lowercase(),
+            intent: OnceCell::new(),
+        }
+    }
+
+    fn intent(&self) -> PromptIntent {
+        *self.intent.get_or_init(|| detect_intent(&self.lower))
+    }
+}
+
+/// Returns the messages of a request, oldest first. It leaves out the system and
+/// developer messages that it starts with: they are the instructions of the client, not
+/// part of the conversation. Later ones can hold a summary of it.
+fn conversation_texts(request: &ChatCompletionRequest) -> Vec<RuleText<'_>> {
+    request
+        .messages
+        .iter()
+        .enumerate()
+        .skip_while(|(_, message)| {
+            ["system", "developer"]
+                .iter()
+                .any(|role| message.role.eq_ignore_ascii_case(role))
+        })
+        .map(|(index, message)| {
+            RuleText::new(Some((index, &message.role)), &conversation_text(message))
+        })
+        .collect()
+}
+
+/// Returns all that a message says: its text, documents, refusal and reasoning, and the
+/// arguments of its tool calls.
+fn conversation_text(message: &ChatMessage) -> String {
+    let mut texts = Vec::new();
+    match &message.content {
+        MessageContent::Text(text) => texts.push(text.clone()),
+        MessageContent::Parts(parts) => parts
+            .iter()
+            .for_each(|part| collect_texts(part, &mut texts)),
+        MessageContent::Null => {}
+    }
+    for field in [
+        "refusal",
+        "reasoning_content",
+        "reasoning",
+        "reasoning_details",
+    ] {
+        if let Some(value) = message.extra.get(field) {
+            collect_texts(value, &mut texts);
+        }
+    }
+    let calls = message.tool_calls.iter().flatten();
+    let arguments = calls
+        .filter_map(|call| {
+            call.pointer("/function/arguments")
+                .or_else(|| call.pointer("/custom/input"))
+        })
+        .chain(
+            message
+                .extra
+                .get("function_call")
+                .and_then(|call| call.get("arguments")),
+        );
+    texts.extend(arguments.map(arguments_text));
+    texts.join("\n")
+}
+
+/// Adds the texts of a content part or of a reasoning field, but no encoded data.
+fn collect_texts(value: &Value, texts: &mut Vec<String>) {
+    match value {
+        Value::String(text) => texts.push(text.clone()),
+        Value::Array(values) => values.iter().for_each(|value| collect_texts(value, texts)),
+        Value::Object(object) => {
+            for key in [
+                "title", "context", "text", "refusal", "thinking", "summary", "content", "source",
+            ] {
+                if let Some(value) = object.get(key) {
+                    collect_texts(value, texts);
+                }
+            }
+            // The source of a plain text document.
+            if object.get("type").is_some_and(|kind| kind == "text")
+                && let Some(Value::String(data)) = object.get("data")
+            {
+                texts.push(data.clone());
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Returns the arguments of a tool call. JSON is written anew, as the client may have
+/// escaped letters in it.
+fn arguments_text(arguments: &Value) -> String {
+    arguments.as_str().map_or_else(
+        || arguments.to_string(),
+        |text| {
+            serde_json::from_str::<Value>(text)
+                .map_or_else(|_| text.to_string(), |value| value.to_string())
+        },
+    )
 }
 
 fn analyze_prompt_texts(
@@ -547,6 +771,8 @@ fn analyze_prompt_texts(
         required_attributes: BTreeMap::new(),
         preferred_attributes: BTreeMap::new(),
         matched_rules: Vec::new(),
+        matched_messages: Vec::new(),
+        session_rules: Vec::new(),
         is_first_message,
     }
 }
@@ -634,14 +860,13 @@ fn required_capabilities(intent: PromptIntent, reasoning: ReasoningLevel) -> Vec
     capabilities
 }
 
-fn rule_matches(rule: &RoutingRule, lower_prompt: &str, intent: PromptIntent) -> bool {
-    let intent_matches = rule.intent.is_none_or(|rule_intent| rule_intent == intent);
+fn rule_matches(rule: &RoutingRule, text: &RuleText<'_>) -> bool {
     let contains_matches = rule.when_contains.is_empty()
         || rule
             .when_contains
             .iter()
-            .any(|needle| lower_prompt.contains(needle));
-    intent_matches && contains_matches
+            .any(|needle| text.lower.contains(needle));
+    contains_matches && rule.intent.is_none_or(|intent| intent == text.intent())
 }
 
 fn append_unique_capabilities(
@@ -1089,8 +1314,8 @@ fn compare_candidate_scores(left: &ScoredCandidate, right: &ScoredCandidate) -> 
 
 #[cfg(test)]
 mod tests {
-    use brouter_api_models::{ChatMessage, MessageContent};
     use brouter_provider_models::{ModelId, ProviderId};
+    use serde_json::json;
 
     use super::*;
 
@@ -1114,6 +1339,7 @@ mod tests {
                 name: "private-local".to_string(),
                 when_contains: vec!["secret".to_string()],
                 intent: None,
+                whole_conversation: false,
                 objective: Some(RoutingObjective::LocalOnly),
                 prefer_capabilities: Vec::new(),
                 require_capabilities: vec![ModelCapability::Local],
@@ -1142,6 +1368,7 @@ mod tests {
                 name: "planning-priority".to_string(),
                 when_contains: Vec::new(),
                 intent: Some(PromptIntent::Planning),
+                whole_conversation: false,
                 objective: None,
                 prefer_capabilities: Vec::new(),
                 require_capabilities: Vec::new(),
@@ -1201,6 +1428,283 @@ mod tests {
             decision.features.matched_rules,
             [] as [std::string::String; 0]
         );
+    }
+
+    fn private_router(conditions: &[&str], intent: Option<PromptIntent>) -> Router {
+        Router::new_with_rules(
+            test_models(),
+            RoutingObjective::Strongest,
+            ScoringWeights::default(),
+            vec![RoutingRule {
+                name: "private".to_string(),
+                when_contains: conditions.iter().map(ToString::to_string).collect(),
+                intent,
+                whole_conversation: true,
+                objective: Some(RoutingObjective::LocalOnly),
+                prefer_capabilities: Vec::new(),
+                require_capabilities: Vec::new(),
+                prefer_attributes: BTreeMap::new(),
+                require_attributes: BTreeMap::new(),
+                llm_judge: false,
+            }],
+        )
+    }
+
+    #[test]
+    fn a_conversation_rule_matches_all_but_the_system_prompt() {
+        let secret = |role: &str| chat_message(role, "The SECRET is 42");
+        let hello = || chat_message("user", "hello");
+        for (messages, matched) in [
+            (vec![hello()], None),
+            (vec![secret("user")], Some((0, "user"))),
+            (
+                vec![hello(), secret("user"), hello(), secret("user"), hello()],
+                Some((1, "user")),
+            ),
+            (vec![hello(), secret("tool"), hello()], Some((1, "tool"))),
+            (vec![hello(), secret("Function")], Some((1, "function"))),
+            (
+                vec![hello(), secret("assistant"), hello()],
+                Some((1, "assistant")),
+            ),
+            (vec![secret("system"), secret("developer"), hello()], None),
+            (
+                vec![chat_message("system", "help"), hello(), secret("system")],
+                Some((2, "system")),
+            ),
+        ] {
+            let decision = private_router(&["secret"], None)
+                .route_chat(&chat_request_with_messages(messages.clone()), false)
+                .expect("router should choose a model");
+
+            let expected = matched.map(|(index, role)| MatchedMessage {
+                rule: "private".to_string(),
+                index,
+                role: role.to_string(),
+            });
+            assert_eq!(
+                decision.features.matched_messages,
+                expected.into_iter().collect::<Vec<_>>(),
+                "{messages:?}"
+            );
+            let candidates = decision
+                .candidates
+                .iter()
+                .map(|candidate| candidate.model_id.as_str())
+                .collect::<Vec<_>>();
+            if matched.is_some() {
+                assert_eq!(candidates, ["general"], "{messages:?}");
+            } else {
+                assert_eq!(candidates, ["coder", "general"], "{messages:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_message_must_meet_all_conditions_of_a_conversation_rule() {
+        let is_matched = |messages: &[&str]| {
+            let messages = messages.iter().map(|text| chat_message("user", text));
+            let request = chat_request_with_messages(messages.collect());
+            let decision = private_router(&["secret"], Some(PromptIntent::Creative))
+                .route_chat(&request, false)
+                .expect("router should choose a model");
+            !decision.features.matched_rules.is_empty()
+        };
+
+        assert!(is_matched(&["a poem on my secret", "hello"]));
+        assert!(!is_matched(&["my secret", "a poem"]));
+    }
+
+    #[test]
+    fn a_rule_that_matches_all_messages_together_names_none() {
+        let image = ChatMessage {
+            content: MessageContent::Parts(Vec::new()),
+            ..chat_message("user", "")
+        };
+        let messages = vec![chat_message("system", "a secret"), image];
+        let hello = vec![chat_message("user", "hello")];
+        for (conditions, messages) in [(&["secret"][..], messages), (&[], hello), (&[], vec![])] {
+            let decision = private_router(conditions, None)
+                .route_chat(&chat_request_with_messages(messages), true)
+                .expect("router should choose a model");
+
+            assert_eq!(decision.features.matched_rules, ["private"]);
+            assert_eq!(decision.features.matched_messages, Vec::new());
+        }
+    }
+
+    #[test]
+    fn no_other_objective_lifts_a_local_only_rule() {
+        let mut router = private_router(&["secret"], None);
+        router.rules.push(RoutingRule {
+            name: "later".to_string(),
+            when_contains: vec!["hello".to_string()],
+            objective: Some(RoutingObjective::Strongest),
+            whole_conversation: false,
+            ..router.rules[0].clone()
+        });
+        router.profiles.insert(
+            "strong".to_string(),
+            RoutingProfile {
+                objective: Some(RoutingObjective::Strongest),
+                ..RoutingProfile::default()
+            },
+        );
+        let request = chat_request_with_messages(vec![
+            chat_message("user", "a secret"),
+            chat_message("user", "hello"),
+        ]);
+        for (profile, preference) in [
+            (None, None),
+            (Some("strong".to_string()), None),
+            (None, Some(RoutingPreference::Stronger)),
+        ] {
+            let options = RoutingOptions {
+                profile,
+                preference,
+                ..RoutingOptions::default()
+            };
+            let decision = router
+                .route_chat_with_options(&request, false, options.clone())
+                .expect("router should choose a model");
+
+            assert_eq!(decision.objective, RoutingObjective::Strongest);
+            assert_eq!(decision.candidates.len(), 1, "{options:?}");
+            assert_eq!(decision.selected_model, ModelId::new("general"));
+            let cloud = &test_models()[1];
+            assert!(
+                router
+                    .prompt_exclusion(cloud, &decision, &options)
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn a_conversation_rule_reads_all_that_a_message_says() {
+        let message = |value: Value| -> ChatMessage {
+            serde_json::from_value(value).expect("test message should be valid")
+        };
+        let is_matched = |said: Value| {
+            let messages = vec![
+                chat_message("user", "hello"),
+                message(said),
+                chat_message("user", "go on"),
+            ];
+            let decision = private_router(&["schl\u{fc}ssel"], None)
+                .route_chat(&chat_request_with_messages(messages), false)
+                .expect("router should choose a model");
+            !decision.features.matched_rules.is_empty()
+        };
+        let user = |part: Value| json!({"role": "user", "content": [part]});
+        let document = |source: Value| user(json!({"type": "document", "source": source}));
+        let call = |call: Value| json!({"role": "assistant", "tool_calls": [call]});
+
+        for said in [
+            json!({"role": "assistant", "content": "Schl\u{fc}ssel"}),
+            json!({"role": "assistant", "refusal": "no Schl\u{fc}ssel"}),
+            json!({"role": "assistant", "content": [{"type": "refusal", "refusal": "Schl\u{fc}ssel"}]}),
+            json!({"role": "assistant", "reasoning_content": "Schl\u{fc}ssel"}),
+            json!({"role": "assistant", "reasoning_details": [{"type": "reasoning.text", "text": "Schl\u{fc}ssel"}]}),
+            json!({"role": "assistant", "function_call": {"name": "f", "arguments": "{\"a\": \"Schl\u{fc}ssel\"}"}}),
+            call(json!({"function": {"name": "f", "arguments": "{\"a\": \"Schl\\u00fcssel\"}"}})),
+            call(json!({"function": {"name": "f", "arguments": "no JSON, Schl\u{fc}ssel"}})),
+            call(json!({"type": "custom", "custom": {"name": "f", "input": "Schl\u{fc}ssel"}})),
+            user(json!({"type": "text", "text": "Schl\u{fc}ssel"})),
+            user(json!({"type": "document", "title": "Schl\u{fc}ssel", "source": {}})),
+            document(json!({"type": "text", "media_type": "text/plain", "data": "Schl\u{fc}ssel"})),
+            document(
+                json!({"type": "content", "content": [{"type": "text", "text": "Schl\u{fc}ssel"}]}),
+            ),
+        ] {
+            assert!(is_matched(said.clone()), "{said}");
+        }
+        for said in [
+            json!({"role": "assistant", "tool_calls": []}),
+            document(json!({"type": "base64", "data": "Schl\u{fc}ssel"})),
+        ] {
+            assert!(!is_matched(said.clone()), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_rule_that_matched_in_the_session_applies_again() {
+        let route = |whole_conversation, session_rules: &[&str]| {
+            let mut router = private_router(&["secret"], None);
+            router.rules[0].whole_conversation = whole_conversation;
+            let options = RoutingOptions {
+                session_rules: session_rules.iter().map(ToString::to_string).collect(),
+                ..RoutingOptions::default()
+            };
+            let decision = router
+                .route_chat_with_options(&chat_request("hello"), false, options)
+                .expect("router should choose a model");
+            (decision.selected_model, decision.features.session_rules)
+        };
+
+        let general = (ModelId::new("general"), vec!["private".to_string()]);
+        let coder = (ModelId::new("coder"), Vec::new());
+        assert_eq!(route(true, &["private"]), general);
+        assert_eq!(route(true, &["removed"]), coder);
+        assert_eq!(route(false, &["private"]), coder);
+    }
+
+    #[test]
+    fn the_error_names_the_rule_that_leaves_no_model() {
+        let error = |conditions: &[&str], messages, session_rules: &[&str]| {
+            let mut router = private_router(conditions, None);
+            router.models.retain(|model| model.id.as_str() == "coder");
+            let options = RoutingOptions {
+                session_rules: session_rules.iter().map(ToString::to_string).collect(),
+                ..RoutingOptions::default()
+            };
+            router
+                .route_chat_with_options(&chat_request_with_messages(messages), false, options)
+                .expect_err("no local model is left")
+                .to_string()
+        };
+        let hello = || chat_message("user", "hello");
+        let start = "no configured model can satisfy the request";
+
+        let messages = vec![hello(), chat_message("tool", "my secret"), hello()];
+        assert_eq!(
+            error(&["secret"], messages, &[]),
+            format!(
+                "{start}; the choice is limited by rule \"private\", which matched message 1 (tool)"
+            )
+        );
+        assert_eq!(
+            error(&["secret"], vec![hello()], &["private"]),
+            format!(
+                "{start}; the choice is limited by rule \"private\", which matched earlier in this session"
+            )
+        );
+        assert_eq!(
+            error(&[], vec![hello()], &[]),
+            format!("{start}; the choice is limited by rule \"private\"")
+        );
+        let router = Router::new(Vec::new(), RoutingObjective::Balanced);
+        let error = router.route_chat(&chat_request("hello"), true);
+        assert_eq!(error.expect_err("no model").to_string(), start);
+    }
+
+    #[test]
+    fn a_local_only_rule_without_a_condition_is_a_default() {
+        let router = private_router(&[], None);
+        let route = |preference| {
+            let options = RoutingOptions {
+                preference,
+                ..RoutingOptions::default()
+            };
+            router
+                .route_chat_with_options(&chat_request("hello"), false, options)
+                .expect("router should choose a model")
+                .selected_model
+        };
+
+        assert_eq!(route(None), ModelId::new("general"));
+        let stronger = route(Some(RoutingPreference::Stronger));
+        assert_eq!(stronger, ModelId::new("coder"));
     }
 
     #[test]
@@ -1318,7 +1822,10 @@ mod tests {
             );
             // An allowlist that names nothing real allows nothing.
             profile.allow = vec![profile.deny.remove(0).selector];
-            assert!(matches!(route(&profile), Err(RouterError::NoCandidate)));
+            assert!(matches!(
+                route(&profile),
+                Err(RouterError::NoCandidate { .. })
+            ));
         }
     }
 
@@ -1385,6 +1892,7 @@ mod tests {
                 name: "explicit-priority".to_string(),
                 when_contains: vec!["urgent".to_string()],
                 intent: None,
+                whole_conversation: false,
                 objective: None,
                 prefer_capabilities: Vec::new(),
                 require_capabilities: Vec::new(),

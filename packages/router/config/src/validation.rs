@@ -906,6 +906,13 @@ fn rule_warnings(config: &BrouterConfig, known: &Known<'_>, warnings: &mut Probl
         );
     }
     for rule in &router.rules {
+        warnings.add_if(
+            rule.whole_conversation.is_some()
+                && rule.when_contains.is_empty()
+                && rule.intent.is_none(),
+            format!("router.rules.{}.whole_conversation", rule.name),
+            "has no effect, as the rule has no condition",
+        );
         let path = format!("router.rules.{}.llm_judge", rule.name);
         warnings.add_if(
             rule.llm_judge && !has_judge,
@@ -1427,6 +1434,15 @@ mod tests {
         assert_eq!(warnings(&config), ["router.default_judge"]);
         config.router.default_judge = false;
         assert_eq!(warnings(&config), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_range_of_a_rule_without_a_condition_is_a_warning() {
+        let rule = "[[router.rules]]\nname = \"r\"\nwhole_conversation = true";
+        let path = "router.rules.r.whole_conversation";
+        assert_eq!(warnings(&base_with(rule)), [path]);
+        let rule = format!("{rule}\nintent = \"coding\"");
+        assert_eq!(warnings(&base_with(&rule)), [""; 0]);
     }
 
     #[test]
