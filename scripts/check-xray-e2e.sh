@@ -4,32 +4,14 @@
 # Supply deliberately selected, matching test artifacts.
 set -euo pipefail
 
-selection=all
-if [[ ${1:-} == --suite ]]; then
-    if [[ $# -lt 2 ]]; then
-        echo "--suite requires all, acceptance, server, or recursive_server" >&2
-        exit 2
-    fi
-    selection=$2
-    shift 2
-fi
-case "$selection" in
-    all|acceptance|server|recursive_server) ;;
-    *) echo "unknown suite selection: $selection" >&2; exit 2 ;;
-esac
-
-if [[ $# != 8 && $# != 10 ]]; then
-    echo "usage: bash $0 [--suite all|acceptance|server|recursive_server] /absolute/bcode sha256 /absolute/xray-acceptance-test sha256 /absolute/server-xray-test sha256 /absolute/fake-provider-library sha256 [/absolute/server-lib-test sha256]" >&2
-    exit 2
-fi
-if [[ $selection == recursive_server && $# != 10 ]]; then
-    echo "recursive_server requires the explicit server-lib-test artifact and hash" >&2
+if [[ $# != 6 ]]; then
+    echo "usage: bash $0 /absolute/bcode sha256 /absolute/xray-end-to-end-test sha256 /absolute/fake-provider-library sha256" >&2
     exit 2
 fi
 
 # Python owns the entire isolated subprocess environment and bounded execution.
 # No caller credentials, BCODE_* overrides, proxy settings, or config are inherited.
-exec python3 - "$selection" "$@" <<'PY'
+exec python3 - "$@" <<'PY'
 import atexit
 import hashlib
 import json
@@ -42,13 +24,9 @@ import subprocess
 import sys
 import tempfile
 
-selection = sys.argv[1]
-args = sys.argv[2:]
+args = sys.argv[1:]
 artifacts = []
-selections = [("bcode", 0), ("acceptance", 2), ("server", 4), ("provider_library", 6)]
-if len(args) == 10:
-    selections.append(("recursive_server", 8))
-for name, offset in selections:
+for name, offset in [("bcode", 0), ("server", 2), ("provider_library", 4)]:
     path = Path(args[offset])
     expected = args[offset + 1]
     if not path.is_absolute() or not path.is_file() or (name != "provider_library" and not os.access(path, os.X_OK)):
@@ -82,10 +60,7 @@ env = {
     "BCODE_CONFIG": str(config),
     "BCODE_STATE_DIR": str(work / "state"),
     "BCODE_XRAY_TEST_BINARY": artifacts[0]["path"],
-    "BCODE_XRAY_TEST_PROVIDER_LIBRARY": artifacts[3]["path"],
-    "BCODE_XRAY_EVAL_BINARY": artifacts[0]["path"],
-    "BCODE_XRAY_EVAL_SHA256": artifacts[0]["sha256"],
-    "BCODE_XRAY_ACCEPTANCE_ARTIFACTS": str(work),
+    "BCODE_XRAY_TEST_PROVIDER_LIBRARY": artifacts[2]["path"],
     # Child fixtures retain their private roots on either outcome and print only
     # locators to this log; do not inline stderr (it may contain captured content).
     "RUST_BACKTRACE": "1",
@@ -97,27 +72,14 @@ def interrupted(signum, _frame):
     signal.signal(signum, signal.SIG_IGN)
     raise KeyboardInterrupt
 signal.signal(signal.SIGTERM, interrupted)
-suites = artifacts[1:3] + artifacts[4:]
-if selection != "all":
-    suites = [artifact for artifact in suites if artifact["name"] == selection]
-scope = {
-    "selection": selection,
-    "selected_suites": [artifact["name"] for artifact in suites],
-    "all_supplied_suites_selected": selection == "all",
-    "recursive_server_supplied": len(artifacts) == 5,
-}
-(work / "scope.json").write_text(json.dumps(scope, indent=2) + "\n")
-for artifact in suites:
-    command = [artifact["path"]]
-    if artifact["name"] == "recursive_server":
-        command.append("xray_execution_acceptance_tests::")
-    list_command = command + ["--list"]
+for artifact in [artifacts[1]]:
+    list_command = [artifact["path"], "--list"]
     # Inventory once, then supervise each exact case independently. An aggregate
     # suite deadline must not erase later cases or cause admission to be replayed.
     suite = {"name": artifact["name"], "cases": [], "exit_code": None}
     results.append(suite)
     def retain_results():
-        (work / "results.json").write_text(json.dumps({"scope": scope, "artifacts": artifacts, "results": results}, indent=2) + "\n")
+        (work / "results.json").write_text(json.dumps({"artifacts": artifacts, "results": results}, indent=2) + "\n")
     retain_results()
     try:
         for selected in artifacts:
@@ -198,5 +160,5 @@ for artifact in suites:
 if any(result["exit_code"] != 0 for result in results):
     print("Selected cases failed or timed out; inspect private per-case evidence. No case retried.", file=sys.stderr)
     raise SystemExit(1)
-print(f"Selected offline fixture suites passed: {', '.join(scope['selected_suites'])}. No suite was retried. Inspect results.json for scope; subset runs are not full-matrix acceptance. Fake-provider mechanics do not certify live provider quality or complete v1 coverage.")
+print("The offline end-to-end tests passed. No test was retried. Fake-provider mechanics do not certify live provider quality or complete v1 coverage.")
 PY

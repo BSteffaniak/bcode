@@ -245,11 +245,15 @@ selection, exact provider delivery, task success or whole-run coverage.
 Required validation is not a list of completed checks. For a final source revision,
 run workspace check, strict all-target Clippy, architecture validation and relevant
 engine, client/controller, CLI, provider, server and eval tests under
-[AGENTS.md](../AGENTS.md). Run the offline `scripts/check-xray-e2e.sh` with
-deliberately selected matching executable/test/library artifacts and their hashes. The
-runner alone does not execute every unit test. Changes to host cache planning or eval
-cache paths also require `scripts/check-prompt-cache-eval.sh`. Retain failures and
-distinguish source, artifact identity, command success, task outcome and evidence
+[AGENTS.md](../AGENTS.md). Run the offline `scripts/check-xray-e2e.sh` with the
+`bcode` executable, the `xray_end_to_end` test of the server and the fake-provider
+library of the same revision, each followed by its SHA-256. Build `bcode` with the
+features `app`, `static-bundled-fake-provider-plugin`,
+`static-bundled-filesystem-plugin` and `static-bundled-default-agents-plugin`;
+`scripts/package-plugin-fixtures.py --fixture fake-provider-backend` packages the
+library. The script runs that test only, not the unit tests. Changes to host cache
+planning or eval cache paths also require `scripts/check-prompt-cache-eval.sh`. Retain failures
+and distinguish source, artifact identity, command success, task outcome and evidence
 completeness. No live-provider quality or complete coverage follows from offline
 fake-provider success.
 
