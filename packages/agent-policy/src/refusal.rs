@@ -175,7 +175,8 @@ fn explain(construct: &str) -> Option<&'static str> {
              between the parentheses"
         }
         "script_from_outer_input" => {
-            "a shell can read its script from the here-document of a group, a function or `exec`; \
+            "a shell can read its script from the here-document of a group, a function, `exec` or \
+             another shell; \
              give the here-document to the shell itself"
         }
         "time_separator" => "it has `--` after `time`; leave the `--` out",

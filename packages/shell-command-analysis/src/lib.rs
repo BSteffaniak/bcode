@@ -155,7 +155,8 @@ const fn error(
 struct ShellInput {
     /// Whether a shell reads the input that it inherits.
     is_read: bool,
-    /// Whether a group or a loop has such an input, or the program itself by `exec`.
+    /// Whether something around commands has such an input: a group, a loop, a command that runs
+    /// a script which reads its input, or the program itself by `exec`.
     of_group: bool,
     /// The names of the functions.
     functions: BTreeSet<String>,
@@ -533,17 +534,12 @@ impl<'a> Adapter<'a> {
             .filter_map(static_word_value)
             .collect::<Vec<_>>();
         self.builtin(&words);
-        let has_input = command
-            .prefix
-            .iter()
-            .flat_map(|prefix| &prefix.0)
-            .chain(command.suffix.iter().flat_map(|suffix| &suffix.0))
-            .any(|item| {
-                matches!(item, ast::CommandPrefixOrSuffixItem::IoRedirect(redirect) if is_text_input(redirect))
-            });
-        if has_input && let Some(name) = executable_value {
-            self.shell_input.of_group |= name == "exec";
-            self.shell_input.of_commands.insert(name.to_owned());
+        let has_input = has_text_input(command);
+        if has_input {
+            self.shell_input.of_group |= words.contains(&"exec");
+            self.shell_input
+                .of_commands
+                .extend(words.into_iter().map(str::to_owned));
         }
     }
 
@@ -677,7 +673,12 @@ impl<'a> Adapter<'a> {
         self.redirections.extend(redirects);
         self.expansions(&executable.value, false, Some(id), context, depth)?;
         self.command_item_substitutions(command, Some(id), context, depth)?;
-        self.nested_shell(command, executable, id, context, depth)
+        let was_read = std::mem::take(&mut self.shell_input.is_read);
+        self.nested_shell(command, executable, id, context, depth)?;
+        // A shell in the script, or this one, reads the input by another way than as its script.
+        self.shell_input.of_group |= self.shell_input.is_read && has_text_input(command);
+        self.shell_input.is_read |= was_read;
+        Ok(())
     }
 
     fn command_item_substitutions(
@@ -1255,6 +1256,18 @@ fn process_path() -> ShellArgumentShape {
 mod tests {
     use super::*;
     use bcode_shell_command_analysis_models::{
+/// Whether a redirection of a command hands text of the program to it.
+fn has_text_input(command: &ast::SimpleCommand) -> bool {
+    command
+        .prefix
+        .iter()
+        .flat_map(|prefix| &prefix.0)
+        .chain(command.suffix.iter().flat_map(|suffix| &suffix.0))
+        .any(|item| {
+            matches!(item, ast::CommandPrefixOrSuffixItem::IoRedirect(redirect) if is_text_input(redirect))
+        })
+}
+
         ShellAnalysisLimitKind, ShellAnalysisLimits, ShellAnalysisRequest,
     };
 

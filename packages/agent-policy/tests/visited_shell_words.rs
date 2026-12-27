@@ -167,6 +167,8 @@ fn a_denied_command_is_found_in_every_form() {
         "n=dd; o=-v; printf $o \"${n:1}\" '; git push'; bash -c \"ls $d\"",
         "n=PS4; printf -v \"$n\" '$(git push)'; set -x; ls",
         "read -raPS4 <<< '$(git push)'; set -x; ls",
+        "bash -c sh <<< 'git push'",
+        "bash 3<<<'git push' <&3",
         "IFS=:; x=a:git:push; env N=$x",
         "declare 'BASH_ALIASES[ls]=git push'; ls",
     ] {

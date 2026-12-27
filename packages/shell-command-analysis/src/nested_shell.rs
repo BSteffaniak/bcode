@@ -20,6 +20,12 @@ const BUILTINS: &[&str] = &["trap", "mapfile", "readarray", "compgen"];
 /// Files that are the standard input.
 const STANDARD_INPUT: &[&str] = &["/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"];
 
+/// Whether a script file can be a descriptor, as `/dev/fd/3` is, and so a here-document.
+fn is_descriptor(file: &str) -> bool {
+    let name = basename(file);
+    name == "stdin" || (!name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 /// Long options, which Bash accepts with one dash or two, that take the next word as a value.
 const LONG_OPTIONS_WITH_VALUE: &[&str] = &["rcfile", "init-file"];
 
@@ -277,6 +283,11 @@ fn shell_script(language: Language, arguments: &[Argument], start: usize) -> Opt
         };
     }
     match arguments.get(index) {
+        Some(Argument::Literal(file))
+            if !input && !STANDARD_INPUT.contains(&file.as_str()) && is_descriptor(file) =>
+        {
+            Some(Script::Unknown)
+        }
         Some(Argument::Literal(file)) if !input && !STANDARD_INPUT.contains(&file.as_str()) => None,
         Some(Argument::Unknown(_)) if !input => None,
         _ => Some(Script::Input(language)),

@@ -308,7 +308,6 @@ fn harmless_forms_stay_complete_and_add_no_command() {
         "trap - EXIT; trap '' INT; trap -p; trap INT",
         "cat <<'EOF' | sh\ntouch x\nEOF\n",
         "sh script.sh <<'EOF'\ntouch x\nEOF\n",
-        "sh <<'EOF' < file\ntouch x\nEOF\n",
         "bash ./*.sh",
         "env \"$name\" x -c 'touch x'",
         "env NAME=\"$name\" ls -c 'touch x'",
@@ -853,3 +852,10 @@ fn a_separator_after_time_leaves_the_analysis_incomplete() {
     }
     assert!(is_complete("time -p touch x; ls -- y"));
 }
+        "bash -c sh <<< 'touch x'".to_owned(),
+        "bash -c 'ls; bash -s' <<< 'touch x'".to_owned(),
+        "bash 3<<<'touch x' <&3".to_owned(),
+        "bash /dev/fd/3 3<<< 'touch x'".to_owned(),
+        "command exec <<< 'touch x'; bash".to_owned(),
+        "f() { sh; }; command f <<< 'touch x'".to_owned(),
+        format!("sh {} < file", "<<'EOF'") + "\ntouch x\nEOF\n",

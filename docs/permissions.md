@@ -335,7 +335,7 @@ A program with a part that the analysis cannot judge fails closed. When it also 
 | A function named `mktemp`, or with other characters than letters, digits and `_-.:` | Another name. |
 | `env 'BASH_FUNC_f%%=() { …; }' command` | The commands in place. |
 | `time -- command` | `time command` |
-| A shell without a script in a program that gives a heredoc or here-string to a group, a loop, a function or `exec`, as in `{ sh; } <<EOF` | `sh <<EOF` |
+| A shell without a script in a program that gives a heredoc or here-string to a group, a loop, a function or `exec`, or to another shell around it, as in `{ sh; } <<EOF` and `bash -c sh <<EOF`; a script such as `/dev/fd/3` | `sh <<EOF` |
 | `eval`, `source`, a script or a program name that is known only at runtime | The command itself. For a script, single quotes with the values as arguments: `bash -c 'ls "$1"' name "$value"`. |
 | `sh "$file" argument`, where the program sets `$file` to `-c` or to something unknown | `sh -- "$file" argument` |
 | `env NAME=$value command`, where the program sets `$value` to several words or to something unknown | `env NAME="$value" command` |
