@@ -2,7 +2,7 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
-//! Shared agent permission orchestration for the SDK and the default agents plugin.
+//! Shared agent permission orchestration.
 //!
 //! This crate adapts runtime tool-permission requests to Bcode's shared agent policy evaluator
 //! without making the pure `bcode_agent_policy` crate depend on runtime execution types.
