@@ -294,15 +294,6 @@ pub async fn settle_permission(
     )
     .await?;
     if resume && let Some(turn_id) = requesting_turn(checkpoint.request()) {
-        for _ in 1..CONTINUATION_ATTEMPTS {
-            match prepare_continuation(state, session_id, turn_id).await {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    tracing::debug!(%session_id, %error, "the progress of an answered turn is read again");
-                }
-            }
-            tokio::time::sleep(CONTINUATION_RETRY_INTERVAL).await;
-        }
         prepare_continuation(state, session_id, turn_id).await?;
     }
     Ok(())
@@ -462,17 +453,41 @@ pub async fn continue_session(state: &Arc<ServerState>, session_id: SessionId) {
     super::recover_abandoned_session_runtime_work_best_effort(state, session_id).await;
 }
 
+/// [`try_prepare_continuation`], again after a storage error that may pass: nothing else takes up
+/// an answered turn before the session is next opened or used.
+///
+/// # Errors
+/// Returns the storage error of the last attempt, which leaves the turn as it is.
+async fn prepare_continuation(
+    state: &ServerState,
+    session_id: SessionId,
+    turn_id: &str,
+) -> Result<(), bcode_session::SessionError> {
+    for _ in 1..CONTINUATION_ATTEMPTS {
+        match try_prepare_continuation(state, session_id, turn_id).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                tracing::debug!(%session_id, %error, "an answered turn is prepared again");
+            }
+        }
+        tokio::time::sleep(CONTINUATION_RETRY_INTERVAL).await;
+    }
+    try_prepare_continuation(state, session_id, turn_id).await
+}
+
 /// Save that the turn goes on after its settled calls, once none of its calls waits any more.
 ///
 /// A turn that cannot be continued ends here and says why.
 ///
 /// # Errors
 /// Returns storage errors, which leave the turn as it is.
-async fn prepare_continuation(
+async fn try_prepare_continuation(
     state: &ServerState,
     session_id: SessionId,
     turn_id: &str,
 ) -> Result<(), bcode_session::SessionError> {
+    #[cfg(test)]
+    storage_faults::take(session_id)?;
     if !unfinished_calls(state, session_id, turn_id)
         .await?
         .is_empty()
@@ -691,6 +706,41 @@ pub async fn restore_remember_choices(
         Err(_) => {
             tracing::debug!(session_id = %summary.session_id, "a restored permission offers no remember choice: preparing its call took too long");
             None
+        }
+    }
+}
+
+/// A test hook that fails the storage of a session while an answered turn is prepared to go on.
+#[cfg(test)]
+pub mod storage_faults {
+    use bcode_session::SessionError;
+    use bcode_session_models::SessionId;
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    static FAULTS: Mutex<BTreeMap<SessionId, usize>> = Mutex::new(BTreeMap::new());
+
+    fn faults() -> MutexGuard<'static, BTreeMap<SessionId, usize>> {
+        FAULTS.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fail the next `count` attempts for `session_id`.
+    pub fn arm(session_id: SessionId, count: usize) {
+        faults().insert(session_id, count);
+    }
+
+    /// How many armed faults were not met yet.
+    pub fn left(session_id: SessionId) -> usize {
+        faults().get(&session_id).copied().unwrap_or_default()
+    }
+
+    pub fn take(session_id: SessionId) -> Result<(), SessionError> {
+        match faults().get_mut(&session_id) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                Err(SessionError::EventSerialization("armed fault".into()))
+            }
+            _ => Ok(()),
         }
     }
 }
