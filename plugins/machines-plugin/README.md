@@ -7,6 +7,7 @@ serves `machine-provider/v1` adds its machines here. Bundled are
 else depends on them.
 
 ```text
+bcode machine                        # a control panel for all of it; see below
 bcode machine create work            # create, wait, set up
 bcode machine open work              # Bcode on the machine, in this terminal
 bcode machine open work web          # the same, in the directory ~/web there
@@ -63,6 +64,77 @@ cannot be asked. `delete` refuses every name that is not remembered while a prov
 the provider too, as in `bcode machine delete github/web`, to say which one you mean. If a machine is gone
 together with its provider, `bcode machine forget boat/web` drops what is remembered of it. That deletes no
 machine and ends no access.
+
+## The control panel
+
+`bcode machine` without a command opens it in a terminal, and `/machines` inside Bcode. On the left is
+every machine with its agents, those that need somebody first: what each does now, for how long, its
+branch, the time left, and its disk when that is nearly full. On the right is the selected one: what
+it asks, its conversation as it grows, checkouts with work that is only there, load, memory and disk
+over time, and what the machine is. The header counts the states and tells what is left at each
+provider.
+
+| Key | |
+|---|---|
+| `:` | every action with its key; type to find one |
+| `?` | all keys, and what the symbols mean |
+| `a`, `d`, `1`…`9` | allow or deny what an agent asks, or choose an answer |
+| `v` | show a long request at the whole height |
+| `m`, `i`, `t` | write to the agent, interrupt it, give a new task |
+| `o`, `s` | open the whole session or a shell; ending it leads back here |
+| `c`, `e`, `x`, `S` | create a machine, extend, stop or start it |
+| `u`, `l`, `f` | send settings again, add layers, copy files to it or from it |
+| `R`, `B`, `D` | rename it, bring back one that does not answer, delete it |
+| `L` | what it used, and what its provider wrote down about it |
+| `C`, `X` | keep a snapshot of its disk, delete a snapshot; `c` makes machines from one |
+| `space`, `*` | mark machines, so that one action is for all of them |
+| `/`, `b`, `n` | filter, group by state, provider, profile or repository, go to the next agent that needs somebody |
+| `p` | back to where that search began |
+| `K` | cancel what is being done with a machine |
+
+The mouse works everywhere: click a row, a tab, a button or a count in the header, use the wheel, and
+drag the line between the two sides. The line at the bottom begins with what an action is for: the
+selected machine, or how many marked ones, also those that a filter hides. A right click is about the
+machine under it alone, unless that is marked.
+
+A key or a click is for what was on the screen at that moment. When the request, the machine or the agent
+has changed since, nothing is done and the panel says why. A new request takes answers after half a second.
+Of a long one it tells how many lines are left, and the arrow keys and the wheel move it before anything
+else. One of more than 20,000 characters is cut, says so, and is whole in its session. While you write,
+nothing else gets your keys, whatever happens on the machines.
+
+Actions run beside each other and show on their row how far they are. Each is done with exactly the machine
+that you saw, and fails when that was replaced. `K` cancels one: its program here ends with all that it
+started, but what was already asked of the provider or the machine may still happen. Closing the panel
+meanwhile asks first and names what is being done. "Finish in background" lets it go on, and tells the file
+in which it writes what it does. An answer or a message that is on its way is waited for.
+
+An open panel wakes no machine that is asleep and keeps none awake. It goes by what the provider and this
+computer's records say, and connects only to machines that run. Where machines can fall asleep, it looks
+again and again only at those on which an agent works. Any other it looks at once and then leaves alone,
+with the time of that beside its name. `r` looks at all that run, and so does the panel for a minute at one
+that you did something with. Work that somebody else begins there shows after `r`.
+
+The panel [asks before something is lost](#before-something-is-lost), as the commands do, and names each
+machine with what it loses. It looks that up first, and nobody can agree before it is known. "Leave it" is
+chosen until you change that, a double key press or click never agrees, and a key that you hold does not
+close the question. What loses nothing is done without a question.
+
+What can be done with a machine is what its provider [declares](#services), with its sizes, places,
+limits and actions of its own, and the list of every action tells why something is not possible there.
+That list also signs in to a provider and out, and checks whether everything works.
+
+It looks like the rest of Bcode, in the theme you chose, and follows a change of it. Keys are bound as
+[elsewhere](../../docs/tui-keybindings.md), in the scopes `machines.answer`, `machines.machine`,
+`machines.list`, `machines.detail`, `machines.view`, `machines.global` and `machines.form`:
+
+```toml
+[tui.keybindings.scopes."machines.global"]
+"f5" = "bcode.machines.global.refresh"
+```
+
+Inside Bcode a session or a shell opens in a new window of tmux. Without tmux the panel tells the command
+for it.
 
 ## What machines and their agents do
 
