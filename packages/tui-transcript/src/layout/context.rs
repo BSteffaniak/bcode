@@ -108,9 +108,9 @@ pub fn markdown_document_id(unit: &UnitKey) -> String {
 /// excluded from the fingerprint shared by every unit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MarkdownOptions {
-    /// `<details>` blocks opened by the user, by content key (L2: an explicit input, never a
-    /// thread-local). Keys start with the owning unit's [`markdown_document_id`] and `:`; a
-    /// toggle re-measures only that unit.
+    /// Whether each `<details>` block the user toggled is open, by contribution id (L2: an
+    /// explicit input, never a thread-local). Keys start with the owning unit's
+    /// [`markdown_document_id`] and `:`; a toggle re-measures only that unit.
     pub details_open: BTreeMap<String, bool>,
     /// Whether Mermaid diagrams render as visuals (placeholders reserve rows until accepted).
     pub mermaid: bool,
@@ -556,8 +556,10 @@ impl ItemRenderContext<'_> {
     }
 }
 
-/// Spinner and elapsed-label phase (L5, F7): advanced on accepted invalidations by the engine,
-/// never sampled from wall time during drawing.
+/// Spinner and elapsed-label phase (L5, F7).
+///
+/// The host advances it with [`crate::engine::TranscriptEngine::set_activity`]; it is never
+/// sampled from wall time during drawing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct ActivityPhase {
     /// Spinner frame counter.

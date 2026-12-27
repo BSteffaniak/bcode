@@ -368,7 +368,7 @@ pub enum NavMode {
     Holding {
         /// Held unit.
         item: UnitKey,
-        /// Sticky holds survive overflow until the segment ends (C13).
+        /// Sticky holds survive overflow until a non-assistant unit arrives below (T6).
         sticky: bool,
     },
     /// Detached manual reading.

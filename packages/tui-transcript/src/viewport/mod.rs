@@ -49,9 +49,9 @@ pub const TAIL_OVERSCROLL: Overscroll = Overscroll::ViewportMinus(1);
 /// Transcript viewport geometry in cells.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct ViewportGeometry {
-    /// Content width in cells.
+    /// Width in cells.
     pub width: u64,
-    /// Transcript region height in rows (after any latest-bar reservation, F6).
+    /// Height in rows.
     pub height: u64,
 }
 

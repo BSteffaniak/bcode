@@ -32,7 +32,7 @@ pub enum AutoAction {
     Reveal {
         /// Unit to reveal.
         item: UnitKey,
-        /// Whether the hold survives overflow until the segment ends (C13).
+        /// Whether the hold survives overflow until a non-assistant unit arrives below (T6).
         sticky: bool,
     },
     /// An accepted submission is not resident yet; reveal it when it becomes visible (T2).
