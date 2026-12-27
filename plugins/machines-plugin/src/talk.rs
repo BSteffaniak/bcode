@@ -318,6 +318,13 @@ async fn start_rested(
     if machine.state != MachineState::Stopped {
         return Ok(machine);
     }
+    // Somebody may have stopped it for good meanwhile.
+    if rest::of(provider, &machine).is_none() {
+        return Err(format!(
+            "{} was stopped meanwhile and stays off",
+            machine.name
+        ));
+    }
     let hours = record::load(&provider.info.provider_id, &machine).and_then(|record| record.hours);
     start_again(client, settings, provider, &machine, hours).await
 }

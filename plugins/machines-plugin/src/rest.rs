@@ -327,6 +327,10 @@ async fn wake_up(
     now: u64,
 ) -> Result<(), String> {
     let machine = stopped(provider, machine).await?;
+    if machine.state == MachineState::Stopped && of(provider, &machine).is_none() {
+        // Somebody stopped it for good meanwhile.
+        return Ok(());
+    }
     // Unless somebody was faster.
     let machine = if machine.state == MachineState::Stopped {
         eprintln!("{}: starting it again after the usage limit", machine.name);

@@ -334,6 +334,32 @@ async fn a_machine_that_was_started_meanwhile_is_left_running() {
 }
 
 #[tokio::test]
+async fn a_machine_that_the_user_stops_before_it_wakes_stays_off() {
+    let there = There::new();
+    let fakes = there.fakes(false);
+    let providers = fakes.providers();
+    let provider = providers.all().await[0];
+    let web = machine("a", "web");
+    let resting = Record {
+        resting: Some(Resting {
+            until: NOW,
+            ..Resting::default()
+        }),
+        ..Record::default()
+    };
+    record::save(provider, &web, &resting).expect("saved");
+    fakes.set("a", MachineState::Stopping);
+    let user = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        stays_off(provider, &web).expect("noted");
+        fakes.set("a", MachineState::Stopped);
+    };
+    let (asked, ()) = tokio::join!(look_at(&fakes, NOW), user);
+    assert_eq!(asked, NOTHING);
+    assert_eq!(there.asked(), NOTHING);
+}
+
+#[tokio::test]
 async fn a_machine_that_keeps_nothing_saves_its_work_until_the_reset() {
     let there = There::new();
     let fakes = there.fakes(true);

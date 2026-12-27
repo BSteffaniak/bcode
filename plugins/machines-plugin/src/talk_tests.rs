@@ -128,7 +128,7 @@ async fn agents_that_a_limit_stopped_go_on_everywhere() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_that_is_off_for_the_limit_runs_again_for_its_hours() {
     use crate::{find::tests::machine, record::Record};
-    let fleet = Fleet::new(["off", "stops", "mine"]);
+    let fleet = Fleet::new(["off", "stops", "mine", "given-up"]);
     let fakes = fleet.fakes();
     let providers = fakes.providers();
     let provider = providers.all().await[0];
@@ -144,6 +144,7 @@ async fn a_machine_that_is_off_for_the_limit_runs_again_for_its_hours() {
         ("off", MachineState::Stopped),
         ("stops", MachineState::Stopping),
         ("mine", MachineState::Stopped),
+        ("given-up", MachineState::Stopping),
     ] {
         fleet.write(name, "goes-on", r#"{"sessions":[]}"#);
         fakes.set(name, state);
@@ -162,9 +163,13 @@ async fn a_machine_that_is_off_for_the_limit_runs_again_for_its_hours() {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(fleet.asked("stops"), "");
         fakes.set("stops", MachineState::Stopped);
+        // The user wants this one off for good.
+        rest::stays_off(provider, &machine("given-up", "given-up")).expect("noted");
+        fakes.set("given-up", MachineState::Stopped);
     };
     let (told, ()) = tokio::join!(go_on(&client, &providers, &settings, all), stops);
-    assert_eq!(told, Ok(()));
+    assert!(told.is_err());
+    assert_eq!(fleet.asked("given-up"), "");
     let mut changes = fakes.changes();
     changes.sort();
     assert_eq!(changes, ["start off 10800", "start stops 10800"]);
