@@ -424,10 +424,14 @@ pub struct EvaluateToolCallResponse {
     pub reason: Option<String>,
     /// Structured shell diagnostic when shell policy determined the result.
     pub shell: Option<ShellPolicyDiagnostic>,
-    /// A denial that holds only because the policy cannot tell exactly what the command does:
-    /// a deny rule that possibly matches (its words depend on runtime values) or a command it
-    /// cannot analyze, with no definite denial involved. Interactive callers ask the person
-    /// instead (and permission bypass allows it), unless the agent declares itself read-only.
+    /// The policy cannot tell for certain, so only a person answers, not an approval given
+    /// beforehand. Either of:
+    ///
+    /// * A denial that holds only because the policy cannot tell exactly what the command does: a
+    ///   deny rule that possibly matches (its words depend on runtime values) or a command it
+    ///   cannot analyze, with no definite denial involved. Interactive callers ask the person
+    ///   instead (and permission bypass allows it), unless the agent declares itself read-only.
+    /// * A question that is asked because of [`Self::configuration_problem`].
     pub uncertain: bool,
     /// Resources an asked operation reaches (the URLs it fetches), for the approval to show.
     pub resources: Vec<String>,
@@ -440,6 +444,12 @@ pub struct EvaluateToolCallResponse {
     /// The denial stands in for a question that a rule or default asks for certain, and only
     /// `never_asks` made it a denial. Not set for a denial that holds through uncertainty.
     pub would_ask: bool,
+    /// Why a part of the permission configuration cannot be read, when one cannot. Calls that
+    /// change something then ask, whatever the readable part allows, and so do those that only
+    /// read when the entry could forbid reading. [`Self::uncertain`] is set for them, and with
+    /// [`Self::never_asks`] they are denied without [`Self::would_ask`]: no approval given
+    /// beforehand answers that question.
+    pub configuration_problem: Option<String>,
 }
 
 /// What a refusal without a question means for the agent's next step.
@@ -533,6 +543,7 @@ mod tests {
             remember_options: Vec::new(),
             never_asks: false,
             would_ask: false,
+            configuration_problem: None,
         };
         assert_eq!(response(Deny, false).interactive_decision(false), Deny);
         assert_eq!(response(Deny, true).interactive_decision(false), Ask);

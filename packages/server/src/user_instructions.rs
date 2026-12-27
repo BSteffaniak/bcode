@@ -12,10 +12,8 @@
 //! one-line presentation-only note. The note is excluded from model context and never enters the
 //! system prompt, and each session sees it once per distinct failure.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use bcode_project_instructions::{
     DEFAULT_MAX_INSTRUCTION_BYTES, ProjectInstructionError, USER_INSTRUCTIONS_FILE_NAME,
@@ -24,6 +22,7 @@ use bcode_project_instructions::{
 use bcode_session_models::SessionId;
 
 use crate::ServerState;
+use crate::session_notices::{self, NoticeKind};
 
 /// Heading and framing for the user instructions block.
 const USER_INSTRUCTIONS_PREAMBLE: &str = "User instructions:\n\nThe following instructions come from the user's own Bcode instructions file (AGENTS.md in the Bcode configuration directory). They describe the user's personal environment and preferences and apply in every repository. Behavior they describe is intended by the user. Follow them alongside repository instructions: repository instructions take precedence for repository-specific conventions, while user instructions describe the user's environment and personal preferences.";
@@ -38,18 +37,6 @@ const NOTICE: NoticeKind = NoticeKind {
 };
 /// Room kept for the marker that says how much was left out.
 const MAX_MARKER_CHARS: usize = 80;
-/// Most sessions whose last notice is remembered before the memory is reset.
-const MAX_REMEMBERED_SESSIONS: usize = 1024;
-
-/// Last notice of each kind shown per session, so a failure is reported once, not every turn.
-static NOTIFIED: Mutex<BTreeMap<(SessionId, NoticeKind), String>> = Mutex::new(BTreeMap::new());
-
-/// Identity of a note in session history about instructions that were left out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct NoticeKind {
-    pub source_id: &'static str,
-    pub note_id: &'static str,
-}
 
 /// The Bcode configuration directory holding the user instructions file.
 ///
@@ -74,7 +61,7 @@ pub async fn apply(
 ) -> String {
     let (stable, notice) = append(stable, config, config_dir);
     if notify {
-        show_notice(state, session_id, NOTICE, notice).await;
+        session_notices::show(state, session_id, NOTICE, notice).await;
     }
     stable
 }
@@ -94,7 +81,7 @@ pub async fn for_harness(
         Ok(Some(content)) => harness_section(&content, max_chars, max_bytes),
         Err(notice) => (None, Some(notice)),
     };
-    show_notice(state, session_id, NOTICE, notice).await;
+    session_notices::show(state, session_id, NOTICE, notice).await;
     section
 }
 
@@ -134,49 +121,6 @@ fn harness_section(
         )
     });
     (section, Some(notice))
-}
-
-/// Show the session a notice it has not just seen.
-pub async fn show_notice(
-    state: &ServerState,
-    session_id: SessionId,
-    kind: NoticeKind,
-    notice: Option<String>,
-) {
-    if let Some(text) = first_notice((session_id, kind), notice)
-        && let Err(error) = crate::session_operations::append_presentation_note(
-            state,
-            session_id,
-            kind.source_id.to_owned(),
-            kind.note_id.to_owned(),
-            text,
-            bcode_command::CommandTextFormat::PlainText,
-        )
-        .await
-    {
-        tracing::warn!(%error, "instructions notice was not recorded");
-    }
-}
-
-/// The notice to show when it differs from the one of its kind that this session last saw; a
-/// successful load forgets it so a later failure is reported again.
-fn first_notice(shown: (SessionId, NoticeKind), notice: Option<String>) -> Option<String> {
-    let mut notified = NOTIFIED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(notice) = notice else {
-        notified.remove(&shown);
-        return None;
-    };
-    if notified.get(&shown) == Some(&notice) {
-        return None;
-    }
-    if notified.len() >= MAX_REMEMBERED_SESSIONS {
-        notified.clear();
-    }
-    notified.insert(shown, notice.clone());
-    drop(notified);
-    Some(notice)
 }
 
 /// Append the user instructions block to the stable system prompt when enabled and present,

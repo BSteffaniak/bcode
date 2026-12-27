@@ -8545,7 +8545,13 @@ pub fn load_permissions_state_value() -> Result<Option<toml::Value>, ConfigError
 ///
 /// Returns an error when the file exists but cannot be read or parsed.
 pub fn load_permissions_state_value_from(path: &Path) -> Result<Option<toml::Value>, ConfigError> {
-    if !path.exists() {
+    let missing = path.symlink_metadata().is_err_and(|error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    });
+    if missing {
         return Ok(None);
     }
     let value = load_toml_file(path)?;

@@ -11,7 +11,8 @@ use bcode_project_instructions::{
     DEFAULT_MAX_INSTRUCTION_BYTES, ProjectInstructionSet, discover_project_instructions,
 };
 
-use crate::user_instructions::{NoticeKind, failure_reason, printable};
+use crate::session_notices::NoticeKind;
+use crate::user_instructions::{failure_reason, printable};
 
 /// The note about repository instruction files that were left out.
 pub const NOTICE: NoticeKind = NoticeKind {
@@ -80,7 +81,7 @@ mod tests {
                 None,
             );
             assert!(stable.contains("root rules"));
-            crate::user_instructions::show_notice(&state, session.id, NOTICE, notice).await;
+            crate::session_notices::show(&state, session.id, NOTICE, notice).await;
         }
 
         let history = state.sessions.session_history(session.id).await.unwrap();

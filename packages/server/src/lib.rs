@@ -164,10 +164,13 @@ mod client_tools;
 #[cfg(all(test, unix))]
 mod client_tools_tests;
 mod host_failure_observers;
+#[cfg(test)]
+mod permission_configuration_tests;
 #[cfg(all(test, unix))]
 mod permission_mode_tests;
 mod prompt_contributions;
 mod refused_requests;
+mod session_notices;
 mod session_notifications;
 mod session_operations;
 mod session_search_operations;
@@ -26300,7 +26303,7 @@ async fn prepare_static_model_turn_context_inner(
             state.bcode_cli_guidance.as_deref(),
         );
     if !projection_only {
-        user_instructions::show_notice(
+        session_notices::show(
             state,
             session_id,
             repository_instructions::NOTICE,
@@ -33036,6 +33039,17 @@ fn process_denied(message: String) -> ServiceOutcome {
     ServiceOutcome::failed("process_denied", message)
 }
 
+/// Whether a plugin provides agent policies. Without one there are no permission rules, and what
+/// only reads runs without them.
+fn has_permission_rules(state: &ServerState) -> bool {
+    state
+        .plugins
+        .registry()
+        .service_registry()
+        .providers_for(bcode_agent_profile::contract::INTERFACE_ID_STR)
+        .is_some_and(|providers| !providers.is_empty())
+}
+
 /// Answer which of the paths that a running call found it may read, by the rules that judged
 /// the call itself. Never prompts.
 async fn admit_plugin_reads(
@@ -33059,14 +33073,7 @@ async fn admit_plugin_reads(
         .bypassed_calls
         .lock()
         .is_ok_and(|calls| calls.contains(&call.id));
-    // Without a policy provider there are no rules, and calls run without them too.
-    let no_rules = state
-        .plugins
-        .registry()
-        .service_registry()
-        .providers_for(bcode_agent_profile::contract::INTERFACE_ID_STR)
-        .is_none_or(BTreeSet::is_empty);
-    if bypassed || no_rules {
+    if bypassed || !has_permission_rules(state) {
         return read_admission::answer(asked, Some(vec![true; asked]));
     }
     let agent = cancel_state
@@ -34612,6 +34619,7 @@ async fn agent_tool_policy_request(
             remember_options: Vec::new(),
             never_asks: false,
             would_ask: false,
+            configuration_problem: None,
         }));
     }
     Ok(EvaluateToolCallRequest {
@@ -34659,37 +34667,48 @@ async fn evaluate_agent_tool_policy_in(
         .session_config(session_id)
         .await
         .refuses_instead_of_asking(&request.agent_id);
-    call_agent_profile::<bcode_agent_profile::contract::client::EvaluateToolCallEndpoint>(
+    let response =
+        call_agent_profile::<bcode_agent_profile::contract::client::EvaluateToolCallEndpoint>(
+            state,
+            bcode_agent_profile::wire::evaluate_tool_call_request(request),
+        )
+        .await
+        .map_or_else(
+            |_| {
+                // Rules that exist but give no answer may forbid any call.
+                let asks = metadata.requires_permission || has_permission_rules(state);
+                let (decision, reason) = match (asks, never_asks) {
+                    (false, _) => (AgentDecision::Allow, None),
+                    (true, false) => (AgentDecision::Ask, None),
+                    (true, true) => (
+                        AgentDecision::Deny,
+                        Some(bcode_agent_profile::refusal_without_asking(
+                            POLICY_UNAVAILABLE,
+                            bcode_agent_profile::UnaskedCall::Unavailable,
+                        )),
+                    ),
+                };
+                EvaluateToolCallResponse {
+                    would_ask: decision == AgentDecision::Deny,
+                    decision,
+                    reason,
+                    shell: None,
+                    uncertain: false,
+                    resources: Vec::new(),
+                    remember_options: Vec::new(),
+                    never_asks,
+                    configuration_problem: None,
+                }
+            },
+            EvaluateToolCallResponse::from,
+        );
+    session_notices::show_permission_problem(
         state,
-        bcode_agent_profile::wire::evaluate_tool_call_request(request),
+        session_id,
+        response.configuration_problem.as_deref(),
     )
-    .await
-    .map_or_else(
-        |_| {
-            let (decision, reason) = match (metadata.requires_permission, never_asks) {
-                (false, _) => (AgentDecision::Allow, None),
-                (true, false) => (AgentDecision::Ask, None),
-                (true, true) => (
-                    AgentDecision::Deny,
-                    Some(bcode_agent_profile::refusal_without_asking(
-                        POLICY_UNAVAILABLE,
-                        bcode_agent_profile::UnaskedCall::Unavailable,
-                    )),
-                ),
-            };
-            EvaluateToolCallResponse {
-                would_ask: decision == AgentDecision::Deny,
-                decision,
-                reason,
-                shell: None,
-                uncertain: false,
-                resources: Vec::new(),
-                remember_options: Vec::new(),
-                never_asks,
-            }
-        },
-        EvaluateToolCallResponse::from,
-    )
+    .await;
+    response
 }
 
 /// Why a call is refused when no agent policy could judge it and nobody can be asked.

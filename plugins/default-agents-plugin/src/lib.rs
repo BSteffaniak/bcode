@@ -5,15 +5,15 @@
 //! default agent profile policy plugin.
 
 use bcode_agent_policy::{
-    AgentConfig, AgentPermissionConfig, BUILD_AGENT, PLAN_AGENT, active_tools_for, agent_config,
-    default_config as policy_default_config,
+    Action, AgentConfig, AgentPermissionConfig, BUILD_AGENT, PLAN_AGENT, active_tools_for,
+    agent_config, default_config as policy_default_config,
 };
 use bcode_agent_profile::contract;
 use bcode_agent_profile::{
     AgentContextRequest, AgentContextResponse, AgentDecision, AgentInfo, AgentList,
     AgentListRequest, EvaluateToolCallRequest, EvaluateToolCallResponse, PolicyStatusResponse,
     ResolveAgentPolicyProfileIdentityRequest, SelectReadablePathsRequest,
-    SelectReadablePathsResponse,
+    SelectReadablePathsResponse, ToolPolicyOperation,
 };
 use bcode_model_provider_runtime::RetainedRuntime;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
@@ -98,7 +98,7 @@ fn default_config_with_defaults(defaults: AgentDefaultsManifestExtension) -> Age
             defaults
                 .build_preauthorizations
                 .iter()
-                .map(|tool| (tool.clone(), bcode_agent_policy::Action::Allow)),
+                .map(|tool| (tool.clone(), Action::Allow)),
         );
     }
     if let Some(plan) = config.agent.get_mut(PLAN_AGENT) {
@@ -110,7 +110,7 @@ fn default_config_with_defaults(defaults: AgentDefaultsManifestExtension) -> Age
             defaults
                 .plan_preauthorizations
                 .iter()
-                .map(|tool| (tool.clone(), bcode_agent_policy::Action::Allow)),
+                .map(|tool| (tool.clone(), Action::Allow)),
         );
     }
     config
@@ -131,7 +131,7 @@ fn apply_profile_preauthorization(agent: &mut AgentConfig, profile: &str, tool_n
             .permission
             .tools
             .entry(tool_name.to_owned())
-            .or_insert(bcode_agent_policy::Action::Allow);
+            .or_insert(Action::Allow);
     }
 }
 
@@ -255,30 +255,138 @@ impl contract::v1::AgentProfile for DefaultAgentsPlugin {
     }
 }
 
-/// Decode a client-supplied effective config into the raw `[agent]` layer and typed tool selection.
-///
-/// The raw [`Value`] is retained deliberately: a typed round-trip materializes empty rule
-/// tables, which merge without effect, and default `external_directory` actions, which
-/// override the layer beneath. The raw table is composed instead, exactly as
-/// [`load_config`] composes `bcode.toml`.
-fn effective_config_layers(contents: Option<&str>) -> Option<(Value, bcode_config::ToolsConfig)> {
-    let contents = contents?;
-    let typed = bcode_config::decode_effective_config(contents).ok()?;
-    let raw = toml::from_str::<Value>(contents).ok()?;
-    Some((raw, typed.tools))
+/// The configured policy, as far as it can be read.
+struct Policy {
+    agents: AgentPermissionConfig,
+    tools: bcode_config::ToolsConfig,
+    source: PolicySource,
 }
 
-fn policy_and_tools_from_effective_toml(
-    contents: Option<&str>,
-) -> Option<(AgentPermissionConfig, bcode_config::ToolsConfig)> {
-    let (declarative, tools_config) = effective_config_layers(contents)?;
-    let (config, _) = compose_agent_policy(&declarative, load_permissions_state_layer().as_ref());
-    Some((config, tools_config))
+impl Policy {
+    /// The policy of the caller's effective configuration, or of the local one without it.
+    ///
+    /// Whatever cannot be read is left out and named in [`PolicySource::problems`]. A caller's
+    /// configuration that cannot be read is never replaced by the local one.
+    ///
+    /// The raw declarative table is composed, not the typed one: that materializes default
+    /// `external_directory` actions, which override the layer beneath.
+    fn load(effective_config_toml: Option<&str>) -> Self {
+        let (raw, typed) = effective_config_toml.map_or_else(
+            || {
+                (
+                    bcode_config::load_composed_config_value().ok(),
+                    bcode_config::load_config(),
+                )
+            },
+            |contents| {
+                (
+                    toml::from_str::<Value>(contents).ok(),
+                    bcode_config::decode_effective_config(contents),
+                )
+            },
+        );
+        let mut problems = Vec::new();
+        let state = bcode_config::load_permissions_state_value().unwrap_or_else(|error| {
+            problems.push(Problem {
+                text: format!("{STATE_FILE} ({})", first_line(&error)),
+                covers_reads: true,
+            });
+            None
+        });
+        let is_parsed = raw.is_some();
+        let unparsed = raw.is_none().then(|| "it is not valid TOML".to_owned());
+        let declarative = raw.unwrap_or_else(|| Value::Table(Table::new()));
+        let (agents, mut source) = compose_agent_policy(&declarative, state.as_ref());
+        let (tools, invalid) = match typed {
+            Ok(config) => (config.tools, unparsed),
+            Err(error) => {
+                let tools = declarative.get("tools").cloned();
+                let tools =
+                    tools.map_or_else(|| Ok(bcode_config::ToolsConfig::default()), Value::try_into);
+                if let Err(error) = &tools {
+                    problems.push(Problem {
+                        text: format!("`tools` in {CONFIG_FILE} ({})", first_line(error)),
+                        covers_reads: true,
+                    });
+                }
+                (tools.unwrap_or_default(), Some(first_line(&error)))
+            }
+        };
+        if let Some(reason) = invalid
+            && !problems
+                .iter()
+                .chain(&source.problems)
+                .any(|known| known.text.contains(CONFIG_FILE))
+        {
+            problems.push(Problem {
+                text: format!("{CONFIG_FILE} ({reason})"),
+                // Of a file that is not TOML nothing is known, also not whether it forbids reading.
+                covers_reads: !is_parsed,
+            });
+        }
+        problems.append(&mut source.problems);
+        source.problems = problems;
+        Self {
+            agents,
+            tools,
+            source,
+        }
+    }
+
+    /// Why the policy is not all that the user configured.
+    fn problem(&self) -> Option<Problem> {
+        let problems = &self.source.problems;
+        (!problems.is_empty()).then(|| {
+            let texts = problems.iter().map(|problem| problem.text.as_str());
+            Problem {
+                text: format!(
+                    "the configuration of the permissions cannot be read: {}",
+                    texts.collect::<Vec<_>>().join("; ")
+                ),
+                covers_reads: problems.iter().any(|problem| problem.covers_reads),
+            }
+        })
+    }
+}
+
+/// What of the configuration cannot be read, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Problem {
+    text: String,
+    /// Whether the entry could forbid calls that only read, so that these ask too.
+    covers_reads: bool,
+}
+
+impl Problem {
+    /// The problem of the entry that is configured at `keys`.
+    fn of_entry(keys: &[String], text: String) -> Self {
+        let keys = keys.iter().skip(2).map(String::as_str).collect::<Vec<_>>();
+        Self {
+            text,
+            // An agent, or its permissions, that cannot be read as a whole held these entries too.
+            covers_reads: matches!(
+                keys[..],
+                [] | ["permission"]
+                    | ["tools", ..]
+                    | ["permission", "read" | "external_directory" | "tools", ..]
+            ),
+        }
+    }
+}
+
+/// How messages name the declarative configuration.
+const CONFIG_FILE: &str = "bcode.toml";
+/// How messages name the runtime permissions state.
+const STATE_FILE: &str = "permissions.toml";
+
+/// The first line of an error. The others may quote the configuration.
+fn first_line(error: &impl std::fmt::Display) -> String {
+    let text = error.to_string();
+    text.lines().next().unwrap_or_default().trim().to_owned()
 }
 
 fn agent_list_with_config(effective_config_toml: Option<&str>) -> AgentList {
-    let config = policy_and_tools_from_effective_toml(effective_config_toml)
-        .map_or_else(|| load_config().0, |(config, _)| config);
+    let config = Policy::load(effective_config_toml).agents;
     let plan = agent_config(&config, PLAN_AGENT);
     let build = agent_config(&config, BUILD_AGENT);
     AgentList {
@@ -314,9 +422,11 @@ fn list_agents(request: &AgentListRequest) -> AgentList {
 }
 
 fn agent_context(request: &AgentContextRequest) -> AgentContextResponse {
-    let (config, tools_config) =
-        policy_and_tools_from_effective_toml(request.effective_config_toml.as_deref())
-            .unwrap_or_else(|| (load_config().0, load_tools_config()));
+    let Policy {
+        agents: config,
+        tools: tools_config,
+        ..
+    } = Policy::load(request.effective_config_toml.as_deref());
     let mut agent = agent_config(&config, &request.agent_id);
     apply_tool_selection(&mut agent, &tools_config, &request.available_tools);
     let claimed = request
@@ -413,10 +523,6 @@ fn enabled_tools_from_available_metadata(
         .collect()
 }
 
-fn load_tools_config() -> bcode_config::ToolsConfig {
-    bcode_config::load_config().map_or_default(|config| config.tools)
-}
-
 fn apply_tool_selection(
     agent: &mut AgentConfig,
     tools_config: &bcode_config::ToolsConfig,
@@ -499,12 +605,15 @@ struct CallPolicy {
     cwd: PathBuf,
     /// Whether the profile the call is pinned to is still the current one.
     pinned_profile_is_current: bool,
+    /// Why the policy is not all that the user configured.
+    configuration_problem: Option<Problem>,
 }
 
 /// Why no policy can judge a call, and whether its agent never asks.
 struct Unjudged {
     problem: String,
     never_asks: bool,
+    configuration_problem: Option<String>,
 }
 
 fn never_asks(agent: &AgentConfig) -> bool {
@@ -512,14 +621,20 @@ fn never_asks(agent: &AgentConfig) -> bool {
 }
 
 fn call_policy(request: &EvaluateToolCallRequest) -> Result<CallPolicy, Unjudged> {
-    let (config, tools_config) = policy_and_tools_from_effective_toml(
-        request.effective_config_toml.as_deref().map(String::as_str),
-    )
-    .unwrap_or_else(|| (load_config().0, load_tools_config()));
+    let policy = Policy::load(request.effective_config_toml.as_deref().map(String::as_str));
+    let configuration_problem = policy.problem();
+    let Policy {
+        agents: config,
+        tools: tools_config,
+        ..
+    } = policy;
     let mut agent = agent_config(&config, &request.agent_id);
     let unjudged = |problem: String, agent: &AgentConfig| Unjudged {
         problem,
         never_asks: never_asks(agent),
+        configuration_problem: configuration_problem
+            .as_ref()
+            .map(|problem| problem.text.clone()),
     };
     let Some(cwd) = request.cwd.as_deref().map(PathBuf::from) else {
         return Err(unjudged(
@@ -559,13 +674,19 @@ fn call_policy(request: &EvaluateToolCallRequest) -> Result<CallPolicy, Unjudged
         own_tools,
         cwd,
         pinned_profile_is_current,
+        configuration_problem,
     })
 }
 
 fn evaluate_tool(request: &EvaluateToolCallRequest) -> EvaluateToolCallResponse {
     let policy = match call_policy(request) {
         Ok(policy) => policy,
-        Err(unjudged) => return unevaluated(&unjudged.problem, unjudged.never_asks),
+        Err(unjudged) => {
+            return EvaluateToolCallResponse {
+                configuration_problem: unjudged.configuration_problem,
+                ..unevaluated(&unjudged.problem, unjudged.never_asks)
+            };
+        }
     };
     if !policy.pinned_profile_is_current {
         return EvaluateToolCallResponse {
@@ -579,15 +700,73 @@ fn evaluate_tool(request: &EvaluateToolCallRequest) -> EvaluateToolCallResponse 
             remember_options: Vec::new(),
             never_asks: never_asks(&policy.agent),
             would_ask: false,
+            configuration_problem: policy.configuration_problem.map(|problem| problem.text),
         };
     }
-    bcode_agent_policy::evaluate_tool_call_with_own_tools(
+    let response = bcode_agent_policy::evaluate_tool_call_with_own_tools(
         &policy.agent,
         &policy.own_tools,
         request,
         &policy.cwd,
     )
-    .response
+    .response;
+    match policy.configuration_problem {
+        Some(problem) => despite_problem(problem, &request.operation, response),
+        None => response,
+    }
+}
+
+/// The decision when a part of the configuration cannot be read: denials stand, and what changes
+/// something asks, because an unreadable rule may deny it. So does what only reads when the
+/// problem covers that, except for the tool output that Bcode saved for the session itself.
+fn despite_problem(
+    Problem {
+        text: problem,
+        covers_reads,
+    }: Problem,
+    operation: &ToolPolicyOperation,
+    mut response: EvaluateToolCallResponse,
+) -> EvaluateToolCallResponse {
+    // A denial that stands in for a question is no more definite than the question.
+    let is_definite = response.decision == AgentDecision::Deny && !response.would_ask;
+    let is_own_output = matches!(operation, ToolPolicyOperation::ReadSessionArtifact { .. });
+    let may_be_forbidden = !only_reads(operation) || (covers_reads && !is_own_output);
+    if !is_definite && may_be_forbidden {
+        if response.never_asks {
+            response.decision = AgentDecision::Deny;
+            // A person's approval given beforehand answers another question than this one.
+            response.would_ask = false;
+            response.reason = Some(bcode_agent_profile::refusal_without_asking(
+                &problem,
+                bcode_agent_profile::UnaskedCall::Unavailable,
+            ));
+        } else {
+            response.decision = AgentDecision::Ask;
+            response.uncertain = true;
+            response.reason = Some(
+                response
+                    .reason
+                    .map_or_else(|| problem.clone(), |reason| format!("{reason}; {problem}")),
+            );
+        }
+        // A remembered answer is a rule, and those are what cannot be read.
+        response.remember_options.clear();
+        if let Some(shell) = &mut response.shell {
+            shell.remember_patterns.clear();
+        }
+    }
+    response.configuration_problem = Some(problem);
+    response
+}
+
+fn only_reads(operation: &ToolPolicyOperation) -> bool {
+    match operation {
+        ToolPolicyOperation::Read { .. }
+        | ToolPolicyOperation::ReadSessionArtifact { .. }
+        | ToolPolicyOperation::ReadOnly => true,
+        ToolPolicyOperation::Compound { operations } => operations.iter().all(only_reads),
+        _ => false,
+    }
 }
 
 fn select_readable_paths(
@@ -629,10 +808,20 @@ enum ToolRuleCategory {
 fn preview_tool_approvals(
     request: &bcode_agent_profile::PreviewToolApprovalsRequest,
 ) -> Result<bcode_agent_profile::PreviewToolApprovalsResponse, String> {
-    let (config, tools_config) =
-        policy_and_tools_from_effective_toml(request.effective_config_toml.as_deref())
-            .unwrap_or_else(|| (load_config().0, load_tools_config()));
-    tool_approval_preview(&config, &tools_config, request)
+    let policy = Policy::load(request.effective_config_toml.as_deref());
+    let mut preview = tool_approval_preview(&policy.agents, &policy.tools, request)?;
+    if let Some(problem) = policy.problem() {
+        for (tool, category) in CATEGORY_TOOLS {
+            if category == ToolRuleCategory::Read && !problem.covers_reads {
+                continue;
+            }
+            for entry in preview.tools.iter_mut().filter(|entry| entry.tool == tool) {
+                entry.likelihood = bcode_agent_profile::ToolApprovalLikelihood::Asks;
+                entry.reason.clone_from(&problem.text);
+            }
+        }
+    }
+    Ok(preview)
 }
 
 /// The tools `request`'s agent will likely ask about, from its rules: what an approval prompt
@@ -683,7 +872,6 @@ fn tool_approval_likelihood(
     agent: &AgentConfig,
     tool: &str,
 ) -> Option<(bcode_agent_profile::ToolApprovalLikelihood, String)> {
-    use bcode_agent_policy::Action;
     use bcode_agent_profile::ToolApprovalLikelihood::{Asks, MayAsk};
 
     let category = CATEGORY_TOOLS
@@ -747,11 +935,13 @@ fn preview_command_request(
     use bcode_agent_profile::{PreviewCommandSubject, PreviewCommandWord, ToolPolicyOperation};
     use bcode_shell_command_analysis_models::{ShellAnalysisRequest, ShellWord};
 
-    let (declarative, _) = effective_config_layers(Some(&request.effective_config_toml))
+    let declarative = bcode_config::decode_effective_config(&request.effective_config_toml)
+        .ok()
+        .and_then(|_| toml::from_str::<Value>(&request.effective_config_toml).ok())
         .ok_or("invalid declarative configuration")?;
     // Deliberately exclude persisted approvals: this operation is an offline declarative preview.
     let (config, source) = compose_agent_policy(&declarative, None);
-    if !source.diagnostics.is_empty() {
+    if !(source.diagnostics.is_empty() && source.problems.is_empty()) {
         return Err("declarative agent policy could not be loaded without degradation");
     }
     if !config.agent.contains_key(&request.agent_id) {
@@ -853,6 +1043,7 @@ fn unevaluated(problem: &str, never_asks: bool) -> EvaluateToolCallResponse {
         remember_options: Vec::new(),
         never_asks,
         would_ask: false,
+        configuration_problem: None,
     }
 }
 
@@ -860,13 +1051,18 @@ fn policy_profile_identity(
     profile_id: &str,
     effective_config_toml: Option<&str>,
 ) -> Result<bcode_agent_profile::AgentPolicyProfileIdentity, String> {
-    let (config, tools_config) = policy_and_tools_from_effective_toml(effective_config_toml)
-        .unwrap_or_else(|| (load_config().0, load_tools_config()));
-    let mut profile = agent_config(&config, profile_id);
-    apply_tool_selection(&mut profile, &tools_config, &[]);
-    let encoded =
-        serde_json::to_vec(&(bcode_agent_policy::SHELL_POLICY_SEMANTICS_VERSION, &profile))
-            .map_err(|error| error.to_string())?;
+    let policy = Policy::load(effective_config_toml);
+    let mut profile = agent_config(&policy.agents, profile_id);
+    apply_tool_selection(&mut profile, &policy.tools, &[]);
+    let version = bcode_agent_policy::SHELL_POLICY_SEMANTICS_VERSION;
+    let encoded = policy
+        .problem()
+        .map_or_else(
+            || serde_json::to_vec(&(version, &profile)),
+            // Not the policy that the readable part alone would be.
+            |problem| serde_json::to_vec(&(version, &profile, problem.text)),
+        )
+        .map_err(|error| error.to_string())?;
     let digest = Sha256::digest(encoded);
     let mut policy_digest_sha256 = String::with_capacity(64);
     for byte in digest {
@@ -889,10 +1085,13 @@ fn resolve_policy_profile_identity(
 }
 
 fn policy_status() -> PolicyStatusResponse {
-    let (config, source) = load_config();
+    let Policy {
+        agents: config,
+        tools: tools_config,
+        mut source,
+    } = Policy::load(None);
     let mut build = agent_config(&config, BUILD_AGENT);
     let mut plan = agent_config(&config, PLAN_AGENT);
-    let tools_config = load_tools_config();
     apply_tool_selection(&mut build, &tools_config, &[]);
     apply_tool_selection(&mut plan, &tools_config, &[]);
     PolicyStatusResponse {
@@ -906,7 +1105,19 @@ fn policy_status() -> PolicyStatusResponse {
             .filter(|id| bcode_agent_policy::refuses_instead_of_asking(&config.agent, id))
             .cloned()
             .collect(),
-        diagnostics: source.diagnostics,
+        diagnostics: {
+            source
+                .diagnostics
+                .extend(source.problems.iter().map(|problem| {
+                    let asks = if problem.covers_reads {
+                        "every call"
+                    } else {
+                        "everything that changes something"
+                    };
+                    format!("cannot be read, so {asks} asks: {}", problem.text)
+                }));
+            source.diagnostics
+        },
     }
 }
 
@@ -915,44 +1126,8 @@ struct PolicySource {
     label: String,
     using_default: bool,
     diagnostics: Vec<String>,
-}
-
-/// Load the runtime permissions state layer.
-///
-/// The transported effective config carries declarative layers only, so this
-/// highest-priority layer is read here for both the local and client-supplied paths.
-fn load_permissions_state_layer() -> Option<Value> {
-    match bcode_config::load_permissions_state_value() {
-        Ok(state) => state,
-        Err(error) => {
-            eprintln!(
-                "bcode.default-agents: failed to load runtime permissions state ({error}); using declarative config only"
-            );
-            None
-        }
-    }
-}
-
-fn load_config() -> (AgentPermissionConfig, PolicySource) {
-    let declarative = match bcode_config::load_composed_config_value() {
-        Ok(value) => value,
-        Err(error) => {
-            let (base_config, diagnostics) = default_config_with_diagnostics();
-            eprintln!(
-                "bcode.default-agents: failed to load declarative config ({error}); using built-in defaults"
-            );
-            return (
-                base_config,
-                PolicySource {
-                    label: "built-in default agent policy".to_string(),
-                    using_default: true,
-                    diagnostics,
-                },
-            );
-        }
-    };
-
-    compose_agent_policy(&declarative, load_permissions_state_layer().as_ref())
+    /// What of the configuration cannot be read, and why.
+    problems: Vec<Problem>,
 }
 
 /// Compose agent policy from the built-in defaults, a declarative `[agent]` layer, and
@@ -960,8 +1135,10 @@ fn load_config() -> (AgentPermissionConfig, PolicySource) {
 ///
 /// Built-in defaults (including the plugin-owned manifest `build_tools`) sit beneath
 /// declarative config, which sits beneath the runtime permissions state. Layers merge key
-/// by key, so configuring an agent keeps the defaults it does not override. Commands that the
-/// runtime state denies stay denied under every [command policy layer](keep_runtime_denials).
+/// by key, so configuring an agent keeps the defaults it does not override. An entry that
+/// cannot be read is left out alone and becomes one of the [`PolicySource::problems`]. Commands
+/// that the runtime state denies stay denied under every
+/// [command policy layer](keep_runtime_denials).
 fn compose_agent_policy(
     declarative: &Value,
     state: Option<&Value>,
@@ -969,76 +1146,50 @@ fn compose_agent_policy(
     let (base_config, diagnostics) = default_config_with_diagnostics();
     let declarative_empty = agent_table_is_empty(declarative);
     let state_empty = state.is_none_or(agent_table_is_empty);
-
-    if declarative_empty && state_empty {
-        return (
-            base_config,
-            PolicySource {
-                label: "built-in default agent policy".to_string(),
-                using_default: true,
-                diagnostics,
-            },
-        );
+    let mut problems = Vec::new();
+    let mut configured = readable_agents(declarative, CONFIG_FILE, &mut problems);
+    let state = state.map(|state| readable_agents(state, STATE_FILE, &mut problems));
+    if let Some(state) = &state {
+        bcode_config::merge_config_values(&mut configured, state.clone());
     }
-
-    let mut merged = match Value::try_from(base_config.clone()) {
-        Ok(value) => value,
+    let merged = Value::try_from(base_config.clone())
+        .map_err(|error| first_line(&error))
+        .and_then(|mut merged| {
+            bcode_config::merge_config_values(&mut merged, configured);
+            merged.try_into().map_err(|error| first_line(&error))
+        });
+    let (mut config, using_default) = match merged {
+        Ok(config) => (config, declarative_empty && state_empty),
         Err(error) => {
-            eprintln!(
-                "bcode.default-agents: failed to encode built-in agent policy ({error}); using built-in defaults"
-            );
-            return (
-                base_config,
-                PolicySource {
-                    label: "built-in default agent policy".to_string(),
-                    using_default: true,
-                    diagnostics,
-                },
-            );
+            problems.push(Problem {
+                text: format!("the composed agent policy ({error})"),
+                covers_reads: true,
+            });
+            (base_config, true)
         }
     };
-    bcode_config::merge_config_values(&mut merged, agent_only_config_value(declarative));
-    if let Some(state) = state {
-        bcode_config::merge_config_values(&mut merged, agent_only_config_value(state));
-    }
-
-    let mut config: AgentPermissionConfig = match merged.try_into() {
-        Ok(config) => config,
-        Err(error) => {
-            eprintln!(
-                "bcode.default-agents: failed to decode composed agent policy ({error}); using built-in defaults"
-            );
-            return (
-                base_config,
-                PolicySource {
-                    label: "built-in default agent policy".to_string(),
-                    using_default: true,
-                    diagnostics,
-                },
-            );
-        }
-    };
-
-    if let Some(state) = state {
+    if let Some(state) = &state {
         keep_runtime_denials(&mut config, state);
     }
 
-    let label = match (declarative_empty, state_empty) {
+    let label = match (
+        using_default || declarative_empty,
+        using_default || state_empty,
+    ) {
         (false, false) => {
             "built-in default agent policy + bcode.toml [agent] + runtime permissions state"
-                .to_string()
         }
-        (false, true) => "built-in default agent policy + bcode.toml [agent]".to_string(),
-        (true, false) => "built-in default agent policy + runtime permissions state".to_string(),
-        (true, true) => unreachable!("handled above"),
+        (false, true) => "built-in default agent policy + bcode.toml [agent]",
+        (true, false) => "built-in default agent policy + runtime permissions state",
+        (true, true) => "built-in default agent policy",
     };
-
     (
         config,
         PolicySource {
-            label,
-            using_default: false,
+            label: label.to_owned(),
+            using_default,
             diagnostics,
+            problems,
         },
     )
 }
@@ -1059,12 +1210,12 @@ fn keep_runtime_denials(config: &mut AgentPermissionConfig, state: &Value) {
         else {
             continue;
         };
-        let denied = |category: &str, rules: &BTreeMap<String, bcode_agent_policy::Action>| {
+        let denied = |category: &str, rules: &BTreeMap<String, Action>| {
             let runtime = runtime.get(category).and_then(Value::as_table);
             rules
                 .iter()
                 .filter(|(pattern, action)| {
-                    **action == bcode_agent_policy::Action::Deny
+                    **action == Action::Deny
                         && runtime.is_some_and(|runtime| runtime.contains_key(pattern.as_str()))
                 })
                 .map(|(pattern, action)| (pattern.clone(), *action))
@@ -1080,20 +1231,102 @@ fn keep_runtime_denials(config: &mut AgentPermissionConfig, state: &Value) {
     }
 }
 
+/// The `agent` table of `layer` without the entries that cannot be read.
+fn readable_agents(layer: &Value, name: &str, problems: &mut Vec<Problem>) -> Value {
+    let readable = layer
+        .get("agent")
+        .and_then(|agents| readable_part(&mut vec!["agent".to_owned()], agents, name, problems));
+    let readable = Value::Table(
+        readable
+            .map(|agents| ("agent".to_owned(), agents))
+            .into_iter()
+            .collect(),
+    );
+    if let Ok(config) = readable.clone().try_into::<AgentPermissionConfig>() {
+        problems.extend(lost_restrictions(&config, name));
+    }
+    readable
+}
+
+/// The rules that ask or deny but match nothing, because their pattern is not a glob.
+fn lost_restrictions(config: &AgentPermissionConfig, name: &str) -> Vec<Problem> {
+    let mut lost = Vec::new();
+    for (id, agent) in &config.agent {
+        let permission = &agent.permission;
+        for (category, rules) in [
+            ("read", &permission.read),
+            ("write", &permission.write),
+            ("edit", &permission.edit),
+            ("web", &permission.web),
+        ] {
+            for (pattern, action) in rules {
+                let rule = BTreeMap::from([(pattern.clone(), *action)]);
+                if *action != Action::Allow
+                    && bcode_agent_policy::compile_path_rules(&rule).is_empty()
+                {
+                    let keys = ["agent", id, "permission", category, pattern].map(str::to_owned);
+                    lost.push(Problem::of_entry(
+                        &keys,
+                        format!(
+                            "`{}` in {name} (the pattern is not a valid glob)",
+                            keys.join(".")
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    lost
+}
+
+/// `value`, which is configured at `keys`, without the entries that cannot be read, or nothing
+/// when what is left cannot be read either.
+fn readable_part(
+    keys: &mut Vec<String>,
+    value: &Value,
+    name: &str,
+    problems: &mut Vec<Problem>,
+) -> Option<Value> {
+    let Err(error) = parsed_at(keys, value) else {
+        return Some(value.clone());
+    };
+    let known = problems.len();
+    let mut readable = Table::new();
+    for (key, entry) in value.as_table().into_iter().flatten() {
+        keys.push(key.clone());
+        if let Some(entry) = readable_part(keys, entry, name, problems) {
+            readable.insert(key.clone(), entry);
+        }
+        keys.pop();
+    }
+    let readable = Value::Table(readable);
+    if problems.len() > known && parsed_at(keys, &readable).is_ok() {
+        return Some(readable);
+    }
+    // Some of its keys are needed together: the problem is the whole value's.
+    problems.truncate(known);
+    problems.push(Problem::of_entry(
+        keys,
+        format!("`{}` in {name} ({})", keys.join("."), first_line(&error)),
+    ));
+    None
+}
+
+/// Read `value` as what is configured at `keys`.
+fn parsed_at(keys: &[String], value: &Value) -> Result<AgentPermissionConfig, toml::de::Error> {
+    keys.iter()
+        .rev()
+        .fold(value.clone(), |inner, key| {
+            Value::Table(Table::from_iter([(key.clone(), inner)]))
+        })
+        .try_into()
+}
+
 fn agent_table_is_empty(value: &Value) -> bool {
     value
         .get("agent")
         .and_then(Value::as_table)
         .is_none_or(Table::is_empty)
-}
-
-fn agent_only_config_value(value: &Value) -> Value {
-    let Some(agent) = value.get("agent").cloned() else {
-        return Value::Table(Table::new());
-    };
-    let mut root = Table::new();
-    root.insert("agent".to_string(), agent);
-    Value::Table(root)
 }
 
 bcode_plugin_sdk::declared_plugin!(
@@ -1452,9 +1685,9 @@ read = { "**" = "deny" }
         let first = policy_profile_identity("build", None).expect("first identity");
         let repeated = policy_profile_identity("build", None).expect("repeat identity");
         assert_eq!(first, repeated);
-        let (config, _) = load_config();
-        let mut legacy_profile = agent_config(&config, "build");
-        apply_tool_selection(&mut legacy_profile, &load_tools_config(), &[]);
+        let policy = Policy::load(None);
+        let mut legacy_profile = agent_config(&policy.agents, "build");
+        apply_tool_selection(&mut legacy_profile, &policy.tools, &[]);
         let legacy_digest = Sha256::digest(serde_json::to_vec(&legacy_profile).unwrap());
         let mut legacy_hex = String::new();
         for byte in legacy_digest {
@@ -1511,7 +1744,7 @@ read = { "**" = "deny" }
 
     #[test]
     fn plan_denies_unlisted_shell_command_parts() {
-        let (config, _) = load_config();
+        let config = Policy::load(None).agents;
         let agent = agent_config(&config, PLAN_AGENT);
         let request = EvaluateToolCallRequest {
             client_profile: None,
@@ -1599,7 +1832,11 @@ command = { "python3 *" = "allow" }
             std::env::set_var("BCODE_PERMISSIONS_STATE", &state_path);
         }
 
-        let (config, source) = load_config();
+        let Policy {
+            agents: config,
+            source,
+            ..
+        } = Policy::load(None);
         let build = agent_config(&config, BUILD_AGENT);
         let tools = active_tools_for(&build);
 
@@ -2060,8 +2297,11 @@ command = { "python3 *" = "allow" }
 [agent.plan]
 tools = { "filesystem.read" = true }
 "#;
-        let (config, tools_config) = policy_and_tools_from_effective_toml(Some(effective))
-            .expect("effective config decodes");
+        let Policy {
+            agents: config,
+            tools: tools_config,
+            ..
+        } = Policy::load(Some(effective));
         let mut plan = agent_config(&config, PLAN_AGENT);
         apply_tool_selection(&mut plan, &tools_config, &[]);
         let tools = active_tools_for(&plan);
@@ -2246,8 +2486,11 @@ tools = { "filesystem.read" = true }
 [agent.plan]
 tools = { "filesystem.write" = false, "filesystem.edit" = false, "question" = false }
 "#;
-        let (config, tools_config) = policy_and_tools_from_effective_toml(Some(effective))
-            .expect("effective config decodes");
+        let Policy {
+            agents: config,
+            tools: tools_config,
+            ..
+        } = Policy::load(Some(effective));
         let mut plan = agent_config(&config, PLAN_AGENT);
         apply_tool_selection(&mut plan, &tools_config, &[]);
         let tools = active_tools_for(&plan);
@@ -2313,9 +2556,7 @@ read = { "**" = "ask" }
         let root = unique_temp_dir();
         let _state = StateGuard::set(&root.join("missing-permissions.toml"));
 
-        let (config, _) =
-            policy_and_tools_from_effective_toml(Some("[tools]\ndefault = \"agent\"\n"))
-                .expect("effective config decodes");
+        let config = Policy::load(Some("[tools]\ndefault = \"agent\"\n")).agents;
 
         assert_eq!(config, default_config());
     }
@@ -2342,10 +2583,9 @@ accent = "#6b7280"
 tools = { "filesystem.read" = true }
 "##;
 
-        let (from_effective, _) = policy_and_tools_from_effective_toml(Some(effective))
-            .expect("effective config decodes");
+        let from_effective = Policy::load(Some(effective)).agents;
         let declarative = toml::from_str::<Value>(effective).expect("declarative TOML parses");
-        let state = load_permissions_state_layer();
+        let state = bcode_config::load_permissions_state_value().expect("state");
         let (from_composition, _) = compose_agent_policy(&declarative, state.as_ref());
 
         std::fs::remove_dir_all(&root).ok();
@@ -2427,6 +2667,283 @@ command_patterns = { "docker <options>* prune" = "deny" }
         }
         let taken_back = "[agent.build.permission]\ncommand = { \"rm *\" = \"allow\" }\n";
         assert_eq!(decide(taken_back, "rm x"), AgentDecision::Allow);
+    }
+
+    /// The answer about `tool` in `/work` under `effective` and the runtime state `state`.
+    fn answer(
+        effective: Option<&str>,
+        state: &str,
+        tool: &str,
+        operation: ToolPolicyOperation,
+    ) -> EvaluateToolCallResponse {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = unique_temp_dir();
+        std::fs::create_dir_all(&root).expect("directory");
+        let path = root.join("permissions.toml");
+        std::fs::write(&path, state).expect("state");
+        let _state = StateGuard::set(&path);
+        let aliases = match tool {
+            "shell.run" => ["command", "shell"],
+            "filesystem.edit" => ["edit", "edit"],
+            _ => ["read", "read"],
+        };
+        let response = evaluate_tool(&EvaluateToolCallRequest {
+            client_profile: None,
+            claimed: false,
+            session_id: SessionId::new(),
+            agent_id: BUILD_AGENT.to_owned(),
+            tool_name: tool.to_owned(),
+            requires_permission: !only_reads(&operation),
+            operation,
+            aliases: aliases.map(str::to_owned).to_vec(),
+            policy_profile: None,
+            cwd: Some("/work".to_owned()),
+            effective_config_toml: effective.map(|text| Box::new(text.to_owned())),
+        });
+        std::fs::remove_dir_all(root).expect("cleanup");
+        response
+    }
+
+    fn command(source: &str) -> ToolPolicyOperation {
+        ToolPolicyOperation::Command {
+            command: Some(source.to_owned()),
+            analysis: bcode_shell_command_analysis::analyze(
+                &bcode_shell_command_analysis_models::ShellAnalysisRequest::posix(source),
+            )
+            .ok(),
+            analysis_error: None,
+        }
+    }
+
+    fn edit(path: &str) -> ToolPolicyOperation {
+        ToolPolicyOperation::Write {
+            paths: vec![path.to_owned()],
+            category: "edit".to_owned(),
+        }
+    }
+
+    fn read(path: &str) -> ToolPolicyOperation {
+        ToolPolicyOperation::Read {
+            paths: vec![path.to_owned()],
+        }
+    }
+
+    const RULES: &str = r#"
+[agent.build.permission]
+command = { "*" = "allow", "git push*" = "deny" }
+edit = { "**" = "allow", "/work/locked" = "deny" }
+read = { "/work/.env" = "deny" }
+"#;
+
+    #[test]
+    fn an_unreadable_rule_leaves_the_others_and_makes_every_change_ask() {
+        use AgentDecision::{Allow, Ask, Deny};
+        let mistyped = RULES.replace("\"/work/locked\" = \"deny\"", "\"/work/locked\" = \"dney\"");
+        let broken_state = [
+            // A mistyped action, and a pattern that is no glob.
+            "[agent.build.permission]\ncommand = { \"ls\" = \"alow\" }\n",
+            "[agent.build.permission]\nedit = { \"/work/[secret\" = \"deny\" }\n",
+        ];
+        let cases = std::iter::once((mistyped.as_str(), ""))
+            .chain(broken_state.into_iter().map(|state| (RULES, state)));
+        for (effective, state) in cases {
+            let decide = |tool: &str, operation| {
+                let response = answer(Some(effective), state, tool, operation);
+                let problem = response.configuration_problem.expect("the problem");
+                assert!(!problem.contains('\n'), "{problem}");
+                response.decision
+            };
+            assert_eq!(decide("shell.run", command("ls")), Ask, "{state}");
+            assert_eq!(decide("shell.run", command("git push")), Deny, "{state}");
+            assert_eq!(decide("filesystem.edit", edit("/work/a")), Ask, "{state}");
+            assert_eq!(decide("filesystem.edit", edit("/work/locked")), {
+                if state.is_empty() { Ask } else { Deny }
+            });
+            assert_eq!(decide("filesystem.read", read("/work/a")), Allow, "{state}");
+            assert_eq!(
+                decide("filesystem.read", read("/work/.env")),
+                Deny,
+                "{state}"
+            );
+        }
+        // With a configuration that can be read, nothing changes.
+        let response = answer(Some(RULES), "", "shell.run", command("ls"));
+        assert_eq!(response.decision, Allow);
+        assert_eq!(response.configuration_problem, None);
+    }
+
+    #[test]
+    fn an_unreadable_effective_configuration_asks_before_every_change() {
+        let response = answer(Some("broken ="), "", "filesystem.edit", edit("/work/a"));
+        assert_eq!(response.decision, AgentDecision::Ask);
+        let allowed = "[agent.build.permission]\nedit = { \"**\" = \"allow\" }\n";
+        let response = answer(
+            Some("broken ="),
+            allowed,
+            "filesystem.edit",
+            edit("/work/a"),
+        );
+        assert_eq!(response.decision, AgentDecision::Ask);
+        // No answer given beforehand, or remembered, takes the place of a person's.
+        assert!(response.uncertain);
+        assert_eq!(response.remember_options, Vec::new());
+        assert!(response.reason.expect("reason").contains("cannot be read"));
+    }
+
+    #[test]
+    fn an_agent_that_nobody_attends_is_refused_changes_under_an_unreadable_rule() {
+        let effective = RULES.replace(
+            "[agent.build.permission]",
+            "[agent.build.permission]\nrefuse_instead_of_asking = true",
+        );
+        let state = "[agent.build.permission]\nedit = { \"**\" = 1 }\n";
+        let response = answer(Some(&effective), state, "filesystem.edit", edit("/work/a"));
+        assert_eq!(response.decision, AgentDecision::Deny);
+        assert!(response.never_asks && !response.would_ask && !response.uncertain);
+        // A rule that would ask does not leave the question to an approval given beforehand.
+        let asking = effective.replace("\"**\" = \"allow\"", "\"**\" = \"ask\"");
+        for (state, is_broken) in [(state, true), ("", false)] {
+            let response = answer(Some(&asking), state, "filesystem.edit", edit("/work/a"));
+            assert_eq!(response.decision, AgentDecision::Deny);
+            assert!(response.never_asks && !response.uncertain);
+            assert_eq!(response.would_ask, !is_broken);
+            let reason = response.reason.expect("reason");
+            assert_eq!(reason.contains("cannot be read"), is_broken, "{reason}");
+        }
+        let response = answer(Some(&effective), state, "filesystem.read", read("/work/a"));
+        assert_eq!(response.decision, AgentDecision::Allow);
+    }
+
+    #[test]
+    fn a_mistyped_action_in_a_command_layer_leaves_the_other_restrictions() {
+        use AgentDecision::{Allow, Deny};
+        let effective = RULES.replace(
+            "[agent.build.permission]",
+            "[agent.build.permission]\nrefuse_instead_of_asking = true",
+        ) + r#"
+[agent.build.permission.command_policy]
+version = 1
+layers = [{ command = { "cargo *" = "dney" } }]
+"#;
+        let decide = |tool: &str, operation| {
+            let response = answer(Some(&effective), "", tool, operation);
+            let problem = response.configuration_problem.expect("the problem");
+            assert_eq!(problem.matches("in bcode.toml").count(), 1, "{problem}");
+            assert!(problem.contains("`agent.build.permission.command_policy`"));
+            assert!(response.never_asks && !response.would_ask);
+            response.decision
+        };
+        assert_eq!(decide("filesystem.read", read("/work/.env")), Deny);
+        assert_eq!(decide("filesystem.read", read("/work/a")), Allow);
+        assert_eq!(decide("shell.run", command("ls")), Deny);
+        let denied = answer(Some(&effective), "", "shell.run", command("git push"));
+        assert_eq!(denied.decision, Deny);
+        let rule = denied.shell.expect("the rule").matched_rule;
+        assert_eq!(rule, "git push*");
+    }
+
+    #[test]
+    fn reading_asks_when_the_unreadable_entry_could_forbid_it() {
+        use AgentDecision::{Allow, Ask, Deny};
+        let config = |entry: &str| format!("{RULES}{entry}\n");
+        for (effective, state, expected) in [
+            (
+                RULES,
+                "[agent.build.permission]\nread = { \"/work/b\" = \"dney\" }\n",
+                Ask,
+            ),
+            (
+                RULES,
+                "[agent.build.permission]\nread = { \"/work/[b\" = \"deny\" }\n",
+                Ask,
+            ),
+            (
+                RULES,
+                "[agent.build.permission]\nexternal_directory = \"dney\"\n",
+                Ask,
+            ),
+            (
+                RULES,
+                "[agent.build.permission]\ntools = { \"a.b\" = \"dney\" }\n",
+                Ask,
+            ),
+            (RULES, "[agent.build.tools]\nread = \"no\"\n", Ask),
+            (&config("[tools]\ndisabled = 3"), "", Ask),
+            (RULES, "agent = 3\n", Ask),
+            (RULES, "agent.build = 3\n", Ask),
+            (RULES, "agent.build.permission = 3\n", Ask),
+            (RULES, "agent.plan.permission = 3\n", Ask),
+            (
+                RULES,
+                "[agent.build.permission]\nwrite = { \"/work/b\" = \"dney\" }\n",
+                Allow,
+            ),
+            // Of a file that is not TOML nothing is known.
+            (RULES, "not toml", Ask),
+            (RULES, "[agent.build.permission\n", Ask),
+        ] {
+            let decide = |tool: &str, operation| {
+                let response = answer(Some(effective), state, tool, operation);
+                assert!(response.configuration_problem.is_some());
+                response.decision
+            };
+            assert_eq!(
+                decide("filesystem.read", read("/work/a")),
+                expected,
+                "{state}"
+            );
+            assert_eq!(
+                decide("filesystem.read", read("/work/.env")),
+                Deny,
+                "{state}"
+            );
+            assert_eq!(decide("filesystem.edit", edit("/work/a")), Ask, "{state}");
+            // What Bcode saved for the session itself stays readable, unless a rule denies it.
+            let saved = |path: &str| ToolPolicyOperation::ReadSessionArtifact {
+                paths: vec![path.to_owned()],
+            };
+            assert_eq!(decide("artifact.read", saved("/saved/a")), Allow, "{state}");
+            assert_eq!(
+                decide("artifact.read", saved("/work/.env")),
+                Deny,
+                "{state}"
+            );
+        }
+        // The caller's configuration is no TOML, so the denial of `/work/.env` is lost.
+        let response = answer(Some("broken ="), "", "filesystem.read", read("/work/.env"));
+        assert_eq!(response.decision, Ask);
+        // A part that holds no rules is no reason to ask before reading.
+        let other = config("[tui]\ntheme = 3");
+        let response = answer(Some(&other), "", "filesystem.read", read("/work/a"));
+        assert!(response.configuration_problem.is_some());
+        assert_eq!(response.decision, Allow);
+    }
+
+    #[test]
+    fn an_unreadable_entry_leaves_the_other_remembered_denials_under_every_layer() {
+        use AgentDecision::{Ask, Deny};
+        let layered = r#"
+[agent.build.permission]
+command_policy = { version = 1, layers = [{ command = { "*" = "allow" } }] }
+"#;
+        let state = r#"
+[agent.build.permission]
+command = { "rm *" = "deny", "ls" = "alow" }
+command_patterns = { "docker <options>* prune" = "deny" }
+edit = { "/work/locked" = "deny" }
+"#;
+        let decide = |tool: &str, operation| {
+            let response = answer(Some(layered), state, tool, operation);
+            let problem = response.configuration_problem.expect("the problem");
+            assert!(problem.contains("`agent.build.permission.command.ls`"));
+            response.decision
+        };
+        assert_eq!(decide("shell.run", command("rm x")), Deny);
+        assert_eq!(decide("shell.run", command("docker prune")), Deny);
+        assert_eq!(decide("filesystem.edit", edit("/work/locked")), Deny);
+        assert_eq!(decide("shell.run", command("ls")), Ask);
     }
 
     fn unique_temp_dir() -> std::path::PathBuf {

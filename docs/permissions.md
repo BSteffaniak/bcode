@@ -151,7 +151,8 @@ A native agent has permission settings of its own, and does not ask for what the
 rules `deny` holds all the same in Claude Code sessions: Claude Code reports each call to Bcode before
 its own settings apply, and is refused what the agent of the session denies. That includes `plan`,
 whose rules deny edits and every command that they do not list. Rules that say `ask` or `allow` add
-nothing there: what Claude Code's settings allow runs without a question.
+nothing there: what Claude Code's settings allow runs without a question, unless a part of your
+[configuration cannot be read](#when-the-configuration-cannot-be-read).
 
 The rules do not reach tools that Bcode does not know (those of your own MCP servers, and
 `PowerShell`, whose commands Bcode cannot read), files that a prompt pulls in with `@`, commands that
@@ -633,3 +634,19 @@ source 4 that says `deny` also stands in a layer after all others, so no layer l
 layer denies.
 
 A source never removes rules for other patterns that an earlier source set. To undo such a rule, set the same pattern to another action.
+
+### When the configuration cannot be read
+
+A mistyped action, a restriction whose pattern is not a valid glob, or a damaged file never turns your other restrictions off:
+
+* **What can be read stays in force.** Only the entry that cannot be read is left out, in either file. A `command_policy` with a mistake is left out as a whole, because its layers count only together. A file that is not TOML at all is left out as a whole. Rules that deny still deny.
+* **Everything that changes something asks**, even where a rule allows it, because the entry that cannot be read may forbid it. That covers writes, edits, shell commands, web requests and mutating tools.
+* **Reading** follows the rules that can be read. It asks as well when a whole file cannot be read, or when the entry that cannot be read is one of `read`, `external_directory` or `tools`, or a whole `agent`, `agent.<id>` or `permission` entry that could hold them, for any agent. The saved tool output of its own session stays readable for the artifact tools, unless a rule that can be read decides otherwise.
+* **Claude Code** calls that ask for one of these reasons are asked about, whatever Claude Code's own settings allow. What a rule that can be read denies is refused.
+* **Only a person answers.** [Turn pre-approvals](#turn-pre-approvals) do not answer these questions, and the answer cannot be remembered. An [agent that nobody attends](#agents-that-nobody-attends) is refused instead. In [permission bypass](#runtime-session-permission-mode) nothing asks, as always.
+* **The session shows a note** that names the entry and the file. It stays in the session's history, and the model does not see it. A problem that lasts is told once, not at every call; the session may be told again after the daemon restarts, or when the problem comes back. `bcode permission status` lists the problems of the daemon's own configuration.
+* **Pinned policy profiles** do not match such a policy, so work that is pinned to one is denied until the file is corrected.
+
+A key that Bcode does not know, such as a misspelled category, is ignored without a note, because it may belong to another version.
+
+Most commands refuse to start with a `bcode.toml` that cannot be read. The rules above are for a file that breaks while Bcode runs, and for the runtime state file.

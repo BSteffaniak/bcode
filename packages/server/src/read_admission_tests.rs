@@ -272,3 +272,77 @@ async fn read_admission_answers_only_the_authorized_call_and_bounded_absolute_pa
     cancel_state.cancel().await;
     assert_eq!(ask(&cancel_state, path()).await, ServiceOutcome::Cancelled);
 }
+
+/// Rules that exist but give no answer may forbid any call, also one that only reads.
+#[tokio::test]
+async fn a_read_is_allowed_without_an_answer_only_when_there_are_no_rules() {
+    use bcode_agent_profile::AgentDecision::{Allow, Ask, Deny};
+
+    const FAILING_AGENTS: &str = "id='test.agents'\nname='Agents'\nversion='0.0.1'\n[[services]]\ninterface_id='agent-profile/v1'\nname='Agents'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+    let workspace = tempfile::tempdir().expect("workspace");
+    let call = bcode_model::ToolCall {
+        id: "read".to_owned(),
+        name: "filesystem.read".to_owned(),
+        arguments: json!({"path": "a"}),
+    };
+    let facts = bcode_agent_profile::ToolPolicyAuthorizationMetadata {
+        requires_permission: false,
+        aliases: Vec::new(),
+        compatibility_aliases: Vec::new(),
+        capabilities: Vec::new(),
+        permission_category: None,
+        operation: bcode_agent_profile::ToolPolicyOperation::Read {
+            paths: vec!["a".to_owned()],
+        },
+        summary: None,
+    };
+    for (rules, unattended, expected) in [
+        (false, false, Allow),
+        (false, true, Allow),
+        (true, false, Ask),
+        (true, true, Deny),
+    ] {
+        let sessions = bcode_session::SessionManager::default();
+        let session = sessions
+            .create_session(None, workspace.path().to_path_buf())
+            .await
+            .expect("session");
+        let mut state = crate::tests::test_server_state(sessions);
+        state
+            .startup_config
+            .agent
+            .entry("build".to_owned())
+            .or_default()
+            .permission
+            .refuse_instead_of_asking = Some(unattended);
+        if rules {
+            state.plugins = crate::tests::load_test_plugins(
+                &bcode_plugin::PluginSelection {
+                    mode: bcode_plugin::PluginSelectionMode::Explicit,
+                    enabled: std::iter::once("test.agents".to_owned()).collect(),
+                    disabled: std::collections::BTreeSet::new(),
+                },
+                &[crate::tests::shared_test_plugin(FAILING_AGENTS, || {
+                    crate::fixture_plugin::raw_definition(FAILING_AGENTS, |_, _| {
+                        Box::pin(std::future::ready(Err(
+                            bmux_plugin_sdk::author::Error::failed("the rules are gone"),
+                        )))
+                    })
+                })],
+            )
+            .expect("load plugins");
+        }
+        let answer = crate::evaluate_agent_tool_policy_with_metadata(
+            &state, session.id, "build", &call, &facts, None,
+        )
+        .await;
+        assert_eq!(answer.decision, expected, "{rules} {unattended}");
+        assert_eq!(answer.would_ask, expected == Deny);
+        assert_eq!(
+            answer
+                .reason
+                .is_some_and(|reason| reason.contains(crate::POLICY_UNAVAILABLE)),
+            expected == Deny
+        );
+    }
+}

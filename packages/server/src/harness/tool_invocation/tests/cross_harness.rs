@@ -1083,3 +1083,117 @@ async fn a_native_write_meets_the_write_rules_and_the_edit_rules() {
     );
     drop(state);
 }
+
+/// The notes about unreadable permissions in the history of `session`.
+async fn permission_notes(state: &ServerState, session: SessionId) -> usize {
+    let history = state.sessions.session_history(session).await;
+    history
+        .expect("history")
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.kind,
+                bcode_session_models::SessionEventKind::PluginStatusNote { note_id, .. }
+                    if note_id == "permissions-load"
+            )
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn native_calls_ask_while_a_part_of_the_rules_cannot_be_read() {
+    use HarnessNativeVerdictKind::{Ask, Deny, Pass};
+    const TEST: &str = "harness::tool_invocation::tests::cross_harness::native_calls_ask_while_a_part_of_the_rules_cannot_be_read";
+    const MARKER: &str = "BCODE_SERVER_ISOLATED_NATIVE_PERMISSIONS";
+    const STATE: &str = "BCODE_PERMISSIONS_STATE";
+    if std::env::var_os(MARKER).is_none() {
+        // The policy reads the state file that the environment names, so the test runs in a
+        // process of its own.
+        let home = tempfile::tempdir().expect("home");
+        let output = std::process::Command::new(std::env::current_exe().expect("executable"))
+            .args(["--exact", TEST, "--nocapture"])
+            .env(MARKER, "1")
+            .env("HOME", home.path())
+            .env(STATE, home.path().join("permissions.toml"))
+            .output()
+            .expect("isolated test");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let state_file = std::env::var_os(STATE).expect("state file");
+    let (_root, state, session) = approvals_fixture().await;
+    let rules =
+        format!("{BUILD_RULES}write = {{ \"**\" = \"allow\", \"**/secret\" = \"deny\" }}\n");
+    let bash = |command: &str| ("Bash", serde_json::json!({ "command": command }));
+    let calls = [
+        bash("ls"),
+        bash("curl https://x.test"),
+        bash("rm x"),
+        bash("cargo publish"),
+        ("Write", serde_json::json!({ "file_path": "secret" })),
+        ("Read", serde_json::json!({ "file_path": "a" })),
+    ];
+    let decisions = async |rules: &str, remembered: &str| {
+        std::fs::write(&state_file, remembered).expect("state");
+        configure_rules(&state, session, rules).await;
+        judged(&state, session, &calls)
+            .await
+            .into_iter()
+            .map(|(decision, _)| decision)
+            .collect::<Vec<_>>()
+    };
+    let remembered = "[agent.build.permission]\ncommand = { \"cargo *\" = \"deny\" }\n";
+    assert_eq!(
+        decisions(&rules, remembered).await,
+        [Pass, Pass, Deny, Deny, Deny, Pass]
+    );
+    assert_eq!(permission_notes(&state, session).await, 0);
+
+    // The denial of `secret` cannot be read any more, so nothing that changes something passes.
+    let mistyped = rules.replace("**/secret", "**/[secret");
+    assert_eq!(
+        decisions(&mistyped, remembered).await,
+        [Ask, Ask, Deny, Deny, Ask, Pass]
+    );
+    // The approval that Claude Code then asks for is left to the user, without a second note.
+    let input = calls[4].1.to_string();
+    let kind = HarnessInteractionKind::Approval;
+    let page = [native_request(
+        session,
+        "secret",
+        kind,
+        Some("Write"),
+        &input,
+    )];
+    let decided = decide_page(&state, session, CLAUDE_PLUGIN_ID, &page, &[]).await;
+    assert_eq!(decided, []);
+    assert_eq!(permission_notes(&state, session).await, 1);
+
+    // Without the whole file its denials are unknown, also those of reading.
+    let damaged = "[agent.build.permission\ncommand = { \"cargo *\" = \"deny\" }\n";
+    assert_eq!(
+        decisions(&rules, damaged).await,
+        [Ask, Ask, Deny, Ask, Deny, Ask]
+    );
+    // One entry that cannot be read leaves the other remembered denials.
+    let one_mistake = remembered.replace(" }", ", \"make *\" = \"dney\" }");
+    assert_eq!(
+        decisions(&rules, &one_mistake).await,
+        [Ask, Ask, Deny, Deny, Deny, Pass]
+    );
+
+    // An agent that nobody attends is refused, but a read that a readable rule asks about is not
+    // left to the settings of Claude Code either.
+    let unattended =
+        format!("{mistyped}read = {{ \"**\" = \"ask\" }}\nrefuse_instead_of_asking = true\n");
+    assert_eq!(
+        decisions(&unattended, remembered).await,
+        [Deny, Deny, Deny, Deny, Deny, Ask]
+    );
+    drop(state);
+}
