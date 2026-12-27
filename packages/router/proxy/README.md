@@ -28,7 +28,7 @@ brouter-proxy up
 `up` needs Cargo and must be run inside this repository, even when installed. It makes a
 debug build of `brouter` and runs that, not a `brouter` that is installed.
 
-`brouter` needs a model provider: set a provider variable such as `OPENROUTER_API_KEY`,
+`brouter` needs a model provider: set a provider variable such as `ANTHROPIC_API_KEY`,
 or pass a config file with `--config`. See [Build and run](../README.md#build-and-run).
 
 ## CLI
