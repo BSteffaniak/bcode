@@ -27,7 +27,7 @@ struct ArtifactRequest {
 }
 
 impl crate::HyperChadAppState {
-    fn observed_artifact(&self, query: &ArtifactRequest) -> Result<String, &'static str> {
+    async fn observed_artifact(&self, query: &ArtifactRequest) -> Result<String, &'static str> {
         if query.length == 0
             || query.length > RANGE_BYTES
             || query.item_id.len() > 512
@@ -35,7 +35,7 @@ impl crate::HyperChadAppState {
         {
             return Err("invalid_artifact_range");
         }
-        let observations = self.browser_api.try_lock().map_err(|_| "browser_busy")?;
+        let observations = self.browser_turn().await.ok_or("browser_busy")?;
         let snapshot = observations.guarded_snapshot(&ObservationGuard {
             session_id: query.session_id,
             epoch: query.epoch,
@@ -86,7 +86,7 @@ impl crate::HyperChadAppState {
             Ok(value) => value,
             Err(code) => return error(code),
         };
-        let artifact_id = match self.observed_artifact(&query) {
+        let artifact_id = match self.observed_artifact(&query).await {
             Ok(value) => value,
             Err(code) => return error(code),
         };
@@ -127,7 +127,7 @@ impl crate::HyperChadAppState {
         if query.offset != 0 {
             return error("invalid_artifact_range");
         }
-        let artifact_id = match self.observed_artifact(&query) {
+        let artifact_id = match self.observed_artifact(&query).await {
             Ok(value) => value,
             Err(code) => return error(code),
         };
@@ -250,14 +250,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn canonical_artifact_identity_is_still_fenced_by_the_observation() {
+    #[tokio::test]
+    async fn canonical_artifact_identity_is_still_fenced_by_the_observation() {
         let state =
             crate::HyperChadAppState::new(bcode_client::BcodeClient::default_endpoint(), "secret");
         let mut request = query(Some("canonical"), SessionId::new(), 1);
         let session_id = request.session_id;
         // No observation of the session yet: stale, whatever identity the browser names.
-        assert_eq!(state.observed_artifact(&request), Err("stale_observation"));
+        assert_eq!(
+            state.observed_artifact(&request).await,
+            Err("stale_observation")
+        );
         let (epoch, revision) = {
             let mut observations = state.browser_api.try_lock().unwrap();
             let revision = observations
@@ -273,20 +276,23 @@ mod tests {
         // The slim observation holds no items: the canonical identity is resolved by the
         // daemon within the session.
         assert_eq!(
-            state.observed_artifact(&request),
+            state.observed_artifact(&request).await,
             Ok("canonical".to_owned())
         );
         let mut legacy = query(None, epoch, revision);
         legacy.session_id = session_id;
-        assert_eq!(state.observed_artifact(&legacy), Err("stale_artifact"));
+        assert_eq!(
+            state.observed_artifact(&legacy).await,
+            Err("stale_artifact")
+        );
         request.artifact_id = Some(String::new());
         assert_eq!(
-            state.observed_artifact(&request),
+            state.observed_artifact(&request).await,
             Err("invalid_artifact_range")
         );
         request.artifact_id = Some("x".repeat(1025));
         assert_eq!(
-            state.observed_artifact(&request),
+            state.observed_artifact(&request).await,
             Err("invalid_artifact_range")
         );
     }

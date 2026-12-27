@@ -91,7 +91,7 @@ impl HyperChadAppState {
             Ok(value) => value,
             Err(code) => return error(code),
         };
-        let Ok(mut observations) = self.browser_api.try_lock() else {
+        let Some(mut observations) = self.browser_turn().await else {
             return error("browser_busy");
         };
         let guard = ObservationGuard {

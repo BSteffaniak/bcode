@@ -18,6 +18,9 @@ use super::live::LiveFeed;
 const WATCH_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 
 const LEASE: Duration = Duration::from_secs(60);
+/// A mounted tab renews its lease every second. One that was not renewed for this long may be a
+/// session the reader left, and makes room for the one they open.
+const LEFT_AFTER: Duration = Duration::from_secs(3);
 /// Concurrent live long-polls of one session (one per mounted tab of it).
 const MAX_SESSION_LIVE_WAITERS: usize = 4;
 /// Concurrent live long-polls across all sessions.
@@ -85,9 +88,22 @@ impl Drop for Slot<'_> {
     }
 }
 
+/// Where the attachment of a consumer stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Attachment {
+    /// Not attached yet, or no longer.
+    Pending,
+    Ready,
+    /// The daemon does not open the session. The consumer keeps asking.
+    Refused {
+        code: String,
+        message: String,
+    },
+}
+
 struct Consumer {
     deadline: watch::Sender<Instant>,
-    ready: watch::Receiver<bool>,
+    ready: watch::Receiver<Attachment>,
     feed: Arc<LiveFeed>,
     task: JoinHandle<()>,
 }
@@ -123,7 +139,8 @@ impl BrowserConsumers {
     /// Returns the live input feed of the attachment.
     ///
     /// # Errors
-    /// Returns an error on capacity exhaustion or if the owner ends before attachment.
+    /// Returns an error on capacity exhaustion, if the owner ends before attachment, or the reason
+    /// for which the daemon does not open the session.
     /// Callers apply their existing bounded backend request deadline.
     pub async fn renew(
         &self,
@@ -132,8 +149,13 @@ impl BrowserConsumers {
     ) -> Result<Arc<LiveFeed>, ClientError> {
         let (mut ready, feed) = self.admit(client, session, Instant::now(), LEASE)?;
         loop {
-            if *ready.borrow_and_update() {
-                return Ok(feed);
+            let attachment = ready.borrow_and_update().clone();
+            match attachment {
+                Attachment::Ready => return Ok(feed),
+                Attachment::Refused { code, message } => {
+                    return Err(ClientError::Server { code, message });
+                }
+                Attachment::Pending => {}
             }
             ready.changed().await.map_err(|_| {
                 ClientError::Protocol("browser consumer attachment ended".to_owned())
@@ -159,7 +181,7 @@ impl BrowserConsumers {
         session: SessionId,
         now: Instant,
         lease: Duration,
-    ) -> Result<(watch::Receiver<bool>, Arc<LiveFeed>), ClientError> {
+    ) -> Result<(watch::Receiver<Attachment>, Arc<LiveFeed>), ClientError> {
         let mut entries = self
             .entries
             .lock()
@@ -172,12 +194,22 @@ impl BrowserConsumers {
             return Ok((consumer.ready.clone(), Arc::clone(&consumer.feed)));
         }
         if entries.len() >= super::MAX_CACHED_SESSIONS {
+            let left = entries
+                .iter()
+                .map(|(id, consumer)| (*consumer.deadline.borrow(), *id))
+                .min()
+                .filter(|(deadline, _)| *deadline + LEFT_AFTER <= now + lease);
+            if let Some((_, left)) = left {
+                entries.remove(&left);
+            }
+        }
+        if entries.len() >= super::MAX_CACHED_SESSIONS {
             return Err(ClientError::Protocol(
                 "browser consumer capacity reached".to_owned(),
             ));
         }
         let (deadline, expiry) = watch::channel(now + lease);
-        let (status, ready) = watch::channel(false);
+        let (status, ready) = watch::channel(Attachment::Pending);
         let feed = Arc::new(LiveFeed::default());
         let client = client.clone();
         let task = tokio::spawn({
@@ -218,30 +250,28 @@ async fn lease_ended(mut expiry: watch::Receiver<Instant>) {
 async fn drain(
     client: BcodeClient,
     session: SessionId,
-    status: watch::Sender<bool>,
+    status: watch::Sender<Attachment>,
     feed: Arc<LiveFeed>,
 ) {
     loop {
-        status.send_replace(false);
-        if let Ok(mut connection) = client.connect("bcode-browser-consumer").await
-            && let Ok(initial) = crate::attach_hyperchad_projection_window_with_request(
-                &mut connection,
-                session,
-                crate::hyperchad_projection_window_request(),
-            )
-            .await
-        {
-            // Attachment is complete before readiness. History is immediately
-            // discarded; polling remains the sole snapshot publisher. Each attachment
-            // starts a new live feed epoch: inputs missed while detached are a gap.
-            drop(initial);
-            feed.reset();
-            status.send_replace(true);
-            while let Ok(event) = connection.recv_event_without_reconnect().await {
-                feed.observe(session, &event);
+        match attach(&client, session).await {
+            Ok(mut connection) => {
+                // Attachment is complete before readiness. Each attachment starts a new live
+                // feed epoch: inputs missed while detached are a gap.
+                feed.reset();
+                status.send_replace(Attachment::Ready);
+                while let Ok(event) = connection.recv_event_without_reconnect().await {
+                    feed.observe(session, &event);
+                }
+                status.send_replace(Attachment::Pending);
+            }
+            Err(ClientError::Server { code, message }) if super::session_refusal(&code) => {
+                status.send_replace(Attachment::Refused { code, message });
+            }
+            Err(_) => {
+                status.send_replace(Attachment::Pending);
             }
         }
-        status.send_replace(false);
         tokio::time::sleep(WATCH_RECONNECT_DELAY).await;
     }
 }
@@ -285,6 +315,21 @@ pub fn embedded_test_daemon(
         .expect("embedded fixture server must start and shut down cleanly");
     };
     (locations, server)
+}
+
+/// Attach to `session`. Its history is discarded: polling remains the sole snapshot publisher.
+async fn attach(
+    client: &BcodeClient,
+    session: SessionId,
+) -> Result<bcode_client::ClientConnection, ClientError> {
+    let mut connection = client.connect("bcode-browser-consumer").await?;
+    crate::attach_hyperchad_projection_window_with_request(
+        &mut connection,
+        session,
+        crate::hyperchad_projection_window_request(),
+    )
+    .await?;
+    Ok(connection)
 }
 
 #[cfg(test)]
@@ -361,6 +406,29 @@ mod tests {
         }
         assert!(pool.admit(&client, SessionId::new(), now, LEASE).is_err());
         assert!(first.same_channel(&pool.admit(&client, session, now, LEASE).unwrap().0));
+    }
+
+    #[tokio::test]
+    async fn a_session_that_was_left_makes_room_for_the_next_one() {
+        let pool = BrowserConsumers::default();
+        let client = client();
+        let now = Instant::now();
+        let left = SessionId::new();
+        pool.admit(&client, left, now, LEASE).unwrap();
+        let later = now + LEFT_AFTER;
+        for _ in 1..super::super::MAX_CACHED_SESSIONS {
+            pool.admit(&client, SessionId::new(), later, LEASE).unwrap();
+        }
+        let next = SessionId::new();
+        pool.admit(&client, next, later, LEASE).unwrap();
+        let entries = pool.entries.lock().unwrap();
+        assert!(!entries.contains_key(&left) && entries.contains_key(&next));
+        assert_eq!(entries.len(), super::super::MAX_CACHED_SESSIONS);
+        drop(entries);
+        assert!(
+            pool.admit(&client, left, later, LEASE).is_err(),
+            "the others are in use"
+        );
     }
 
     #[tokio::test]
@@ -557,7 +625,7 @@ mod tests {
             .unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
-                assert!(!*ready.borrow_and_update());
+                assert_eq!(*ready.borrow_and_update(), Attachment::Pending);
                 if ready.changed().await.is_err() {
                     break;
                 }

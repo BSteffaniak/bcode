@@ -83,6 +83,8 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CACHED_SESSIONS: usize = 8;
 const BACKEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a request waits for the one of another tab. Tabs share one observation state.
+const TURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
 pub struct BrowserApiState {
     epoch: SessionId,
@@ -384,6 +386,44 @@ fn preparation_error(error: &bcode_client::ClientError) -> &'static str {
     }
 }
 
+/// An error with what to tell the user, which names no secrets or private details.
+fn error_with_message(code: &str, message: &str) -> Content {
+    json_content(&serde_json::json!({"schema_version": 1, "error": code, "message": message}))
+}
+
+/// Whether the daemon answers `code` for a session that it does not open, and would again.
+/// `session_database_locked` is not among them: maintenance holds that lock for a moment.
+fn session_refusal(code: &str) -> bool {
+    matches!(
+        code,
+        "session_not_found"
+            | "session_deleting"
+            | "session_active_elsewhere"
+            | "session_incompatible_active_client"
+            | "session_location_ambiguous"
+            | "session_location_unverifiable"
+            | "session_location_not_primary"
+            | "session_repair_required"
+            | "projection_stale"
+            | "session_degraded_read_only"
+            | "session_migration_required"
+            | "session_format_incompatible"
+            | "session_writer_incompatible"
+            | "session_requires_features"
+            | "session_unavailable"
+    )
+}
+
+/// Why a session does not open. `session_unavailable` may pass, every other code stays until
+/// somebody does something about it.
+fn session_error(reason: &bcode_client::ClientError) -> Content {
+    let code = match reason {
+        bcode_client::ClientError::Server { code, .. } if session_refusal(code) => code,
+        _ => "session_unavailable",
+    };
+    error_with_message(code, &crate::client_error_message(reason))
+}
+
 fn submission_error(error: &bcode_client::ClientError) -> &'static str {
     // Only explicitly pre-admission failures establish rejection. Generic server
     // errors can occur after persistence; treat them like an ambiguous transport.
@@ -401,6 +441,13 @@ fn submission_error(error: &bcode_client::ClientError) -> &'static str {
 }
 
 impl HyperChadAppState {
+    /// The shared observation state, or `None` while other tabs keep it for too long.
+    async fn browser_turn(&self) -> Option<tokio::sync::MutexGuard<'_, BrowserApiState>> {
+        tokio::time::timeout(TURN_TIMEOUT, self.browser_api.lock())
+            .await
+            .ok()
+    }
+
     pub(super) async fn browser_snapshot(&self, request: RouteRequest) -> Content {
         if !self.authorizes(&request) {
             return error("unauthorized");
@@ -426,7 +473,7 @@ impl HyperChadAppState {
             return error("invalid_request");
         }
         // Serialize observations so concurrent attaches cannot publish older results after newer ones.
-        let Ok(mut observations) = self.browser_api.try_lock() else {
+        let Some(mut observations) = self.browser_turn().await else {
             return error("browser_busy");
         };
         let window = observations
@@ -434,13 +481,15 @@ impl HyperChadAppState {
             .get(&session_id)
             .cloned()
             .unwrap_or_else(crate::hyperchad_projection_window_request);
-        let Ok(Ok(mut snapshot)) = tokio::time::timeout(
+        let mut snapshot = match tokio::time::timeout(
             BACKEND_TIMEOUT,
             self.browser_window_snapshot(session_id, window),
         )
         .await
-        else {
-            return error("session_unavailable");
+        {
+            Ok(Ok(snapshot)) => snapshot,
+            Ok(Err(reason)) => return session_error(&reason),
+            Err(_) => return error("session_unavailable"),
         };
         let Ok(Ok(permissions)) = tokio::time::timeout(
             BACKEND_TIMEOUT,
@@ -480,7 +529,7 @@ impl HyperChadAppState {
         {
             return error("invalid_request");
         }
-        let Ok(_operation) = self.browser_api.try_lock() else {
+        let Some(_operation) = self.browser_turn().await else {
             return error("browser_busy");
         };
         if message.managed.is_some() {
@@ -581,9 +630,9 @@ impl HyperChadAppState {
                 execution: Box::default(),
             }
         };
-        // Bound concurrent browser backend work without an unbounded waiter queue.
+        // Bound concurrent browser backend work: a tab waits for others for a limited time.
         // A busy response is pre-admission; clients still retain the exact operation.
-        let Ok(_operation) = self.browser_api.try_lock() else {
+        let Some(_operation) = self.browser_turn().await else {
             return error("browser_busy");
         };
         match tokio::time::timeout(
@@ -826,6 +875,47 @@ mod tests {
             let value: serde_json::Value = serde_json::from_slice(&data).unwrap();
             assert_eq!(value["error"], expected);
         }
+    }
+
+    #[test]
+    fn a_session_that_does_not_open_says_why() {
+        let refused = |code: &str| {
+            published(session_error(&bcode_client::ClientError::Server {
+                code: code.to_owned(),
+                message: "private detail /home/user".to_owned(),
+            }))
+        };
+        let mut messages = std::collections::BTreeSet::new();
+        for code in [
+            "session_not_found",
+            "session_active_elsewhere",
+            "session_repair_required",
+        ] {
+            let value = refused(code);
+            assert_eq!(value["error"], code);
+            let message = value["message"].as_str().unwrap().to_owned();
+            assert!(!message.contains("private detail"), "{message}");
+            messages.insert(message);
+        }
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        for passing in ["daemon_busy", "session_database_locked"] {
+            assert_eq!(refused(passing)["error"], "session_unavailable");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_waits_for_the_one_of_another_tab() {
+        let state = HyperChadAppState::new(bcode_client::BcodeClient::default_endpoint(), "secret");
+        let other = state.browser_api.lock().await;
+        let turn = state.browser_turn();
+        tokio::pin!(turn);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut turn)
+                .await
+                .is_err()
+        );
+        drop(other);
+        assert!(turn.await.is_some());
     }
 
     #[tokio::test]

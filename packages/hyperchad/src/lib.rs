@@ -2297,19 +2297,37 @@ fn client_error_message(error: &ClientError) -> String {
             "The local Bcode service stopped while idle. Try again to start it.".to_owned()
         }
         ClientError::Server { code, .. } => match code.as_str() {
-            "session_not_found" => "This session is no longer available.".to_owned(),
-            "session_active_elsewhere" => {
+            "session_not_found" | "session_deleting" => {
+                "This session is no longer available.".to_owned()
+            }
+            "session_active_elsewhere"
+            | "session_incompatible_active_client"
+            | "session_database_locked" => {
                 "This session is owned by another Bcode daemon or storage writer and cannot perform that action here."
                     .to_owned()
             }
             "session_repair_required" | "projection_stale" => {
                 "This session needs repair before its full history is available.".to_owned()
             }
+            "session_migration_required" => {
+                "This session was written by an older Bcode build and is not upgraded yet. Open it in the terminal to upgrade it."
+                    .to_owned()
+            }
+            "session_degraded_read_only" => {
+                "This session holds events that this Bcode build cannot read. Open it with a newer build."
+                    .to_owned()
+            }
             "session_unavailable" | "session_writer_incompatible" => {
                 "This session is temporarily unavailable.".to_owned()
             }
-            "session_requires_features" => {
-                "This session needs a newer Bcode build to change it.".to_owned()
+            "session_location_ambiguous"
+            | "session_location_unverifiable"
+            | "session_location_not_primary" => {
+                "This session is stored in another state location, or in more than one, and cannot be opened here."
+                    .to_owned()
+            }
+            "session_requires_features" | "session_format_incompatible" => {
+                "This session needs a newer Bcode build.".to_owned()
             }
             "daemon_busy" => "Bcode is busy. Wait a moment, then try again.".to_owned(),
             _ => "The action could not be completed. Try again.".to_owned(),
