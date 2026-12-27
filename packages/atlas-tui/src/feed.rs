@@ -280,8 +280,14 @@ pub async fn run_feed(
                     }
                 };
                 if resync {
-                    let Some((next_connection, next_view)) =
-                        reattach(&client, session_id, window_items, &mut commands, &sink).await
+                    let Some((next_connection, next_view)) = Box::pin(reattach(
+                        &client,
+                        session_id,
+                        window_items,
+                        &mut commands,
+                        &sink,
+                    ))
+                    .await
                     else {
                         return;
                     };
