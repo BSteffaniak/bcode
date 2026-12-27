@@ -61,6 +61,50 @@ fn lines(prefix: Option<&RawString>) -> String {
     }
 }
 
+/// The path of the entry that follows the one at `keys` below the same header, and otherwise the
+/// position of that header. Dotted keys are entries of the nearest table with a header.
+pub(super) fn next_entry(root: &Item, keys: &[&str]) -> Result<Vec<String>, Option<isize>> {
+    for (depth, key) in keys.iter().enumerate().rev() {
+        let parents = &keys[..depth];
+        let parent = parents
+            .iter()
+            .try_fold(root, |item, key| item.get(key))
+            .and_then(Item::as_table)
+            .ok_or(None)?;
+        let next = parent
+            .iter()
+            .skip_while(|(name, _)| name != key)
+            .skip(1)
+            .find_map(|(name, item)| Some((name, first_value(item)?)));
+        if let Some((name, below)) = next {
+            return Ok(parents
+                .iter()
+                .copied()
+                .chain([name])
+                .chain(below)
+                .map(str::to_owned)
+                .collect());
+        }
+        if !parent.is_dotted() {
+            return Err(parent.position());
+        }
+    }
+    Err(None)
+}
+
+/// The keys below `item` to the first value that is written under the same header.
+fn first_value(item: &Item) -> Option<Vec<&str>> {
+    match item {
+        Item::Value(_) => Some(Vec::new()),
+        Item::Table(table) if table.is_dotted() => table.iter().find_map(|(name, item)| {
+            let mut keys = first_value(item)?;
+            keys.insert(0, name);
+            Some(keys)
+        }),
+        _ => None,
+    }
+}
+
 /// Put `comments` above the first table behind the position `after`, or at the end of the file.
 pub(super) fn put_back(document: &mut DocumentMut, comments: &str, after: Option<isize>) {
     let next = next_position(document.as_table(), after);

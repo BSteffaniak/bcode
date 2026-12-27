@@ -252,7 +252,7 @@ impl ConfigDocument {
     }
 
     /// Remove the value or table at `keys` when it is present. Comments above it stay in the file:
-    /// above the next value of the same table, above the next table, or at the end.
+    /// above the next entry below the same header, above the next table, or at the end.
     ///
     /// # Errors
     /// Returns an error when a parent is not a table.
@@ -265,28 +265,27 @@ impl ConfigDocument {
             (Some(key), Some(item)) => comments::above(key, item),
             _ => (String::new(), None),
         };
-        let next = table
-            .iter()
-            .skip_while(|(name, _)| *name != key)
-            .skip(1)
-            .find(|(_, item)| header.is_none() && item.is_value())
-            .map(|(name, _)| name.to_owned());
+        let next = header.map_or_else(
+            || comments::next_entry(self.document.as_item(), keys),
+            |header| Err(Some(header)),
+        );
+        let (key, table) = self.parent(keys)?;
         table.remove(key);
         if above.is_empty() {
             return Ok(());
         }
-        if let Some(mut next) = next.and_then(|next| table.key_mut(&next)) {
-            let prefix = comments::with(&above, next.leaf_decor().prefix());
-            next.leaf_decor_mut().set_prefix(prefix);
-            return Ok(());
-        }
-        let after = header.or_else(|| {
-            keys[..keys.len() - 1]
-                .iter()
-                .try_fold(self.document.as_item(), |item, key| item.get(key))?
-                .as_table()?
-                .position()
-        });
+        let after = match next {
+            Ok(next) => {
+                let next = next.iter().map(String::as_str).collect::<Vec<_>>();
+                let (key, table) = self.parent(&next)?;
+                if let Some(mut key) = table.key_mut(key) {
+                    let prefix = comments::with(&above, key.leaf_decor().prefix());
+                    key.leaf_decor_mut().set_prefix(prefix);
+                }
+                return Ok(());
+            }
+            Err(after) => after,
+        };
         comments::put_back(&mut self.document, &above, after);
         Ok(())
     }
@@ -1221,6 +1220,22 @@ mod tests {
                 "[page]\n[execution]\n# why\ndefault_selection.a = 1\n[model]\n".to_owned(),
                 "[page]\n[execution]\n# why\n[model]\n".to_owned(),
             ),
+            // Dotted keys belong to the nearest header, and the next one is an entry too.
+            (
+                "[page]\n[execution]\n# why\ndefault_selection.a = 1\nother.b.c = 2\n[model]\n"
+                    .to_owned(),
+                "[page]\n[execution]\n# why\nother.b.c = 2\n[model]\n".to_owned(),
+            ),
+            (
+                "# why\nexecution.default_selection = { a = 1 }\nmodel.profile = 'a'\n[page]\n"
+                    .to_owned(),
+                "# why\nmodel.profile = 'a'\n[page]\n".to_owned(),
+            ),
+            (
+                "model.profile = 'a'\n# why\nexecution.default_selection.a = 1\n[page]\n[tui]\n"
+                    .to_owned(),
+                "model.profile = 'a'\n# why\n[page]\n[tui]\n".to_owned(),
+            ),
             (
                 format!("[page]\r\n\r\n# old\r\n{}", TOOL.replace('\n', "\r\n")),
                 "[page]\r\n\r\n# old\r\n".to_owned(),
@@ -1233,6 +1248,17 @@ mod tests {
         ] {
             assert_eq!(removed(&before), after, "from:\n{before}");
         }
+    }
+
+    #[test]
+    fn a_comment_of_a_dotted_key_stays_below_its_header() {
+        let text = "[page]\n[contexts.entries.work]\n# why\nmodel.auth_pool = 'a'\n[tui]\n";
+        let after = edited(text, |document| {
+            document
+                .remove(&["contexts", "entries", "work", "model", "auth_pool"])
+                .unwrap();
+        });
+        assert_eq!(after, "[page]\n[contexts.entries.work]\n# why\n[tui]\n");
     }
 
     #[test]

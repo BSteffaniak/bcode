@@ -268,7 +268,7 @@ impl OnboardingProgram {
     }
 
     /// Offer the model profiles of the configuration, or else every model. The form leads to every
-    /// model too, unless a profile is selected already, which wins over any other choice.
+    /// model too. A selected profile wins over that choice, and then the refusal says where it is.
     fn choose_model(&mut self) -> Result<Lifecycle, TuiError> {
         if let Ok(config) = bcode_config::load_config()
             && !config.model.profiles.is_empty()

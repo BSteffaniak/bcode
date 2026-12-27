@@ -31,8 +31,8 @@ pub struct SetupSettingsForm {
     status: String,
     pending: Option<bcode_config::edit::ConfigEdit>,
     model_profiles: Option<Vec<(String, bcode_config::ResolvedModelSelection)>>,
-    /// Whether the choice of a model that no profile names comes before the profiles.
-    another_model: bool,
+    /// Where among the profiles the choice of a model that no profile names is.
+    another_model: usize,
     selected_profile: usize,
     create_context: bool,
     discovered_models: Option<(Option<String>, String, String, Vec<String>)>,
@@ -55,7 +55,7 @@ impl SetupSettingsForm {
             status: "Next field changes fields. Confirm reviews. Empty value removes the override. Cancel returns to setup.".to_owned(),
             pending: None,
             model_profiles: None,
-            another_model: false,
+            another_model: 0,
             selected_profile: 0,
             create_context: false,
             contexts: None,
@@ -141,7 +141,7 @@ impl SetupSettingsForm {
 
     /// Select a configured profile while retaining an explicit, reviewed edit destination.
     ///
-    /// While the configuration selects none of them, another model can be chosen too.
+    /// Another model can be chosen too. That comes last once the configuration selects a profile.
     pub fn models(path: &std::path::Path, config: &bcode_config::BcodeConfig) -> Self {
         let key = config.active_context.as_ref().map_or_else(
             || "model/profile".to_owned(),
@@ -149,25 +149,34 @@ impl SetupSettingsForm {
         );
         let mut form = Self::new(path, &key);
         form.focused = 0;
-        form.another_model = config.resolved_model_selection().model_profile.is_none();
-        form.model_profiles = Some(
-            config
-                .model
-                .profiles
-                .keys()
-                .filter_map(|name| {
-                    config
-                        .resolved_model_profile(name)
-                        .map(|selection| (name.clone(), selection))
-                })
-                .collect(),
-        );
+        let profiles = config
+            .model
+            .profiles
+            .keys()
+            .filter_map(|name| {
+                config
+                    .resolved_model_profile(name)
+                    .map(|selection| (name.clone(), selection))
+            })
+            .collect::<Vec<_>>();
+        if config.resolved_model_selection().model_profile.is_some() {
+            form.another_model = profiles.len();
+        }
+        form.model_profiles = Some(profiles);
         form.refresh_profile();
         form
     }
 
     const fn chooses_another_model(&self) -> bool {
-        self.another_model && self.selected_profile == 0
+        self.model_profiles.is_some() && self.selected_profile == self.another_model
+    }
+
+    fn chosen_profile(&self) -> Option<&(String, bcode_config::ResolvedModelSelection)> {
+        if self.chooses_another_model() {
+            return None;
+        }
+        let index = self.selected_profile - usize::from(self.selected_profile > self.another_model);
+        self.model_profiles.as_ref()?.get(index)
     }
 
     fn refresh_profile(&mut self) {
@@ -211,26 +220,21 @@ impl SetupSettingsForm {
             }
             return;
         }
-        let Some(profiles) = &self.model_profiles else {
-            return;
-        };
         if self.chooses_another_model() {
             self.inputs[2] = TextInputState::new(TextEditBuffer::from_text("Another model"));
             "Confirm shows all models. Navigation goes to the configured profiles."
                 .clone_into(&mut self.status);
             return;
         }
-        let index = self.selected_profile - usize::from(self.another_model);
-        let Some((name, selection)) = profiles.get(index) else {
-            "No configured model profiles. Cancel returns to setup; use Settings to configure a model.".clone_into(&mut self.status);
+        let Some((name, selection)) = self.chosen_profile() else {
             return;
         };
-        self.inputs[2] = TextInputState::new(TextEditBuffer::from_text(
-            toml::Value::String(name.clone()).to_string(),
-        ));
+        let value = toml::Value::String(name.clone()).to_string();
         self.status = format!(
-            "{} — provider: {}; model: {}; account: {}; pool: {}. Navigation selects; Confirm reviews.",
+            "{} ({} of {}) — provider: {}; model: {}; account: {}; pool: {}. Navigation selects; Confirm reviews.",
             name,
+            self.selected_profile + 1,
+            self.model_profiles.as_ref().map_or(0, Vec::len) + 1,
             selection
                 .provider_plugin_id
                 .as_deref()
@@ -239,6 +243,7 @@ impl SetupSettingsForm {
             selection.auth_profile.as_deref().unwrap_or("default"),
             selection.auth_pool.as_deref().unwrap_or("none"),
         );
+        self.inputs[2] = TextInputState::new(TextEditBuffer::from_text(value));
     }
 
     /// Handle form input without changing terminal lifecycle.
@@ -304,7 +309,7 @@ impl SetupSettingsForm {
                 })
                 .or_else(|| {
                     let profiles = self.model_profiles.as_ref()?;
-                    Some(profiles.len() + usize::from(self.another_model))
+                    Some(profiles.len() + 1)
                 })
                 .or_else(|| {
                     self.discovered_models
@@ -384,11 +389,8 @@ impl SetupSettingsForm {
             self.refresh_profile();
             return;
         }
-        if let Some(profiles) = &self.model_profiles {
-            let index = self
-                .selected_profile
-                .checked_sub(usize::from(self.another_model));
-            let Some((_, selection)) = index.and_then(|index| profiles.get(index)) else {
+        if self.model_profiles.is_some() {
+            let Some((_, selection)) = self.chosen_profile() else {
                 self.refresh_profile();
                 return;
             };
@@ -780,21 +782,31 @@ auth_profile = "local-account"
     }
 
     #[test]
-    fn another_model_is_offered_until_a_profile_is_selected() {
+    fn another_model_comes_first_or_after_a_selected_profile() {
         let profile = "[model.profiles.work]\nprovider_plugin_id = 'example'\nmodel_id = 'a'\n";
-        for (selected, offered) in [("", true), ("[model]\nprofile = 'work'\n", false)] {
+        let press = |form: &mut SetupSettingsForm, key| {
+            form.handle_event(&Event::Key(bmux_keyboard::KeyStroke::simple(key)))
+        };
+        for (selected, steps) in [("", 0), ("[model]\nprofile = 'work'\n", 1)] {
             let config = toml::from_str(&format!("{selected}{profile}")).unwrap();
-            let mut form =
-                SetupSettingsForm::models(std::path::Path::new("/missing/bcode.toml"), &config);
-            assert_eq!(form.inputs[2].buffer().text() == "Another model", offered);
-            let outcome = form.handle_event(&Event::Key(bmux_keyboard::KeyStroke::simple(
-                KeyCode::Enter,
-            )));
-            assert_eq!(
-                matches!(outcome, SettingsFormOutcome::AnotherModel),
-                offered
-            );
-            assert_eq!(form.pending.is_none(), offered);
+            let form =
+                || SetupSettingsForm::models(std::path::Path::new("/missing/bcode.toml"), &config);
+            let mut another = form();
+            for _ in 0..steps {
+                press(&mut another, KeyCode::Down);
+            }
+            assert_eq!(another.inputs[2].buffer().text(), "Another model");
+            let outcome = press(&mut another, KeyCode::Enter);
+            assert!(matches!(outcome, SettingsFormOutcome::AnotherModel));
+            assert!(another.pending.is_none());
+
+            let mut profile = form();
+            for _ in 0..1 - steps {
+                press(&mut profile, KeyCode::Down);
+            }
+            assert_eq!(profile.inputs[2].buffer().text(), "\"work\"");
+            press(&mut profile, KeyCode::Enter);
+            assert!(profile.pending.is_some());
         }
     }
 

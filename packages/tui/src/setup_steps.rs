@@ -839,6 +839,52 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_names_the_project_file_that_wins() {
+        isolated("a_refusal_names_the_project_file_that_wins", || {
+            let project = std::env::current_dir().unwrap().join(".bcode/bcode.toml");
+            std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(".git").unwrap();
+            std::fs::write(
+                &project,
+                "[model]\nprovider_plugin_id = 'example.other'\nmodel_id = 'declared'\n",
+            )
+            .unwrap();
+            std::fs::write(config_path(), "[model.settings]\nregion = 'example-1'\n").unwrap();
+            let refused = |file: &std::path::Path| {
+                let error = save_model(&choice("second", None)).unwrap_err().to_string();
+                let place = format!("Change `[model]` in {}.", file.display());
+                assert!(error.contains(&place), "{error}");
+            };
+            refused(&project);
+            // Settings alone select nothing, wherever they are.
+            std::fs::rename(&project, config_path()).unwrap();
+            std::fs::write(&project, "[model.settings]\nregion = 'example-1'\n").unwrap();
+            refused(&config_path());
+        });
+    }
+
+    #[test]
+    fn a_refusal_names_the_context_that_wins() {
+        isolated("a_refusal_names_the_context_that_wins", || {
+            let context = "[contexts]\nactive = 'work'\n[contexts.entries.work]\nlabel = 'Work'\n";
+            let selected = "[contexts.entries.work.model]\nmodel_id = 'declared'\n\
+                            provider_plugin_id = 'example.other'\n";
+            let global = "[model]\nmodel_id = 'global'\n";
+            let place = format!(
+                "Change `[contexts.entries.work.model]` in {}.",
+                config_path().display()
+            );
+            std::fs::write(config_path(), format!("{global}{context}{selected}")).unwrap();
+            let error = save_model(&choice("second", None)).unwrap_err().to_string();
+            assert!(error.contains(&place), "{error}");
+            // Without a selection the context is still the place for one.
+            std::fs::write(config_path(), context).unwrap();
+            let effect = SelectionOrigin::Configuration.effect("nothing");
+            assert!(effect.contains(&place), "{effect}");
+        });
+    }
+
+    #[test]
     fn a_refusal_names_the_startup_preference_that_wins() {
         isolated("a_refusal_names_the_startup_preference_that_wins", || {
             bcode_config::preferences::update(|preferences| {

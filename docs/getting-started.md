@@ -82,7 +82,7 @@ The setup remains available through `bcode --onboard` or `bcode onboard`. Each o
 | Step | What it does |
 | --- | --- |
 | Account | Signs in with a provider, or stores an API key in the authentication backend. |
-| Model | Chooses from the models that this machine can use, and remembers the choice for later starts. With `[model.profiles]` in the configuration it offers those too, and only those once the configuration selects one. |
+| Model | Chooses from the models that this machine can use, and remembers the choice for later starts. With `[model.profiles]` in the configuration it offers those too. A profile that the configuration selects wins over another model until you change it there. |
 | Permissions | Sets the permission mode of the conversation that the setup starts. Without a choice it is the mode of the launch, for example of `bcode --yolo`. |
 | Theme | Saves the theme for every start. |
 | Import sessions | Searches for sessions of other agents and imports the ones you select. |

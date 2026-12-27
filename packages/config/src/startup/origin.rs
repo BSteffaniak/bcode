@@ -135,32 +135,27 @@ impl SelectionOrigin {
 
 /// The table and the file of this process's configuration that select the model.
 fn deciding_table() -> (String, PathBuf) {
-    let fallback = || ("model".to_owned(), crate::writable_config_path());
-    let Ok((config, launch)) = crate::recovery::load_current_config_with_recovery_context() else {
-        return fallback();
-    };
-    let mut tables = vec![vec!["execution", "default_selection"]];
-    if let Some(context) = &config.active_context {
-        tables.push(vec!["contexts", "entries", context, "model"]);
-    }
-    tables.push(vec!["model"]);
-    let selects = |table: &toml::Value| {
-        [
-            "profile",
-            "provider_plugin_id",
-            "model_id",
-            "auth_profile",
-            "auth_pool",
-            "external_auth_binding",
-            "settings",
-            "route",
-        ]
-        .iter()
-        .any(|key| table.get(key).is_some())
-    };
-    // The last file wins.
-    let files = launch
-        .config_files
+    let loaded = crate::recovery::load_current_config_with_recovery_context().ok();
+    let (context, sources) = loaded.map_or_default(|(config, launch)| {
+        (
+            config.active_context,
+            launch.recovery_sources.unwrap_or_default(),
+        )
+    });
+    // The last file wins, and an exclusive file is the only one.
+    let paths = sources.exclusive_config_path.map_or_else(
+        || {
+            sources
+                .base_config_path
+                .into_iter()
+                .chain(sources.discovered_paths)
+                .chain(sources.env_config_path)
+                .chain(sources.cli_config_path)
+                .collect::<Vec<_>>()
+        },
+        |exclusive| vec![exclusive],
+    );
+    let files = paths
         .into_iter()
         .rev()
         .filter_map(|path| {
@@ -168,17 +163,41 @@ fn deciding_table() -> (String, PathBuf) {
             Some((toml::from_str::<toml::Value>(&text).ok()?, path))
         })
         .collect::<Vec<_>>();
-    tables
-        .iter()
-        .find_map(|keys| {
+    let model = context.as_deref().map_or_else(
+        || vec!["model"],
+        |context| vec!["contexts", "entries", context, "model"],
+    );
+    let tables = [
+        vec!["execution", "default_selection"],
+        model.clone(),
+        vec!["model"],
+    ];
+    let search = |selecting: &[&str]| {
+        tables.iter().find_map(|table| {
             files.iter().find_map(|(root, path)| {
-                keys.iter()
-                    .try_fold(root, |value, key| value.get(key))
-                    .is_some_and(selects)
-                    .then(|| (keys.join("."), path.clone()))
+                let found = table.iter().try_fold(root, |value, key| value.get(key))?;
+                selecting
+                    .iter()
+                    .any(|key| found.get(key).is_some())
+                    .then(|| (table, path.clone()))
             })
         })
-        .unwrap_or_else(fallback)
+    };
+    let (table, path) = search(&["profile", "provider_plugin_id", "model_id", "route"])
+        .or_else(|| {
+            search(&[
+                "auth_profile",
+                "auth_pool",
+                "external_auth_binding",
+                "settings",
+            ])
+        })
+        .unwrap_or_else(|| (&model, crate::writable_config_path()));
+    let table = table
+        .iter()
+        .map(|key| toml_edit::Key::new(*key).display_repr().into_owned())
+        .collect::<Vec<_>>();
+    (table.join("."), path)
 }
 
 /// Tell where the selection in effect comes from, for the setup screen and `bcode auth status`.
