@@ -78,8 +78,9 @@ should carry the Content Security Policy `frame-src 'none'`, as `browser/index.h
   Linux and Windows).
 * The address names the session after `#session=`, so reload, back, forward, bookmarks and further
   tabs work. Leaving a session only stops showing it: its work goes on. A message that was just
-  sent gets up to five seconds to arrive before the next view opens. A draft and an unresolved
-  submission stay in the memory of the tab until it is reloaded or closed.
+  sent gets up to five seconds to arrive before the next view opens, which says
+  when it was refused, failed or is still on its way. A draft and an unresolved submission stay in
+  the memory of the tab until it is reloaded or closed.
 * While other sessions keep the backend busy, opening one is tried five times, which can take about
   20 seconds.
 * A session that cannot be opened says why: it was deleted, another Bcode daemon has it, or it needs

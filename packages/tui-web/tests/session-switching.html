@@ -153,6 +153,22 @@ try {
     await wait(listed, `list after: ${title}`);
   }
   evidence.push('refused sessions');
+
+  // A message that is refused after its session was left is told in the next view, and only there.
+  view().location.hash = `#session=${created}`;
+  await wait(connected(created), 'session of the refused message');
+  const composer = await wait(() => find('[data-bmux-input]'), 'composer of the refused message');
+  composer.focus();
+  composer.value = '/native steer turn go on';
+  composer.dispatchEvent(new (view().InputEvent)('input', { inputType: 'insertText', data: composer.value, bubbles: true }));
+  composer.dispatchEvent(new (view().KeyboardEvent)('keydown', { key: 'Enter', code: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
+  find('#show-sessions').click();
+  await wait(listed, 'list after the refused message');
+  assert(shown('#left-message') && /^A message in .+ not /.test(find('#left-message').textContent), 'the refused message is not told');
+  row('browser-e2e').click();
+  await wait(connected(session), 'session after the refused message');
+  assert(find('#left-message').textContent === '', 'the refused message is told again');
+  evidence.push('refused message told');
   output.textContent = JSON.stringify({ passed: true, evidence, created });
 } catch (error) {
   output.textContent = JSON.stringify({ passed: false, error: error?.stack ?? String(error), evidence });

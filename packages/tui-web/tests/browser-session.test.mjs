@@ -871,21 +871,21 @@ test('a message that was just sent settles before the session is left', async ()
   const f = await fixture({ enterSubmits: true, fetch: (...request) => backend.fetch(...request) });
   const host = await f.mounting;
   const enter = { type: 'key', key: 'Enter', code: 'Enter' };
-  await host.settle(60000);
+  assert.equal(await host.settle(60000), 'sent', 'there is no message');
   for (const text of ['first', 'second']) {
     f.callbacks.onInput({ type: 'text', text });
     f.callbacks.onInput(enter);
   }
   f.callbacks.onInput({ type: 'text', text: 'draft' });
   let left = false;
-  const leaving = host.settle(60000).then(() => { left = true; });
+  const leaving = host.settle(60000).then(outcome => { left = true; return outcome; });
   await settle();
   assert.equal(left, false);
   backend.submissions[0].answer();
   await settle(60);
   assert.equal(left, false, 'the second message is on its way');
   backend.submissions[1].answer();
-  await leaving;
+  assert.equal(await leaving, 'sent');
   await host.dispose();
   assert.deepEqual(backend.submissions.map(({ body }) => body.text), ['first', 'second']);
   const kept = JSON.parse(f.recoveryState.value);
@@ -899,10 +899,26 @@ test('a message that does not settle in time is kept for its retry', async () =>
   const host = await f.mounting;
   f.callbacks.onInput({ type: 'text', text: 'slow' });
   f.callbacks.onInput({ type: 'key', key: 'Enter', code: 'Enter' });
-  await host.settle(20);
+  assert.equal(await host.settle(20), 'unresolved');
   await host.dispose();
   assert.equal(backend.submissions.length, 1);
   assert.equal(JSON.parse(JSON.parse(f.recoveryState.value).submission).pending.text, 'slow');
+});
+
+test('leaving a session tells what became of its message, and of an earlier one nothing', async () => {
+  for (const [answer, expected] of [
+    [() => { throw new Error('offline'); }, 'unresolved'],
+    [() => jsonResponse({ outcome: { type: 'too_long' } }), 'returned'],
+  ]) {
+    const f = await fixture({ enterSubmits: true, intents: [], capabilities: { managedPreparation: true },
+      fetch: async (_url, options) => options.body ? answer() : jsonResponse({ epoch: 'first' }) });
+    const host = await f.mounting;
+    f.callbacks.onInput({ type: 'text', text: 'message' });
+    f.callbacks.onInput({ type: 'key', key: 'Enter', code: 'Enter' });
+    assert.equal(await host.settle(60000), expected);
+    assert.equal(await host.settle(60000), 'sent', 'told already');
+    await host.dispose();
+  }
 });
 
 test('opening a session waits a few times for a busy backend, and for nothing else', async () => {

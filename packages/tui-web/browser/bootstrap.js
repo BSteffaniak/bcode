@@ -39,6 +39,8 @@ element('try-again').addEventListener('click', () => { void route(); });
 // How long a message on its way may hold up the next view.
 const SETTLE_MS = 5000;
 let host, mounting, lifetime, list;
+// The session of `host`.
+let shownSession;
 // The session that is being left, and the end of that.
 let departing, departed = Promise.resolve();
 let generation = 0;
@@ -123,7 +125,7 @@ async function stop(settleMs = SETTLE_MS) {
   commitSemanticRegions(semantics, []);
   if (previous) {
     departing = previous;
-    departed = leave(previous, settleMs).catch(() => { /* what failed is gone all the same */ }).finally(() => {
+    departed = leave(previous, settleMs, shownSession).catch(() => { /* what failed is gone all the same */ }).finally(() => {
       ending?.abort();
       if (departing === previous) departing = undefined;
     });
@@ -131,12 +133,19 @@ async function stop(settleMs = SETTLE_MS) {
   // Another change of the view meanwhile waits for the same end.
   await departed;
 }
-async function leave(session, settleMs) {
+// What the reader has to know of a message in the session that they left.
+function tellLeft(sessionId, outcome) {
+  const title = titles.get(sessionId);
+  const where = title ? `“${title}”` : 'the session that you left';
+  if (outcome === 'returned') element('left-message').textContent = `A message in ${where} was not sent. Open that session to change it.`;
+  else if (outcome === 'unresolved') element('left-message').textContent = `A message in ${where} may not have been sent. Open that session to retry it.`;
+}
+async function leave(session, settleMs, sessionId) {
   // The next view has the address already, so nothing more is typed into this one.
   const surface = element('surface');
   surface.inert = true;
   const slow = setTimeout(() => { status.textContent = 'Sending your message…'; }, 300);
-  try { if (settleMs > 0) await session.settle(settleMs); }
+  try { if (settleMs > 0) tellLeft(sessionId, await session.settle(settleMs)); }
   finally {
     clearTimeout(slow);
     try { await session.dispose(); }
@@ -218,6 +227,7 @@ async function startSession(sessionId) {
     if (current !== generation || controller.signal.aborted) await next.dispose();
     else {
       host = next;
+      shownSession = sessionId;
       status.textContent = 'Browser BMUX session connected';
       setControls(lastState);
       if (lastState.unresolvedSubmission) status.textContent = 'Unresolved submission retained. Review before exact retry.';
@@ -231,7 +241,11 @@ async function startSession(sessionId) {
     else notice('Session unavailable', 'The session view could not be started. A draft of this page is kept.');
   }
 }
-window.addEventListener('hashchange', () => { void route(); });
+window.addEventListener('hashchange', () => {
+  // It was there for the view before. The session that is left now may bring one of its own.
+  element('left-message').textContent = '';
+  void route();
+});
 window.addEventListener('pagehide', () => {
   void stop(0).catch(() => {});
   void departing?.dispose().catch(() => {});

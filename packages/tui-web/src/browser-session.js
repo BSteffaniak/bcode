@@ -397,6 +397,8 @@ export async function mountBrowserSession({
   let submitting = null;
   // Whether a further message waits for it.
   let submissionWaits = false;
+  // What became of the last delivery: `sent`, `returned` to the composer, or `unresolved`.
+  let delivered = 'sent';
   function publishState() {
     if (disposed) return;
     try {
@@ -911,6 +913,7 @@ export async function mountBrowserSession({
   // Lets the input made so far apply, and what it sends arrive or fail. An open dialog, which
   // holds the input for its answer, is not waited for.
   async function settleSubmission() {
+    delivered = 'sent';
     while (!disposed && (inputQueued || submitting || submissionWaits)) {
       await submitting;
       await step(() => {});
@@ -1253,10 +1256,11 @@ export async function mountBrowserSession({
         throw error;
       }
     });
-    submitting = delivery.catch(() => false).then(async returned => {
+    submitting = delivery.then(returned => returned ? 'returned' : 'sent', () => 'unresolved').then(async outcome => {
       submitting = null;
+      delivered = outcome;
       await step(() => present()).catch(report);
-      return returned;
+      return outcome === 'returned';
     });
     return delivery.then(refresh);
   }
@@ -1475,8 +1479,15 @@ export async function mountBrowserSession({
       if (!disposed) await refresh();
     }),
     control: actionJson => start(() => control(actionJson)),
-    /** Wait at most `ms` for the input made so far and the message it sends. Never rejects. */
-    settle: ms => Promise.race([settleSubmission().catch(() => {}), pause(ms)]),
+    /**
+     * Wait at most `ms` for the input made so far and the message it sends. Never rejects. Resolves
+     * to `returned` when that message was refused and is a draft again, to `unresolved` when it
+     * failed or is still on its way, and to `sent` otherwise, also when there was none.
+     */
+    settle: async ms => {
+      await Promise.race([settleSubmission().catch(() => {}), pause(ms)]);
+      return submitting || submissionWaits ? 'unresolved' : delivered;
+    },
     dispose,
   };
 }
