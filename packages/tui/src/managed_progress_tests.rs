@@ -708,6 +708,41 @@ fn the_next_message_carries_denials_the_native_agent_was_not_told() {
     drop(chat);
 }
 
+#[test]
+fn a_stop_that_only_ended_a_wait_is_not_told_as_a_stop() {
+    let mut session = Session {
+        id: SessionId::new(),
+        sequence: 0,
+    };
+    let mut chat = managed_chat(&mut session);
+    let client = bcode_client::BcodeClient::default_endpoint();
+    let passive = client
+        .clone()
+        .with_daemon_availability(bcode_client::DaemonAvailability::RequireRunning);
+    let mut loop_state = crate::chat_loop::ChatLoopState::new(&client, &passive, false);
+    let here = std::path::PathBuf::from(".");
+    let mut settings = crate::chat_loop::TuiRuntimeSettings::bootstrap(here.clone(), &[]);
+    let mut draft = crate::chat_loop::DraftAutosave::new(here, String::new());
+    for (asked, words) in [(false, "Waits no longer"), (true, "Stop requested")] {
+        crate::chat_loop::apply_effect_result_with_frontend(
+            &mut settings,
+            &mut chat,
+            &mut draft,
+            &mut loop_state,
+            crate::effects::TuiEffectResult::CancelTurn {
+                session_id: session.id,
+                result: Ok(asked),
+            },
+            None,
+        );
+        assert!(
+            chat.app.status().starts_with(words),
+            "{}",
+            chat.app.status()
+        );
+    }
+}
+
 /// Esc Esc on a stuck native turn: the second press arrives after the queued follow-up has
 /// started, and must still name the stuck turn, so the native backend ignores it instead of
 /// stopping the follow-up. A later, separate press targets whatever runs then.

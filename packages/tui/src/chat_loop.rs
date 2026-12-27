@@ -4931,7 +4931,10 @@ pub fn apply_effect_result_with_frontend(
         TuiEffectResult::CancelTurn { session_id, result } => {
             if chat.app.managed_execution_session() == Some(session_id) {
                 match result {
-                    Ok(_) => chat.app.set_status(
+                    Ok(false) => {
+                        (chat.app).set_status(crate::effects::WAITS_NO_LONGER.into());
+                    }
+                    Ok(true) => chat.app.set_status(
                         "Stop requested; this does not confirm the agent stopped".into(),
                     ),
                     Err(error) => {

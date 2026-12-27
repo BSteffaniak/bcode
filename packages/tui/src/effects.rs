@@ -790,6 +790,51 @@ async fn request_native_interrupt(
     interrupt_acknowledged(&response.kind)
 }
 
+/// What to say when a stop only ended the wait for a usage limit.
+pub const WAITS_NO_LONGER: &str = "Waits no longer for the usage limit; send a message to go on";
+
+/// Stop what the native agent does, and end its wait for a usage limit. Whether a turn was asked to
+/// stop, and not only the wait ended.
+async fn stop_native(
+    commands: &bcode_client::ManagedSessionCommandHandle,
+    generation: Option<u64>,
+    expected_submission_id: Option<String>,
+) -> Result<bool, ClientError> {
+    // Looked up first, since the wait does not show afterwards.
+    let query = bcode_session_models::SessionActivityQuery {
+        scope: bcode_session_models::SessionActivityScope::Own,
+        after: None,
+        limit: 1,
+    };
+    let page = commands
+        .host_client()
+        .session_activity(commands.session_id(), query)
+        .await;
+    let states = page.map_or_default(|page| page.own.states);
+    let cancel = bcode_plugin_sdk::managed_session::ManagedLimitAction::Cancel;
+    // Not knowing of a wait must not keep a running agent from being stopped.
+    let ended = commands.end_limit_wait(cancel).await.unwrap_or(false);
+    if ended && !runs_beside_wait(&states) {
+        return Ok(false);
+    }
+    request_native_interrupt(commands, generation, expected_submission_id)
+        .await
+        .map(|()| true)
+}
+
+/// Whether a turn runs in a session of these `states` whose wait for a limit, or whose queued message
+/// to go on, was ended. While it waits, the limit has ended its turn, and only other work goes on.
+fn runs_beside_wait(states: &[bcode_session_models::SessionActivityState]) -> bool {
+    use bcode_session_models::SessionActivityState as State;
+    !states.contains(&State::LimitWait)
+        && (states.iter()).any(|state| {
+            matches!(
+                state,
+                State::Running | State::PermissionWait | State::InputWait
+            )
+        })
+}
+
 fn interrupt_acknowledged(
     kind: &bcode_harness_models::HarnessServiceResponseKind,
 ) -> Result<(), ClientError> {
@@ -837,11 +882,9 @@ async fn managed_slash_command(
             }
             ["/auth", ..] => return Err(ClientError::Protocol("Managed /auth is bound to the attached configured instance. Only /auth status is currently available; provider/account selectors and credential input are not accepted in chat".into())),
             ["/native", "interrupt"] | ["/stop"] => {
-                let cancel = bcode_plugin_sdk::managed_session::ManagedLimitAction::Cancel;
-                if commands.end_limit_wait(cancel).await? {
-                    return Ok(SlashCommandOutcome::Handled("Waits no longer for the usage limit; send a message to go on".into()));
+                if !stop_native(commands, generation, None).await? {
+                    return Ok(SlashCommandOutcome::Handled(WAITS_NO_LONGER.into()));
                 }
-                request_native_interrupt(commands, generation, None).await?;
                 return Ok(SlashCommandOutcome::Handled("Stop requested; this does not confirm the agent stopped".into()));
             }
             ["/native", "respond", supplied_generation, request_id, response_id, rest @ ..] => {
@@ -1007,6 +1050,21 @@ mod managed_model_filter_tests {
             })
             .is_ok()
         );
+    }
+
+    #[test]
+    fn a_stop_that_ends_a_wait_also_stops_a_turn_that_runs_beside_it() {
+        use bcode_session_models::SessionActivityState as State;
+        // A message to go on was queued behind it.
+        assert!(super::runs_beside_wait(&[State::Running, State::Queued]));
+        assert!(super::runs_beside_wait(&[State::PermissionWait]));
+        assert!(!super::runs_beside_wait(&[State::Queued]));
+        assert!(!super::runs_beside_wait(&[State::LimitWait]));
+        // Background work outlasts the turn that the limit ended.
+        assert!(!super::runs_beside_wait(&[
+            State::Running,
+            State::LimitWait
+        ]));
     }
 
     #[test]
@@ -3671,17 +3729,7 @@ impl TuiEffect {
                 session_id: owner,
                 expected_submission_id,
             } if owner == session_id => {
-                let cancel = bcode_plugin_sdk::managed_session::ManagedLimitAction::Cancel;
-                let result = match commands.end_limit_wait(cancel).await {
-                    // Nothing runs that could be stopped.
-                    Ok(true) => Ok(false),
-                    // Not knowing of a wait must not keep a running agent from being stopped.
-                    Ok(false) | Err(_) => {
-                        request_native_interrupt(&commands, generation, expected_submission_id)
-                            .await
-                            .map(|()| true)
-                    }
-                };
+                let result = stop_native(&commands, generation, expected_submission_id).await;
                 TuiEffectResult::CancelTurn { session_id, result }
             }
             Self::ExecuteSlashCommand {

@@ -736,6 +736,10 @@ pub async fn cancel(session_id: SessionId, clear_queue: bool) -> Result<bool, Cl
         .interrupt(generation, uuid::Uuid::new_v4().to_string())
         .await?;
     match response.kind {
+        // The wait ended, and nothing runs beside it.
+        HarnessServiceResponseKind::Failure {
+            response: HarnessFailure::Conflict,
+        } if waited => Ok(true),
         HarnessServiceResponseKind::Failure { response } => {
             let advice = format!("`bcode tui {session_id}` shows what it does");
             Err(not_taken(match response {
