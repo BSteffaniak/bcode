@@ -305,8 +305,11 @@ impl FeedbackStore {
         })
     }
 
-    /// Whether reports wait for `request`'s generation of a batch: `None` when none does, or
-    /// when they wait for another generation.
+    /// Whether `request`'s generation of a batch is still awaited.
+    ///
+    /// It is while reports wait for it, and until its admitted turn is recorded as ended, even
+    /// when every report is decided. `None` otherwise, as when the reports wait for another
+    /// generation.
     ///
     /// # Errors
     /// A database error.
