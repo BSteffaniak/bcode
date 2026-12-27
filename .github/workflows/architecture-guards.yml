@@ -21,6 +21,26 @@ jobs:
       - name: Test cross-process session lease locking
         run: cargo test --package bcode_session lease::tests --no-default-features
 
+  # The Windows workflow builds everything natively, which takes hours. This only compiles, on Linux,
+  # what BMUX embeds, so that code for Unix alone shows early.
+  windows-compile:
+    name: Compile for Windows what BMUX embeds
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Install the compiler for the C code of dependencies
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+      - run: scripts/check-windows-compile.sh
+
   artifact-identity:
     runs-on: ubuntu-latest
     permissions:
