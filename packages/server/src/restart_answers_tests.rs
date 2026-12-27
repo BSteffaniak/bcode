@@ -169,6 +169,11 @@ impl Interrupted {
 
     /// Send a message whose turn runs until the returned file is removed.
     async fn run_until_released(&self, id: &str) -> (String, std::path::PathBuf) {
+        self.run_in(self.session, id).await
+    }
+
+    /// As [`Self::run_until_released`], in `session`.
+    async fn run_in(&self, session: SessionId, id: &str) -> (String, std::path::PathBuf) {
         let hold = self.directory.path().join(format!("hold-{id}"));
         std::fs::write(&hold, "").unwrap();
         let mut selection = SessionModelSelection {
@@ -184,21 +189,18 @@ impl Interrupted {
             .session_model_selections
             .lock()
             .await
-            .insert(self.session, selection);
-        let turn = submit(&self.state, self.session, id).await;
+            .insert(session, selection);
+        let turn = submit(&self.state, session, id).await;
         // Its model has settings only this daemon knows, so it runs from its own dispatch.
         let ownership = self
             .state
             .sessions
-            .acquire_session_ownership(
-                self.session,
-                bcode_session::SessionOwnershipKind::QueuedCommand,
-            )
+            .acquire_session_ownership(session, bcode_session::SessionOwnershipKind::QueuedCommand)
             .await
             .unwrap();
         crate::enqueue_followup_command(
             &self.state,
-            self.session,
+            session,
             crate::FollowupCommand::ExecuteSubmission {
                 submission_id: bcode_session_models::SubmissionId(id.into()),
                 runtime_context: None,
@@ -210,7 +212,7 @@ impl Interrupted {
         tokio::time::timeout(Duration::from_secs(20), async {
             while self
                 .state
-                .session_current_turn(self.session)
+                .session_current_turn(session)
                 .await
                 .is_none_or(|current| current.turn_id != turn)
             {
@@ -621,6 +623,65 @@ async fn cancelling_a_skill_turn_that_waits_for_permission_ends_it() {
     let later = submit(&interrupted.state, interrupted.session, "later").await;
     interrupted.recover().await;
     interrupted.ends(&later, ModelTurnOutcome::Completed).await;
+    interrupted.finish();
+}
+
+/// The turn is outside the queue and no actor runs it, so its cancellation has to reach the children.
+#[tokio::test]
+async fn cancelling_a_skill_turn_that_waits_ends_the_children_tied_to_it() {
+    let interrupted = Interrupted::of_skill(1).await;
+    interrupted.ask(0).await;
+    interrupted.recover().await;
+    let mut children = Vec::new();
+    for (name, ends_with) in [("tied", Some(interrupted.turn.clone())), ("free", None)] {
+        let child = SessionId::new();
+        let directory = interrupted.directory.path().to_owned();
+        let delegation =
+            crate::turn_rounds_tests::delegated(interrupted.session, child, directory, ends_with);
+        interrupted
+            .state
+            .sessions
+            .create_spawning_session(delegation)
+            .await
+            .unwrap();
+        let (turn, _hold) = interrupted.run_in(child, name).await;
+        children.push((child, turn));
+    }
+    assert!(interrupted.escape().await);
+    assert_eq!(
+        interrupted.outcomes(&interrupted.turn).await,
+        [ModelTurnOutcome::Cancelled]
+    );
+    let (tied, turn) = &children[0];
+    let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let history = interrupted
+                .state
+                .sessions
+                .session_history(*tied)
+                .await
+                .unwrap();
+            let ended = history.into_iter().find_map(|event| match event.kind {
+                SessionEventKind::ModelTurnFinished {
+                    turn_id, outcome, ..
+                } if turn_id == *turn => Some(outcome),
+                _ => None,
+            });
+            if let Some(outcome) = ended {
+                return outcome;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the tied child does not go on");
+    assert_eq!(outcome, ModelTurnOutcome::Cancelled);
+    let (free, turn) = &children[1];
+    let running = interrupted.state.session_current_turn(*free).await;
+    assert!(
+        running.is_some_and(|current| current.turn_id == *turn),
+        "the other child goes on"
+    );
     interrupted.finish();
 }
 

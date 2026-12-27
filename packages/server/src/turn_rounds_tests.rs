@@ -1165,7 +1165,7 @@ async fn a_call_waits_for_the_application_that_provides_its_tool() {
 }
 
 /// A child that the call `only` of `parent` delegates. It ends with the turn `ends_with`, if any.
-fn delegated(
+pub fn delegated(
     parent: SessionId,
     child: SessionId,
     working_directory: PathBuf,

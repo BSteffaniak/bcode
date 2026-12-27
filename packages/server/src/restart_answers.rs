@@ -23,7 +23,7 @@
 //! turn nor continue it twice.
 
 use super::provider_retry_recovery::{self, RetryCheckpoint};
-use super::{ServerState, durable_interaction, interaction_operations};
+use super::{ServerState, durable_interaction, interaction_operations, native_delegation};
 use bcode_session::InvocationRecoveryCheckpoint;
 use bcode_session_models::{
     ModelTurnOutcome, PermissionSummary, RuntimeWorkStatus, SessionEvent, SessionEventKind,
@@ -207,6 +207,11 @@ pub async fn cancel_waiting_turn(
         )
         .await?;
     }
+    // No actor ran the turn that could have done this. It comes before later input runs.
+    Box::pin(native_delegation::cancel_turn_dependents(
+        state, session_id, turn_id,
+    ))
+    .await;
     continue_session(state, session_id).await;
     Ok(true)
 }
