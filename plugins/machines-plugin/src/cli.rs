@@ -3344,10 +3344,8 @@ impl FoundSession {
 
     /// What its agent does, unless it does nothing.
     fn label(&self) -> Option<String> {
-        match &self.limit {
-            Some(limit) => Some(limit_label(limit)),
-            None => self.doing.map(|doing| doing.label().to_owned()),
-        }
+        let doing = || self.doing.map(|doing| doing.label().to_owned());
+        self.limit.as_ref().map(limit_label).or_else(doing)
     }
 }
 

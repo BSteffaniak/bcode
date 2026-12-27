@@ -73084,7 +73084,10 @@ library = "libbcode_shell_plugin.dylib"
             state.startup_config.model.tool_output.context_chars,
         );
         let followup_tokens = estimated_model_messages_tokens(&followup_messages);
-        assert_large_followup_summary_prefit(&state, session_id, &selection, &history).await;
+        Box::pin(assert_large_followup_summary_prefit(
+            &state, session_id, &selection, &history,
+        ))
+        .await;
         let (_followup_tx, followup_rx) = mpsc::channel(1);
         let mut followup_rx = FollowupQueue::new(followup_rx);
         let (_steering_tx, mut steering_rx) = mpsc::channel(1);
