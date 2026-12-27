@@ -60,6 +60,11 @@ pub enum Command {
         /// Hours until it stops by itself, unless it is as configured.
         hours: Option<f64>,
     },
+    /// Let the agents go on that a usage limit stopped.
+    GoOn {
+        /// The machine.
+        machine: MachineKey,
+    },
     /// Send the user's settings and sign-ins again.
     Sync {
         /// The machine.
@@ -196,6 +201,7 @@ impl Command {
             | Self::Extend { machine, .. }
             | Self::Stop { machine, .. }
             | Self::Start { machine, .. }
+            | Self::GoOn { machine }
             | Self::Sync { machine }
             | Self::Apply { machine, .. }
             | Self::Delete { machine }
@@ -242,6 +248,7 @@ impl Command {
             Self::Extend { .. } => "Extending",
             Self::Stop { .. } => "Stopping",
             Self::Start { .. } => "Starting",
+            Self::GoOn { .. } => "Letting agents go on",
             Self::Sync { .. } => "Syncing",
             Self::Apply { .. } => "Adding layers",
             Self::Delete { .. } => "Deleting",
@@ -270,6 +277,7 @@ impl Command {
             Self::Extend { .. } => "extended",
             Self::Stop { .. } => "stopped",
             Self::Start { .. } => "started",
+            Self::GoOn { .. } => "agents go on",
             Self::Sync { .. } => "synced",
             Self::Apply { .. } => "layers added",
             Self::Delete { .. } => "deleted",

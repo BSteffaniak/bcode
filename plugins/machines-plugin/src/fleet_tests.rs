@@ -21,6 +21,11 @@ case "$*" in
 "session list --all-directories --json") cat "$HOME/sessions" ;;
 "permission list --json") cat "$HOME/permissions" ;;
 "interaction list --json") cat "$HOME/interactions" ;;
+"session go-on "*)
+    echo "$*" >>"$HOME/asked"
+    case "$*" in *--stdin*) cat >>"$HOME/asked"; echo >>"$HOME/asked" ;; esac
+    cat "$HOME/goes-on"
+    ! grep -q '"problem":"' "$HOME/goes-on" ;;
 "session history "*) echo "$*" >>"$HOME/read"; cat "$HOME/history" ;;
 *)
     echo "$*" >>"$HOME/asked"

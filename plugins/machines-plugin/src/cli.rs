@@ -110,6 +110,10 @@ enum Operation {
     Wait(overview::Wait),
     /// Send a message to an agent that has a session already.
     Send(talk::Send),
+    /// Let agents go on that a usage limit stopped, such as after the machine got another sign-in.
+    ///
+    /// Agents that ended normally are left alone. A machine that is off until the reset is started.
+    GoOn(talk::GoOn),
     /// Show what agents ask, or answer it.
     Answer(talk::Answer),
     /// Open Bcode on a machine, in this terminal.
@@ -783,6 +787,7 @@ const fn uses_settings(command: &Operation) -> bool {
         | Operation::Continue(_)
         | Operation::Watch
         | Operation::HandOver { .. }
+        | Operation::GoOn(_)
         | Operation::Rest { .. }
         | Operation::Forget { .. }
         | Operation::Delete { .. } => true,
@@ -819,6 +824,7 @@ async fn run_with(
         Operation::Shell { name } => attach(providers, &name, true, None).await,
         Operation::Status(arguments) => overview::show(providers, arguments).await,
         Operation::Send(arguments) => talk::send(providers, arguments).await,
+        Operation::GoOn(arguments) => talk::go_on(client, providers, settings, arguments).await,
         Operation::Answer(arguments) => talk::answer(providers, arguments).await,
         Operation::Run {
             all: false,
@@ -859,20 +865,7 @@ async fn run_with(
             profile,
             claude,
             yes,
-        } => {
-            let (provider, machine) = find(providers, &name).await?;
-            let (_used, machine) = rest::keep_running(provider, &machine).await?;
-            let mut record = record::load(&provider.info.provider_id, &machine).unwrap_or_default();
-            if profile.is_some() {
-                record.profile = settings.profile(profile.as_deref())?;
-            }
-            record.claude = claude.or(record.claude);
-            let wares = Wares::read(settings, provider, record, false).await?;
-            wares.agree(provider, &machine, SET_UP, yes).await?;
-            wares.set_up(provider, &machine).await?;
-            tell_kept(provider, &machine);
-            setup::use_new_settings(provider, &machine).await
-        }
+        } => set_up_again(providers, settings, &name, profile.as_deref(), claude, yes).await,
         Operation::Sync {
             which,
             as_given,
@@ -910,6 +903,29 @@ async fn run_with(
 /// Make a credential and save it.
 async fn save(providers: &Providers<'_>, slot: Slot, options: &Forgetting) -> Result<(), String> {
     Box::pin(credentials::save(providers, slot, options.yes)).await
+}
+
+/// Set a machine up again, with another profile or sign-in of Claude Code if one is given.
+async fn set_up_again(
+    providers: &Providers<'_>,
+    settings: &Settings,
+    name: &str,
+    profile: Option<&str>,
+    claude: Option<ClaudeSignIn>,
+    yes: bool,
+) -> Result<(), String> {
+    let (provider, machine) = find(providers, name).await?;
+    let (_used, machine) = rest::keep_running(provider, &machine).await?;
+    let mut record = record::load(&provider.info.provider_id, &machine).unwrap_or_default();
+    if profile.is_some() {
+        record.profile = settings.profile(profile)?;
+    }
+    record.claude = claude.or(record.claude);
+    let wares = Wares::read(settings, provider, record, false).await?;
+    wares.agree(provider, &machine, SET_UP, yes).await?;
+    wares.set_up(provider, &machine).await?;
+    tell_kept(provider, &machine);
+    setup::use_new_settings(provider, &machine).await
 }
 
 async fn extend(

@@ -1182,7 +1182,10 @@ fn a_key_does_nothing_to_the_machine_that_took_the_place_of_another() {
     assert!(panel.commands().is_empty() && !panel.ui.has_dialog());
     panel.pause();
     panel.keys("u");
-    assert_eq!(panel.commands(), [Command::Sync { machine: now }]);
+    let machine = now.clone();
+    assert_eq!(panel.commands(), [Command::Sync { machine }]);
+    panel.keys("shift+u");
+    assert_eq!(panel.commands(), [Command::GoOn { machine: now }]);
 }
 
 #[test]

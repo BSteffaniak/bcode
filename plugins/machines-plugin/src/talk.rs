@@ -3,7 +3,8 @@
 //! The Bcode there does it, with the commands that it has for its own sessions.
 use crate::{
     choose::{LOOKS_AT_ONCE, One, Which, at_once, choose, is_pattern},
-    cli::{given_text, printable, summaries},
+    cli::{given_text, printable, start_again, summaries},
+    config::Settings,
     look::{self, At},
     providers::{Provider, Providers},
     record::Named,
@@ -11,6 +12,7 @@ use crate::{
     setup::{login, quote, remote},
     work::LIST_SESSIONS,
 };
+use bcode_client::BcodeClient;
 use bcode_machine_models::{
     AgentAskKind, AgentState, MACHINE_STATUS_VERSION, Machine, MachineAsk, MachineState,
     MachinesAsks,
@@ -22,6 +24,8 @@ use std::{path::PathBuf, time::Duration};
 
 /// How long an agent may take to get a message. One that has to start first needs a while.
 const LIMIT: Duration = Duration::from_mins(5);
+/// The same for all agents of a machine, of which several are told at once.
+const GO_ON_LIMIT: Duration = Duration::from_mins(15);
 /// Before the status of the command, after what it printed.
 const STATUS: &str = "--- status ";
 
@@ -42,6 +46,18 @@ pub struct Send {
     /// Messages that wait already still come first.
     #[arg(long)]
     now: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct GoOn {
+    #[command(flatten)]
+    which: Which,
+    /// Tell the agents this, instead of that the limit is over.
+    #[arg(long, value_name = "TEXT")]
+    text: Option<String>,
+    /// Tell them this file's text. `-` is standard input.
+    #[arg(long, value_name = "FILE", conflicts_with = "text")]
+    file: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -228,6 +244,113 @@ async fn deliver(
     };
     let stopped = if now { "interrupted, " } else { "" };
     Ok(format!("{stopped}{said}"))
+}
+
+/// Let every agent on machines go on that a usage limit stopped. Which those are is known to the
+/// Bcode there.
+pub async fn go_on(
+    client: &BcodeClient,
+    providers: &Providers<'_>,
+    settings: &Settings,
+    options: GoOn,
+) -> Result<(), String> {
+    let text = match options.file {
+        Some(file) => Some(given_text(&file)?),
+        None => options.text,
+    };
+    if text.as_ref().is_some_and(|text| text.trim().is_empty()) {
+        return Err("there is no text to send".to_owned());
+    }
+    let (which, text) = (options.which, text.as_deref());
+    let mut chosen = choose(providers, &which)
+        .await
+        .found()?
+        .in_state(&which, &[MachineState::Running, MachineState::Stopped]);
+    // Another one that is off has no agent that waits for this.
+    (chosen.machines).retain(|one| {
+        one.named
+            || one.machine.state == MachineState::Running
+            || rest::of(one.provider, &one.machine).is_some()
+    });
+    chosen
+        .each(|provider, machine| {
+            Box::pin(async move {
+                let machine = if rest::of(provider, &machine).is_some() {
+                    start_again(client, settings, provider, &machine, None).await?
+                } else {
+                    machine
+                };
+                let (_used, machine) = rest::keep_running(provider, &machine).await?;
+                let stdin = if text.is_some() { " --stdin" } else { "" };
+                let command = login(&format!(
+                    "bcode session go-on --all --json{stdin} 2>&1\necho \"{STATUS}$?\""
+                ));
+                let input = text.unwrap_or_default().as_bytes();
+                let answer = remote(provider, &machine, &command, input);
+                let unsure = |why: &str| {
+                    format!(
+                        "{why}. Some agents may go on already: look at `bcode machine status {}`",
+                        machine.name
+                    )
+                };
+                let output = tokio::time::timeout(GO_ON_LIMIT, answer)
+                    .await
+                    .map_err(|_| unsure("it did not answer"))?
+                    .map_err(|error| unsure(&error))?;
+                went_on(&output).unwrap_or_else(|| Err(unsure("it gave no answer")))
+            })
+        })
+        .await
+}
+
+/// What a machine tells of its agents that a usage limit stopped.
+#[derive(serde::Deserialize)]
+struct WentOn {
+    sessions: Vec<OneWentOn>,
+}
+
+#[derive(serde::Deserialize)]
+struct OneWentOn {
+    session_id: String,
+    #[serde(default)]
+    problem: Option<String>,
+}
+
+/// How many agents go on, and why others do not. Nothing when the command did not come to its end.
+fn went_on(output: &str) -> Option<Result<String, String>> {
+    let (said, succeeded) = told(output)?;
+    let Some(answer) =
+        json_values(output).find_map(|value| serde_json::from_value::<WentOn>(value).ok())
+    else {
+        // An older Bcode does not know the command.
+        let is_old = !succeeded
+            && ["unrecognized subcommand", "unexpected argument"]
+                .iter()
+                .any(|words| said.contains(words));
+        return Some(Err(if is_old {
+            "its Bcode is too old for this; send the agents a message with `bcode machine send`"
+                .to_owned()
+        } else {
+            said
+        }));
+    };
+    let problems: Vec<_> = (answer.sessions.iter())
+        .filter_map(|one| {
+            let problem = printable(one.problem.as_deref()?);
+            Some(format!("{}: {problem}", printable(&one.session_id)))
+        })
+        .collect();
+    let count = answer.sessions.len() - problems.len();
+    let words = match count {
+        0 if problems.is_empty() => "no agent is stopped by a usage limit".to_owned(),
+        1 => "one agent goes on".to_owned(),
+        count => format!("{count} agents go on"),
+    };
+    Some(if problems.is_empty() {
+        Ok(words)
+    } else {
+        Err(format!("{words}\n{}", problems.join("\n")))
+    })
 }
 
 /// Whether the agent has other work before the message, where the machine tells.

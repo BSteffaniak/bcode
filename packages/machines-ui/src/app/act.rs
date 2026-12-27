@@ -50,7 +50,7 @@ impl MachinesUi {
             Action::Interrupt => (!reached || agent.is_none_or(|agent| !agent.doing.is_busy()))
                 .then_some("no agent works"),
             Action::Shell => (!machine.is_some_and(Self::can_use)).then_some("no running machine"),
-            Action::Task | Action::Sync | Action::Files => needs_running(),
+            Action::Task | Action::GoOn | Action::Sync | Action::Files => needs_running(),
             Action::Apply => needs_running().or_else(|| {
                 matches!(&self.choices, Some(Ok(choices)) if choices.layers.is_empty())
                     .then_some("no layers are configured")
@@ -331,6 +331,11 @@ impl MachinesUi {
             Action::Interrupt => {
                 if let Some(session) = self.session() {
                     self.give(Command::Interrupt { session }, now);
+                }
+            }
+            Action::GoOn => {
+                for machine in self.those(Self::can_use) {
+                    self.give(Command::GoOn { machine }, now);
                 }
             }
             Action::Sync => {

@@ -89,7 +89,11 @@ async fn lasting(
     // The others have only done what was asked for.
     let (command, _) = command.clone().plain();
     let starts = matches!(command, Command::Create(_) | Command::Task { .. });
-    let tells = starts || matches!(command, Command::Own { .. } | Command::Revoke { .. });
+    let tells = starts
+        || matches!(
+            command,
+            Command::Own { .. } | Command::GoOn { .. } | Command::Revoke { .. }
+        );
     let told = work::run(program(&words)?, &input, tells, work, progress, cancel).await?;
     if matches!(command, Command::Revoke { .. }) {
         // It names the machines that still have a copy, and is shown whole.
@@ -310,6 +314,7 @@ fn arguments(command: &Command, name: &str) -> Result<(Vec<String>, String), Str
             words.extend(agreed.then(|| "--yes".to_owned()));
             words
         }
+        Command::GoOn { .. } => vec!["go-on".to_owned()],
         Command::Sync { .. } => vec!["sync".to_owned()],
         Command::Apply { layers, .. } => {
             let mut words = vec!["apply".to_owned()];
@@ -547,6 +552,7 @@ mod tests {
             of(&Command::Recover { machine: key() }),
             "recover --yes -- some/web"
         );
+        assert_eq!(of(&Command::GoOn { machine: key() }), "go-on -- some/web");
         assert_eq!(
             of(&Command::SaveSnapshot { machine, name }),
             "snapshot save -- some/web new"

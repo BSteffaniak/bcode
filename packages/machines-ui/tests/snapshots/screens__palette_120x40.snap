@@ -21,18 +21,18 @@ expression: screen(&mut panel)
 │    ✓ Review the API │   Write to the agent                                                 m ┃ │I will sum first and │
 │    fix/done         │   Open the whole session                                             o ┃ │e invoice does.      │
 │    ● Add a search fi│   Interrupt the agent                                                i ┃ │                     │
-│    Edit src/search.r│   Give a new task…                                                   t ┃ │                     │
+│    Edit src/search.r│   Give a new task…                                                   t │ │                     │
 │ working 1           │   Open a shell                                                       s │ │                     │
 │  ● search           │   Start work on a new machine…                                       c │ │                     │
 │    Edit src/search.r│   Extend the time left…                                              e │ │                     │
 │ at rest 3           │   Stop                                                               x │ │                     │
-│  ◐ fresh            │   Send settings and sign-ins again                                   u │ │unding.              │
-│    its disk arrives │   Add layers…                                                        l │ │                     │
-│  ○ tower            │   Copy files to it or from it…                                       f │ │                     │
-│    ready for a task │   Rename…                                                            R │ │                     │
-│  ■ archive          │   Bring back one that does not answer                                B │ │                     │
-│    off, its disk is │   What it used, and what was written down about it                   L │ │                     │
-│                     │   Keep a snapshot of its disk…                                       C │ │                     │
+│  ◐ fresh            │   Let agents go on that a usage limit stopped                        U │ │unding.              │
+│    its disk arrives │   Send settings and sign-ins again                                   u │ │                     │
+│  ○ tower            │   Add layers…                                                        l │ │                     │
+│    ready for a task │   Copy files to it or from it…                                       f │ │                     │
+│  ■ archive          │   Rename…                                                            R │ │                     │
+│    off, its disk is │   Bring back one that does not answer                                B │ │                     │
+│                     │   What it used, and what was written down about it                   L │ │                     │
 │                     ╰──────────────────────────────────────────────────────────────────────────╯                     │
 │                                                                ││                                                    │
 │                                                                ││                                                    │

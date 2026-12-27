@@ -21,23 +21,23 @@ expression: screen(&mut panel)
 │    ✓ Review the API │    e          Extend the time left…                                    │ │I will sum first and │
 │    fix/done         │    x          Stop                                                     │ │e invoice does.      │
 │    ● Add a search fi│    S          Start…                                                   │ │                     │
-│    Edit src/search.r│    u          Send settings and sign-ins again                         │ │                     │
-│ working 1           │    l          Add layers…                                              │ │                     │
-│  ● search           │    f          Copy files to it or from it…                             │ │                     │
-│    Edit src/search.r│    R          Rename…                                                  │ │                     │
-│ at rest 3           │    B          Bring back one that does not answer                      │ │                     │
-│  ◐ fresh            │    L          What it used, and what was written down about it         │ │unding.              │
-│    its disk arrives │    C          Keep a snapshot of its disk…                             │ │                     │
-│  ○ tower            │    X          Delete a snapshot…                                       │ │                     │
-│    ready for a task │    T          See, replace or revoke the credentials of machines…      │ │                     │
-│  ■ archive          │    D          Delete…                                                  │ │                     │
-│    off, its disk is │    K          Cancel what is being done, or dismiss its failure        │ │                     │
+│    Edit src/search.r│    U          Let agents go on that a usage limit stopped              │ │                     │
+│ working 1           │    u          Send settings and sign-ins again                         │ │                     │
+│  ● search           │    l          Add layers…                                              │ │                     │
+│    Edit src/search.r│    f          Copy files to it or from it…                             │ │                     │
+│ at rest 3           │    R          Rename…                                                  │ │                     │
+│  ◐ fresh            │    B          Bring back one that does not answer                      │ │unding.              │
+│    its disk arrives │    L          What it used, and what was written down about it         │ │                     │
+│  ○ tower            │    C          Keep a snapshot of its disk…                             │ │                     │
+│    ready for a task │    X          Delete a snapshot…                                       │ │                     │
+│  ■ archive          │    T          See, replace or revoke the credentials of machines…      │ │                     │
+│    off, its disk is │    D          Delete…                                                  │ │                     │
+│                     │    K          Cancel what is being done, or dismiss its failure        │ │                     │
 │                     │                                                                        │ │                     │
 │                     │  The list                                                              │ │                     │
 │                     │    k          Previous                                                 │ │                     │
 │                     │    j          Next                                                     │ │                     │
-│                     │    pageup     Ten up                                                   │ │                     │
-│                     │    pagedown   Ten down                                                 │ │────────────────────┐│
+│                     │    pageup     Ten up                                                   │ │────────────────────┐│
 │                     │                                                                          │                    ││
 │                     │   Close                                                                  │────────────────────┘│
 └─────────────────────╰──────────────────────────────────────────────────────────────────────────╯─────────────────────┘

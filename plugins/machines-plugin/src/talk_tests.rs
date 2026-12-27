@@ -84,6 +84,81 @@ async fn a_message_that_did_not_arrive_is_told_with_the_reason() {
 }
 
 #[tokio::test]
+async fn agents_that_a_limit_stopped_go_on_everywhere() {
+    let fleet = Fleet::new(["web", "api", "old"]);
+    let one = SessionId::new();
+    let went_on =
+        format!(r#"{{"sessions":[{{"session_id":"{one}","queued":false,"problem":null}}]}}"#);
+    fleet.write("web", "goes-on", &went_on);
+    fleet.write("api", "goes-on", r#"{"sessions":[]}"#);
+    fleet.write("old", "goes-on", r#"{"sessions":[]}"#);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let client = BcodeClient::default_endpoint();
+    let settings = Settings::default();
+    let to = |names: &[&str], text: Option<&str>| GoOn {
+        which: Which::new(&words(names), names.is_empty()),
+        text: text.map(str::to_owned),
+        file: None,
+    };
+    let told = go_on(&client, &providers, &settings, to(&[], None)).await;
+    assert_eq!(told, Ok(()));
+    for name in ["web", "api", "old"] {
+        assert_eq!(fleet.asked(name), "session go-on --all --json\n");
+    }
+    let told = go_on(
+        &client,
+        &providers,
+        &settings,
+        to(&["web"], Some("It's \"on\".")),
+    )
+    .await;
+    assert_eq!(told, Ok(()));
+    assert!(
+        fleet
+            .asked("web")
+            .ends_with("session go-on --all --json --stdin\nIt's \"on\".\n"),
+        "{}",
+        fleet.asked("web")
+    );
+    let empty = go_on(&client, &providers, &settings, to(&["web"], Some(" "))).await;
+    assert!(empty.is_err());
+}
+
+#[test]
+fn it_is_told_which_agents_go_on_and_why_others_do_not() {
+    let ended = |output: &str, status: u8| went_on(&format!("{output}\n{STATUS}{status}\n"));
+    let session =
+        |problem: &str| format!(r#"{{"session_id":"s","queued":false,"problem":{problem}}}"#);
+    let list = |sessions: &[String]| format!(r#"{{"sessions":[{}]}}"#, sessions.join(","));
+    let good = session("null");
+    let told = |sessions: &[String]| ended(&list(sessions), 0).expect("an answer");
+    assert_eq!(
+        told(&[]),
+        Ok("no agent is stopped by a usage limit".to_owned())
+    );
+    assert_eq!(
+        told(std::slice::from_ref(&good)),
+        Ok("one agent goes on".to_owned())
+    );
+    assert_eq!(
+        told(&[good.clone(), good.clone()]),
+        Ok("2 agents go on".to_owned())
+    );
+    let failed = ended(&list(&[good, session("\"its tool is not signed in\"")]), 1);
+    assert_eq!(
+        failed,
+        Some(Err(
+            "one agent goes on\ns: its tool is not signed in".to_owned()
+        ))
+    );
+    let old = ended("error: unrecognized subcommand 'go-on'", 2).expect("an answer");
+    assert!(old.expect_err("old").contains("too old"));
+    // Nobody knows what happened.
+    assert_eq!(went_on("welcome"), None);
+}
+
+#[tokio::test]
 async fn what_an_agent_asks_is_answered_there() {
     let fleet = Fleet::new(["web"]);
     fleet.agents("web", &[asking("Tabs", "it's p1", "Run ls")]);

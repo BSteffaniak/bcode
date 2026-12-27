@@ -42,6 +42,7 @@ bcode machine create work --profile web   # a kind of machine you described; see
 bcode machine create work --instructions notes.md  # tell every agent there; see below
 bcode machine create work --task "Fix the tabs"    # and have an agent begin; see below
 bcode machine task work "Now the docs"             # another task, in a session of its own
+bcode machine go-on --all            # let agents go on that a usage limit stopped; see below
 bcode machine apply work --with api  # add a layer to it
 bcode machine prepare base --profile web  # for others to start from
 bcode machine sync work              # send your current settings and credentials again
@@ -232,7 +233,7 @@ session is told with its result.
 
 ### Several machines
 
-`extend`, `stop`, `start`, `run`, `sync`, `apply`, `send`, `status`, `wait` and `delete` take several names
+`extend`, `stop`, `start`, `run`, `sync`, `apply`, `send`, `go-on`, `status`, `wait` and `delete` take several names
 and patterns, in quotes so that your shell leaves them alone. All but `delete` also take `--all`. In `run`,
 commas separate several names.
 
@@ -830,6 +831,18 @@ nothing else happens does not have to run meanwhile:
   machines run on, as nobody is there to be asked.
 * **[Limits of a place](#rules)** do not count the time that it is off. As with `start`, they
   count it when it runs again, but never keep it from that, so more machines may run then than they allow.
+
+When there is usage again before that, such as after another sign-in, do not wait:
+
+```sh
+bcode machine go-on --all                        # every agent that a limit stopped, on every machine
+bcode machine go-on 'bm*' --text "Go on. The branch was renamed to web."
+```
+
+It tells for each machine how many agents go on, and why others do not. Agents that ended normally, and
+those whose wait somebody cancelled, are left alone. A machine that is off for the limit is started
+first. In the control panel it is `shift+u`, for the selected machine or the marked ones. The machines
+need a Bcode that knows `bcode session go-on --all`; an older one is reported.
 
 `bcode machine status` shows until when such a machine is off, and `bcode machine wait` waits on.
 

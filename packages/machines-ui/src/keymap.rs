@@ -134,6 +134,7 @@ actions! {
     Extend => Machine, "extend", "Extend the time left…", ["e"];
     Stop => Machine, "stop", "Stop", ["x"];
     Start => Machine, "start", "Start…", ["shift+s"];
+    GoOn => Machine, "go-on", "Let agents go on that a usage limit stopped", ["shift+u"];
     Sync => Machine, "sync", "Send settings and sign-ins again", ["u"];
     Apply => Machine, "apply", "Add layers…", ["l"];
     Files => Machine, "files", "Copy files to it or from it…", ["f"];
