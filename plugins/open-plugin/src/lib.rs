@@ -8,8 +8,9 @@
 //! * Print mode lays the page out at the terminal width and writes it to stdout.
 //! * Interactive mode (`-i`) is a full-screen viewer: scripts run under the `[page]` script
 //!   policy, controls take focus and input, links navigate with back and forward history.
-//! * Subresources follow `[page.sources]` and are fetched with the page resource fetcher
-//!   ([`bcode_page::resources`]); a page opened from a URL may `fetch()` from its own origin.
+//! * Subresources follow `[page.sources]` (those on the page's own origin are never asked
+//!   about) and are fetched with the page resource fetcher ([`bcode_page::resources`]); a page
+//!   opened from a URL may `fetch()` from its own origin.
 
 #[cfg(feature = "tui")]
 /// Plugin-owned CLI parsing and orchestration.
