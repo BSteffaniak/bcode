@@ -6,7 +6,7 @@ pub fn fixture_config(plugin_id: &str) -> crate::ResolvedPluginConfig {
         .as_mut()
         .expect("fixture activation");
     activation.native.plugin_id = plugin_id.to_string();
-    activation.native.enabled_plugins = vec![plugin_id.to_string()];
+    activation.native.enabled_plugins = [plugin_id.to_string()].into();
     config
 }
 
@@ -66,6 +66,9 @@ mod tests {
             })
         }
     }
+    // bmux shares these collections (Arc) in newer revisions and owns them in older ones;
+    // `into` fits both, whichever the lock names.
+    #[allow(clippy::useless_conversion)]
     pub(super) fn config(
         runtime: bmux_plugin_runtime::PluginRuntimeScopeId,
     ) -> crate::ResolvedPluginConfig {
@@ -77,13 +80,13 @@ mod tests {
                 runtime,
                 native: bmux_plugin_sdk::NativeLifecycleContext {
                     plugin_id: "example.hello".to_string(),
-                    required_capabilities: Vec::new(),
-                    provided_capabilities: Vec::new(),
-                    services: Vec::new(),
-                    available_capabilities: Vec::new(),
-                    enabled_plugins: vec!["example.hello".to_string()],
-                    plugin_search_roots: vec![path.clone()],
-                    registered_plugins: Vec::new(),
+                    required_capabilities: [].into(),
+                    provided_capabilities: [].into(),
+                    services: [].into(),
+                    available_capabilities: [].into(),
+                    enabled_plugins: ["example.hello".to_string()].into(),
+                    plugin_search_roots: [path.clone()].into(),
+                    registered_plugins: [].into(),
                     host: bmux_plugin_sdk::HostMetadata {
                         product_name: "bcode".to_string(),
                         product_version: "test".to_string(),
@@ -100,7 +103,7 @@ mod tests {
                     settings: Some(bmux_plugin_sdk::toml::Value::String(
                         "selected-test-setting".to_string(),
                     )),
-                    plugin_settings_map: std::collections::BTreeMap::default(),
+                    plugin_settings_map: std::collections::BTreeMap::default().into(),
                     host_kernel_bridge: None,
                     host_service_port: None,
                     capabilities: bmux_plugin_sdk::definition::ActivationCapabilities::default(),

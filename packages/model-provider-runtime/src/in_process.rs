@@ -143,6 +143,9 @@ impl<P: ModelProvider> BlockingModelProviderInvoker for InProcessProvider<P> {
 }
 
 /// The context of a request no host routed: the contract's service and nothing else.
+// bmux shares these collections (Arc) in newer revisions and owns them in older ones;
+// `into` fits both, whichever the lock names.
+#[allow(clippy::useless_conversion)]
 fn service_context(
     plugin_id: &str,
     request: bcode_plugin_sdk::ServiceRequest,
@@ -162,12 +165,12 @@ fn service_context(
             operation: request.operation,
             payload: request.payload,
         },
-        required_capabilities: Vec::new(),
-        provided_capabilities: Vec::new(),
-        services: Vec::new(),
-        available_capabilities: Vec::new(),
-        enabled_plugins: Vec::new(),
-        plugin_search_roots: Vec::new(),
+        required_capabilities: [].into(),
+        provided_capabilities: [].into(),
+        services: [].into(),
+        available_capabilities: [].into(),
+        enabled_plugins: [].into(),
+        plugin_search_roots: [].into(),
         host: bmux_plugin_sdk::HostMetadata {
             product_name: "bcode".to_owned(),
             product_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -182,7 +185,7 @@ fn service_context(
             state_dir: String::new(),
         },
         settings: None,
-        plugin_settings_map: std::collections::BTreeMap::new(),
+        plugin_settings_map: std::collections::BTreeMap::new().into(),
         caller_client_id: None,
         cancellation: bmux_plugin_sdk::CancellationToken::default(),
         host_kernel_bridge: None,

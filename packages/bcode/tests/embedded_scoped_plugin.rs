@@ -275,6 +275,9 @@ impl bmux_plugin_sdk::HostServiceDispatch for ActivationDispatch {
     }
 }
 
+// bmux shares these collections (Arc) in newer revisions and owns them in older ones;
+// `into` fits both, whichever the lock names.
+#[allow(clippy::useless_conversion)]
 fn shared_config(plugin_id: &str) -> bcode_plugin::ResolvedPluginConfig {
     let path = std::env::temp_dir().to_string_lossy().into_owned();
     let concurrency = match plugin_id {
@@ -288,13 +291,13 @@ fn shared_config(plugin_id: &str) -> bcode_plugin::ResolvedPluginConfig {
             runtime: bmux_plugin_runtime::PluginRuntimeScopeId::new(),
             native: bmux_plugin_sdk::NativeLifecycleContext {
                 plugin_id: plugin_id.into(),
-                required_capabilities: Vec::new(),
-                provided_capabilities: Vec::new(),
-                services: Vec::new(),
-                available_capabilities: Vec::new(),
-                enabled_plugins: vec![plugin_id.into()],
-                plugin_search_roots: Vec::new(),
-                registered_plugins: Vec::new(),
+                required_capabilities: [].into(),
+                provided_capabilities: [].into(),
+                services: [].into(),
+                available_capabilities: [].into(),
+                enabled_plugins: [plugin_id.into()].into(),
+                plugin_search_roots: [].into(),
+                registered_plugins: [].into(),
                 host: bmux_plugin_sdk::HostMetadata {
                     product_name: "bcode".into(),
                     product_version: "embedded-test".into(),
@@ -309,7 +312,7 @@ fn shared_config(plugin_id: &str) -> bcode_plugin::ResolvedPluginConfig {
                     state_dir: path,
                 },
                 settings: None,
-                plugin_settings_map: std::collections::BTreeMap::new(),
+                plugin_settings_map: std::collections::BTreeMap::new().into(),
                 host_kernel_bridge: None,
                 host_service_port: None,
                 capabilities: bmux_plugin_sdk::definition::ActivationCapabilities::default(),

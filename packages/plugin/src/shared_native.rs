@@ -1322,6 +1322,9 @@ async fn forward_cancellation(
 }
 
 /// The generic service context of one product invocation, as the shared runtime serves it.
+// bmux shares these collections (Arc) in newer revisions and owns them in older ones;
+// `into` fits both, whichever the lock names.
+#[allow(clippy::useless_conversion)]
 pub fn service_context(
     native: &bmux_plugin_sdk::NativeLifecycleContext,
     context: &bcode_plugin_sdk::NativeServiceContext,
@@ -1340,16 +1343,16 @@ pub fn service_context(
             operation: context.request.operation.clone(),
             payload: context.request.payload.clone(),
         },
-        required_capabilities: native.required_capabilities.clone(),
-        provided_capabilities: native.provided_capabilities.clone(),
-        services: native.services.clone(),
-        available_capabilities: native.available_capabilities.clone(),
-        enabled_plugins: native.enabled_plugins.clone(),
-        plugin_search_roots: native.plugin_search_roots.clone(),
+        required_capabilities: native.required_capabilities.clone().into(),
+        provided_capabilities: native.provided_capabilities.clone().into(),
+        services: native.services.clone().into(),
+        available_capabilities: native.available_capabilities.clone().into(),
+        enabled_plugins: native.enabled_plugins.clone().into(),
+        plugin_search_roots: native.plugin_search_roots.clone().into(),
         host: native.host.clone(),
         connection: native.connection.clone(),
         settings: native.settings.clone(),
-        plugin_settings_map: native.plugin_settings_map.clone(),
+        plugin_settings_map: native.plugin_settings_map.clone().into(),
         caller_client_id: None,
         cancellation: bmux_plugin_sdk::CancellationToken::default(),
         host_kernel_bridge: native.host_kernel_bridge.clone(),

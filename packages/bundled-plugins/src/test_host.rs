@@ -62,6 +62,9 @@ fn invocation_settings(
     })
 }
 
+// bmux shares these collections (Arc) in newer revisions and owns them in older ones;
+// `into` fits both, whichever the lock names.
+#[allow(clippy::useless_conversion)]
 pub fn load_selected(
     selected: &[(
         bcode_plugin::PluginManifest,
@@ -93,13 +96,13 @@ pub fn load_selected(
             runtime,
             native: bmux_plugin_sdk::NativeLifecycleContext {
                 plugin_id: manifest.id.clone(),
-                required_capabilities: Vec::new(),
-                provided_capabilities: Vec::new(),
-                services: Vec::new(),
-                available_capabilities: Vec::new(),
-                enabled_plugins: enabled.clone(),
-                plugin_search_roots: Vec::new(),
-                registered_plugins: Vec::new(),
+                required_capabilities: [].into(),
+                provided_capabilities: [].into(),
+                services: [].into(),
+                available_capabilities: [].into(),
+                enabled_plugins: enabled.clone().into(),
+                plugin_search_roots: [].into(),
+                registered_plugins: [].into(),
                 host: bmux_plugin_sdk::HostMetadata {
                     product_name: "bcode".into(),
                     product_version: "test".into(),
@@ -114,7 +117,7 @@ pub fn load_selected(
                     state_dir: path,
                 },
                 settings: None,
-                plugin_settings_map: BTreeMap::new(),
+                plugin_settings_map: BTreeMap::new().into(),
                 host_kernel_bridge: None,
                 host_service_port: None,
                 capabilities: bmux_plugin_sdk::definition::ActivationCapabilities::default(),

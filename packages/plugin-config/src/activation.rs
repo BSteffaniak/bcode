@@ -99,6 +99,9 @@ impl Runtime {
             }),
         }
     }
+    // bmux shares these collections (Arc) in newer revisions and owns them in older ones;
+    // `into` fits both, whichever the lock names.
+    #[allow(clippy::useless_conversion)]
     fn activation(
         &self,
         plugin_id: &str,
@@ -114,16 +117,16 @@ impl Runtime {
             runtime: self.identity,
             native: bmux_plugin_sdk::NativeLifecycleContext {
                 plugin_id: plugin_id.to_string(),
-                required_capabilities: Vec::new(),
-                provided_capabilities: Vec::new(),
-                services: Vec::new(),
-                available_capabilities: Vec::new(),
-                enabled_plugins: enabled,
+                required_capabilities: [].into(),
+                provided_capabilities: [].into(),
+                services: [].into(),
+                available_capabilities: [].into(),
+                enabled_plugins: enabled.into(),
                 plugin_search_roots: bcode_plugin::default_plugin_roots()
                     .into_iter()
                     .map(path)
                     .collect(),
-                registered_plugins: Vec::new(),
+                registered_plugins: [].into(),
                 host: bmux_plugin_sdk::HostMetadata {
                     product_name: "bcode".to_string(),
                     product_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -143,7 +146,7 @@ impl Runtime {
                 },
                 settings: serde_json::from_value::<bmux_plugin_sdk::toml::Value>(settings.clone())
                     .ok(),
-                plugin_settings_map: std::collections::BTreeMap::default(),
+                plugin_settings_map: std::collections::BTreeMap::default().into(),
                 host_kernel_bridge: None,
                 host_service_port: None,
                 capabilities: bmux_plugin_sdk::definition::ActivationCapabilities::default(),
@@ -371,7 +374,7 @@ mod tests {
             supplied_runtime
         );
         let b = bound["b"].shared_activation.as_ref().unwrap();
-        assert_eq!(b.native.enabled_plugins, ["a", "b"]);
+        assert_eq!(b.native.enabled_plugins[..], ["a", "b"]);
         assert!(!bound.contains_key("unselected"));
     }
 }
