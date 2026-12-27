@@ -135,6 +135,9 @@ for line in sys.stdin:
         if method == "turn/steer" and params.get("expectedTurnId") != "turn-1":
             emit({"id": request["id"], "error": {"code": -32600, "message": "expected turn mismatch"}})
             continue
+        if text.startswith("rejected-start"):
+            emit({"id": request["id"], "error": {"code": -32600, "message": "input refused"}})
+            continue
         if text == "wrong-ack-shape":
             result(request, {"turnId": "turn-1"} if method == "turn/start" else {"turn": turn("inProgress")})
             continue

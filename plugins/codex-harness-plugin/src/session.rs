@@ -67,8 +67,9 @@ pub struct CodexSession {
     display: crate::display::Display,
     /// Normalized observations beyond the current page limit, delivered first next page.
     overflow: VecDeque<HarnessObservation>,
-    /// The thread was resumed idle; the first later `NextTurn` needs no observed completion.
-    resumed_idle: bool,
+    /// The thread is idle though no completion was observed: it was resumed idle, or native
+    /// definitely rejected its first input. The next `NextTurn` needs no observed completion.
+    known_idle: bool,
     /// Native model reported for this thread (start/resume response or accepted setting).
     model: Option<String>,
     /// Native sandbox policy reported at open, restored when leaving accept-edits mode.
@@ -280,7 +281,7 @@ impl CodexSession {
             tool_queue.name_map(),
         )?;
         // A resumed thread admits its first new turn only when native reports it idle.
-        let resumed_idle = resume && result["thread"]["status"]["type"].as_str() == Some("idle");
+        let known_idle = resume && result["thread"]["status"]["type"].as_str() == Some("idle");
         let native_model = result["model"]
             .as_str()
             .filter(|model| !model.is_empty() && model.len() <= MAX_HARNESS_ID_BYTES)
@@ -328,7 +329,7 @@ impl CodexSession {
             inventory_response: None,
             display,
             overflow: VecDeque::new(),
-            resumed_idle,
+            known_idle,
             model: native_model,
             base_sandbox,
             tool_queue,
@@ -607,8 +608,7 @@ impl CodexSession {
     /// Deliver once; an uncertain delivery fences subsequent submissions for the rest of this
     /// session. Native rejection and uncertain delivery are reported in the receipt's state,
     /// and an exact retry of the last submission returns its recorded receipt.
-    /// If native rejects the first `NextTurn` of a fresh or resumed thread, later ones are
-    /// not admitted.
+    /// A definite rejection starts nothing, so an idle thread admits another `NextTurn` after it.
     ///
     /// Host must admit each older identity exactly once; this adapter is not a durable dedup store.
     ///
@@ -640,7 +640,12 @@ impl CodexSession {
         {
             // The previous native turn is still running, awaiting a callback, or its
             // completion has not been observed yet. Steering names the expected turn instead.
-            return Err(CodexError::Unsupported);
+            // Of anything else nothing is observed that ends it, so it is not called busy.
+            return Err(if self.at_work() {
+                CodexError::Busy
+            } else {
+                CodexError::Unsupported
+            });
         }
         if self.pending_acceptance.is_some() {
             // Never overwrite unobserved exact acceptance with another mutation.
@@ -660,6 +665,7 @@ impl CodexSession {
             return Err(CodexError::Uncertain);
         }
         let input = json!([{"type":"text","text":submission.text,"text_elements":[]}]);
+        let was_idle = self.fresh_first_input || self.known_idle;
         let (method, params) = match &submission.placement {
             // This is a single-use construction proof, not a racy idle snapshot:
             // fresh native thread, private stdio, remote control fenced, delegation disabled.
@@ -676,7 +682,7 @@ impl CodexSession {
                 // completion was observed (or the thread was resumed idle), no callback is
                 // pending and no acceptance is undelivered. Background work keeps its own
                 // retained evidence and still fences strict completion boundaries.
-                self.resumed_idle = false;
+                self.known_idle = false;
                 (
                     "turn/start",
                     json!({"threadId":self.binding.native_session_id,"input":input}),
@@ -699,19 +705,26 @@ impl CodexSession {
         self.uncertain_submission = true;
         let request_id = self.server.next_request_id();
         let result = self.server.call(method, params);
+        if matches!(result, Err(CodexError::Rejected)) {
+            self.known_idle = was_idle;
+        }
         let receipt = self.record_submission_ack(submission, method, request_id, &result)?;
         self.last_submission = Some((submission.clone(), receipt.clone()));
         Ok(receipt)
     }
 
     /// Whether a later `NextTurn` may start: the previous native turn's completion was
-    /// observed (or the thread was resumed idle), and nothing is active or pending.
+    /// observed (or the thread is known to be idle), and nothing is active or pending.
     fn next_turn_admissible(&self) -> bool {
-        self.active_turn.is_none()
-            && self.pending_acceptance.is_none()
-            && self.callbacks.is_empty()
-            && !self.tool_queue.has_pending()
-            && (self.last_terminal_turn.is_some() || self.resumed_idle)
+        !self.at_work() && (self.last_terminal_turn.is_some() || self.known_idle)
+    }
+
+    /// Whether something runs or waits whose end is still to be observed.
+    fn at_work(&self) -> bool {
+        self.active_turn.is_some()
+            || self.pending_acceptance.is_some()
+            || !self.callbacks.is_empty()
+            || self.tool_queue.has_pending()
     }
 
     fn record_submission_ack(

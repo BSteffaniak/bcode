@@ -1522,6 +1522,7 @@ const fn failure(error: AcpError) -> HarnessFailure {
         AcpError::Configuration | AcpError::Bounds | AcpError::Protocol => {
             HarnessFailure::InvalidRequest
         }
+        AcpError::Busy => HarnessFailure::Conflict,
         AcpError::Rejected => HarnessFailure::Policy,
         AcpError::Disconnected => HarnessFailure::Unavailable,
         AcpError::Uncertain => HarnessFailure::Uncertain,

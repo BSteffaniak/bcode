@@ -488,7 +488,7 @@ impl AcpSession {
             return Err(AcpError::Unsupported);
         }
         if self.active_turn.is_some() || !self.pending_permissions.is_empty() {
-            return Err(AcpError::Rejected);
+            return Err(AcpError::Busy);
         }
 
         self.display.begin_turn();

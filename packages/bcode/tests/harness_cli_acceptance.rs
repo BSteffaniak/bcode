@@ -1962,6 +1962,22 @@ fn an_agent_that_worked_by_itself_takes_the_next_message_of_every_client() {
 
 #[test]
 #[cfg(feature = "static-bundled-harness-plugin")]
+fn a_message_that_a_busy_agent_never_got_is_refused_and_not_uncertain() {
+    let cli = Cli::registered("multi_turn");
+    std::fs::write(cli.native.join("asks-before-first-message"), "").unwrap();
+    let started = cli.start_with("--model=Claude Fixture", "turn-1");
+    assert!(!started.ok, "{}", started.output);
+    assert!(
+        started.output.contains("still at work"),
+        "{}",
+        started.output
+    );
+    assert!(!cli.native.join("turn-1").exists());
+    cli.stop();
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
 fn a_model_that_the_harness_takes_without_listing_it_is_used() {
     let cli = Cli::registered("multi_turn");
     let refused = cli.start_with("--model=claude-missing-1", "turn-1");

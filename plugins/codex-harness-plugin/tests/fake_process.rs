@@ -1156,7 +1156,7 @@ fn next_turn_is_admitted_only_after_the_previous_completion_is_observed() {
     let mut second = submission("second");
     second.placement = HarnessPlacement::NextTurn;
     // The first turn's native completion has not been observed yet.
-    assert_eq!(session.submit(&second), Err(CodexError::Unsupported));
+    assert_eq!(session.submit(&second), Err(CodexError::Busy));
     let remaining = observations(&mut session, false);
     assert!(!remaining.iter().any(|event| matches!(
         event.kind,
@@ -1172,7 +1172,7 @@ fn next_turn_is_admitted_only_after_the_previous_completion_is_observed() {
     );
     let mut third = submission("third");
     third.placement = HarnessPlacement::NextTurn;
-    assert_eq!(session.submit(&third), Err(CodexError::Unsupported));
+    assert_eq!(session.submit(&third), Err(CodexError::Busy));
     let second_turn = observations(&mut session, false);
     assert!(second_turn.iter().any(|event| matches!(&event.kind,
         HarnessObservationKind::NativeTurnTerminal { native_turn_id, .. } if native_turn_id == "turn-2")));
@@ -1200,6 +1200,36 @@ fn next_turn_is_admitted_only_after_the_previous_completion_is_observed() {
 }
 
 #[test]
+fn a_thread_that_rejected_its_first_message_takes_the_next_one() {
+    for resume in [false, true] {
+        let (temp, launch) = fixture();
+        let mut session = CodexSession::open(&launch, binding(), false).unwrap();
+        if resume {
+            let retained = session.binding().clone();
+            drop(session);
+            session = CodexSession::open(&launch, retained, true).unwrap();
+        }
+        for (text, state) in [
+            ("rejected-start-one", HarnessDeliveryState::Rejected),
+            ("rejected-start-two", HarnessDeliveryState::Rejected),
+            ("queued", HarnessDeliveryState::NativeAccepted),
+        ] {
+            let mut input = submission(text);
+            input.placement = HarnessPlacement::NextTurn;
+            let receipt = session.submit(&input);
+            assert_eq!(receipt.unwrap().state, state, "resumed: {resume}, {text}");
+        }
+        // Each was sent once, and the last one runs now.
+        let mut next = submission("next");
+        next.placement = HarnessPlacement::NextTurn;
+        assert_eq!(session.submit(&next), Err(CodexError::Busy));
+        let started = calls(&temp);
+        let started = started.iter().filter(|call| call["method"] == "turn/start");
+        assert_eq!(started.count(), 3);
+    }
+}
+
+#[test]
 fn idle_resumed_thread_admits_one_next_turn_without_replaying_history() {
     let (temp, launch) = fixture();
     let session = CodexSession::open(&launch, binding(), false).unwrap();
@@ -1215,7 +1245,7 @@ fn idle_resumed_thread_admits_one_next_turn_without_replaying_history() {
     // Still running: another NextTurn waits for observed completion.
     let mut second = submission("resumed-second");
     second.placement = HarnessPlacement::NextTurn;
-    assert_eq!(resumed.submit(&second), Err(CodexError::Unsupported));
+    assert_eq!(resumed.submit(&second), Err(CodexError::Busy));
     let calls = calls(&temp);
     assert_eq!(
         calls

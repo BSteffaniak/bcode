@@ -1413,6 +1413,7 @@ const fn failure(error: CodexError) -> HarnessFailure {
         CodexError::Configuration | CodexError::Bounds | CodexError::Protocol => {
             HarnessFailure::InvalidRequest
         }
+        CodexError::Busy => HarnessFailure::Conflict,
         CodexError::Rejected => HarnessFailure::Policy,
         CodexError::Disconnected => HarnessFailure::Unavailable,
         CodexError::Uncertain => HarnessFailure::Uncertain,

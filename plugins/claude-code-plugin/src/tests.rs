@@ -322,6 +322,38 @@ fn attributed_attempts_are_retained_without_claiming_turn_acceptance() {
 }
 
 #[test]
+fn a_submission_that_was_never_sent_leaves_nothing_behind() {
+    use bcode_claude_code::Error;
+    let mut normalizer = normalizer();
+    let submission = HarnessSubmission {
+        submission_id: "submission-1".into(),
+        attempt_id: "00000000-0000-4000-8000-000000000001".into(),
+        session_id: "session".into(),
+        generation: 7,
+        text: "refused before it was written".into(),
+        placement: HarnessPlacement::NextTurn,
+    };
+    for _ in 0..2 {
+        normalizer.retain_submission(&submission).unwrap();
+        normalizer.forget_submission(&submission, (true, Some("turn".into())));
+        assert!(normalizer.submitted);
+        assert_eq!(normalizer.turn_id.as_deref(), Some("turn"));
+        let about_it = normalizer.gap().into_iter().any(|observation| {
+            matches!(observation.kind, HarnessObservationKind::Execution { .. })
+        });
+        assert!(!about_it);
+    }
+    for (error, refusal) in [
+        (Error::Busy, Some(HarnessFailure::Conflict)),
+        (Error::Closed, Some(HarnessFailure::Unavailable)),
+        (Error::Capacity, Some(HarnessFailure::Unavailable)),
+        (Error::Uncertain, None),
+    ] {
+        assert_eq!(submit_refusal(&error), refusal, "{error}");
+    }
+}
+
+#[test]
 fn merged_result_attribution_emits_exact_pairs_and_rejects_queue_overflow_atomically() {
     use bcode_claude_code::{AttributionStage, SubmissionAttribution};
     let mut normalizer = normalizer();

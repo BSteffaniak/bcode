@@ -298,6 +298,11 @@ def main():
     emit({"type":"control_response", "response":{"subtype":"success",
           "request_id":frame["request_id"], "response":{"models":[
               {"value":"claude-fixture", "displayName":"Claude Fixture"}]}}})
+    if (root / "asks-before-first-message").exists():
+        emit({"type":"control_request", "request_id":"native-permission-early",
+              "request":{"subtype":"can_use_tool", "tool_name":"Read",
+                         "input":{"file_path":"/fixture/notes.txt"},
+                         "tool_use_id":"toolu_fixture_early"}})
     mark(root, "initialize-replied")
     (root / "initialized.waiting").touch()
     idle_seconds = 15

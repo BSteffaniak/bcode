@@ -1208,7 +1208,7 @@ impl PluginState {
             state: HarnessDeliveryState::DeliveryAttempted,
             native_request_id: None,
         };
-        let native_uuid = {
+        let (native_uuid, before) = {
             let mut stream = process
                 .stream
                 .lock()
@@ -1217,9 +1217,12 @@ impl PluginState {
                 .normalizer
                 .retain_submission(submission)
                 .map_err(|_| HarnessFailure::Conflict)?;
-            stream.normalizer.submitted = true;
-            stream.normalizer.turn_id = None;
-            uuid
+            let before = (
+                std::mem::replace(&mut stream.normalizer.submitted, true),
+                stream.normalizer.turn_id.take(),
+            );
+            drop(stream);
+            (uuid, before)
         };
         process.submissions.insert(
             submission.submission_id.clone(),
@@ -1234,15 +1237,21 @@ impl PluginState {
                 Some(value.native_session_id.as_str())
             }
         };
-        receipt.state = if process
+        let sent = process
             .client
             .submit_with_uuid(&submission.text, native_selection, native_uuid)
-            .await
-            .is_ok()
-        {
-            HarnessDeliveryState::DeliveryAttempted
-        } else {
-            HarnessDeliveryState::Uncertain
+            .await;
+        receipt.state = match sent.as_ref().map_err(submit_refusal) {
+            Ok(_) => HarnessDeliveryState::DeliveryAttempted,
+            Err(None) => HarnessDeliveryState::Uncertain,
+            Err(Some(refusal)) => {
+                // Nothing was sent, so nothing may wait for its end.
+                process.submissions.remove(&submission.submission_id);
+                if let Ok(mut stream) = process.stream.lock() {
+                    stream.normalizer.forget_submission(submission, before);
+                }
+                return Err(refusal);
+            }
         };
         process.submissions.insert(
             submission.submission_id.clone(),
@@ -2274,6 +2283,16 @@ const fn configure_failure(error: &bcode_claude_code::Error) -> HarnessFailure {
         bcode_claude_code::Error::InvalidConfiguration(_) => HarnessFailure::Conflict,
         bcode_claude_code::Error::Capacity => HarnessFailure::Unavailable,
         _ => HarnessFailure::Uncertain,
+    }
+}
+
+/// Why a message was not sent, or `None` where it may have been: only the failure of a write that
+/// was begun is uncertain, and everything else refuses before it.
+const fn submit_refusal(error: &bcode_claude_code::Error) -> Option<HarnessFailure> {
+    match error {
+        bcode_claude_code::Error::Uncertain | bcode_claude_code::Error::Io(_) => None,
+        bcode_claude_code::Error::Busy => Some(HarnessFailure::Conflict),
+        _ => Some(HarnessFailure::Unavailable),
     }
 }
 

@@ -263,7 +263,7 @@ fn open_streaming_configure_permission_cancel_and_resume_lifecycle() {
         text: "should fail".into(),
         placement: HarnessPlacement::NextTurn,
     };
-    assert_eq!(session.submit(&sub_busy), Err(AcpError::Rejected));
+    assert_eq!(session.submit(&sub_busy), Err(AcpError::Busy));
 
     session
         .respond(&HarnessResponse {

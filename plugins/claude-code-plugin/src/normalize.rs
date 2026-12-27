@@ -238,6 +238,22 @@ impl Normalizer {
             Ok(uuid)
         })
     }
+    /// Undo [`Self::retain_submission`]: the submission was never sent. `submitted` and `turn_id`
+    /// are what they were before it.
+    pub fn forget_submission(
+        &mut self,
+        submission: &HarnessSubmission,
+        (submitted, turn_id): (bool, Option<String>),
+    ) {
+        self.submitted = submitted;
+        self.turn_id = self.turn_id.take().or(turn_id);
+        let attempt = bcode_harness_models::HarnessAttemptIdentity {
+            submission_id: submission.submission_id.clone(),
+            attempt_id: submission.attempt_id.clone(),
+        };
+        self.attribution.retire(std::slice::from_ref(&attempt));
+        self.execution.forget(&attempt);
+    }
     fn event_ready(&mut self, event: Event) -> Vec<HarnessObservation> {
         let kinds = match self.execution.event(&event) {
             Ok(events) => events

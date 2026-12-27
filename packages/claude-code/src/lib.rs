@@ -56,6 +56,10 @@ pub enum Error {
     /// current state.
     #[error("invalid Claude Code launch: {0}")]
     InvalidConfiguration(&'static str),
+    /// The agent works, possibly on a turn that it began by itself, or waits for an answer.
+    /// Nothing was sent; the same may be sent later.
+    #[error("Claude Code is busy")]
+    Busy,
     /// A native I/O operation failed. Delivery may already have happened.
     #[error("Claude Code I/O failed")]
     Io(#[from] std::io::Error),

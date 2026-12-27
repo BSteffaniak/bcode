@@ -84,6 +84,8 @@ pub enum AcpError {
     Bounds,
     #[error("malformed or unexpected native protocol frame")]
     Protocol,
+    #[error("native agent is busy")]
+    Busy,
     #[error("native rejected the requested operation")]
     Rejected,
     #[error("native process disconnected")]

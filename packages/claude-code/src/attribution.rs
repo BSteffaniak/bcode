@@ -74,13 +74,19 @@ impl AttributionLedger {
         }
     }
 
-    pub(crate) fn retain(&mut self, uuid: SubmissionUuid) -> Result<(), Error> {
-        if self.submissions.contains(&uuid) || self.retired.contains(&uuid) {
+    /// Whether `uuid` could be retained now.
+    pub(crate) fn check_retain(&self, uuid: &SubmissionUuid) -> Result<(), Error> {
+        if self.submissions.contains(uuid) || self.retired.contains(uuid) {
             return Err(Error::Protocol);
         }
         if self.submissions.len() >= Self::MAX_SUBMISSIONS {
             return Err(Error::Capacity);
         }
+        Ok(())
+    }
+
+    pub(crate) fn retain(&mut self, uuid: SubmissionUuid) -> Result<(), Error> {
+        self.check_retain(&uuid)?;
         self.current = Some(uuid.clone());
         self.submissions.insert(uuid);
         Ok(())

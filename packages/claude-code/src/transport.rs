@@ -978,9 +978,7 @@ impl ClaudeClient {
                 return Err(fault.error());
             }
             if !state.lifecycle.can_submit() || !state.callbacks.values().all(is_mcp_catalog) {
-                return Err(Error::InvalidConfiguration(
-                    "active turn steering is unsupported; wait for the current foreground result",
-                ));
+                return Err(Error::Busy);
             }
             if state
                 .attributed_mode
@@ -990,11 +988,16 @@ impl ClaudeClient {
                     "mixed attributed and legacy submissions",
                 ));
             }
+            if let Some(uuid) = &uuid {
+                state.attribution.check_retain(uuid)?;
+            }
+            // Nothing may be retained for a frame that is not sent. The lock keeps what the
+            // agent answers from being read before the rest is recorded.
+            let ack = self.shared.enqueue(&frame, None)?;
             state.attributed_mode = Some(uuid.is_some());
             if let Some(uuid) = uuid {
                 state.attribution.retain(uuid)?;
             }
-            let ack = self.shared.enqueue(&frame, None)?;
             state.lifecycle.submit();
             ack
         };
@@ -2055,7 +2058,7 @@ mod next_turn_tests {
 
     struct Agent {
         client: ClaudeClient,
-        _written: mpsc::Receiver<Write>,
+        written: mpsc::Receiver<Write>,
         events: EventSender,
         _received: EventReceiver,
     }
@@ -2067,7 +2070,7 @@ mod next_turn_tests {
             let (events, received) = event_channel(1 << 20);
             Self {
                 client,
-                _written: written,
+                written,
                 events,
                 _received: received,
             }
@@ -2092,6 +2095,29 @@ mod next_turn_tests {
         fn takes_a_message(&self) -> bool {
             self.client.can_submit_next_turn()
         }
+    }
+
+    #[tokio::test]
+    async fn a_message_refused_as_busy_was_not_sent_and_can_be_sent_later() {
+        let mut agent = Agent::new(VerifiedSessionState);
+        agent.client.shared.initialized.store(2, Ordering::Release);
+        agent.give(MESSAGE);
+        agent.says(turn_with_a_background_command());
+        // The agent begins a turn by itself just before the next message.
+        agent.says([state("running")]);
+        let uuid = crate::SubmissionUuid::new(NEXT.into()).unwrap();
+        for _ in 0..2 {
+            let refused = agent.client.submit_with_uuid("hello", None, uuid.clone());
+            assert!(matches!(refused.await, Err(Error::Busy)));
+        }
+        assert!(agent.written.try_recv().is_err());
+        agent.says([reply(None), result(None), state("idle")]);
+        let sent = agent.client.submit_with_uuid("hello", None, uuid);
+        let written = async {
+            let write = agent.written.recv().await.unwrap();
+            write.ack.send(Ok(())).unwrap();
+        };
+        assert!(tokio::join!(sent, written).0.is_ok());
     }
 
     fn reply(message: Option<&str>) -> Value {

@@ -287,6 +287,15 @@ impl Tracker {
         self.attempts.insert(attempt);
         Ok(())
     }
+    /// Forget an attempt that was never sent.
+    pub(crate) fn forget(&mut self, attempt: &HarnessAttemptIdentity) {
+        self.attempts.remove(attempt);
+        self.last_coverage.retain(
+            |event| !matches!(event, Execution::Coverage { attempt: covered, .. } if covered == attempt),
+        );
+        self.pending_publication
+            .remove(&format!("coverage:{}", attempt.attempt_id));
+    }
     pub(crate) fn attribute(
         &mut self,
         evidence: &SubmissionAttribution,
