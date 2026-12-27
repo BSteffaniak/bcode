@@ -5,6 +5,7 @@
 use crate::{
     cli::printable,
     config::{self, CredentialConfig, MachinesConfig},
+    ending::Agreed,
     github::{self, Github},
     providers::Provider,
     setup::{archive, home_paths, login, quote, remote},
@@ -52,6 +53,18 @@ pub struct Changed {
 }
 
 impl Changed {
+    /// Leave out what the user agreed to lose.
+    fn without(mut self, agreed: &Agreed) -> Self {
+        for paths in [
+            &mut self.configuration,
+            &mut self.credentials,
+            &mut self.files,
+        ] {
+            paths.retain(|path| !agreed.has(path));
+        }
+        self
+    }
+
     /// All of it.
     pub fn all(self) -> Vec<String> {
         [self.configuration, self.credentials, self.files].concat()
@@ -259,19 +272,20 @@ impl Share {
     }
 
     /// Give the machine all of this, in place of what it got before. When something of it was changed
-    /// there, `replace` tells whether the user agreed that this is lost. Otherwise it stays, and either
+    /// there that the user did not agree to lose, it stays, and either
     /// none of the configuration is sent or none of the rest. Returns whether everything was sent.
     pub async fn send(
         &self,
         provider: &Provider<'_>,
         machine: &Machine,
-        replace: bool,
+        agreed: &Agreed,
     ) -> Result<bool, String> {
         let staged = self.staged(provider, machine).await?;
-        let changed = if replace {
+        let changed = if *agreed == Agreed::All {
             Changed::default()
         } else {
-            self.changed_from(provider, machine, &staged, &[]).await?
+            let changed = self.changed_from(provider, machine, &staged, &[]).await?;
+            changed.without(agreed)
         };
         if changed.configuration.is_empty() {
             let packed = if staged.names.is_empty() {

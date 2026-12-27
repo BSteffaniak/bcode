@@ -11,7 +11,7 @@ use bcode_machines_ui::{
     Cancel, ComponentTheme, Feed, HostError, HostFuture, HostTask, MachinesHost, Progress, Redraw,
     models::{
         Choice, Choices, Command, Conversation, Direction, Ending, Fleet, MachineKey, Notes,
-        SessionKey, Snapshot,
+        Replaced, SessionKey, Snapshot,
     },
     run::{ExternalCommand, Handoff},
 };
@@ -250,7 +250,7 @@ impl MachinesHost for Host {
         })
     }
 
-    fn replaced(&self, command: Command) -> HostFuture<Vec<String>> {
+    fn replaced(&self, command: Command) -> HostFuture<Replaced> {
         let watch = Arc::clone(&self.watch);
         Box::pin(async move {
             let looks = replaced(&watch, command);
@@ -426,10 +426,10 @@ async fn notes(watch: &Watch, key: &MachineKey) -> Result<Notes, String> {
 }
 
 /// What a copy, or sending the settings again, would replace.
-async fn replaced(watch: &Watch, command: Command) -> Result<Vec<String>, String> {
+async fn replaced(watch: &Watch, command: Command) -> Result<Replaced, String> {
     let (command, _) = command.plain();
     let Some(key) = command.machine().cloned() else {
-        return Ok(Vec::new());
+        return Ok(Replaced::default());
     };
     let way = watch.way_now(&key).await?;
     let (provider, machine) = (way.provider().await?, &way.machine);
@@ -454,9 +454,22 @@ async fn replaced(watch: &Watch, command: Command) -> Result<Vec<String>, String
             _ => Ok(Vec::new()),
         }
     };
-    let replaced = looks.await;
+    let paths: Result<Vec<String>, String> = looks.await;
     watch.let_go(&key, provider);
-    replaced
+    let paths = paths?;
+    let to_machine = matches!(
+        command,
+        Command::Copy {
+            direction: Direction::There,
+            ..
+        }
+    );
+    let lines = if to_machine {
+        copy::lost_there(&paths)
+    } else {
+        crate::ending::replaced(&paths)
+    };
+    Ok(Replaced { lines, paths })
 }
 
 /// What a machine would lose by this.

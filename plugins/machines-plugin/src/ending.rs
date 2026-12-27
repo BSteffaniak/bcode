@@ -8,12 +8,43 @@ use crate::{
 };
 use bcode_machine_models::{Ability, Ending, Losses};
 use futures_util::future::BoxFuture;
-use std::io::{BufRead, IsTerminal as _, Write};
+use std::{
+    collections::BTreeSet,
+    io::{BufRead, IsTerminal as _, Write},
+};
 
 /// What one machine loses.
 pub struct Lost {
     pub name: String,
     pub losses: Losses,
+}
+
+/// Which files the user agreed to have replaced.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Agreed {
+    /// Whatever is there, as with `--yes`.
+    All,
+    /// These alone, by the paths that a look told. Any other may have come since.
+    Only(BTreeSet<String>),
+}
+
+impl Agreed {
+    pub const fn nothing() -> Self {
+        Self::Only(BTreeSet::new())
+    }
+
+    /// The paths that a program which asked the user gives on standard input, one on each line.
+    pub fn read() -> Result<Self, String> {
+        let text = std::io::read_to_string(std::io::stdin()).map_err(|error| error.to_string())?;
+        Ok(Self::Only(text.lines().map(str::to_owned).collect()))
+    }
+
+    pub fn has(&self, path: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(paths) => paths.contains(path),
+        }
+    }
 }
 
 /// How many files a question names at most for one machine.

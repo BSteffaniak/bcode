@@ -139,6 +139,10 @@ pub enum Command {
     Agreed {
         /// What they agreed to.
         to: Box<Self>,
+        /// The files that may be replaced by it, where the user was told all of them. Another one that
+        /// came since then stays.
+        #[serde(default)]
+        only: Option<Vec<String>>,
     },
 }
 
@@ -146,14 +150,26 @@ impl Command {
     /// The same, after the user agreed to what is lost by it.
     #[must_use]
     pub fn agreed(self) -> Self {
-        Self::Agreed { to: Box::new(self) }
+        Self::Agreed {
+            to: Box::new(self),
+            only: None,
+        }
+    }
+
+    /// The same, after the user agreed that these files are replaced, and no others.
+    #[must_use]
+    pub fn agreed_to(self, paths: Vec<String>) -> Self {
+        Self::Agreed {
+            to: Box::new(self),
+            only: Some(paths),
+        }
     }
 
     /// What is to be done, and whether the user agreed to what is lost by it.
     #[must_use]
     pub fn plain(self) -> (Self, bool) {
         match self {
-            Self::Agreed { to } => (to.plain().0, true),
+            Self::Agreed { to, .. } => (to.plain().0, true),
             plain => (plain, false),
         }
     }
@@ -162,7 +178,7 @@ impl Command {
     #[must_use]
     pub fn machine(&self) -> Option<&MachineKey> {
         match self {
-            Self::Agreed { to } => to.machine(),
+            Self::Agreed { to, .. } => to.machine(),
             Self::Answer { session, .. }
             | Self::Message { session, .. }
             | Self::Interrupt { session } => Some(&session.machine),
@@ -189,7 +205,7 @@ impl Command {
     #[must_use]
     pub fn provider(&self) -> Option<&str> {
         match self {
-            Self::Agreed { to } => to.provider(),
+            Self::Agreed { to, .. } => to.provider(),
             Self::DeleteSnapshot { provider, .. }
             | Self::Check { provider }
             | Self::SignOut { provider }
@@ -206,7 +222,7 @@ impl Command {
     #[must_use]
     pub fn progress(&self) -> &'static str {
         match self {
-            Self::Agreed { to } => to.progress(),
+            Self::Agreed { to, .. } => to.progress(),
             Self::Answer { .. } => "Answering",
             Self::Message { .. } => "Sending",
             Self::Interrupt { .. } => "Interrupting",
@@ -233,7 +249,7 @@ impl Command {
     #[must_use]
     pub fn done(&self) -> &'static str {
         match self {
-            Self::Agreed { to } => to.done(),
+            Self::Agreed { to, .. } => to.done(),
             Self::Answer { .. } => "answered",
             Self::Message { .. } => "message sent",
             Self::Interrupt { .. } => "interrupted",
@@ -255,6 +271,15 @@ impl Command {
             Self::Own { .. } => "done",
         }
     }
+}
+
+/// What a command would replace, or take away for something new.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Replaced {
+    /// For people, one line each. They may name less than all of it.
+    pub lines: Vec<String>,
+    /// All of it, as [`Command::agreed_to`] takes it.
+    pub paths: Vec<String>,
 }
 
 /// An answer to an agent.

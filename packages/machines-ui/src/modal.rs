@@ -174,10 +174,15 @@ impl Confirm {
                 agreed: loses(&machine),
                 machine,
             },
-            command @ (Command::Copy { .. } | Command::Sync { .. })
-                if command.machine().is_some_and(loses) =>
-            {
-                command.agreed()
+            command @ (Command::Copy { .. } | Command::Sync { .. }) => {
+                let mut items = self.items.iter();
+                match items.find(|item| item.machine.as_ref() == command.machine()) {
+                    Some(item) if item.losses.is_nothing() => command,
+                    // Nobody could tell which, so that they agreed to any.
+                    Some(item) if matches!(item.losses, Losses::Unknown(_)) => command.agreed(),
+                    Some(item) => command.agreed_to(item.paths.clone()),
+                    None => command,
+                }
             }
             command => command,
         };
@@ -192,6 +197,8 @@ pub struct ConfirmItem {
     pub machine: Option<MachineKey>,
     pub name: String,
     pub losses: Losses,
+    /// The files that are replaced, all of them, where it is about files.
+    pub paths: Vec<String>,
 }
 
 impl ConfirmItem {
@@ -201,6 +208,7 @@ impl ConfirmItem {
             machine: None,
             name,
             losses: Losses::Known(vec![loses]),
+            paths: Vec::new(),
         }
     }
 }

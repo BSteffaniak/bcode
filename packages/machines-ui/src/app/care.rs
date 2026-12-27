@@ -201,6 +201,7 @@ impl MachinesUi {
                 machine: None,
                 name: name.to_owned(),
                 losses: Losses::Known(lines),
+                paths: Vec::new(),
             }],
             "Delete",
             vec![Command::DeleteSnapshot {

@@ -231,11 +231,15 @@ fn arguments(command: &Command, name: &str) -> Result<(Vec<String>, String), Str
     let mut input = String::new();
     let hours = |hours: &f64| option("hours", &hours.to_string());
     let words = match command {
-        Command::Agreed { to } => {
+        Command::Agreed { to, only } => {
             let (mut words, input) = arguments(to, name)?;
             // Without it, a command refuses when something is lost that nobody agreed to.
+            let (option, input) = only.as_ref().map_or(("--yes", input), |paths| {
+                let lines = paths.iter().flat_map(|path| [path, "\n"]);
+                ("--agreed", lines.collect())
+            });
             let names = words.iter().position(|word| word == "--");
-            words.insert(names.unwrap_or(words.len()), "--yes".to_owned());
+            words.insert(names.unwrap_or(words.len()), option.to_owned());
             return Ok((words, input));
         }
         Command::Create(new) => return Ok(create(new)),
@@ -543,6 +547,22 @@ mod tests {
         });
         assert_eq!(words.join(" "), "create --snapshot=some/base -- web");
         assert!(crate::cli::is_understood(&words));
+    }
+
+    #[test]
+    fn who_agreed_to_some_files_did_not_agree_to_others() {
+        let copy = Command::Copy {
+            machine: key(),
+            direction: Direction::There,
+            from: "/a".to_owned(),
+            to: "in/".to_owned(),
+        };
+        for command in [copy, Command::Sync { machine: key() }] {
+            let paths = vec!["in/a b".to_owned(), "in/c".to_owned()];
+            let (words, input) = arguments(&command.agreed_to(paths), "some/web").expect("words");
+            assert!(crate::cli::is_understood(&words), "{words:?}");
+            assert_eq!((&*words[1], &*input), ("--agreed", "in/a b\nin/c\n"));
+        }
     }
 
     #[test]

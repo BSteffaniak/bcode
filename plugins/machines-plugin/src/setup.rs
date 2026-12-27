@@ -3,6 +3,7 @@ use crate::{
     channel::MOST_INPUT,
     claude::{self, SignIn},
     config::{self, MachinesConfig},
+    ending::Agreed,
     github,
     providers::{Provider, seconds},
     record,
@@ -200,7 +201,7 @@ pub async fn prepare(
     }
     // A copied machine loses what the original had, also when it gets nothing itself.
     if !own || !share.is_empty() {
-        share.send(provider, machine, true).await?;
+        share.send(provider, machine, &Agreed::All).await?;
     }
     if let Some(sign_in) = sign_in {
         claude::apply(provider, machine, sign_in).await?;

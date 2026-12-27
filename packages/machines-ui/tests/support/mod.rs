@@ -12,8 +12,8 @@ use bcode_machines_ui::{
     models::{
         Abilities, Ability, AgentStatus, Allowance, Ask, AskKind, Checkout, Choice, Choices,
         Command, Conversation, Doing, Ending, Entry, Fleet, Life, MachineKey, MachineStatus, Notes,
-        ProviderState, ProviderStatus, Question, Reach, Sample, SessionKey, Snapshot, Speaker,
-        Usage,
+        ProviderState, ProviderStatus, Question, Reach, Replaced, Sample, SessionKey, Snapshot,
+        Speaker, Usage,
     },
 };
 use bmux_keyboard::parse_key_stroke;
@@ -49,7 +49,7 @@ pub struct FakeHost {
     /// Tells the losses of the next look, when it is there.
     pub withheld: Mutex<Option<oneshot::Receiver<Lost>>>,
     /// What exists where something is copied or sent to.
-    pub replaced: Mutex<Lost>,
+    pub replaced: Mutex<Result<Replaced, HostError>>,
     pub notes: Mutex<Result<Notes, HostError>>,
     pub offline: bool,
     pub theme: Mutex<(ComponentTheme, u64)>,
@@ -67,7 +67,7 @@ impl FakeHost {
             choices: Mutex::new(choices()),
             losses: Mutex::new(Ok(vec!["shop: 2 commits not pushed".to_owned()])),
             withheld: Mutex::default(),
-            replaced: Mutex::new(Ok(Vec::new())),
+            replaced: Mutex::new(Ok(Replaced::default())),
             notes: Mutex::new(Ok(Notes {
                 used: vec!["6.50 hours".to_owned(), "1.00 hours for each hour that it runs".to_owned()],
                 log: vec![
@@ -133,7 +133,7 @@ impl MachinesHost for FakeHost {
         Box::pin(async move { losses })
     }
 
-    fn replaced(&self, _command: Command) -> HostFuture<Vec<String>> {
+    fn replaced(&self, _command: Command) -> HostFuture<Replaced> {
         let replaced = self.replaced.lock().unwrap().clone();
         Box::pin(async move { replaced })
     }

@@ -9,7 +9,7 @@
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 
 use bcode_machines_ui_models::{
-    Choices, Command, Conversation, Ending, Fleet, MachineKey, Notes, SessionKey,
+    Choices, Command, Conversation, Ending, Fleet, MachineKey, Notes, Replaced, SessionKey,
 };
 use bmux_tui_components::theme::ComponentTheme;
 use tokio::sync::{mpsc, oneshot};
@@ -167,10 +167,10 @@ pub trait MachinesHost: Send + Sync {
     /// What a machine would lose by this, one line each. Nothing when nothing is lost.
     fn losses(&self, machine: MachineKey, ending: Ending) -> HostFuture<Vec<String>>;
 
-    /// What exists already and is replaced by this, or taken away for it, one line each. Nothing when
+    /// What exists already and is replaced by this, or taken away for it. Nothing when
     /// nothing is. The panel asks for it before files are copied and settings are sent, and asks the
     /// user then.
-    fn replaced(&self, command: Command) -> HostFuture<Vec<String>>;
+    fn replaced(&self, command: Command) -> HostFuture<Replaced>;
 
     /// What its provider knows about the past of a machine.
     fn notes(&self, machine: MachineKey) -> HostFuture<Notes>;

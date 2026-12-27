@@ -498,21 +498,37 @@ async fn settings_that_were_changed_there_are_held_back() {
     };
     let settings = ".config/bcode/bcode.toml";
     assert_eq!(
-        share("one = 1").send(provider, &machine, false).await,
+        share("one = 1")
+            .send(provider, &machine, &Agreed::nothing())
+            .await,
         Ok(true)
     );
     assert_eq!(home.read(settings), "one = 1");
     fs::write(home.path(settings), "mine = 1").expect("edit");
+    let edited = share("two = 2").changed(provider, &machine, &[]).await;
+    let edited = edited.expect("changed").all();
+    let only = |path: &str| Agreed::Only([path.to_owned()].into());
     // Each time, until they are replaced.
     for _ in 0..2 {
         assert_eq!(
-            share("two = 2").send(provider, &machine, false).await,
+            share("two = 2")
+                .send(provider, &machine, &Agreed::nothing())
+                .await,
             Ok(false)
         );
         assert_eq!(home.read(settings), "mine = 1");
     }
     assert_eq!(
-        share("two = 2").send(provider, &machine, true).await,
+        share("two = 2")
+            .send(provider, &machine, &only("other"))
+            .await,
+        Ok(false)
+    );
+    assert_eq!(home.read(settings), "mine = 1");
+    assert_eq!(
+        share("two = 2")
+            .send(provider, &machine, &only(&edited[0]))
+            .await,
         Ok(true)
     );
     assert_eq!(home.read(settings), "two = 2");

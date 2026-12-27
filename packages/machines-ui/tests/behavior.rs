@@ -7,7 +7,8 @@ use bcode_machines_ui::{
     FeedEvent, Focus, HostError,
     models::{
         Abilities, Ability, Answer, Ask, AskKind, Choice, Command, Conversation, Direction, Disk,
-        Doing, Entry, Fleet, Life, MachineStatus, OwnAction, Parameter, QuestionAnswer, Speaker,
+        Doing, Entry, Fleet, Life, MachineStatus, OwnAction, Parameter, QuestionAnswer, Replaced,
+        Speaker,
     },
 };
 use bmux_tui::{
@@ -609,7 +610,7 @@ fn whatever_a_provider_says_is_lost_is_asked_for() {
     panel.keys("tab enter");
     let commands = panel.commands();
     assert!(
-        matches!(&commands[..], [Command::Agreed { to }] if matches!(**to, Command::Extend { .. })),
+        matches!(&commands[..], [Command::Agreed { to, .. }] if matches!(**to, Command::Extend { .. })),
         "{commands:?}"
     );
 }
@@ -812,7 +813,11 @@ fn what_exists_is_replaced_only_after_a_question() {
     let mut panel = Panel::with(three(), WIDE);
     let machine = panel.ui.selected_machine().unwrap().clone();
     let there = "~/docs/notes.md as it is now";
-    *panel.host.replaced.lock().unwrap() = Ok(vec![there.to_owned()]);
+    let paths = vec!["docs/notes.md".to_owned()];
+    *panel.host.replaced.lock().unwrap() = Ok(Replaced {
+        lines: vec![there.to_owned()],
+        paths: paths.clone(),
+    });
     let copy = |panel: &mut Panel| {
         panel.keys("f tab");
         panel.paste("notes.md");
@@ -839,7 +844,8 @@ fn what_exists_is_replaced_only_after_a_question() {
         from: "notes.md".to_owned(),
         to: "docs/".to_owned(),
     };
-    assert_eq!(panel.commands(), [given.agreed()]);
+    // That file alone may be replaced.
+    assert_eq!(panel.commands(), [given.agreed_to(paths)]);
 
     // From it, this computer is what loses something.
     panel.keys("f right tab");

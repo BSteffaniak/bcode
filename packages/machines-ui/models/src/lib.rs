@@ -17,7 +17,9 @@ mod fleet;
 mod standing;
 
 pub use ability::{Abilities, Ability, OwnAction, Parameter};
-pub use command::{Answer, Command, Direction, Disk, Ending, NewMachine, NewTask, QuestionAnswer};
+pub use command::{
+    Answer, Command, Direction, Disk, Ending, NewMachine, NewTask, QuestionAnswer, Replaced,
+};
 pub use conversation::{Conversation, Entry, Speaker};
 pub use fleet::{
     AgentStatus, Allowance, Ask, AskKind, Checkout, Choice, Choices, Doing, Fleet, Life,

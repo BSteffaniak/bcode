@@ -6,7 +6,7 @@
 use std::{sync::Arc, time::Instant};
 
 use bcode_machines_ui_models::{
-    Ability, Command, Direction, Disk, Ending, MachineKey, ProviderState,
+    Ability, Command, Direction, Disk, Ending, MachineKey, ProviderState, Replaced,
 };
 
 use super::{Completion, MachinesUi, Response};
@@ -55,6 +55,7 @@ impl MachinesUi {
                 machine: Some(machine.key.clone()),
                 name: machine.name.clone(),
                 losses: Losses::Looking,
+                paths: Vec::new(),
             })
             .collect();
         let commands = machines
@@ -128,6 +129,7 @@ impl MachinesUi {
                     machine: None,
                     name: self.name_of(&command),
                     losses: Losses::Known(lines),
+                    paths: Vec::new(),
                 });
                 if loses { command.agreed() } else { command }
             })
@@ -157,6 +159,7 @@ impl MachinesUi {
                     command => self.name_of(command),
                 },
                 losses: Losses::Looking,
+                paths: Vec::new(),
             })
             .collect();
         let text = "What is there now is replaced. This cannot be undone.";
@@ -191,10 +194,15 @@ impl MachinesUi {
 
     fn look_up_losses(&self, question: u64, machine: MachineKey, ending: Ending) {
         let losses = self.host.losses(machine.clone(), ending);
+        let lines = |lines| Replaced {
+            lines,
+            paths: Vec::new(),
+        };
+        let losses = Box::pin(async move { losses.await.map(lines) });
         self.look_up(question, machine, losses);
     }
 
-    fn look_up(&self, question: u64, machine: MachineKey, losses: HostFuture<Vec<String>>) {
+    fn look_up(&self, question: u64, machine: MachineKey, losses: HostFuture<Replaced>) {
         let sender = self.completions.0.clone();
         let host = Arc::clone(&self.host);
         self.host.spawn(Box::pin(async move {
@@ -208,7 +216,7 @@ impl MachinesUi {
         &mut self,
         question: u64,
         key: &MachineKey,
-        result: Result<Vec<String>, HostError>,
+        result: Result<Replaced, HostError>,
         now: Instant,
     ) {
         // One that was asked before may be about something else.
@@ -221,7 +229,10 @@ impl MachinesUi {
         for item in &mut confirm.items {
             if item.machine.as_ref() == Some(key) {
                 item.losses = match result {
-                    Ok(lines) => Losses::Known(lines),
+                    Ok(told) => {
+                        item.paths = told.paths;
+                        Losses::Known(told.lines)
+                    }
                     Err(error) => Losses::Unknown(error.message),
                 };
                 break;

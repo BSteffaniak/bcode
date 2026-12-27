@@ -6,7 +6,7 @@ use crate::{
     claude::{self, ClaudeSignIn, SignIn},
     config::{self, AgentConfig, MachinesConfig, Settings},
     copy,
-    ending::{self, Lost},
+    ending::{self, Agreed, Lost},
     find::{Looked, Purpose, all_machines, find, look_up, missing},
     github, install,
     layers::{self, Layer},
@@ -30,7 +30,7 @@ use bcode_session_models::{SessionId, SessionSummary};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use futures_util::future::BoxFuture;
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     fmt::Write as _,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -249,6 +249,10 @@ enum Operation {
         /// Do not ask, whatever is replaced.
         #[arg(long, short)]
         yes: bool,
+        /// Do not ask, and replace only the files that standard input names, one on each line. For
+        /// programs that asked.
+        #[arg(long, hide = true, conflicts_with = "yes")]
+        agreed: bool,
     },
     /// Add layers from the configuration to machines. Those they already have are skipped.
     Apply(Apply),
@@ -635,7 +639,14 @@ async fn run_with(
             wares.set_up(provider, &machine).await?;
             setup::use_new_settings(provider, &machine).await
         }
-        Operation::Sync { which, yes } => sync(providers, settings, &which, yes).await,
+        Operation::Sync { which, yes, agreed } => {
+            let before = if agreed {
+                Some(Agreed::read()?)
+            } else {
+                yes.then_some(Agreed::All)
+            };
+            sync(providers, settings, &which, before).await
+        }
         // Handled above: they need neither providers nor a daemon.
         Operation::ClaudeToken { .. }
         | Operation::GithubLogin { .. }
@@ -997,7 +1008,7 @@ impl Wares {
         !(provider.info.existing && self.share.is_empty() && untouched)
     }
 
-    /// What was changed on a machine and would be replaced by sending everything again, one line each.
+    /// What was changed on a machine and would be replaced by sending everything again, by its path.
     /// `files` tells that those of the settings are sent too, as when it is set up.
     async fn replaced(
         &self,
@@ -1011,7 +1022,7 @@ impl Wares {
         }
         let files = setup::home_paths("files", files)?;
         let changed = self.share.changed(provider, machine, &files).await?;
-        Ok(ending::replaced(&changed.all()))
+        Ok(changed.all())
     }
 
     /// Ask before setting a machine up replaces files that were changed there.
@@ -1025,7 +1036,7 @@ impl Wares {
         if yes {
             return Ok(());
         }
-        let lines = self.replaced(provider, machine, true).await?;
+        let lines = ending::replaced(&self.replaced(provider, machine, true).await?);
         ending::agree_to(words, &[Lost::of(machine.name.clone(), &lines)], yes)
     }
 
@@ -1060,11 +1071,11 @@ impl Wares {
         mut self,
         provider: &Provider<'_>,
         machine: &Machine,
-        replace: bool,
+        agreed: &Agreed,
     ) -> Result<bool, String> {
         self.share.complete().await?;
         let shares = self.shares(provider, machine);
-        let whole = !shares || self.share.send(provider, machine, replace).await?;
+        let whole = !shares || self.share.send(provider, machine, agreed).await?;
         if !whole {
             // They differ until they are sent, so that this is told again.
             self.record.sent = None;
@@ -1121,7 +1132,10 @@ async fn refresh_one(
         Ok(wares) if wares.record.sent == sent => Ok(()),
         Ok(wares) => {
             eprintln!("{name}: sending what changed in your settings");
-            wares.send(provider, machine, false).await.map(drop)
+            wares
+                .send(provider, machine, &Agreed::nothing())
+                .await
+                .map(drop)
         }
         Err(error) => Err(error),
     };
@@ -1130,7 +1144,7 @@ async fn refresh_one(
     }
 }
 
-/// What was changed on a machine, and sending the settings again would replace, one line each.
+/// What was changed on a machine, and sending the settings again would replace, by its path.
 pub(crate) async fn replaced_by_sync(
     settings: &Settings,
     provider: &Provider<'_>,
@@ -1147,7 +1161,7 @@ async fn sync(
     providers: &Providers<'_>,
     settings: &Settings,
     which: &Which,
-    yes: bool,
+    before: Option<Agreed>,
 ) -> Result<(), String> {
     let mut chosen = choose(providers, which)
         .await
@@ -1161,9 +1175,9 @@ async fn sync(
              named,
          }| { *named || record::load(&provider.info.provider_id, machine).is_some() },
     );
-    // The machines where something is replaced, which the user agreed to.
-    let mut agreed = BTreeSet::new();
-    if !yes {
+    // What is replaced on each machine, which the user agreed to.
+    let mut agreed = BTreeMap::new();
+    if before.is_none() {
         let mut looks: Vec<BoxFuture<'_, _>> = Vec::new();
         for one in &chosen.machines {
             let look = replaced_by_sync(settings, one.provider, one.machine.clone());
@@ -1171,17 +1185,16 @@ async fn sync(
         }
         let looks = at_once(LOOKS_AT_ONCE, looks).await;
         let mut lost = Vec::new();
-        for (one, lines) in chosen.machines.iter().zip(looks) {
+        for (one, paths) in chosen.machines.iter().zip(looks) {
             // Sending fails for the same reason, and otherwise replaces nothing.
-            let lines = lines.unwrap_or_default();
-            if !lines.is_empty() {
-                agreed.insert(one.key());
-            }
+            let paths = paths.unwrap_or_default();
+            let lines = ending::replaced(&paths);
             lost.push(Lost::of(one.machine.name.clone(), &lines));
+            agreed.insert(one.key(), Agreed::Only(paths.into_iter().collect()));
         }
-        ending::agree_to(("Send your settings to", "sent"), &lost, yes)?;
+        ending::agree_to(("Send your settings to", "sent"), &lost, false)?;
     }
-    let agreed = &agreed;
+    let (agreed, before) = (&agreed, &before);
     chosen
         .each(|provider, machine| {
             Box::pin(async move {
@@ -1189,8 +1202,10 @@ async fn sync(
                 let machine = provider.usable(machine)?;
                 let record = record::load(&provider.info.provider_id, &machine).unwrap_or_default();
                 let wares = Wares::read(settings, provider, record, false).await?;
-                let replace = yes || agreed.contains(&key);
-                if wares.send(provider, &machine, replace).await? {
+                let nothing = Agreed::nothing();
+                let agreed = before.as_ref().or_else(|| agreed.get(&key));
+                let agreed = agreed.unwrap_or(&nothing);
+                if wares.send(provider, &machine, agreed).await? {
                     Ok("has your current settings".to_owned())
                 } else {
                     Err("it has not got everything".to_owned())
