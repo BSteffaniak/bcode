@@ -64,8 +64,9 @@ The agents sign in with one of two secrets:
 
 Allow workflows to open pull requests in the repository's settings, under Actions, or pass a
 `github-token` that may, and that may push branches. Without either, the changes are on a branch and
-the run links to it. GitHub starts no other workflows for a pull request that its own token opened; with
-a `github-token` of another account or app it does.
+the run links to it. Other workflows for a pull request that GitHub's own token opened wait until
+somebody with write access approves them there; with a `github-token` of another account or app they
+start by themselves.
 
 ### Which Bcode it uses
 
