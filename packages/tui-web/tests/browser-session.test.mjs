@@ -905,6 +905,27 @@ test('a message that does not settle in time is kept for its retry', async () =>
   assert.equal(JSON.parse(JSON.parse(f.recoveryState.value).submission).pending.text, 'slow');
 });
 
+test('opening a session waits a few times for a busy backend, and for nothing else', async () => {
+  for (const [code, failures, reads] of [['browser_busy', 2, 3], ['browser_busy', 99, 5], ['session_unavailable', 1, 1]]) {
+    let asked = 0;
+    const f = await fixture({ fetch: async () => jsonResponse(asked++ < failures ? { schema_version: 1, error: code } : { epoch: 'first' }) });
+    const opened = await f.mounting.then(async host => { await host.dispose(); return true; }, error => error.cause.code);
+    assert.equal(opened, failures < reads ? true : code);
+    assert.equal(asked, reads);
+    assert.equal(f.errors.length, opened === true ? 0 : 1, 'only the last failure is told');
+  }
+});
+
+test('a session that is left while it waits for the backend asks no more', async () => {
+  const lifetime = new AbortController();
+  let asked = 0;
+  const f = await fixture({ signal: lifetime.signal, fetch: async () => { asked++; return jsonResponse({ schema_version: 1, error: 'browser_busy' }); } });
+  await settle();
+  lifetime.abort();
+  await assert.rejects(f.mounting);
+  assert.equal(asked, 1);
+});
+
 test('a message found too long by its preparation is a draft again and the next one is not sent', async () => {
   let answer, sends = 0, tooLong = true;
   const f = await fixture({ enterSubmits: true, intents: [], capabilities: { managedPreparation: true }, fetch: async (url, options) => {

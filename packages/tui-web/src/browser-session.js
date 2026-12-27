@@ -18,6 +18,10 @@ const HISTORY_RESPONSE_LIMIT = 16 * 1024 * 1024 + 64 * 1024;
 // connections per origin; with the live long-poll and the snapshot poll this leaves room for
 // submissions, controls and artifact reads.
 const MAX_HISTORY_READS = 2;
+// How often a session is asked for the first time while others keep the backend, and the pause
+// between. The backend answers such a request after 4 s; one that is stuck ends after 10 to 20 s.
+const FIRST_OBSERVATIONS = 5;
+const FIRST_OBSERVATION_PAUSE_MS = 250;
 // Input events that wait to be applied. Successive text events merge, so typing does not fill it.
 // Pointer and wheel events have a limit of their own and never take the place of a key.
 const MAX_INPUTS = 256;
@@ -886,6 +890,16 @@ export async function mountBrowserSession({
     return `${path}&policy=${encodeURIComponent(revision)}`;
   }
   const refresh = () => exchange(observe);
+  async function firstRefresh() {
+    for (let attempt = 1; ; attempt++) {
+      try { return await refresh(); }
+      catch (error) {
+        if (disposed || attempt === FIRST_OBSERVATIONS || error.code !== 'browser_busy') throw error;
+      }
+      await pause(FIRST_OBSERVATION_PAUSE_MS);
+      if (disposed) throw new Error('session mount aborted');
+    }
+  }
   // Ends early with the session.
   function pause(ms) {
     return new Promise(resolve => {
@@ -1425,7 +1439,7 @@ export async function mountBrowserSession({
     for (const type of ['copy', 'cut']) container.addEventListener?.(type, copySelection, { signal: controller.signal });
     signal?.addEventListener('abort', externalAbort, { once: true });
     if (signal?.aborted) throw new Error('session mount aborted');
-    await start(refresh);
+    await start(firstRefresh);
     if (disposed) throw new Error('session mount aborted');
     inputHolds--;
     pumpInput();
