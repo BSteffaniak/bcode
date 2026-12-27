@@ -560,6 +560,19 @@ A tool can also be named by an alias that its plugin declares or by its permissi
 3. The [built-in default](#built-in-defaults) for the tool's own ID. An alias that says `true` does not turn on a tool that this turns off; use the tool's ID.
 4. An alias that says `true`, for a tool without a default.
 
+A tool that you turn off is off in native agents too, wherever [your rules reach them](#deny-rules-and-the-settings-of-native-agents):
+
+| Off in Bcode | Off in the native agent | In Claude Code |
+| --- | --- | --- |
+| `shell.run` or `command` | running commands | `Bash`, `Monitor` |
+| `filesystem.read` or `read` | reading and searching files | `Read`, `Grep`, `Glob`, `LS` |
+| `filesystem.write` or `write` | writing whole files | `Write` |
+| `filesystem.edit` or `edit` | changing files | `Edit`, `MultiEdit`, `NotebookEdit` |
+| `web.fetch` or `web` | fetching web pages | `WebFetch` |
+
+* This holds for `false` in the agent's `tools` and for an entry in `[tools] disabled`. For a native tool both names in a row are aliases, so `false` for either turns it off: `edit = false` with `"filesystem.edit" = true` leaves Bcode's edit tool on and the native one off.
+* `[tools] default = "none"` does **not** stop native commands and reads, because you may want just the agent's own tools. To stop them, turn off `shell.run` and `filesystem.read` by name. Native writes, edits and web fetches that no rule matches do need Bcode's tool to be enabled, so `none` denies them unless `enabled` lists it.
+
 An agent whose own `tools` map enables no tool that changes files (`filesystem.write`, `filesystem.edit`, `filesystem.multi_edit` and `vim_edit.apply` are `false` or missing) is also denied the shell equivalents `tee`, `touch`, `cp`, `mv`, `rm`, `mkdir` and `sed -i` in `shell.run`, even where `"*" = "allow"`. The built-in `plan` agent is one.
 
 * A command rule that names the command wins, so `"mkdir *" = "allow"` or `"tee /tmp/*" = "allow"` permits what it matches. For `sed`, the rule has to name `-i` or `--in-place`, as in `"sed -i *"`.

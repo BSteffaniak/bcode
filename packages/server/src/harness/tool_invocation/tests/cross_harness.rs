@@ -905,6 +905,27 @@ async fn an_approval_is_refused_when_the_agent_of_the_session_cannot_be_read() {
     drop(state);
 }
 
+const PERMISSIONS_STATE: &str = "BCODE_PERMISSIONS_STATE";
+
+/// Run `test` again in a process of its own with `marker` set, because the policy reads the state
+/// file that the environment names.
+fn run_with_own_permissions_state(test: &str, marker: &str) {
+    let home = tempfile::tempdir().expect("home");
+    let output = std::process::Command::new(std::env::current_exe().expect("executable"))
+        .args(["--exact", test, "--nocapture"])
+        .env(marker, "1")
+        .env("HOME", home.path())
+        .env(PERMISSIONS_STATE, home.path().join("permissions.toml"))
+        .output()
+        .expect("isolated test");
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// What the host says about calls of Claude Code that wait before its own settings apply.
 async fn judged(
     state: &Arc<ServerState>,
@@ -1047,6 +1068,111 @@ async fn native_file_changes_without_a_rule_follow_the_tools_of_the_agent() {
 }
 
 #[tokio::test]
+async fn native_tools_are_off_where_the_user_turned_the_tool_of_bcode_off() {
+    use HarnessNativeVerdictKind::{Deny, Pass};
+    const TEST: &str = "harness::tool_invocation::tests::cross_harness::native_tools_are_off_where_the_user_turned_the_tool_of_bcode_off";
+    const MARKER: &str = "BCODE_SERVER_ISOLATED_NATIVE_TOOLS";
+    if std::env::var_os(MARKER).is_none() {
+        run_with_own_permissions_state(TEST, MARKER);
+        return;
+    }
+    let state_file = std::env::var_os(PERMISSIONS_STATE).expect("state file");
+    let (_root, state, session) = approvals_fixture().await;
+    let calls = [
+        ("Bash", serde_json::json!({ "command": "ls" })),
+        ("Monitor", serde_json::json!({ "command": "ls" })),
+        ("Read", serde_json::json!({ "file_path": "a" })),
+        // Without a path, a search names nothing that a rule could judge.
+        ("Grep", serde_json::json!({ "pattern": "a" })),
+        ("Write", serde_json::json!({ "file_path": "a" })),
+        ("Edit", serde_json::json!({ "file_path": "a" })),
+        (
+            "WebFetch",
+            serde_json::json!({ "url": "https://x.test/", "prompt": "a" }),
+        ),
+        ("TodoWrite", serde_json::json!({ "todos": [] })),
+    ];
+    let denied = async |remembered: &str, rules: &str| {
+        std::fs::write(&state_file, remembered).expect("state");
+        configure_rules(&state, session, rules).await;
+        judged(&state, session, &calls)
+            .await
+            .into_iter()
+            .zip(&calls)
+            .filter_map(|((decision, _), (tool, _))| {
+                assert!(matches!(decision, Deny | Pass), "{tool}: {decision:?}");
+                (decision == Deny).then_some(*tool)
+            })
+            .collect::<Vec<_>>()
+    };
+    let commands = ["Bash", "Monitor"];
+    let reads = ["Read", "Grep"];
+    let changes = ["Write", "Edit", "WebFetch"];
+
+    // Nothing is off in a default configuration.
+    assert_eq!(denied("", "").await, [""; 0]);
+
+    // By category, which only the state file may name.
+    for (tools, expected) in [
+        ("command = false", &commands[..]),
+        ("read = false", &reads),
+        ("write = false", &["Write"]),
+        ("edit = false", &["Edit"]),
+        ("web = false", &["WebFetch"]),
+        // Both name the native tool from outside, so the one that turns it off wins.
+        ("edit = false\n\"filesystem.edit\" = true", &["Edit"]),
+        ("edit = false\nEdit = true", &[]),
+        ("edit = true", &[]),
+    ] {
+        let remembered = format!("[agent.build.tools]\n{tools}\n");
+        assert_eq!(denied(&remembered, "").await, expected, "{tools}");
+    }
+
+    // By the tool of Bcode, for the agent or for all of them.
+    for (tool, expected) in [
+        ("shell.run", &commands[..]),
+        ("filesystem.read", &reads),
+        ("filesystem.write", &["Write"]),
+        ("filesystem.edit", &["Edit"]),
+        ("web.fetch", &["WebFetch"]),
+    ] {
+        for rules in [
+            format!("[agent.build.tools]\n\"{tool}\" = false\n"),
+            format!("[tools]\ndefault = \"all\"\n[agent.build.tools]\n\"{tool}\" = false\n"),
+            format!("[tools]\ndisabled = [\"{tool}\"]\n"),
+            format!("[tools]\ndefault = \"all\"\ndisabled = [\"{tool}\"]\n"),
+        ] {
+            assert_eq!(denied("", &rules).await, expected, "{rules}");
+        }
+    }
+
+    // `none` chooses among the tools of Bcode. Commands and reads of the native agent stay.
+    let none = "[tools]\ndefault = \"none\"\n";
+    assert_eq!(denied("", none).await, changes);
+    let none_but_edit = format!("{none}enabled = [\"filesystem.edit\"]\n");
+    let remembered = "[agent.build.tools]\nedit = true\n";
+    assert_eq!(
+        denied(remembered, &none_but_edit).await,
+        ["Write", "WebFetch"]
+    );
+    let none_and_no_shell = format!("{none}disabled = [\"shell.run\"]\n");
+    assert_eq!(
+        denied("", &none_and_no_shell).await,
+        [&commands[..], &changes].concat()
+    );
+
+    // The built-in plan agent has the shell and reads too.
+    state
+        .sessions
+        .append_agent_changed(session, "plan".to_owned())
+        .await
+        .expect("switch to plan");
+    let on_plan = denied("", "").await;
+    assert!(!on_plan.contains(&"Read") && !on_plan.contains(&"Bash"));
+    drop(state);
+}
+
+#[tokio::test]
 async fn a_native_write_meets_the_write_rules_and_the_edit_rules() {
     use HarnessNativeVerdictKind::{Deny, Pass};
     let (_root, state, session) = approvals_fixture().await;
@@ -1105,27 +1231,11 @@ async fn native_calls_ask_while_a_part_of_the_rules_cannot_be_read() {
     use HarnessNativeVerdictKind::{Ask, Deny, Pass};
     const TEST: &str = "harness::tool_invocation::tests::cross_harness::native_calls_ask_while_a_part_of_the_rules_cannot_be_read";
     const MARKER: &str = "BCODE_SERVER_ISOLATED_NATIVE_PERMISSIONS";
-    const STATE: &str = "BCODE_PERMISSIONS_STATE";
     if std::env::var_os(MARKER).is_none() {
-        // The policy reads the state file that the environment names, so the test runs in a
-        // process of its own.
-        let home = tempfile::tempdir().expect("home");
-        let output = std::process::Command::new(std::env::current_exe().expect("executable"))
-            .args(["--exact", TEST, "--nocapture"])
-            .env(MARKER, "1")
-            .env("HOME", home.path())
-            .env(STATE, home.path().join("permissions.toml"))
-            .output()
-            .expect("isolated test");
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        run_with_own_permissions_state(TEST, MARKER);
         return;
     }
-    let state_file = std::env::var_os(STATE).expect("state file");
+    let state_file = std::env::var_os(PERMISSIONS_STATE).expect("state file");
     let (_root, state, session) = approvals_fixture().await;
     let rules =
         format!("{BUILD_RULES}write = {{ \"**\" = \"allow\", \"**/secret\" = \"deny\" }}\n");

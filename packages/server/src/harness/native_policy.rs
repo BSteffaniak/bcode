@@ -77,16 +77,16 @@ pub fn policy_operation(
     })
 }
 
-/// Bcode's own tool for `operation`. Whether the agent has it decides whether it may use the native
-/// tool where no rule matches.
-fn bcode_tool(operation: &ToolPolicyOperation) -> Option<&'static str> {
+/// The names under which the user may turn off a native tool declared as `operation`: Bcode's own
+/// tool for it and the permission category.
+const fn tool_aliases(operation: NativeToolOperation) -> &'static [&'static str] {
     match operation {
-        ToolPolicyOperation::Write { category, .. } if category == "edit" => {
-            Some("filesystem.edit")
-        }
-        ToolPolicyOperation::Write { .. } => Some("filesystem.write"),
-        ToolPolicyOperation::Web { .. } => Some("web.fetch"),
-        _ => None,
+        NativeToolOperation::Command => &["shell.run", "command"],
+        NativeToolOperation::Read => &["filesystem.read", "read"],
+        NativeToolOperation::Write => &["filesystem.write", "write"],
+        NativeToolOperation::Edit => &["filesystem.edit", "edit"],
+        NativeToolOperation::Web => &["web.fetch", "web"],
+        NativeToolOperation::ReadOnly => &[],
     }
 }
 
@@ -248,9 +248,12 @@ pub async fn judge_calls(
                 .ok()
                 .and_then(|input| policy_operation(declaration, &input));
             let evaluation = match operation {
-                Some(operation) => evaluate(state, session_id, &call.tool_name, operation)
-                    .await
-                    .ok(),
+                Some(operation) => {
+                    let aliases = tool_aliases(declaration.operation);
+                    evaluate(state, session_id, &call.tool_name, aliases, operation)
+                        .await
+                        .ok()
+                }
                 None => None,
             };
             call_decision(evaluation.map(|evaluation| evaluation.response))
@@ -365,8 +368,8 @@ fn working_directory(
         .map_err(|_| config.refuses_instead_of_asking(agent_id))
 }
 
-/// Evaluate `operation` of a native tool under the session's agent, and tell the session when a
-/// part of its rules cannot be read.
+/// Evaluate `operation` of a native tool, which `aliases` name too, under the session's agent, and
+/// tell the session when a part of its rules cannot be read.
 ///
 /// # Errors
 /// When the policy could not be evaluated: whether the agent refuses instead of asking.
@@ -374,6 +377,7 @@ async fn evaluate(
     state: &std::sync::Arc<crate::ServerState>,
     session_id: SessionId,
     tool_name: &str,
+    aliases: &[&str],
     operation: ToolPolicyOperation,
 ) -> Result<Evaluation, bool> {
     let config = state.session_config(session_id).await;
@@ -390,10 +394,7 @@ async fn evaluate(
         agent_id: agent_id.clone(),
         tool_name: tool_name.to_owned(),
         requires_permission: !matches!(operation, ToolPolicyOperation::ReadOnly),
-        aliases: bcode_tool(&operation)
-            .map(str::to_owned)
-            .into_iter()
-            .collect(),
+        aliases: aliases.iter().map(|&alias| alias.to_owned()).collect(),
         operation,
         claimed: false,
         policy_profile: None,
@@ -445,6 +446,8 @@ async fn agent_decision(
     input: Option<&serde_json::Value>,
 ) -> Option<AgentAnswer> {
     let tool_name = approval.tool_name.as_deref().unwrap_or("native_tool");
+    let aliases = declared_tool(state, plugin_id, tool_name)
+        .map_or(&[][..], |declaration| tool_aliases(declaration.operation));
     let operation = declared_operation(state, plugin_id, approval, input);
     let unjudged = operation.as_ref().err().cloned();
     // A call that no rule can judge is only asked about to learn whether anybody answers; what
@@ -461,7 +464,7 @@ async fn agent_decision(
     let Evaluation {
         response,
         read_only,
-    } = match evaluate(state, session_id, tool_name, operation).await {
+    } = match evaluate(state, session_id, tool_name, aliases, operation).await {
         Ok(evaluation) => evaluation,
         Err(never_asks) => return never_asks.then(|| refused(crate::POLICY_UNAVAILABLE)),
     };

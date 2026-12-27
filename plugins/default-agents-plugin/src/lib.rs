@@ -584,16 +584,52 @@ fn expose_claimed_tools(
     }
 }
 
+/// The tools of Bcode that a native agent's own tools have as an alias, and whether a native tool
+/// needs that one to be selected.
+///
+/// Commands and reads do not: whoever selects no tools of Bcode may want just the agent's own.
+const NATIVE_COUNTERPARTS: [(&str, bool); 5] = [
+    ("shell.run", false),
+    ("filesystem.read", false),
+    ("filesystem.write", true),
+    ("filesystem.edit", true),
+    ("web.fetch", true),
+];
+
+/// Whether `request` is for a native agent's own tool, which names a tool of Bcode as an alias.
+fn is_native_tool(request: &EvaluateToolCallRequest) -> bool {
+    NATIVE_COUNTERPARTS
+        .iter()
+        .any(|(tool, _)| request.aliases.iter().any(|alias| alias == tool))
+}
+
+/// Apply the `[tools]` selection for the evaluation of `request`.
+///
+/// A native tool follows what the user turns off by one of its aliases. That an alias is merely
+/// not selected counts only for the [counterparts](NATIVE_COUNTERPARTS) that it needs.
 fn apply_tool_selection_for_evaluation(
     agent: &mut AgentConfig,
     tools_config: &bcode_config::ToolsConfig,
-    requested_tool: &str,
+    request: &EvaluateToolCallRequest,
 ) {
+    let native = is_native_tool(request);
+    let native_is_off = native && agent.tools.get(&request.tool_name) == Some(&false);
     apply_tool_selection(agent, tools_config, &[]);
+    let disabled = tools_config.disabled_tools();
     if tools_config.default == bcode_config::ToolDefaultMode::All
-        && !tools_config.disabled_tools().contains(requested_tool)
+        && !native_is_off
+        && !disabled.contains(&request.tool_name)
+        && !request.aliases.iter().any(|alias| disabled.contains(alias))
     {
-        agent.tools.insert(requested_tool.to_string(), true);
+        agent.tools.insert(request.tool_name.clone(), true);
+    }
+    if native {
+        for alias in &request.aliases {
+            let needed = NATIVE_COUNTERPARTS.contains(&(alias.as_str(), true));
+            if !needed && !disabled.contains(alias) && agent.tools.get(alias) == Some(&false) {
+                agent.tools.remove(alias);
+            }
+        }
     }
 }
 
@@ -649,7 +685,7 @@ fn call_policy(request: &EvaluateToolCallRequest) -> Result<CallPolicy, Unjudged
     };
     source.turn_off_by_alias(&mut agent, rules_of, request);
     let own_tools = agent.tools.clone();
-    apply_tool_selection_for_evaluation(&mut agent, &tools_config, &request.tool_name);
+    apply_tool_selection_for_evaluation(&mut agent, &tools_config, request);
     if let Some(profile) = &request.client_profile {
         apply_profile_preauthorization(&mut agent, profile, &request.tool_name);
     }
@@ -3014,6 +3050,25 @@ edit = { "/work/locked" = "deny" }
             let state = format!("[agent.build.tools]\n{tools}\n");
             let response = answer(Some(RULES), &state, "filesystem.edit", edit("/work/a"));
             assert_eq!(response.decision, expected, "{tools}");
+        }
+    }
+
+    #[test]
+    fn a_tool_with_a_disabled_alias_is_off_while_all_tools_are_on() {
+        use AgentDecision::{Allow, Deny};
+        for (selection, expected) in [
+            ("", Allow),
+            ("disabled = [\"filesystem.edit\"]", Deny),
+            ("disabled = [\"edit\"]", Deny),
+            // The tool's own name is more specific.
+            (
+                "disabled = [\"edit\"]\nenabled = [\"filesystem.edit\"]",
+                Allow,
+            ),
+        ] {
+            let effective = format!("{RULES}\n[tools]\ndefault = \"all\"\n{selection}\n");
+            let response = answer(Some(&effective), "", "filesystem.edit", edit("/work/a"));
+            assert_eq!(response.decision, expected, "{selection}");
         }
     }
 
