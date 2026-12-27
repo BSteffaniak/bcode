@@ -99,7 +99,8 @@ github  a1b2c3d4  GitHub sign-in  of me, made 2026-03-02, ended 2026-12-27  revo
 The fingerprint is the beginning of a hash. It tells two credentials apart and says nothing about them. The
 running machines are asked what they have. For the others, what they got last is remembered, and
 "may have it" stands where nobody noted that, as for machines that were set up by an earlier version.
-`--json` prints the same for programs.
+When not everything about one is known, such as when no enabled plugin can end it, its state says why.
+`--json` prints the credentials for programs.
 
 `--check` also asks the services whether each can be used now, such as `used up until 2026-12-29 15:00 UTC`.
 Claude Code tells that only by answering a question, which uses a little of your plan.

@@ -431,10 +431,13 @@ pub struct Listed {
     /// When it was ended at its service.
     pub ended: Option<u64>,
     pub machines: Vec<ListedMachine>,
-    /// What stops working when it is revoked, one line each, where that was asked for.
+    /// What stops working when it is revoked, one line each, where that was asked for. Commands tell
+    /// this when they ask before they revoke it.
+    #[cfg(any(test, feature = "tui"))]
     #[serde(skip)]
     pub loses: Vec<String>,
     /// Whether only the user can end it, on a page.
+    #[cfg(feature = "tui")]
     #[serde(skip)]
     pub by_hand: bool,
     /// What its service says of it now, where that was asked for.
@@ -584,8 +587,10 @@ pub async fn list(
             state,
             check,
             machines,
+            #[cfg(any(test, feature = "tui"))]
             loses,
             problem,
+            #[cfg(feature = "tui")]
             by_hand: kind.is_some_and(|kind| kind.told.by_hand),
             ended: entry.ended.map(|ended| ended.at),
             kind: entry.kind,
@@ -648,6 +653,17 @@ impl Listed {
         parts.join(", ")
     }
 
+    /// Its state, with what its service says of it and why not everything is known.
+    fn standing(&self) -> String {
+        let check = self.check.as_ref().map(Checked::words);
+        let parts = [
+            Some(self.state.words().to_owned()),
+            check,
+            self.problem.clone(),
+        ];
+        parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+    }
+
     /// The machines that have it.
     #[must_use]
     pub fn on(&self) -> String {
@@ -678,16 +694,12 @@ async fn show(providers: &Providers<'_>, json: bool, check: bool) -> Result<(), 
         );
     }
     for one in listed {
-        let mut state = one.state.words().to_owned();
-        if let Some(check) = &one.check {
-            state = format!("{state}, {}", check.words());
-        }
         let parts = [
             &*one.kind,
             &one.fingerprint,
             &one.title,
             &one.dates(),
-            &state,
+            &one.standing(),
             &one.on(),
         ];
         println!("{}", parts.map(printable).join("\t"));

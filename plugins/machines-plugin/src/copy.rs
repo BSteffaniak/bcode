@@ -427,6 +427,7 @@ pub fn lost_there(paths: &[String]) -> Vec<String> {
 
 /// What a copy to a machine would replace there, by the paths there. It is looked up without changing
 /// anything.
+#[cfg(any(test, feature = "tui"))]
 pub async fn replaced_there(
     provider: &Provider<'_>,
     machine: &Machine,
@@ -439,6 +440,7 @@ pub async fn replaced_there(
 }
 
 /// What a copy from a machine would replace on this computer.
+#[cfg(any(test, feature = "tui"))]
 pub async fn replaced_here(
     provider: &Provider<'_>,
     machine: &Machine,

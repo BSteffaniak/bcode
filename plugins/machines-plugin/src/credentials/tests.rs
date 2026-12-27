@@ -677,6 +677,11 @@ async fn a_damaged_file_or_a_broken_plugin_hides_no_other_credential() {
     for part in ["Its program on web", "not known", "is broken"] {
         assert!(loses.contains(part), "{loses}");
     }
+    let standing = list[0].standing();
+    assert!(
+        standing.starts_with("in use, ") && standing.contains("is broken"),
+        "{standing}"
+    );
     service.breaks(&[]);
 
     // Not even its own: a machine still has it.
