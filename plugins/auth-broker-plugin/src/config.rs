@@ -21,18 +21,31 @@ impl ServeRequest {
             return Err("broker lease_seconds must be between 1 and 900; renewal is unsupported");
         }
         let serves_workflows = !self.allow.is_empty();
-        if self.invocation_id.is_empty()
-            || self.invocation_id.len() > 128
-            || (!serves_workflows && self.relay.is_none())
-            || (serves_workflows && self.audience.is_empty())
-            || self.audience.len() > 256
-            || self.allow.len() > 64
-            || !(1..=4096).contains(&self.max_leases)
-            || self
-                .bind_address()
-                .is_none_or(|bind| !bind.ip().is_loopback() && !self.trusted_tls_ingress)
-        {
-            return Err("invalid broker configuration");
+        if self.invocation_id.is_empty() || self.invocation_id.len() > 128 {
+            return Err("invalid broker invocation_id: it must have 1 to 128 bytes");
+        }
+        if !serves_workflows && self.relay.is_none() {
+            return Err("the broker has nothing to serve: configure allow or relay");
+        }
+        if serves_workflows && self.audience.is_empty() {
+            return Err("broker audience is missing; workflows in allow need it");
+        }
+        if self.audience.len() > 256 {
+            return Err("broker audience must not exceed 256 bytes");
+        }
+        if self.allow.len() > 64 {
+            return Err("broker allow must not have more than 64 workflows");
+        }
+        if !(1..=4096).contains(&self.max_leases) {
+            return Err("broker max_leases must be between 1 and 4096");
+        }
+        let Some(bind) = self.bind_address() else {
+            return Err("broker bind must be a socket address, such as 127.0.0.1:8080");
+        };
+        if !bind.ip().is_loopback() && !self.trusted_tls_ingress {
+            return Err(
+                "broker bind is not a loopback address; that needs trusted_tls_ingress = true",
+            );
         }
         for rule in &self.allow {
             if rule.repository_id.is_empty()
@@ -95,6 +108,30 @@ mod tests {
             "owners": [], "credentials": [], "registry_file": "/data/machines.json"
         });
         assert!(valid(&value));
+    }
+
+    #[test]
+    fn a_refusal_names_the_setting() {
+        for (setting, wrong) in [
+            ("invocation_id", serde_json::json!("")),
+            ("audience", "".into()),
+            ("audience", "a".repeat(257).into()),
+            ("allow", serde_json::json!([])),
+            ("max_leases", 0.into()),
+            ("bind", "localhost".into()),
+            ("trusted_tls_ingress", false.into()),
+        ] {
+            let mut value = configuration();
+            if setting == "trusted_tls_ingress" {
+                value["bind"] = "0.0.0.0:8080".into();
+            }
+            value[setting] = wrong;
+            let error = serde_json::from_value::<ServeRequest>(value)
+                .expect("request")
+                .validate()
+                .expect_err(setting);
+            assert!(error.contains(setting), "{setting}: {error}");
+        }
     }
 
     #[test]
