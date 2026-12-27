@@ -4,6 +4,9 @@ mod background_store_tests;
 mod native_parity_tests;
 #[path = "observation_cycle_tests.rs"]
 mod observation_cycle_tests;
+#[cfg(unix)]
+#[path = "retry_memory_tests.rs"]
+mod retry_memory_tests;
 
 use super::*;
 use bcode_claude_code::{Event, NativeMessage, Settlement};

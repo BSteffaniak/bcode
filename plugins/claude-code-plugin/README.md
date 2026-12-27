@@ -183,9 +183,10 @@ interrupts and tool-queue drains are never queued behind it.
 * Each observation page cycle pumps staged native records until the page budget is
   used or execution evidence needs host acknowledgement or hydration. Records
   without execution evidence do not each cost a host round trip.
-* Mutation caches hold at most 256 entries each per live process and refuse further
-  ones as `Unavailable`. Submissions leave once their acknowledged attempts are
-  retired; responses and controls stay until the process is released. Canonical host admission must deduplicate
+* Mutation caches hold at most 256 entries each per live process. Submissions leave once
+  their acknowledged attempts are retired. For a new response or control, the oldest one
+  whose outcome is known leaves; one whose outcome is unknown stays. Only when nothing may
+  leave is a further one refused as `Unavailable`. Canonical host admission must deduplicate
   lifetime identities **before** dispatch, including after cache eviction/restart.
   A cache miss always reconciles uncertain, never not-applied. This integration
   requirement must be verified before enabling mutation routing.

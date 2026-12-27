@@ -60,6 +60,13 @@ while IFS= read -r frame; do
           ;;
       esac
       ;;
+    *'"type":"control_response"'*)
+      # The next approval is asked for once the last one was answered.
+      if [ "$FAKE_CASE" = "approvals" ]; then
+        approval=$((approval + 1))
+        printf '{"type":"control_request","request_id":"approval-%s","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"/fixture"},"tool_use_id":"tool-%s"}}\n' "$approval" "$approval"
+      fi
+      ;;
     *'"type":"user"'*)
       case "$FAKE_CASE" in
         identity_confirm|identity_mismatch|resume)
@@ -77,6 +84,10 @@ while IFS= read -r frame; do
           printf '%s\n' '{"type":"rate_limit_event","session_id":"native-auto"}'
           printf '%s\n' '{"type":"result","uuid":"00000000-0000-4000-8000-000000000003","user_message_uuid":"00000000-0000-4000-8000-000000000001","session_id":"native-auto","is_error":false,"queued_turn_count":0}'
           printf '%s\n' '{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"native-auto","sdk_host_only":true}'
+          ;;
+        approvals)
+          approval=1
+          printf '%s\n' '{"type":"control_request","request_id":"approval-1","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"/fixture"},"tool_use_id":"tool-1"}}'
           ;;
         callbacks)
           printf '%s\n' '{"type":"control_request","request_id":"a","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[]}}}'

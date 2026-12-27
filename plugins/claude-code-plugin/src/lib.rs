@@ -40,7 +40,9 @@ use bcode_harness_models::{
 };
 use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::definition::product_service_context;
-use bcode_plugin_sdk::harness::{ToolQueueAttempt, admit_harness_request, hold_tool_queue_drain};
+use bcode_plugin_sdk::harness::{
+    RetryMemory, ToolQueueAttempt, admit_harness_request, hold_tool_queue_drain,
+};
 use bcode_plugin_sdk::{NativeServiceContext, ServiceEventEmitter, activation};
 use bmux_plugin_sdk::author::{self, Call, Declarations, Error, Plugin};
 use config::{Config, InstanceConfig, InvocationCredential};
@@ -298,8 +300,8 @@ struct Process {
     client: ClaudeClient,
     stream: Arc<Mutex<StreamState>>,
     submissions: BTreeMap<String, (HarnessSubmission, HarnessReceipt)>,
-    responses: BTreeMap<String, HarnessResponse>,
-    controls: BTreeMap<String, &'static str>,
+    responses: RetryMemory<()>,
+    controls: RetryMemory<()>,
     released_close: Option<HarnessControlRequest>,
     closed: bool,
 }
@@ -1281,10 +1283,10 @@ impl PluginState {
         response: &HarnessResponse,
     ) -> Result<HarnessServiceResponseKind, HarnessFailure> {
         let process = self.process(instance, target)?;
-        if process.responses.contains_key(&response.response_id) {
+        if process.responses.get(&response.response_id).is_some() {
             return Err(HarnessFailure::Uncertain);
         }
-        if process.responses.len() >= MAX_RETAINED_MUTATIONS || process.closed {
+        if process.closed {
             return Err(HarnessFailure::Unavailable);
         }
         let native = {
@@ -1300,14 +1302,14 @@ impl PluginState {
                 .response(response)
                 .map_err(|_| HarnessFailure::StaleGeneration)?
         };
-        process
-            .responses
-            .insert(response.response_id.clone(), response.clone());
-        process
-            .client
-            .respond(&response.request_id, native)
-            .await
-            .map_err(|_| HarnessFailure::Uncertain)?;
+        if !process.responses.begin(&response.response_id, ()) {
+            return Err(HarnessFailure::Unavailable);
+        }
+        let sent = process.client.respond(&response.request_id, native).await;
+        if outcome_known(&sent) {
+            process.responses.settle(&response.response_id, ());
+        }
+        sent.map_err(|_| HarnessFailure::Uncertain)?;
         process
             .stream
             .lock()
@@ -1324,7 +1326,6 @@ impl PluginState {
         control: &HarnessControlRequest,
         close: bool,
     ) -> Result<HarnessServiceResponseKind, HarnessFailure> {
-        let operation = if close { "close" } else { "interrupt" };
         // A process whose transport already ended can still be closed: its reap is the
         // release evidence that lets the conversation resume.
         let process = if close {
@@ -1342,16 +1343,13 @@ impl PluginState {
         } else {
             self.process(instance, &control.target)?
         };
-        if process.controls.contains_key(&control.mutation_id) {
+        if process.controls.get(&control.mutation_id).is_some() {
             return Err(HarnessFailure::Uncertain);
         }
-        if process.controls.len() >= MAX_RETAINED_MUTATIONS {
+        if !process.controls.begin(&control.mutation_id, ()) && !close {
             return Err(HarnessFailure::Unavailable);
         }
-        process
-            .controls
-            .insert(control.mutation_id.clone(), operation);
-        if operation == "close" {
+        if close {
             {
                 let mut stream = process
                     .stream
@@ -1372,11 +1370,11 @@ impl PluginState {
             process.released_close = Some(control.clone());
             process.closed = true;
         } else {
-            process
-                .client
-                .interrupt()
-                .await
-                .map_err(|_| HarnessFailure::Uncertain)?;
+            let sent = process.client.interrupt().await;
+            if outcome_known(&sent) {
+                process.controls.settle(&control.mutation_id, ());
+            }
+            sent.map_err(|_| HarnessFailure::Uncertain)?;
         }
         Ok(HarnessServiceResponseKind::Acknowledged {
             mutation_id: control.mutation_id.clone(),
@@ -1391,11 +1389,8 @@ impl PluginState {
     ) -> Result<HarnessServiceResponseKind, HarnessFailure> {
         use bcode_harness_models::{HarnessPermissionMode, HarnessSessionSetting};
         let process = self.process(instance, &configure.target)?;
-        if process.controls.contains_key(&configure.mutation_id) {
+        if process.controls.get(&configure.mutation_id).is_some() {
             return Err(HarnessFailure::Uncertain);
-        }
-        if process.controls.len() >= MAX_RETAINED_MUTATIONS {
-            return Err(HarnessFailure::Unavailable);
         }
         let result = match &configure.setting {
             HarnessSessionSetting::Model { model_id } => {
@@ -1406,9 +1401,9 @@ impl PluginState {
                     // Never queue a switch behind an active foreground turn.
                     return Err(HarnessFailure::Conflict);
                 }
-                process
-                    .controls
-                    .insert(configure.mutation_id.clone(), "configure");
+                if !process.controls.begin(&configure.mutation_id, ()) {
+                    return Err(HarnessFailure::Unavailable);
+                }
                 process
                     .client
                     .select_model(&process.models, model_id)
@@ -1416,9 +1411,9 @@ impl PluginState {
                     .map(|_| ())
             }
             HarnessSessionSetting::PermissionMode { mode } => {
-                process
-                    .controls
-                    .insert(configure.mutation_id.clone(), "configure");
+                if !process.controls.begin(&configure.mutation_id, ()) {
+                    return Err(HarnessFailure::Unavailable);
+                }
                 process
                     .client
                     .set_permission_mode(match mode {
@@ -1433,6 +1428,9 @@ impl PluginState {
                     .await
             }
         };
+        if outcome_known(&result) {
+            process.controls.settle(&configure.mutation_id, ());
+        }
         result.map_err(|error| configure_failure(&error))?;
         Ok(HarnessServiceResponseKind::Acknowledged {
             mutation_id: configure.mutation_id.clone(),
@@ -1801,8 +1799,8 @@ impl PluginState {
                 client,
                 stream,
                 submissions: BTreeMap::new(),
-                responses: BTreeMap::new(),
-                controls: BTreeMap::new(),
+                responses: RetryMemory::new(MAX_RETAINED_MUTATIONS),
+                controls: RetryMemory::new(MAX_RETAINED_MUTATIONS),
                 released_close: None,
                 closed: false,
             },
@@ -2260,6 +2258,11 @@ fn connection_ended(error: &bcode_claude_code::Error) -> HarnessObservationKind 
         code: code.into(),
         message: message.into(),
     }
+}
+
+/// Whether it is known what became of something sent to the native side.
+const fn outcome_known<T>(sent: &Result<T, bcode_claude_code::Error>) -> bool {
+    !matches!(sent, Err(bcode_claude_code::Error::Uncertain))
 }
 
 /// Map a native control failure. Admission refusals happen before any native write; a
