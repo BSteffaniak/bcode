@@ -2,6 +2,10 @@ use super::*;
 use crate::{
     cli::{Fresh, Task, give_task},
     find::tests::{Fake, Fakes, machine},
+    placement::{
+        limits::Commitment,
+        starts::{Start, Starts, State},
+    },
     work::Work,
 };
 use bcode_session_models::SessionId;
@@ -280,6 +284,35 @@ async fn a_machine_is_off_until_the_limit_is_reset() {
     // One that the user stops stays off.
     stays_off(provider, &web).expect("noted");
     assert!(!is_watched(&record(), NOW));
+}
+
+#[tokio::test]
+async fn limits_count_a_machine_only_while_it_runs() {
+    let there = There::new();
+    let fakes = there.fakes(false);
+    let providers = fakes.providers();
+    let web = machine("a", "web");
+    record::save(providers.all().await[0], &web, &Record::default()).expect("saved");
+    let begun = crate::cli::now();
+    let start = Start {
+        state: State::Done,
+        machine: Some("a".to_owned()),
+        commitment: Commitment {
+            provider: "one".to_owned(),
+            awake: vec![(begun, begun + 2 * HOUR)],
+            keeps_disk: true,
+            ..Commitment::default()
+        },
+        ..Start::new("web", begun)
+    };
+    let starts = Starts::here();
+    starts.reserve(|_| ((), Some(start))).expect("reserved");
+    let is_awake = || starts.read().commitments()[0].is_awake(crate::cli::now());
+    assert!(is_awake());
+    assert_eq!(look_at(&fakes, NOW).await, ["plugin.one stop"]);
+    assert!(!is_awake(), "another machine may run meanwhile");
+    assert_eq!(look_at(&fakes, NOW + HOUR).await, ["plugin.one start"]);
+    assert!(is_awake());
 }
 
 #[tokio::test]

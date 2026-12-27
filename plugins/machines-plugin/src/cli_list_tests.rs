@@ -69,6 +69,73 @@ async fn an_agent_at_a_usage_limit_is_not_listed_as_working() {
     );
 }
 
+#[tokio::test]
+async fn sessions_that_wait_are_listed_while_their_machine_is_off() {
+    let directory = tempfile::tempdir().expect("directory");
+    record::use_directory(directory.path().join("machines"));
+    let mut machines = ["rests", "off"].map(|name| machine(name, name));
+    for machine in &mut machines {
+        machine.state = MachineState::Stopped;
+    }
+    let fake = Fake {
+        machines: machines.to_vec(),
+        ..Fake::default()
+    };
+    let fakes = Fakes::new([("one", fake)]);
+    let providers = fakes.providers();
+    let provider = providers.all().await[0];
+    let resting = |until| rest::Resting {
+        until,
+        sessions: vec![Limited {
+            id: SessionId::new(),
+            until,
+        }],
+        unconfirmed: false,
+    };
+    let until = now() + 60 * 60;
+    let rests = Record {
+        resting: Some(resting(until)),
+        ..Record::default()
+    };
+    record::save(provider, &machines[0], &rests).expect("saved");
+    // Its machine was deleted, and the work goes on elsewhere after the reset.
+    let work = Work {
+        provider: "one".to_owned(),
+        machine: "gone".to_owned(),
+        name: "gone".to_owned(),
+        ..Work::default()
+    };
+    let moved = Record {
+        work: Some(work.clone()),
+        moving: Some(work::InUse::default()),
+        ..rests
+    };
+    record::save_for(&work, &moved).expect("saved");
+
+    for name in ["rests", "gone"] {
+        let found = find_sessions(&providers, Some(name)).await;
+        let found = found.expect("sessions");
+        assert!(found.running.is_empty());
+        let [(on, limited)] = &found.off[..] else {
+            panic!("one session on {name}");
+        };
+        assert_eq!(on, name);
+        let label = limit_label(&limited.state());
+        assert!(label.starts_with("waits for a usage limit, ends in "));
+        let mut json = serde_json::json!({});
+        add_limit(&mut json, &limited.state());
+        let limit = serde_json::json!({"until_ms": until * 1000, "goes_on": true});
+        assert_eq!(
+            json,
+            serde_json::json!({"doing": "limited", "limit": limit})
+        );
+    }
+    let off = find_sessions(&providers, Some("off")).await;
+    assert_eq!(off.err().as_deref(), Some("off is stopped"));
+    let all = find_sessions(&providers, None).await.expect("sessions");
+    assert_eq!(all.off.len(), 2);
+}
+
 #[test]
 fn settings_that_cannot_be_used_stop_only_commands_that_use_them() {
     let run = |words: &[&str]| {
