@@ -232,11 +232,11 @@ impl Queue {
     }
 
     /// Consume one exact correlated host response. A `Prepared` outcome enqueues the exact
-    /// `Invoke` step; terminal outcomes immediately wake the waiting HTTP request.
+    /// `Invoke` step; terminal outcomes immediately wake the waiting HTTP request. A malformed
+    /// payload fails only the call it answers: an error here would end the whole queue.
     ///
     /// # Errors
-    /// * Returns `Err(())` on scope mismatch, unsupported version, unknown `request_id`, or
-    ///   malformed host response payload.
+    /// * Returns `Err(())` on scope mismatch, unsupported version or unknown `request_id`.
     #[allow(clippy::result_unit_err)]
     pub fn complete(
         &mut self,
@@ -276,7 +276,7 @@ impl Queue {
                         -32000,
                         "Invalid host tool preparation",
                     ));
-                    return Err(());
+                    return Ok(());
                 }
                 self.pending.insert(
                     response.request_id,
@@ -301,21 +301,16 @@ impl Queue {
                     .resolve(json_rpc_result(&pending.rpc_id, &result));
             }
             (PendingOperation::Invoke { .. }, ManagedToolOutcome::Recorded { result }) => {
-                let Some(output) = result.get("model_output").and_then(Value::as_str) else {
+                let (Some(output), Some(is_error)) = (
+                    result["model_output"].as_str(),
+                    result["is_error"].as_bool(),
+                ) else {
                     pending.waiter.resolve(json_rpc_error(
                         &pending.rpc_id,
                         -32000,
                         "Malformed host tool result",
                     ));
-                    return Err(());
-                };
-                let Some(is_error) = result.get("is_error").and_then(Value::as_bool) else {
-                    pending.waiter.resolve(json_rpc_error(
-                        &pending.rpc_id,
-                        -32000,
-                        "Malformed host tool result",
-                    ));
-                    return Err(());
+                    return Ok(());
                 };
                 pending.waiter.resolve(json_rpc_result(
                     &pending.rpc_id,
@@ -2173,6 +2168,65 @@ mod tests {
             reply(&queue, &request.request_id, ManagedToolOutcome::Rejected);
         }
         assert_eq!(queue.lock().expect("lock").pending.len(), 0);
+    }
+
+    #[test]
+    fn a_malformed_host_answer_fails_its_own_call_and_no_other() {
+        let mut queue = Queue::with_advertisements(&[ocr_ad()]);
+        assert!(queue.bind(scope()));
+        let params = json!({ "name": "ocr_extract", "arguments": { "path": "a.png" } });
+        let waiters: Vec<_> = (0..3)
+            .map(|id| match queue.enqueue_tools_call(json!(id), &params) {
+                EnqueueAction::Wait { waiter, .. } => waiter,
+                EnqueueAction::Immediate(answer) => panic!("not queued: {answer}"),
+            })
+            .collect();
+        let answers = || -> Vec<_> {
+            let answer = |waiter: &Arc<Waiter>| waiter.response.lock().unwrap().clone();
+            waiters.iter().map(answer).collect()
+        };
+        let queue = Mutex::new(queue);
+        let drain = || queue.lock().unwrap().drain(&scope()).expect("still bound");
+
+        // The first preparation is malformed.
+        for (request, digest) in
+            drain()
+                .into_iter()
+                .zip(["short", &"a".repeat(64), &"b".repeat(64)])
+        {
+            let ManagedToolOperation::Prepare { invocation_id, .. } = request.operation else {
+                panic!("expected Prepare");
+            };
+            let preparation_sha256 = digest.into();
+            let prepared = ManagedToolOutcome::Prepared {
+                invocation_id,
+                preparation_sha256,
+            };
+            reply(&queue, &request.request_id, prepared);
+        }
+        let [failed, None, None] = &answers()[..] else {
+            panic!("only the first call is answered: {:?}", answers());
+        };
+        let message = |answer: &Option<Value>| answer.as_ref().unwrap()["error"]["message"].clone();
+        assert_eq!(message(failed), "Invalid host tool preparation");
+
+        // So is the result of the second.
+        let invokes = drain();
+        assert_eq!(invokes.len(), 2);
+        let results = [
+            json!({ "model_output": "text" }),
+            json!({ "model_output": "text", "is_error": false }),
+        ];
+        for (request, result) in invokes.iter().zip(results) {
+            let recorded = ManagedToolOutcome::Recorded { result };
+            reply(&queue, &request.request_id, recorded);
+        }
+        let answers = answers();
+        assert_eq!(message(&answers[1]), "Malformed host tool result");
+        let third = answers[2].as_ref().unwrap();
+        assert_eq!(third["id"], 2);
+        assert_eq!(third["result"]["content"][0]["text"], "text");
+        assert!(queue.lock().unwrap().pending.is_empty());
     }
 
     #[test]
