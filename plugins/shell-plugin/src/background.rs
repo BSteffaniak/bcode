@@ -21,10 +21,11 @@
 //! cancellation and daemon restarts do not touch jobs; `shell.job` terminate and the session's
 //! deletion (through [`BackgroundJobs::terminate`]) kill the process group.
 //!
-//! A person sees and stops the same jobs through `background-job-view/v1`: [`BackgroundJobs::list_for_user`],
-//! [`BackgroundJobs::read_for_user`] and [`BackgroundJobs::stop_for_user`]. None of them marks an exit as seen by the
-//! session. A stop is recorded before the job is killed, so the exit notification and `shell.job`
-//! say that the user did it.
+//! A person sees and stops the same jobs through `background-job-view/v1`:
+//! [`BackgroundJobs::list_for_user`], [`BackgroundJobs::read_for_user`] and
+//! [`BackgroundJobs::stop_for_user`]. None of them marks an exit as seen by the session. A stop is
+//! recorded before the job is killed, so the exit notification and `shell.job` say that the user
+//! did it.
 //!
 //! The process table is a bounded cache: finished jobs beyond [`MAX_FINISHED_JOBS`] are dropped
 //! from memory and read again from their files when named.

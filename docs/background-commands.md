@@ -193,8 +193,8 @@ declared in `packages/plugin-sdk/bpdl/background-job.bpdl` (`bcode_plugin_sdk::b
 * `background-job-view/v1` (plugin service, optional): `list`, `read` (from an offset, or the end)
   and `stop` for a person. Reads must not mark an exit as seen, and after a `stop` the exit
   notification must say that the user did it; a plugin that cannot ensure this stops nothing and
-  answers why (`refused`). `remaining_processes` counts what still runs of a stopped job. Jobs of a plugin without this service are followed
-  and reported, but not listed.
+  answers why (`refused`). `remaining_processes` counts what still runs of a stopped job. Jobs of a
+  plugin without this service are followed and reported, but not listed.
 
 Clients use the portable operations of `BackgroundJobApplication` in `bcode_session_models`. The
 host asks every plugin that serves the view, bounds and cleans the answers, and names plugins that
