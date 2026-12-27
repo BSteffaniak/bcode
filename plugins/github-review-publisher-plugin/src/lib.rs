@@ -55,9 +55,9 @@ bcode_code_review_provider::review_source_provider!(GitHubReviewPublisherPlugin,
 /// `review-publisher/v1`: submits through the provider's `review-submit`.
 ///
 /// Option values are strings, such as `"123"` or `"false"`; `pull_request` is also taken as a
-/// number, and the `fallback_*` options as booleans. A `repository` other than the reviewed or
-/// checked out one needs a `pull_request`. A value of any other type is refused before
-/// anything is sent. An absent or empty option means its default.
+/// number, and `publish_when_moved` and the `fallback_*` options as booleans. A `repository`
+/// other than the reviewed or checked out one needs a `pull_request`. A value of any other type
+/// is refused before anything is sent. An absent or empty option means its default.
 ///
 /// With `fallback_file_comments_to_summary` off, `preview` still succeeds for file or context
 /// comments that make `submit` fail.
