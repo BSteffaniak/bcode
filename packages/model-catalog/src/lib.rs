@@ -2978,6 +2978,10 @@ mod tests {
             ("us.openai.gpt-6-astra", "us.openai.gpt-6-astra"),
             ("global.openai.gpt-6-astra", "global.openai.gpt-6-astra"),
             ("eu.openai.gpt-6-astra", "openai.gpt-6-astra"),
+            ("us.openai.gpt-6.3-astra", "us.openai.gpt-6.3-astra"),
+            ("global.openai.gpt-6.2-sol", "global.openai.gpt-6.2-sol"),
+            ("eu.openai.gpt-6.1-sol", "openai.gpt-6.1-sol"),
+            ("eu.openai.gpt-6-sol", "openai.gpt-6-sol"),
             ("openai.gpt-5.6-sol", "openai.gpt-5.6-sol"),
             ("us.openai.gpt-5.6-sol", "us.openai.gpt-5.6-sol"),
             ("global.openai.gpt-5.6-sol", "global.openai.gpt-5.6-sol"),
@@ -3159,12 +3163,19 @@ mod tests {
             .expect("bedrock provider exists");
 
         for (model_id, context_window, max_output_tokens) in [
-            ("openai.gpt-6-astra", 1_000_000, 128_000),
-            ("openai.gpt-5.6-sol", 1_000_000, 128_000),
-            ("openai.gpt-5.6-terra", 1_000_000, 128_000),
-            ("openai.gpt-5.6-luna", 1_000_000, 128_000),
-            ("openai.gpt-5.5", 272_000, 100_000),
-            ("openai.gpt-5.4", 272_000, 100_000),
+            ("openai.gpt-6.3-astra", 1_050_000, 130_000),
+            ("openai.gpt-6.2-astra", 1_050_000, 128_000),
+            ("openai.gpt-6.2-sol", 1_050_000, 128_000),
+            ("openai.gpt-6.1-sol", 1_000_000, 131_072),
+            ("openai.gpt-6.1-terra", 1_050_000, 128_000),
+            ("openai.gpt-6-astra", 1_050_000, 128_000),
+            ("openai.gpt-6-sol", 1_050_000, 128_000),
+            ("openai.gpt-6-luna", 1_050_000, 128_000),
+            ("openai.gpt-5.6-sol", 1_050_000, 128_000),
+            ("openai.gpt-5.6-terra", 1_050_000, 128_000),
+            ("openai.gpt-5.6-luna", 1_050_000, 128_000),
+            ("openai.gpt-5.5", 1_050_000, 128_000),
+            ("openai.gpt-5.4", 1_050_000, 128_000),
             ("openai.gpt-oss-120b", 128_000, 16_000),
             ("openai.gpt-oss-20b", 128_000, 16_000),
         ] {
@@ -3282,56 +3293,40 @@ mod tests {
     }
 
     #[test]
-    fn bedrock_openai_cache_write_usage_has_complete_pricing() {
+    fn bedrock_openai_requests_cost_the_rate_of_their_id_and_length() {
         let catalog = ModelCatalog::load_bundled().expect("catalog should load");
-
-        for model_id in [
-            "openai.gpt-6-astra",
-            "us.openai.gpt-6-astra",
-            "global.openai.gpt-6-astra",
-            "openai.gpt-5.6-sol",
-            "us.openai.gpt-5.6-sol",
-            "global.openai.gpt-5.6-sol",
-            "openai.gpt-5.6-terra",
-            "us.openai.gpt-5.6-terra",
-            "global.openai.gpt-5.6-terra",
-            "openai.gpt-5.6-luna",
-            "us.openai.gpt-5.6-luna",
-            "global.openai.gpt-5.6-luna",
+        // The short request has 10,000 input, 10,000 cache read, 10,000 cache write and 1,000
+        // output tokens. The long one has 272,001 input and 1,000 output tokens.
+        for (model, [regional, global], [regional_long, global_long]) in [
+            ("gpt-6.3-astra", [246_400, 224_000], [4_853_217, 4_412_016]),
+            ("gpt-6.2-astra", [246_400, 224_000], [4_853_217, 4_412_016]),
+            ("gpt-6.2-sol", [61_600, 56_000], [1_213_304, 1_103_004]),
+            ("gpt-6.1-sol", [61_600, 56_000], [1_213_304, 1_103_004]),
+            ("gpt-6.1-terra", [30_800, 28_000], [606_652, 551_502]),
+            ("gpt-6-astra", [313_500, 285_000], [6_066_522, 5_515_020]),
+            ("gpt-6-sol", [62_700, 57_000], [1_213_304, 1_103_004]),
+            ("gpt-6-luna", [3_135, 2_850], [60_665, 55_150]),
+            ("gpt-5.6-sol", [162_250, 147_500], [3_041_511, 2_765_010]),
+            ("gpt-5.6-terra", [64_900, 59_000], [1_216_604, 1_106_004]),
+            ("gpt-5.6-luna", [6_490, 5_900], [121_660, 110_600]),
         ] {
-            let model = catalog.enrich_model_with_defaults(
-                "bedrock",
-                bcode_model::ModelInfo {
-                    model_id: model_id.to_string(),
-                    display_name: model_id.to_string(),
-                    is_default: false,
-                    context_window: None,
-                    max_output_tokens: None,
-                    max_image_input_base64_bytes: None,
-                    capabilities: Vec::new(),
-                    feature_support: bcode_model::ModelFeatureSupport::default(),
-                    reasoning: None,
-                    cache: bcode_model::ModelCacheInfo::default(),
-                    metadata_source: None,
-                    pricing: None,
-                    api_surface: None,
-                    visibility: bcode_model::ModelVisibility::Visible,
-                },
-            );
-            let pricing = model
-                .pricing
-                .unwrap_or_else(|| panic!("{model_id} should have pricing"));
-            let usage = bcode_model::TokenUsage {
-                input_tokens: Some(100),
-                output_tokens: Some(10),
-                cached_input_tokens: Some(0),
-                cache_write_input_tokens: Some(90),
-                ..bcode_model::TokenUsage::default()
-            };
-            assert!(
-                pricing.estimate_cost(&usage).is_some(),
-                "{model_id} should price cache-write usage"
-            );
+            for (prefix, short, long) in [
+                ("", regional, regional_long),
+                ("us.", regional, regional_long),
+                ("global.", global, global_long),
+            ] {
+                let model_id = format!("{prefix}openai.{model}");
+                assert_eq!(
+                    bedrock_cost(&catalog, &model_id, None, [10_000, 10_000, 10_000, 1_000]),
+                    Some(short),
+                    "{model_id}"
+                );
+                assert_eq!(
+                    bedrock_cost(&catalog, &model_id, None, [272_001, 0, 0, 1_000]),
+                    Some(long),
+                    "{model_id} above the long-context threshold"
+                );
+            }
         }
     }
 
@@ -3532,7 +3527,7 @@ mod tests {
                 .iter()
                 .find(|model| model.model_id == "openai.gpt-5.6-sol")
                 .expect("Sol is present");
-            assert_eq!(sol.context_window, Some(1_000_000));
+            assert_eq!(sol.context_window, Some(1_050_000));
             assert_eq!(
                 sol.api_surface,
                 Some(bcode_model::ModelApiSurface::Responses)

@@ -2093,9 +2093,10 @@ structured_outputs = true
 #
 # Two distinct groups exist and must not be conflated:
 #
-#   * The GPT-5.x tier (Sol/Terra/Luna, 5.5, 5.4) is Responses-only. The model cards report
-#     `bedrock-runtime: No` and `Converse: No`, so these are unreachable via the Converse adapter
-#     and are marked `api_surface = "responses"`.
+#   * The GPT-5.x and GPT-6.x models are marked `api_surface = "responses"`. `bedrock-runtime` also
+#     serves them over Converse, but the Converse adapter has no OpenAI reasoning controls. AWS
+#     documents that Mantle accepts only the bare IDs: the `us.` and `global.` IDs need a base URL
+#     that serves Responses on `bedrock-runtime`, or a gateway.
 #   * `gpt-oss-*` is dual-endpoint (mantle Responses *and* bedrock-runtime Converse). AWS advises
 #     using `bedrock-mantle` "whenever possible", so these are also pinned to
 #     `api_surface = "responses"` for consistent reasoning/tool behavior.
@@ -2106,11 +2107,1895 @@ structured_outputs = true
 # `global.`) resolve to the same entry. `find_provider_model` prefers the longest matching needle,
 # so these specific globs win over broader family entries.
 
-# Pricing for the GPT-6 Astra entries below is extrapolated: OpenAI list rates
-# (10 / 1 / 12.5 / 50 per 1M tokens) are authoritative for the `global.` profile,
-# and the bare and `us.` IDs apply the same 1.1x regional Standard-tier uplift that
-# the GPT-5.6 entries and Claude Fable 5.1 in-region rows carry. Verify against the
-# AWS Price List once AWS publishes GPT-6 Astra rates.
+# Prices are those of the AWS Price List (AmazonBedrockFoundationModels, us-east-1, effective
+# 2026-12-01) and of the model cards. `global.` IDs pay the Global CRIS rate; bare and `us.` IDs pay
+# 1.1 times that. A request with more than 272,000 input tokens pays the long-context rates for all
+# its tokens. Rules name a service tier only for models that also sell Ultrafast; the others have
+# only Standard. GovCloud rates are higher and are not encoded.
+#
+# AWS publishes only an in-region rate for GPT-5.5 and GPT-5.4, so all their entries carry that one.
+[models."openai.gpt-6.3-astra"]
+model_id = "openai.gpt-6.3-astra"
+display_name = "GPT-6.3 Astra"
+aliases = ["*gpt-6.3-astra*"]
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6.3"
+context_window = 1050000
+max_output_tokens = 130000
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."openai.gpt-6.3-astra".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."openai.gpt-6.3-astra".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."openai.gpt-6.3-astra".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 8800000
+cached_input_micros = 440000
+cache_write_input_micros = 11000000
+output_micros = 44000000
+
+[[models."openai.gpt-6.3-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 8800000
+
+[[models."openai.gpt-6.3-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 440000
+
+[[models."openai.gpt-6.3-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 11000000
+
+[[models."openai.gpt-6.3-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 44000000
+
+[[models."openai.gpt-6.3-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 17600000
+
+[[models."openai.gpt-6.3-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 880000
+
+[[models."openai.gpt-6.3-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 22000000
+
+[[models."openai.gpt-6.3-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 66000000
+
+# US cross-region inference profile
+[models."us.openai.gpt-6.3-astra"]
+model_id = "us.openai.gpt-6.3-astra"
+display_name = "GPT-6.3 Astra (US)"
+aliases = []
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6.3"
+context_window = 1050000
+max_output_tokens = 130000
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."us.openai.gpt-6.3-astra".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."us.openai.gpt-6.3-astra".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."us.openai.gpt-6.3-astra".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 8800000
+cached_input_micros = 440000
+cache_write_input_micros = 11000000
+output_micros = 44000000
+
+[[models."us.openai.gpt-6.3-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 8800000
+
+[[models."us.openai.gpt-6.3-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 440000
+
+[[models."us.openai.gpt-6.3-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 11000000
+
+[[models."us.openai.gpt-6.3-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 44000000
+
+[[models."us.openai.gpt-6.3-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 17600000
+
+[[models."us.openai.gpt-6.3-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 880000
+
+[[models."us.openai.gpt-6.3-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 22000000
+
+[[models."us.openai.gpt-6.3-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 66000000
+
+# Global cross-region inference profile
+[models."global.openai.gpt-6.3-astra"]
+model_id = "global.openai.gpt-6.3-astra"
+display_name = "GPT-6.3 Astra (Global)"
+aliases = []
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6.3"
+context_window = 1050000
+max_output_tokens = 130000
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."global.openai.gpt-6.3-astra".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."global.openai.gpt-6.3-astra".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."global.openai.gpt-6.3-astra".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 8000000
+cached_input_micros = 400000
+cache_write_input_micros = 10000000
+output_micros = 40000000
+
+[[models."global.openai.gpt-6.3-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 8000000
+
+[[models."global.openai.gpt-6.3-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 400000
+
+[[models."global.openai.gpt-6.3-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 10000000
+
+[[models."global.openai.gpt-6.3-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 40000000
+
+[[models."global.openai.gpt-6.3-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 16000000
+
+[[models."global.openai.gpt-6.3-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 800000
+
+[[models."global.openai.gpt-6.3-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 20000000
+
+[[models."global.openai.gpt-6.3-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 60000000
+
+[models."openai.gpt-6.2-astra"]
+model_id = "openai.gpt-6.2-astra"
+display_name = "GPT-6.2 Astra"
+aliases = ["*gpt-6.2-astra*"]
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6.2"
+context_window = 1050000
+max_output_tokens = 128000
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."openai.gpt-6.2-astra".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."openai.gpt-6.2-astra".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."openai.gpt-6.2-astra".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 8800000
+cached_input_micros = 440000
+cache_write_input_micros = 11000000
+output_micros = 44000000
+
+[[models."openai.gpt-6.2-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 8800000
+
+[[models."openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 440000
+
+[[models."openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 11000000
+
+[[models."openai.gpt-6.2-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 44000000
+
+[[models."openai.gpt-6.2-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 17600000
+
+[[models."openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 880000
+
+[[models."openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 22000000
+
+[[models."openai.gpt-6.2-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 66000000
+
+[[models."openai.gpt-6.2-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 26400000
+
+[[models."openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 1320000
+
+[[models."openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 33000000
+
+[[models."openai.gpt-6.2-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 132000000
+
+[[models."openai.gpt-6.2-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 52800000
+
+[[models."openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 2640000
+
+[[models."openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 66000000
+
+[[models."openai.gpt-6.2-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 198000000
+
+# US cross-region inference profile
+[models."us.openai.gpt-6.2-astra"]
+model_id = "us.openai.gpt-6.2-astra"
+display_name = "GPT-6.2 Astra (US)"
+aliases = []
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6.2"
+context_window = 1050000
+max_output_tokens = 128000
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."us.openai.gpt-6.2-astra".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."us.openai.gpt-6.2-astra".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."us.openai.gpt-6.2-astra".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 8800000
+cached_input_micros = 440000
+cache_write_input_micros = 11000000
+output_micros = 44000000
+
+[[models."us.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 8800000
+
+[[models."us.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 440000
+
+[[models."us.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 11000000
+
+[[models."us.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 44000000
+
+[[models."us.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 17600000
+
+[[models."us.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 880000
+
+[[models."us.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 22000000
+
+[[models."us.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 66000000
+
+[[models."us.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 26400000
+
+[[models."us.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 1320000
+
+[[models."us.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 33000000
+
+[[models."us.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 132000000
+
+[[models."us.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 52800000
+
+[[models."us.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 2640000
+
+[[models."us.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 66000000
+
+[[models."us.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 198000000
+
+# Global cross-region inference profile
+[models."global.openai.gpt-6.2-astra"]
+model_id = "global.openai.gpt-6.2-astra"
+display_name = "GPT-6.2 Astra (Global)"
+aliases = []
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6.2"
+context_window = 1050000
+max_output_tokens = 128000
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."global.openai.gpt-6.2-astra".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."global.openai.gpt-6.2-astra".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."global.openai.gpt-6.2-astra".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 8000000
+cached_input_micros = 400000
+cache_write_input_micros = 10000000
+output_micros = 40000000
+
+[[models."global.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 8000000
+
+[[models."global.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 400000
+
+[[models."global.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 10000000
+
+[[models."global.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 40000000
+
+[[models."global.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 16000000
+
+[[models."global.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 800000
+
+[[models."global.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 20000000
+
+[[models."global.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 60000000
+
+[[models."global.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 24000000
+
+[[models."global.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 1200000
+
+[[models."global.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 30000000
+
+[[models."global.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 120000000
+
+[[models."global.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 48000000
+
+[[models."global.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 2400000
+
+[[models."global.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 60000000
+
+[[models."global.openai.gpt-6.2-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 180000000
+
+[models."openai.gpt-6.2-sol"]
+model_id = "openai.gpt-6.2-sol"
+display_name = "GPT-6.2 Sol"
+aliases = ["*gpt-6.2-sol*"]
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6.2"
+context_window = 1050000
+max_output_tokens = 128000
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."openai.gpt-6.2-sol".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."openai.gpt-6.2-sol".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."openai.gpt-6.2-sol".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 2200000
+cached_input_micros = 110000
+cache_write_input_micros = 2750000
+output_micros = 11000000
+
+[[models."openai.gpt-6.2-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2200000
+
+[[models."openai.gpt-6.2-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 110000
+
+[[models."openai.gpt-6.2-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2750000
+
+[[models."openai.gpt-6.2-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 11000000
+
+[[models."openai.gpt-6.2-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 4400000
+
+[[models."openai.gpt-6.2-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 220000
+
+[[models."openai.gpt-6.2-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 5500000
+
+[[models."openai.gpt-6.2-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 16500000
+
+# US cross-region inference profile
+[models."us.openai.gpt-6.2-sol"]
+model_id = "us.openai.gpt-6.2-sol"
+display_name = "GPT-6.2 Sol (US)"
+aliases = []
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6.2"
+context_window = 1050000
+max_output_tokens = 128000
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."us.openai.gpt-6.2-sol".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."us.openai.gpt-6.2-sol".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."us.openai.gpt-6.2-sol".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 2200000
+cached_input_micros = 110000
+cache_write_input_micros = 2750000
+output_micros = 11000000
+
+[[models."us.openai.gpt-6.2-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2200000
+
+[[models."us.openai.gpt-6.2-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 110000
+
+[[models."us.openai.gpt-6.2-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2750000
+
+[[models."us.openai.gpt-6.2-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 11000000
+
+[[models."us.openai.gpt-6.2-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 4400000
+
+[[models."us.openai.gpt-6.2-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 220000
+
+[[models."us.openai.gpt-6.2-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 5500000
+
+[[models."us.openai.gpt-6.2-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 16500000
+
+# Global cross-region inference profile
+[models."global.openai.gpt-6.2-sol"]
+model_id = "global.openai.gpt-6.2-sol"
+display_name = "GPT-6.2 Sol (Global)"
+aliases = []
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6.2"
+context_window = 1050000
+max_output_tokens = 128000
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."global.openai.gpt-6.2-sol".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."global.openai.gpt-6.2-sol".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."global.openai.gpt-6.2-sol".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 2000000
+cached_input_micros = 100000
+cache_write_input_micros = 2500000
+output_micros = 10000000
+
+[[models."global.openai.gpt-6.2-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2000000
+
+[[models."global.openai.gpt-6.2-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 100000
+
+[[models."global.openai.gpt-6.2-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2500000
+
+[[models."global.openai.gpt-6.2-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 10000000
+
+[[models."global.openai.gpt-6.2-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 4000000
+
+[[models."global.openai.gpt-6.2-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 200000
+
+[[models."global.openai.gpt-6.2-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 5000000
+
+[[models."global.openai.gpt-6.2-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 15000000
+
+[models."openai.gpt-6.1-sol"]
+model_id = "openai.gpt-6.1-sol"
+display_name = "GPT-6.1 Sol"
+aliases = ["*gpt-6.1-sol*"]
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6.1"
+context_window = 1000000
+max_output_tokens = 131072
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."openai.gpt-6.1-sol".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."openai.gpt-6.1-sol".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."openai.gpt-6.1-sol".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 2200000
+cached_input_micros = 110000
+cache_write_input_micros = 2750000
+output_micros = 11000000
+
+[[models."openai.gpt-6.1-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 2200000
+
+[[models."openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 110000
+
+[[models."openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 2750000
+
+[[models."openai.gpt-6.1-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 11000000
+
+[[models."openai.gpt-6.1-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 4400000
+
+[[models."openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 220000
+
+[[models."openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 5500000
+
+[[models."openai.gpt-6.1-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 16500000
+
+[[models."openai.gpt-6.1-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 13200000
+
+[[models."openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 660000
+
+[[models."openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 16500000
+
+[[models."openai.gpt-6.1-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 66000000
+
+[[models."openai.gpt-6.1-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 26400000
+
+[[models."openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 1320000
+
+[[models."openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 33000000
+
+[[models."openai.gpt-6.1-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 99000000
+
+# US cross-region inference profile
+[models."us.openai.gpt-6.1-sol"]
+model_id = "us.openai.gpt-6.1-sol"
+display_name = "GPT-6.1 Sol (US)"
+aliases = []
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6.1"
+context_window = 1000000
+max_output_tokens = 131072
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."us.openai.gpt-6.1-sol".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."us.openai.gpt-6.1-sol".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."us.openai.gpt-6.1-sol".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 2200000
+cached_input_micros = 110000
+cache_write_input_micros = 2750000
+output_micros = 11000000
+
+[[models."us.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 2200000
+
+[[models."us.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 110000
+
+[[models."us.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 2750000
+
+[[models."us.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 11000000
+
+[[models."us.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 4400000
+
+[[models."us.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 220000
+
+[[models."us.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 5500000
+
+[[models."us.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 16500000
+
+[[models."us.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 13200000
+
+[[models."us.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 660000
+
+[[models."us.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 16500000
+
+[[models."us.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 66000000
+
+[[models."us.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 26400000
+
+[[models."us.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 1320000
+
+[[models."us.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 33000000
+
+[[models."us.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 99000000
+
+# Global cross-region inference profile
+[models."global.openai.gpt-6.1-sol"]
+model_id = "global.openai.gpt-6.1-sol"
+display_name = "GPT-6.1 Sol (Global)"
+aliases = []
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6.1"
+context_window = 1000000
+max_output_tokens = 131072
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."global.openai.gpt-6.1-sol".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."global.openai.gpt-6.1-sol".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."global.openai.gpt-6.1-sol".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 2000000
+cached_input_micros = 100000
+cache_write_input_micros = 2500000
+output_micros = 10000000
+
+[[models."global.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 2000000
+
+[[models."global.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 100000
+
+[[models."global.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 2500000
+
+[[models."global.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 10000000
+
+[[models."global.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 4000000
+
+[[models."global.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 200000
+
+[[models."global.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 5000000
+
+[[models."global.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 15000000
+
+[[models."global.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 12000000
+
+[[models."global.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 600000
+
+[[models."global.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 15000000
+
+[[models."global.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 60000000
+
+[[models."global.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 24000000
+
+[[models."global.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 1200000
+
+[[models."global.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 30000000
+
+[[models."global.openai.gpt-6.1-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 90000000
+
+[models."openai.gpt-6.1-terra"]
+model_id = "openai.gpt-6.1-terra"
+display_name = "GPT-6.1 Terra"
+aliases = ["*gpt-6.1-terra*"]
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6.1"
+context_window = 1050000
+max_output_tokens = 128000
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."openai.gpt-6.1-terra".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."openai.gpt-6.1-terra".reasoning]
+effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."openai.gpt-6.1-terra".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 1100000
+cached_input_micros = 55000
+cache_write_input_micros = 1375000
+output_micros = 5500000
+
+[[models."openai.gpt-6.1-terra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 1100000
+
+[[models."openai.gpt-6.1-terra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 55000
+
+[[models."openai.gpt-6.1-terra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 1375000
+
+[[models."openai.gpt-6.1-terra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 5500000
+
+[[models."openai.gpt-6.1-terra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 2200000
+
+[[models."openai.gpt-6.1-terra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 110000
+
+[[models."openai.gpt-6.1-terra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 2750000
+
+[[models."openai.gpt-6.1-terra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 8250000
+
+# US cross-region inference profile
+[models."us.openai.gpt-6.1-terra"]
+model_id = "us.openai.gpt-6.1-terra"
+display_name = "GPT-6.1 Terra (US)"
+aliases = []
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6.1"
+context_window = 1050000
+max_output_tokens = 128000
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."us.openai.gpt-6.1-terra".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."us.openai.gpt-6.1-terra".reasoning]
+effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."us.openai.gpt-6.1-terra".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 1100000
+cached_input_micros = 55000
+cache_write_input_micros = 1375000
+output_micros = 5500000
+
+[[models."us.openai.gpt-6.1-terra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 1100000
+
+[[models."us.openai.gpt-6.1-terra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 55000
+
+[[models."us.openai.gpt-6.1-terra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 1375000
+
+[[models."us.openai.gpt-6.1-terra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 5500000
+
+[[models."us.openai.gpt-6.1-terra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 2200000
+
+[[models."us.openai.gpt-6.1-terra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 110000
+
+[[models."us.openai.gpt-6.1-terra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 2750000
+
+[[models."us.openai.gpt-6.1-terra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 8250000
+
+# Global cross-region inference profile
+[models."global.openai.gpt-6.1-terra"]
+model_id = "global.openai.gpt-6.1-terra"
+display_name = "GPT-6.1 Terra (Global)"
+aliases = []
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6.1"
+context_window = 1050000
+max_output_tokens = 128000
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."global.openai.gpt-6.1-terra".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."global.openai.gpt-6.1-terra".reasoning]
+effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."global.openai.gpt-6.1-terra".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 1000000
+cached_input_micros = 50000
+cache_write_input_micros = 1250000
+output_micros = 5000000
+
+[[models."global.openai.gpt-6.1-terra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 1000000
+
+[[models."global.openai.gpt-6.1-terra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 50000
+
+[[models."global.openai.gpt-6.1-terra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 1250000
+
+[[models."global.openai.gpt-6.1-terra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 5000000
+
+[[models."global.openai.gpt-6.1-terra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 2000000
+
+[[models."global.openai.gpt-6.1-terra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 100000
+
+[[models."global.openai.gpt-6.1-terra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 2500000
+
+[[models."global.openai.gpt-6.1-terra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 7500000
+
 [models."openai.gpt-6-astra"]
 model_id = "openai.gpt-6-astra"
 display_name = "GPT-6 Astra"
@@ -2118,7 +4003,7 @@ aliases = ["*gpt-6-astra*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-6"
-context_window = 1000000
+context_window = 1050000
 max_output_tokens = 128000
 api_surface = "responses"
 supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
@@ -2145,10 +4030,139 @@ default_summary = "auto"
 [models."openai.gpt-6-astra".pricing]
 currency = "USD"
 unit = "per_million_tokens"
+context_threshold_tokens = 272000
 input_micros = 11000000
 cached_input_micros = 1100000
 cache_write_input_micros = 13750000
 output_micros = 55000000
+
+[[models."openai.gpt-6-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 11000000
+
+[[models."openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 1100000
+
+[[models."openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 13750000
+
+[[models."openai.gpt-6-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 55000000
+
+[[models."openai.gpt-6-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 22000000
+
+[[models."openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 2200000
+
+[[models."openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 27500000
+
+[[models."openai.gpt-6-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 82500000
+
+[[models."openai.gpt-6-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 66000000
+
+[[models."openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 6600000
+
+[[models."openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 82500000
+
+[[models."openai.gpt-6-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 330000000
+
+[[models."openai.gpt-6-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 132000000
+
+[[models."openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 13200000
+
+[[models."openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 165000000
+
+[[models."openai.gpt-6-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 495000000
 
 # US cross-region inference profile
 [models."us.openai.gpt-6-astra"]
@@ -2158,7 +4172,7 @@ aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "gpt-6"
-context_window = 1000000
+context_window = 1050000
 max_output_tokens = 128000
 api_surface = "responses"
 supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
@@ -2185,10 +4199,139 @@ default_summary = "auto"
 [models."us.openai.gpt-6-astra".pricing]
 currency = "USD"
 unit = "per_million_tokens"
+context_threshold_tokens = 272000
 input_micros = 11000000
 cached_input_micros = 1100000
 cache_write_input_micros = 13750000
 output_micros = 55000000
+
+[[models."us.openai.gpt-6-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 11000000
+
+[[models."us.openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 1100000
+
+[[models."us.openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 13750000
+
+[[models."us.openai.gpt-6-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 55000000
+
+[[models."us.openai.gpt-6-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 22000000
+
+[[models."us.openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 2200000
+
+[[models."us.openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 27500000
+
+[[models."us.openai.gpt-6-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 82500000
+
+[[models."us.openai.gpt-6-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 66000000
+
+[[models."us.openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 6600000
+
+[[models."us.openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 82500000
+
+[[models."us.openai.gpt-6-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 330000000
+
+[[models."us.openai.gpt-6-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 132000000
+
+[[models."us.openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 13200000
+
+[[models."us.openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 165000000
+
+[[models."us.openai.gpt-6-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 495000000
 
 # Global cross-region inference profile
 [models."global.openai.gpt-6-astra"]
@@ -2198,7 +4341,7 @@ aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "gpt-6"
-context_window = 1000000
+context_window = 1050000
 max_output_tokens = 128000
 api_surface = "responses"
 supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
@@ -2225,10 +4368,719 @@ default_summary = "auto"
 [models."global.openai.gpt-6-astra".pricing]
 currency = "USD"
 unit = "per_million_tokens"
+context_threshold_tokens = 272000
 input_micros = 10000000
 cached_input_micros = 1000000
 cache_write_input_micros = 12500000
 output_micros = 50000000
+
+[[models."global.openai.gpt-6-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 10000000
+
+[[models."global.openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 1000000
+
+[[models."global.openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 12500000
+
+[[models."global.openai.gpt-6-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 50000000
+
+[[models."global.openai.gpt-6-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 20000000
+
+[[models."global.openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 2000000
+
+[[models."global.openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 25000000
+
+[[models."global.openai.gpt-6-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 75000000
+
+[[models."global.openai.gpt-6-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 60000000
+
+[[models."global.openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 6000000
+
+[[models."global.openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 75000000
+
+[[models."global.openai.gpt-6-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+max_request_input_tokens = 272000
+price_micros = 300000000
+
+[[models."global.openai.gpt-6-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 120000000
+
+[[models."global.openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 12000000
+
+[[models."global.openai.gpt-6-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 150000000
+
+[[models."global.openai.gpt-6-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "ultrafast"
+min_request_input_tokens = 272001
+price_micros = 450000000
+
+[models."openai.gpt-6-sol"]
+model_id = "openai.gpt-6-sol"
+display_name = "GPT-6 Sol"
+aliases = ["*gpt-6-sol*"]
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6"
+context_window = 1050000
+max_output_tokens = 128000
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."openai.gpt-6-sol".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."openai.gpt-6-sol".reasoning]
+effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."openai.gpt-6-sol".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 2200000
+cached_input_micros = 220000
+cache_write_input_micros = 2750000
+output_micros = 11000000
+
+[[models."openai.gpt-6-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2200000
+
+[[models."openai.gpt-6-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 220000
+
+[[models."openai.gpt-6-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2750000
+
+[[models."openai.gpt-6-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 11000000
+
+[[models."openai.gpt-6-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 4400000
+
+[[models."openai.gpt-6-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 440000
+
+[[models."openai.gpt-6-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 5500000
+
+[[models."openai.gpt-6-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 16500000
+
+# US cross-region inference profile
+[models."us.openai.gpt-6-sol"]
+model_id = "us.openai.gpt-6-sol"
+display_name = "GPT-6 Sol (US)"
+aliases = []
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6"
+context_window = 1050000
+max_output_tokens = 128000
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."us.openai.gpt-6-sol".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."us.openai.gpt-6-sol".reasoning]
+effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."us.openai.gpt-6-sol".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 2200000
+cached_input_micros = 220000
+cache_write_input_micros = 2750000
+output_micros = 11000000
+
+[[models."us.openai.gpt-6-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2200000
+
+[[models."us.openai.gpt-6-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 220000
+
+[[models."us.openai.gpt-6-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2750000
+
+[[models."us.openai.gpt-6-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 11000000
+
+[[models."us.openai.gpt-6-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 4400000
+
+[[models."us.openai.gpt-6-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 440000
+
+[[models."us.openai.gpt-6-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 5500000
+
+[[models."us.openai.gpt-6-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 16500000
+
+# Global cross-region inference profile
+[models."global.openai.gpt-6-sol"]
+model_id = "global.openai.gpt-6-sol"
+display_name = "GPT-6 Sol (Global)"
+aliases = []
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6"
+context_window = 1050000
+max_output_tokens = 128000
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."global.openai.gpt-6-sol".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."global.openai.gpt-6-sol".reasoning]
+effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."global.openai.gpt-6-sol".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 2000000
+cached_input_micros = 200000
+cache_write_input_micros = 2500000
+output_micros = 10000000
+
+[[models."global.openai.gpt-6-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2000000
+
+[[models."global.openai.gpt-6-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 200000
+
+[[models."global.openai.gpt-6-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2500000
+
+[[models."global.openai.gpt-6-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 10000000
+
+[[models."global.openai.gpt-6-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 4000000
+
+[[models."global.openai.gpt-6-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 400000
+
+[[models."global.openai.gpt-6-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 5000000
+
+[[models."global.openai.gpt-6-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 15000000
+
+[models."openai.gpt-6-luna"]
+model_id = "openai.gpt-6-luna"
+display_name = "GPT-6 Luna"
+aliases = ["*gpt-6-luna*"]
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6"
+context_window = 1050000
+max_output_tokens = 128000
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."openai.gpt-6-luna".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."openai.gpt-6-luna".reasoning]
+effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."openai.gpt-6-luna".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 110000
+cached_input_micros = 11000
+cache_write_input_micros = 137500
+output_micros = 550000
+
+[[models."openai.gpt-6-luna".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 110000
+
+[[models."openai.gpt-6-luna".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 11000
+
+[[models."openai.gpt-6-luna".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 137500
+
+[[models."openai.gpt-6-luna".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 550000
+
+[[models."openai.gpt-6-luna".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 220000
+
+[[models."openai.gpt-6-luna".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 22000
+
+[[models."openai.gpt-6-luna".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 275000
+
+[[models."openai.gpt-6-luna".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 825000
+
+# US cross-region inference profile
+[models."us.openai.gpt-6-luna"]
+model_id = "us.openai.gpt-6-luna"
+display_name = "GPT-6 Luna (US)"
+aliases = []
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6"
+context_window = 1050000
+max_output_tokens = 128000
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."us.openai.gpt-6-luna".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."us.openai.gpt-6-luna".reasoning]
+effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."us.openai.gpt-6-luna".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 110000
+cached_input_micros = 11000
+cache_write_input_micros = 137500
+output_micros = 550000
+
+[[models."us.openai.gpt-6-luna".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 110000
+
+[[models."us.openai.gpt-6-luna".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 11000
+
+[[models."us.openai.gpt-6-luna".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 137500
+
+[[models."us.openai.gpt-6-luna".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 550000
+
+[[models."us.openai.gpt-6-luna".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 220000
+
+[[models."us.openai.gpt-6-luna".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 22000
+
+[[models."us.openai.gpt-6-luna".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 275000
+
+[[models."us.openai.gpt-6-luna".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 825000
+
+# Global cross-region inference profile
+[models."global.openai.gpt-6-luna"]
+model_id = "global.openai.gpt-6-luna"
+display_name = "GPT-6 Luna (Global)"
+aliases = []
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6"
+context_window = 1050000
+max_output_tokens = 128000
+api_surface = "responses"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+
+[models."global.openai.gpt-6-luna".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+explicit_prompt_cache = true
+# OpenAI caches prefixes of at least 1024 tokens.
+prompt_cache_min_prefix_tokens = 1024
+
+[models."global.openai.gpt-6-luna".reasoning]
+effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."global.openai.gpt-6-luna".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 100000
+cached_input_micros = 10000
+cache_write_input_micros = 125000
+output_micros = 500000
+
+[[models."global.openai.gpt-6-luna".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 100000
+
+[[models."global.openai.gpt-6-luna".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 10000
+
+[[models."global.openai.gpt-6-luna".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 125000
+
+[[models."global.openai.gpt-6-luna".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 500000
+
+[[models."global.openai.gpt-6-luna".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 200000
+
+[[models."global.openai.gpt-6-luna".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 20000
+
+[[models."global.openai.gpt-6-luna".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 250000
+
+[[models."global.openai.gpt-6-luna".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 750000
 
 [models."openai.gpt-5.6-sol"]
 model_id = "openai.gpt-5.6-sol"
@@ -2237,7 +5089,7 @@ aliases = ["*gpt-5.6-sol*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5.6"
-context_window = 1000000
+context_window = 1050000
 max_output_tokens = 128000
 api_surface = "responses"
 supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
@@ -2264,10 +5116,67 @@ default_summary = "auto"
 [models."openai.gpt-5.6-sol".pricing]
 currency = "USD"
 unit = "per_million_tokens"
-input_micros = 4400000
-cached_input_micros = 440000
-cache_write_input_micros = 5500000
-output_micros = 22000000
+context_threshold_tokens = 272000
+input_micros = 5500000
+cached_input_micros = 550000
+cache_write_input_micros = 6875000
+output_micros = 33000000
+
+[[models."openai.gpt-5.6-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 5500000
+
+[[models."openai.gpt-5.6-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 550000
+
+[[models."openai.gpt-5.6-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 6875000
+
+[[models."openai.gpt-5.6-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 33000000
+
+[[models."openai.gpt-5.6-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 11000000
+
+[[models."openai.gpt-5.6-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 1100000
+
+[[models."openai.gpt-5.6-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 13750000
+
+[[models."openai.gpt-5.6-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 49500000
 
 # US cross-region inference profile
 [models."us.openai.gpt-5.6-sol"]
@@ -2277,7 +5186,7 @@ aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5.6"
-context_window = 1000000
+context_window = 1050000
 max_output_tokens = 128000
 api_surface = "responses"
 supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
@@ -2304,10 +5213,67 @@ default_summary = "auto"
 [models."us.openai.gpt-5.6-sol".pricing]
 currency = "USD"
 unit = "per_million_tokens"
-input_micros = 4400000
-cached_input_micros = 440000
-cache_write_input_micros = 5500000
-output_micros = 22000000
+context_threshold_tokens = 272000
+input_micros = 5500000
+cached_input_micros = 550000
+cache_write_input_micros = 6875000
+output_micros = 33000000
+
+[[models."us.openai.gpt-5.6-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 5500000
+
+[[models."us.openai.gpt-5.6-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 550000
+
+[[models."us.openai.gpt-5.6-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 6875000
+
+[[models."us.openai.gpt-5.6-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 33000000
+
+[[models."us.openai.gpt-5.6-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 11000000
+
+[[models."us.openai.gpt-5.6-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 1100000
+
+[[models."us.openai.gpt-5.6-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 13750000
+
+[[models."us.openai.gpt-5.6-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 49500000
 
 # Global cross-region inference profile
 [models."global.openai.gpt-5.6-sol"]
@@ -2317,7 +5283,7 @@ aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5.6"
-context_window = 1000000
+context_window = 1050000
 max_output_tokens = 128000
 api_surface = "responses"
 supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
@@ -2344,10 +5310,67 @@ default_summary = "auto"
 [models."global.openai.gpt-5.6-sol".pricing]
 currency = "USD"
 unit = "per_million_tokens"
-input_micros = 4000000
-cached_input_micros = 400000
-cache_write_input_micros = 5000000
-output_micros = 20000000
+context_threshold_tokens = 272000
+input_micros = 5000000
+cached_input_micros = 500000
+cache_write_input_micros = 6250000
+output_micros = 30000000
+
+[[models."global.openai.gpt-5.6-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 5000000
+
+[[models."global.openai.gpt-5.6-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 500000
+
+[[models."global.openai.gpt-5.6-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 6250000
+
+[[models."global.openai.gpt-5.6-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 30000000
+
+[[models."global.openai.gpt-5.6-sol".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 10000000
+
+[[models."global.openai.gpt-5.6-sol".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 1000000
+
+[[models."global.openai.gpt-5.6-sol".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 12500000
+
+[[models."global.openai.gpt-5.6-sol".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 45000000
 
 [models."openai.gpt-5.6-terra"]
 model_id = "openai.gpt-5.6-terra"
@@ -2356,7 +5379,7 @@ aliases = ["*gpt-5.6-terra*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5.6"
-context_window = 1000000
+context_window = 1050000
 max_output_tokens = 128000
 api_surface = "responses"
 supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
@@ -2383,10 +5406,67 @@ default_summary = "auto"
 [models."openai.gpt-5.6-terra".pricing]
 currency = "USD"
 unit = "per_million_tokens"
+context_threshold_tokens = 272000
 input_micros = 2200000
 cached_input_micros = 220000
 cache_write_input_micros = 2750000
 output_micros = 13200000
+
+[[models."openai.gpt-5.6-terra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2200000
+
+[[models."openai.gpt-5.6-terra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 220000
+
+[[models."openai.gpt-5.6-terra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2750000
+
+[[models."openai.gpt-5.6-terra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 13200000
+
+[[models."openai.gpt-5.6-terra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 4400000
+
+[[models."openai.gpt-5.6-terra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 440000
+
+[[models."openai.gpt-5.6-terra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 5500000
+
+[[models."openai.gpt-5.6-terra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 19800000
 
 # US cross-region inference profile
 [models."us.openai.gpt-5.6-terra"]
@@ -2396,7 +5476,7 @@ aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5.6"
-context_window = 1000000
+context_window = 1050000
 max_output_tokens = 128000
 api_surface = "responses"
 supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
@@ -2423,10 +5503,67 @@ default_summary = "auto"
 [models."us.openai.gpt-5.6-terra".pricing]
 currency = "USD"
 unit = "per_million_tokens"
+context_threshold_tokens = 272000
 input_micros = 2200000
 cached_input_micros = 220000
 cache_write_input_micros = 2750000
 output_micros = 13200000
+
+[[models."us.openai.gpt-5.6-terra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2200000
+
+[[models."us.openai.gpt-5.6-terra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 220000
+
+[[models."us.openai.gpt-5.6-terra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2750000
+
+[[models."us.openai.gpt-5.6-terra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 13200000
+
+[[models."us.openai.gpt-5.6-terra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 4400000
+
+[[models."us.openai.gpt-5.6-terra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 440000
+
+[[models."us.openai.gpt-5.6-terra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 5500000
+
+[[models."us.openai.gpt-5.6-terra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 19800000
 
 # Global cross-region inference profile
 [models."global.openai.gpt-5.6-terra"]
@@ -2436,7 +5573,7 @@ aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5.6"
-context_window = 1000000
+context_window = 1050000
 max_output_tokens = 128000
 api_surface = "responses"
 supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
@@ -2463,12 +5600,68 @@ default_summary = "auto"
 [models."global.openai.gpt-5.6-terra".pricing]
 currency = "USD"
 unit = "per_million_tokens"
+context_threshold_tokens = 272000
 input_micros = 2000000
 cached_input_micros = 200000
 cache_write_input_micros = 2500000
 output_micros = 12000000
 
-# EU cross-region inference profile
+[[models."global.openai.gpt-5.6-terra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2000000
+
+[[models."global.openai.gpt-5.6-terra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 200000
+
+[[models."global.openai.gpt-5.6-terra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2500000
+
+[[models."global.openai.gpt-5.6-terra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 12000000
+
+[[models."global.openai.gpt-5.6-terra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 4000000
+
+[[models."global.openai.gpt-5.6-terra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 400000
+
+[[models."global.openai.gpt-5.6-terra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 5000000
+
+[[models."global.openai.gpt-5.6-terra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 18000000
+
 [models."openai.gpt-5.6-luna"]
 model_id = "openai.gpt-5.6-luna"
 display_name = "GPT-5.6 Luna"
@@ -2476,7 +5669,7 @@ aliases = ["*gpt-5.6-luna*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5.6"
-context_window = 1000000
+context_window = 1050000
 max_output_tokens = 128000
 api_surface = "responses"
 supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
@@ -2503,10 +5696,67 @@ default_summary = "auto"
 [models."openai.gpt-5.6-luna".pricing]
 currency = "USD"
 unit = "per_million_tokens"
+context_threshold_tokens = 272000
 input_micros = 220000
 cached_input_micros = 22000
 cache_write_input_micros = 275000
 output_micros = 1320000
+
+[[models."openai.gpt-5.6-luna".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 220000
+
+[[models."openai.gpt-5.6-luna".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 22000
+
+[[models."openai.gpt-5.6-luna".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 275000
+
+[[models."openai.gpt-5.6-luna".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 1320000
+
+[[models."openai.gpt-5.6-luna".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 440000
+
+[[models."openai.gpt-5.6-luna".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 44000
+
+[[models."openai.gpt-5.6-luna".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 550000
+
+[[models."openai.gpt-5.6-luna".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 1980000
 
 # US cross-region inference profile
 [models."us.openai.gpt-5.6-luna"]
@@ -2516,7 +5766,7 @@ aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5.6"
-context_window = 1000000
+context_window = 1050000
 max_output_tokens = 128000
 api_surface = "responses"
 supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
@@ -2543,12 +5793,68 @@ default_summary = "auto"
 [models."us.openai.gpt-5.6-luna".pricing]
 currency = "USD"
 unit = "per_million_tokens"
+context_threshold_tokens = 272000
 input_micros = 220000
 cached_input_micros = 22000
 cache_write_input_micros = 275000
 output_micros = 1320000
 
-# APAC cross-region inference profile
+[[models."us.openai.gpt-5.6-luna".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 220000
+
+[[models."us.openai.gpt-5.6-luna".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 22000
+
+[[models."us.openai.gpt-5.6-luna".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 275000
+
+[[models."us.openai.gpt-5.6-luna".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 1320000
+
+[[models."us.openai.gpt-5.6-luna".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 440000
+
+[[models."us.openai.gpt-5.6-luna".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 44000
+
+[[models."us.openai.gpt-5.6-luna".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 550000
+
+[[models."us.openai.gpt-5.6-luna".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 1980000
+
 # Global cross-region inference profile
 [models."global.openai.gpt-5.6-luna"]
 model_id = "global.openai.gpt-5.6-luna"
@@ -2557,7 +5863,7 @@ aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5.6"
-context_window = 1000000
+context_window = 1050000
 max_output_tokens = 128000
 api_surface = "responses"
 supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
@@ -2584,10 +5890,67 @@ default_summary = "auto"
 [models."global.openai.gpt-5.6-luna".pricing]
 currency = "USD"
 unit = "per_million_tokens"
+context_threshold_tokens = 272000
 input_micros = 200000
 cached_input_micros = 20000
 cache_write_input_micros = 250000
 output_micros = 1200000
+
+[[models."global.openai.gpt-5.6-luna".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 200000
+
+[[models."global.openai.gpt-5.6-luna".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 20000
+
+[[models."global.openai.gpt-5.6-luna".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 250000
+
+[[models."global.openai.gpt-5.6-luna".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 1200000
+
+[[models."global.openai.gpt-5.6-luna".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 400000
+
+[[models."global.openai.gpt-5.6-luna".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 40000
+
+[[models."global.openai.gpt-5.6-luna".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 500000
+
+[[models."global.openai.gpt-5.6-luna".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 1800000
 
 [models."openai.gpt-5.5"]
 model_id = "openai.gpt-5.5"
@@ -2596,8 +5959,8 @@ aliases = ["*gpt-5.5*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5"
-context_window = 272000
-max_output_tokens = 100000
+context_window = 1050000
+max_output_tokens = 128000
 api_surface = "responses"
 supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
 
@@ -2612,7 +5975,7 @@ reasoning = true
 prompt_cache = true
 
 [models."openai.gpt-5.5".reasoning]
-effort_values = ["none", "minimal", "low", "medium", "high", "xhigh"]
+effort_values = ["none", "low", "medium", "high", "xhigh"]
 default_effort = "medium"
 summary_values = ["auto", "detailed"]
 default_summary = "auto"
@@ -2620,9 +5983,52 @@ default_summary = "auto"
 [models."openai.gpt-5.5".pricing]
 currency = "USD"
 unit = "per_million_tokens"
+context_threshold_tokens = 272000
 input_micros = 5500000
 cached_input_micros = 550000
 output_micros = 33000000
+
+[[models."openai.gpt-5.5".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 5500000
+
+[[models."openai.gpt-5.5".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 550000
+
+[[models."openai.gpt-5.5".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 33000000
+
+[[models."openai.gpt-5.5".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 11000000
+
+[[models."openai.gpt-5.5".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 1100000
+
+[[models."openai.gpt-5.5".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 49500000
 
 # US cross-region inference profile
 [models."us.openai.gpt-5.5"]
@@ -2632,8 +6038,8 @@ aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5"
-context_window = 272000
-max_output_tokens = 100000
+context_window = 1050000
+max_output_tokens = 128000
 api_surface = "responses"
 supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
 
@@ -2648,7 +6054,7 @@ reasoning = true
 prompt_cache = true
 
 [models."us.openai.gpt-5.5".reasoning]
-effort_values = ["none", "minimal", "low", "medium", "high", "xhigh"]
+effort_values = ["none", "low", "medium", "high", "xhigh"]
 default_effort = "medium"
 summary_values = ["auto", "detailed"]
 default_summary = "auto"
@@ -2656,9 +6062,52 @@ default_summary = "auto"
 [models."us.openai.gpt-5.5".pricing]
 currency = "USD"
 unit = "per_million_tokens"
+context_threshold_tokens = 272000
 input_micros = 5500000
 cached_input_micros = 550000
 output_micros = 33000000
+
+[[models."us.openai.gpt-5.5".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 5500000
+
+[[models."us.openai.gpt-5.5".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 550000
+
+[[models."us.openai.gpt-5.5".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 33000000
+
+[[models."us.openai.gpt-5.5".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 11000000
+
+[[models."us.openai.gpt-5.5".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 1100000
+
+[[models."us.openai.gpt-5.5".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 49500000
 
 # Global cross-region inference profile
 [models."global.openai.gpt-5.5"]
@@ -2668,8 +6117,8 @@ aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5"
-context_window = 272000
-max_output_tokens = 100000
+context_window = 1050000
+max_output_tokens = 128000
 api_surface = "responses"
 supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
 
@@ -2684,7 +6133,7 @@ reasoning = true
 prompt_cache = true
 
 [models."global.openai.gpt-5.5".reasoning]
-effort_values = ["none", "minimal", "low", "medium", "high", "xhigh"]
+effort_values = ["none", "low", "medium", "high", "xhigh"]
 default_effort = "medium"
 summary_values = ["auto", "detailed"]
 default_summary = "auto"
@@ -2692,9 +6141,52 @@ default_summary = "auto"
 [models."global.openai.gpt-5.5".pricing]
 currency = "USD"
 unit = "per_million_tokens"
+context_threshold_tokens = 272000
 input_micros = 5500000
 cached_input_micros = 550000
 output_micros = 33000000
+
+[[models."global.openai.gpt-5.5".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 5500000
+
+[[models."global.openai.gpt-5.5".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 550000
+
+[[models."global.openai.gpt-5.5".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 33000000
+
+[[models."global.openai.gpt-5.5".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 11000000
+
+[[models."global.openai.gpt-5.5".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 1100000
+
+[[models."global.openai.gpt-5.5".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 49500000
 
 [models."openai.gpt-5.4"]
 model_id = "openai.gpt-5.4"
@@ -2703,8 +6195,8 @@ aliases = ["*gpt-5.4*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5"
-context_window = 272000
-max_output_tokens = 100000
+context_window = 1050000
+max_output_tokens = 128000
 api_surface = "responses"
 supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
 
@@ -2719,7 +6211,7 @@ reasoning = true
 prompt_cache = true
 
 [models."openai.gpt-5.4".reasoning]
-effort_values = ["none", "minimal", "low", "medium", "high", "xhigh"]
+effort_values = ["none", "low", "medium", "high", "xhigh"]
 default_effort = "medium"
 summary_values = ["auto", "detailed"]
 default_summary = "auto"
@@ -2727,9 +6219,52 @@ default_summary = "auto"
 [models."openai.gpt-5.4".pricing]
 currency = "USD"
 unit = "per_million_tokens"
+context_threshold_tokens = 272000
 input_micros = 2750000
 cached_input_micros = 275000
 output_micros = 16500000
+
+[[models."openai.gpt-5.4".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2750000
+
+[[models."openai.gpt-5.4".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 275000
+
+[[models."openai.gpt-5.4".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 16500000
+
+[[models."openai.gpt-5.4".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 5500000
+
+[[models."openai.gpt-5.4".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 550000
+
+[[models."openai.gpt-5.4".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 24750000
 
 # US cross-region inference profile
 [models."us.openai.gpt-5.4"]
@@ -2739,8 +6274,8 @@ aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5"
-context_window = 272000
-max_output_tokens = 100000
+context_window = 1050000
+max_output_tokens = 128000
 api_surface = "responses"
 supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
 
@@ -2755,7 +6290,7 @@ reasoning = true
 prompt_cache = true
 
 [models."us.openai.gpt-5.4".reasoning]
-effort_values = ["none", "minimal", "low", "medium", "high", "xhigh"]
+effort_values = ["none", "low", "medium", "high", "xhigh"]
 default_effort = "medium"
 summary_values = ["auto", "detailed"]
 default_summary = "auto"
@@ -2763,9 +6298,52 @@ default_summary = "auto"
 [models."us.openai.gpt-5.4".pricing]
 currency = "USD"
 unit = "per_million_tokens"
+context_threshold_tokens = 272000
 input_micros = 2750000
 cached_input_micros = 275000
 output_micros = 16500000
+
+[[models."us.openai.gpt-5.4".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2750000
+
+[[models."us.openai.gpt-5.4".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 275000
+
+[[models."us.openai.gpt-5.4".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 16500000
+
+[[models."us.openai.gpt-5.4".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 5500000
+
+[[models."us.openai.gpt-5.4".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 550000
+
+[[models."us.openai.gpt-5.4".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 24750000
 
 # Global cross-region inference profile
 [models."global.openai.gpt-5.4"]
@@ -2775,8 +6353,8 @@ aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5"
-context_window = 272000
-max_output_tokens = 100000
+context_window = 1050000
+max_output_tokens = 128000
 api_surface = "responses"
 supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
 
@@ -2791,7 +6369,7 @@ reasoning = true
 prompt_cache = true
 
 [models."global.openai.gpt-5.4".reasoning]
-effort_values = ["none", "minimal", "low", "medium", "high", "xhigh"]
+effort_values = ["none", "low", "medium", "high", "xhigh"]
 default_effort = "medium"
 summary_values = ["auto", "detailed"]
 default_summary = "auto"
@@ -2799,9 +6377,52 @@ default_summary = "auto"
 [models."global.openai.gpt-5.4".pricing]
 currency = "USD"
 unit = "per_million_tokens"
+context_threshold_tokens = 272000
 input_micros = 2750000
 cached_input_micros = 275000
 output_micros = 16500000
+
+[[models."global.openai.gpt-5.4".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 2750000
+
+[[models."global.openai.gpt-5.4".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 275000
+
+[[models."global.openai.gpt-5.4".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+max_request_input_tokens = 272000
+price_micros = 16500000
+
+[[models."global.openai.gpt-5.4".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 5500000
+
+[[models."global.openai.gpt-5.4".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 550000
+
+[[models."global.openai.gpt-5.4".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+min_request_input_tokens = 272001
+price_micros = 24750000
 
 # `gpt-oss-*` is text-only (the cards report `Image: No` for input) and supports both the mantle
 # Responses surface and bedrock-runtime Converse. Pinned to Responses per AWS guidance.
