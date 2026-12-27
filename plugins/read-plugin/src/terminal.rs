@@ -456,7 +456,7 @@ mod tests {
     }
 
     /// A pager over `bytes` typed into a terminal that stays open and sends nothing more.
-    /// Returns whether the pager closed, and its last row.
+    /// Returns whether the pager closed, and the terminal output that draws its whole screen.
     #[cfg(unix)]
     fn type_into_pager(bytes: &[u8], width: u16, height: u16) -> (bool, String) {
         use std::io::Write as _;
