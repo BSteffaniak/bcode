@@ -1023,11 +1023,8 @@ fn dispatch_mcp_message(
                 &rpc_id,
                 &json!({
                     "protocolVersion": negotiated,
-                    "capabilities": {
-                        "tools": {
-                            "listChanged": true
-                        }
-                    },
+                    // A client asks for the tools once: nothing tells it of a change.
+                    "capabilities": { "tools": {} },
                     "serverInfo": {
                         "name": SERVER_NAME,
                         "version": "1.0"

@@ -434,6 +434,8 @@ plugin direct execution authority, credentials, or synchronous daemon callbacks.
     Streamable HTTP MCP server (`bcode-tools` at `/mcp`), authenticated by a per-session random
     Bearer token and passed to `agy` via ACP `mcpServers`; serves read-only `bridged_tools` on
     pre-open `tools/list` and fails closed on `tools/call` whenever no queue is bound.
+    Antigravity asks for the tools once. When other tools are offered later, as after a change of agent or
+    rules, it learns of it when the conversation is closed and opened again.
 * **Exposure configuration (`[harness.tools]`).** Global and per-instance configuration controls
   which eligible Bcode tools are exposed to a managed harness:
   * `mode = "complement" | "all" | "none"` (default `"complement"`): `complement` omits tools
