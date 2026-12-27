@@ -23,7 +23,8 @@ pub const ADAPTER_NOTICE_TYPE: &str = "bcode_adapter_notice";
 
 pub use attribution::{AttributionStage, SubmissionAttribution, SubmissionUuid};
 pub use auth::{
-    AuthMethod, AuthStatus, NativeAuthSupport, NativeLoginHandoff, auth_status, login_handoff,
+    AuthMethod, AuthStatus, NativeAuthSupport, NativeLoginHandoff, auth_status, bounded_output,
+    login_handoff,
 };
 pub use launch::{
     BillingRoute, LaunchOptions, Limits, NativeEnvironment, SettingsInheritance,

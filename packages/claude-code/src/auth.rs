@@ -209,6 +209,12 @@ pub async fn login_handoff(options: &LaunchOptions) -> Result<NativeLoginHandoff
     })
 }
 
+/// Run a program to its end, without input, and read at most so many bytes that it prints. What it
+/// prints as an error is dropped.
+///
+/// # Errors
+///
+/// * It could not be started or read, printed more, or did not end in time
 pub async fn bounded_output(
     mut command: Command,
     timeout: Duration,

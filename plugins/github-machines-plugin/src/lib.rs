@@ -4,6 +4,7 @@
 //! GitHub Actions runners as remote machines, through the `gh` command and its sign-in.
 
 mod cli;
+mod credentials;
 mod github;
 mod pipe;
 
@@ -11,7 +12,12 @@ use bcode_machine_models::{
     AccountCheck, ActionRequest, ActionResult, KeptMachines, LogRequest, Machine, MachineCommand,
     MachineCommandRequest, MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList,
     MachineLog, MachineProviderInfo, MachineRequest, MachineUsage, Offers, RenameRequest,
-    SignInRequest, SignedOut, account, actions, care, contract, offers,
+    SignInRequest, SignedOut, account, actions, care, contract,
+    credential::{
+        self, CredentialCheck, CredentialCheckRequest, CredentialCreateRequest, CredentialKind,
+        CredentialRevokeRequest, CredentialRevoked, CredentialSteps,
+    },
+    offers,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::future::{Future, ready};
@@ -20,6 +26,7 @@ use std::future::{Future, ready};
 #[derive(Default)]
 pub struct GithubMachinesPlugin {
     github: github::Github,
+    credentials: credentials::Credentials,
 }
 
 impl Plugin for GithubMachinesPlugin {
@@ -29,6 +36,7 @@ impl Plugin for GithubMachinesPlugin {
         d.provide::<dyn account::v1::MachineAccount>();
         d.provide::<dyn care::v1::MachineCare>();
         d.provide::<dyn actions::v1::MachineActions>();
+        d.provide::<dyn credential::v1::MachineCredential>();
     }
 }
 
@@ -185,6 +193,36 @@ impl actions::v1::MachineActions for GithubMachinesPlugin {
     }
 }
 
+impl credential::v1::MachineCredential for GithubMachinesPlugin {
+    fn describe(&self, _cx: &Call) -> impl Future<Output = author::Result<CredentialKind>> + Send {
+        ready(Ok(credentials::describe()))
+    }
+
+    fn create(
+        &self,
+        _cx: &Call,
+        request: CredentialCreateRequest,
+    ) -> impl Future<Output = author::Result<CredentialSteps>> + Send {
+        ready(answer(credentials::create(&request.directory)))
+    }
+
+    fn check(
+        &self,
+        _cx: &Call,
+        request: CredentialCheckRequest,
+    ) -> impl Future<Output = author::Result<CredentialCheck>> + Send {
+        ready(answer(self.credentials.check(&request.file)))
+    }
+
+    fn revoke(
+        &self,
+        _cx: &Call,
+        request: CredentialRevokeRequest,
+    ) -> impl Future<Output = author::Result<CredentialRevoked>> + Send {
+        ready(answer(self.credentials.revoke(request.file.as_deref())))
+    }
+}
+
 /// For what is declared to be missing, with the reason.
 fn never_offered() -> author::Error {
     author::Error::service("machine_unsupported", "GitHub does not offer that")
@@ -224,6 +262,10 @@ bcode_plugin_sdk::declared_plugin!(
         (
             actions::SERVICE_DESCRIPTOR,
             bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            credential::SERVICE_DESCRIPTOR,
+            bcode_machine_models::credential_bpdl::SERVICE_PACKAGES
         ),
     ],
 );

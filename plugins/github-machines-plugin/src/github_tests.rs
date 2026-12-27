@@ -624,7 +624,10 @@ fn repositories_are_places_and_are_added_and_forgotten_as_actions() {
 #[tokio::test]
 async fn it_does_what_every_provider_has_to() {
     let (github, _directory) = fake();
-    let plugin = std::sync::Arc::new(crate::GithubMachinesPlugin { github });
+    let plugin = std::sync::Arc::new(crate::GithubMachinesPlugin {
+        github,
+        ..crate::GithubMachinesPlugin::default()
+    });
     let provider = Provider::new(&plugin, crate::PLUGIN_MANIFEST)
         .with_offers(&plugin)
         .with_account(&plugin)

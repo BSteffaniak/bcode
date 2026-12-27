@@ -11,6 +11,7 @@ mod diagnostics;
 mod environment;
 mod execution;
 mod live;
+mod machine_credentials;
 mod model_selection;
 mod normalize;
 mod observation_wake;
@@ -526,6 +527,7 @@ impl Plugin for ClaudeCodePlugin {
             .provide::<dyn bcode_harness_models::terminal_auth_contract::v1::HarnessTerminalAuth>()
             .provide::<dyn bcode_harness_models::tool_queue_contract::v1::HarnessToolQueue>()
             .provide::<dyn bcode_harness_models::recovery_contract::v1::HarnessRecovery>()
+            .provide::<dyn bcode_machine_models::credential::v1::MachineCredential>()
             .extend::<activation::point::Point>();
     }
 
@@ -2396,6 +2398,10 @@ bcode_plugin_sdk::declared_plugin!(
         (
             bcode_harness_models::recovery_contract::SERVICE_DESCRIPTOR,
             bcode_harness_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_machine_models::credential::SERVICE_DESCRIPTOR,
+            bcode_machine_models::credential_bpdl::SERVICE_PACKAGES
         ),
     ],
 );

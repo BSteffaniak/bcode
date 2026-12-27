@@ -4,7 +4,8 @@
 
 //! The contract between Bcode's machine commands and the services machines run on.
 //!
-//! It also holds a separate contract, [`store`], for services that keep files for machines, and the
+//! It also holds separate contracts for services that keep files for machines, [`store`], and for
+//! those whose credentials machines get, [`credential`], and the
 //! state of machines and their agents, [`MachinesStatus`], that the machine commands tell.
 
 /// The contract generated from `bpdl/machine-provider.bpdl`.
@@ -70,6 +71,23 @@ pub mod store_bpdl {
 
 /// Interface identity, operations and endpoints of `file-store/v1`.
 pub use store_bpdl::file_store as store;
+
+/// The contract of services whose credentials machines get, generated from
+/// `bpdl/machine-credentials.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod credential_bpdl {
+    include!(concat!(env!("OUT_DIR"), "/machine_credentials.rs"));
+}
+
+/// Interface identity, operations and endpoints of `machine-credential/v1`.
+pub use credential_bpdl::machine_credential as credential;
 
 #[cfg(test)]
 mod tests {

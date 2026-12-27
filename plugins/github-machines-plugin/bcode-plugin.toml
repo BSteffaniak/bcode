@@ -32,6 +32,12 @@ description  = "Repositories whose runners to use"
 interface_id = "machine-actions/v1"
 name         = "GitHub Actions"
 
+[[services]]
+class        = "service"
+description  = "Make, check and end the GitHub sign-in of machines"
+interface_id = "machine-credential/v1"
+name         = "GitHub Sign-in of Machines"
+
 [concurrency]
 max  = 8
 type = "limited"

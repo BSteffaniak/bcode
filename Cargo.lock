@@ -1964,6 +1964,7 @@ version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_claude_code",
  "bcode_harness_models",
+ "bcode_machine_models",
  "bcode_metrics",
  "bcode_model_provider_runtime",
  "bcode_plugin",

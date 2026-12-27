@@ -12,7 +12,7 @@ use bcode_machine_models::{
     Ability, ActionRequest, LogRequest, Machine, MachineChoice, MachineCommandRequest,
     MachineCreateRequest, MachineExtendRequest, MachineRequest, MachineState, Offered, Offers,
     RenameRequest, SignInRequest, SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest,
-    account, actions, allowances, care, contract, offers, sleep, snapshots,
+    account, actions, allowances, care, contract, credential, offers, sleep, snapshots,
 };
 use bmux_plugin_sdk::author::Error;
 use std::{collections::BTreeSet, fmt::Debug, sync::Arc};
@@ -187,6 +187,8 @@ fn interfaces(provider: &Provider, offered: Offered<'_>) {
         .iter()
         .map(|service| service["interface_id"].as_str().expect("interface"))
         .filter(|interface| interface.starts_with("machine-"))
+        // A contract of its own, which has nothing to do with being a provider.
+        .filter(|interface| *interface != credential::INTERFACE_ID_STR)
         .collect();
     let served = [
         (contract::INTERFACE_ID_STR, true),
