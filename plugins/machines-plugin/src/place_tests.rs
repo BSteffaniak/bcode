@@ -1,7 +1,13 @@
 //! Making machines without saying where.
 use super::several_tests::does_with;
 use super::*;
-use crate::find::tests::{Attempts, Fake, Fakes, machine};
+use crate::{
+    find::tests::{Attempts, Fake, Fakes, machine},
+    placement::{
+        limits::Commitment,
+        starts::{Start, State},
+    },
+};
 use bcode_machine_models::{Pool, Price, Rate, Room, Size, SizeList};
 
 fn size(value: &str, processors: u32, hour: f64) -> Size {
@@ -229,4 +235,203 @@ async fn place_makes_nothing() {
     assert!(error.expect_err("unknown").contains("none is configured"));
     assert_eq!(fakes.changes(), Vec::<String>::new());
     assert!(!fakes.asked().contains(&"plugin.one create-once".to_owned()));
+}
+
+/// A start of an hour ago that made this machine, or of which nobody knows.
+fn started(provider: &str, name: &str, state: State) {
+    let at = now() - 3600;
+    let start = Start {
+        commitment: Commitment {
+            provider: provider.to_owned(),
+            awake: vec![(at, at + 7200)],
+            keeps_disk: true,
+            ..Commitment::default()
+        },
+        state,
+        machine: (state == State::Done).then(|| name.to_owned()),
+        ..Start::new(name, at)
+    };
+    let reserved = Starts::here().reserve(|_| ((), Some(start)));
+    drop(reserved.expect("reserved"));
+}
+
+fn start_of(name: &str) -> Start {
+    let mut starts = Starts::here().read().starts;
+    starts.retain(|start| start.name == name && start.state != State::Refused);
+    starts.pop().expect("start")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_is_given_once_wherever_the_machine_is() {
+    // It was made on the first place, which is full by now.
+    let mut runners = seller(vec![size("a", 4, 0.0)]);
+    runners.room = Some(full());
+    runners.machines = vec![machine("t1", "twice1")];
+    let fakes = Fakes::new([
+        ("free", runners.clone()),
+        ("paid", seller(vec![size("b", 4, 0.1)])),
+    ]);
+    for settings in ["", RULES] {
+        let error = create(settings, &fakes, &["twice1"]).await;
+        let error = error.expect_err("it is there");
+        assert!(
+            error.contains("already a machine called twice1 on free"),
+            "{error}"
+        );
+    }
+    // A place that is named has names of its own.
+    let made = create("", &fakes, &["twice1", "--on", "paid"]).await;
+    assert_eq!(made.map(|made| made.len()), Ok(1));
+    // Another command is at it, or nobody knows what became of it.
+    started("free", "twice2", State::Asked);
+    for words in [&["twice2"][..], &["twice2", "--on", "paid"]] {
+        let error = create("", &fakes, words).await.expect_err("asked for");
+        assert!(error.contains("queue release twice2"), "{error}");
+    }
+    assert_eq!(fakes.changes(), Vec::<String>::new());
+    assert_eq!(release("twice2"), Ok(()));
+    let made = create("", &fakes, &["twice2"]).await;
+    assert_eq!(made.map(|made| made.len()), Ok(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_commands_at_once_make_one_machine_of_a_name() {
+    let mut fake = seller(vec![size("a", 4, 0.0)]);
+    fake.slow = Duration::from_millis(200);
+    let fakes = Fakes::new([("one", fake.clone()), ("two", fake)]);
+    let (one, other) = tokio::join!(
+        create("", &fakes, &["race1"]),
+        create("", &fakes, &["race1"])
+    );
+    assert!(one.is_ok() != other.is_ok(), "{one:?} {other:?}");
+    let made: Vec<_> = [one, other].into_iter().flatten().flatten().collect();
+    let made = [made, fakes.changes()].concat();
+    assert_eq!(made, ["create race1 None"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_configured_target_is_not_used_for_other_work_or_beyond_its_plan() {
+    let fakes = Fakes::new([("one", seller(vec![size("a", 4, 0.1)]))]);
+    let with = |rule: &str| {
+        format!(
+            "target = \"near\"\n[placement]\nwhen_full = \"fail\"\n\
+             [placement.targets.near]\nprovider = \"one\"\n{rule}"
+        )
+    };
+    let elsewhere = with("repositories = [\"github.com/nobody/*\"]");
+    let planned = with("within_plan = true");
+    // The tests run in a checkout, which may have no remote.
+    let elsewhere_says = if origin().await.is_some() {
+        "it is not for"
+    } else {
+        "none is known here"
+    };
+    for (settings, why) in [(&elsewhere, elsewhere_says), (&planned, "is not known")] {
+        let error = create(settings, &fakes, &["own1"]).await;
+        let error = error.expect_err("refused");
+        assert!(error.contains(why), "{error}");
+    }
+    assert_eq!(fakes.changes(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_place_that_did_not_tell_its_project_is_asked_again() {
+    let mut fake = seller(vec![size("a", 4, 0.0)]);
+    fake.sizes.as_mut().expect("sizes").project = Some("me/runners".to_owned());
+    fake.sizes_fail = 1;
+    let fakes = Fakes::new([("one", fake.clone())]);
+    let made = create("", &fakes, &["late1"]).await;
+    assert_eq!(made.map(|made| made.len()), Ok(1));
+    let attempt = start_of("late1").attempt.expect("attempt");
+    assert_eq!(attempt.project.as_deref(), Some("me/runners"));
+    // Its own error says why there is no machine, when there is no other place.
+    fake.sizes_fail = usize::MAX;
+    let fakes = Fakes::new([("one", fake.clone())]);
+    let error = create("", &fakes, &["late2", "--on", "one"]).await;
+    let error = error.expect_err("no sizes");
+    assert!(error.contains("sizes are not known"), "{error}");
+    let fakes = Fakes::new([("one", fake), ("two", seller(vec![size("b", 4, 0.1)]))]);
+    let made = create("", &fakes, &["late2"]).await;
+    assert_eq!(made.map(|made| made.len()), Ok(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_names_its_provider_when_nothing_else_does() {
+    let one = Fake::default().offering(&[Ability::Create, Ability::Snapshots]);
+    let fakes = Fakes::new([("one", one), ("two", seller(vec![size("b", 4, 0.0)]))]);
+    let words = ["snap1", "--snapshot", "one/base"];
+    let made = create("provider = \"two\"", &fakes, &words).await;
+    assert_eq!(made, Ok(vec!["create snap1 from base 7200".to_owned()]));
+    // Another place that is typed is a mistake.
+    let words = ["snap2", "--snapshot", "one/base", "--on", "two"];
+    assert!(create("", &fakes, &words).await.is_err());
+    assert_eq!(fakes.changes(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_to_copy_counts_for_limits() {
+    let fake = seller(vec![size("a", 4, 0.5)]);
+    let fakes = Fakes::new([("one", fake)]);
+    let providers = fakes.providers();
+    let owner = providers.named("one").await.expect("provider");
+    let placement = PlacementConfig::default();
+    let config = MachinesConfig::default();
+    let made = make_to_prepare(&providers, &placement, owner, "base1", &config, 7200).await;
+    assert_eq!(made.map(|machine| machine.name), Ok("base1".to_owned()));
+    let start = start_of("base1");
+    assert_eq!(start.state, State::Done);
+    assert_eq!(start.commitment.hour, Some(0.5));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_was_deleted_elsewhere_no_longer_counts() {
+    let counts = |name: &str| start_of(name).may_exist(now());
+    started("one", "far1", State::Done);
+    started("one", "far2", State::Done);
+    started("two", "far3", State::Done);
+    let mut fake = seller(Vec::new());
+    fake.machines = vec![machine("far2", "far2")];
+    fake.problems = vec!["there are more".to_owned()];
+    let partly = Fakes::new([("one", fake.clone())]);
+    all_machines(&partly.providers()).await;
+    assert!(counts("far1"), "the list is not whole");
+    fake.problems.clear();
+    let whole = Fakes::new([("one", fake)]);
+    // A new one may show late.
+    assert_eq!(
+        create("", &whole, &["far4"]).await.map(|made| made.len()),
+        Ok(1)
+    );
+    let mut fake = seller(Vec::new());
+    fake.machines = vec![machine("far2", "far2")];
+    let without = Fakes::new([("one", fake)]);
+    all_machines(&without.providers()).await;
+    assert!(!counts("far1"));
+    assert!(counts("far2") && counts("far3") && counts("far4"));
+    // Where nobody can tell, the user can.
+    assert_eq!(release("far3"), Ok(()));
+    assert!(!counts("far3") && counts("far2"));
+    assert!(release("far3").is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_cannot_be_deleted_is_told_of() {
+    let mut slow = seller(vec![size("a", 4, 0.0)]);
+    slow.stays = Some(MachineState::Starting);
+    slow.keeps_all = Some("not now");
+    let fakes = Fakes::new([("free", slow), ("paid", seller(vec![size("b", 4, 0.1)]))]);
+    let rules = RULES.replace("keep_free = 5", "start_within = 0");
+    let error = create(&rules, &fakes, &["stuck1"])
+        .await
+        .expect_err("stuck");
+    assert!(
+        error.contains("still there and costs money") && error.contains("delete free/stuck1"),
+        "{error}"
+    );
+    assert_eq!(
+        fakes.changes(),
+        ["create stuck1 None"],
+        "nothing else is made"
+    );
+    assert_eq!(start_of("stuck1").state, State::Done, "it counts");
 }

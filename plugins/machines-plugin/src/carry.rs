@@ -233,7 +233,7 @@ pub async fn go_on(
         if let Some(provider) = new.provider.filter(|provider| *provider != work.provider) {
             asked.provider = Some(provider.to_owned());
         }
-        let new = like(&record, &work, asked, new.name.to_owned());
+        let new = like(settings, &record, &work, asked, new.name.to_owned());
         Box::pin(create(client, providers, settings, new)).await?;
     }
     let (owner, machine) = find(providers, &target).await?;
@@ -295,7 +295,19 @@ async fn running(
 }
 
 /// What makes a machine like the one that was recorded, but for what is asked for.
-fn like(record: &Record, work: &Work, asked: Continue, name: String) -> Create {
+fn like(
+    settings: &Settings,
+    record: &Record,
+    work: &Work,
+    asked: Continue,
+    name: String,
+) -> Create {
+    // The limits of its target count the next one too.
+    let targets = &settings.placement.targets;
+    let target = record.target.clone().filter(|name| {
+        let target = targets.get(name);
+        asked.provider.is_none() && target.is_some_and(|target| target.provider == work.provider)
+    });
     let fresh = Fresh {
         profile: record.profile.clone(),
         with: record.with.clone(),
@@ -305,7 +317,10 @@ fn like(record: &Record, work: &Work, asked: Continue, name: String) -> Create {
         project: asked
             .project
             .or_else(|| record.project.clone().filter(|_| asked.provider.is_none())),
-        provider: asked.provider.or_else(|| Some(work.provider.clone())),
+        provider: asked
+            .provider
+            .or_else(|| target.is_none().then(|| work.provider.clone())),
+        target,
         hours: asked.hours.or(record.hours),
         claude: record.claude,
         agent: record.agent.clone(),
@@ -642,6 +657,7 @@ mod tests {
     fn a_machine_that_takes_over_is_like_the_one_before_it() {
         let record = Record {
             profile: Some("docs".to_owned()),
+            target: Some("near".to_owned()),
             with: vec!["tools".to_owned()],
             instructions: vec!["Told on the command line.".to_owned()],
             layer: Some("one = 1".to_owned()),
@@ -655,7 +671,30 @@ mod tests {
             provider: "one".to_owned(),
             ..Work::default()
         };
-        let next = like(&record, &work, Continue::default(), "next".to_owned());
+        let next = |settings: &Settings, asked: Continue| {
+            like(settings, &record, &work, asked, "next".to_owned())
+        };
+        let usual = next(&Settings::default(), Continue::default());
+        let place = |new: &Create| (new.fresh.target.clone(), new.fresh.provider.clone());
+        let one = Some("one".to_owned());
+        assert_eq!(place(&usual), (None, one.clone()), "it is gone by now");
+        // The limits of its target count it, unless it goes elsewhere.
+        let with = |provider: &str| {
+            Settings::of(&format!(
+                "[placement.targets.near]\nprovider = \"{provider}\""
+            ))
+        };
+        let there = next(&with("one"), Continue::default());
+        assert_eq!(place(&there), (Some("near".to_owned()), None));
+        let moved = next(&with("two"), Continue::default());
+        assert_eq!(place(&moved), (None, one));
+        let two = Some("two".to_owned());
+        let asked = Continue {
+            provider: two.clone(),
+            ..Continue::default()
+        };
+        assert_eq!(place(&next(&with("one"), asked)), (None, two));
+        let next = usual;
         assert_eq!(next.fresh.profile, record.profile);
         assert_eq!(next.fresh.with, record.with);
         assert_eq!(next.told, record.instructions);

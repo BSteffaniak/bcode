@@ -357,35 +357,76 @@ impl Search<'_> {
         decide::decide(&facts, &self.places.targets, self.places.is_ordered)
     }
 
-    /// Decide, and reserve the first place. `name` gives the new machine one that is free.
+    /// Decide, and reserve the first place, unless that has [to be asked again](Self::ask_again).
+    /// `name` gives the new machine one that is free.
     ///
     /// # Errors
-    /// When nothing can be written.
+    /// When nothing can be written, or there is no name.
     pub fn reserve(
         &self,
-        name: impl FnOnce(&Ledger) -> String,
+        name: impl FnOnce(&Ledger) -> Result<String, String>,
     ) -> Result<(Decision, Option<Held>), String> {
-        self.starts.reserve(|ledger| {
+        let (decision, held) = self.starts.reserve(|ledger| {
             let decision = self.decide(ledger);
-            let start = decision.ranked.first().map(|first| {
-                let removed = decision.removed.iter();
-                let removed = removed.map(|one| (one.target.name.clone(), one.reason.text.clone()));
-                Start {
-                    why: show::line(first, &decision.why),
-                    need: self.question.need.clone(),
-                    removed: removed.collect(),
-                    commitment: first.commitment.clone(),
-                    ..Start::new(&name(ledger), self.question.now)
-                }
-            });
-            (decision, start)
-        })
+            let first = decision.ranked.first();
+            let Some(first) = first.filter(|first| !self.is_late(&first.target)) else {
+                return (Ok(decision), None);
+            };
+            let name = match name(ledger) {
+                Ok(name) => name,
+                Err(error) => return (Err(error), None),
+            };
+            let removed = decision.removed.iter();
+            let removed = removed.map(|one| (one.target.name.clone(), one.reason.text.clone()));
+            let start = Start {
+                why: show::line(first, &decision.why),
+                need: self.question.need.clone(),
+                removed: removed.collect(),
+                commitment: first.commitment.clone(),
+                ..Start::new(&name, self.question.now)
+            };
+            (Ok(decision), Some(start))
+        })?;
+        Ok((decision?, held))
+    }
+
+    fn is_late(&self, target: &Target) -> bool {
+        (self.told.get(&target.name)).is_some_and(|told| told.is_late)
+    }
+
+    /// Ask the first place for what it did not tell in time, now for as long as it takes: only its
+    /// provider may know the project that a machine needs. One that fails is no place, for that
+    /// reason. Returns whether something was asked, so that it is decided again.
+    pub async fn ask_again(
+        &mut self,
+        providers: &Providers<'_>,
+        decision: &Decision,
+        origin: Option<&str>,
+    ) -> bool {
+        let first = decision.ranked.first().map(|first| &first.target);
+        let Some(target) = first.filter(|target| self.is_late(target)) else {
+            return false;
+        };
+        let answer = match providers.named(&target.settings.provider).await {
+            Ok(provider) => provider.sizes(sizes_request(target, origin)).await,
+            Err(error) => Some(Err(error)),
+        };
+        if let Some(told) = self.told.get_mut(&target.name) {
+            told.is_late = false;
+            match answer {
+                Some(Ok(sizes)) => told.sizes = Some(sizes),
+                Some(Err(error)) => told.cannot = Some(error),
+                None => {}
+            }
+        }
+        true
     }
 
     /// This place failed, so that another one is taken.
     pub fn refuse(&mut self, target: &str, why: String) {
         if let Some(told) = self.told.get_mut(target) {
             told.cannot = Some(why);
+            told.was_tried = true;
         }
     }
 
@@ -399,6 +440,13 @@ impl Search<'_> {
 
 async fn in_time<T>(answer: impl Future<Output = Option<Result<T, String>>>) -> Option<T> {
     tokio::time::timeout(TELL_LIMIT, answer).await.ok()??.ok()
+}
+
+fn sizes_request(target: &Target, origin: Option<&str>) -> SizesRequest {
+    SizesRequest {
+        project: target.settings.project.clone(),
+        origin: origin.map(str::to_owned),
+    }
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // It was checked.
@@ -428,12 +476,7 @@ async fn tell(
             ..Told::default()
         };
     }
-    let project = target.settings.project.clone();
-    let origin = origin.map(str::to_owned);
-    let request = SizesRequest {
-        project: project.clone(),
-        origin: origin.clone(),
-    };
+    let request = sizes_request(target, origin);
     let allowance = async {
         if provider.tells_allowance() {
             Some(provider.allowance().await)
@@ -445,9 +488,10 @@ async fn tell(
     let mut told = Told {
         cannot,
         disposable: info.disposable,
+        is_late: sizes.is_none() && provider.tells_sizes(),
         sizes,
         allowance,
-        room: None,
+        ..Told::default()
     };
     if !asks_room {
         return told;
@@ -457,11 +501,11 @@ async fn tell(
         .sizes
         .as_ref()
         .and_then(|sizes| sizes.project.clone())
-        .or(project);
+        .or_else(|| target.settings.project.clone());
     let request = RoomRequest {
         size: Some(size).filter(|size| !size.is_empty()),
         project: place,
-        origin,
+        origin: origin.map(str::to_owned),
     };
     told.room = in_time(provider.room(request)).await;
     told

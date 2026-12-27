@@ -46,6 +46,8 @@ pub struct Record {
     pub plain: bool,
     pub hours: Option<f64>,
     pub project: Option<String>,
+    /// The configured target that it was made at.
+    pub target: Option<String>,
     pub origin: Option<String>,
     /// Where it saves its work, when it does.
     pub work: Option<Work>,

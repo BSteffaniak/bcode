@@ -100,7 +100,7 @@ impl Need {
     }
 
     /// The hours that it will take.
-    fn expected(&self) -> f64 {
+    pub fn expected(&self) -> f64 {
         self.values
             .expected_hours
             .map_or(self.hours, |hours| hours.min(self.hours))

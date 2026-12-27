@@ -15,10 +15,11 @@ use crate::{
     look, overview,
     packs::Packs,
     placement::{
-        self, Meaning, Search, Wish,
-        config::{NeedConfig, WhenFull},
-        decide::{Candidate, Decision, Kind, Question},
+        self, Meaning, Places, Search, Wish,
+        config::{NeedConfig, PlacementConfig, WhenFull},
+        decide::{Candidate, Decision, Kind, Question, Target},
         show,
+        size::Need,
         starts::{Failure, Held, Starts},
     },
     providers::{self, Provider, Providers},
@@ -1706,6 +1707,8 @@ fn preparing(
 
 /// The machine to prepare, once it runs for so long.
 async fn turned_on(
+    providers: &Providers<'_>,
+    placement: &PlacementConfig,
     owner: &Provider<'_>,
     known: Option<Machine>,
     name: &str,
@@ -1721,19 +1724,116 @@ async fn turned_on(
             owner.start(&machine.id, lifetime_seconds).await?
         }
         None => {
-            let request = MachineCreateRequest {
-                name: name.to_owned(),
-                copy_of: None,
-                address: None,
-                size: config.size.clone(),
-                project: config.project.clone(),
-                origin: origin().await,
-                lifetime_seconds,
-            };
-            owner.create(request).await?
+            return make_to_prepare(providers, placement, owner, name, config, lifetime_seconds)
+                .await;
         }
     };
     wait(owner, machine).await
+}
+
+/// Make a machine to prepare. Limits count it, but do not stop it.
+async fn make_to_prepare(
+    providers: &Providers<'_>,
+    placement: &PlacementConfig,
+    owner: &Provider<'_>,
+    name: &str,
+    config: &MachinesConfig,
+    lifetime_seconds: u64,
+) -> Result<Machine, String> {
+    look_back(providers).await;
+    let id = &owner.info.provider_id;
+    let hours = placement::limits::hours(lifetime_seconds);
+    let mut target = Target::of_provider(id);
+    target.hours = Some(hours);
+    target.settings.project.clone_from(&config.project);
+    if let Some(size) = &config.size {
+        target.settings.size = placement::config::Sizes::One(size.clone());
+    }
+    let chosen = placement::decide::Chosen::Typed;
+    let mut search = Search {
+        config: placement,
+        places: Places {
+            targets: vec![target],
+            is_ordered: true,
+            chosen,
+            provider: Some(id.clone()),
+            is_elsewhere: false,
+        },
+        question: Question {
+            need: Need {
+                hours,
+                ..Need::default()
+            },
+            now: now(),
+            chosen,
+            ..Question::default()
+        },
+        told: BTreeMap::new(),
+        starts: Starts::here(),
+    };
+    let origin = origin().await;
+    search
+        .ask(providers, &[Ability::Create], origin.as_deref())
+        .await;
+    let (mut decision, mut held) = loop {
+        let (decision, held) = search.reserve(|ledger| {
+            ledger.is_unused(name, search.question.now)?;
+            Ok(name.to_owned())
+        })?;
+        if let Some(held) = held {
+            break (decision, held);
+        }
+        if !(search.ask_again(providers, &decision, origin.as_deref())).await {
+            return Err(decision.nothing());
+        }
+    };
+    let candidate = decision.ranked.swap_remove(0);
+    for warning in &candidate.warnings {
+        eprintln!("{name}: that is against a rule: {warning}");
+    }
+    let request = MachineCreateRequest {
+        name: name.to_owned(),
+        copy_of: None,
+        address: None,
+        size: config.size.clone(),
+        project: candidate.project,
+        origin,
+        lifetime_seconds,
+    };
+    let made = async {
+        // Another command may have made it since the name was checked.
+        unused(owner, name).await?;
+        let machine = wait(owner, held.make(owner, request, None).await?).await?;
+        note_end(&search.starts, id, &machine);
+        Ok(machine)
+    };
+    let made: Result<Machine, Failure> = made.await;
+    held.finish()?;
+    made.map_err(|failure| failure.about(name))
+}
+
+/// Limits count a machine until the end that its service tells, which has the last word.
+fn note_end(starts: &Starts, provider: &str, machine: &Machine) {
+    if let Some(stops) = machine.stops_at
+        && let Err(error) = starts.runs(provider, &machine.id, now(), stops)
+    {
+        eprintln!("{}: limits do not know when it ends: {error}", machine.name);
+    }
+}
+
+/// Find out what commands left behind that ended halfway, and name what stays unclear, before
+/// another machine is made.
+async fn look_back(providers: &Providers<'_>) {
+    let starts = Starts::here();
+    starts.settle(providers, false).await;
+    for start in starts.unclear(now()) {
+        eprintln!(
+            "{0}: a command that ended asked for it on {1}, and nobody knows yet whether it was \
+             made. Look for it with `bcode machine list`. Its name is taken and limits count it \
+             until `bcode machine queue release {0}`.",
+            start.name, start.commitment.provider
+        );
+    }
 }
 
 async fn prepare(
@@ -1785,7 +1885,16 @@ async fn prepare(
     ending::agree_told(&does, ("Prepare", "prepared"), &[(owner, &name)], yes)?;
     let is_new = known.is_none();
     let known = known.map(|(_, machine)| machine);
-    let machine = turned_on(owner, known, &name, &wares.config, lifetime_seconds).await?;
+    let machine = turned_on(
+        providers,
+        &settings.placement,
+        owner,
+        known,
+        &name,
+        &wares.config,
+        lifetime_seconds,
+    )
+    .await?;
     if !is_new {
         let agreed = wares.agree(owner, &machine, ("Prepare", "sent"), yes).await;
         agreed.map_err(|error| format!("{error}\n{name} is {}", status(&machine)))?;
@@ -1917,7 +2026,12 @@ async fn seek<'s>(
     let wish = Wish {
         on: fresh.on.clone(),
         target: fresh.target.clone(),
-        provider: fresh.provider.clone(),
+        // A snapshot is only at its own provider, which it names when nothing else does.
+        provider: if fresh.on.is_none() && fresh.target.is_none() && snapshot.is_some() {
+            provider.clone()
+        } else {
+            fresh.provider.clone()
+        },
     };
     let usual_place = settings.usual_place(profile, repository.as_deref());
     let mut places = placement::places(providers, config, &wish, usual_place).await?;
@@ -2024,11 +2138,13 @@ async fn show_place(
 /// Give up starts that stay unclear.
 fn release(name: &str) -> Result<(), String> {
     if Starts::here().release(name)? == 0 {
-        return Err(format!("no start called {name} is unclear"));
+        return Err(format!(
+            "no start called {name} is unclear or counts for limits"
+        ));
     }
     println!(
-        "{name}: limits no longer count it. A machine may have been made: look at \
-         `bcode machine list`, and delete it there if so."
+        "{name}: limits no longer count it. There may be a machine: look at `bcode machine list`, \
+         and delete it there if so."
     );
     Ok(())
 }
@@ -2189,8 +2305,7 @@ async fn make<'a, 'b>(
     if let Some(name) = &arguments.name {
         check_name(name)?;
     }
-    // What a command left behind that ended halfway.
-    Starts::here().settle(providers, false).await;
+    look_back(providers).await;
     let fresh = &arguments.fresh;
     let profile = settings.profile(fresh.profile.as_deref())?;
     let (wanted, layers) = wanted_layers(settings, profile.as_deref(), fresh.with.clone())?;
@@ -2220,17 +2335,22 @@ async fn make<'a, 'b>(
         let now = now();
         plan.sought.search.question.now = now;
         let (mut decision, held) = plan.sought.search.reserve(|ledger| {
+            if let Some(name) = &plan.arguments.name {
+                return ledger.is_unused(name, now).map(|()| name.clone());
+            }
             let of_starts = |name: &str| {
                 let mut starts = ledger.starts.iter();
                 starts.any(|start| start.name == name && start.may_exist(now))
             };
             let is_taken = |name: &str| taken.contains(name) || of_starts(name);
-            let origin = plan.arguments.origin.as_deref();
-            let named = plan.arguments.name.clone();
-            named.unwrap_or_else(|| free_name(origin, is_taken))
+            Ok(free_name(plan.arguments.origin.as_deref(), is_taken))
         })?;
         let Some(mut held) = held else {
-            go_past(settings, &mut plan.sought.search, &decision)?;
+            let origin = plan.arguments.origin.as_deref();
+            let search = &mut plan.sought.search;
+            if !search.ask_again(providers, &decision, origin).await {
+                go_past(settings, search, &decision)?;
+            }
             continue;
         };
         let has_others = decision.ranked.len() > 1;
@@ -2251,22 +2371,9 @@ async fn make<'a, 'b>(
                 let target = &candidate.target.name;
                 plan.sought.search.refuse(target, why);
             }
-            Err(Failure::Unclear(why)) if has_limits(settings) => {
-                return Err(format!(
-                    "{why}\nNobody knows whether {name} was made. Limits count it until \
-                     `bcode machine queue release {name}`."
-                ));
-            }
-            Err(failure) => return Err(failure.text()),
+            Err(failure) => return Err(failure.about(&name)),
         }
     }
-}
-
-fn has_limits(settings: &Settings) -> bool {
-    let placement = &settings.placement;
-    !placement.limits.is_empty()
-        || (placement.targets.values()).any(|target| !target.limits.is_empty())
-        || (placement.groups.values()).any(|group| !group.limits.is_empty())
 }
 
 /// The names of all machines that this computer knows of.
@@ -2319,7 +2426,11 @@ impl Plan<'_, '_> {
         let provider_id = &*provider.info.provider_id;
         let name = held.start.name.clone();
         if self.arguments.name.is_some() {
-            unused(provider, &name).await?;
+            if self.sought.search.places.provider.is_some() {
+                unused(provider, &name).await?;
+            } else {
+                unused_anywhere(providers, &name).await?;
+            }
         }
         let is_elsewhere = self.sought.search.places.is_elsewhere;
         let profile = self.profile.as_deref();
@@ -2343,6 +2454,7 @@ impl Plan<'_, '_> {
             plain: fresh.plain || self.sought.snapshot.is_some(),
             hours: fresh.hours.or(placed.hours),
             project: target.settings.project.clone(),
+            target: target.is_configured.then(|| target.name.clone()),
             origin: self.arguments.origin.clone(),
             ..Record::default()
         };
@@ -2372,18 +2484,21 @@ impl Plan<'_, '_> {
         let limit = target.settings.start_within;
         let limit = limit.or_else(|| (has_others && !target.is_configured).then_some(START_WITHIN));
         let limit = limit.map(|minutes| Duration::from_secs_f64(minutes * 60.0));
-        let id = machine.id.clone();
+        let (id, called) = (machine.id.clone(), machine.name.clone());
         let Some(machine) = wait_within(provider, machine, limit).await? else {
-            provider.delete(&id).await?;
             let minutes = limit.map_or(0, |limit| limit.as_secs() / 60);
+            if let Err(error) = provider.delete(&id).await {
+                return Err(Failure::Other(format!(
+                    "{called} did not start within {minutes} minutes and could not be deleted: \
+                     {error}\nIt is still there and costs money. Delete it with `bcode machine \
+                     delete {provider_id}/{called}`."
+                )));
+            }
             return Err(Failure::Refused(format!(
                 "it did not start within {minutes} minutes and is deleted"
             )));
         };
-        if let Some(stops) = machine.stops_at {
-            // The service has the last word about its end.
-            (self.sought.search.starts).runs(provider_id, &machine.id, now(), stops)?;
-        }
+        note_end(&self.sought.search.starts, provider_id, &machine);
         if let Some(packs) = self.packs.as_ref().filter(|_| source.is_none()) {
             unpack(packs, provider, &machine).await;
         }
@@ -2743,6 +2858,35 @@ pub(crate) async fn unused(provider: &Provider<'_>, name: &str) -> Result<(), St
     }
     if list.machines.iter().any(|old| old.name == name) {
         return Err(format!("there is already a machine called {name}"));
+    }
+    Ok(())
+}
+
+/// The same for a machine whose place the rules chose: with another choice, a machine of this name
+/// may have been made elsewhere.
+async fn unused_anywhere(providers: &Providers<'_>, name: &str) -> Result<(), String> {
+    const OTHERWISE: &str = "Choose another name, or say where with `--on`.";
+    let answers = all_machines(providers).await;
+    let mut machines = answers.machines.iter();
+    if let Some((owner, _)) = machines.find(|(_, old)| old.name == name) {
+        return Err(format!(
+            "there is already a machine called {name} on {}. {OTHERWISE}",
+            owner.info.provider_id
+        ));
+    }
+    // One that cannot tell now may have the machine that is remembered here.
+    let known = record::all_named(Named::new(name));
+    let may_have = |provider: &Provider<'_>| {
+        !provider.info.not_set_up
+            && (known.as_ref()).map_or(true, |all| all.iter().any(|(one, _)| one.is_of(provider)))
+    };
+    let mut failed = answers.failed.iter();
+    if let Some((owner, problem)) = failed.find(|(owner, _)| may_have(owner)) {
+        return Err(format!(
+            "there may be a machine called {name} on {}, which cannot tell now: {problem}\n\
+             {OTHERWISE}",
+            owner.info.provider_id
+        ));
     }
     Ok(())
 }

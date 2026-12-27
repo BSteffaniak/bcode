@@ -45,6 +45,10 @@ pub struct Told {
     pub sizes: Option<SizeList>,
     pub allowance: Option<MachineAllowance>,
     pub room: Option<Room>,
+    /// It tells sizes, but did not in time.
+    pub is_late: bool,
+    /// It was tried, and there is no machine.
+    pub was_tried: bool,
 }
 
 /// Who chose the places that are considered.
@@ -53,7 +57,7 @@ pub enum Chosen {
     /// A person, by naming the target or provider for this start. Then rules only warn.
     Typed,
     /// Nothing else is possible, as before there were rules: only one provider is configured or
-    /// ready. Limits hold.
+    /// ready. Limits and what a target is configured for hold.
     Only,
     /// The rules.
     #[default]
@@ -80,8 +84,10 @@ pub struct Question {
 pub enum Kind {
     /// It would not work.
     Cannot,
-    /// It is not meant for this work.
+    /// It does not suit this work.
     Rule,
+    /// The user configured it for other work.
+    NotFor,
     /// Something that is counted. Whether it passes by itself.
     Limit { later: bool },
 }
@@ -118,6 +124,10 @@ pub struct Candidate {
     /// Who ends the machine: the service, or nobody.
     pub ends: Option<String>,
     pub left: Option<String>,
+    /// What an hour of it will probably cost, in money.
+    pub about_an_hour: Option<f64>,
+    /// It is taken because a free place is full.
+    pub instead_of_free: bool,
     /// Rules that do not hold for it.
     pub warnings: Vec<String>,
     /// What is promised with it.
@@ -204,10 +214,13 @@ pub fn decide(facts: &Facts<'_>, targets: &[Target], is_ordered: bool) -> Decisi
     let count = targets.len();
     // How many were removed before each one, in the order that the user wrote.
     let mut first_removed = None;
+    let mut free_is_full = false;
     for target in targets {
         match judge(facts, target) {
             Ok(candidate) => decision.ranked.push(candidate),
-            Err(reason) => {
+            Err((reason, was_full_and_free)) => {
+                // In an order, one that comes later would not have been taken.
+                free_is_full |= was_full_and_free && (!is_ordered || decision.ranked.is_empty());
                 if decision.ranked.is_empty() && first_removed.is_none() {
                     first_removed = Some(format!("not {}: {}", target.name, reason.text));
                 }
@@ -230,6 +243,10 @@ pub fn decide(facts: &Facts<'_>, targets: &[Target], is_ordered: bool) -> Decisi
                 .then_with(|| class(one).cmp(&class(other)))
                 .then_with(|| by_cost(one.about, other.about))
         });
+    }
+    if let Some(first) = decision.ranked.first_mut() {
+        let is_free = first.about.is_some_and(|about| about <= 0.0);
+        first.instead_of_free = free_is_full && !is_free && !first.is_planned();
     }
     let first = decision.ranked.first();
     decision.why = match (first, facts.question.chosen) {
@@ -269,8 +286,8 @@ pub fn decide(facts: &Facts<'_>, targets: &[Target], is_ordered: bool) -> Decisi
     decision
 }
 
-/// What a target would be, or the first reason against it.
-fn judge(facts: &Facts<'_>, target: &Target) -> Result<Candidate, Reason> {
+/// What a target would be, or the first reason against it, with whether it is free but full.
+fn judge(facts: &Facts<'_>, target: &Target) -> Result<Candidate, (Reason, bool)> {
     let nothing = Told {
         cannot: Some("it did not answer".to_owned()),
         ..Told::default()
@@ -280,14 +297,16 @@ fn judge(facts: &Facts<'_>, target: &Target) -> Result<Candidate, Reason> {
     let question = &question;
     let facts = &Facts { question, ..*facts };
     let told = facts.told.get(&target.name).unwrap_or(&nothing);
-    if let Some(cannot) = &told.cannot {
-        return Err(Reason {
-            kind: Kind::Cannot,
-            text: cannot.clone(),
-        });
-    }
     let (size, unfit) = sized(question, target, told);
     let candidate = candidate(facts, target, told, size);
+    let is_free = candidate.about.is_some_and(|about| about <= 0.0);
+    if let Some(cannot) = &told.cannot {
+        let reason = Reason {
+            kind: Kind::Cannot,
+            text: cannot.clone(),
+        };
+        return Err((reason, is_free && told.was_tried));
+    }
     let mut warnings = Vec::new();
     let unfit = unfit.map(|text| Reason {
         kind: Kind::Rule,
@@ -298,12 +317,14 @@ fn judge(facts: &Facts<'_>, target: &Target) -> Result<Candidate, Reason> {
         .chain(rules(question, target, told, &candidate))
         .chain(counted(facts, target, told, &candidate));
     for reason in reasons {
-        let is_a_warning = match (reason.kind, question.chosen) {
-            (Kind::Cannot, _) | (Kind::Limit { .. }, Chosen::Only) | (_, Chosen::Rules) => false,
-            (_, Chosen::Typed) | (Kind::Rule, Chosen::Only) => true,
+        let is_a_warning = match question.chosen {
+            Chosen::Typed => reason.kind != Kind::Cannot,
+            Chosen::Only => reason.kind == Kind::Rule,
+            Chosen::Rules => false,
         };
         if !is_a_warning {
-            return Err(reason);
+            let is_full = matches!(reason.kind, Kind::Limit { .. });
+            return Err((reason, is_free && is_full));
         }
         warnings.push(reason.text);
     }
@@ -354,10 +375,16 @@ fn candidate(facts: &Facts<'_>, target: &Target, told: &Told, size: Size) -> Can
         plan_per_hour: plan_per_hour.unwrap_or_default(),
     };
     let list = told.sizes.as_ref();
+    let about = size::estimate(&size, &question.need);
+    let expected = question.need.expected();
     Candidate {
         project: (list.and_then(|list| list.project.clone()))
             .or_else(|| target.settings.project.clone()),
-        about: size::estimate(&size, &question.need),
+        about,
+        about_an_hour: about
+            .filter(|_| expected > 0.0)
+            .map(|about| about / expected),
+        instead_of_free: false,
         at_most: commitment.hour.map(|hour| hour * lasts),
         planned_hours,
         hours: lasts,
@@ -461,26 +488,23 @@ fn limits_of<'f>(
 /// Rules about what a target is for.
 fn rules(question: &Question, target: &Target, told: &Told, candidate: &Candidate) -> Vec<Reason> {
     let mut reasons = Vec::new();
-    let mut rule = |text: String| {
-        reasons.push(Reason {
-            kind: Kind::Rule,
-            text,
-        });
-    };
+    let mut against = |kind: Kind, text: String| reasons.push(Reason { kind, text });
     if let Some(why) = &candidate.size.may_end_early
         && !question.moves_on
     {
-        rule(format!(
-            "it may end early ({why}), and work moves on only with a store"
-        ));
+        against(
+            Kind::Rule,
+            format!("it may end early ({why}), and work moves on only with a store"),
+        );
     }
     let own = &target.settings.repositories;
     match &question.repository {
         None if !own.is_empty() => {
-            rule("it is only for some repositories, and none is known here".to_owned());
+            let text = "it is only for some repositories, and none is known here";
+            against(Kind::NotFor, text.to_owned());
         }
         Some(repository) if !own.is_empty() && !own.iter().any(|one| fits(one, repository)) => {
-            rule(format!("it is not for {repository}"));
+            against(Kind::NotFor, format!("it is not for {repository}"));
         }
         _ => {}
     }
@@ -488,10 +512,11 @@ fn rules(question: &Question, target: &Target, told: &Told, candidate: &Candidat
     if let (Some(bound), Some(repository)) = (bound, &question.repository)
         && !bound.contains(repository)
     {
-        rule(format!(
-            "its machines there are only for {}",
-            bound.join(", ")
-        ));
+        let bound = bound.join(", ");
+        against(
+            Kind::Rule,
+            format!("its machines there are only for {bound}"),
+        );
     }
     reasons
 }
@@ -523,7 +548,7 @@ fn counted(facts: &Facts<'_>, target: &Target, told: &Told, candidate: &Candidat
             }
         } else {
             Reason {
-                kind: Kind::Rule,
+                kind: Kind::Limit { later: false },
                 text: "it is not known whether the plan pays for it".to_owned(),
             }
         });
@@ -846,7 +871,96 @@ mod tests {
         let only = with(Chosen::Only, "github.com/me/web");
         assert_eq!(only.removed[0].reason.kind, Kind::Limit { later: false });
         let rules = with(Chosen::Rules, "github.com/you/web");
-        assert_eq!(rules.removed[0].reason.kind, Kind::Rule);
+        assert_eq!(rules.removed[0].reason.kind, Kind::NotFor);
+    }
+
+    #[test]
+    fn the_only_place_is_refused_by_its_own_rules_and_warned_about_by_others() {
+        let config = PlacementConfig::default();
+        let with = |chosen: Chosen, settings: TargetConfig, told: Told| {
+            let asked = Question {
+                chosen,
+                repository: Some("github.com/you/web".to_owned()),
+                ..question(1.0)
+            };
+            let places = [(configured("only", settings), told)];
+            decided(&asked, &config, &[], &places, true)
+        };
+        let refuses = |settings: &TargetConfig, told: &Told, kind: Kind| {
+            let only = with(Chosen::Only, settings.clone(), told.clone());
+            assert_eq!(only.removed[0].reason.kind, kind, "{}", only.nothing());
+            let typed = with(Chosen::Typed, settings.clone(), told.clone());
+            assert_eq!(typed.ranked[0].warnings.len(), 1);
+        };
+        let mine = TargetConfig {
+            repositories: vec!["github.com/me/*".to_owned()],
+            ..TargetConfig::default()
+        };
+        refuses(&mine, &told(vec![size("s", 4, 8, Some(0.1))]), Kind::NotFor);
+        // The provider did not answer, or told nothing of what is left.
+        let within = TargetConfig {
+            within_plan: true,
+            ..TargetConfig::default()
+        };
+        let mut unknown = market().remove(3).1;
+        unknown.allowance = None;
+        for silent in [Told::default(), unknown] {
+            refuses(&within, &silent, Kind::Limit { later: false });
+        }
+        // What a provider says of itself only warns.
+        let mut bound = told(vec![size("s", 4, 8, None)]);
+        let list = bound.sizes.as_mut().expect("sizes");
+        list.only_for = Some(vec!["github.com/me/web".to_owned()]);
+        list.sizes[0].may_end_early = Some("spot".to_owned());
+        let only = with(Chosen::Only, TargetConfig::default(), bound);
+        assert_eq!(only.ranked[0].warnings.len(), 2);
+    }
+
+    #[test]
+    fn what_costs_money_because_a_free_place_is_full_says_so() {
+        let config = PlacementConfig::default();
+        let mut free = told(vec![size("f", 4, 8, Some(0.0))]);
+        free.room = Some(Room {
+            pools: vec![Pool {
+                id: "all".to_owned(),
+                title: "jobs".to_owned(),
+                unit: "machines".to_owned(),
+                takes: 1.0,
+                most: Some(20.0),
+                used: Some(20.0),
+                complete: true,
+                free: None,
+                others: Vec::new(),
+            }],
+            wait_seconds: None,
+        });
+        let paid = told(vec![size("p", 4, 8, Some(0.04))]);
+        let line = |free: &Told, is_free_first: bool, is_ordered: bool| {
+            let mut places = [("free", free.clone()), ("paid", paid.clone())]
+                .map(|(name, told)| (Target::of_provider(name), told));
+            if !is_free_first {
+                places.reverse();
+            }
+            let decision = decided(&question(2.0), &config, &[], &places, is_ordered);
+            assert_eq!(names(&decision), ["paid"]);
+            super::super::show::line(&decision.ranked[0], &decision.why)
+        };
+        let says = "it costs money, about 0.04 USD an hour; about 0.08 USD in all";
+        for is_ordered in [true, false] {
+            let full = line(&free, true, is_ordered);
+            assert!(full.ends_with(says), "{full}");
+        }
+        // The service itself may say so, when it is asked for the machine.
+        let refused = Told {
+            cannot: Some("it is full".to_owned()),
+            was_tried: true,
+            ..told(vec![size("f", 4, 8, Some(0.0))])
+        };
+        let full = line(&refused, true, true);
+        assert!(full.ends_with(says), "{full}");
+        // It was the first of the order anyway.
+        let wanted = line(&free, false, true);
+        assert!(!wanted.contains("it costs money"), "{wanted}");
     }
 
     #[test]

@@ -393,7 +393,17 @@ impl Provider<'_> {
     }
 
     pub async fn machines(&self) -> Result<MachineList, String> {
+        let now = crate::cli::now();
+        let known = Starts::here().listed(&self.info.provider_id, now);
         let mut list = self.call::<api::ListMachinesEndpoint>(&()).await?;
+        // One that is missing in a whole list was deleted elsewhere.
+        if list.problems.is_empty() {
+            for id in known {
+                if !list.machines.iter().any(|machine| machine.id == id) {
+                    self.note(&id, |starts, own| starts.is_gone(own, &id, now));
+                }
+            }
+        }
         list.machines = list.machines.into_iter().map(told).collect();
         self.see_asleep(&list.machines).await;
         Ok(list)
@@ -542,9 +552,13 @@ impl Provider<'_> {
         }
     }
 
+    pub fn tells_sizes(&self) -> bool {
+        self.serves.contains(sizes::INTERFACE_ID_STR)
+    }
+
     /// The sizes of its machines, unless it cannot tell them.
     pub async fn sizes(&self, request: SizesRequest) -> Option<Result<SizeList, String>> {
-        if !self.serves.contains(sizes::INTERFACE_ID_STR) {
+        if !self.tells_sizes() {
             return None;
         }
         let request = sizes::client::SizesRequest { request };

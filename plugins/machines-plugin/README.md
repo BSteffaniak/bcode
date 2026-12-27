@@ -520,7 +520,8 @@ bcode machine create --memory 16 --system linux   # what the work needs; the pro
   task of a single word is refused, as it is more likely a machine's name without a task.
 * **When a place refuses**, or a machine there does not start within ten minutes, the next one is tried. That
   happens only when it is certain that no machine is left there. After a lost answer Bcode looks for the machine first.
-* A machine without a name is called after the project, such as `web-3`.
+* A machine without a name is called after the project, such as `web-3`. **A name is used once** on all providers,
+  unless you or your settings say where the machine goes.
 
 ### Rules
 
@@ -567,11 +568,14 @@ need = { processors = 4, memory_gb = 8 }
   machines by itself, they are estimates, and `place --why` says so.
 * **What you type wins:** a target or provider that you name for one start is used, and rules against it are warnings.
   With a group, the limits hold. They also hold for a `provider` or `target` in the settings, and for what an agent
-  of Bcode types.
-* **Not yet:** `extend`, `start` and work that moves on count for limits but are never refused by them. Machines that
-  are there already are not used again for a new task.
-* **When a command is interrupted**, what it reserved is given back once it is certain that no machine was made.
-  `bcode machine queue release NAME` gives it up where nobody can tell.
+  of Bcode types, as do `repositories` and `within_plan`. A plan of which nothing is known pays for nothing.
+* **Not yet:** `extend`, `start`, `prepare` and work that moves on count for limits but are never refused by them.
+  Machines that are there already are not used again for a new task.
+* **When a command is interrupted**, what it reserved is given back once it is certain that no machine was made. Until
+  then its name is taken, and the next start names it. `bcode machine queue release NAME` gives it up where nobody can
+  tell.
+* **A machine that is deleted elsewhere** no longer counts once its provider lists all its machines without it. Where
+  a provider cannot, `queue release NAME` stops counting it.
 
 ## Tasks
 

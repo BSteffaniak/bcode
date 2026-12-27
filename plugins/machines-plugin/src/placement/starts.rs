@@ -208,6 +208,26 @@ impl Ledger {
             .filter(|start| start.state != State::Refused);
         counting.map(|start| start.commitment.clone()).collect()
     }
+
+    /// Nothing else is making a machine of this name.
+    ///
+    /// # Errors
+    /// When something is, or nobody knows whether it did.
+    pub fn is_unused(&self, name: &str, now: u64) -> Result<(), String> {
+        let is_open = |start: &&Start| {
+            matches!(start.state, State::Chosen | State::Asked | State::Made)
+                && start.name == name
+                && start.may_exist(now)
+        };
+        self.starts.iter().find(is_open).map_or(Ok(()), |start| {
+            Err(format!(
+                "a machine called {name} is being made on {} already, or nobody knows whether it \
+                 was. Wait for it, or look for it with `bcode machine list`. `bcode machine queue \
+                 release {name}` gives it up.",
+                start.commitment.provider
+            ))
+        })
+    }
 }
 
 /// Why there is no machine to use.
@@ -228,9 +248,15 @@ impl From<String> for Failure {
 }
 
 impl Failure {
-    pub fn text(self) -> String {
+    /// What to tell about the start of this machine.
+    pub fn about(self, name: &str) -> String {
         match self {
-            Self::Refused(text) | Self::Unclear(text) | Self::Other(text) => text,
+            Self::Refused(text) | Self::Other(text) => text,
+            Self::Unclear(text) => format!(
+                "{text}\nNobody knows whether {name} was made: look for it with `bcode machine \
+                 list`. Its name is taken and limits count it until `bcode machine queue release \
+                 {name}`."
+            ),
         }
     }
 }
@@ -287,6 +313,8 @@ impl Held {
         let its = provider.knows_attempts();
         self.start.ask(Clock::now(), request.project.clone(), its);
         self.save()?;
+        // This process may be ended from now on, and then somebody else has to look.
+        crate::carry::wake();
         let mut tried = match &self.start.attempt {
             Some(attempt) => {
                 let once = provider.create_once(attempt, request.clone(), snapshot.clone());
@@ -331,7 +359,6 @@ impl Held {
                  minutes; ctrl+c leaves that to the background",
                 (CREATE_WITHIN + LATE_SECONDS) / 60
             );
-            crate::carry::wake();
             tried = self.find_out(provider).await?;
         }
         match tried {
@@ -541,6 +568,32 @@ impl Starts {
         }
     }
 
+    /// Starts of which nobody knows yet whether they made a machine, and that no process works on.
+    pub fn unclear(&self, now: u64) -> Vec<Start> {
+        let starts = self.read().starts.into_iter();
+        starts
+            .filter(|start| start.state == State::Asked && start.may_exist(now))
+            .filter_map(|start| self.take(&start.id))
+            .map(|held| held.start.clone())
+            .filter(|start| start.state == State::Asked)
+            .collect()
+    }
+
+    /// The machines that a provider made for this computer, which its list must have by now.
+    pub fn listed(&self, provider: &str, now: u64) -> Vec<String> {
+        let starts = self.read().starts.into_iter();
+        starts
+            .filter(|start| {
+                matches!(start.state, State::Made | State::Done)
+                    && start.commitment.provider == provider
+                    && start.may_exist(now)
+                    // A service may show a new one late.
+                    && start.at + CREATE_WITHIN + LATE_SECONDS < now
+            })
+            .filter_map(|start| start.machine)
+            .collect()
+    }
+
     /// Have every start that made this machine follow a change of it.
     fn follow(&self, provider: &str, id: &str, change: impl Fn(&mut Start)) -> Result<(), String> {
         if !self.directory.exists() {
@@ -581,7 +634,8 @@ impl Starts {
         })
     }
 
-    /// Give up starts of which nobody knows whether they made a machine. Returns how many.
+    /// Give up starts of which nobody knows whether they made a machine. When there are none of the
+    /// name, limits no longer count its machine, which may be gone. Returns how many.
     pub fn release(&self, name: &str) -> Result<usize, String> {
         let ledger = self.read();
         let mut released = 0;
@@ -591,17 +645,31 @@ impl Starts {
                 .map_err(|error| failed(&self.file(name), &error))?;
             released += 1;
         }
-        for start in ledger.starts {
-            let is_open = matches!(start.state, State::Chosen | State::Asked);
-            if !(is_open && (start.name == name || start.id == name)) {
-                continue;
-            }
+        let now = crate::cli::now();
+        let named = ledger.starts.into_iter();
+        let named = named.filter(|start| start.name == name || start.id == name);
+        let (open, made): (Vec<_>, Vec<_>) =
+            named.partition(|start| matches!(start.state, State::Chosen | State::Asked));
+        for start in open {
             let mut held = self
                 .take(&start.id)
                 .ok_or_else(|| format!("{name} is being made just now"))?;
             held.start.state = State::Refused;
             held.save()?;
             released += 1;
+        }
+        if released > 0 {
+            return Ok(released);
+        }
+        for start in made.iter().filter(|start| start.may_exist(now)) {
+            let mut held = self
+                .take(&start.id)
+                .ok_or_else(|| format!("{name} is being made just now"))?;
+            held.finish()?;
+            if let Some(id) = &held.start.machine {
+                self.is_gone(&held.start.commitment.provider, id, now)?;
+                released += 1;
+            }
         }
         Ok(released)
     }
@@ -655,6 +723,7 @@ async fn settle_one(
 mod tests {
     use super::*;
     use crate::find::tests::{Attempts, Fake, Fakes, machine};
+    use std::collections::BTreeSet;
 
     fn starts(directory: &tempfile::TempDir) -> Starts {
         Starts {
@@ -815,6 +884,21 @@ mod tests {
             held.save().expect("saved");
             ids.push(held.start.id.clone());
         }
+        let unclear = |starts: &Starts| {
+            let unclear = starts.unclear(now).into_iter();
+            unclear.map(|start| start.name).collect::<BTreeSet<_>>()
+        };
+        let names = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        assert_eq!(unclear(&starts), names(&["made", "lost"]));
+        let held = starts.take(&ids[0]).expect("free");
+        assert_eq!(
+            unclear(&starts),
+            names(&["lost"]),
+            "a command works on the other"
+        );
+        drop(held);
         fakes.appear("one", &ids[0], machine("m1", "made"));
         assert!(starts.need_care(now));
         starts.settle(&fakes.providers(), false).await;

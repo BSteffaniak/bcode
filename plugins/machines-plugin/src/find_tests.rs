@@ -55,6 +55,10 @@ pub struct Fake {
     /// It fails to declare anything.
     pub undeclared: bool,
     pub sizes: Option<SizeList>,
+    /// So many first questions about its sizes fail.
+    pub sizes_fail: usize,
+    /// Why it deletes nothing.
+    pub keeps_all: Option<&'static str>,
     pub room: Option<Room>,
     pub attempts: Attempts,
     /// Why it makes none.
@@ -255,14 +259,14 @@ impl Fakes {
         std::mem::take(&mut *self.asked.lock().expect("asked"))
     }
 
-    /// Whether this is one of the first questions about itself, which fail.
-    fn fails_now(&self, id: &str, fake: &Fake) -> bool {
+    /// Whether this is one of the first questions of a kind, which fail.
+    fn fails_now(&self, id: &str, at_first: usize) -> bool {
         let mut described = self.described.lock().expect("described");
         let times = described.entry(id.to_owned()).or_default();
         *times += 1;
         let times = *times;
         drop(described);
-        times <= fake.fails_at_first
+        times <= at_first
     }
 
     fn answer(&self, plugin: &str, request: &ServiceRequest) -> ServiceResponse {
@@ -271,7 +275,7 @@ impl Fakes {
         if let Some(reason) = fake.fails {
             return ServiceResponse::error("failed", reason.to_owned());
         }
-        if request.operation == "describe" && self.fails_now(id, fake) {
+        if request.operation == "describe" && self.fails_now(id, fake.fails_at_first) {
             return ServiceResponse::error("failed", "not yet".to_owned());
         }
         let body = body(request);
@@ -341,6 +345,9 @@ impl Fakes {
                 encode_service_message(&self.change(fake, id, &format!("stop {id}"), stopped))
             }
             "delete" => {
+                if let Some(reason) = fake.keeps_all {
+                    return ServiceResponse::error("failed", reason.to_owned());
+                }
                 let wanted: api::DeleteRequest = decode_service_message(body).expect("delete");
                 let id = wanted.request.id;
                 self.change(fake, &id, &format!("delete {id}"), None);
@@ -403,6 +410,9 @@ impl Fakes {
     fn answer_more(&self, fake: &Fake, operation: &str, body: &[u8]) -> ServiceResponse {
         let change = |what: String| self.changes.lock().expect("changes").push(what);
         match operation {
+            "sizes" if self.fails_now(&format!("sizes of {}", fake.id), fake.sizes_fail) => {
+                ServiceResponse::error("failed", "sizes are not known".to_owned())
+            }
             "sizes" => said(fake.sizes.as_ref().expect("sizes")),
             "room" => said(fake.room.as_ref().expect("room")),
             "create-once" | "find-attempt" => self.answer_attempt(fake, operation, body),

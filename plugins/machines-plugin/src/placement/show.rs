@@ -31,13 +31,25 @@ fn place(candidate: &Candidate) -> String {
 }
 
 fn cost(candidate: &Candidate) -> String {
+    let unit = &*candidate.commitment.unit;
     let Some(about) = candidate.about else {
-        return "its price is not known".to_owned();
+        return if candidate.instead_of_free {
+            "it may cost money, as its price is not known".to_owned()
+        } else {
+            "its price is not known".to_owned()
+        };
     };
     if about <= 0.0 {
         return "free".to_owned();
     }
-    let mut text = format!("about {}", money(about, &candidate.commitment.unit));
+    let mut text = match candidate.about_an_hour {
+        Some(hour) if candidate.instead_of_free => format!(
+            "it costs money, about {} an hour; about {} in all",
+            money(hour, unit),
+            money(about, unit)
+        ),
+        _ => format!("about {}", money(about, unit)),
+    };
     if candidate.is_planned() {
         text.push_str(", paid by the plan");
     } else if candidate.planned_hours > 0.0 {
@@ -52,6 +64,9 @@ fn cost(candidate: &Candidate) -> String {
 }
 
 fn money(amount: f64, unit: &str) -> String {
+    if amount > 0.0 && amount < 0.005 {
+        return format!("less than 0.01 {unit}");
+    }
     format!("{amount:.2} {unit}")
 }
 

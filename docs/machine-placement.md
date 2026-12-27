@@ -477,7 +477,10 @@ From `made` on, the machine counts as [above](#what-counts-at-once) until it is 
   Without `machine-attempts/v1` every failure is unclear: Bcode stops, names the provider, and creates nothing else for
   this task.
 * **`bcode machine queue release NAME`** gives up a start that stays unclear. It shows the provider's machines, says
-  that one may have been made, and frees what was reserved.
+  that one may have been made, and frees what was reserved. Without an unclear one, it stops counting the machine of
+  that name, for one that was deleted where its provider cannot tell.
+* **A name that was given is reserved too.** Nothing else is made of it while another start with it is open. Where the
+  rules choose, all providers are asked whether they have a machine of that name.
 * A machine that does not start within `start_within` is deleted first. The next one is tried when it is gone.
 * A machine that runs is never stopped because of a limit, only at the end that it was given.
 
