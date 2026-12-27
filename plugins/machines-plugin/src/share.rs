@@ -718,16 +718,36 @@ fn added(with: Table, without: &Table) -> Table {
     each.collect()
 }
 
+/// Name the settings in this TOML by their keys, without any value.
+pub fn setting_names(settings: &str) -> Vec<String> {
+    fn add(table: &Table, above: &str, names: &mut Vec<String>) {
+        for (name, value) in table {
+            let path = key_path(above, name);
+            match value {
+                Value::Table(inner) if !inner.is_empty() => add(inner, &format!("{path}."), names),
+                _ => names.push(path),
+            }
+        }
+    }
+    let mut names = Vec::new();
+    if let Ok(table) = settings.parse() {
+        add(&table, "", &mut names);
+    }
+    names
+}
+
+fn key_path(above: &str, name: &str) -> String {
+    if name.contains(|letter: char| !letter.is_alphanumeric() && letter != '_' && letter != '-') {
+        format!("{above}\"{name}\"")
+    } else {
+        format!("{above}{name}")
+    }
+}
+
 /// Name the settings there that are not among the `new` ones, or lose a part of their list.
 fn dropped(there: &Table, new: &Table, above: &str, names: &mut Vec<String>) {
     for (name, value) in there {
-        let path = if name
-            .contains(|letter: char| !letter.is_alphanumeric() && letter != '_' && letter != '-')
-        {
-            format!("{above}\"{name}\"")
-        } else {
-            format!("{above}{name}")
-        };
+        let path = key_path(above, name);
         match (value, new.get(name)) {
             (Value::Table(there), Some(Value::Table(new))) => {
                 dropped(there, new, &format!("{path}."), names);

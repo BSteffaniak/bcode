@@ -649,6 +649,14 @@ fn what_only_one_command_was_given_is_told_apart() {
     assert_eq!(nothing, Ok(String::new()));
 }
 
+#[test]
+fn settings_are_named_without_their_values() {
+    let names =
+        setting_names("one = \"secret\"\n[a.\"b c\"]\nkey = \"secret\"\n[[rules]]\nx = 1\n");
+    assert_eq!(names, ["a.\"b c\".key", "one", "rules"]);
+    assert_eq!(setting_names(""), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn settings_of_one_machine_alone_stay_with_it() {
     let read = async |layers: &[&str]| {

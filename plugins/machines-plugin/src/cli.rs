@@ -243,10 +243,17 @@ enum Operation {
     /// names what was changed and asks before it is replaced. Edited settings are also set aside as
     /// `bcode.toml.replaced`.
     ///
+    /// Settings that only the command which created a machine was given stay with it, as with
+    /// `BCODE_CONFIG_TOML`. They are named here, and `--as-given` replaces them.
+    ///
     /// `--all` and patterns mean the running machines that were set up from this computer.
     Sync {
         #[command(flatten)]
         which: Which,
+        /// Replace the settings that stay with a machine by those that only this command is given.
+        /// Without any, it has only your usual settings from now on.
+        #[arg(long)]
+        as_given: bool,
         /// Do not ask, whatever is replaced.
         #[arg(long, short)]
         yes: bool,
@@ -727,13 +734,14 @@ async fn run_with(
             wares.set_up(provider, &machine).await?;
             setup::use_new_settings(provider, &machine).await
         }
-        Operation::Sync { which, yes, agreed } => {
-            let before = if agreed {
-                Some(Agreed::read()?)
-            } else {
-                yes.then_some(Agreed::All)
-            };
-            sync(providers, settings, &which, before).await
+        Operation::Sync {
+            which,
+            as_given,
+            yes,
+            agreed,
+        } => {
+            let before = agreed_before(yes, agreed)?;
+            sync(providers, settings, &which, as_given, before).await
         }
         Operation::Credentials(arguments) => Box::pin(credentials::run(providers, arguments)).await,
         Operation::ClaudeToken { forget } => save(providers, Slot::Claude, &forget).await,
@@ -1094,6 +1102,20 @@ fn given(
     share::given(config, usual.as_ref().unwrap_or(config))
 }
 
+/// Note the settings that only this command was given as those that stay with the machine.
+fn keep_given(
+    settings: &Settings,
+    provider: &Provider<'_>,
+    record: &mut Record,
+    chosen: bool,
+) -> Result<(), String> {
+    let info = &provider.info;
+    let profile = record.profile.as_deref();
+    let config = settings.placed(profile, &info.provider_id, info.existing, chosen)?;
+    record.layer = Some(given(provider, record, &config, chosen)?);
+    Ok(())
+}
+
 impl Wares {
     /// As [`Self::read`], for a machine that is new here, with what commands print for it. The
     /// settings that only this command was given stay with it, unless it has those of one before it.
@@ -1104,10 +1126,7 @@ impl Wares {
         chosen: bool,
     ) -> Result<Self, String> {
         if record.layer.is_none() {
-            let info = &provider.info;
-            let profile = record.profile.as_deref();
-            let config = settings.placed(profile, &info.provider_id, info.existing, chosen)?;
-            record.layer = Some(given(provider, &record, &config, chosen)?);
+            keep_given(settings, provider, &mut record, chosen)?;
         }
         let mut wares = Self::read(settings, provider, record, chosen).await?;
         wares.share.complete().await?;
@@ -1224,8 +1243,17 @@ impl Wares {
         )
         .await?;
         Box::pin(credentials::given(provider, machine, &mut self.record)).await;
-        self.record.layer.get_or_insert(self.given);
+        self.note_none(false);
         record::save(provider, machine, &self.record)
+    }
+
+    /// Where nobody noted settings that stay with the machine, note that it has none, now that it has
+    /// what this command sends. What only this command was given must not go away without a word
+    /// later, so the machine stays without a note then, unless the user `agreed` to lose settings.
+    fn note_none(&mut self, agreed: bool) {
+        if self.record.layer.is_none() && (agreed || self.given.is_empty()) {
+            self.record.layer = Some(String::new());
+        }
     }
 
     /// Note which credentials a machine is about to get.
@@ -1247,8 +1275,7 @@ impl Wares {
         self.giving(provider, machine)?;
         let whole = !shares || self.share.send(provider, machine, agreed).await?;
         if whole {
-            // From now on it is known which settings are its own.
-            self.record.layer.get_or_insert(self.given);
+            self.note_none(*agreed != Agreed::nothing());
         } else {
             // They differ until they are sent, so that this is told again.
             self.record.sent = None;
@@ -1326,18 +1353,32 @@ pub(crate) async fn replaced_by_sync(
     settings: &Settings,
     provider: &Provider<'_>,
     machine: Machine,
+    as_given: bool,
 ) -> Result<Vec<String>, String> {
     let machine = provider.usable(machine)?;
-    let record = record::load(&provider.info.provider_id, &machine).unwrap_or_default();
+    let mut record = record::load(&provider.info.provider_id, &machine).unwrap_or_default();
+    if as_given {
+        keep_given(settings, provider, &mut record, false)?;
+    }
     let wares = Wares::look(settings, provider, record, false).await?;
     wares.replaced(provider, &machine, false).await
 }
 
+/// What the user agreed to before a `sync`, which then asks nothing.
+fn agreed_before(yes: bool, agreed: bool) -> Result<Option<Agreed>, String> {
+    if agreed {
+        return Agreed::read().map(Some);
+    }
+    Ok(yes.then_some(Agreed::All))
+}
+
 /// Send the settings again, after a question where something was changed that they replace.
+/// `as_given` replaces those that stay with a machine by what only this command was given.
 async fn sync(
     providers: &Providers<'_>,
     settings: &Settings,
     which: &Which,
+    as_given: bool,
     before: Option<Agreed>,
 ) -> Result<(), String> {
     let mut chosen = choose(providers, which)
@@ -1357,7 +1398,7 @@ async fn sync(
     if before.is_none() {
         let mut looks: Vec<BoxFuture<'_, _>> = Vec::new();
         for one in &chosen.machines {
-            let look = replaced_by_sync(settings, one.provider, one.machine.clone());
+            let look = replaced_by_sync(settings, one.provider, one.machine.clone(), as_given);
             looks.push(Box::pin(look));
         }
         let looks = at_once(LOOKS_AT_ONCE, looks).await;
@@ -1377,28 +1418,40 @@ async fn sync(
             Box::pin(async move {
                 let key = (provider.info.provider_id.clone(), machine.id.clone());
                 let machine = provider.usable(machine)?;
-                let record = record::load(&provider.info.provider_id, &machine).unwrap_or_default();
+                let mut record =
+                    record::load(&provider.info.provider_id, &machine).unwrap_or_default();
+                if as_given {
+                    keep_given(settings, provider, &mut record, false)?;
+                }
                 let wares = Wares::read(settings, provider, record, false).await?;
-                let has_own = wares
-                    .record
-                    .layer
-                    .as_ref()
-                    .is_some_and(|own| !own.is_empty());
+                let own = share::setting_names(wares.record.layer.as_deref().unwrap_or_default());
                 let nothing = Agreed::nothing();
                 let agreed = before.as_ref().or_else(|| agreed.get(&key));
                 let agreed = agreed.unwrap_or(&nothing);
                 if wares.send(provider, &machine, agreed).await? {
-                    Ok(if has_own {
-                        "has your current settings, and those it was created with".to_owned()
-                    } else {
-                        "has your current settings".to_owned()
-                    })
+                    Ok(kept(&machine.name, &own, as_given))
                 } else {
                     Err("it has not got everything".to_owned())
                 }
             })
         })
         .await
+}
+
+/// What to say of a machine that has the current settings and keeps its `own`.
+fn kept(name: &str, own: &[String], as_given: bool) -> String {
+    let mut text = "has your current settings".to_owned();
+    if !own.is_empty() {
+        let own = printable(&own.join(", "));
+        let _ = write!(text, ", and keeps those of its own: {own}");
+        if !as_given {
+            let _ = write!(
+                text,
+                ". `bcode machine sync {name} --as-given` replaces those by what it is given"
+            );
+        }
+    }
+    text
 }
 
 /// Read the token only for machines that may use it. One that inherits nothing gets a sign-in only

@@ -232,6 +232,51 @@ async fn a_command_for_one_machine_is_done_to_no_other() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn settings_that_stay_with_a_machine_can_be_replaced() {
+    let fleet = Fleet::new(["kept1"]);
+    let directory = tempfile::tempdir().expect("directory");
+    let own = directory.path().join("own.toml");
+    std::fs::write(&own, "[a]\nkey = \"new-key\"\n").expect("file");
+    let settings = Settings::of(&format!(
+        "inherit = false\ngithub = \"none\"\ngit_author = false\nconfig = [{:?}]\n",
+        own.display().to_string()
+    ));
+    let fakes = fleet.fakes();
+    let does = async |words: &[&str]| does_with(&settings, &fakes, words).await;
+    let there = || {
+        let path = fleet.home("kept1").join(".config/bcode/bcode.toml");
+        std::fs::read_to_string(path).expect("settings")
+    };
+    std::fs::create_dir_all(fleet.home("kept1").join(".config/bcode")).expect("directory");
+    let record = Record {
+        layer: Some("[a]\nkey = \"old-key\"\n[rules]\nallow = [\"all\"]\n".to_owned()),
+        ..Record::default()
+    };
+    let providers = fakes.providers();
+    let (provider, machine) = find(&providers, "kept1").await.expect("machine");
+    record::save(provider, &machine, &record).expect("record");
+    let noted = || record::load("one", &machine).expect("record").layer;
+
+    // They stay, also over what the user changed since.
+    assert_eq!(does(&["sync", "kept1"]).await, Ok(()));
+    assert!(there().contains("old-key") && there().contains("allow"));
+    assert_eq!(noted(), record.layer);
+    // The rule was removed and the key rotated.
+    assert_eq!(does(&["sync", "kept1", "--as-given"]).await, Ok(()));
+    assert!(there().contains("new-key"), "{}", there());
+    assert!(!there().contains("old-key") && !there().contains("allow"));
+    assert_eq!(noted().as_deref(), Some(""));
+    assert_eq!(does(&["sync", "kept1"]).await, Ok(()));
+    assert!(there().contains("new-key"));
+
+    // Without a note, there is one once the user agreed to what goes away.
+    record::save(provider, &machine, &Record::default()).expect("record");
+    assert_eq!(does(&["sync", "kept1", "--yes"]).await, Ok(()));
+    assert_eq!(noted().as_deref(), Some(""));
+    record::forget("one", "kept1").expect("forgotten");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn sending_the_settings_asks_where_something_was_changed_there() {
     let fleet = Fleet::new(["sent1", "sent2"]);
     let directory = tempfile::tempdir().expect("directory");

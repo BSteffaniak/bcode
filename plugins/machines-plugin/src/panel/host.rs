@@ -646,7 +646,7 @@ async fn replaced(watch: &Watch, command: Command) -> Result<Replaced, String> {
                 }
             },
             Command::Sync { .. } => {
-                replaced_by_sync(&Settings::load()?, provider, machine.clone()).await
+                replaced_by_sync(&Settings::load()?, provider, machine.clone(), false).await
             }
             _ => Ok(Vec::new()),
         }

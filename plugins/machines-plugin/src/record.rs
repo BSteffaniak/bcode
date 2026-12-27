@@ -37,8 +37,9 @@ pub struct Record {
     pub with: Vec<String>,
     /// What agents there are told that agents on other machines are not.
     pub instructions: Vec<String>,
-    /// Settings of Bcode, as TOML, that only the command which created it was given. They stay with
-    /// it. Nobody noted that in records of earlier versions.
+    /// Settings of Bcode, as TOML, that only the command which created it was given, or a later
+    /// `sync --as-given`. They stay with it, with any keys in them. Nobody noted that in records of
+    /// earlier versions.
     pub layer: Option<String>,
     /// Which agent works on its tasks, where that was chosen for this machine alone.
     pub agent: AgentConfig,
