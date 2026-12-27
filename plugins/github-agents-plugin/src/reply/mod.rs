@@ -18,9 +18,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+pub mod cli;
 pub mod github;
 pub mod harmless;
 pub mod mark;
+pub mod review;
 
 #[cfg(test)]
 mod fake;

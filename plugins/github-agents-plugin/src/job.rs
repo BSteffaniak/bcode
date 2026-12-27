@@ -14,6 +14,9 @@ const BUNDLED: [(&str, &str); 4] = [
     ("tests", include_str!("jobs/tests.toml")),
 ];
 
+/// Jobs that answer to what happens in the repository, instead of going through its parts.
+const REPLIES: [(&str, &str); 1] = [("review", include_str!("jobs/review.toml"))];
+
 /// The names of the jobs that come with Bcode.
 pub fn bundled_names() -> impl Iterator<Item = &'static str> {
     BUNDLED.iter().map(|(name, _)| *name)
@@ -85,7 +88,8 @@ const fn default_check_minutes() -> u64 {
     30
 }
 
-fn one_or_more<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+/// Reads one command or a list of them.
+pub fn one_or_more<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Commands {
@@ -128,30 +132,7 @@ impl Job {
     /// The repository's job of this name, else the bundled one. A repository's job that names a
     /// bundled one in `extends` only has to say what differs.
     pub fn load(root: &Path, name: &str) -> Result<Self, String> {
-        if !is_name(name) {
-            return Err(format!("`{name}` cannot be the name of a job"));
-        }
-        let path = root.join(DIRECTORY).join(format!("{name}.toml"));
-        let table = match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                let mut own: toml::Table = toml::from_str(&text)
-                    .map_err(|error| format!("{}: {error}", path.display()))?;
-                match own.remove("extends") {
-                    Some(base) => {
-                        let base = base.as_str().and_then(bundled).ok_or_else(|| {
-                            format!("{}: `extends` names no bundled job", path.display())
-                        })??;
-                        base.into_iter().chain(own).collect()
-                    }
-                    None => own,
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => bundled(name)
-                .ok_or_else(|| {
-                    format!("there is no job `{name}`: {} is missing", path.display())
-                })??,
-            Err(error) => return Err(format!("{}: {error}", path.display())),
-        };
+        let table = table(root, name)?;
         let job: Self = table
             .try_into()
             .map_err(|error| format!("job `{name}`: {error}"))?;
@@ -170,21 +151,57 @@ impl Job {
 
     /// The files an agent may change.
     pub fn editable(&self) -> Result<GlobSet, String> {
-        let mut set = GlobSetBuilder::new();
-        for pattern in &self.edits {
-            set.add(
-                GlobBuilder::new(pattern)
-                    .literal_separator(true)
-                    .build()
-                    .map_err(|error| error.to_string())?,
-            );
-        }
-        set.build().map_err(|error| error.to_string())
+        globs(&self.edits)
     }
 }
 
+/// Matches files that one of these patterns fits. `*` stays within a directory.
+pub fn globs(patterns: &[String]) -> Result<GlobSet, String> {
+    let mut set = GlobSetBuilder::new();
+    for pattern in patterns {
+        set.add(
+            GlobBuilder::new(pattern)
+                .literal_separator(true)
+                .build()
+                .map_err(|error| error.to_string())?,
+        );
+    }
+    set.build().map_err(|error| error.to_string())
+}
+
+/// What the repository says about the job of this name, else what the bundled one says. A repository's
+/// job that names a bundled one in `extends` only has to say what differs.
+pub fn table(root: &Path, name: &str) -> Result<toml::Table, String> {
+    if !is_name(name) {
+        return Err(format!("`{name}` cannot be the name of a job"));
+    }
+    let path = root.join(DIRECTORY).join(format!("{name}.toml"));
+    let table = match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let mut own: toml::Table =
+                toml::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+            match own.remove("extends") {
+                Some(base) => {
+                    let base = base.as_str().and_then(bundled).ok_or_else(|| {
+                        format!("{}: `extends` names no bundled job", path.display())
+                    })??;
+                    base.into_iter().chain(own).collect()
+                }
+                None => own,
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => bundled(name)
+            .ok_or_else(|| format!("there is no job `{name}`: {} is missing", path.display()))??,
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    Ok(table)
+}
+
 fn bundled(name: &str) -> Option<Result<toml::Table, String>> {
-    let (_, text) = BUNDLED.iter().find(|(bundled, _)| *bundled == name)?;
+    let (_, text) = BUNDLED
+        .iter()
+        .chain(&REPLIES)
+        .find(|(bundled, _)| *bundled == name)?;
     Some(toml::from_str(text).map_err(|error| error.to_string()))
 }
 

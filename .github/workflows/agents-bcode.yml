@@ -1,0 +1,90 @@
+# Gets Bcode for the workflows that answer to what happens, as the artifact `bcode`.
+name: Bcode for agents
+
+on:
+  workflow_call:
+    inputs:
+      bcode:
+        description: Which one, as in agents.yml
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  bcode:
+    name: Get Bcode
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Choose
+        id: choose
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.bcode }}
+        run: |
+          build=true
+          if [ "$VERSION" = latest ]; then
+            build=false
+          elif [ "$VERSION" != source ]; then
+            released=$(gh release view "$VERSION" --repo BSteffaniak/bcode --json assets \
+              --jq 'any(.assets[]; .name | endswith("-x86_64-unknown-linux-gnu.tar.gz"))' 2>/dev/null || true)
+            [ "$released" != true ] || build=false
+          fi
+          echo "build=$build" >>"$GITHUB_OUTPUT"
+      # This job has no files of the caller, unless the caller is Bcode itself.
+      - uses: actions/checkout@v7
+        if: steps.choose.outputs.build == 'true'
+        with:
+          repository: ${{ inputs.bcode == 'source' && github.repository || 'BSteffaniak/bcode' }}
+          ref: ${{ inputs.bcode != 'source' && inputs.bcode || '' }}
+          persist-credentials: false
+      # What the build depends on, so that another commit alone does not cause one.
+      - name: List the source
+        if: steps.choose.outputs.build == 'true'
+        run: |
+          mkdir "$RUNNER_TEMP/source"
+          git ls-files --stage -- Cargo.lock Cargo.toml rust-toolchain.toml .cargo packages plugins >"$RUNNER_TEMP/source/files"
+      - name: Build
+        if: steps.choose.outputs.build == 'true'
+        uses: BSteffaniak/cache-artifact@master
+        with:
+          directory: ${{ runner.temp }}/source
+          command: |
+            sudo apt-get update -q
+            sudo apt-get install -y -q build-essential libssl-dev pkg-config
+            cargo build --locked -p bcode --features app,static-bundled-plugins
+            mkdir -p bin
+            strip -o bin/bcode target/debug/bcode
+          output-path: bin/bcode
+          artifact-name: bcode-${{ runner.arch }}
+          scope: none
+          make-executable: true
+          verify-command: --version
+      - name: Download
+        if: steps.choose.outputs.build != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.bcode }}
+        run: |
+          if [ "$VERSION" = latest ]; then
+            VERSION=$(gh release list --repo BSteffaniak/bcode --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName')
+          fi
+          gh release download "$VERSION" --repo BSteffaniak/bcode --pattern '*-x86_64-unknown-linux-gnu.tar.gz*'
+          sha256sum --check ./*.sha256
+          mkdir -p bin
+          tar -xzf ./*.tar.gz --strip-components=1 -C bin
+      - name: Pack
+        run: |
+          file=$(find bin -type f -name bcode | head -n 1)
+          "$file" --version
+          tar -czf bcode.tar.gz -C "$(dirname "$file")" .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bcode
+          path: bcode.tar.gz
+          retention-days: 1

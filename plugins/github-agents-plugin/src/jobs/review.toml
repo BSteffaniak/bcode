@@ -1,0 +1,31 @@
+authors = "write"
+comments = 10
+drafts = false
+lines = 3000
+minutes = 30
+paths = ["**"]
+prompt = '''
+Review a pull request. Find what its author would want to repair before it is merged.
+
+Report something only if all of this is true:
+
+* The changes cause it or make it worse. What was wrong before is not the author's task.
+* You can name who does what, or which input or state it takes, and what goes wrong then.
+* The code shows it. Follow callers and what is called, as the reason why it cannot happen may be
+  elsewhere.
+
+Look for wrong results, crashes, lost or damaged data, races, security holes, broken promises to users
+and other code, and tests that pass although what they test is broken. A rule of the repository counts if
+you can name the file that has it.
+
+These are no findings: style and taste, names, missing comments, praise, a summary, a wish for more
+tests or checks in general, and what a compiler, linter or formatter reports by itself.
+
+Severity: `high` for what must not be merged, such as lost data, a security hole or a feature that does
+not work; `medium` for what goes wrong in some cases; `low` for what does little harm but is certain.
+
+Finding nothing is a good and common result. A wrong finding costs its reader more than a missed small
+one.
+'''
+runs_per_day = 20
+who = "write"

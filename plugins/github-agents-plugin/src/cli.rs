@@ -7,6 +7,7 @@ use crate::{
     init::{self, Changes, SignIn},
     job::{self, Job, Part},
     plan::{self, Selection},
+    reply::cli::{Stage, execute as reply},
     seal::Readers,
     work::{State, Work},
 };
@@ -102,6 +103,11 @@ enum Operation {
         /// Directory with the reports.
         #[arg(long)]
         reports: PathBuf,
+    },
+    /// Review pull requests and answer mentions: the stages of these two workflows.
+    Reply {
+        #[command(subcommand)]
+        stage: Stage,
     },
     /// Commit the changes, push them to a new branch and open a pull request.
     Finish {
@@ -208,28 +214,8 @@ fn execute(command: Operation) -> Result<(), String> {
             }
             .run(parts, at_once, &reports)
         }
-        Operation::Verify { job: name, reports } => {
-            let job = Job::load(&root, &name)?;
-            let mut reports = finish::reports(&reports)?;
-            let before = git(&root, &["rev-parse", "HEAD"])?.trim().to_owned();
-            let (commits, _) = finish::commit(&root, &name, &job, &mut reports, false)?;
-            let Some(command) = job.verify.as_ref().filter(|_| commits > 0) else {
-                return Ok(());
-            };
-            let found = finish::verify(&root, command, &before)?;
-            tell(
-                "verified",
-                &serde_json::to_string(&found).map_err(|error| error.to_string())?,
-            )?;
-            match found {
-                Verified::Failed(_) => Err(format!("`{command}` fails because of the changes")),
-                Verified::FailedBefore(_) => {
-                    println!("::warning::The check fails without the changes too.");
-                    Ok(())
-                }
-                Verified::Passed => Ok(()),
-            }
-        }
+        Operation::Verify { job, reports } => verify_run(&root, &job, &reports),
+        Operation::Reply { stage } => reply(&root, stage),
         Operation::Finish {
             job: name,
             reports,
@@ -252,6 +238,29 @@ fn execute(command: Operation) -> Result<(), String> {
                 id: &run,
             },
         ),
+    }
+}
+
+fn verify_run(root: &Path, name: &str, reports: &Path) -> Result<(), String> {
+    let job = Job::load(root, name)?;
+    let mut reports = finish::reports(reports)?;
+    let before = git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
+    let (commits, _) = finish::commit(root, name, &job, &mut reports, false)?;
+    let Some(command) = job.verify.as_ref().filter(|_| commits > 0) else {
+        return Ok(());
+    };
+    let found = finish::verify(root, command, &before)?;
+    tell(
+        "verified",
+        &serde_json::to_string(&found).map_err(|error| error.to_string())?,
+    )?;
+    match found {
+        Verified::Failed(_) => Err(format!("`{command}` fails because of the changes")),
+        Verified::FailedBefore(_) => {
+            println!("::warning::The check fails without the changes too.");
+            Ok(())
+        }
+        Verified::Passed => Ok(()),
     }
 }
 
@@ -343,7 +352,7 @@ fn finish_run(
 }
 
 /// Tells the workflow's later steps a value.
-fn tell(name: &str, value: &str) -> Result<(), String> {
+pub fn tell(name: &str, value: &str) -> Result<(), String> {
     append("GITHUB_OUTPUT", &format!("{name}={value}\n"))
 }
 

@@ -560,7 +560,32 @@ pub fn has_secret(text: &str) -> bool {
     SIGN_INS
         .iter()
         .filter_map(|name| std::env::var(name).ok())
+        .chain(pretended())
         .any(|value| value.len() > 8 && text.contains(&value))
+}
+
+#[cfg(not(test))]
+const fn pretended() -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    static PRETENDED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn pretended() -> Option<String> {
+    PRETENDED.with_borrow(Clone::clone)
+}
+
+/// Does this as if the agents signed in with this secret.
+#[cfg(test)]
+pub fn with_secret<T>(secret: &str, work: impl FnOnce() -> T) -> T {
+    PRETENDED.set(Some(secret.to_owned()));
+    let done = work();
+    PRETENDED.set(None);
+    done
 }
 
 fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

@@ -1,0 +1,208 @@
+# Reviews a pull request. Call it from a workflow of your own; see
+# plugins/github-agents-plugin/README.md.
+#
+# It runs with secrets also for a pull request from a fork. No step may build, test or otherwise run
+# anything of the pull request: its files are only written down and read.
+name: Review
+
+on:
+  workflow_call:
+    inputs:
+      bcode:
+        description: Bcode to use, as in agents.yml
+        type: string
+        default: latest
+      name:
+        description: What a line of a comment has to begin with to be a request
+        type: string
+        default: /bcode
+    secrets:
+      claude-code-oauth-token:
+        description: A Claude subscription's token, from `claude setup-token`
+      anthropic-api-key:
+        description: An API key, billed by use
+      github-token:
+        description: Token of another account to answer as
+      app-id:
+        description: ID of a GitHub App to answer as
+      app-private-key:
+        description: That App's private key
+
+permissions:
+  contents: read
+
+env:
+  CLAUDE_CODE_VERSION: 2.1.355
+
+jobs:
+  bcode:
+    name: Get Bcode
+    if: >-
+      github.event_name != 'issue_comment' || (github.event.issue.pull_request &&
+      github.event.sender.type != 'Bot' && contains(github.event.comment.body, inputs.name))
+    uses: ./.github/workflows/agents-bcode.yml
+    with:
+      bcode: ${{ inputs.bcode }}
+
+  # Decides by GitHub's own word on who somebody is, and says in a comment that it began.
+  admit:
+    name: Admit
+    needs: bcode
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    outputs:
+      go: ${{ steps.admit.outputs.go }}
+      number: ${{ steps.admit.outputs.number }}
+      plan: ${{ steps.admit.outputs.plan }}
+      bot: ${{ steps.admit.outputs.bot }}
+    env:
+      HAS_APP: ${{ secrets.app-id != '' }}
+    steps:
+      # The default branch and no other: its files say what may be done.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: bcode
+          path: ${{ runner.temp }}/bcode
+      - name: Install Bcode
+        run: |
+          tar -xzf "$RUNNER_TEMP/bcode/bcode.tar.gz" -C "$RUNNER_TEMP/bcode"
+          echo "$RUNNER_TEMP/bcode" >>"$GITHUB_PATH"
+      - uses: actions/create-github-app-token@v3
+        id: app
+        if: env.HAS_APP == 'true'
+        with:
+          app-id: ${{ secrets.app-id }}
+          private-key: ${{ secrets.app-private-key }}
+          permission-pull-requests: write
+      - name: Admit
+        id: admit
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.github-token || github.token }}
+          RUNS_TOKEN: ${{ github.token }}
+          AGENTS_BOT: >-
+            ${{ steps.app.outputs.app-slug && format('{0}[bot]', steps.app.outputs.app-slug) ||
+            (secrets.github-token == '' && 'github-actions[bot]' || '') }}
+          NAME: ${{ inputs.name }}
+        run: |
+          bcode github-agents reply admit review --name "$NAME"
+          echo "$GITHUB_RUN_ID" >"$RUNNER_TEMP/run"
+      # By these the runs of a day are counted.
+      - uses: actions/upload-artifact@v7
+        if: steps.admit.outputs.go == 'true'
+        with:
+          name: agents-run-review
+          path: ${{ runner.temp }}/run
+          overwrite: true
+          retention-days: 2
+
+  # The agent runs here. This job can change nothing on GitHub.
+  agent:
+    name: Review
+    needs: admit
+    if: needs.admit.outputs.go == 'true'
+    # Not on the whole workflow, where a stranger's comment could end the review.
+    concurrency:
+      group: bcode-review-${{ needs.admit.outputs.number }}
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    steps:
+      # The default branch and no other: its files say what may be done.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          name: bcode
+          path: ${{ runner.temp }}/bcode
+      - name: Install Bcode
+        run: |
+          tar -xzf "$RUNNER_TEMP/bcode/bcode.tar.gz" -C "$RUNNER_TEMP/bcode"
+          echo "$RUNNER_TEMP/bcode" >>"$GITHUB_PATH"
+      - name: Install Claude Code
+        run: npm install --global --no-fund --no-audit "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
+      - name: Collect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGENTS_BOT: ${{ needs.admit.outputs.bot }}
+          PLAN: ${{ needs.admit.outputs.plan }}
+        run: bcode github-agents reply collect review --plan "$PLAN" --place "$RUNNER_TEMP/place"
+      # The only step with the sign-in, and it has no token of GitHub.
+      - name: Answer
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.claude-code-oauth-token }}
+          ANTHROPIC_API_KEY: ${{ secrets.anthropic-api-key }}
+        run: |
+          [ -n "$ANTHROPIC_API_KEY" ] || unset ANTHROPIC_API_KEY
+          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || unset CLAUDE_CODE_OAUTH_TOKEN
+          if [ -z "${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+            echo "::error::Neither claude-code-oauth-token nor anthropic-api-key is set"
+            exit 1
+          fi
+          bcode github-agents reply answer review --place "$RUNNER_TEMP/place" --result "$RUNNER_TEMP/result.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: result
+          path: ${{ runner.temp }}/result.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
+
+  # What the agent found is text of a stranger here.
+  post:
+    name: Post
+    needs: [admit, agent]
+    if: always() && needs.admit.outputs.go == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      HAS_APP: ${{ secrets.app-id != '' }}
+    steps:
+      # The default branch and no other: its files say what may be done.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: bcode
+          path: ${{ runner.temp }}/bcode
+      - name: Install Bcode
+        run: |
+          tar -xzf "$RUNNER_TEMP/bcode/bcode.tar.gz" -C "$RUNNER_TEMP/bcode"
+          echo "$RUNNER_TEMP/bcode" >>"$GITHUB_PATH"
+      - uses: actions/download-artifact@v8
+        # Without a result it says that there is none.
+        continue-on-error: true
+        with:
+          name: result
+          path: ${{ runner.temp }}/result
+      - uses: actions/create-github-app-token@v3
+        id: app
+        if: env.HAS_APP == 'true'
+        with:
+          app-id: ${{ secrets.app-id }}
+          private-key: ${{ secrets.app-private-key }}
+          permission-pull-requests: write
+      - name: Post
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.github-token || github.token }}
+          AGENTS_BOT: ${{ needs.admit.outputs.bot }}
+          PLAN: ${{ needs.admit.outputs.plan }}
+        run: |
+          bcode github-agents reply post review --plan "$PLAN" --result "$RUNNER_TEMP/result/result.json"
