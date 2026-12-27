@@ -11,6 +11,7 @@ use crate::{
     setup::{archive, home_paths, login, quote, remote},
 };
 use base64::Engine as _;
+use bcode_config::ConfigLoadOverrides;
 use bcode_machine_models::Machine;
 use bcode_project_instructions::{DEFAULT_MAX_INSTRUCTION_BYTES, USER_INSTRUCTIONS_FILE_NAME};
 use sha2::{Digest as _, Sha256};
@@ -46,6 +47,8 @@ const DEPTH: usize = 16;
 pub struct Changed {
     /// Of Bcode's configuration.
     configuration: Vec<String>,
+    /// Settings there that would go away, where nobody noted that they were given to that machine.
+    settings: Vec<String>,
     /// Files that credentials are put in.
     credentials: Vec<String>,
     /// Of the files that the setting `files` names.
@@ -57,6 +60,7 @@ impl Changed {
     fn without(mut self, agreed: &Agreed) -> Self {
         for paths in [
             &mut self.configuration,
+            &mut self.settings,
             &mut self.credentials,
             &mut self.files,
         ] {
@@ -67,7 +71,13 @@ impl Changed {
 
     /// All of it.
     pub fn all(self) -> Vec<String> {
-        [self.configuration, self.credentials, self.files].concat()
+        [
+            self.configuration,
+            self.settings,
+            self.credentials,
+            self.files,
+        ]
+        .concat()
     }
 }
 
@@ -86,6 +96,8 @@ pub struct Share {
     pub github: Option<Github>,
     /// What there is to say about the sign-in to GitHub.
     pub note: Option<String>,
+    /// The machine may have settings that it was created with and that are not in here.
+    pub may_drop_settings: bool,
     credentials: Vec<Credential>,
 }
 
@@ -113,13 +125,18 @@ impl std::fmt::Debug for Credential {
 
 impl Share {
     /// Read what the settings name. Commands that print credentials may ask the user something, so
-    /// they only run in `complete`. `instructions` are for this machine alone.
-    pub async fn read(config: &MachinesConfig, instructions: &[String]) -> Result<Self, String> {
+    /// they only run in `complete`. `instructions` and `layers`, which are settings of Bcode as TOML,
+    /// are for this machine alone.
+    pub async fn read(
+        config: &MachinesConfig,
+        instructions: &[String],
+        layers: &[&str],
+    ) -> Result<Self, String> {
         let inherits = config.inherits();
         let author = config.git_author != Some(false);
         let must = config.git_author == Some(true);
         let mut share = Self {
-            configuration: configuration(config, inherits, instructions)?,
+            configuration: configuration(config, instructions, layers)?,
             credentials: credentials(config)?,
             ..Self::default()
         };
@@ -255,7 +272,22 @@ impl Share {
             wanted.push_str(&sums("h", &home, files)?);
         }
         let answer = remote(provider, machine, &login(CHANGED), wanted.as_bytes()).await?;
-        changed_there(&answer).ok_or_else(|| "unexpected output from the machine".to_owned())
+        let changed = changed_there(&answer);
+        let mut changed = changed.ok_or("unexpected output from the machine")?;
+        // One that was edited there is told as a whole.
+        let edited = (changed.configuration.iter()).any(|path| path.ends_with(SETTINGS));
+        if self.may_drop_settings && !edited && staged.names.contains(&SETTINGS) {
+            let command = login(&format!(
+                "echo '{MARK}'; cat \"$HOME/.config/bcode/{SETTINGS}\" 2>/dev/null || :"
+            ));
+            let answer = remote(provider, machine, &command, &[]).await?;
+            let there = answer.rsplit_once(MARK).map(|(_, there)| there.parse());
+            let new = read_text(&staged.directory.path().join(SETTINGS))?.parse();
+            if let (Some(Ok(there)), Ok(new)) = (there, new) {
+                dropped(&there, &new, "", &mut changed.settings);
+            }
+        }
+        Ok(changed)
     }
 
     /// The files that credentials are put in, as [`sums`] tells them. Nobody knows yet what a command
@@ -290,7 +322,7 @@ impl Share {
             let changed = self.changed_from(provider, machine, &staged, &[]).await?;
             changed.without(agreed)
         };
-        if changed.configuration.is_empty() {
+        if changed.configuration.is_empty() && changed.settings.is_empty() {
             let packed = if staged.names.is_empty() {
                 Vec::new()
             } else {
@@ -304,6 +336,14 @@ impl Share {
             let script = self.script()?;
             remote(provider, machine, &login("sh -s"), script.as_bytes()).await?;
         }
+        if !changed.settings.is_empty() {
+            eprintln!(
+                "{0}: your settings do not have {1}, so none of Bcode's configuration is sent; \
+                 `bcode machine sync {0}` takes that away there",
+                machine.name,
+                few(&changed.settings),
+            );
+        }
         for (paths, what) in [
             (&changed.configuration, "none of Bcode's configuration"),
             (
@@ -313,8 +353,8 @@ impl Share {
         ] {
             if !paths.is_empty() {
                 eprintln!(
-                    "{0}: {1} changed there, so {what} {2} sent; `bcode machine sync {0}` replaces \
-                     that",
+                    "{0}: {1} {3} changed there, so {what} {2} sent; `bcode machine sync {0}` \
+                     replaces that",
                     machine.name,
                     few(paths),
                     if what.starts_with("none") {
@@ -322,6 +362,7 @@ impl Share {
                     } else {
                         "are"
                     },
+                    if paths.len() == 1 { "was" } else { "were" },
                 );
             }
         }
@@ -617,30 +658,20 @@ pub fn read_text(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|error| format!("could not read {}: {error}", path.display()))
 }
 
-/// The user's settings with the machine's own files merged over them, and what is beside them.
-fn configuration(
-    config: &MachinesConfig,
-    inherits: bool,
-    more: &[String],
-) -> Result<Option<Configuration>, String> {
-    let mut settings = Value::Table(Table::new());
-    let mut entries = Vec::new();
-    if inherits {
-        settings = bcode_config_layers::load_raw_layers::<bcode_config_layers::LayersError>(
+/// Bcode's settings for a machine with this configuration: the user's, with the files that the
+/// machine is to have merged over them.
+fn settings(config: &MachinesConfig, overrides: &ConfigLoadOverrides) -> Result<Value, String> {
+    let mut settings = if config.inherits() {
+        bcode_config_layers::load_raw_layers::<bcode_config_layers::LayersError>(
             &config::user_files(),
-            &config::overrides(),
+            overrides,
             |_, _| Ok(()),
         )
         .map_err(|error| error.to_string())?
-        .value;
-        let directory = bcode_config::default_config_dir();
-        entries.extend(
-            CONFIGURATION
-                .iter()
-                .map(|name| directory.join(name))
-                .filter(|path| path.exists()),
-        );
-    }
+        .value
+    } else {
+        Value::Table(Table::new())
+    };
     for path in &config.config {
         let path = config::local_path(path)?;
         let text = read_text(&path)?;
@@ -651,6 +682,86 @@ fn configuration(
     }
     if let Value::Table(settings) = &mut settings {
         only_portable(settings);
+    }
+    Ok(settings)
+}
+
+/// The settings that a machine gets only because of what was given for this invocation, as TOML.
+/// `usual` is what its configuration is without that.
+pub fn given(config: &MachinesConfig, usual: &MachinesConfig) -> Result<String, String> {
+    given_by(&config::overrides(), config, usual)
+}
+
+fn given_by(
+    overrides: &ConfigLoadOverrides,
+    config: &MachinesConfig,
+    usual: &MachinesConfig,
+) -> Result<String, String> {
+    let with = settings(config, overrides)?;
+    let without = settings(usual, &ConfigLoadOverrides::default())?;
+    let (Value::Table(with), Value::Table(without)) = (with, without) else {
+        return Ok(String::new());
+    };
+    toml::to_string(&added(with, &without)).map_err(|error| error.to_string())
+}
+
+/// What is in the first of these and not the same in the second.
+fn added(with: Table, without: &Table) -> Table {
+    let each = with.into_iter().filter_map(|(name, value)| {
+        let value = match (value, without.get(&name)) {
+            (value, Some(before)) if value == *before => return None,
+            (Value::Table(value), Some(Value::Table(before))) => Value::Table(added(value, before)),
+            (value, _) => value,
+        };
+        Some((name, value))
+    });
+    each.collect()
+}
+
+/// Name the settings there that are not among the `new` ones, or lose a part of their list.
+fn dropped(there: &Table, new: &Table, above: &str, names: &mut Vec<String>) {
+    for (name, value) in there {
+        let path = if name
+            .contains(|letter: char| !letter.is_alphanumeric() && letter != '_' && letter != '-')
+        {
+            format!("{above}\"{name}\"")
+        } else {
+            format!("{above}{name}")
+        };
+        match (value, new.get(name)) {
+            (Value::Table(there), Some(Value::Table(new))) => {
+                dropped(there, new, &format!("{path}."), names);
+            }
+            (Value::Array(there), Some(Value::Array(new)))
+                if there.iter().all(|one| new.contains(one)) => {}
+            (_, None) | (Value::Array(_), Some(_)) => names.push(format!("the setting {path}")),
+            _ => {}
+        }
+    }
+}
+
+/// The machine's settings, with `layers` merged over them, and what is beside them.
+fn configuration(
+    config: &MachinesConfig,
+    more: &[String],
+    layers: &[&str],
+) -> Result<Option<Configuration>, String> {
+    let mut settings = settings(config, &config::overrides())?;
+    for layer in layers {
+        let layer: Table = layer
+            .parse()
+            .map_err(|error| format!("the settings that it was created with: {error}"))?;
+        bcode_config::merge_config_values(&mut settings, Value::Table(layer));
+    }
+    let mut entries = Vec::new();
+    if config.inherits() {
+        let directory = bcode_config::default_config_dir();
+        entries.extend(
+            CONFIGURATION
+                .iter()
+                .map(|name| directory.join(name))
+                .filter(|path| path.exists()),
+        );
     }
     let own = entries
         .iter()
@@ -809,8 +920,7 @@ fn few(paths: &[String]) -> String {
         0 => String::new(),
         more => format!(" and {more} more"),
     };
-    let were = if paths.len() == 1 { "was" } else { "were" };
-    format!("{}{more} {were}", first.join(", "))
+    format!("{}{more}", first.join(", "))
 }
 
 /// The checksum and the size of this, as the program `cksum` tells them. Every machine has that.

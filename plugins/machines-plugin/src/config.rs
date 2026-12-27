@@ -255,9 +255,17 @@ impl Settings {
     /// Read the user's settings. They decide what runs on machines that are signed in as the user
     /// and what is copied there, so nothing in a repository can set or change them.
     pub fn load() -> Result<Self, String> {
-        let users =
-            bcode_config::load_config_from_paths_with_overrides(&user_files(), &overrides())
-                .map_err(|error| error.to_string())?;
+        Self::load_with(&overrides())
+    }
+
+    /// The same without what was given for this invocation alone.
+    pub fn load_usual() -> Result<Self, String> {
+        Self::load_with(&ConfigLoadOverrides::default())
+    }
+
+    fn load_with(overrides: &ConfigLoadOverrides) -> Result<Self, String> {
+        let users = bcode_config::load_config_from_paths_with_overrides(&user_files(), overrides)
+            .map_err(|error| error.to_string())?;
         Self::read(&users)
     }
 

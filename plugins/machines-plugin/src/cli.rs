@@ -410,6 +410,9 @@ pub(crate) struct Create {
     /// Such texts that were read before.
     #[arg(skip)]
     pub told: Vec<String>,
+    /// Settings that a machine before it was given alone.
+    #[arg(skip)]
+    pub layer: Option<String>,
     /// Give this task to an agent there when the machine is ready.
     #[arg(long, value_name = "TEXT", conflicts_with_all = ["task_file", "no_setup"])]
     pub task: Option<String>,
@@ -1003,9 +1006,53 @@ struct Wares {
     share: Share,
     sign_in: Option<SignIn>,
     record: Record,
+    /// The settings that only this command was given.
+    given: String,
+}
+
+/// The settings that a machine gets only because this command was given them, as TOML.
+fn given(
+    provider: &Provider<'_>,
+    record: &Record,
+    config: &MachinesConfig,
+    chosen: bool,
+) -> Result<String, String> {
+    if config::overrides().is_empty() {
+        return Ok(String::new());
+    }
+    let info = &provider.info;
+    let usual = Settings::load_usual().and_then(|usual| {
+        usual.placed(
+            record.profile.as_deref(),
+            &info.provider_id,
+            info.existing,
+            chosen,
+        )
+    });
+    // Without these, the usual ones may not even be whole.
+    share::given(config, usual.as_ref().unwrap_or(config))
 }
 
 impl Wares {
+    /// As [`Self::read`], for a machine that is new here, with what commands print for it. The
+    /// settings that only this command was given stay with it, unless it has those of one before it.
+    async fn read_new(
+        settings: &Settings,
+        provider: &Provider<'_>,
+        mut record: Record,
+        chosen: bool,
+    ) -> Result<Self, String> {
+        if record.layer.is_none() {
+            let info = &provider.info;
+            let profile = record.profile.as_deref();
+            let config = settings.placed(profile, &info.provider_id, info.existing, chosen)?;
+            record.layer = Some(given(provider, &record, &config, chosen)?);
+        }
+        let mut wares = Self::read(settings, provider, record, chosen).await?;
+        wares.share.complete().await?;
+        Ok(wares)
+    }
+
     /// The same as [`Self::look`], and tell the user about it.
     async fn read(
         settings: &Settings,
@@ -1034,13 +1081,21 @@ impl Wares {
         settings.profile(profile)?;
         let config = settings.placed(profile, &info.provider_id, info.existing, chosen)?;
         let sign_in = claude_sign_in(record.claude, &config)?;
-        let share = Share::read(&config, &record.instructions).await?;
+        let given = given(provider, &record, &config, chosen)?;
+        let mut share = Share::read(
+            &config,
+            &record.instructions,
+            &[record.layer.as_deref().unwrap_or_default(), &given],
+        )
+        .await?;
+        share.may_drop_settings = record.layer.is_none();
         record.sent = Some(share.fingerprint(format!("{sign_in:?}").as_bytes())?);
         Ok(Self {
             config,
             share,
             sign_in,
             record,
+            given,
         })
     }
 
@@ -1108,6 +1163,7 @@ impl Wares {
         )
         .await?;
         Box::pin(credentials::given(provider, machine, &mut self.record)).await;
+        self.record.layer.get_or_insert(self.given);
         record::save(provider, machine, &self.record)
     }
 
@@ -1129,7 +1185,10 @@ impl Wares {
         let shares = self.shares(provider, machine);
         self.giving(provider, machine)?;
         let whole = !shares || self.share.send(provider, machine, agreed).await?;
-        if !whole {
+        if whole {
+            // From now on it is known which settings are its own.
+            self.record.layer.get_or_insert(self.given);
+        } else {
             // They differ until they are sent, so that this is told again.
             self.record.sent = None;
         }
@@ -1259,11 +1318,20 @@ async fn sync(
                 let machine = provider.usable(machine)?;
                 let record = record::load(&provider.info.provider_id, &machine).unwrap_or_default();
                 let wares = Wares::read(settings, provider, record, false).await?;
+                let has_own = wares
+                    .record
+                    .layer
+                    .as_ref()
+                    .is_some_and(|own| !own.is_empty());
                 let nothing = Agreed::nothing();
                 let agreed = before.as_ref().or_else(|| agreed.get(&key));
                 let agreed = agreed.unwrap_or(&nothing);
                 if wares.send(provider, &machine, agreed).await? {
-                    Ok("has your current settings".to_owned())
+                    Ok(if has_own {
+                        "has your current settings, and those it was created with".to_owned()
+                    } else {
+                        "has your current settings".to_owned()
+                    })
                 } else {
                     Err("it has not got everything".to_owned())
                 }
@@ -1445,8 +1513,7 @@ async fn prepare(
         profile,
         ..Record::default()
     };
-    let mut wares = Wares::read(settings, owner, record, provider.is_some()).await?;
-    wares.share.complete().await?;
+    let wares = Wares::read_new(settings, owner, record, provider.is_some()).await?;
     let lifetime_seconds = lifetime(hours.or(wares.config.hours))?;
     let does = preparing(owner, known.as_ref().map(|it| &it.1), lifetime_seconds)?;
     ending::agree_told(&does, ("Prepare", "prepared"), &[(owner, &name)], yes)?;
@@ -1727,6 +1794,7 @@ async fn make<'a, 'b>(
         hours,
         claude,
         told,
+        layer,
         agent,
         no_setup,
         yes,
@@ -1756,6 +1824,7 @@ async fn make<'a, 'b>(
         claude,
         with: with.clone(),
         instructions: told,
+        layer,
         agent,
         plain,
         origin: origin.clone(),
@@ -1785,9 +1854,7 @@ async fn make<'a, 'b>(
     let wares = if no_setup {
         None
     } else {
-        let mut wares = Wares::read(settings, provider, record, chosen.is_some()).await?;
-        wares.share.complete().await?;
-        Some(wares)
+        Some(Wares::read_new(settings, provider, record, chosen.is_some()).await?)
     };
     let packs = packs.filter(|_| source.is_none());
     let does = making(source.is_some(), snapshot.is_some());
@@ -1975,8 +2042,7 @@ async fn add(providers: &Providers<'_>, settings: &Settings, arguments: Add) -> 
         claude,
         ..Record::default()
     };
-    let mut wares = Wares::read(settings, provider, record, false).await?;
-    wares.share.complete().await?;
+    let wares = Wares::read_new(settings, provider, record, false).await?;
     let machine = provider
         .create(MachineCreateRequest {
             name: name.clone(),

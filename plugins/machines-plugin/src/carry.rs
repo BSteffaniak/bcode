@@ -310,6 +310,7 @@ fn like(record: &Record, work: &Work, asked: Continue, name: String) -> Create {
         claude: record.claude,
         instructions: Vec::new(),
         told: record.instructions.clone(),
+        layer: record.layer.clone(),
         agent: record.agent.clone(),
         task: None,
         task_file: None,
@@ -624,6 +625,7 @@ mod tests {
             profile: Some("docs".to_owned()),
             with: vec!["tools".to_owned()],
             instructions: vec!["Told on the command line.".to_owned()],
+            layer: Some("one = 1".to_owned()),
             agent: AgentConfig {
                 harness: Some("tool".to_owned()),
                 ..AgentConfig::default()
@@ -638,6 +640,7 @@ mod tests {
         assert_eq!(next.profile, record.profile);
         assert_eq!(next.with, record.with);
         assert_eq!(next.told, record.instructions);
+        assert_eq!(next.layer, record.layer);
         assert_eq!(next.agent, record.agent);
         assert!(next.task.is_none(), "its sessions go on instead");
         assert_eq!(next.provider.as_deref(), Some("one"));

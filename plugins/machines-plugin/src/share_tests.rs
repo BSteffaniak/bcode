@@ -89,6 +89,7 @@ fn credential(name: &str, value: &str, to: CredentialTarget) -> Credential {
 
 fn everything() -> Share {
     Share {
+        may_drop_settings: false,
         name: Some("It's \"Me\" \\ ; #".to_owned()),
         email: Some("me@example.com".to_owned()),
         configuration: None,
@@ -377,7 +378,7 @@ async fn unusable_instructions_show_before_there_is_a_machine() {
             instructions: vec![path],
             ..MachinesConfig::default()
         };
-        Share::read(&config, &[]).await
+        Share::read(&config, &[], &[]).await
     };
     assert!(read(None).await.is_err());
     assert!(read(Some(&[0xff])).await.is_err());
@@ -620,4 +621,108 @@ async fn only_what_was_changed_there_is_told() {
         matches!(&changed[..], [one] if one.ends_with("/.config/gh/hosts.yml")),
         "{changed:?}"
     );
+}
+
+#[test]
+fn what_only_one_command_was_given_is_told_apart() {
+    let source = tempfile::tempdir().expect("directory");
+    let file = source.path().join("layer.toml");
+    fs::write(&file, "[a]\nfrom_file = 1\n").expect("layer");
+    let usual = MachinesConfig::default();
+    let config = MachinesConfig {
+        config: vec![file],
+        ..MachinesConfig::default()
+    };
+    let overrides = ConfigLoadOverrides {
+        env_config_toml: Some(
+            "[a]\nrules = [\"one\"]\n[state]\nhere = 1\n[plugins.config.\"bcode.machines\"]\nx = 1"
+                .to_owned(),
+        ),
+        ..ConfigLoadOverrides::default()
+    };
+    let given = given_by(&overrides, &config, &usual).expect("given");
+    let given: Table = given.parse().expect("TOML");
+    let a: Table = "from_file = 1\nrules = [\"one\"]".parse().expect("TOML");
+    assert_eq!(given["a"], Value::Table(a));
+    assert!(!given.contains_key("state"));
+    let nothing = given_by(&ConfigLoadOverrides::default(), &usual, &usual);
+    assert_eq!(nothing, Ok(String::new()));
+}
+
+#[tokio::test]
+async fn settings_of_one_machine_alone_stay_with_it() {
+    let read = async |layers: &[&str]| {
+        let config = MachinesConfig {
+            inherit: Some(false),
+            git_author: Some(false),
+            github: Some(config::GithubSignIn::None),
+            ..MachinesConfig::default()
+        };
+        let share = Share::read(&config, &[], layers).await.expect("share");
+        let settings = share
+            .configuration
+            .map_or_else(String::new, |it| it.settings);
+        settings.parse::<Table>().expect("TOML")
+    };
+    assert_eq!(read(&["", ""]).await, Table::new());
+    let both = read(&["[a]\none = 1\ntwo = 1", "[a]\ntwo = 2"]).await;
+    assert_eq!(both, "[a]\none = 1\ntwo = 2".parse().expect("TOML"));
+}
+
+#[tokio::test]
+async fn settings_that_nobody_noted_only_go_away_when_the_user_agrees() {
+    use crate::find::tests::{Fake, Fakes, machine};
+    let home = Home::new();
+    let fakes = Fakes::new([(
+        "one",
+        Fake {
+            machines: vec![machine("a", "web")],
+            reach: vec![
+                "-c".to_owned(),
+                format!(
+                    "HOME='{}' SHELL=/bin/sh; export HOME SHELL; eval \"$0\"",
+                    home.0.path().display()
+                ),
+            ],
+            ..Fake::default()
+        },
+    )]);
+    let providers = fakes.providers();
+    let provider = providers.all().await[0];
+    let machine = machine("a", "web");
+    let share = |settings: &str, may_drop_settings| Share {
+        configuration: Some(Configuration {
+            settings: settings.to_owned(),
+            ..Configuration::default()
+        }),
+        may_drop_settings,
+        ..Share::default()
+    };
+    let old = "value = 1\n[a]\nsame = [1]\nrules = [1, 2]\n[a.\"b.c\"]\nd = 1\n";
+    let new = "value = 2\n[a]\nsame = [1, 3]\nrules = [1]\n";
+    let nothing = Agreed::nothing();
+    let sent = share(old, false).send(provider, &machine, &nothing).await;
+    assert_eq!(sent, Ok(true));
+    let there = || home.read(".config/bcode/bcode.toml");
+
+    let unsure = share(new, true);
+    let changed = unsure
+        .changed(provider, &machine, &[])
+        .await
+        .expect("changed");
+    let names = ["the setting a.\"b.c\"", "the setting a.rules"];
+    let mut told = changed.all();
+    told.sort();
+    assert_eq!(told, names);
+    // Opening the machine asks nobody.
+    assert_eq!(unsure.send(provider, &machine, &nothing).await, Ok(false));
+    assert_eq!(there(), old);
+    let agreed = Agreed::Only(names.map(str::to_owned).into());
+    assert_eq!(unsure.send(provider, &machine, &agreed).await, Ok(true));
+    assert_eq!(there(), new);
+    // Where it is known what the machine was given, the rest is the user's to remove.
+    let sent = share("value = 2", false)
+        .send(provider, &machine, &nothing)
+        .await;
+    assert_eq!(sent, Ok(true));
 }
