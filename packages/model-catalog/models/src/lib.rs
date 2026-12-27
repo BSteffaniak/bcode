@@ -51,7 +51,7 @@ pub const SCHEMA_VERSION: &str = "3.0.0";
 pub struct CatalogDocument {
     /// Semantic schema version for this document.
     pub schema_version: String,
-    /// Catalog revision, normally a hash of the provider source files.
+    /// Catalog revision, normally a hash of the names and contents of the provider files.
     pub catalog_revision: String,
     /// Generation timestamp, encoded as RFC 3339 text. `1970-01-01T00:00:00Z` means that the
     /// generator was given no time.

@@ -89,11 +89,12 @@ permission, custody readiness, or provider readiness.
 3. Generate an age identity outside the repository using your approved secret
    workflow. Retain its **public** recipient separately. Store the single-line
    identity as Fly secret `BCODE_BROKER_AGE_IDENTITY` via stdin, not a command-line
-   value. For a private identity file, a Bash example is:
+   value. The supervisor accepts only the `AGE-SECRET-KEY-1` line, without the comments
+   that `age-keygen` writes above it. For a private identity file, a Bash example is:
 
    ```bash
    set +x
-   { printf 'BCODE_BROKER_AGE_IDENTITY='; tr -d '\r\n' < /PRIVATE/identity; printf '\n'; } |
+   { printf 'BCODE_BROKER_AGE_IDENTITY='; grep '^AGE-SECRET-KEY-1' /PRIVATE/identity | tr -d '\r\n'; printf '\n'; } |
      fly secrets import --stage --app YOUR_APP
    ```
 

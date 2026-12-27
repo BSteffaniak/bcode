@@ -43,13 +43,14 @@ with `cargo build --release -p bcode_git_ui_cli` (binary `bcode-git`). The stand
 app builds with `cargo build --release -p bcode_workflow_ui_standalone` (binary
 `bcode-workflows`); it runs against an installed bcode.
 
-Canonical distribution commands:
+Canonical distribution commands, where `VERSION` is the workspace version in the root `Cargo.toml`,
+such as `0.0.1-alpha.1`. Any other version is refused:
 
 ```sh
-cargo xtask release --target aarch64-apple-darwin --version v0.1.0
-cargo xtask release --target x86_64-unknown-linux-gnu --version v0.1.0
-cargo xtask release --target x86_64-pc-windows-msvc --version v0.1.0
-cargo xtask verify-release --target aarch64-apple-darwin --version v0.1.0
+cargo xtask release --target aarch64-apple-darwin --version vVERSION
+cargo xtask release --target x86_64-unknown-linux-gnu --version vVERSION
+cargo xtask release --target x86_64-pc-windows-msvc --version vVERSION
+cargo xtask verify-release --target aarch64-apple-darwin --version vVERSION
 cargo xtask dev-release
 ```
 
@@ -118,13 +119,13 @@ From a Developer PowerShell with the MSVC C++ tools available:
 rustup target add x86_64-pc-windows-msvc
 cargo build --release --package bcode --bin bcode `
   --features distribution --target x86_64-pc-windows-msvc
-cargo xtask release --target x86_64-pc-windows-msvc --version v0.1.0
-cargo xtask verify-release --target x86_64-pc-windows-msvc --version v0.1.0
+cargo xtask release --target x86_64-pc-windows-msvc --version vVERSION
+cargo xtask verify-release --target x86_64-pc-windows-msvc --version vVERSION
 ```
 
 Extract the ZIP as a directory and preserve its relative layout: `bcode.exe`
 remains at the root, and dynamic OCR builds keep their versioned DLLs and language data
-under `bcode-runtimes\\tesseract`. Run `bcode.exe --version` from the extracted directory as a basic
+under `bcode-runtimes\tesseract`. Run `bcode.exe --version` from the extracted directory as a basic
 installation check. Mermaid is drawn by pure-Rust code linked into the binary
 (`bmux_mermaid`); no renderer worker or bundle is shipped. Release verification additionally exercises bundled OCR,
 and named-pipe daemon lifecycle. Verification is successful only when those extracted-product checks
@@ -262,7 +263,7 @@ The timestamp and channel are diagnostic only. They do not enter daemon routing,
 
 Run **Release** from GitHub Actions with:
 
-* `version`: release tag/version, such as `v0.1.0`
+* `version`: release tag/version, such as `v0.0.1-alpha.1`; it must name the workspace version
 * `commit_sha`: immutable full 40-character Git commit SHA to build and optionally publish; dispatch
   the workflow from that same commit because release jobs verify both the checkout and workflow
   definition commit exactly match it

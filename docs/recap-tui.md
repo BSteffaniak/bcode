@@ -6,7 +6,7 @@ With `tui` enabled, Recap's standalone executable supports two presentation path
 
 * Bare `recap` opens the terminal application only when standard input, output and error are all terminals; otherwise it prints help.
 * `recap tui` explicitly requests the terminal application and fails when any of the three is not a terminal.
-* Explicit `create`, `refine`, `export`, `inspect`, and `doctor` commands retain one-shot headless behavior, even when invoked in a terminal. They never enter alternate-screen/raw mode, prompt for missing configuration, or open a browser implicitly.
+* Explicit `create`, `refine`, `resume`, `export`, `inspect`, and `doctor` commands retain one-shot headless behavior, even when invoked in a terminal. They never enter alternate-screen/raw mode, prompt for missing configuration, or open a browser implicitly.
 
 ## Boundaries
 

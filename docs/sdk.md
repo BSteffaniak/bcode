@@ -145,9 +145,7 @@ on supervision failure, and spawn/supervise a canonical child. It does not const
 server or open persistence. It does not change the ordinary low-level generation API.
 
 Use the owning domain crates for traits; `daemon-client` does not re-export every
-application contract. For development against this **uncommitted** implementation, the
-honest dependency recipe is a checkout path, not a published version or an older Git
-commit that lacks these APIs:
+application contract. No version is published, so depend on a checkout by path:
 
 ```toml
 [dependencies]
@@ -160,9 +158,7 @@ tokio = { version = "1.45.1", default-features = false, features = ["macros", "r
 
 The example's imports name the exact modules. For a reproducible Git consumer, replace
 **all three** path entries with `git = "https://github.com/BSteffaniak/bcode"` and the
-**same full `rev` containing this implementation**, and commit the consumer's lockfile.
-There is not yet a published/pinned source revision for the working-tree additions;
-`6a24977fe468f36db8c821bbb870ad29ec047199` is the base, not a sufficient API pin.
+**same full `rev`** of a commit that contains the example, and commit the consumer's lockfile.
 Upstream workspace patches are not inherited by a Git dependency; reproduce any
 required upstream patches deliberately in the consumer root rather than assuming
 Bcode's development checkout configuration is portable.
@@ -362,11 +358,11 @@ The opt-in `testing` feature includes a finite scripted provider, request/lifecy
 bcode = { git = "https://github.com/BSteffaniak/bcode", rev = "<commit>", default-features = false, features = ["testing"] }
 ```
 
-See [Deterministic SDK provider tests](sdk-testing.md) and the executable [`scripted_provider`](../packages/bcode/examples/scripted_provider.rs) example.
+See [Deterministic SDK provider tests](sdk-testing.md) and the executable [`bcode-sdk-simulation`](../packages/bcode/src/bin/sdk_simulation.rs) binary.
 
 ## Development simulator smoke run
 
-With the currently required local upstream patches, the same example can drive
+With the currently required local upstream patches, the same binary can drive
 Switchy's simulator explicitly. It checks a successful response, cancellation after
 a provider text delta, and a real agent deadline. Both streaming failures must have
 one coherent terminal, exhausted delivery, and exactly one provider cancellation
@@ -376,7 +372,7 @@ allowance must invoke it once with the expected arguments and return its result.
 
 ```sh
 SIMULATOR_SEED=0 SIMULATOR_EPOCH_OFFSET=1700000000000 SIMULATOR_STEP_MULTIPLIER=1 \
-  cargo run --offline -p bcode --no-default-features --features simulation-example --example scripted_provider
+  cargo run --offline -p bcode --no-default-features --features simulation-example --bin bcode-sdk-simulation
 ```
 
 For separate locked backend builds and a fixed fresh-process campaign with an
@@ -401,7 +397,7 @@ agent deadline. Use a fresh process and an external watchdog: a single blocking
 poll is not preemptible. Runtime-wide bounded draining is not yet exposed upstream,
 so this smoke run does not establish task cleanup, run isolation, host-effect
 confinement, or replay certification. Production execution remains
-`cargo run -p bcode --features testing --example scripted_provider`.
+`cargo run -p bcode --features testing --bin bcode-sdk-simulation`.
 
 ## Provider contract
 

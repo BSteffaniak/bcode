@@ -320,7 +320,8 @@ plugin direct execution authority, credentials, or synchronous daemon callbacks.
     tools as `mcp__bcode-tools__<wire_name>` over the existing stdio control stream.
   * *Codex* (`bcode.codex-harness`): native in-band `thread/start` `dynamicTools` declarations
     and `item/tool/call` callbacks (reserving `bcode_parent_assistance` for parent assistance),
-    keeping ephemeral inspection/auth threads `no_mcp`-isolated with no bridged tools.
+    keeping the ephemeral threads of `CodexSession::open_ephemeral` `no_mcp`-isolated with no
+    bridged tools. Inspection and authentication start no thread.
   * *Antigravity* (`bcode.antigravity-harness`): per-session ephemeral loopback `127.0.0.1:0`
     Streamable HTTP MCP server (`bcode-tools` at `/mcp`), authenticated by a per-session random
     Bearer token and passed to `agy` via ACP `mcpServers`; serves read-only `bridged_tools` on
@@ -652,10 +653,10 @@ service API execution is unavailable, never downgraded to native-account billing
 
 ## Compatibility and verification
 
-The independently evolving service interface is `harness/v1`; older plugins
-are not admitted through the v3 registry. The envelope shape remains schema one.
-V2 introduced native-turn acceptance, consumed-prompt attribution, result
-attribution, terminal disposition and background-work settlement. V3 additionally
+The independently evolving service interface is `harness/v1`; plugins that do not
+provide it are not admitted. The envelope shape remains schema one.
+The interface covers native-turn acceptance, consumed-prompt attribution, result
+attribution, terminal disposition and background-work settlement. It
 separates foreground outcomes, retained work, notifications, continuations and
 tracking coverage; none substitutes for another. Operation
 requests and responses validate correlation, operation family, instance, generation

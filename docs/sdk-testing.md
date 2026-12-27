@@ -50,7 +50,7 @@ ignoring fields the test does not configure. `assert_requests` reports the zero-
 exact mismatched field. The raw request snapshots remain available for custom assertions.
 
 See the executable
-[`scripted_provider` example](../packages/bcode/examples/scripted_provider.rs) and focused
+[`bcode-sdk-simulation` binary](../packages/bcode/src/bin/sdk_simulation.rs) and focused
 [integration tests](../packages/bcode/tests/scripted_provider.rs).
 
 ## Additional application test doubles

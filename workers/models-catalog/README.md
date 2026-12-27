@@ -47,6 +47,15 @@ wrangler secret put AWS_SECRET_ACCESS_KEY
 wrangler secret put AWS_SESSION_TOKEN
 ```
 
+## Required secret for internal routes
+
+```sh
+wrangler secret put INTERNAL_REFRESH_TOKEN
+```
+
+Requests to `/api/internal/*` carry it as a bearer token. Without it, the Worker refuses them all, and
+the deployment workflow stops.
+
 ## Useful vars
 
 ```toml
