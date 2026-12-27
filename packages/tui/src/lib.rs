@@ -423,30 +423,9 @@ fn current_time_ms() -> u64 {
 }
 
 /// Return statically bundled plugin registrations enabled through `bcode_bundled_plugins`.
-#[cfg(any(
-    feature = "static-bundled-code-review-plugin",
-    feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins"
-))]
 #[must_use]
-#[cfg(any(
-    feature = "static-bundled-code-review-plugin",
-    feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins"
-))]
 pub fn static_bundled_plugins() -> Vec<bcode_plugin::StaticBundledPlugin> {
     bcode_bundled_plugins::static_bundled_plugins()
-}
-
-/// Return no static plugin registrations when static bundling is disabled.
-#[cfg(not(any(
-    feature = "static-bundled-code-review-plugin",
-    feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins"
-)))]
-#[must_use]
-pub const fn static_bundled_plugins() -> Vec<bcode_plugin::StaticBundledPlugin> {
-    Vec::new()
 }
 
 /// Load a local plugin host for client-side services from installed plugins and
