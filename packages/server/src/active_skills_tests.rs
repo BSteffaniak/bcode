@@ -52,6 +52,11 @@ struct Daemon {
 
 impl Daemon {
     fn start(root: &Path) -> Self {
+        Self::start_with(root, bcode_config::SkillAutoActivateMode::default())
+    }
+
+    /// A daemon whose own configuration sets `auto_activate`.
+    fn start_with(root: &Path, auto_activate: bcode_config::SkillAutoActivateMode) -> Self {
         let mut state = crate::tests::test_server_state(SessionManager::persistent(root).unwrap());
         state.plugins = crate::tests::load_test_plugins(
             &bcode_plugin::PluginSelection {
@@ -75,12 +80,14 @@ impl Daemon {
         )
         .unwrap();
         state.startup_config.skills = skills_config(&[root.join("configured-skills")]).skills;
+        state.startup_config.skills.auto_activate = auto_activate;
         // As in a daemon that a client started, so that clients may bring a configuration.
         state.startup_plugin_selection = bcode_config::plugin_selection_with_default_plugin_ids(
             &state.startup_config,
             &state.default_plugin_ids,
         );
         let state = Arc::new(state);
+        state.share(&state);
         let socket = crate::tests::test_socket_dir().unwrap();
         let endpoint = bcode_ipc::IpcEndpoint::unix_socket(socket.path().join("skills.sock"));
         let listener = LocalIpcListener::bind(&endpoint).unwrap();
@@ -1134,4 +1141,513 @@ async fn unreadable_active_skills_deny_calls_and_are_not_reported_as_none() {
             .is_err()
     );
     drop(state);
+}
+
+/// What a prompt did to the skills of its session.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Matched {
+    suggested: BTreeSet<String>,
+    started: Vec<String>,
+    loaded: Vec<String>,
+    notes: usize,
+}
+
+/// The request a client sends a prompt with.
+#[derive(Debug, Clone, Copy)]
+enum Request {
+    UserMessage,
+    /// The TUI and commands that name a placement.
+    Prompt,
+    /// Commands and programs.
+    Turn,
+}
+
+/// Send `text` as a person does, under `config`, and wait for the turn's end.
+async fn prompt(
+    daemon: &Daemon,
+    session: SessionId,
+    config: &bcode_config::BcodeConfig,
+    text: &str,
+) -> Matched {
+    let admission = bcode_session_models::TurnAdmissionMetadata::default();
+    prompt_with(
+        daemon,
+        session,
+        config,
+        text,
+        Request::UserMessage,
+        admission,
+    )
+    .await
+}
+
+/// Send `text` with `request` under `config` and wait for the turn's end. A user message takes no
+/// `admission`.
+async fn prompt_with(
+    daemon: &Daemon,
+    session: SessionId,
+    config: &bcode_config::BcodeConfig,
+    text: &str,
+    request: Request,
+    admission: bcode_session_models::TurnAdmissionMetadata,
+) -> Matched {
+    let client = daemon
+        .client()
+        .with_runtime_context(Some(ClientRuntimeContext {
+            effective_config_toml: Some(Box::new(
+                bcode_config::encode_effective_config(config).unwrap(),
+            )),
+            ..ClientRuntimeContext::default()
+        }));
+    let before = client.session_history(session).await.unwrap().len();
+    let text = text.to_owned();
+    match request {
+        Request::UserMessage => {
+            let placement = bcode_session_models::PromptPlacement::FollowUp;
+            client
+                .send_user_message(session, text, placement)
+                .await
+                .unwrap();
+        }
+        Request::Prompt => {
+            let id = bcode_session_models::SubmissionId(uuid::Uuid::new_v4().to_string());
+            let placement = bcode_session_models::SubmissionPlacement::FollowUp;
+            client
+                .submit_prompt(session, id, text, placement, admission)
+                .await
+                .unwrap();
+        }
+        Request::Turn => {
+            client.submit_turn(session, text, admission).await.unwrap();
+        }
+    }
+    matched_since(&client, session, before).await
+}
+
+/// What the turn that follows the first `before` events did, once it has ended.
+async fn matched_since(client: &BcodeClient, session: SessionId, before: usize) -> Matched {
+    let events = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let events = client
+                .session_history(session)
+                .await
+                .unwrap()
+                .split_off(before);
+            if events
+                .iter()
+                .any(|event| matches!(event.kind, SessionEventKind::ModelTurnFinished { .. }))
+            {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let Ok(events) = events else {
+        let events = client.session_history(session).await.unwrap();
+        panic!("the turn did not end: {:?}", &events[before..]);
+    };
+    let mut matched = Matched::default();
+    for event in events {
+        match event.kind {
+            SessionEventKind::SkillSuggested { skill_id, .. } => {
+                matched.suggested.insert(skill_id.to_string());
+            }
+            SessionEventKind::SkillInvoked { skill_id, .. } => {
+                matched.started.push(skill_id.to_string());
+            }
+            SessionEventKind::SkillContextLoaded { skill_id, .. } => {
+                matched.loaded.push(skill_id.to_string());
+            }
+            SessionEventKind::PluginStatusNote { text, .. } if text.contains("auto_activate") => {
+                matched.notes += 1;
+            }
+            _ => {}
+        }
+    }
+    matched
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prompt_starts_or_suggests_only_what_the_setting_and_the_skills_allow() {
+    use bcode_config::SkillAutoActivateMode as Mode;
+
+    let root = tempfile::tempdir().unwrap();
+    let keywords = |words: &[&str], more: &str| {
+        format!("activation:\n  keywords: [{}]\n{more}", words.join(", "))
+    };
+    write_skills(
+        &root.path().join("configured-skills"),
+        &[
+            ("one-word", &keywords(&["deploy"], "")),
+            ("two-words", &keywords(&["deploy", "staging"], "")),
+            (
+                "hidden",
+                &keywords(
+                    &["deploy", "staging", "release"],
+                    "disable-model-invocation: true\n",
+                ),
+            ),
+            (
+                "other-model",
+                &keywords(
+                    &["deploy", "staging", "release"],
+                    &format!("required_model: {REQUIRED_MODEL}\n"),
+                ),
+            ),
+            ("disabled", &keywords(&["deploy", "staging", "release"], "")),
+        ],
+    );
+    let daemon = Daemon::start(root.path());
+    let session = daemon
+        .state
+        .sessions
+        .create_session(None, root.path().to_path_buf())
+        .await
+        .unwrap()
+        .id;
+    change_model(&daemon.state, session).await.unwrap();
+    let mut config = skills_config(&[root.path().join("configured-skills")]);
+    config.skills.disabled.ids = BTreeSet::from(["disabled".to_owned()])
+        .into_iter()
+        .collect();
+    let names = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
+    let text = "deploy the release to staging";
+
+    // Each prompt brings the setting, so a change applies from the next one.
+    config.skills.auto_activate = Mode::Off;
+    assert_eq!(
+        prompt(&daemon, session, &config, text).await,
+        Matched::default()
+    );
+
+    config.skills.auto_activate = Mode::Suggest;
+    assert_eq!(
+        prompt(&daemon, session, &config, text).await,
+        Matched {
+            suggested: names(&["one-word", "two-words", "hidden", "other-model"]),
+            ..Matched::default()
+        }
+    );
+
+    config.skills.auto_activate = Mode::On;
+    assert_eq!(
+        prompt(&daemon, session, &config, text).await,
+        Matched {
+            suggested: names(&["one-word", "hidden", "other-model"]),
+            started: vec!["two-words".to_owned()],
+            loaded: vec!["two-words".to_owned()],
+            notes: 1,
+        }
+    );
+    assert_eq!(daemon.active(session).await, BTreeMap::new());
+
+    // A part of a word suggests but does not start.
+    assert_eq!(
+        prompt(&daemon, session, &config, "redeployed").await,
+        Matched {
+            suggested: names(&["one-word", "two-words", "hidden", "other-model"]),
+            ..Matched::default()
+        }
+    );
+    daemon.state.request_shutdown();
+    daemon.server.abort();
+}
+
+/// Rules hold only for active skills, so a skill that has some must not start without them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_skill_with_tool_rules_is_suggested_and_not_started() {
+    let root = tempfile::tempdir().unwrap();
+    // Each of these matches more words than `free`, so it would be started if it could be.
+    let ruled = [
+        ("allowed", "allowed-tools: Read\n"),
+        ("tools", "tools: [filesystem.read]\n"),
+        ("listed", "permissions:\n  tools: [filesystem.read]\n"),
+        (
+            "category",
+            "permissions:\n  categories: [filesystem.read]\n",
+        ),
+        ("strict", "permissions:\n  mode: strict\n"),
+        (
+            "warn",
+            "permissions:\n  mode: warn\n  tools: [filesystem.read]\n",
+        ),
+    ];
+    let words = |words: &str, more: &str| format!("activation:\n  keywords: [{words}]\n{more}");
+    let mut skills = ruled
+        .map(|(id, rules)| (id, words("deploy, staging, release", rules)))
+        .to_vec();
+    skills.push(("free", words("deploy", "")));
+    let directory = root.path().join("configured-skills");
+    let write = |skills: &[(&str, String)]| {
+        let skills = skills.iter().map(|(id, matter)| (*id, matter.as_str()));
+        write_skills(&directory, &skills.collect::<Vec<_>>());
+    };
+    write(&skills);
+    let daemon = Daemon::start(root.path());
+    let session = daemon
+        .state
+        .sessions
+        .create_session(None, root.path().to_path_buf())
+        .await
+        .unwrap()
+        .id;
+    change_model(&daemon.state, session).await.unwrap();
+    let mut config = skills_config(std::slice::from_ref(&directory));
+    config.skills.auto_activate = bcode_config::SkillAutoActivateMode::On;
+    let started = |id: &str, suggested: BTreeSet<String>| Matched {
+        suggested,
+        started: vec![id.to_owned()],
+        loaded: vec![id.to_owned()],
+        notes: 1,
+    };
+    let text = "deploy the release to staging";
+    let mut suggested = ruled
+        .map(|(id, _)| id.to_owned())
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        prompt(&daemon, session, &config, text).await,
+        started("free", suggested.clone())
+    );
+
+    // Rules that are switched off keep no skill from starting.
+    let off = "permissions:\n  mode: disabled\n  tools: [filesystem.read]\n";
+    write(&[("off", words("deploy, staging, release", off))]);
+    // Skills are read again for another configuration.
+    config.skills.disabled.ids = std::iter::once("absent".to_owned()).collect();
+    suggested.insert("free".to_owned());
+    assert_eq!(
+        prompt(&daemon, session, &config, text).await,
+        started("off", suggested)
+    );
+    daemon.state.request_shutdown();
+    daemon.server.abort();
+}
+
+/// A daemon with one skill for `deploy`, and a session of it.
+async fn daemon_with_deploy_skill(
+    root: &Path,
+    auto_activate: bcode_config::SkillAutoActivateMode,
+) -> (Daemon, SessionId, bcode_config::BcodeConfig) {
+    let skills = root.join("configured-skills");
+    write_skills(
+        &skills,
+        &[("deploy", "activation:\n  keywords: [deploy]\n")],
+    );
+    let daemon = Daemon::start_with(root, auto_activate);
+    let session = daemon
+        .state
+        .sessions
+        .create_session(None, root.to_path_buf())
+        .await
+        .unwrap()
+        .id;
+    change_model(&daemon.state, session).await.unwrap();
+    (daemon, session, skills_config(&[skills]))
+}
+
+fn only_suggested() -> Matched {
+    Matched {
+        suggested: BTreeSet::from(["deploy".to_owned()]),
+        ..Matched::default()
+    }
+}
+
+fn started() -> Matched {
+    Matched {
+        started: vec!["deploy".to_owned()],
+        loaded: vec!["deploy".to_owned()],
+        notes: 1,
+        ..Matched::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matching_follows_the_configuration_of_the_prompt_not_of_the_daemon_or_the_last_one() {
+    use bcode_config::SkillAutoActivateMode as Mode;
+
+    let root = tempfile::tempdir().unwrap();
+    let (daemon, session, mut config) = daemon_with_deploy_skill(root.path(), Mode::On).await;
+    for request in [Request::Prompt, Request::Turn] {
+        let mut send = async |mode| {
+            config.skills.auto_activate = mode;
+            let admission = bcode_session_models::TurnAdmissionMetadata::default();
+            prompt_with(&daemon, session, &config, "deploy it", request, admission).await
+        };
+        // The first of these is also the first prompt of the session.
+        assert_eq!(send(Mode::Off).await, Matched::default(), "{request:?}");
+        assert_eq!(send(Mode::On).await, started(), "{request:?}");
+        assert_eq!(send(Mode::Suggest).await, only_suggested(), "{request:?}");
+        // A skill disabled with this prompt is not even named.
+        let mut disabled = config.clone();
+        disabled.skills.auto_activate = Mode::On;
+        disabled.skills.disabled.ids = std::iter::once("deploy".to_owned()).collect();
+        let admission = bcode_session_models::TurnAdmissionMetadata::default();
+        assert_eq!(
+            prompt_with(&daemon, session, &disabled, "deploy it", request, admission).await,
+            Matched::default(),
+            "{request:?}"
+        );
+    }
+    daemon.state.request_shutdown();
+    daemon.server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn words_that_no_person_wrote_do_not_start_a_skill() {
+    use bcode_config::SkillAutoActivateMode as Mode;
+    use bcode_session_models::{
+        TurnAdmissionMetadata, TurnExecutionCorrelation, TurnExecutionOptions, TurnOrigin,
+        TurnStructuredOutputRequest,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let (daemon, session, mut config) = daemon_with_deploy_skill(root.path(), Mode::On).await;
+    config.skills.auto_activate = Mode::On;
+    let origin = |correlation_id: Option<&str>| TurnAdmissionMetadata {
+        origin: Some(TurnOrigin {
+            producer: "test".to_owned(),
+            correlation_id: correlation_id.map(str::to_owned),
+            display_label: None,
+        }),
+        ..TurnAdmissionMetadata::default()
+    };
+    let execution = |execution| TurnAdmissionMetadata {
+        execution,
+        ..TurnAdmissionMetadata::default()
+    };
+    let structured = execution(TurnExecutionOptions {
+        structured_output: Some(TurnStructuredOutputRequest {
+            name: "result".to_owned(),
+            schema: serde_json::json!({"type": "object"}),
+            strict: true,
+            max_corrections: 0,
+        }),
+        ..TurnExecutionOptions::default()
+    });
+    let step = execution(TurnExecutionOptions {
+        correlation: Some(TurnExecutionCorrelation {
+            execution_id: "run".to_owned(),
+            unit_id: "step".to_owned(),
+            attempt: 1,
+        }),
+        ..TurnExecutionOptions::default()
+    });
+    for (admission, expected) in [
+        // The command line names itself as the origin of what a person wrote.
+        (origin(None), started()),
+        (origin(Some("task")), only_suggested()),
+        (structured, only_suggested()),
+        (step, only_suggested()),
+    ] {
+        let case = format!("{admission:?}");
+        let request = Request::Turn;
+        assert_eq!(
+            prompt_with(&daemon, session, &config, "deploy it", request, admission).await,
+            expected,
+            "{case}"
+        );
+    }
+
+    let client = daemon.client();
+    let history = client.session_history(session).await.unwrap();
+    // The report's turn runs with the configuration of the client that prompted last, which must
+    // still be connected.
+    let prompted_by = history.iter().rev().find_map(|event| match event.kind {
+        SessionEventKind::SubmissionActivated { client_id, .. } => Some(client_id),
+        _ => None,
+    });
+    let context = ClientRuntimeContext {
+        effective_config_toml: Some(Box::new(
+            bcode_config::encode_effective_config(&config).unwrap(),
+        )),
+        ..ClientRuntimeContext::default()
+    };
+    daemon
+        .state
+        .client_runtime_contexts
+        .lock()
+        .await
+        .insert(prompted_by.unwrap(), context);
+    let before = history.len();
+    crate::session_notifications::deliver(
+        &daemon.state,
+        session,
+        crate::session_notifications::SessionNotification {
+            producer: "test".to_owned(),
+            idempotency_key: "report".to_owned(),
+            text: "The child says: deploy it".to_owned(),
+            display_label: "Report".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        matched_since(&client, session, before).await,
+        only_suggested()
+    );
+    daemon.state.request_shutdown();
+    daemon.server.abort();
+}
+
+/// The skill that the turn of `message` gets when it goes on after a restart.
+async fn resumed_skill(
+    state: &ServerState,
+    session: SessionId,
+    message: &bcode_session_models::SessionEvent,
+) -> Option<String> {
+    crate::skill_matching::apply(state, session, message, true).await;
+    let given = state
+        .turn_skills
+        .lock()
+        .await
+        .remove(&(session, message.sequence));
+    given.map(|given| given.skill_id.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovered_turn_keeps_its_skill_without_naming_it_again() {
+    use bcode_config::SkillAutoActivateMode as Mode;
+
+    let root = tempfile::tempdir().unwrap();
+    let (daemon, session, mut config) = daemon_with_deploy_skill(root.path(), Mode::On).await;
+    config.skills.auto_activate = Mode::On;
+    assert_eq!(
+        prompt(&daemon, session, &config, "deploy it").await,
+        started()
+    );
+    assert_eq!(
+        prompt(&daemon, session, &config, "nothing to match").await,
+        Matched::default()
+    );
+    let history = daemon
+        .state
+        .sessions
+        .session_history(session)
+        .await
+        .unwrap();
+    let messages: Vec<_> = history
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                SessionEventKind::UserMessage { .. } | SessionEventKind::SubmissionActivated { .. }
+            )
+        })
+        .collect();
+    assert_eq!(messages.len(), 2);
+    for (message, skill) in messages.into_iter().zip([Some("deploy"), None]) {
+        let given = resumed_skill(&daemon.state, session, message).await;
+        assert_eq!(given.as_deref(), skill);
+    }
+    let after = daemon
+        .state
+        .sessions
+        .session_history(session)
+        .await
+        .unwrap();
+    assert_eq!(after.len(), history.len());
+    daemon.state.request_shutdown();
+    daemon.server.abort();
 }

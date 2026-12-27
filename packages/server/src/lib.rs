@@ -166,6 +166,7 @@ mod session_operations;
 mod session_search_operations;
 mod session_skills;
 mod settled_turn_observers;
+mod skill_matching;
 mod skill_tool_policy;
 #[cfg(test)]
 mod steering_compatibility_tests;
@@ -15640,7 +15641,11 @@ async fn process_existing_user_event_command(
     recovering: bool,
 ) {
     set_runtime_phase(&phase, SessionRuntimePhase::PreparingModelRequest).await;
-    suggest_skills_for_prompt(state, permit.session_id(), &user_event).await;
+    // Matching follows the configuration that comes with this prompt.
+    state
+        .set_session_config_from_runtime_context(permit.session_id(), runtime_context.as_ref())
+        .await;
+    skill_matching::apply(state, permit.session_id(), &user_event, recovering).await;
     let mut command_context = RuntimeCommandContext::new(
         followup_commands,
         steering_commands,
@@ -39077,50 +39082,6 @@ const fn add_plugin_skills(_registry: &mut SkillRegistry) {
     // Provider invocation routing is intentionally kept out of the folder registry; once a
     // bundled/external plugin declares the interface, server handlers can merge `list` results
     // here and delegate `describe`/`context` to that provider by source/plugin ID.
-}
-
-async fn suggest_skills_for_prompt(
-    state: &ServerState,
-    session_id: SessionId,
-    user_event: &bcode_session_models::SessionEvent,
-) {
-    let Some(text) = user_message_text(user_event) else {
-        return;
-    };
-    let Some(registry) = &state.skills else {
-        return;
-    };
-    let lower_text = text.to_lowercase();
-    let Ok(active) = state.sessions.active_skills(session_id).await else {
-        return;
-    };
-    for skill in registry.list().skills {
-        if active.contains(&skill.id) {
-            continue;
-        }
-        let Some(keyword) = skill
-            .activation
-            .keywords
-            .iter()
-            .find(|keyword| lower_text.contains(&keyword.to_lowercase()))
-        else {
-            continue;
-        };
-        let event = state
-            .sessions
-            .append_event(
-                session_id,
-                SessionEventKind::SkillSuggested {
-                    skill_id: skill.id,
-                    reason: Some(format!("matched keyword '{keyword}'")),
-                    suggested_at_ms: current_time_ms(),
-                },
-            )
-            .await;
-        if let Ok(event) = event {
-            publish_session_event(state, &event).await;
-        }
-    }
 }
 
 fn skill_context_preview(context: &str, max_chars: usize) -> String {

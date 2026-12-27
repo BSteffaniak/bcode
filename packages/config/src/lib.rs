@@ -1666,7 +1666,8 @@ pub struct SkillsConfig {
     /// Whether skill discovery and activation are enabled.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Intended skill auto-activation behavior. Currently has no effect.
+    /// What happens with a skill when a prompt contains one of its keywords: nothing (`off`), a
+    /// suggestion (`suggest`), or the best match is started for that turn (`on`).
     #[serde(default)]
     pub auto_activate: SkillAutoActivateMode,
     /// Whether repository-local skills are discovered.
@@ -1751,9 +1752,12 @@ impl SkillsConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDocEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillAutoActivateMode {
+    /// Matching skills are neither suggested nor started.
     Off,
+    /// Matching skills are suggested in the session.
     #[default]
     Suggest,
+    /// The best match is started for the turn; other matches are suggested.
     On,
 }
 
