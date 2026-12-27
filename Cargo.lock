@@ -2188,6 +2188,7 @@ name = "bcode_code_review_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_agent_policy",
+ "bcode_agent_profile",
  "bcode_code_review",
  "bcode_code_review_models",
  "bcode_code_review_provider",
@@ -2196,8 +2197,10 @@ dependencies = [
  "bcode_default_agents_plugin",
  "bcode_forge",
  "bcode_forge_models",
+ "bcode_model_provider_runtime",
  "bcode_page_models",
  "bcode_plugin_sdk",
+ "bcode_session_models",
  "bcode_tool",
  "bmux_plugin_sdk",
  "clap",
@@ -2205,6 +2208,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

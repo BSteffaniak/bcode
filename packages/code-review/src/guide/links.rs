@@ -599,7 +599,8 @@ fn complete_path(
     link: &mut FileLink,
 ) -> Result<Option<String>, Box<Resolution>> {
     if diffs.iter().any(|(_, files)| in_diff(files, &link.path))
-        || matches!(reader.file(revision, &link.path), Ok(Some(_)))
+        // A file that cannot be read exists.
+        || matches!(reader.file(revision, &link.path), Ok(Some(_)) | Err(_))
     {
         return Ok(None);
     }

@@ -227,7 +227,8 @@ impl ReviewTools<'_> {
             heads,
         )?;
         let groups = Self::guide_groups(review, Some(heads));
-        let reader = ReviewDataReader::grouped(self.data, review.repo_root.clone(), &groups);
+        let reader = ReviewDataReader::grouped(self.data, review.repo_root.clone(), &groups)
+            .with_read_check(self.readable);
         Ok(build(
             &reader,
             &Self::link_context(review),

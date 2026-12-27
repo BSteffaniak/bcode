@@ -8,8 +8,11 @@ use bcode_code_review_models::{
     REVIEW_ASSISTANT_BINDING_SCHEMA_VERSION, ResolveReviewSourcesRequest, ReviewAssistantBinding,
     ReviewFileHunksRequest, ReviewLineKind, ReviewTarget, ReviewWorkspace,
 };
-use bcode_plugin_sdk::PluginConfigContext;
+use bcode_plugin_sdk::definition::invocation_services::{HostAnswer, InvocationHost};
 use bcode_plugin_sdk::prelude::ServiceResponse;
+use bcode_plugin_sdk::{
+    InvocationHostPort, NestedCall, PluginConfigContext, ServiceOutcome, read_admission,
+};
 use bcode_tool::{ToolInvocationResponse, ToolPreparationResponse};
 use serde_json::{Value, json};
 
@@ -19,6 +22,71 @@ struct Harness {
     plugin: crate::CodeReviewPlugin,
     /// The plugin's `guide` table.
     guide: Option<Value>,
+    /// The `read` rules of the agent.
+    rules: &'static str,
+}
+
+/// Answers which files the call with this operation may read, by the real policy.
+struct Rules(
+    bcode_agent_policy::AgentConfig,
+    bcode_plugin_sdk::ToolPolicyOperation,
+    std::path::PathBuf,
+);
+
+impl InvocationHost for Rules {
+    fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+        let paths = read_admission::requested(&call).expect("a read admission");
+        let readable = bcode_agent_policy::readable_paths(
+            &self.0,
+            &policy_request(self.1.clone()),
+            &self.2,
+            &paths,
+        );
+        let answer = read_admission::answer(paths.len(), Some(readable));
+        Box::pin(std::future::ready(answer))
+    }
+}
+
+fn serving(host: impl InvocationHost + 'static) -> InvocationHostPort {
+    InvocationHostPort::serving(
+        std::sync::Arc::new(host),
+        bcode_plugin_sdk::ServiceCancellation::default(),
+    )
+}
+
+/// An agent with these read rules.
+fn agent(rules: &str) -> bcode_agent_policy::AgentConfig {
+    let rules: Value = serde_json::from_str(rules).expect("rules");
+    serde_json::from_value(json!({ "permission": { "read": rules } })).expect("agent")
+}
+
+/// The operation that a prepared call declares.
+fn declared_operation(
+    prepared: &ToolPreparationResponse,
+    tool: &str,
+) -> bcode_plugin_sdk::ToolPolicyOperation {
+    bcode_agent_profile::tool_policy_authorization_metadata(&prepared.authorization, tool)
+        .expect("facts")
+        .operation
+}
+
+/// The question about a call with this declared operation.
+fn policy_request(
+    operation: bcode_plugin_sdk::ToolPolicyOperation,
+) -> bcode_agent_profile::EvaluateToolCallRequest {
+    bcode_agent_profile::EvaluateToolCallRequest {
+        session_id: bcode_session_models::SessionId::new(),
+        agent_id: "build".to_owned(),
+        client_profile: None,
+        tool_name: "code_review.file_content".to_owned(),
+        operation,
+        aliases: Vec::new(),
+        requires_permission: false,
+        claimed: false,
+        policy_profile: None,
+        cwd: None,
+        effective_config_toml: None,
+    }
 }
 
 impl Harness {
@@ -32,6 +100,7 @@ impl Harness {
             state: tempfile::tempdir().expect("state"),
             plugin: crate::CodeReviewPlugin::default(),
             guide: None,
+            rules: "{}",
         }
     }
 
@@ -83,6 +152,22 @@ impl Harness {
     /// Prepare and invoke `tool` as `session` does.
     fn call(&self, tool: &str, arguments: &Value, session: &str) -> ToolInvocationResponse {
         let prepared = self.prepare(tool, arguments, session);
+        let host = serving(Rules(
+            agent(self.rules),
+            declared_operation(&prepared, tool),
+            self.fixture.root().to_path_buf(),
+        ));
+        futures::executor::block_on(self.invoke(tool, arguments, prepared, &host))
+    }
+
+    /// Invoke `tool` as it was `prepared`, with `host`.
+    async fn invoke(
+        &self,
+        tool: &str,
+        arguments: &Value,
+        prepared: ToolPreparationResponse,
+        host: &InvocationHostPort,
+    ) -> ToolInvocationResponse {
         let invocation = serde_json::from_value(json!({
             "tool_call_id": "call-1",
             "name": tool,
@@ -90,7 +175,14 @@ impl Harness {
             "preparation_descriptor": prepared.descriptor,
         }))
         .expect("invocation request");
-        super::invoke_call(&self.plugin.data, &self.settings(), &invocation)
+        super::invoke_call(
+            &self.plugin.data,
+            &self.plugin.runtime,
+            &self.settings(),
+            invocation,
+            host,
+        )
+        .await
     }
 
     fn ok(&self, tool: &str, arguments: &Value, session: &str) -> String {
@@ -601,6 +693,352 @@ fn file_reads_declare_the_file_so_read_rules_apply() {
             "{tool} refuses paths outside the repository"
         );
     }
+}
+
+/// However a path is written, a rule for the file that the tool reads decides.
+#[test]
+fn a_denied_file_is_denied_under_every_spelling_that_the_tools_read() {
+    use bcode_agent_profile::AgentDecision;
+
+    let harness = Harness::new();
+    let agent = agent(r#"{"**": "allow", "**/.env": "deny"}"#);
+    for tool in [
+        "code_review.file_diff",
+        "code_review.file_content",
+        "code_review.diff_hunks",
+        "code_review.related_files",
+    ] {
+        for (path, expected) in [
+            (".env", AgentDecision::Deny),
+            (" .env", AgentDecision::Deny),
+            ("./.env\n", AgentDecision::Deny),
+            (" ././src/.env ", AgentDecision::Deny),
+            (" src/lib.rs", AgentDecision::Allow),
+        ] {
+            let prepared = harness.prepare(tool, &json!({ "path": path }), SESSION);
+            let facts = bcode_agent_profile::tool_policy_authorization_metadata(
+                &prepared.authorization,
+                tool,
+            )
+            .expect("facts");
+            let request = policy_request(facts.operation);
+            let evaluation =
+                bcode_agent_policy::evaluate_tool_call(&agent, &request, harness.fixture.root());
+            assert_eq!(evaluation.response.decision, expected, "{tool} {path:?}");
+        }
+    }
+}
+
+/// A renamed file has two names. The call names one, and the rules are asked about the other.
+#[test]
+fn the_other_name_of_a_renamed_file_is_read_only_when_the_rules_allow_it() {
+    let mut harness = Harness::new();
+    harness.bind(SESSION);
+    let (old, new) = GitFixture::renamed_paths(0);
+    let reads = [
+        (
+            "code_review.file_content",
+            json!({"path": new, "side": "old"}),
+        ),
+        (
+            "code_review.file_content",
+            json!({"path": old, "side": "new"}),
+        ),
+        ("code_review.file_diff", json!({"path": new})),
+        ("code_review.file_diff", json!({"path": old})),
+        ("code_review.diff_hunks", json!({"path": new})),
+    ];
+    harness.rules = r#"{"**": "allow"}"#;
+    for (tool, arguments) in &reads {
+        harness.ok(tool, arguments, SESSION);
+    }
+    harness.rules = r#"{"**": "allow", "**/old/**": "deny", "**/moved/**": "deny"}"#;
+    for (tool, arguments) in &reads {
+        let response = harness.call(tool, arguments, SESSION);
+        assert!(
+            response.is_error && response.output.contains("not_readable"),
+            "{tool} {arguments}: {}",
+            response.output
+        );
+    }
+    // A call that reads the allowed side only is not refused for the other.
+    harness.rules = r#"{"**": "allow", "**/old/**": "deny"}"#;
+    harness.ok(
+        "code_review.file_content",
+        &json!({"path": new, "side": "new"}),
+        SESSION,
+    );
+}
+
+/// The review of the last commit of the repository at `directory`, made by the session.
+fn review_of(harness: &Harness, directory: &std::path::Path) -> String {
+    let arguments = json!({"sources": [{"kind": "last_commit"}], "directory": directory});
+    let review = created(harness, &arguments);
+    review["id"].as_str().expect("id").to_owned()
+}
+
+/// A review of another repository, or of a linked worktree, reads the files there. So the rules
+/// for that place decide, whether they deny a file or ask about it.
+#[test]
+fn a_review_of_another_repository_or_worktree_is_judged_by_the_paths_there() {
+    use bcode_agent_profile::AgentDecision::{Allow, Ask, Deny};
+
+    let mut harness = Harness::new();
+    harness.bind(SESSION);
+    let other = GitFixture::generate(FixtureSpec::small());
+    let places = tempfile::tempdir().expect("directory");
+    let worktree = places
+        .path()
+        .canonicalize()
+        .expect("root")
+        .join("private-tree");
+    let worktree_name = worktree.to_str().expect("a path");
+    harness
+        .fixture
+        .run(&["worktree", "add", "-q", "--detach", worktree_name]);
+    for root in [other.root(), worktree.as_path()] {
+        let review = review_of(&harness, root);
+        let path = GitFixture::modified_path(0);
+        let head =
+            harness
+                .fixture
+                .git(&["-C", root.to_str().expect("a path"), "rev-parse", "HEAD"]);
+        let reads = [
+            (
+                "code_review.file_content",
+                json!({"path": path, "review": review}),
+            ),
+            (
+                "code_review.file_content",
+                json!({"path": path, "review": review, "revision": head.trim()}),
+            ),
+            (
+                "code_review.file_diff",
+                json!({"path": path, "review": review}),
+            ),
+            (
+                "code_review.diff_hunks",
+                json!({"path": path, "review": review}),
+            ),
+        ];
+        let below = format!("{}/**", root.display());
+        for action in ["allow", "ask", "deny"] {
+            let rules = json!({"**": "allow", below.as_str(): action}).to_string();
+            let rules: &'static str = Box::leak(rules.into_boxed_str());
+            harness.rules = rules;
+            for (tool, arguments) in &reads {
+                let prepared = harness.prepare(tool, arguments, SESSION);
+                let judged = bcode_agent_policy::evaluate_tool_call(
+                    &agent(rules),
+                    &policy_request(declared_operation(&prepared, tool)),
+                    harness.fixture.root(),
+                );
+                let expected = match action {
+                    "allow" => Allow,
+                    "ask" => Ask,
+                    _ => Deny,
+                };
+                assert_eq!(judged.response.decision, expected, "{tool} {arguments}");
+                // The tool itself reads what was allowed or approved, and nothing else.
+                let response = harness.call(tool, arguments, SESSION);
+                assert_eq!(
+                    response.is_error,
+                    action == "deny",
+                    "{tool} {arguments}: {}",
+                    response.output
+                );
+                if action == "deny" {
+                    assert!(
+                        response.output.contains("not_readable"),
+                        "{}",
+                        response.output
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The review can change between the question about the call and the call itself.
+#[test]
+fn a_file_is_judged_by_the_repository_that_it_is_read_from() {
+    let harness = Harness::new();
+    harness.bind(SESSION);
+    let other = GitFixture::generate(FixtureSpec::small());
+    let review = review_of(&harness, other.root());
+    let path = GitFixture::modified_path(0);
+    let rules = json!({"**": "allow", format!("{}/**", other.root().display()): "deny"});
+    let prepared = harness.prepare(
+        "code_review.file_content",
+        &json!({ "path": path }),
+        SESSION,
+    );
+    let host = serving(Rules(
+        agent(&rules.to_string()),
+        declared_operation(&prepared, "code_review.file_content"),
+        harness.fixture.root().to_path_buf(),
+    ));
+    let response = futures::executor::block_on(harness.invoke(
+        "code_review.file_content",
+        &json!({"path": path, "review": review}),
+        prepared,
+        &host,
+    ));
+    assert!(
+        response.is_error && response.output.contains("not_readable"),
+        "{}",
+        response.output
+    );
+}
+
+/// `src/limit.rs`, which the last commit changes, and files that use it in `src` and `private`.
+fn limit_repository() -> GitFixture {
+    let fixture = GitFixture::empty();
+    for (path, text) in [
+        ("src/limit.rs", "pub fn limit() {}\n"),
+        ("src/open.rs", "use crate::limit;\n"),
+        ("private/one.rs", "use crate::limit;\nfn limit() {}\n"),
+        ("private/two.rs", "use crate::limit;\n"),
+    ] {
+        let path = fixture.root().join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+        std::fs::write(path, text).expect("file");
+    }
+    fixture.run(&["add", "."]);
+    fixture.run(&["commit", "-q", "-m", "first"]);
+    std::fs::write(
+        fixture.root().join("src/limit.rs"),
+        "pub fn limit() {}\n// more\n",
+    )
+    .expect("file");
+    fixture.run(&["commit", "-q", "-am", "second"]);
+    fixture
+}
+
+/// What a search finds in files that the rules do not let the call read is only counted.
+#[test]
+fn files_that_may_not_be_read_are_left_out_of_what_is_found_and_counted() {
+    let mut harness = Harness::with_fixture(limit_repository());
+    harness.bind(SESSION);
+    let search = json!({"query": "limit"});
+    let related = json!({"path": "src/limit.rs"});
+    let check = json!({"citations": [{
+        "path": "src/open.rs", "start_line": 1, "end_line": 1,
+        "quote": "nothing like this is written there", "symbol": "limit",
+    }]});
+    let calls = [
+        ("code_review.search_code", &search),
+        ("code_review.related_files", &related),
+        ("code_review.guide.check", &check),
+    ];
+    harness.rules = r#"{"**": "allow"}"#;
+    for (tool, arguments) in calls {
+        let output = harness.ok(tool, arguments, SESSION);
+        assert!(output.contains("private/one.rs"), "{tool}: {output}");
+        assert!(!output.contains("not_readable"), "{tool}: {output}");
+    }
+    harness.rules = r#"{"**": "allow", "**/private/**": "deny"}"#;
+    for ((tool, arguments), left_out) in calls.into_iter().zip([2, 2, 1]) {
+        let output = harness.ok(tool, arguments, SESSION);
+        assert!(!output.contains("private"), "{tool}: {output}");
+        assert!(
+            output
+                .replace(' ', "")
+                .contains(&format!("\"not_readable\":{left_out}")),
+            "{tool}: {output}"
+        );
+        assert!(
+            output.contains("src/limit.rs"),
+            "{tool} keeps the rest: {output}"
+        );
+    }
+    // The text of a cited file is not given either.
+    harness.rules = r#"{"**": "allow", "**/open.rs": "deny"}"#;
+    let output = harness.ok("code_review.guide.check", &check, SESSION);
+    assert!(
+        output.contains(bcode_code_review_models::GUIDE_CITE_UNREADABLE)
+            && !output.contains("use crate"),
+        "{output}"
+    );
+}
+
+/// A host that says of no call which files it may read.
+struct Failing;
+
+impl InvocationHost for Failing {
+    fn call_service(&self, _call: NestedCall) -> HostAnswer<ServiceOutcome> {
+        Box::pin(std::future::ready(ServiceOutcome::failed(
+            "policy_unavailable",
+            "the rules are gone",
+        )))
+    }
+}
+
+#[test]
+fn a_host_that_fails_lets_a_waiting_tool_read_nothing() {
+    let harness = Harness::with_fixture(limit_repository());
+    harness.bind(SESSION);
+    let path = "src/limit.rs";
+    for (tool, arguments) in [
+        ("code_review.file_content", json!({ "path": path })),
+        ("code_review.search_code", json!({"query": "limit"})),
+        ("code_review.related_files", json!({ "path": path })),
+    ] {
+        let prepared = harness.prepare(tool, &arguments, SESSION);
+        let response = futures::executor::block_on(harness.invoke(
+            tool,
+            &arguments,
+            prepared,
+            &serving(Failing),
+        ));
+        assert!(
+            response.is_error
+                && response.output.contains("the rules are gone")
+                && response.output.contains("not_readable"),
+            "{tool}: {}",
+            response.output
+        );
+    }
+}
+
+/// A host that never answers, and tells when it was asked.
+struct Silent(std::sync::mpsc::Sender<()>);
+
+impl InvocationHost for Silent {
+    fn call_service(&self, _call: NestedCall) -> HostAnswer<ServiceOutcome> {
+        let _ = self.0.send(());
+        Box::pin(std::future::pending())
+    }
+}
+
+#[test]
+fn a_tool_that_waits_for_an_answer_ends_when_its_call_is_dropped() {
+    use std::time::{Duration, Instant};
+
+    let harness = Harness::new();
+    harness.bind(SESSION);
+    let arguments = json!({"path": GitFixture::modified_path(0)});
+    let prepared = harness.prepare("code_review.file_content", &arguments, SESSION);
+    let (asked, was_asked) = std::sync::mpsc::channel();
+    let host = serving(Silent(asked));
+    let idle = std::sync::Arc::strong_count(&harness.plugin.data);
+    let mut call =
+        Box::pin(harness.invoke("code_review.file_content", &arguments, prepared, &host));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while was_asked.try_recv().is_err() {
+        assert!(call.as_mut().poll(&mut context).is_pending());
+        assert!(Instant::now() < deadline, "the tool did not ask");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The running tool holds the review data.
+    assert!(std::sync::Arc::strong_count(&harness.plugin.data) > idle);
+    drop(call);
+    while std::sync::Arc::strong_count(&harness.plugin.data) > idle {
+        assert!(Instant::now() < deadline, "the tool still waits");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(was_asked.try_recv().is_err(), "it asked for nothing more");
 }
 
 /// The pull request threads the review app read, as the snapshot it keeps holds them: an

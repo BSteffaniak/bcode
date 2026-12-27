@@ -41,7 +41,8 @@
 //! preparation and travel to the invocation in the preparation descriptor.
 
 use bcode_code_review::assistant::{
-    AssistantError, Location, PullThreadQuery, ReviewRef, ReviewTools, Side, default_publish_file,
+    AssistantError, Location, PullThreadQuery, ReadCheck, ReviewRef, ReviewTools, Side,
+    default_publish_file, review_path, review_repository,
 };
 use bcode_code_review::guide::config::GuideConfig;
 use bcode_code_review::store::ConfinedFile;
@@ -51,9 +52,11 @@ use bcode_code_review_models::{
     ReviewPathMatchKind, ReviewPathsFindRequest, ReviewSourceKind, ReviewThreadKind,
     ReviewThreadSeverity,
 };
+use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::{
-    PluginConfigContext, ToolPolicyIdentity, ToolPolicyOperation, ToolPolicyPreparation,
+    InvocationHostPort, PluginConfigContext, ToolPolicyIdentity, ToolPolicyOperation,
+    ToolPolicyPreparation,
 };
 use bcode_tool::{
     ToolDefinition, ToolDiscoveryPolicy, ToolInvocationRequest, ToolInvocationResponse, ToolList,
@@ -62,6 +65,8 @@ use bcode_tool::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot};
 
 /// Prefix of every review tool name.
 pub const TOOL_PREFIX: &str = "code_review.";
@@ -628,22 +633,77 @@ pub fn prepare_call(
     })
 }
 
-/// Run one prepared review tool call under the plugin configuration.
-#[must_use]
-pub fn invoke_call(
-    data: &ReviewData,
+/// Run one prepared review tool call under the plugin configuration, on a blocking thread of
+/// `runtime`. `host` answers which other files the call may read.
+pub async fn invoke_call(
+    data: &Arc<ReviewData>,
+    runtime: &RetainedRuntime,
     settings: &PluginConfigContext,
-    invocation: &ToolInvocationRequest,
+    invocation: ToolInvocationRequest,
+    host: &InvocationHostPort,
 ) -> ToolInvocationResponse {
     let config = settings.typed_or_default::<CodeReviewConfig>();
     let settings = settings.typed_or_default::<ToolSettings>();
-    match (config, settings) {
-        (Ok(config), Ok(settings)) => {
-            invoke(data, &ReviewStore::new(config), &settings, invocation)
+    let (config, settings) = match (config, settings) {
+        (Ok(config), Ok(settings)) => (config, settings),
+        (Err(error), _) | (_, Err(error)) => {
+            return failure(&format!(
+                "the code review configuration is invalid: {error}"
+            ));
         }
-        (Err(error), _) | (_, Err(error)) => failure(&format!(
-            "the code review configuration is invalid: {error}"
-        )),
+    };
+    let data = Arc::clone(data);
+    let (questions, mut asked) =
+        mpsc::unbounded_channel::<(Vec<PathBuf>, oneshot::Sender<Result<Vec<bool>, String>>)>();
+    let work = runtime.run_blocking(move || {
+        // The tool waits for each answer; an abandoned call gets none and reads nothing more.
+        let readable = |paths: &[PathBuf]| {
+            let (answer, answered) = oneshot::channel();
+            questions
+                .send((paths.to_vec(), answer))
+                .ok()
+                .and_then(|()| answered.blocking_recv().ok())
+                .unwrap_or_else(|| Err("the call has ended".to_owned()))
+        };
+        let reviews = Reviews {
+            data: &data,
+            store: &ReviewStore::new(config),
+            readable: &readable,
+        };
+        invoke(&reviews, &settings, &invocation)
+    });
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut work => {
+                return done
+                    .unwrap_or_else(|error| failure(&format!("the review tool did not run: {error}")));
+            }
+            Some((paths, answer)) = asked.recv() => {
+                let readable = bcode_plugin_sdk::read_admission::readable(host, &paths)
+                    .await
+                    .map_err(|error| error.to_string());
+                // A call that ended meanwhile needs no answer.
+                let _ = answer.send(readable);
+            }
+        }
+    }
+}
+
+/// The reviews a call works on, and what it may read of their repository.
+#[derive(Clone, Copy)]
+pub struct Reviews<'a> {
+    data: &'a ReviewData,
+    store: &'a ReviewStore,
+    readable: &'a ReadCheck<'a>,
+}
+
+impl<'a> Reviews<'a> {
+    fn tools(&self) -> ReviewTools<'a> {
+        ReviewTools::new(self.data, self.store)
+            .with_providers(remembered_providers())
+            .with_read_check(self.readable)
     }
 }
 
@@ -718,7 +778,11 @@ fn prepare(
     let mut context = None;
     let (requires_permission, operation, category) = match access {
         Access::Read | Access::Guide if guide::TOOLS.contains(&definition.name.as_str()) => {
-            let root = repository_root(&workspace.working_directory);
+            let root = reviewed_repository(
+                &workspace,
+                cleaned.get("review").and_then(Value::as_str),
+                settings,
+            );
             let (resources, declared) =
                 guide::declared(&definition.name, &root, &cleaned, guide_config)?;
             context = declared;
@@ -738,7 +802,7 @@ fn prepare(
         }
         Access::Read => (
             false,
-            read_operation(&definition.name, &workspace.working_directory, &arguments)?,
+            read_operation(&definition.name, &workspace, &arguments, settings)?,
             CATEGORY_READ,
         ),
         Access::Guide => (false, ToolPolicyOperation::ReadOnly, CATEGORY_GUIDE),
@@ -832,28 +896,36 @@ fn inside(root: &std::path::Path, path: &str, name: &str) -> Result<PathBuf, Str
     Ok(root.join(relative).components().collect())
 }
 
+/// The absolute path of the repository file that a review tool reads for `path`.
+fn named_file(root: &std::path::Path, path: &str) -> Result<String, String> {
+    Ok(inside(root, review_path(path), "path")?
+        .display()
+        .to_string())
+}
+
 /// The policy operation of a read tool: read-only, plus the file it reads for `file_diff` and
 /// `file_content`, plus the repository's web address for `pull_request`.
 fn read_operation(
     name: &str,
-    working_directory: &std::path::Path,
+    workspace: &WorkspaceContext,
     arguments: &Arguments,
+    settings: &PluginConfigContext,
 ) -> Result<ToolPolicyOperation, String> {
     let resource = match name {
         "code_review.file_diff" | "code_review.file_content" => {
             match arguments.path.as_deref().filter(|path| !path.is_empty()) {
-                // Review paths are relative to the repository root.
                 Some(path) => {
-                    let root = repository_root(working_directory);
+                    let root =
+                        reviewed_repository(workspace, arguments.review.as_deref(), settings);
                     Some(ToolPolicyOperation::Read {
-                        paths: vec![inside(&root, path, "path")?.display().to_string()],
+                        paths: vec![named_file(&root, path)?],
                     })
                 }
                 None => None,
             }
         }
         "code_review.pull_request" => Some(ToolPolicyOperation::Web {
-            url: Some(repository_url(working_directory)),
+            url: Some(repository_url(&workspace.working_directory)),
         }),
         _ => None,
     };
@@ -862,6 +934,24 @@ fn read_operation(
             operations: vec![ToolPolicyOperation::ReadOnly, resource],
         }
     }))
+}
+
+/// The root that the paths of a call are relative to: that of the repository of the review it
+/// names or is attached to, which may be another repository or worktree than the session's. The
+/// session's own when the review is not known; the call then ends with that error.
+fn reviewed_repository(
+    workspace: &WorkspaceContext,
+    review: Option<&str>,
+    settings: &PluginConfigContext,
+) -> PathBuf {
+    let directory = &workspace.working_directory;
+    review_reference(review, workspace.workspace_id.as_ref())
+        .ok()
+        .zip(settings.typed_or_default::<CodeReviewConfig>().ok())
+        .and_then(|(review, config)| {
+            review_repository(&ReviewStore::new(config), directory, &review).ok()
+        })
+        .unwrap_or_else(|| repository_root(directory))
 }
 
 /// The repository root of `working_directory` (itself when it is not in a repository).
@@ -1117,8 +1207,7 @@ fn without_blanks(value: Value) -> Value {
 
 /// Run one invocation.
 fn invoke(
-    data: &ReviewData,
-    store: &ReviewStore,
+    reviews: &Reviews<'_>,
     settings: &ToolSettings,
     invocation: &ToolInvocationRequest,
 ) -> ToolInvocationResponse {
@@ -1129,11 +1218,10 @@ fn invoke(
             Err(error) => return failure(&format!("invalid review tool descriptor: {error}")),
         };
     if guide::TOOLS.contains(&invocation.name.as_str()) {
-        data.evict_idle();
+        reviews.data.evict_idle();
         let (config, problems) = GuideConfig::from_value(settings.guide.as_ref());
         return match guide::run(
-            data,
-            store,
+            reviews,
             &invocation.name,
             &descriptor,
             without_blanks(invocation.arguments.clone()),
@@ -1155,10 +1243,9 @@ fn invoke(
             Ok(arguments) => arguments,
             Err(error) => return failure(&format!("invalid arguments: {error}")),
         };
-    data.evict_idle();
+    reviews.data.evict_idle();
     match run(
-        data,
-        store,
+        reviews,
         reset,
         &invocation.name,
         &descriptor,
@@ -1176,16 +1263,15 @@ fn invoke(
 }
 
 fn run(
-    data: &ReviewData,
-    store: &ReviewStore,
+    reviews: &Reviews<'_>,
     reset: ViewedReset,
     name: &str,
     descriptor: &Descriptor,
     arguments: &mut Arguments,
 ) -> Result<String, AssistantError> {
     let repo = descriptor.working_directory.as_path();
-    let mut tools = ReviewTools::new(data, store).with_providers(remembered_providers());
-    if let Some(result) = run_reviews(data, &tools, repo, name, arguments) {
+    let mut tools = reviews.tools();
+    if let Some(result) = run_reviews(reviews.data, &tools, repo, name, arguments) {
         return result;
     }
     let reference = review_ref(arguments, descriptor.session_id.as_ref())?;
@@ -1316,8 +1402,16 @@ fn review_ref(
     arguments: &Arguments,
     session_id: Option<&String>,
 ) -> Result<ReviewRef, AssistantError> {
-    Ok(match (&arguments.review, session_id) {
-        (Some(review), _) if !review.trim().is_empty() => ReviewRef::Workspace(review.clone()),
+    review_reference(arguments.review.as_deref(), session_id)
+}
+
+/// The review with the id `review`, or else the one that the session is attached to.
+fn review_reference(
+    review: Option<&str>,
+    session_id: Option<&String>,
+) -> Result<ReviewRef, AssistantError> {
+    Ok(match (review, session_id) {
+        (Some(review), _) if !review.trim().is_empty() => ReviewRef::Workspace(review.to_owned()),
         (_, Some(session)) => ReviewRef::Session(session.clone()),
         _ => {
             return Err(AssistantError::NotBound(

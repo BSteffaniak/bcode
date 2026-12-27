@@ -49,7 +49,7 @@ use bcode_code_review_models::{
     SaveReviewSuggestionRequest, UpdateReviewWorkspaceRequest,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -82,6 +82,8 @@ pub const ERROR_NOT_BOUND: &str = "review_not_bound";
 pub const ERROR_NOT_FOUND: &str = "not_found";
 /// Error code: the arguments cannot be used.
 pub const ERROR_INVALID: &str = "invalid_arguments";
+/// Error code: the permission rules do not let the caller read a file.
+pub const ERROR_NOT_READABLE: &str = "not_readable";
 
 /// Why a review tool called without `review` fails while the session's app shows no review.
 pub const DETACHED_MESSAGE: &str = "no review is on screen; pass `review` with a saved review's \
@@ -506,6 +508,44 @@ pub struct ReviewTools<'a> {
     data: &'a ReviewData,
     store: &'a ReviewStore,
     providers: Option<&'a crate::provider::ProviderRegistry>,
+    readable: Option<&'a ReadCheck<'a>>,
+}
+
+/// Tells for each absolute path whether the caller may read it, or why nobody can say.
+pub type ReadCheck<'a> = dyn Fn(&[PathBuf]) -> Result<Vec<bool>, String> + Sync + 'a;
+
+/// Why a file is not read.
+pub(crate) const NOT_READABLE: &str = "the permission rules do not let this call read this file";
+
+/// Ask `check` about `files` of the repository at `root`; without a check every file may be read.
+/// The answers have the order of `files`.
+pub(crate) fn may_read(
+    check: Option<&ReadCheck<'_>>,
+    root: &Path,
+    files: &[&str],
+) -> Result<Vec<bool>, String> {
+    let Some(check) = check.filter(|_| !files.is_empty()) else {
+        return Ok(vec![true; files.len()]);
+    };
+    let paths: Vec<PathBuf> = files.iter().map(|file| root.join(file)).collect();
+    let mut answers = check(&paths)?;
+    // A file without an answer may not be read.
+    answers.resize(files.len(), false);
+    Ok(answers)
+}
+
+const fn not_readable(message: String) -> AssistantError {
+    AssistantError::Refused {
+        code: ERROR_NOT_READABLE,
+        message,
+    }
+}
+
+/// The repository path that `path` names in a review operation: without spaces around it and
+/// without `./` before it.
+#[must_use]
+pub fn review_path(path: &str) -> &str {
+    path.trim().trim_start_matches("./")
 }
 
 /// The binding of `session_id` to the review it shows.
@@ -548,14 +588,25 @@ pub fn default_publish_file(
     review: &ReviewRef,
     publisher_id: &str,
 ) -> Result<crate::store::ConfinedFile, AssistantError> {
-    let workspace = match review {
-        ReviewRef::Session(session_id) => shown_binding(store, repo_path, session_id)?.workspace,
-        ReviewRef::Workspace(id) => saved_review(store, repo_path, id)?,
-    };
+    let workspace = stored_workspace(store, repo_path, review)?;
     Ok(crate::store::default_publish_file(
         &workspace,
         publisher_id,
     )?)
+}
+
+/// The workspace that `review` names, as it is stored.
+fn stored_workspace(
+    store: &ReviewStore,
+    repo_path: &Path,
+    review: &ReviewRef,
+) -> Result<ReviewWorkspace, AssistantError> {
+    match review {
+        ReviewRef::Session(session_id) => {
+            Ok(shown_binding(store, repo_path, session_id)?.workspace)
+        }
+        ReviewRef::Workspace(id) => saved_review(store, repo_path, id),
+    }
 }
 
 /// The saved review `id`.
@@ -573,6 +624,28 @@ fn saved_review(
         .ok_or_else(|| AssistantError::NotFound(format!("no saved review has id {id}")))
 }
 
+/// The root of the repository whose files the operations on `review` read, which may be another
+/// one than that of `repo_path`.
+///
+/// # Errors
+///
+/// * [`AssistantError::NotBound`] or [`AssistantError::NotFound`] when there is no such review.
+/// * [`AssistantError::Store`] when stored state cannot be read.
+pub fn review_repository(
+    store: &ReviewStore,
+    repo_path: &Path,
+    review: &ReviewRef,
+) -> Result<PathBuf, AssistantError> {
+    stored_workspace(store, repo_path, review).map(|workspace| PathBuf::from(workspace.repo_root))
+}
+
+/// The files that the diff of `entry` shows.
+fn entry_files(entry: &ReviewIndexEntry) -> Vec<&str> {
+    std::iter::once(entry.path.as_str())
+        .chain(entry.old_path.as_deref())
+        .collect()
+}
+
 impl<'a> ReviewTools<'a> {
     /// Operations reading with `data` and storing with `store`.
     pub const fn new(data: &'a ReviewData, store: &'a ReviewStore) -> Self {
@@ -580,7 +653,78 @@ impl<'a> ReviewTools<'a> {
             data,
             store,
             providers: None,
+            readable: None,
         }
+    }
+
+    /// Ask `readable` about each file, by its path in the review's repository, before its content
+    /// is read or its matches are given. Without a check every file may be read.
+    #[must_use]
+    pub const fn with_read_check(mut self, readable: &'a ReadCheck<'a>) -> Self {
+        self.readable = Some(readable);
+        self
+    }
+
+    /// Refuse to read one of `files` for a caller who named `named` when the read check does
+    /// not let them.
+    fn check_read(
+        &self,
+        review: &OpenReview,
+        named: &str,
+        files: &[&str],
+    ) -> Result<(), AssistantError> {
+        let named = review_path(named);
+        let answers = self.readable_files(review, files)?;
+        files
+            .iter()
+            .zip(answers)
+            .find(|(_, readable)| !readable)
+            .map_or(Ok(()), |(file, _)| {
+                Err(not_readable(if *file == named {
+                    format!("{named}: {NOT_READABLE}")
+                } else {
+                    format!(
+                        "{named} is also {file} in this review, which the permission rules do not \
+                         let this call read"
+                    )
+                }))
+            })
+    }
+
+    /// Which of the review's `files` the caller may read, in their order.
+    fn readable_files(
+        &self,
+        review: &OpenReview,
+        files: &[&str],
+    ) -> Result<Vec<bool>, AssistantError> {
+        may_read(self.readable, &review.repo_root, files).map_err(not_readable)
+    }
+
+    /// Drop the `items` whose file the caller may not read, asking once about all files.
+    /// Returns how many files that were.
+    fn retain_readable<T>(
+        &self,
+        review: &OpenReview,
+        items: &mut Vec<T>,
+        path: impl Fn(&T) -> &str,
+    ) -> Result<usize, AssistantError> {
+        let refused: BTreeSet<String> = {
+            let files: Vec<&str> = items
+                .iter()
+                .map(&path)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let answers = self.readable_files(review, &files)?;
+            files
+                .iter()
+                .zip(answers)
+                .filter(|(_, readable)| !readable)
+                .map(|(file, _)| (*file).to_owned())
+                .collect()
+        };
+        items.retain(|item| !refused.contains(path(item)));
+        Ok(refused.len())
     }
 
     /// Resolve saved reviews' pull request and stack sources also from what `providers`
@@ -1408,7 +1552,7 @@ impl<'a> ReviewTools<'a> {
         path: &str,
         source: Option<&str>,
     ) -> Result<(usize, ReviewIndexEntry), AssistantError> {
-        let path = path.trim().trim_start_matches("./");
+        let path = review_path(path);
         // A named group is found whether or not the view shows it; otherwise only the
         // active groups are searched.
         let entries = match source {
@@ -1469,6 +1613,7 @@ impl<'a> ReviewTools<'a> {
                 entry.path
             )));
         }
+        self.check_read(review, path, &entry_files(&entry))?;
         let max_lines = max_lines
             .unwrap_or(DEFAULT_DIFF_LINES)
             .clamp(1, MAX_DIFF_LINES);
@@ -1536,6 +1681,7 @@ impl<'a> ReviewTools<'a> {
                 entry.old_path.clone().unwrap_or_else(|| entry.path.clone()),
             ),
         };
+        self.check_read(review, path, &[&file])?;
         let selector = match blob {
             ReviewBlobRef::Absent => {
                 return Err(AssistantError::NotFound(format!(

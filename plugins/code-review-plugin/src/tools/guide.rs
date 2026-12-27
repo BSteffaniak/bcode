@@ -5,19 +5,21 @@
 //! These tools read their own argument shapes, so they are dispatched before the shared
 //! [`super::Arguments`].
 
-use super::{Descriptor, encode, inside};
+use super::{Descriptor, Reviews, encode, inside, named_file, review_reference};
+use bcode_code_review::ReviewStore;
 use bcode_code_review::assistant::code::{CodeSearch, RelatedKind, SearchMode};
 use bcode_code_review::assistant::guide::{
     DeclaredContext, GuideExport, GuideGet, GuideInclude, GuideStart, GuideWriteOutcome,
     ScopeInput, StartMode,
 };
-use bcode_code_review::assistant::{AssistantError, OpenReview, ReviewRef, ReviewTools, Side};
+use bcode_code_review::assistant::{
+    AssistantError, OpenReview, ReviewRef, ReviewTools, Side, review_path,
+};
 use bcode_code_review::guide::config::{GuideConfig, StrategyChoice};
 use bcode_code_review::guide::context::context_paths;
 use bcode_code_review::guide::write::{
     GuideOp, MAX_OPS, OutlineInput, SectionWrite, batch_citations,
 };
-use bcode_code_review::{ReviewData, ReviewStore};
 use bcode_code_review_models::{CitationRequest, GuideDepth, GuideStrategy, ReviewLineInterval};
 use bcode_plugin_sdk::ToolPolicyOperation;
 use serde::Deserialize;
@@ -441,13 +443,16 @@ pub fn declared(
                 paths.push(root.display().to_string());
             }
             for path in &parsed.paths {
-                let path = path.trim().trim_start_matches("./");
-                paths.push(inside(root, path, "paths")?.display().to_string());
+                paths.push(
+                    inside(root, review_path(path), "paths")?
+                        .display()
+                        .to_string(),
+                );
             }
         }
         "code_review.diff_hunks" | "code_review.related_files" => {
             if let Some(path) = parsed.path.as_deref().filter(|path| !path.is_empty()) {
-                paths.push(inside(root, path, "path")?.display().to_string());
+                paths.push(named_file(root, path)?);
             }
         }
         "code_review.guide.write" | "code_review.guide.check" => {
@@ -588,8 +593,7 @@ fn start_of(arguments: GuideArguments) -> Result<GuideStart, AssistantError> {
 ///
 /// * The [`AssistantError`] of a call that failed.
 pub fn run(
-    data: &ReviewData,
-    store: &ReviewStore,
+    reviews: &Reviews<'_>,
     name: &str,
     descriptor: &Descriptor,
     arguments: Value,
@@ -600,20 +604,12 @@ pub fn run(
     if name == "code_review.guide_preferences" {
         let arguments: PreferenceArguments = serde_json::from_value(arguments)
             .map_err(|error| AssistantError::Invalid(format!("invalid arguments: {error}")))?;
-        return preferences(store, repo, &arguments, config);
+        return preferences(reviews.store, repo, &arguments, config);
     }
     let arguments: GuideArguments = serde_json::from_value(arguments)
         .map_err(|error| AssistantError::Invalid(format!("invalid arguments: {error}")))?;
-    let mut tools = ReviewTools::new(data, store).with_providers(super::remembered_providers());
-    let reference = match (&arguments.review, &descriptor.session_id) {
-        (Some(review), _) if !review.trim().is_empty() => ReviewRef::Workspace(review.clone()),
-        (_, Some(session)) => ReviewRef::Session(session.clone()),
-        _ => {
-            return Err(AssistantError::NotBound(
-                "this session is not attached to a review; pass `review`".to_owned(),
-            ));
-        }
-    };
+    let mut tools = reviews.tools();
+    let reference = review_reference(arguments.review.as_deref(), descriptor.session_id.as_ref())?;
     let mut review = tools.open(repo, &reference)?;
     if let (ReviewRef::Workspace(_), Some(session)) = (&reference, &descriptor.session_id) {
         review.guide_grant = tools.session_grant(repo, session)?;

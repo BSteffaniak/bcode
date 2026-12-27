@@ -8,11 +8,11 @@
 //! carries for that guide, or without one, everything on the versions it started itself.
 
 use super::code::{label_of, source_number};
-use super::{AssistantError, OpenReview, ReviewTools};
+use super::{AssistantError, NOT_READABLE, OpenReview, ReviewTools, may_read};
 use crate::data::grep;
 use crate::guide::cite::{ReviewDataReader, check_citations};
 use crate::guide::config::{GuideConfig, StrategyChoice};
-use crate::guide::context::{GuideContext, read_context};
+use crate::guide::context::{ContextFile, GuideContext, read_context};
 use crate::guide::export::{ExportOptions, LinkStyle, forge_repositories, render_markdown};
 use crate::guide::freshness::assess_version;
 use crate::guide::lifecycle::SinceDelta;
@@ -310,7 +310,8 @@ impl ReviewTools<'_> {
             )?;
         }
         let groups = Self::guide_groups(review, heads);
-        let reader = ReviewDataReader::grouped(self.data, review.repo_root.clone(), &groups);
+        let reader = ReviewDataReader::grouped(self.data, review.repo_root.clone(), &groups)
+            .with_read_check(self.readable);
         Ok(check_citations(&reader, requests, now_ms()))
     }
 
@@ -477,15 +478,40 @@ impl ReviewTools<'_> {
         template: &str,
     ) -> GuideContext {
         let head = review.resolved.last().map(|source| &source.head);
-        read_context(
+        let files: Vec<&str> = declared.paths.iter().map(String::as_str).collect();
+        let answers = may_read(self.readable, &review.repo_root, &files);
+        let readable = |index: usize| {
+            answers
+                .as_ref()
+                .is_ok_and(|answers| answers.get(index) == Some(&true))
+        };
+        let (allowed, refused): (Vec<_>, Vec<_>) = declared
+            .paths
+            .iter()
+            .cloned()
+            .enumerate()
+            .partition(|(index, _)| readable(*index));
+        let allowed: Vec<String> = allowed.into_iter().map(|(_, path)| path).collect();
+        let mut context = read_context(
             self.data,
             &review.repo_root,
             config,
-            &declared.paths,
+            &allowed,
             head,
             template,
             declared.problems.clone(),
-        )
+        );
+        let why = answers.as_ref().err().map_or(NOT_READABLE, String::as_str);
+        context
+            .files
+            .extend(refused.into_iter().map(|(_, path)| ContextFile {
+                path,
+                bytes: None,
+                content: None,
+                truncated: false,
+                problem: Some(why.to_owned()),
+            }));
+        context
     }
 
     /// The layer guide of `layer` under the stack guide `parent` whose current version is
