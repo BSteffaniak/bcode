@@ -2546,10 +2546,13 @@ pub enum BcodeError {
         /// Stable validation code without memory payloads.
         code: &'static str,
     },
-    /// Tool execution failed.
+    /// Embedded tool discovery or lookup, or tool setup, failed.
+    ///
+    /// A call that is denied, names an unknown tool, or fails in its handler is
+    /// [`Self::Runtime`].
     #[error("tool execution error: {0}")]
     ToolExecution(String),
-    /// Provider-specific request extension could not be encoded.
+    /// Provider-specific request extension could not be encoded or decoded.
     #[error("provider request extension error: {0}")]
     ProviderExtension(String),
     /// Provider setup or capability discovery failed.
@@ -4615,7 +4618,10 @@ fn text_from_message(message: &ModelMessage) -> Option<String> {
 /// [`ToolApplicationError`] is always returned to the model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ToolFailurePolicy {
-    /// Fail the complete turn immediately.
+    /// Fail the tool call with an error.
+    ///
+    /// [`Agent::execute_tool_call`] returns the error. A generation does not stop: the model
+    /// receives the error as an error tool result.
     #[default]
     FailTurn,
     /// Convert the failure into an error tool result so the model can recover.
@@ -7898,6 +7904,10 @@ impl FrontendSessionSnapshot {
     ///
     /// Sequences continue across turns, so start a later turn's [`FrontendEventCursor`] at
     /// [`Self::next_sequence`].
+    ///
+    /// A started turn that ends with an error can lack a terminal event. Project an
+    /// [`AgentEvent::ProviderError`] or [`AgentEvent::Cancelled`] for it then, or it stays active
+    /// and the next turn is rejected.
     ///
     /// # Errors
     ///
@@ -11480,6 +11490,9 @@ impl AgentBuilder {
 
     /// Configure the working directory used by shared path-boundary policy evaluation and passed
     /// to tools.
+    ///
+    /// Use an absolute path: with `.`, no path counts as external, so an `external_directory`
+    /// rule never asks or denies.
     #[must_use]
     pub fn cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.cwd = Some(cwd.into());
