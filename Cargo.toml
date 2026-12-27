@@ -55,6 +55,7 @@ members = [
     "plugins/auth-broker-plugin",
     "plugins/auth-broker-provider-plugin",
     "plugins/boat-plugin",
+    "plugins/sprites-plugin",
     "plugins/ssh-plugin",
     "plugins/github-agents-plugin",
     "plugins/github-machines-plugin",
@@ -431,6 +432,7 @@ bcode_shell_plugin                      = { version = "0.0.1-alpha.1", default-f
 bcode_skill                             = { version = "0.0.1-alpha.1", default-features = false, path = "packages/skill" }
 bcode_skill_models                      = { version = "0.0.1-alpha.1", default-features = false, path = "packages/skill/models" }
 bcode_skills_plugin                     = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/skills-plugin" }
+bcode_sprites_plugin                    = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/sprites-plugin" }
 bcode_ssh_plugin                        = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/ssh-plugin" }
 bcode_syntax_render                     = { version = "0.0.1-alpha.1", default-features = false, path = "packages/syntax-render" }
 bcode_tantivy_session_search_plugin     = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/tantivy-session-search-plugin" }

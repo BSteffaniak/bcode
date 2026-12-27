@@ -1927,6 +1927,7 @@ dependencies = [
  "bcode_session_milestones_plugin",
  "bcode_shell_plugin",
  "bcode_skills_plugin",
+ "bcode_sprites_plugin",
  "bcode_ssh_plugin",
  "bcode_tantivy_session_search_plugin",
  "bcode_tool",
@@ -4519,6 +4520,29 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "bcode_sprites_plugin"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_config",
+ "bcode_confined_fs",
+ "bcode_machine_contract_tests",
+ "bcode_machine_models",
+ "bcode_model_provider_runtime",
+ "bcode_plugin_sdk",
+ "bmux_plugin_sdk",
+ "clap",
+ "rand 0.9.5",
+ "reqwest 0.12.28",
+ "rpassword",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "ssh-key",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
