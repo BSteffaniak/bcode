@@ -363,7 +363,8 @@ pub struct ScoredCandidate {
     /// Higher is better.
     pub score: f64,
     /// Cost of the estimated tokens at the model's per-million prices, with
-    /// negative prices counted as zero.
+    /// negative and unknown prices counted as zero; see
+    /// [`ResolvedModelMetadata::has_known_price`].
     pub estimated_cost: f64,
     pub reasons: Vec<String>,
     /// Capabilities the model declares.
