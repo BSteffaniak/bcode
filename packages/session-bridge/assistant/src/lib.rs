@@ -161,7 +161,7 @@ impl Application {
 /// The variables among the process's whose names mark them as credentials.
 ///
 /// These are `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, API and cloud keys, including model providers'.
-/// Withhold them from Bcode and what it runs with [`AttachOptions::remove_env`].
+/// Withhold them with [`AttachOptions::remove_env`].
 #[must_use]
 pub fn credential_env() -> BTreeSet<String> {
     std::env::vars_os()
@@ -577,11 +577,12 @@ impl<T: Tools> Assistant<T> {
     /// Answer a Bcode permission prompt.
     ///
     /// `remember` stores the answer for later calls only when an active skill's policy caused
-    /// the prompt; for other prompts it has no effect and is not reported.
+    /// the prompt; for most other prompts it has no effect and is not reported. Some, such as one
+    /// recovered after a daemon restart, are refused with it and keep waiting: answer without it.
     ///
     /// # Errors
     ///
-    /// * When it was already answered or the bridge is gone
+    /// * When it was already answered or is refused with `remember`, or the bridge is gone
     pub async fn resolve_permission(
         &self,
         request_id: &str,

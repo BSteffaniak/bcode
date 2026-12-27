@@ -32,8 +32,8 @@ pub struct AttachOptions {
     /// An installed Bcode named explicitly.
     pub named: NamedExecutable,
     /// Environment variables removed before the bridge starts (and so from
-    /// a Bcode daemon it starts), and from commands an embedded Bcode runs. An embedded Bcode
-    /// keeps the set of the process's first attach.
+    /// a Bcode daemon it starts), and from shell commands an embedded Bcode runs. An embedded
+    /// Bcode itself still sees them, and keeps the set of the process's first attach.
     pub remove_env: BTreeSet<String>,
     /// Environment variables set for an installed Bcode's bridge.
     pub env: BTreeMap<String, String>,
@@ -416,12 +416,14 @@ impl Bridge {
     /// Answer a Bcode permission request.
     ///
     /// `remember` stores the answer for later calls only when an active skill's policy caused
-    /// the request; for other requests it has no effect and is not reported.
+    /// the request; for most other requests it has no effect and is not reported. Some, such as
+    /// one recovered after a daemon restart, are refused with it and keep waiting: answer without
+    /// it.
     ///
     /// # Errors
     ///
-    /// * [`AssistantError::Bcode`] when it was already answered or the bridge
-    ///   is gone
+    /// * [`AssistantError::Bcode`] when it was already answered or is refused with `remember`,
+    ///   or the bridge is gone
     pub async fn resolve_permission(
         &self,
         permission_id: &str,
