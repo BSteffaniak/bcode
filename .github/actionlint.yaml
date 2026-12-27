@@ -2,5 +2,7 @@
 paths:
   .github/workflows/*.yml:
     ignore:
+      # https://docs.github.com/actions/reference/workflows-and-actions/workflow-syntax#cache-mode
+      - '^unexpected key "cache-mode" for "job" section'
       # An action of the workflow's own repository and commit, also when another repository calls it.
       - '^specifying action "\$/\.github/actions/[a-z-]+" in invalid format because ref is missing'

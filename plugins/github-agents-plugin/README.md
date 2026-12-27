@@ -239,11 +239,8 @@ What remains: somebody may still talk an agent into a wrong review or a bad draf
 both. A sign-in that an agent writes in another form is not recognized.
 
 `check` runs what an agent wrote, maybe misled by a stranger's text, and so there is none by default. Its
-job has no secrets, and what it does to the run's files is noticed before anything is posted. But it can
-write to the repository's caches, and other workflows that run something from them run it with their
-secrets. The workflows of these agents therefore do not take Bcode from a cache while `check` is set, but
-build it each time; name a release in `bcode` to spare that. Your own workflows are not protected. If you
-remove `check`, delete the repository's caches too.
+job has no secrets and no access to the repository's caches, and what it does to the run's files is
+noticed before anything is posted.
 
 ## Security problems that stay unfixed
 

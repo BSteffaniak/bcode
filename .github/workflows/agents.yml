@@ -135,6 +135,8 @@ jobs:
     if: needs.plan.outputs.any == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 340
+    # Nor what other workflows take from a cache and run.
+    cache-mode: none
     strategy:
       fail-fast: false
       matrix:
@@ -199,6 +201,8 @@ jobs:
     needs: [bcode, plan, work]
     if: ${{ !cancelled() && needs.plan.outputs.any == 'true' && needs.plan.outputs.verify == 'true' }}
     runs-on: ubuntu-24.04
+    # As for `work`.
+    cache-mode: none
     outputs:
       verified: ${{ steps.verify.outputs.verified }}
     steps:

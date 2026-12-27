@@ -97,6 +97,8 @@ jobs:
     needs: agent
     if: needs.agent.outputs.check == 'true'
     runs-on: ubuntu-24.04
+    # Nor may it write what other workflows take from a cache and run.
+    cache-mode: none
     permissions:
       contents: read
     outputs:
