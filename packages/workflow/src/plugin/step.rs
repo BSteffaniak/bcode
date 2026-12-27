@@ -43,7 +43,7 @@ const EFFECT_NAME: &str = "plugin_step";
 /// failure that the retry policy applies to whatever the effect class. Only a service error
 /// with [`INVALID_CONFIG_CODE`] is terminal.
 ///
-/// The run's working directory travels with every call. A call in flight when an abort
+/// The run's working directory travels with every `run` call. A call in flight when an abort
 /// reaching the task is requested is left behind at once, and the abort handler sends
 /// `abort` so the plugin stops the task's work.
 #[derive(Debug, Clone)]

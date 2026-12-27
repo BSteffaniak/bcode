@@ -231,8 +231,9 @@ pub async fn spawn_tasks(
 /// Admit `submission` as a child run of the live `parent` task of `run`.
 ///
 /// The child inherits the parent run's pinned policy (its own definition's retry default
-/// aside), working directory and call tree; its depth is one more than the parent run's and
-/// must stay within `max_depth`, and the tree's descendant count within `max_descendants`.
+/// aside), call tree and, unless the submission names one, working directory; its depth is one
+/// more than the parent run's and must stay within `max_depth`, and the tree's descendant count
+/// within `max_descendants`.
 pub async fn submit_child(
     core: &Core,
     run: &RunId,
