@@ -289,6 +289,7 @@ prompt = "Bring CHANGELOG.md of {package} in {path} up to date with the code."
 change what the code does. `only_tests = true` accepts changes below a package's `tests` directory, and
 in other Rust files to what has `#[cfg(test)]`, with the files of modules that are declared so.
 `confidential = true` treats what stays unfixed as described above.
+`edits = ["**"]` together with `root = true` also allows changes to `.github`.
 
 When an agent changed something, a second one looks through its changes, corrects what is wrong in them
 and undoes what the prompt gives no reason for. It sees them with fresh eyes, since the first one tends

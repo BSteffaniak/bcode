@@ -553,6 +553,15 @@ fn a_result_cannot_change_what_it_may_not() {
     ] {
         assert!(commit(file, mode).is_err(), "{file} {mode}");
     }
+    // With this, Git does not list the submodule by itself.
+    let modules = "[submodule \"m\"]\n\tpath = m\n\turl = ./m\n\tignore = all\n";
+    std::fs::write(world.root.join(".gitmodules"), modules).expect("file");
+    let submodule = format!(
+        "diff --git a/m b/m\nnew file mode 160000\n--- /dev/null\n+++ b/m\n@@ -0,0 +1 @@\n+Subproject \
+         commit {main}"
+    );
+    let refused = super::commit(&world.root, &rules(), main.trim(), &submodule, "m");
+    assert_eq!(refused, Err("m may not be changed like this.".to_owned()));
 }
 
 #[test]

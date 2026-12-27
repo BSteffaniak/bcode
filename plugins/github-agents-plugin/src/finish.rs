@@ -1,7 +1,7 @@
 //! Turning reports into commits and a pull request.
 use crate::{
     check::{Failure, new_failures, shell},
-    git::{git, output, run},
+    git::{check_changes, git, output, run, run_with},
     job::{Job, Part},
     plan::{BASE, JOB, LEFT},
     work::{Report, State},
@@ -35,8 +35,17 @@ pub fn reports(directory: &Path) -> Result<Vec<Report>, String> {
     Ok(found)
 }
 
-/// Adds the parts that no report tells of, because their runner ended early.
+/// Adds the parts that no report tells of, because their runner ended early. Changes to a part that was
+/// not planned are refused: a report comes from where code of an agent ran, and the part that it names
+/// decides which files may change.
 pub fn add_missing(reports: &mut Vec<Report>, planned: &[Vec<Part>]) {
+    for report in reports.iter_mut() {
+        let is_planned = planned.iter().flatten().any(|part| *part == report.part);
+        if report.state == State::Changed && !is_planned {
+            report.state = State::Failed;
+            "This part was not planned.".clone_into(&mut report.note);
+        }
+    }
     for part in planned.iter().flatten() {
         if !reports.iter().any(|report| report.part == *part) {
             reports.push(Report {
@@ -54,10 +63,41 @@ pub fn add_missing(reports: &mut Vec<Report>, planned: &[Vec<Part>]) {
     }
 }
 
-/// Commits each part's changes and returns their number. A part whose changes do not apply becomes
-/// a failed one. The commits tell the next run what this one covered, unless a user `picked` its
-/// parts. The pull request needs the same words, which are returned too, because it may be all
-/// that is left of the commits once it is merged.
+/// Refuses changes of a report that the job does not allow for its part. It looks at them in an index of
+/// its own on top of this tree, so that no file is written before.
+fn check_patch(root: &Path, job: &Job, report: &Report, tree: &str) -> Result<(), String> {
+    let editable = job.editable()?;
+    let place = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let index = place.path().join("index").display().to_string();
+    let git = |arguments: &[&str], input: Option<&str>| {
+        run_with(root, "git", arguments, input, &[("GIT_INDEX_FILE", &index)])
+    };
+    git(&["read-tree", tree], None)?;
+    git(&["apply", "--cached", "-"], Some(&report.patch))?;
+    let changed = git(
+        &[
+            "diff",
+            "--cached",
+            "--raw",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+            tree,
+        ],
+        None,
+    )?;
+    check_changes(&changed, |file| {
+        report
+            .part
+            .within(file)
+            .is_some_and(|file| editable.is_match(file))
+    })
+}
+
+/// Commits each part's changes and returns their number. A part whose changes do not apply, or are none
+/// that the job allows, becomes a failed one. The commits tell the next run what this one covered,
+/// unless a user `picked` its parts. The pull request needs the same words, which are returned too,
+/// because it may be all that is left of the commits once it is merged.
 pub fn commit(
     root: &Path,
     name: &str,
@@ -68,12 +108,18 @@ pub fn commit(
     let base = git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
     // Every commit names the parts that are left, so first see which changes apply.
     let mut changed = Vec::new();
+    let mut tree = git(root, &["write-tree"])?.trim().to_owned();
     for (index, report) in reports.iter_mut().enumerate() {
         if report.state != State::Changed {
             continue;
         }
-        match run(root, "git", &["apply", "--index", "-"], Some(&report.patch)) {
-            Ok(_) => changed.push((index, git(root, &["write-tree"])?)),
+        let applied = check_patch(root, job, report, &tree)
+            .and_then(|()| run(root, "git", &["apply", "--index", "-"], Some(&report.patch)));
+        match applied {
+            Ok(_) => {
+                git(root, &["write-tree"])?.trim().clone_into(&mut tree);
+                changed.push((index, tree.clone()));
+            }
             Err(error) => {
                 report.state = State::Failed;
                 report.note = error;
@@ -96,7 +142,7 @@ pub fn commit(
     for (index, tree) in changed {
         let report = &reports[index];
         // The working tree has all changes already.
-        git(root, &["read-tree", tree.trim()])?;
+        git(root, &["read-tree", &tree])?;
         let message = format!(
             "{}\n\n{}\n\n{record}",
             report.part.fill(&job.commit),

@@ -124,6 +124,15 @@ impl Part {
         }
     }
 
+    /// This file's path below the part's directory, if it is there.
+    pub fn within<'file>(&self, file: &'file str) -> Option<&'file str> {
+        if self.path == "." {
+            return Some(file);
+        }
+        file.strip_prefix(&self.path)
+            .and_then(|file| file.strip_prefix('/'))
+    }
+
     /// The text with this part's name and directory put in.
     pub fn fill(&self, text: &str) -> String {
         text.replace("{package}", &self.name)

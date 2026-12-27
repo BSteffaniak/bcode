@@ -17,7 +17,7 @@ use std::{
 };
 
 /// What came of one part.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Report {
     /// The part.
     pub part: Part,
@@ -393,14 +393,11 @@ impl Work<'_> {
         )?;
         for entry in status.split('\0').filter(|entry| entry.len() > 3) {
             let (kind, file) = entry.split_at(3);
-            let within = if part.path == "." {
-                Some(file)
-            } else {
-                file.strip_prefix(&part.path)
-                    .and_then(|file| file.strip_prefix('/'))
-            };
             let new = kind.starts_with("??");
-            if !within.is_some_and(|file| editable.is_match(file)) {
+            if !part
+                .within(file)
+                .is_some_and(|file| editable.is_match(file))
+            {
                 println!(
                     "{}: {file} is not for this job and stays as it was",
                     part.name

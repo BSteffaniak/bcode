@@ -63,3 +63,16 @@ pub fn run_with(
         String::from_utf8_lossy(&output.stderr).trim()
     ))
 }
+
+/// Refuses changes, as `git diff --raw --no-renames -z` lists them, to a file that may not change, and
+/// those that make a link or a submodule.
+pub fn check_changes(raw: &str, may_change: impl Fn(&str) -> bool) -> Result<(), String> {
+    let mut fields = raw.split('\0').filter(|field| !field.is_empty());
+    while let (Some(modes), Some(file)) = (fields.next(), fields.next()) {
+        let mode = modes.split(' ').nth(1).unwrap_or_default();
+        if !["100644", "100755", "000000"].contains(&mode) || !may_change(file) {
+            return Err(format!("{file} may not be changed like this."));
+        }
+    }
+    Ok(())
+}

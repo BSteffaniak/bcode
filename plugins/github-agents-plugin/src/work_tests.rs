@@ -180,6 +180,68 @@ fn changes_that_do_not_apply_are_left_for_the_next_run() {
 }
 
 #[test]
+fn a_report_cannot_change_what_the_job_does_not_allow() {
+    let fake = fake();
+    let root = fake.root.path();
+    let good = work(&fake, &["good"], 1).remove(0);
+    let new = |file: &str, mode: &str| {
+        format!(
+            "diff --git a/{file} b/{file}\nnew file mode {mode}\n--- /dev/null\n+++ b/{file}\n@@ -0,0 +1 \
+             @@\n+x\n\\ No newline at end of file\n"
+        )
+    };
+    // With this, Git does not list the submodule by itself.
+    let modules = "[submodule \"m\"]\n\tpath = good/src/m\n\turl = ./m\n\tignore = all\n";
+    std::fs::write(root.join(".gitmodules"), modules).expect("file");
+    let name = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+    git(root, &["add", ".gitmodules"]).expect("add");
+    git(root, &[&name[..], &["commit", "-qm", "m"]].concat()).expect("commit");
+    let begin = git(root, &["rev-parse", "HEAD"]).expect("commit");
+    let submodule = format!(
+        "diff --git a/good/src/m b/good/src/m\nnew file mode 160000\n--- /dev/null\n+++ b/good/src/m\n@@ \
+         -0,0 +1 @@\n+Subproject commit {begin}"
+    );
+    for patch in [
+        submodule,
+        new("good/Cargo.toml", "100644"),
+        new("same/src/x.rs", "100644"),
+        new("goods/src/x.rs", "100644"),
+        new(".github/workflows/x.yml", "100644"),
+        new("good/src/link", "120000"),
+        new("good/src/../../x", "100644"),
+        // One file that may change does not cover for another one.
+        good.patch.clone() + &new("x", "100644"),
+    ] {
+        let mut reports = [good.clone()];
+        reports[0].patch.clone_from(&patch);
+        let (commits, _) =
+            finish::commit(root, "docs", &job(), &mut reports, false).expect("commits");
+        assert_eq!((commits, reports[0].state), (0, State::Failed), "{patch}");
+        let own = git(root, &["status", "--porcelain"]).expect("status");
+        assert_eq!(own, "", "no file is written");
+        assert_eq!(git(root, &["rev-parse", "HEAD"]).expect("commit"), begin);
+    }
+    let allowed = new("good/src/x.rs", "100755");
+    let mut reports = [good.clone(), good];
+    reports[0].patch = new("x", "100644");
+    reports[1].patch = allowed;
+    let (commits, _) = finish::commit(root, "docs", &job(), &mut reports, false).expect("commits");
+    assert_eq!(commits, 1, "the others are not held up");
+}
+
+#[test]
+fn a_report_cannot_name_another_part_than_was_planned() {
+    let fake = fake();
+    let mut reports = work(&fake, &["good"], 1);
+    let planned = [vec![reports[0].part.clone()]];
+    reports.push(reports[0].clone());
+    reports[1].part.path = ".".to_owned();
+    finish::add_missing(&mut reports, &planned);
+    let states: Vec<_> = reports.iter().map(|report| report.state).collect();
+    assert_eq!(states, [State::Changed, State::Failed]);
+}
+
+#[test]
 fn a_limit_leaves_the_rest_for_later() {
     let fake = fake();
     let reports = work(&fake, &["limit", "good"], 1);

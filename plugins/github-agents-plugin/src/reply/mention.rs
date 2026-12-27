@@ -9,7 +9,7 @@ use super::{
 use crate::{
     agent::Agents,
     check::Checks,
-    git::{git, run_with},
+    git::{check_changes, git, run_with},
     job,
     work::{has_secret, review_request},
 };
@@ -1087,16 +1087,18 @@ fn commit(
     // The result comes from where an agent was, so what it may change is checked here again.
     let edits = job::globs(&rules.edits)?;
     let changed = git(
-        &["diff", "--cached", "--raw", "--no-renames", "-z", parent],
+        &[
+            "diff",
+            "--cached",
+            "--raw",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+            parent,
+        ],
         None,
     )?;
-    let mut fields = changed.split('\0').filter(|field| !field.is_empty());
-    while let (Some(modes), Some(file)) = (fields.next(), fields.next()) {
-        let mode = modes.split(' ').nth(1).unwrap_or_default();
-        if !["100644", "100755", "000000"].contains(&mode) || !may_change(&edits, file) {
-            return Err(format!("{file} may not be changed like this."));
-        }
-    }
+    check_changes(&changed, |file| may_change(&edits, file))?;
     let tree = git(&["write-tree"], None)?;
     let commit = git(&["commit-tree", tree.trim(), "-p", parent], Some(message))?;
     Ok(commit.trim().to_owned())
