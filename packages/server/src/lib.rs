@@ -20702,6 +20702,7 @@ struct ProviderRetryPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProviderRetryPolicyKind {
     Overload,
+    RateLimit,
     NoProgressTimeout,
     Transient,
     Custom,
@@ -20756,6 +20757,23 @@ fn matching_provider_retry_policy(
         .map(ProviderRetryPolicy::from_rule)
     {
         return Some(policy);
+    }
+    if error.retryable && error.category == bcode_model::ProviderErrorCategory::RateLimit {
+        return retry_config
+            .rate_limit_enabled
+            .then(|| ProviderRetryPolicy {
+                id: "builtin.rate_limit".to_string(),
+                display_name: "rate or usage limit".to_string(),
+                max_retries: (!retry_config
+                    .rate_limit_retry_forever
+                    .unwrap_or_else(|| retry_config.max_rate_limit_retries.is_none()))
+                .then_some(retry_config.max_rate_limit_retries)
+                .flatten(),
+                initial_delay_ms: retry_config.rate_limit_initial_delay_ms,
+                max_delay_ms: retry_config.rate_limit_max_delay_ms,
+                use_provider_retry_hint: true,
+                kind: ProviderRetryPolicyKind::RateLimit,
+            });
     }
     // The specialized watchdog opt-out must not fall through to generic timeout recovery.
     (!is_model_no_progress_timeout(error) && is_transient_provider_error(error)).then(|| {
@@ -21086,18 +21104,42 @@ async fn retry_after_provider_error(
     )
     .await;
 
-    wait_for_provider_retry(state, session_id, delay, cancel_state, command_context).await
+    let reason = match policy.kind {
+        ProviderRetryPolicyKind::Overload => "provider overloaded",
+        ProviderRetryPolicyKind::RateLimit => "rate or usage limit reached",
+        ProviderRetryPolicyKind::NoProgressTimeout => "provider made no progress",
+        ProviderRetryPolicyKind::Transient => "provider error",
+        ProviderRetryPolicyKind::Custom => policy.display_name.as_str(),
+    };
+    wait_for_provider_retry(
+        state,
+        session_id,
+        (turn_id, reason),
+        delay,
+        cancel_state,
+        command_context,
+    )
+    .await
 }
+
+/// How often clients are told again what a turn waits for, so that one attached meanwhile shows it.
+const RETRY_WAIT_ANNOUNCEMENT: Duration = Duration::from_secs(10);
 
 async fn wait_for_provider_retry(
     state: &ServerState,
     session_id: SessionId,
+    (turn_id, reason): (&str, &str),
     delay: Duration,
     cancel_state: &TurnCancelState,
     command_context: &mut RuntimeCommandContext<'_>,
 ) -> ModelTurnRetry {
+    let retry_at_unix = current_unix_millis()
+        .saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX))
+        .div_ceil(1_000);
     let delay = tokio::time::sleep(delay);
     tokio::pin!(delay);
+    let mut announcements = tokio::time::interval(RETRY_WAIT_ANNOUNCEMENT);
+    announcements.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             biased;
@@ -21117,6 +21159,16 @@ async fn wait_for_provider_retry(
                 }
             }
             () = &mut delay => return ModelTurnRetry::Continue,
+            _ = announcements.tick() => publish_provider_stream_progress_live(
+                state,
+                session_id,
+                turn_id,
+                ProviderStreamEvent::RetryScheduled {
+                    message: reason.to_owned(),
+                    retry_at_unix,
+                },
+            )
+            .await,
         }
     }
 }
@@ -21129,6 +21181,9 @@ fn provider_retry_message(
 ) -> String {
     let reason = match policy.kind {
         ProviderRetryPolicyKind::Overload => Some("Model provider is overloaded."),
+        ProviderRetryPolicyKind::RateLimit => {
+            Some("The rate or usage limit of the model provider is reached.")
+        }
         ProviderRetryPolicyKind::NoProgressTimeout => {
             Some("Model provider made no progress before timeout.")
         }
@@ -21216,22 +21271,20 @@ fn provider_retry_delay(
     let multiplier = 1_u64.checked_shl(exponent).unwrap_or(u64::MAX);
     let attempt_delay = Duration::from_millis(policy.initial_delay_ms.saturating_mul(multiplier))
         .min(Duration::from_millis(policy.max_delay_ms));
-    // Provider hints must not skip the configured exponential ramp-up.
-    if policy.use_provider_retry_hint
-        && let Some(retry) = error.retry.as_ref()
-    {
-        if let Some(retry_after_ms) = retry.retry_after_ms {
-            return Duration::from_millis(retry_after_ms).min(attempt_delay);
-        }
-        if let Some(retry_at_unix) = retry.retry_at_unix {
-            let now = unix_timestamp();
-            if retry_at_unix > now {
-                return Duration::from_secs(retry_at_unix.saturating_sub(now)).min(attempt_delay);
-            }
-        }
-    }
-
-    attempt_delay
+    // Asking earlier than the provider says only fails again, so its hint is the least time to
+    // wait. Hints that turn out too short still grow with each attempt.
+    let hint = error
+        .retry
+        .as_ref()
+        .filter(|_| policy.use_provider_retry_hint)
+        .and_then(|retry| {
+            retry.retry_after_ms.map(Duration::from_millis).or_else(|| {
+                let at = retry.retry_at_unix?;
+                Some(Duration::from_secs(at.saturating_sub(unix_timestamp())))
+            })
+        })
+        .unwrap_or_default();
+    attempt_delay.max(hint)
 }
 
 #[cfg(test)]
@@ -51147,7 +51200,7 @@ library = "test"
     }
 
     #[test]
-    fn overload_retry_delay_caps_provider_hints_at_each_attempt() {
+    fn a_provider_hint_is_the_least_time_to_wait() {
         let error = bcode_model::ProviderError {
             code: "server_is_overloaded".to_string(),
             category: bcode_model::ProviderErrorCategory::Overloaded,
@@ -51171,26 +51224,33 @@ library = "test"
             ..bcode_config::ModelRetryConfig::default()
         };
 
-        for retry in [
-            bcode_model::ProviderRetryHint {
-                retry_after_ms: Some(600_000),
-                retry_at_unix: None,
-                source: Some("header".to_string()),
-            },
-            bcode_model::ProviderRetryHint {
-                retry_after_ms: None,
-                retry_at_unix: Some(unix_timestamp().saturating_add(3_600)),
-                source: Some("header".to_string()),
-            },
-        ] {
-            let mut error = error.clone();
-            error.retry = Some(Box::new(retry));
-            for (attempt, seconds) in [(1, 1), (2, 2), (3, 4), (4, 8), (5, 10), (u64::MAX, 10)] {
-                assert_eq!(
-                    overload_retry_delay(&config, &error, attempt),
-                    Duration::from_secs(seconds)
-                );
-            }
+        // Longer than the configured delays: it counts, however often it was tried.
+        for attempt in [1, 5, u64::MAX] {
+            assert_eq!(
+                overload_retry_delay(&config, &error, attempt),
+                Duration::from_mins(1)
+            );
+        }
+        let mut dated = error.clone();
+        dated.retry = Some(Box::new(bcode_model::ProviderRetryHint {
+            retry_after_ms: None,
+            retry_at_unix: Some(unix_timestamp().saturating_add(3 * 86_400)),
+            source: Some("header".to_string()),
+        }));
+        let delay = overload_retry_delay(&config, &dated, 1);
+        assert!(delay > Duration::from_secs(3 * 86_400 - 10), "{delay:?}");
+        // Shorter than the configured delays: the delays still grow.
+        let mut short = error;
+        short.retry = Some(Box::new(bcode_model::ProviderRetryHint {
+            retry_after_ms: Some(2_000),
+            retry_at_unix: None,
+            source: Some("header".to_string()),
+        }));
+        for (attempt, seconds) in [(1, 2), (2, 2), (3, 4), (u64::MAX, 10)] {
+            assert_eq!(
+                overload_retry_delay(&config, &short, attempt),
+                Duration::from_secs(seconds)
+            );
         }
     }
 

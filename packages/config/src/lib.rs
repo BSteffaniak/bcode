@@ -4971,9 +4971,24 @@ pub struct ModelRetryConfig {
     /// Initial overload retry delay in milliseconds.
     #[serde(default = "default_overload_initial_delay_ms")]
     pub overload_initial_delay_ms: u64,
-    /// Maximum overload retry delay in milliseconds.
+    /// Longest delay to which overload retries grow, in milliseconds. When the provider names a later time, that one counts.
     #[serde(default = "default_overload_max_delay_ms")]
     pub overload_max_delay_ms: u64,
+    /// Wait for the end of a provider's rate or usage limit and go on by itself.
+    #[serde(default = "default_rate_limit_retry_enabled")]
+    pub rate_limit_enabled: bool,
+    /// Wait until the provider has usage again, however long that takes. Defaults to true when no finite limit is set.
+    #[serde(default)]
+    pub rate_limit_retry_forever: Option<bool>,
+    /// Maximum automatic retry attempts at a rate or usage limit when indefinite retry is disabled.
+    #[serde(default)]
+    pub max_rate_limit_retries: Option<u64>,
+    /// Initial retry delay at a rate or usage limit in milliseconds.
+    #[serde(default = "default_rate_limit_initial_delay_ms")]
+    pub rate_limit_initial_delay_ms: u64,
+    /// Longest delay to which retries at a rate or usage limit grow, in milliseconds. When the provider names a later time, that one counts.
+    #[serde(default = "default_rate_limit_max_delay_ms")]
+    pub rate_limit_max_delay_ms: u64,
     /// Enable built-in model no-progress timeout retries.
     #[serde(default = "default_no_progress_timeout_retry_enabled")]
     pub no_progress_timeout_enabled: bool,
@@ -5035,10 +5050,10 @@ pub struct ModelRetryRuleConfig {
     /// Initial retry delay in milliseconds.
     #[serde(default)]
     pub initial_delay_ms: Option<u64>,
-    /// Maximum retry delay in milliseconds.
+    /// Longest delay to which retries grow, in milliseconds. A provider retry hint can be longer.
     #[serde(default)]
     pub max_delay_ms: Option<u64>,
-    /// Use provider retry hints when present.
+    /// Retry no earlier than the provider says, when it does.
     #[serde(default)]
     pub use_provider_retry_hint: Option<bool>,
     /// Error match conditions.
@@ -5126,6 +5141,11 @@ impl Default for ModelRetryConfig {
             max_overload_retries: None,
             overload_initial_delay_ms: default_overload_initial_delay_ms(),
             overload_max_delay_ms: default_overload_max_delay_ms(),
+            rate_limit_enabled: default_rate_limit_retry_enabled(),
+            rate_limit_retry_forever: None,
+            max_rate_limit_retries: None,
+            rate_limit_initial_delay_ms: default_rate_limit_initial_delay_ms(),
+            rate_limit_max_delay_ms: default_rate_limit_max_delay_ms(),
             no_progress_timeout_enabled: default_no_progress_timeout_retry_enabled(),
             no_progress_timeout_retry_forever: None,
             max_no_progress_timeout_retries: None,
@@ -5150,6 +5170,18 @@ const fn default_overload_initial_delay_ms() -> u64 {
 }
 
 const fn default_overload_max_delay_ms() -> u64 {
+    600_000
+}
+
+const fn default_rate_limit_retry_enabled() -> bool {
+    true
+}
+
+const fn default_rate_limit_initial_delay_ms() -> u64 {
+    2_000
+}
+
+const fn default_rate_limit_max_delay_ms() -> u64 {
     600_000
 }
 
@@ -10641,6 +10673,10 @@ enabled = false
                 ("overload_retry_forever", "—"),
                 ("max_overload_retries", "—"),
                 ("overload_max_delay_ms", "600000"),
+                ("rate_limit_enabled", "true"),
+                ("rate_limit_retry_forever", "—"),
+                ("max_rate_limit_retries", "—"),
+                ("rate_limit_max_delay_ms", "600000"),
                 ("no_progress_timeout_retry_forever", "—"),
                 ("max_no_progress_timeout_retries", "—"),
                 ("no_progress_timeout_max_delay_ms", "600000"),

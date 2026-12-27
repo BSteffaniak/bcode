@@ -21,6 +21,10 @@ are terminal. Once any model-visible text, reasoning, or tool-call output has be
 provider failure becomes `RuntimeError::ProviderAfterOutput` and cannot be retried or routed. This
 prevents duplicated visible stream effects.
 
+This is the policy of the SDK. In conversations of the daemon the hint is not capped: it is the least
+time to wait, and [rate and usage limits](rate-limit-handling.md#what-happens-at-a-limit) are waited
+for by default.
+
 ## Fallback policy
 
 `FallbackPolicy` changes provider/model only for transport failures or typed categories where another

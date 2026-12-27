@@ -379,6 +379,8 @@ mod tests {
         assert_row_default(&doc, "enabled", "true");
         assert_row_default(&doc, "retry.overload_retry_forever", "—");
         assert_row_default(&doc, "retry.max_overload_retries", "—");
+        assert_row_default(&doc, "retry.rate_limit_enabled", "true");
+        assert_row_default(&doc, "retry.rate_limit_retry_forever", "—");
         assert_row_default(&doc, "retry.no_progress_timeout_enabled", "true");
         assert_row_default(&doc, "retry.no_progress_timeout_retry_forever", "—");
         assert_row_default(&doc, "retry.max_no_progress_timeout_retries", "—");
