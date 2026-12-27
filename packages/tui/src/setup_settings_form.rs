@@ -19,6 +19,8 @@ pub enum SettingsFormOutcome {
     Continue,
     /// Close the form without leaving setup.
     Close,
+    /// Close the form and choose from all models instead of the configured profiles.
+    AnotherModel,
 }
 
 /// Non-secret fields and the exact pending edit awaiting explicit confirmation.
@@ -29,6 +31,8 @@ pub struct SetupSettingsForm {
     status: String,
     pending: Option<bcode_config::edit::ConfigEdit>,
     model_profiles: Option<Vec<(String, bcode_config::ResolvedModelSelection)>>,
+    /// Whether the choice of a model that no profile names comes before the profiles.
+    another_model: bool,
     selected_profile: usize,
     create_context: bool,
     discovered_models: Option<(Option<String>, String, String, Vec<String>)>,
@@ -51,6 +55,7 @@ impl SetupSettingsForm {
             status: "Next field changes fields. Confirm reviews. Empty value removes the override. Cancel returns to setup.".to_owned(),
             pending: None,
             model_profiles: None,
+            another_model: false,
             selected_profile: 0,
             create_context: false,
             contexts: None,
@@ -135,6 +140,8 @@ impl SetupSettingsForm {
     }
 
     /// Select a configured profile while retaining an explicit, reviewed edit destination.
+    ///
+    /// While the configuration selects none of them, another model can be chosen too.
     pub fn models(path: &std::path::Path, config: &bcode_config::BcodeConfig) -> Self {
         let key = config.active_context.as_ref().map_or_else(
             || "model/profile".to_owned(),
@@ -142,6 +149,7 @@ impl SetupSettingsForm {
         );
         let mut form = Self::new(path, &key);
         form.focused = 0;
+        form.another_model = config.resolved_model_selection().model_profile.is_none();
         form.model_profiles = Some(
             config
                 .model
@@ -156,6 +164,10 @@ impl SetupSettingsForm {
         );
         form.refresh_profile();
         form
+    }
+
+    const fn chooses_another_model(&self) -> bool {
+        self.another_model && self.selected_profile == 0
     }
 
     fn refresh_profile(&mut self) {
@@ -202,7 +214,14 @@ impl SetupSettingsForm {
         let Some(profiles) = &self.model_profiles else {
             return;
         };
-        let Some((name, selection)) = profiles.get(self.selected_profile) else {
+        if self.chooses_another_model() {
+            self.inputs[2] = TextInputState::new(TextEditBuffer::from_text("Another model"));
+            "Confirm shows all models. Navigation goes to the configured profiles."
+                .clone_into(&mut self.status);
+            return;
+        }
+        let index = self.selected_profile - usize::from(self.another_model);
+        let Some((name, selection)) = profiles.get(index) else {
             "No configured model profiles. Cancel returns to setup; use Settings to configure a model.".clone_into(&mut self.status);
             return;
         };
@@ -283,7 +302,10 @@ impl SetupSettingsForm {
                         .as_ref()
                         .map(|(_, accounts)| accounts.len())
                 })
-                .or_else(|| self.model_profiles.as_ref().map(Vec::len))
+                .or_else(|| {
+                    let profiles = self.model_profiles.as_ref()?;
+                    Some(profiles.len() + usize::from(self.another_model))
+                })
                 .or_else(|| {
                     self.discovered_models
                         .as_ref()
@@ -306,6 +328,9 @@ impl SetupSettingsForm {
                     return SettingsFormOutcome::Close;
                 }
                 "Review cancelled; no changes saved.".clone_into(&mut self.status);
+            }
+            Event::Key(key) if key.key == KeyCode::Enter && self.chooses_another_model() => {
+                return SettingsFormOutcome::AnotherModel;
             }
             Event::Key(key) if key.key == KeyCode::Enter => self.submit(),
             Event::Key(key) if key.key == KeyCode::Tab && self.pending.is_none() => {
@@ -360,7 +385,10 @@ impl SetupSettingsForm {
             return;
         }
         if let Some(profiles) = &self.model_profiles {
-            let Some((_, selection)) = profiles.get(self.selected_profile) else {
+            let index = self
+                .selected_profile
+                .checked_sub(usize::from(self.another_model));
+            let Some((_, selection)) = index.and_then(|index| profiles.get(index)) else {
                 self.refresh_profile();
                 return;
             };
@@ -740,6 +768,7 @@ auth_profile = "local-account"
         )
         .unwrap();
         let mut form = SetupSettingsForm::models(&path, &config);
+        form.handle_event(&Event::Key(bmux_keyboard::KeyStroke::simple(KeyCode::Down)));
         assert!(form.status.contains("local-account"));
         form.submit();
         assert!(form.pending.is_some());
@@ -748,6 +777,25 @@ auth_profile = "local-account"
         let saved: bcode_config::BcodeConfig =
             toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(saved.model.profile.as_deref(), Some("custom account"));
+    }
+
+    #[test]
+    fn another_model_is_offered_until_a_profile_is_selected() {
+        let profile = "[model.profiles.work]\nprovider_plugin_id = 'example'\nmodel_id = 'a'\n";
+        for (selected, offered) in [("", true), ("[model]\nprofile = 'work'\n", false)] {
+            let config = toml::from_str(&format!("{selected}{profile}")).unwrap();
+            let mut form =
+                SetupSettingsForm::models(std::path::Path::new("/missing/bcode.toml"), &config);
+            assert_eq!(form.inputs[2].buffer().text() == "Another model", offered);
+            let outcome = form.handle_event(&Event::Key(bmux_keyboard::KeyStroke::simple(
+                KeyCode::Enter,
+            )));
+            assert_eq!(
+                matches!(outcome, SettingsFormOutcome::AnotherModel),
+                offered
+            );
+            assert_eq!(form.pending.is_none(), offered);
+        }
     }
 
     #[test]
@@ -772,6 +820,7 @@ route = { kind = "managed_harness", plugin_id = "example.tool", instance_id = "e
         };
         assert!(load().execution.default_selection.is_some());
         let mut form = SetupSettingsForm::models(&path, &load());
+        form.handle_event(&Event::Key(bmux_keyboard::KeyStroke::simple(KeyCode::Down)));
         form.submit();
         assert!(load().execution.default_selection.is_some());
         form.submit();
@@ -798,6 +847,7 @@ route = { kind = "managed_harness", plugin_id = "example.tool", instance_id = "e
             },
         );
         let mut form = SetupSettingsForm::models(&path, &config);
+        form.handle_event(&Event::Key(bmux_keyboard::KeyStroke::simple(KeyCode::Down)));
         form.submit();
         assert!(form.pending.is_some());
         form.submit();

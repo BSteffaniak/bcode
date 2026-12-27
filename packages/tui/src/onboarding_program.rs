@@ -227,14 +227,24 @@ impl OnboardingProgram {
             && !matches!(terminal_event, Event::Resize(_))
             && let Some(form) = &mut self.settings_form
         {
-            if matches!(
-                form.handle_event_with_keymap(terminal_event, &self.keymap),
-                super::setup_settings_form::SettingsFormOutcome::Close
-            ) {
-                self.settings_form = None;
-                self.refresh_values();
+            use super::setup_settings_form::SettingsFormOutcome;
+            let mut lifecycle = Lifecycle::Continue;
+            match form.handle_event_with_keymap(terminal_event, &self.keymap) {
+                SettingsFormOutcome::Continue => {}
+                SettingsFormOutcome::Close => {
+                    self.settings_form = None;
+                    self.refresh_values();
+                }
+                SettingsFormOutcome::AnotherModel => {
+                    self.settings_form = None;
+                    match self.run_step(SetupSectionId::Models) {
+                        Ok(next) => lifecycle = next,
+                        Err(error) => self.shell.set_status_message(failure_reason(&error)),
+                    }
+                }
             }
             return Some(Update {
+                lifecycle,
                 invalidation: Invalidation::Redraw,
                 ..Update::none()
             });
@@ -257,8 +267,8 @@ impl OnboardingProgram {
         }
     }
 
-    /// Offer the model profiles of the configuration, which win over any other choice, or
-    /// else every model.
+    /// Offer the model profiles of the configuration, or else every model. The form leads to every
+    /// model too, unless a profile is selected already, which wins over any other choice.
     fn choose_model(&mut self) -> Result<Lifecycle, TuiError> {
         if let Ok(config) = bcode_config::load_config()
             && !config.model.profiles.is_empty()
@@ -786,6 +796,27 @@ mod tests {
             Lifecycle::Exit
         );
         assert_eq!(program.into_exit(), SetupExit::Close);
+    }
+
+    #[test]
+    fn another_model_leads_from_the_profiles_to_all_models() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut program = program(temp.path());
+        let config = toml::from_str(
+            "[model.profiles.work]\nprovider_plugin_id = 'example'\nmodel_id = 'a'\n",
+        )
+        .unwrap();
+        program.settings_form = Some(crate::setup_settings_form::SetupSettingsForm::models(
+            &temp.path().join("bcode.toml"),
+            &config,
+        ));
+        let update = program
+            .update(RuntimeEvent::Terminal(Event::Key(
+                bmux_keyboard::KeyStroke::simple(KeyCode::Enter),
+            )))
+            .unwrap();
+        assert_eq!(update.lifecycle, Lifecycle::Exit);
+        assert_eq!(program.into_exit(), SetupExit::Step(SetupSectionId::Models));
     }
 
     #[test]
