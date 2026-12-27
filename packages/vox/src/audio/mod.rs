@@ -138,6 +138,19 @@ fn frame_limit(rate: u32, seconds: u32) -> Result<usize> {
         .min(MAX_FRAMES))
 }
 
+/// How many frames of a microphone at `rate` become one sample, and how many samples `seconds` have
+/// then. A long capture at a high rate would otherwise exceed the memory limit before its end.
+#[cfg(any(feature = "native-audio", test))]
+fn capture_limit(rate: u32, seconds: u32) -> Result<(u32, usize)> {
+    frame_limit(rate, seconds)?;
+    let fits = |step| u64::from(rate / step) * u64::from(seconds) <= MAX_FRAMES as u64;
+    // The rate must stay a whole number, and not get below what recognition takes.
+    let step = (1..=rate / TARGET_RATE)
+        .find(|step| rate.is_multiple_of(*step) && fits(*step))
+        .unwrap_or(1);
+    Ok((step, frame_limit(rate / step, seconds)?))
+}
+
 fn decode_frames(
     samples: impl Iterator<Item = std::result::Result<f64, hound::Error>>,
     channels: usize,

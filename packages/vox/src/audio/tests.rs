@@ -122,6 +122,29 @@ fn resource_limits_are_checked_without_large_allocations() {
 }
 
 #[test]
+fn a_capture_has_room_for_its_whole_duration() {
+    for (rate, step) in [
+        (8_000_u32, 1_u32),
+        (16_000, 1),
+        (44_100, 1),
+        (48_000, 1),
+        (88_200, 2),
+        (96_000, 2),
+        (176_400, 4),
+        (192_000, 4),
+    ] {
+        let (chosen, samples) = capture_limit(rate, MAX_SECONDS).unwrap();
+        assert_eq!(chosen, step, "{rate}");
+        assert_eq!(samples, (rate / step * MAX_SECONDS) as usize, "{rate}");
+        assert!(samples <= MAX_FRAMES, "{rate}");
+    }
+    // Short enough to be kept as it is.
+    assert_eq!(capture_limit(96_000, 120).unwrap(), (1, 96_000 * 120));
+    assert!(capture_limit(0, 1).is_err());
+    assert!(capture_limit(TARGET_RATE, MAX_SECONDS + 1).is_err());
+}
+
+#[test]
 fn arbitrary_common_rates_have_exact_duration_including_short_and_tail_audio() {
     for rate in [8_000_u32, 11_025, 22_050, 44_100, 48_000, 96_000] {
         for length in [1_usize, 37, 4_097] {

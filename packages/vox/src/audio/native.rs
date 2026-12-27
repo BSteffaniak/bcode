@@ -1,5 +1,5 @@
 //! CPAL boundary. The factory is Send; its stream stays on its owning worker.
-use super::{frame_limit, normalize, validate_channels};
+use super::{capture_limit, normalize, validate_channels};
 use crate::contracts::{AudioSource, Capture, Error, Recording, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
@@ -41,14 +41,23 @@ impl Drop for Permit {
 struct Buffer {
     mono: Vec<f32>,
     limit: usize,
+    /// This many frames are averaged to one sample.
+    step: u32,
+    /// The sum of the frames since the last sample, and their number.
+    pending: (f64, u32),
 }
 
 impl Buffer {
-    fn new(limit: usize) -> Result<Self> {
+    fn new(limit: usize, step: u32) -> Result<Self> {
         let mut mono = Vec::new();
         mono.try_reserve_exact(limit)
             .map_err(|_| Error::Backend("cannot allocate capture buffer".into()))?;
-        Ok(Self { mono, limit })
+        Ok(Self {
+            mono,
+            limit,
+            step,
+            pending: (0.0, 0),
+        })
     }
 
     // No allocation, waits, logging, I/O or inference. At most 8192 frames and
@@ -62,7 +71,11 @@ impl Buffer {
             return Err(INVALID_SAMPLES);
         }
         let frames = data.len() / channels;
-        if frames > MAX_CALLBACK_FRAMES || frames > self.limit.saturating_sub(self.mono.len()) {
+        if frames > MAX_CALLBACK_FRAMES {
+            return Err(OVERFLOW);
+        }
+        let samples = (frames + self.pending.1 as usize) / self.step as usize;
+        if samples > self.limit.saturating_sub(self.mono.len()) {
             return Err(OVERFLOW);
         }
         for frame in data.chunks_exact(channels) {
@@ -74,8 +87,16 @@ impl Buffer {
                 }
                 sum += f64::from(value.clamp(-1.0, 1.0));
             }
-            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-            self.mono.push((sum / channels as f64) as f32);
+            #[allow(clippy::cast_precision_loss)]
+            let frame = sum / channels as f64;
+            self.pending.0 += frame;
+            self.pending.1 += 1;
+            if self.pending.1 == self.step {
+                #[allow(clippy::cast_possible_truncation)]
+                self.mono
+                    .push((self.pending.0 / f64::from(self.step)) as f32);
+                self.pending = (0.0, 0);
+            }
         }
         Ok(())
     }
@@ -134,8 +155,8 @@ impl AudioSource for Microphone {
         let config: cpal::StreamConfig = supported.into();
         validate_channels(config.channels)?;
         let rate = config.sample_rate;
-        let limit = frame_limit(rate, max_seconds)?;
-        let buffer = Arc::new(Mutex::new(Buffer::new(limit)?));
+        let (step, limit) = capture_limit(rate, max_seconds)?;
+        let buffer = Arc::new(Mutex::new(Buffer::new(limit, step)?));
         let failure = Arc::new(AtomicU8::new(HEALTHY));
         let duration = Duration::from_secs(u64::from(max_seconds));
         let started = Instant::now();
@@ -171,7 +192,7 @@ impl AudioSource for Microphone {
             stream: Some(stream),
             buffer,
             failure,
-            rate,
+            rate: rate / step,
             deadline,
             _permit: permit,
         }))
@@ -278,7 +299,7 @@ mod tests {
 
     #[test]
     fn signed_unsigned_and_float_samples_are_normalized() {
-        let mut buffer = Buffer::new(8).unwrap();
+        let mut buffer = Buffer::new(8, 1).unwrap();
         buffer.append(&[i16::MIN, 0, i16::MAX], 1).unwrap();
         buffer.append(&[0_u16, 32768, u16::MAX], 1).unwrap();
         buffer.append(&[-2.0_f64, 2.0], 1).unwrap();
@@ -293,7 +314,7 @@ mod tests {
 
     #[test]
     fn downmix_is_average_and_overflow_does_not_grow_storage() {
-        let mut buffer = Buffer::new(2).unwrap();
+        let mut buffer = Buffer::new(2, 1).unwrap();
         let capacity = buffer.mono.capacity();
         buffer.append(&[1.0_f32, -1.0, 0.5, 0.5], 2).unwrap();
         assert_eq!(buffer.mono, vec![0.0, 0.5]);
@@ -303,8 +324,18 @@ mod tests {
     }
 
     #[test]
+    fn frames_are_averaged_across_callbacks_when_a_step_is_set() {
+        let mut buffer = Buffer::new(2, 2).unwrap();
+        buffer.append(&[1.0_f32, 0.0, 0.5], 1).unwrap();
+        assert_eq!(buffer.mono, vec![0.5]);
+        buffer.append(&[0.0_f32, 1.0], 1).unwrap();
+        assert_eq!(buffer.mono, vec![0.5, 0.25]);
+        assert_eq!(buffer.append(&[1.0_f32], 1), Err(OVERFLOW));
+    }
+
+    #[test]
     fn callbacks_reject_nonfinite_partial_and_oversized_input() {
-        let mut buffer = Buffer::new(MAX_CALLBACK_FRAMES + 1).unwrap();
+        let mut buffer = Buffer::new(MAX_CALLBACK_FRAMES + 1, 1).unwrap();
         assert_eq!(buffer.append(&[f32::NAN], 1), Err(INVALID_SAMPLES));
         assert_eq!(buffer.append(&[0.0_f32], 2), Err(INVALID_SAMPLES));
         assert_eq!(buffer.append(&[0.0_f32], 0), Err(INVALID_SAMPLES));
