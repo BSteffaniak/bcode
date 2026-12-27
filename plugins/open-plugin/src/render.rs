@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use bcode_page::resources::Fetcher;
+use bcode_page::resources::{FetchLimits, Fetcher, SourceRules};
 use bmux_html::models::{
     CellPixels, ColorScheme, IslandId, LayoutSnapshot, RasterImage, ScriptPolicy, Viewport,
 };
@@ -11,7 +11,6 @@ use bmux_tui::geometry::{Point, Rect};
 use bmux_tui::prelude::{Line, Span, Style};
 
 use crate::load::Loaded;
-use bcode_page::resources::FetchLimits;
 
 /// Most rows a printed page has.
 pub const MAX_PRINTED_ROWS: u32 = 20_000;
@@ -82,7 +81,7 @@ pub fn builtin_engine() -> Option<bmux_html::HtmlEngine> {
     }
 }
 
-/// Load `loaded` into `engine` under `settings`.
+/// Load `loaded` into `engine` under `settings`. Runtime requests keep to `rules`.
 ///
 /// # Errors
 ///
@@ -91,11 +90,13 @@ pub fn load_document(
     engine: &bmux_html::HtmlEngine,
     loaded: &Loaded,
     settings: &EngineSettings,
+    rules: &SourceRules,
     fetcher: Arc<dyn Fetcher + Send + Sync>,
 ) -> Result<bmux_html::Document, String> {
     let engine = engine.clone().with_resolver(crate::load::resolver(
         &loaded.origin,
         settings.origin_fetch,
+        rules,
         fetcher,
     ));
     engine
@@ -261,6 +262,7 @@ mod tests {
             &bmux_html::HtmlEngine::simulator(),
             &loaded(html),
             &EngineSettings::default(),
+            &SourceRules::default(),
             Arc::new(bcode_page::fetch::HttpFetcher::new()),
         )
         .unwrap();

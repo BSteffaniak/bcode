@@ -45,8 +45,8 @@ labelled box. Use `-i` to see graphics.
 * `j`/`k`/arrows, `space`, page up/down, `g`/`G` and the mouse wheel scroll (wheel notches also
   reach the page); mouse presses, drags and releases go to the page, so clicks activate what was
   pressed and range inputs follow a drag.
-* `o` opens the current page in the real browser (stdin pages are written to a temporary file
-  first). `q` or `esc` exits.
+* `o` opens the current page in the real browser. A page from stdin is first written to a new
+  temporary file that only you can read; it is removed when the viewer exits. `q` or `esc` exits.
 * Images, SVG and canvases show as terminal images where the terminal supports them (Kitty,
   iTerm2, Sixel), else their alt text.
 
@@ -97,6 +97,9 @@ library_mb = 12            # largest fetched script or stylesheet (at most 16)
 allow = ["cdn.jsdelivr.net"]
 deny = []
 ```
+
+A configuration that cannot be read stops the command with its error, and nothing is opened:
+these settings may turn scripts off or deny sources.
 
 ## Plugin delivery
 
