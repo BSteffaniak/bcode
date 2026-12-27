@@ -199,6 +199,7 @@ pub fn classify_client_error(error: &ClientError) -> TuiDaemonIssue {
         ClientError::DaemonStopped { .. } => TuiDaemonIssue::Unavailable,
         ClientError::Protocol(_)
         | ClientError::WorktreeCreate { .. }
+        | ClientError::StructuredGeneration(_)
         | ClientError::Transport(_)
         | ClientError::Codec(_)
         | ClientError::DaemonStart(_) => TuiDaemonIssue::Other(error.to_string()),

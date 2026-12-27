@@ -70,3 +70,13 @@ fn service_response_failure_is_not_treated_as_success_or_empty_output() {
         "durable refresh coordination unavailable"
     );
 }
+
+#[test]
+fn a_connection_next_to_configured_options_is_not_the_callers_mistake() {
+    use bcode_provider_auth_models::external::ExternalAuthError;
+    let error = GenerationError::ExternalConnection(ExternalAuthError::InvalidRequest);
+    assert_eq!(error.failure_kind(), FailureKind::Failed);
+    assert!(error.summary().contains("configured options"));
+    let error = GenerationError::ExternalConnection(ExternalAuthError::DestinationRejected);
+    assert_eq!(error.failure_kind(), FailureKind::Refused);
+}

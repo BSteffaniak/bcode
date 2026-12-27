@@ -172,6 +172,11 @@ impl CliDiagnosticError {
                 "worktree",
                 "Worktree creation failed; creation may have partially committed. Inspect registered worktrees before retrying.",
             ),
+            ClientError::StructuredGeneration(_) => Self::diagnostic(
+                "structured_generation_failed",
+                "request",
+                "The daemon gave no structured answer from the named model; no other model was asked.",
+            ),
             ClientError::UnexpectedResponse => Self::diagnostic(
                 "unexpected_response",
                 "decode",

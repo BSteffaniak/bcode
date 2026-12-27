@@ -259,6 +259,7 @@ impl PluginTuiSurface for Probe {
                 Err(PluginTuiHostError::Unsupported(_)) => "unsupported",
                 Err(PluginTuiHostError::InvalidRequest(_)) => "invalid_request",
                 Err(PluginTuiHostError::Internal(_)) => "internal",
+                Err(PluginTuiHostError::Generation(_)) => "generation",
             };
             diagnostic(status, sequence)
         })

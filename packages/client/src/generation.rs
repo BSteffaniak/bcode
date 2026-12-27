@@ -1,8 +1,11 @@
 //! Tool-free structured generation through ordinary session admission.
 use super::{BcodeClient, ClientError};
+use bcode_ipc::{Request, ResponsePayload};
 use bcode_plugin_sdk::generation::{
-    PluginStructuredGenerationControl, PluginStructuredGenerationRequest,
-    PluginStructuredGenerationResult,
+    MAX_GENERATION_TIMEOUT_MS, PluginStructuredGenerationControl,
+    PluginStructuredGenerationFailure, PluginStructuredGenerationFailureKind,
+    PluginStructuredGenerationRequest, PluginStructuredGenerationResult,
+    PluginStructuredGenerationUsage,
 };
 use bcode_session_models::SessionId;
 
@@ -11,6 +14,7 @@ struct GenerationAssistantOutput {
     turn_id: Option<String>,
     legacy: Option<String>,
     segment: Option<(u32, String)>,
+    usage: Option<PluginStructuredGenerationUsage>,
 }
 
 impl GenerationAssistantOutput {
@@ -21,6 +25,19 @@ impl GenerationAssistantOutput {
                 self.turn_id = Some(turn_id.clone());
                 self.legacy = None;
                 self.segment = None;
+                self.usage = None;
+            }
+            SessionEventKind::ModelUsage { usage, .. } => {
+                if let Some(request) = &usage.request {
+                    self.usage = Some(PluginStructuredGenerationUsage {
+                        provider_plugin_id: request.provider_plugin_id.clone(),
+                        model_id: request.effective_model_id.clone(),
+                        input_tokens: usage.input_tokens,
+                        output_tokens: usage.output_tokens,
+                        // The daemon prices recorded use outside the history read here.
+                        cost: None,
+                    });
+                }
             }
             SessionEventKind::AssistantMessage { text } => self.legacy = Some(text.clone()),
             SessionEventKind::AssistantResponseSegment {
@@ -185,6 +202,7 @@ async fn observe_generation(
                 return Ok(PluginStructuredGenerationResult {
                     output,
                     source: prepared.map(|prepared| prepared.source),
+                    usage: assistant.usage,
                 });
             }
         }
@@ -195,13 +213,21 @@ async fn observe_generation(
 impl BcodeClient {
     /// Generate schema-validated output using an isolated session and ordinary permissions.
     ///
+    /// A request that names a model or limits the output is answered without a turn, by that
+    /// model or by none.
+    ///
     /// # Errors
-    /// Returns admission, provider, cancellation, timeout, or invalid-output errors.
+    /// Returns admission, provider, cancellation, timeout, or invalid-output errors. A request
+    /// that names a model or limits the output fails with [`ClientError::StructuredGeneration`],
+    /// except when the daemon cannot be asked.
     pub async fn generate_structured_output(
         &self,
         request: PluginStructuredGenerationRequest,
         control: PluginStructuredGenerationControl,
     ) -> Result<PluginStructuredGenerationResult, ClientError> {
+        if !request.options().is_empty() {
+            return self.generate_with_options(request, control).await;
+        }
         if request.timeout_ms == 0 {
             return Err(ClientError::Protocol(
                 "structured generation timeout must be positive".into(),
@@ -296,6 +322,81 @@ impl BcodeClient {
                 "{error}; no submission attempted; preparation outcome may be unresolved"
             ))),
             (result, _) => result,
+        }
+    }
+
+    /// Ask the daemon for one answer without a turn. Leaving the request closes its connection,
+    /// which is what cancels it there.
+    async fn generate_with_options(
+        &self,
+        mut request: PluginStructuredGenerationRequest,
+        control: PluginStructuredGenerationControl,
+    ) -> Result<PluginStructuredGenerationResult, ClientError> {
+        use PluginStructuredGenerationFailureKind as Kind;
+        let failure = |kind, message: &str| {
+            ClientError::StructuredGeneration(PluginStructuredGenerationFailure::new(kind, message))
+        };
+        // Refused here too, because the session is made before the daemon sees the request.
+        if request.source_session_id.is_some()
+            || !(1..=MAX_GENERATION_TIMEOUT_MS).contains(&request.timeout_ms)
+        {
+            return Err(failure(
+                Kind::InvalidRequest,
+                &format!(
+                    "a generation that names a model or limits the output takes no source session \
+                     and 1 to {MAX_GENERATION_TIMEOUT_MS} ms"
+                ),
+            ));
+        }
+        let allowed = std::time::Duration::from_millis(request.timeout_ms);
+        let deadline = tokio::time::Instant::now() + allowed;
+        let operation = async {
+            let session = self
+                .create_session(Some(request.session_name.clone()))
+                .await?;
+            control.set_session_id(session.id);
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            request.timeout_ms = u64::try_from(remaining.as_millis())
+                .unwrap_or(request.timeout_ms)
+                .max(1);
+            let request_json = serde_json::to_string(&request)
+                .map_err(|error| ClientError::Protocol(error.to_string()))?;
+            match self
+                .send_request_with_timeout(
+                    Request::GenerateStructuredOutput {
+                        session_id: session.id,
+                        request_json,
+                    },
+                    allowed + super::LONG_POLL_TRANSPORT_GRACE,
+                )
+                .await?
+            {
+                ResponsePayload::StructuredOutputGenerated { result_json } => {
+                    serde_json::from_str::<
+                        Result<PluginStructuredGenerationResult, PluginStructuredGenerationFailure>,
+                    >(&result_json)
+                    .map_err(|_| ClientError::UnexpectedResponse)?
+                    .map_err(ClientError::StructuredGeneration)
+                }
+                _ => Err(ClientError::UnexpectedResponse),
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            () = generation_cancelled(&control) => None,
+            result = tokio::time::timeout_at(deadline, operation) => Some(result),
+        };
+        // A cancellation arriving with a ready response must not produce an answer.
+        match result {
+            Some(Ok(result)) if !control.is_cancelled() => result,
+            Some(Err(_)) if !control.is_cancelled() => Err(failure(
+                Kind::TimedOut,
+                "the structured generation timed out",
+            )),
+            _ => Err(failure(
+                Kind::Cancelled,
+                "the structured generation was cancelled",
+            )),
         }
     }
 }

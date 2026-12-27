@@ -567,6 +567,9 @@ pub enum ClientError {
         /// The worktree left behind when creation failed after making it.
         created_path: Option<std::path::PathBuf>,
     },
+    /// A structured generation that named a model or limited the output gave no answer.
+    #[error("structured generation failed: {0}")]
+    StructuredGeneration(bcode_plugin_sdk::generation::PluginStructuredGenerationFailure),
     #[error("unexpected response payload")]
     UnexpectedResponse,
     /// Not currently returned by this client.
@@ -1996,6 +1999,7 @@ impl ClientError {
             | Self::Protocol(_)
             | Self::UnexpectedResponse
             | Self::UnexpectedEnvelope
+            | Self::StructuredGeneration(_)
             | Self::DaemonStopped { .. } => false,
         }
     }

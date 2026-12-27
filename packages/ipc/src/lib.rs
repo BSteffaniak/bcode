@@ -175,7 +175,8 @@ const MAX_CHUNK_DATA_SIZE: usize = MAX_FRAME_PAYLOAD_SIZE / 2;
 /// Version 78 adds to session glances who works in the session and what came of it last.
 /// Version 79 adds listing, reading, stopping and leaving behind a session's background jobs.
 /// Version 80 adds the session whose skills are listed or described.
-pub const CURRENT_PROTOCOL_VERSION: u16 = 80;
+/// Version 81 adds structured generations that name their model.
+pub const CURRENT_PROTOCOL_VERSION: u16 = 81;
 
 /// Durable session-storage writer epoch expected by this IPC build.
 pub const CURRENT_SESSION_STORAGE_WRITER_EPOCH: u32 =
@@ -1279,6 +1280,13 @@ pub enum Request {
     PrepareContextGeneration {
         request: bcode_session_models::PrepareContextGeneration,
     },
+    /// Ask one model for tool-free structured output without a turn; `session_id` keeps the use.
+    /// Closing the connection cancels it.
+    GenerateStructuredOutput {
+        session_id: SessionId,
+        /// Bounded JSON encoding of a `PluginStructuredGenerationRequest` (codec-safe).
+        request_json: String,
+    },
     /// Explicitly prepare or inspect a bounded mutable session working document.
     SessionWorkingDocument {
         request: bcode_session_models::SessionWorkingDocumentRequest,
@@ -2283,6 +2291,10 @@ pub enum ResponsePayload {
     },
     /// Failure-optional normalized judgement result.
     OptionalJudgement {
+        result_json: String,
+    },
+    /// Codec-safe encoding of the result or the typed failure of a structured generation.
+    StructuredOutputGenerated {
         result_json: String,
     },
     /// Codec-safe encoding of the portable context selection response.
@@ -4222,7 +4234,8 @@ mod tests {
             panic!("typed discovery response");
         };
         assert_eq!(actual, page);
-        assert_eq!(CURRENT_PROTOCOL_VERSION, 80);
+        assert_eq!(CURRENT_PROTOCOL_VERSION, 81);
+        assert_ne!(ProtocolVersion(80), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(79), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(78), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(77), ProtocolVersion::current());

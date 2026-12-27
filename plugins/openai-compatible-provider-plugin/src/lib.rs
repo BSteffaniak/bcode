@@ -7859,7 +7859,14 @@ fn openai_parameter_support(
                 supported()
             },
         ),
-        (ModelParameterKey::MaxOutputTokens, supported()),
+        (
+            ModelParameterKey::MaxOutputTokens,
+            if codex {
+                unsupported("ChatGPT Codex rejects an explicit output limit")
+            } else {
+                supported()
+            },
+        ),
         (
             ModelParameterKey::TopP,
             if codex {
@@ -14116,6 +14123,21 @@ mod tests {
             codex.parameter(ModelParameterKey::Temperature),
             CapabilitySupport::Unsupported { .. }
         ));
+        // As the request shape has it: the limit is left out for Codex.
+        for (dialect, support) in [
+            (OpenAiCompatibleDialect::ChatCompletions, &chat),
+            (OpenAiCompatibleDialect::ResponsesApi, &responses),
+            (OpenAiCompatibleDialect::ChatGptCodex, &codex),
+        ] {
+            assert_eq!(
+                support
+                    .parameter(ModelParameterKey::MaxOutputTokens)
+                    .is_guaranteed(),
+                dialect
+                    .responses_request_capabilities()
+                    .supports_max_output_tokens
+            );
+        }
         assert!(
             responses
                 .structured_output(StructuredOutputMode::StrictJsonSchema)

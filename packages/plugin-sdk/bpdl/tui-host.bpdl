@@ -22,6 +22,9 @@ interface tui-host {
         invalid_request(string),
         /// The host failed while preparing the operation.
         internal(string),
+        /// A structured generation that set options gave no answer (a
+        /// `PluginStructuredGenerationFailure`). Never sent for a request without options.
+        generation_failed(json),
     }
 
     /// One bounded observation of host-owned generation.
@@ -54,6 +57,10 @@ interface tui-host {
 
     /// Release one observer owned by this callback port.
     command close-session(subscription: uuid) -> result<unit, host-error>;
+
+    /// The request fields beyond the first version of `PluginStructuredGenerationRequest` that
+    /// this host takes. Optional: older hosts do not support it, and refuse such fields.
+    command generation-options() -> list<string>;
 
     /// Start observable generation exactly once (a `PluginStructuredGenerationRequest`).
     command start-generation(request: json) -> result<uuid, host-error>;

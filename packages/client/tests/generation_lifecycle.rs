@@ -10,7 +10,8 @@ mod ipc_test_support;
 use bcode_client::BcodeClient;
 use bcode_ipc::{Request, Response, ResponsePayload};
 use bcode_plugin_sdk::generation::{
-    PluginStructuredGenerationControl, PluginStructuredGenerationRequest,
+    PluginStructuredGenerationControl, PluginStructuredGenerationFailureKind,
+    PluginStructuredGenerationRequest,
 };
 use bcode_session_models::SessionId;
 use std::time::Duration;
@@ -236,7 +237,93 @@ fn request(timeout_ms: u64) -> PluginStructuredGenerationRequest {
         output_name: "goal".into(),
         output_schema: serde_json::json!({"type":"object"}),
         timeout_ms,
+        model: None,
+        max_output_tokens: None,
     }
+}
+
+fn named(timeout_ms: u64) -> PluginStructuredGenerationRequest {
+    PluginStructuredGenerationRequest {
+        model: Some("small".into()),
+        ..request(timeout_ms)
+    }
+}
+
+fn failure_kind(
+    result: Result<impl std::fmt::Debug, bcode_client::ClientError>,
+) -> PluginStructuredGenerationFailureKind {
+    match result.expect_err("no answer") {
+        bcode_client::ClientError::StructuredGeneration(failure) => failure.kind,
+        error => panic!("untyped failure: {error}"),
+    }
+}
+
+/// A named generation submits no turn; leaving it is what stops it, at the deadline as well as
+/// on cancellation.
+#[tokio::test]
+async fn a_named_generation_that_gives_no_answer_ends_with_its_kind() {
+    let hold: fn(&Request) -> bool = |request| match request {
+        Request::GenerateStructuredOutput { request_json, .. } => {
+            let request: PluginStructuredGenerationRequest =
+                serde_json::from_str(request_json).unwrap();
+            assert_eq!(request.model.as_deref(), Some("small"));
+            true
+        }
+        _ => false,
+    };
+    let slow = fixture_with_pending(false, hold);
+    let started = std::time::Instant::now();
+    let result = slow
+        .client
+        .generate_structured_output(named(100), PluginStructuredGenerationControl::default())
+        .await;
+    assert_eq!(
+        failure_kind(result),
+        PluginStructuredGenerationFailureKind::TimedOut
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    let waiting = fixture_with_pending(false, hold);
+    let control = PluginStructuredGenerationControl::default();
+    let generation = waiting
+        .client
+        .generate_structured_output(named(10_000), control.clone());
+    let cancel = async {
+        while control.session_id().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        control.cancel();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(generation, cancel)
+    })
+    .await
+    .expect("cancellation does not wait for the answer");
+    assert_eq!(
+        failure_kind(result),
+        PluginStructuredGenerationFailureKind::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn a_named_generation_refuses_a_source_session_before_it_makes_a_session() {
+    let fixture = fixture_with_pending(false, |request| {
+        panic!("nothing is asked of the daemon: {request:?}")
+    });
+    let result = fixture
+        .client
+        .generate_structured_output(
+            PluginStructuredGenerationRequest {
+                source_session_id: Some(SessionId::new()),
+                ..named(1_000)
+            },
+            PluginStructuredGenerationControl::default(),
+        )
+        .await;
+    assert_eq!(
+        failure_kind(result),
+        PluginStructuredGenerationFailureKind::InvalidRequest
+    );
 }
 
 #[tokio::test]

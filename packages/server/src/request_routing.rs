@@ -609,6 +609,10 @@ pub enum CoreRuntimeRequest {
     CancelModelCheck {
         check_id: String,
     },
+    GenerateStructuredOutput {
+        session_id: SessionId,
+        request_json: String,
+    },
     SessionModelListForSession {
         session_id: SessionId,
         provider_plugin_id: Option<String>,
@@ -1291,6 +1295,13 @@ impl RoutedRequest {
                 model_ids,
                 timeout_seconds,
                 allow_provider_requests,
+            })),
+            Request::GenerateStructuredOutput {
+                session_id,
+                request_json,
+            } => Self::CoreRuntime(Box::new(CoreRuntimeRequest::GenerateStructuredOutput {
+                session_id,
+                request_json,
             })),
             Request::CancelModelCheck { check_id } => {
                 Self::CoreRuntime(Box::new(CoreRuntimeRequest::CancelModelCheck { check_id }))

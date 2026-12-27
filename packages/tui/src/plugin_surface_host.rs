@@ -244,7 +244,12 @@ impl PluginTuiHost for BcodePluginTuiHost {
             client
                 .generate_structured_output(request, control)
                 .await
-                .map_err(|error| PluginTuiHostError::Internal(error.to_string()))
+                .map_err(|error| match error {
+                    bcode_client::ClientError::StructuredGeneration(failure) => {
+                        PluginTuiHostError::Generation(failure)
+                    }
+                    error => PluginTuiHostError::Internal(error.to_string()),
+                })
         })
     }
 

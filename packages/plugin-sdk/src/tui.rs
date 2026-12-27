@@ -73,6 +73,8 @@ pub enum PluginTuiHostError {
     InvalidRequest(String),
     /// The host failed while preparing the operation.
     Internal(String),
+    /// A structured generation that set options gave no answer.
+    Generation(PluginStructuredGenerationFailure),
 }
 
 impl fmt::Display for PluginTuiHostError {
@@ -82,6 +84,7 @@ impl fmt::Display for PluginTuiHostError {
             | Self::PermissionDenied(message)
             | Self::InvalidRequest(message)
             | Self::Internal(message) => formatter.write_str(message),
+            Self::Generation(failure) => failure.fmt(formatter),
         }
     }
 }
@@ -106,8 +109,9 @@ pub type PluginWorkingDocumentFuture = Pin<
 >;
 
 pub use crate::generation::{
-    PluginStructuredGenerationControl, PluginStructuredGenerationRequest,
-    PluginStructuredGenerationResult,
+    PluginStructuredGenerationControl, PluginStructuredGenerationFailure,
+    PluginStructuredGenerationFailureKind, PluginStructuredGenerationRequest,
+    PluginStructuredGenerationResult, PluginStructuredGenerationUsage,
 };
 
 /// Async structured model-generation result.
@@ -4453,6 +4457,31 @@ impl TokioPluginTuiHost {
     }
 }
 
+/// Refuse `request` before any work starts when the host does not take the options it sets.
+/// A host from before the options does not know the question either.
+async fn require_generation_options(
+    remote: &host::RemoteHost,
+    request: &PluginStructuredGenerationRequest,
+) -> Result<(), PluginTuiHostError> {
+    let wanted = request.options();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let taken = match remote.request(host::Request::GenerationOptions {}).await {
+        Ok(host::Response::GenerationOptions(options)) => options,
+        _ => Vec::new(),
+    };
+    let refused = wanted
+        .into_iter()
+        .find(|option| !taken.iter().any(|taken| taken == option));
+    if let Some(option) = refused {
+        return Err(PluginTuiHostError::Unsupported(format!(
+            "this host does not take `{option}` in a structured generation; update Bcode"
+        )));
+    }
+    Ok(())
+}
+
 impl PluginTuiHost for TokioPluginTuiHost {
     fn subscribe_session_view(
         &self,
@@ -4470,6 +4499,7 @@ impl PluginTuiHost for TokioPluginTuiHost {
             let remote = remote.ok_or_else(|| {
                 PluginTuiHostError::Unsupported("frontend host port unavailable".to_owned())
             })?;
+            require_generation_options(&remote, &request).await?;
             let host::Response::GenerationStarted(result) = remote
                 .request(host::Request::StartGeneration { request })
                 .await?
@@ -4631,6 +4661,7 @@ impl PluginTuiHost for TokioPluginTuiHost {
             let remote = remote.ok_or_else(|| {
                 PluginTuiHostError::Unsupported("frontend host port unavailable".to_owned())
             })?;
+            require_generation_options(&remote, &request).await?;
             match remote
                 .request(host::Request::GenerateStructuredOutput { request })
                 .await?

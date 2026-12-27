@@ -128,6 +128,7 @@ mod session_subscriptions;
 mod session_subtree_probe;
 mod stalled_submissions;
 mod steering_redirect;
+mod structured_generation;
 mod tool_argument_repetition;
 mod work_submissions;
 #[cfg(test)]
@@ -6407,6 +6408,7 @@ const fn request_session_id(request: &Request) -> Option<SessionId> {
         Request::SessionWorkingDocument { request } => Some(request.session_id),
         Request::OpenXrayEndpoint { session_id, .. }
         | Request::SessionAdmission { session_id, .. }
+        | Request::GenerateStructuredOutput { session_id, .. }
         | Request::RenameSession { session_id, .. }
         | Request::DeleteSession { session_id }
         | Request::ReadSessionTraceBlob {
@@ -6661,6 +6663,7 @@ const fn request_kind(request: &Request) -> &'static str {
         Request::DefaultModelStatus => "default_model_status",
         Request::CheckModels { .. } => "check_models",
         Request::CancelModelCheck { .. } => "cancel_model_check",
+        Request::GenerateStructuredOutput { .. } => "generate_structured_output",
         Request::SessionModelListForSession { .. } => "session_model_list_for_session",
         Request::SessionModelList { .. } => "session_model_list",
         Request::JudgementSetup => "judgement_setup",
@@ -9014,6 +9017,31 @@ async fn handle_core_runtime_request(
                 ),
                 Err(error) => Response::Err(ErrorResponse::new(error.code, error.message)),
             };
+            send_response(writer, request_id, response).await
+        }
+        CoreRuntimeRequest::GenerateStructuredOutput {
+            session_id,
+            request_json,
+        } => {
+            let result = Box::pin(structured_generation::serve(
+                state,
+                client_id,
+                session_id,
+                &request_json,
+                writer.request_end.subscribe(),
+            ))
+            .await;
+            let response = serde_json::to_string(&result).map_or_else(
+                |_| {
+                    Response::Err(ErrorResponse::new(
+                        "structured_generation_failed",
+                        "structured generation result could not be encoded",
+                    ))
+                },
+                |result_json| {
+                    Response::Ok(ResponsePayload::StructuredOutputGenerated { result_json })
+                },
+            );
             send_response(writer, request_id, response).await
         }
         CoreRuntimeRequest::CancelModelCheck { check_id } => {
@@ -25105,11 +25133,15 @@ fn overlay_transient_provider_context(
 /// process environment, however, is provider-neutral: the client forwards a fixed allowlist of
 /// provider configuration variables (`AWS_*`, `OPENAI_*`, …) so provider plugins can honor the
 /// launching shell without reading the daemon's own environment. Values already materialized from
-/// the selection's own auth profile keep precedence.
+/// the selection's own auth profile keep precedence. An approved external connection brings its
+/// own credentials and is refused next to any others, so it takes no environment.
 fn overlay_transient_process_env(
     selection: &mut bcode_model::ProviderRequestContext,
     runtime_env: BTreeMap<String, String>,
 ) {
+    if selection.external_auth_binding.is_some() {
+        return;
+    }
     for (key, value) in runtime_env {
         selection.env.entry(key).or_insert(value);
     }
@@ -68688,7 +68720,7 @@ library = "libbcode_shell_plugin.dylib"
         );
     }
 
-    async fn serve_runtime_test_clients(
+    pub async fn serve_runtime_test_clients(
         listener: LocalIpcListener,
         state: Arc<ServerState>,
         mut stopped: tokio::sync::oneshot::Receiver<()>,

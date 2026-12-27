@@ -79,6 +79,13 @@ fn declaration() -> AuthProviderContribution {
     }
 }
 
+fn structured_output() -> bcode_model::ModelFeatureSupport {
+    let mut support = bcode_model::ModelFeatureSupport::default();
+    support.structured_output.strict_json_schema =
+        bcode_model::CapabilitySupport::supported(bcode_model::CapabilitySource::BundledCatalog);
+    support
+}
+
 #[derive(Default)]
 struct SyntheticProvider;
 impl Plugin for SyntheticProvider {
@@ -103,7 +110,13 @@ impl ModelProvider for SyntheticProvider {
         _cx: &Call,
         _request: bcode_model::ProviderCapabilitiesRequest,
     ) -> impl Future<Output = author::Result<bcode_model::ProviderCapabilities>> + Send {
-        std::future::ready(Err(model_provider_service::unsupported()))
+        std::future::ready(Ok(serde_json::from_value(serde_json::json!({
+            "provider_id": "synthetic",
+            "display_name": "Synthetic",
+            "capabilities": [],
+            "feature_support": structured_output(),
+        }))
+        .unwrap()))
     }
 
     fn models(
@@ -111,7 +124,18 @@ impl ModelProvider for SyntheticProvider {
         _cx: &Call,
         _request: bcode_model::ModelListRequest,
     ) -> impl Future<Output = author::Result<bcode_model::ModelList>> + Send {
-        std::future::ready(Err(model_provider_service::unsupported()))
+        let models = ["synthetic-model", "unapproved-model"].map(|id| {
+            serde_json::json!({
+                "model_id": id,
+                "display_name": id,
+                "capabilities": [],
+                "feature_support": structured_output(),
+            })
+        });
+        std::future::ready(Ok(serde_json::from_value(
+            serde_json::json!({ "models": models }),
+        )
+        .unwrap()))
     }
 
     fn validate_config(
@@ -427,5 +451,125 @@ async fn session_connection_selection_persists_restores_and_fails_closed() {
     );
     assert!(revoked.provider_context.settings.is_empty());
     assert!(revoked.provider_context.auth.is_none());
+    drop(fixture);
+}
+
+#[tokio::test]
+async fn a_named_generation_uses_the_connection_and_never_the_clients_environment() {
+    use bcode_plugin_sdk::generation::PluginStructuredGenerationFailureKind as Kind;
+    let mut fixture = Fixture::new();
+    let binding = fixture.approve().binding_id;
+    let mut recipe = fixture.request.provider_context.clone();
+    recipe.external_auth_binding = Some(binding.clone());
+    // The daemon's own selection and the configuration both name the connection.
+    fixture.server.selected_provider_plugin_id = Some(PLUGIN.into());
+    fixture.server.selected_provider_context = recipe;
+    let model = &mut fixture.server.startup_config.model;
+    model.provider_plugin_id = Some(PLUGIN.into());
+    model.model_id = Some("synthetic-model".into());
+    model.external_auth_binding = Some(binding);
+    model
+        .settings
+        .insert("transport".into(), "synthetic".into());
+    let runtime = crate::ClientRuntimeContext {
+        process_env: BTreeMap::from([("KEY".into(), "client-secret".into())]),
+        ..crate::ClientRuntimeContext::default()
+    };
+    let on_another_provider = crate::ClientRuntimeContext {
+        selected_provider_plugin_id: Some("test.another".into()),
+        ..runtime.clone()
+    };
+    let session = fixture
+        .server
+        .sessions
+        .create_session(None, fixture.home.path().to_path_buf())
+        .await
+        .unwrap()
+        .id;
+    for (runtime, name) in [
+        (runtime.clone(), "synthetic-model"),
+        (
+            on_another_provider,
+            "test.external-dispatch/synthetic-model",
+        ),
+    ] {
+        let (provider, target) = Box::pin(crate::structured_generation::resolve(
+            &fixture.server,
+            Some(runtime),
+            session,
+            Some(name),
+            false,
+        ))
+        .await
+        .unwrap_or_else(|failure| panic!("{name}: {failure}"));
+        assert_eq!(provider, PLUGIN);
+        let mut request = fixture.request.clone();
+        request.model_id = target.model_id;
+        request.provider_context = target.provider_context;
+        assert_eq!(
+            fixture.dispatch(&request).await.unwrap(),
+            "synthetic-first",
+            "{name}"
+        );
+    }
+    // Signed in, but this model is none that the provider vouches for with the connection.
+    let failure = crate::structured_generation::generate(
+        &fixture.server,
+        Some(runtime),
+        session,
+        serde_json::from_value(serde_json::json!({
+            "source_session_id": null,
+            "session_name": "judge",
+            "system_prompt": "Choose.",
+            "prompt": "Which?",
+            "output_name": "choice",
+            "output_schema": {"type": "object"},
+            "timeout_ms": 20_000,
+            "model": "unapproved-model",
+        }))
+        .unwrap(),
+        bcode_plugin_sdk::ServiceCancellation::default(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(failure.kind, Kind::Refused, "{failure}");
+    drop(fixture);
+}
+
+#[tokio::test]
+async fn an_ordinary_turn_keeps_its_connection_free_of_another_providers_client() {
+    let fixture = Fixture::new();
+    let binding = fixture.approve().binding_id;
+    let session = fixture
+        .server
+        .sessions
+        .create_session(None, fixture.home.path().to_path_buf())
+        .await
+        .unwrap()
+        .id;
+    crate::session_operations::set_model(
+        &fixture.server,
+        session,
+        Some(PLUGIN.into()),
+        "synthetic-model".into(),
+        Some(binding.clone()),
+    )
+    .await
+    .unwrap();
+    let client = crate::ClientRuntimeContext {
+        selected_provider_plugin_id: Some("test.another".into()),
+        process_env: BTreeMap::from([("KEY".into(), "client-secret".into())]),
+        ..crate::ClientRuntimeContext::default()
+    };
+    let selection =
+        crate::session_model_selection_with_runtime_context(&fixture.server, session, Some(client))
+            .await;
+    assert_eq!(
+        selection.provider_context.external_auth_binding,
+        Some(binding)
+    );
+    let mut request = fixture.request.clone();
+    request.provider_context = selection.provider_context;
+    assert_eq!(fixture.dispatch(&request).await.unwrap(), "synthetic-first");
     drop(fixture);
 }

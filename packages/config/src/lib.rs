@@ -625,6 +625,20 @@ impl BcodeConfig {
         )
     }
 
+    /// Resolve a model ID, or an alias of one, on its own: without the configured selection.
+    ///
+    /// The provider is set only when an alias names one, and `request` carries the alias's
+    /// request options. Nothing checks that the model exists.
+    #[must_use]
+    pub fn resolved_model_name(&self, name: &str) -> ResolvedModelSelection {
+        let mut selection = ResolvedModelSelection {
+            model_id: Some(name.to_owned()),
+            ..ResolvedModelSelection::default()
+        };
+        self.apply_model_alias(&mut selection);
+        selection
+    }
+
     fn apply_model_profile(
         selection: &mut ResolvedModelSelection,
         profile_name: &str,

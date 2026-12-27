@@ -21,13 +21,14 @@ use bcode_plugin_sdk::ServiceCancellation;
 use bcode_plugin_sdk::auxiliary_generation::{
     AuxiliaryGenerationRequest, AuxiliaryGenerationResult,
 };
+use bcode_plugin_sdk::generation::PluginStructuredGenerationFailure;
 use std::{collections::BTreeMap, time::Duration};
 
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
 const MAX_RESULT_BYTES: usize = 16 * 1024;
 /// Host-built resolved requests carry contract-bounded evidence plus host framing.
 const MAX_RESOLVED_REQUEST_BYTES: usize = 2 * MAX_REQUEST_BYTES;
-const MAX_RESOLVED_INPUT_TOKENS: u64 = 160_000;
+pub const MAX_RESOLVED_INPUT_TOKENS: u64 = 160_000;
 
 /// Run one explicitly selected tool-free request without creating conversational history.
 ///
@@ -83,6 +84,20 @@ pub async fn generate_resolved(
     request: ResolvedRequest,
     cancellation: ServiceCancellation,
 ) -> Result<AuxiliaryGenerationResult, String> {
+    generate_classified(state, request, cancellation)
+        .await
+        .map_err(|failure| failure.message)
+}
+
+/// [`generate_resolved`] for a caller that acts on the kind of a failure.
+///
+/// # Errors
+/// As [`generate_resolved`].
+pub async fn generate_classified(
+    state: &ServerState,
+    request: ResolvedRequest,
+    cancellation: ServiceCancellation,
+) -> Result<AuxiliaryGenerationResult, PluginStructuredGenerationFailure> {
     let session_id = request.session_id;
     traced(
         state,
@@ -90,15 +105,15 @@ pub async fn generate_resolved(
         Box::pin(run(state, request, cancellation)).await,
     )
     .await
-    .map_err(|failure| failure.summary)
+    .map_err(|failure| failure.classified)
 }
 
 /// A traced auxiliary failure in its two secret-safe presentations.
 struct TracedFailure {
     /// Structured normalized diagnostic.
     diagnostic: String,
-    /// Short normalized explanation.
-    summary: String,
+    /// Kind and short normalized explanation.
+    classified: PluginStructuredGenerationFailure,
 }
 
 async fn traced(
@@ -120,7 +135,10 @@ async fn traced(
             .await;
             Err(TracedFailure {
                 diagnostic,
-                summary: error.summary(),
+                classified: PluginStructuredGenerationFailure::new(
+                    error.failure_kind(),
+                    error.summary(),
+                ),
             })
         }
     }
@@ -133,7 +151,7 @@ async fn generate_inner(
 ) -> Result<AuxiliaryGenerationResult, GenerationError> {
     validate_request(&input)?;
     if cancellation.is_cancelled() {
-        return Err("auxiliary generation cancelled".into());
+        return Err(GenerationError::Cancelled);
     }
     let started = tokio::time::Instant::now();
     let resolved_request = |provider_plugin_id: String,
@@ -282,7 +300,7 @@ async fn run(
 ) -> Result<AuxiliaryGenerationResult, GenerationError> {
     validate_resolved(&input)?;
     if cancellation.is_cancelled() {
-        return Err("auxiliary generation cancelled".into());
+        return Err(GenerationError::Cancelled);
     }
     let mut request = prepare_request(&input);
     super::apply_auxiliary_prompt_cache(
@@ -301,8 +319,19 @@ async fn run(
         ..
     } = input;
     let attempt = prepare_attempt(&provider, &request, target);
-    record_pending_request_usage(state, session_id, &attempt).await?;
+    // An approved external connection crosses as its recipe; its credentials are acquired here.
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let external = tokio::time::timeout_at(
+        deadline,
+        super::external_auth::context_for_dispatch(state, &provider, &request, None),
+    )
+    .await
+    .map_err(|_| GenerationError::DeadlineExceeded)?
+    .map_err(GenerationError::ExternalConnection)?;
+    if let Some(context) = external {
+        request.provider_context = context;
+    }
+    record_pending_request_usage(state, session_id, &attempt).await?;
     let mut collected = Collected::default();
     let inference = stream(
         state,
@@ -330,7 +359,11 @@ async fn run(
     // whether the model itself is unusable for this binding.
     let inference = inference.map_err(|error| {
         if collected.model_unusable(&request.model_id) {
-            GenerationError::ModelUnusable(Box::new(error))
+            GenerationError::ModelUnusable {
+                cause: Box::new(error),
+                denied: collected.availability
+                    == Some(bcode_model::ModelCheckStatus::AccountDenied),
+            }
         } else {
             error
         }
@@ -416,21 +449,16 @@ pub async fn resolve_session_target(
         .provider_plugin_id
         .clone()
         .or_else(|| selection.provider_plugin_id.clone())?;
-    let negotiation = super::resolve_model_feature_negotiation(
+    let strict = super::resolve_model_feature_negotiation(
         state,
         Some(&provider),
         &target.model_id,
         &target.provider_context,
     )
-    .await;
-    let strict = negotiation.is_some_and(|facts| {
+    .await
+    .is_some_and(|facts| {
         matches!(
-            facts.provider.feature_support.negotiate(
-                &facts.model.feature_support,
-                bcode_model::RequestedModelFeature::StructuredOutput(
-                    bcode_model::StructuredOutputMode::StrictJsonSchema,
-                ),
-            ),
+            strict_output_support(&facts),
             bcode_model::NegotiatedFeatureSupport::Guaranteed { .. }
         )
     });
@@ -448,6 +476,18 @@ pub async fn resolve_session_target(
     .await
     .ok()?;
     Some((provider, target, strict))
+}
+
+/// What a provider and its model together say about strict JSON schema output.
+pub fn strict_output_support(
+    facts: &super::ModelFeatureNegotiation,
+) -> bcode_model::NegotiatedFeatureSupport {
+    facts.provider.feature_support.negotiate(
+        &facts.model.feature_support,
+        bcode_model::RequestedModelFeature::StructuredOutput(
+            bcode_model::StructuredOutputMode::StrictJsonSchema,
+        ),
+    )
 }
 
 fn prepare_request(input: &ResolvedRequest) -> ModelTurnRequest {
@@ -543,6 +583,18 @@ async fn stream(
             message,
         }
     })?;
+    // External connections are read-only: no credential custody bridge, so no writeback.
+    let bridge = if request.provider_context.external_auth_binding.is_some() {
+        None
+    } else {
+        Some(super::provider_turn_host::bridge(
+            state.plugins.clone(),
+            state.session_config(request.session_id.into()).await,
+            state.optional_judgement.invalidation_handle(),
+            provider,
+            None,
+        ))
+    };
     let mut invocation = tokio::time::timeout_at(
         deadline,
         state.plugins.invoke_service_with_events_and_bridge_scoped(
@@ -551,17 +603,11 @@ async fn stream(
             bcode_model::contract::OP_RUN_TURN.as_str(),
             payload,
             PluginInvocationScope::session(request.session_id.to_string()),
-            Some(super::provider_turn_host::bridge(
-                state.plugins.clone(),
-                state.session_config(request.session_id.into()).await,
-                state.optional_judgement.invalidation_handle(),
-                provider,
-                None,
-            )),
+            bridge,
         ),
     )
     .await
-    .map_err(|_| "auxiliary provider admission deadline exceeded")?
+    .map_err(|_| GenerationError::DeadlineExceeded)?
     .map_err(GenerationError::from)?;
     let result = async {
         loop {
@@ -664,11 +710,11 @@ fn validate_resolved(request: &ResolvedRequest) -> Result<(), String> {
 fn check_cancel(
     cancellation: &bcode_plugin_sdk::ServiceCancellation,
     deadline: tokio::time::Instant,
-) -> Result<(), String> {
+) -> Result<(), GenerationError> {
     if cancellation.is_cancelled() {
-        Err("auxiliary generation cancelled".into())
+        Err(GenerationError::Cancelled)
     } else if tokio::time::Instant::now() >= deadline {
-        Err("auxiliary generation deadline exceeded".into())
+        Err(GenerationError::DeadlineExceeded)
     } else {
         Ok(())
     }
@@ -722,10 +768,13 @@ impl Collected {
                     | bcode_model::ProviderOutputEvent::ToolCallFinished { .. },
                 ..
             } => return Err("auxiliary tool calls are forbidden".into()),
-            ProviderTurnEvent::Cancelled => return Err("auxiliary generation cancelled".into()),
+            ProviderTurnEvent::Cancelled => return Err(GenerationError::Cancelled),
             ProviderTurnEvent::Error { error } => {
                 return Err(GenerationError::Provider(Box::new(error)));
             }
+            ProviderTurnEvent::TurnFinished {
+                stop_reason: bcode_model::StopReason::MaxTokens,
+            } => return Err(GenerationError::OutputLimit),
             ProviderTurnEvent::TurnFinished { stop_reason } => {
                 if !matches!(
                     stop_reason,

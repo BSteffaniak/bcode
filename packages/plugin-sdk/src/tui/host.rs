@@ -7,8 +7,8 @@ pub(super) use retained_callbacks::RetainedCallbacks;
 
 use super::{
     PluginSessionViewSubscriptionRequest, PluginSessionViewUpdate,
-    PluginStructuredGenerationRequest, PluginStructuredGenerationResult, PluginTuiHost,
-    PluginTuiHostError, SessionId,
+    PluginStructuredGenerationFailure, PluginStructuredGenerationRequest,
+    PluginStructuredGenerationResult, PluginTuiHost, PluginTuiHostError, SessionId,
 };
 use bmux_plugin_sdk::definition::PluginHostServices;
 use serde::{Deserialize, Serialize};
@@ -39,7 +39,9 @@ mod wire {
     //! models cross as their JSON.
 
     use super::contract::{self, client};
-    use super::{GenerationStatus, PluginTuiHostError, Request, Response};
+    use super::{
+        GenerationStatus, PluginStructuredGenerationFailure, PluginTuiHostError, Request, Response,
+    };
     use bmux_plugin_sdk::TypedServiceEndpoint;
     use serde::Serialize;
     use serde::de::DeserializeOwned;
@@ -51,6 +53,10 @@ mod wire {
                 PluginTuiHostError::PermissionDenied(message) => Self::PermissionDenied(message),
                 PluginTuiHostError::InvalidRequest(message) => Self::InvalidRequest(message),
                 PluginTuiHostError::Internal(message) => Self::Internal(message),
+                PluginTuiHostError::Generation(failure) => match serde_json::to_value(&failure) {
+                    Ok(value) => Self::GenerationFailed(value),
+                    Err(_) => Self::Internal(failure.message),
+                },
             }
         }
     }
@@ -62,6 +68,10 @@ mod wire {
                 contract::HostError::PermissionDenied(message) => Self::PermissionDenied(message),
                 contract::HostError::InvalidRequest(message) => Self::InvalidRequest(message),
                 contract::HostError::Internal(message) => Self::Internal(message),
+                contract::HostError::GenerationFailed(failure) => {
+                    serde_json::from_value::<PluginStructuredGenerationFailure>(failure)
+                        .map_or_else(|_| protocol(), Self::Generation)
+                }
             }
         }
     }
@@ -144,6 +154,7 @@ mod wire {
                     })
                 }
                 Self::Redraw {} => frame::<client::RedrawEndpoint>(&()),
+                Self::GenerationOptions {} => frame::<client::GenerationOptionsEndpoint>(&()),
                 Self::SubscribeSession { request } => {
                     frame::<client::SubscribeSessionEndpoint>(&client::SubscribeSessionRequest {
                         request: json(request)?,
@@ -229,6 +240,9 @@ mod wire {
                 Some(Self::CopyText { text: call.text })
             } else if is(contract::OP_REDRAW) {
                 decoded::<client::RedrawEndpoint>(payload).map(|()| Self::Redraw {})
+            } else if is(contract::OP_GENERATION_OPTIONS) {
+                decoded::<client::GenerationOptionsEndpoint>(payload)
+                    .map(|()| Self::GenerationOptions {})
             } else if is(contract::OP_SUBSCRIBE_SESSION) {
                 let call = decoded::<client::SubscribeSessionEndpoint>(payload)?;
                 Some(Self::SubscribeSession {
@@ -308,6 +322,9 @@ mod wire {
             match self.clone() {
                 Self::CopyText(result) => respond::<client::CopyTextEndpoint>(&wire(result, Ok)?),
                 Self::Redrawn => respond::<client::RedrawEndpoint>(&()),
+                Self::GenerationOptions(options) => {
+                    respond::<client::GenerationOptionsEndpoint>(&options)
+                }
                 Self::Subscribed(result) => {
                     respond::<client::SubscribeSessionEndpoint>(&wire(result, |id| Ok(id.into()))?)
                 }
@@ -376,6 +393,8 @@ mod wire {
                 )?))
             } else if is(contract::OP_REDRAW) {
                 answer::<client::RedrawEndpoint>(payload).map(|()| Self::Redrawn)
+            } else if is(contract::OP_GENERATION_OPTIONS) {
+                answer::<client::GenerationOptionsEndpoint>(payload).map(Self::GenerationOptions)
             } else if is(contract::OP_SUBSCRIBE_SESSION) {
                 Some(Self::Subscribed(domain(
                     answer::<client::SubscribeSessionEndpoint>(payload)?,
@@ -479,6 +498,8 @@ pub enum Request {
     CloseSession {
         subscription: uuid::Uuid,
     },
+    /// Which optional request fields the host's generation takes.
+    GenerationOptions {},
     /// Start observable generation exactly once.
     StartGeneration {
         request: PluginStructuredGenerationRequest,
@@ -521,6 +542,7 @@ pub enum Response {
     Subscribed(Result<uuid::Uuid, PluginTuiHostError>),
     SessionUpdate(Result<Box<Option<PluginSessionViewUpdate>>, PluginTuiHostError>),
     Closed(Result<(), PluginTuiHostError>),
+    GenerationOptions(Vec<String>),
     GenerationStarted(Result<uuid::Uuid, PluginTuiHostError>),
     GenerationStatus(Result<Box<GenerationStatus>, PluginTuiHostError>),
     CancellationRequested(Result<(), PluginTuiHostError>),
@@ -549,6 +571,11 @@ pub async fn dispatch(host: &dyn PluginTuiHost, request: Request) -> Response {
             host.request_redraw();
             Response::Redrawn
         }
+        Request::GenerationOptions {} => Response::GenerationOptions(
+            crate::generation::GENERATION_OPTIONS
+                .map(str::to_owned)
+                .to_vec(),
+        ),
         Request::SubscribeSession { .. } => Response::Subscribed(Err(protocol_error())),
         Request::PollSession { .. } => Response::SessionUpdate(Err(protocol_error())),
         Request::CloseSession { .. } => Response::Closed(Err(protocol_error())),
@@ -639,8 +666,9 @@ fn protocol_error() -> PluginTuiHostError {
 #[cfg(test)]
 mod tests {
     use super::{
-        CAPABILITY, GenerationStatus, PluginTuiHost, PluginTuiHostError, Request, Response,
-        SessionId, contract,
+        CAPABILITY, GenerationStatus, PluginStructuredGenerationFailure,
+        PluginStructuredGenerationRequest, PluginStructuredGenerationResult, PluginTuiHost,
+        PluginTuiHostError, Request, Response, SessionId, contract,
     };
     use crate::tui::{FocusedTextFieldEditResult, TokioPluginTuiHost};
     use bmux_plugin_sdk::definition::PluginHostServices;
@@ -681,6 +709,109 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert_eq!(future.await.unwrap(), id);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    /// A frontend whose generations are answered by `answer`; a request it does not know is
+    /// refused as hosts refuse it.
+    fn generating_host(
+        answer: impl Fn(Request) -> Option<Response> + Send + Sync + 'static,
+    ) -> TokioPluginTuiHost {
+        let answer = Arc::new(answer);
+        let services = PluginHostServices::new(|_| panic!("synchronous callback")).with_async(
+            move |request| {
+                let answer = Arc::clone(&answer);
+                Box::pin(async move {
+                    Request::decode(&request.operation, &request.payload)
+                        .and_then(|request| answer(request))
+                        .map(|response| response.frame().unwrap())
+                        .ok_or_else(|| bmux_plugin_sdk::PluginError::ServiceProtocol {
+                            details: "refused".to_owned(),
+                        })
+                })
+            },
+        );
+        let (sender, _) = mpsc::channel(1);
+        let mut host = TokioPluginTuiHost::current(sender);
+        host.set_product_host(Some(services));
+        host
+    }
+
+    fn generation(model: Option<&str>) -> PluginStructuredGenerationRequest {
+        PluginStructuredGenerationRequest {
+            source_session_id: None,
+            session_name: "judge".to_owned(),
+            system_prompt: "Answer.".to_owned(),
+            prompt: "Which?".to_owned(),
+            output_name: "choice".to_owned(),
+            output_schema: serde_json::json!({"type": "object"}),
+            timeout_ms: 1_000,
+            model: model.map(str::to_owned),
+            max_output_tokens: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_host_is_told_apart_before_a_named_generation_starts() {
+        let host = generating_host(|request| match request {
+            Request::GenerateStructuredOutput { request } => {
+                assert_eq!(request.model, None, "an older host never sees a name");
+                Some(Response::GenerateStructuredOutput(Ok(Box::new(
+                    PluginStructuredGenerationResult {
+                        output: serde_json::json!({}),
+                        source: None,
+                        usage: None,
+                    },
+                ))))
+            }
+            Request::GenerationOptions {} => None,
+            request => panic!("nothing may start: {request:?}"),
+        });
+        assert!(
+            host.generate_structured_output(generation(None))
+                .await
+                .is_ok()
+        );
+        for refused in [
+            host.generate_structured_output(generation(Some("haiku")))
+                .await,
+            host.generate_observable_structured_output(
+                generation(Some("haiku")),
+                crate::tui::PluginStructuredGenerationControl::default(),
+            )
+            .await,
+        ] {
+            assert!(
+                matches!(refused, Err(PluginTuiHostError::Unsupported(_))),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_named_generation_brings_its_typed_failure_to_the_plugin() {
+        let failure = PluginStructuredGenerationFailure::new(
+            crate::tui::PluginStructuredGenerationFailureKind::OutOfUsage,
+            "no usage left",
+        );
+        let answered = failure.clone();
+        let host = generating_host(move |request| match request {
+            Request::GenerationOptions {} => Some(Response::GenerationOptions(vec![
+                "model".to_owned(),
+                "something newer".to_owned(),
+            ])),
+            Request::GenerateStructuredOutput { request } => {
+                assert_eq!(request.model.as_deref(), Some("haiku"));
+                Some(Response::GenerateStructuredOutput(Err(
+                    PluginTuiHostError::Generation(answered.clone()),
+                )))
+            }
+            request => panic!("unexpected {request:?}"),
+        });
+        assert_eq!(
+            host.generate_structured_output(generation(Some("haiku")))
+                .await,
+            Err(PluginTuiHostError::Generation(failure))
+        );
     }
 
     #[test]
