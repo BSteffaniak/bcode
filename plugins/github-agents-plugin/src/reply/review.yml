@@ -23,7 +23,8 @@ jobs:
   review:
     uses: BSteffaniak/bcode/.github/workflows/review.yml@master
     with:
-      # Built once and used again until it changes. A release can be named instead, or `latest`.
+      # Most runs compile this anew, because GitHub does not let them save it for later ones. Name a
+      # release here, or `latest`, once one has these agents.
       bcode: master
       # Who writes `NAME review` gets a review.
       name: "NAME"

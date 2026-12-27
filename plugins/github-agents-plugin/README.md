@@ -84,6 +84,10 @@ first run takes some minutes longer for it. Later ones of the same repository us
 Bcode's source changes. `init` writes this, because the latest release does not have this plugin yet.
 Once one has it, `latest` or the tag of a release saves the build.
 
+Do that above all for `review` and `mention`. GitHub lets runs that a comment, an issue or
+`pull_request_target` starts read caches but not save them, so most of these compile Bcode anew, unless a
+run of another job has saved the same build before.
+
 ### What the checks need
 
 The checks of `security` and `tests` compile the packages and run their tests. `rustdoc` builds the
