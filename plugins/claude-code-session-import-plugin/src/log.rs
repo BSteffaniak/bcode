@@ -1,8 +1,9 @@
 //! What the entries of a Claude Code session log mean.
 //!
-//! Claude Code writes `projects/<directory>/<session id>.jsonl` and appends one entry per
-//! content block. Subagents write to other files, older versions to `agent-*.jsonl` beside the
-//! sessions or into the session itself, marked `isSidechain`.
+//! Claude Code appends entries to `projects/<directory>/<session id>.jsonl`. A response can span
+//! several entries, and a message entry can hold several content blocks. Subagents write to other
+//! files, older versions to `agent-*.jsonl` beside the sessions or into the session itself, marked
+//! `isSidechain`.
 
 use crate::branch::{Branch, Links};
 use bcode_session_import::ImportFailure;
