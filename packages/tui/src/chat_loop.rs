@@ -772,14 +772,23 @@ impl ChatLoopState {
     /// The frame painted last is on the screen since `now`.
     pub fn mark_presentation_committed(&mut self, now: Instant) {
         self.request_draft_handoff.mark_painted();
-        let covered = self.foreground().is_some();
+        let foreground = self.foreground();
+        let covered = foreground.is_some();
         if let Some(surface) = &mut self.interactive_surface {
             surface.presented(covered, now);
+        }
+        if let Some(dialog) = &mut self.permission_dialog {
+            let covered = self.workspace_review.is_some()
+                || foreground != Some(super::foreground::Foreground::Permission);
+            dialog.presented(covered, now);
         }
     }
 
     /// The user pressed something at `now`, whatever it was meant for.
-    pub fn note_interactive_surface_input(&mut self, now: Instant) {
+    pub fn note_answer_input(&mut self, now: Instant) {
+        if let Some(dialog) = &mut self.permission_dialog {
+            dialog.note_input(now);
+        }
         if let Some(surface) = &mut self.interactive_surface {
             surface.note_input(now);
         }
@@ -7353,7 +7362,7 @@ fn paint_foreground(
         && foreground == Some(super::foreground::Foreground::Permission)
     {
         review.paint(frame, &theme, &effective);
-    } else if let Some(dialog) = &loop_state.permission_dialog
+    } else if let Some(dialog) = &mut loop_state.permission_dialog
         && foreground == Some(super::foreground::Foreground::Permission)
     {
         if let Some(dock) = loop_state.permission_dock {
@@ -7364,6 +7373,7 @@ fn paint_foreground(
         } else {
             permission_dialog_render::render_permission_dialog(dialog, frame, &theme);
         }
+        dialog.note_painted();
     }
     if let Some(dialog) = &loop_state.thinking_dialog
         && foreground == Some(super::foreground::Foreground::Thinking)

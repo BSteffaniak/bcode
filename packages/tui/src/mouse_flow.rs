@@ -57,6 +57,9 @@ pub fn handle_permission_action_mouse(
         let Some(dialog) = loop_state.permission_dialog.as_mut() else {
             return false;
         };
+        if !dialog.was_read() {
+            return false;
+        }
         if hit_id == "permission-confirm:deny" {
             dialog.confirm_pending_decline()
         } else if hit_id == "permission-confirm:cancel" {

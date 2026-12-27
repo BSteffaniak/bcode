@@ -696,6 +696,9 @@ offscreen_focus = "retain"
   keys and a click on the request does nothing. A request that a dialog covered has to be read
   again. This holds for every surface kind; the browser surface follows the same rule
   (`bcode_tui_components::answer_guard`).
+* The permission dialog comes up on its own too, so it follows the same rule for its keys, its
+  digits and its clicks. It holds the keys from the start: what is typed before it could be read is
+  dropped, not sent to the composer. Ctrl-C on a native agent's approval stops the turn at once.
 * A surface that cannot open says why in the status row. Transient failures are retried with a
   growing pause; a permanent one (no renderer for it, an invalid request) is not, and neither holds
   up other requests.

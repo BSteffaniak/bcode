@@ -1513,6 +1513,15 @@ impl BcodeRuntimeModel {
             super::chat_loop::start_cancel_turn(&mut self.chat, &mut self.loop_state);
             return super::invalidation::UiInvalidation::Structural;
         }
+        // What is typed while the dialog comes up was not meant for it.
+        if self
+            .loop_state
+            .permission_dialog
+            .as_ref()
+            .is_some_and(|dialog| !dialog.was_read())
+        {
+            return super::invalidation::UiInvalidation::None;
+        }
         // Numbered actions are chosen by their digit (ignoring digits while a decline
         // confirmation is active so stray number presses cannot confirm a decline).
         let numbered = self.chat.app.presented_theme().unit_chrome.dialogs.actions
@@ -3891,12 +3900,10 @@ impl BcodeRuntimeModel {
         .then_some(action)
     }
 
-    /// Let input reach the visible question only once the user could read it, whatever `event`
-    /// is meant for. The keys then move from the composer to a question that waits for them.
-    fn guard_interactive_surface(
-        &mut self,
-        event: &bmux_tui_runtime::RuntimeEvent<BcodeRuntimeMessage>,
-    ) {
+    /// Let input reach the visible question or permission dialog only once the user could read
+    /// it, whatever `event` is meant for. The keys then move from the composer to a question that
+    /// waits for them; a permission dialog holds them from the start and ignores them until then.
+    fn guard_answers(&mut self, event: &bmux_tui_runtime::RuntimeEvent<BcodeRuntimeMessage>) {
         use bmux_tui::event::MouseEventKind;
         let now = self.transcript_host.now();
         let elapsed = self.loop_state.elapse_interactive_surface_guard(now);
@@ -3908,7 +3915,7 @@ impl BcodeRuntimeModel {
                 _ => false,
             }
         {
-            self.loop_state.note_interactive_surface_input(now);
+            self.loop_state.note_answer_input(now);
         }
         if elapsed {
             // The cursor moves too.
@@ -5277,7 +5284,7 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
         {
             self.page_proposals.typed(Instant::now());
         }
-        self.guard_interactive_surface(&event);
+        self.guard_answers(&event);
         // Normalize through the existing application path. Keep the token on this stack:
         // any early return/error drops it as recovery-required, never as acknowledgment.
         let (event, mut frontend_completion) = match event {
@@ -10245,10 +10252,8 @@ mod tests {
         use bmux_tui::geometry::Rect;
         use bmux_tui_runtime::{Program, RuntimeEvent};
 
-        let mut model = root_test_model();
-        let mut config = model.chat.app.tui_config().clone();
-        config.interactions.placement = bcode_config::TuiInteractionPlacement::Pinned;
-        model.chat.app.apply_tui_config(config);
+        let mut screen = QuestionScreen::new();
+        let model = &mut screen.model;
         let surface = question_surface_with_questions_for_root_test(
             model.settings.keymap(),
             serde_json::json!([{
@@ -10263,7 +10268,7 @@ mod tests {
             .install_interactive_surface_for_test(surface);
         let mut bytes = Vec::new();
         let mut terminal = bmux_tui::terminal::Terminal::new(&mut bytes, Rect::new(0, 0, 80, 30));
-        paint_focused_owner_for_root_test(&mut model, &mut terminal);
+        paint_focused_owner_for_root_test(model, &mut terminal);
         let key = |name| {
             RuntimeEvent::Terminal(Event::Key(bmux_keyboard::parse_key_stroke(name).unwrap()))
         };
@@ -10279,7 +10284,7 @@ mod tests {
         model.update(key("escape")).unwrap();
         assert!(!model.chat.app.child_panel_open());
         model.update(key("a")).unwrap();
-        paint_focused_owner_for_root_test(&mut model, &mut terminal);
+        paint_focused_owner_for_root_test(model, &mut terminal);
         assert_eq!(
             model
                 .loop_state
@@ -10291,22 +10296,11 @@ mod tests {
         );
 
         model.chat.app.open_child_panel();
-        model.loop_state.permission_dialog = Some(
-            super::super::permission_dialog::PermissionDialogState::new(sample_batch_permission())
-                .with_batch_remaining(5),
-        );
-        model.update(key("escape")).unwrap();
-        assert!(
-            model
-                .loop_state
-                .permission_dialog
-                .as_ref()
-                .unwrap()
-                .pending_decline()
-                .is_some()
-        );
-        assert!(model.chat.app.child_panel_focused());
-        drop(model);
+        screen.read_permission();
+        screen.key("escape");
+        assert_eq!(screen.permission(), Some(("deny once", true)));
+        assert!(screen.model.chat.app.child_panel_focused());
+        drop(screen);
     }
 
     #[tokio::test]
@@ -11297,7 +11291,8 @@ X"
         .await
     }
 
-    /// A pinned terminal in simulated time, for what happens around a question that opens.
+    /// A pinned terminal in simulated time, for what happens around a question or a permission
+    /// request that comes up.
     struct QuestionScreen {
         model: super::BcodeRuntimeModel,
         now: std::time::Instant,
@@ -11419,6 +11414,58 @@ X"
             ));
         }
 
+        /// Let a permission request come up.
+        fn ask_permission(&mut self) {
+            self.model.loop_state.permission_dialog = Some(
+                super::super::permission_dialog::PermissionDialogState::new(
+                    sample_batch_permission(),
+                )
+                .with_batch_remaining(5),
+            );
+        }
+
+        /// A screen with a permission request that the user has read.
+        fn with_read_permission() -> Self {
+            let mut screen = Self::new();
+            screen.read_permission();
+            screen
+        }
+
+        /// Let a permission request come up and leave it alone until it could be read.
+        fn read_permission(&mut self) {
+            self.ask_permission();
+            self.paint();
+            self.wait(READ_TIME);
+        }
+
+        /// Press the painted control `id`.
+        fn click_control(&mut self, id: &str) {
+            let area = self
+                .model
+                .committed_hits
+                .regions()
+                .iter()
+                .find(|hit| hit.id.as_str() == id)
+                .expect("painted control")
+                .area;
+            self.send(bmux_tui::event::Event::Mouse(
+                bmux_tui::event::MouseEvent::new(
+                    bmux_tui::event::MouseEventKind::Down(bmux_tui::event::MouseButton::Left),
+                    bmux_tui::geometry::Point::new(area.x, area.y),
+                ),
+            ));
+        }
+
+        /// The focused choice and whether a decline waits for its confirmation, while the
+        /// permission request is open.
+        fn permission(&self) -> Option<(&'static str, bool)> {
+            self.model
+                .loop_state
+                .permission_dialog
+                .as_ref()
+                .map(|dialog| (dialog.focused_label(), dialog.pending_decline().is_some()))
+        }
+
         fn answer(&mut self) -> Option<bcode_session_models::ToolExchangeResolution> {
             self.model.loop_state.latched_surface_outcome_for_test()
         }
@@ -11506,6 +11553,115 @@ X"
                 drop(screen);
             }
         }
+    }
+
+    /// The theme whose dialogs have numbered actions.
+    fn number_dialog_actions(model: &mut super::BcodeRuntimeModel) {
+        model.chat.app.restore_profile(Some("claude-code-layout"));
+        assert_eq!(
+            model.chat.app.presented_theme().unit_chrome.dialogs.actions,
+            bcode_tui_theme::chrome::DialogActions::Numbered
+        );
+    }
+
+    #[tokio::test]
+    async fn typing_does_not_answer_a_permission_request_that_was_not_read() {
+        for numbered in [false, true] {
+            let mut screen = QuestionScreen::new();
+            if numbered {
+                number_dialog_actions(&mut screen.model);
+            }
+            screen.ask_permission();
+            // Not painted yet, however long that takes.
+            screen.wait(READ_TIME * 4);
+            screen.key("enter");
+            screen.paint();
+            for key in ["1", "y", "a", "d", "down", "escape", "enter", "2", "enter"] {
+                screen.wait(READ_TIME / 3);
+                screen.key(key);
+                screen.paint();
+                assert_eq!(
+                    screen.permission(),
+                    Some(("approve once", false)),
+                    "{key}; numbered: {numbered}"
+                );
+            }
+
+            screen.wait(READ_TIME);
+            screen.key(if numbered { "1" } else { "enter" });
+            assert_eq!(screen.permission(), None, "read; numbered: {numbered}");
+            drop(screen);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_double_press_on_one_permission_request_does_not_answer_the_next() {
+        for click in [false, true] {
+            let press = |screen: &mut QuestionScreen| {
+                if click {
+                    screen.click_control("permission-action:0");
+                } else {
+                    screen.key("enter");
+                }
+            };
+            let mut screen = QuestionScreen::with_read_permission();
+            press(&mut screen);
+            assert_eq!(screen.permission(), None, "click: {click}");
+
+            screen.ask_permission();
+            screen.paint();
+            screen.wait(READ_TIME / 5);
+            press(&mut screen);
+            assert!(screen.permission().is_some(), "click: {click}");
+            screen.wait(READ_TIME);
+            press(&mut screen);
+            assert_eq!(screen.permission(), None, "click: {click}");
+            drop(screen);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_permission_request_that_was_covered_has_to_be_read_again() {
+        let mut screen = QuestionScreen::with_read_permission();
+        screen
+            .model
+            .loop_state
+            .open_session_picker(&mut screen.model.chat);
+        screen.model.synchronize_screen();
+        screen.paint();
+        screen.wait(READ_TIME);
+        screen.key("escape");
+        screen.paint();
+        screen.key("enter");
+        assert!(screen.permission().is_some());
+        screen.wait(READ_TIME);
+        screen.key("enter");
+        assert_eq!(screen.permission(), None);
+        drop(screen);
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_stops_a_native_turn_although_its_approval_was_not_read() {
+        let owner = bcode_session_models::SessionId::new();
+        let mut screen = QuestionScreen::with_model(managed_root_test_model(owner));
+        let approval = crate::managed_flow::tests::interaction(
+            bcode_session_view_models::external::ExternalInteractionKind::Approval,
+            "a",
+        );
+        screen
+            .model
+            .chat
+            .app
+            .set_pending_external_interactions_for_test(vec![approval]);
+        assert!(crate::managed_flow::reconcile_interactions(
+            &mut screen.model.chat,
+            &mut screen.model.loop_state
+        ));
+        screen.key("enter");
+        assert!(screen.permission().is_some());
+        screen.key("ctrl+c");
+        assert_eq!(screen.permission(), None);
+        drop(screen);
     }
 
     #[tokio::test]
@@ -13828,117 +13984,49 @@ X"
 
     #[tokio::test]
     async fn permission_batch_dialog_requires_deliberate_confirmation_for_decline_via_keys() {
-        use bmux_tui::event::Event;
+        let mut screen = QuestionScreen::with_read_permission();
 
-        let mut model = root_test_model();
-        model.loop_state.permission_dialog = Some(
-            super::super::permission_dialog::PermissionDialogState::new(sample_batch_permission())
-                .with_batch_remaining(5),
-        );
-
-        let key = |code| Event::Key(bmux_keyboard::KeyStroke::simple(code));
         // Repeated Esc and Esc+Enter must never decline a batch item.
-        let _ = model.route_terminal_event(key(bmux_keyboard::KeyCode::Escape));
+        screen.key("escape");
+        assert!(screen.permission().expect("dialog open").1);
+        screen.key("escape");
+        assert!(!screen.permission().expect("dialog open").1);
+        screen.key("escape");
+        screen.key("enter");
         assert!(
-            model
-                .loop_state
-                .permission_dialog
-                .as_ref()
-                .expect("dialog open")
-                .pending_decline()
-                .is_some()
-        );
-        let _ = model.route_terminal_event(key(bmux_keyboard::KeyCode::Escape));
-        assert!(
-            model
-                .loop_state
-                .permission_dialog
-                .as_ref()
-                .expect("dialog open")
-                .pending_decline()
-                .is_none()
-        );
-        let _ = model.route_terminal_event(key(bmux_keyboard::KeyCode::Escape));
-        let _ = model.route_terminal_event(key(bmux_keyboard::KeyCode::Enter));
-        assert!(
-            model.loop_state.permission_dialog.is_some(),
+            screen.permission().is_some(),
             "Esc followed by Enter must activate Cancel rather than declining"
         );
 
         // Stray typing ("done") must not decline either.
-        for ch in ['d', 'o', 'n', 'e'] {
-            let _ = model.route_terminal_event(key(bmux_keyboard::KeyCode::Char(ch)));
+        for key in ["d", "o", "n", "e"] {
+            screen.key(key);
             assert!(
-                model.loop_state.permission_dialog.is_some(),
-                "stray character '{ch}' must not immediately decline"
+                screen.permission().is_some(),
+                "stray character '{key}' must not immediately decline"
             );
         }
         // Confirming with Enter after 'd' armed confirmation deliberately declines once.
-        let _ = model.route_terminal_event(key(bmux_keyboard::KeyCode::Enter));
-        let closed = model.loop_state.permission_dialog.is_none();
-        let status = model.chat.app.status().to_owned();
-        drop(model);
+        screen.key("enter");
+        let closed = screen.permission().is_none();
+        let status = screen.model.chat.app.status().to_owned();
+        drop(screen);
         assert!(closed);
         assert!(status.contains("deny once"), "unexpected status: {status}");
     }
 
     #[tokio::test]
     async fn permission_batch_dialog_requires_deliberate_confirmation_for_decline_via_mouse() {
-        use bmux_tui::event::{Event, MouseButton, MouseEvent, MouseEventKind};
-        use bmux_tui::geometry::{Point, Rect};
-        use bmux_tui_runtime::Presenter;
-
-        let mut model = root_test_model();
-        model.loop_state.permission_dialog = Some(
-            super::super::permission_dialog::PermissionDialogState::new(sample_batch_permission())
-                .with_batch_remaining(5),
-        );
-
-        let area = Rect::new(0, 0, 100, 32);
-        let mut bytes = Vec::new();
-        let mut terminal = bmux_tui::terminal::Terminal::new(&mut bytes, area);
-        super::bcode_runtime_presenter(&mut terminal)
-            .present(&mut model)
-            .expect("present choices");
-        let deny_area = model
-            .committed_hits
-            .regions()
-            .iter()
-            .find(|hit| hit.id.as_str() == "permission-action:1")
-            .expect("deny once hit")
-            .area;
-        let _ = model.route_terminal_event(Event::Mouse(MouseEvent::new(
-            MouseEventKind::Down(MouseButton::Left),
-            Point::new(deny_area.x, deny_area.y),
-        )));
-        assert!(
-            model
-                .loop_state
-                .permission_dialog
-                .as_ref()
-                .expect("confirming")
-                .pending_decline()
-                .is_some()
-        );
+        let mut screen = QuestionScreen::with_read_permission();
+        screen.click_control("permission-action:1");
+        assert!(screen.permission().expect("confirming").1);
 
         // Present confirmation UI and click Confirm deny once to deliberately decline.
-        super::bcode_runtime_presenter(&mut terminal)
-            .present(&mut model)
-            .expect("present confirmation");
-        let confirm_area = model
-            .committed_hits
-            .regions()
-            .iter()
-            .find(|hit| hit.id.as_str() == "permission-confirm:deny")
-            .expect("confirm deny hit")
-            .area;
-        let _ = model.route_terminal_event(Event::Mouse(MouseEvent::new(
-            MouseEventKind::Down(MouseButton::Left),
-            Point::new(confirm_area.x, confirm_area.y),
-        )));
-        let closed = model.loop_state.permission_dialog.is_none();
-        let status = model.chat.app.status().to_owned();
-        drop(model);
+        screen.paint();
+        screen.click_control("permission-confirm:deny");
+        let closed = screen.permission().is_none();
+        let status = screen.model.chat.app.status().to_owned();
+        drop(screen);
         assert!(closed, "clicking Confirm deny must resolve and close");
         assert!(status.contains("deny once"), "unexpected status: {status}");
     }

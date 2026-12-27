@@ -1,12 +1,14 @@
 //! Native configured-keymap adapter for the shared permission decision policy.
 use super::keymap::BmuxAction;
 use bcode_session_view_models::PermissionView;
+use bcode_tui_components::answer_guard::AnswerGuard;
 use bcode_tui_components::permission::decision::{
     PermissionAction, PermissionDialogState as SharedState,
 };
 pub use bcode_tui_components::permission::decision::{
     PermissionChoice, PermissionChoiceScope, PermissionDialogOutcome, PermissionDialogResolution,
 };
+use std::time::Instant;
 
 /// Who receives the decision made in a permission dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +30,9 @@ pub enum PermissionOrigin {
 pub struct PermissionDialogState {
     state: SharedState,
     origin: PermissionOrigin,
+    guard: AnswerGuard,
+    /// Whether the frame painted last shows the dialog.
+    painted: bool,
 }
 impl std::ops::Deref for PermissionDialogState {
     type Target = SharedState;
@@ -47,6 +52,8 @@ impl PermissionDialogState {
         Self {
             state: SharedState::new(permission),
             origin: PermissionOrigin::Native,
+            guard: AnswerGuard::Unseen,
+            painted: false,
         }
     }
     /// Attach the exact count of currently pending requests sharing this permission's batch.
@@ -67,7 +74,32 @@ impl PermissionDialogState {
                 generation,
                 request_id,
             },
+            guard: AnswerGuard::Unseen,
+            painted: false,
         }
+    }
+    /// Note that the frame being painted shows the dialog.
+    pub const fn note_painted(&mut self) {
+        self.painted = true;
+    }
+    /// The frame painted last is on the screen since `now`. A dialog that something `covered`
+    /// has to be read again: input meant for what covered it is not meant for the dialog.
+    pub const fn presented(&mut self, covered: bool, now: Instant) {
+        let painted = std::mem::replace(&mut self.painted, false);
+        if covered {
+            self.guard = AnswerGuard::Unseen;
+        } else {
+            self.guard.presented(painted, now);
+        }
+    }
+    /// The user pressed something at `now`, whatever it was meant for.
+    pub fn note_input(&mut self, now: Instant) {
+        self.guard.input(now);
+    }
+    /// Whether the user could read the request, so that a key or a click may act on it.
+    #[must_use]
+    pub const fn was_read(&self) -> bool {
+        self.guard.is_open()
     }
     /// Recipient of this dialog's decision.
     #[must_use]
