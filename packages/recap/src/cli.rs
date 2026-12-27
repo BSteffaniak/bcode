@@ -94,13 +94,13 @@ pub struct ModelOptions {
     /// Existing configured authentication profile reference, never a credential.
     #[arg(long)]
     pub auth_profile: Option<String>,
-    /// Configuration context to select from the explicit file.
+    /// Configuration context to select.
     #[arg(long)]
     pub context: Option<String>,
     /// Maximum output tokens for each inference request.
     #[arg(long, default_value = "8192", value_parser = clap::value_parser!(u32).range(1..))]
     pub max_output_tokens: u32,
-    /// Wall-clock deadline for model inference, in seconds.
+    /// Wall-clock deadline for each inference request, in seconds.
     #[arg(long, default_value = "180", value_parser = positive_u64)]
     pub model_timeout_seconds: u64,
     /// Maximum JSON prompt bytes (over-budget evidence is rejected, not silently dropped).

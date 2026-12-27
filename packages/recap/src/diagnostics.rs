@@ -20,7 +20,7 @@ pub enum Phase {
     Download,
     /// Decode downloaded timestamped captions.
     Captions,
-    /// Local acquisition.
+    /// Start of source acquisition; all of it for local sources.
     Acquisition,
     /// Probe source media tracks/duration.
     Probe,
@@ -133,7 +133,7 @@ pub struct TimedEvent {
 pub struct Report {
     /// Report compatibility version.
     pub version: u32,
-    /// Random operation identity, independent of source/model content.
+    /// Caller-assigned operation identity, independent of source/model content.
     pub operation_id: String,
     /// Bounded events (at most 128); missing events never imply success.
     pub events: Vec<TimedEvent>,

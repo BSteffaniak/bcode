@@ -542,9 +542,10 @@ impl Engine<'_> {
     /// [`ModelExecutor::recovery_identity`] and model settings (see
     /// [`ModelExecutor::changed_configuration`]) continues the newest such attempt. If any of them
     /// differs, a further attempt starts, whose ID ends in `.2`, `.3` and so on; the earlier ones stay
-    /// resumable until a refinement is committed. The identity must not be `None`. Repeating
-    /// an unresolved model call requires [`Self::resume_generation`] with approval, and
-    /// [`Self::restart_refinement`] gives up an attempt that cannot succeed.
+    /// resumable until a refinement is committed. With an identity of `None`, every call starts
+    /// a new attempt, which cannot be resumed. Repeating an unresolved model call requires
+    /// [`Self::resume_generation`] with approval, and [`Self::restart_refinement`] gives up an
+    /// attempt that cannot succeed.
     ///
     /// Supporting illustrations are shown to the model as far as the image byte budget allows.
     /// The successor keeps those that it names, with their recorded origin, and drops the

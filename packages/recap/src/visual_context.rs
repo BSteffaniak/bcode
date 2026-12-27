@@ -40,7 +40,7 @@ pub struct IllustrationOrigin {
     pub attribution: String,
     /// Recognized license identifier.
     pub license: String,
-    /// Source-provided license details URL.
+    /// Source-provided license details URL, or a general licensing page if it gives no HTTPS one.
     pub license_url: String,
     /// What this supporting illustration explains.
     pub purpose: String,
