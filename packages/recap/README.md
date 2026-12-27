@@ -88,7 +88,7 @@ A failed `recap refine` prints the ID to resume. If resuming cannot succeed, `re
 starts another attempt with the same focus and model, and pays for its calls again. Recovery rejects
 another model, provider, model settings or account rules, and names what changed; other
 configuration changes do not matter. Creating again with the ID of an interrupted generation follows
-the same rule. A generation that an older version of the standalone `recap` saved can be resumed only
+the same rule, and also rejects another timeout, output token limit or any edit of a `--model-config` file. A generation that an older version of the standalone `recap` saved can be resumed only
 while its whole configuration is unchanged; one that the plugin of version 0.0.1-alpha.1 saved cannot
 be resumed by a newer daemon. Recovery also rejects changed requests/policies,
 damaged checkpoints and concurrent owners. Completed

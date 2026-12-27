@@ -448,14 +448,14 @@ impl Engine<'_> {
         resume: bool,
     ) -> Result<RecapDocument, EngineError> {
         check_cancelled(cancel)?;
-        let preparation =
-            crate::generation::digest(&format!("recap-engine-v2:{:?}", self.options))?;
-        let journal = crate::generation::Journal::open(
+        let journal = crate::generation::Journal::open_kind(
             self.store.generation_root(),
             request,
             self.executor.recovery_identity(),
-            preparation,
+            self.preparation()?,
             retry_uncertain,
+            crate::generation::Kind::Create,
+            Some(self.executor),
         )?;
         if self
             .store
@@ -716,6 +716,7 @@ impl Engine<'_> {
             preparation,
             retry_uncertain,
             crate::generation::Kind::Refine,
+            Some(self.executor),
         )?;
         journal.save_model_configuration(self.executor.resume_configuration())?;
         journal.write("configuration.json", &self.options)?;

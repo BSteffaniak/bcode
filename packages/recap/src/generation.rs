@@ -5,6 +5,7 @@ use crate::{
         AnalysisFuture, AnalysisRequest, AnalysisResponse, ModelError, ModelExecutor, ModelFuture,
         ModelRequest, ModelResponse,
     },
+    model_configuration::ResumeModelConfiguration,
     process::Cancellation,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -139,6 +140,34 @@ pub fn changed_selection(saved: &str, current: &str) -> Option<Vec<String>> {
             .collect()
     })
 }
+/// Name what differs between the settings saved in `root` and those of `model`, given that their
+/// identities differ. Empty if there are none, or they cannot be read.
+fn changed_model(root: &Path, model: &dyn ModelExecutor) -> Vec<String> {
+    let saved = record::<ResumeModelConfiguration>(root, "model.json");
+    let (Ok(Some(saved)), Some(current)) = (saved, model.resume_configuration()) else {
+        return Vec::new();
+    };
+    let mut changed = Vec::from_iter(model.changed_configuration(&saved));
+    let (before, now) = (&saved.options, &current.options);
+    if before.timeout != now.timeout {
+        changed.push("timeout".to_owned());
+    }
+    if before.max_output_tokens != now.max_output_tokens {
+        changed.push("output token limit".to_owned());
+    }
+    if before.config_path != now.config_path {
+        changed.push("choice of model configuration file".to_owned());
+    }
+    // The identity covers the whole file, but the saved settings only what the model depends on.
+    // They are also replaced when a resume overrides them, and the identity is not.
+    if changed.is_empty() && before == now && !now.config_path.as_os_str().is_empty() {
+        changed.push(
+            "model configuration file, or the model options that it was last resumed with,"
+                .to_owned(),
+        );
+    }
+    changed
+}
 /// Name the generation that refines `document` into `revision`.
 #[must_use]
 pub fn refinement_id(document: &str, revision: u64) -> String {
@@ -250,8 +279,10 @@ impl Journal {
             preparation,
             retry_uncertain,
             Kind::Create,
+            None,
         )
     }
+    /// Like [`Self::open`]. `model` only explains a refusal, from the settings saved for it.
     pub(crate) fn open_kind(
         root: &Path,
         request: &GenerateRequest,
@@ -259,6 +290,7 @@ impl Journal {
         preparation: String,
         retry_uncertain: bool,
         kind: Kind,
+        model: Option<&dyn ModelExecutor>,
     ) -> Result<Self> {
         let valid = match kind {
             Kind::Create => crate::contracts::validate_id(&request.id).is_ok(),
@@ -319,10 +351,17 @@ impl Journal {
                 &identity_with_parts(saved, &saved_parts.clone().unwrap_or_default()),
                 &identity_with_parts(current, &parts),
             );
-            if names.as_ref().is_some_and(Vec::is_empty) {
-                return Err(Error::Unrecorded);
+            if let Some(names) = names {
+                let settings = model.map_or_else(Vec::new, |model| changed_model(&root, model));
+                let names = if settings.is_empty() { names } else { settings };
+                if names.is_empty() && changed.is_empty() {
+                    return Err(Error::Unrecorded);
+                }
+                if names.is_empty() {
+                    changed.push("model selection or settings".to_owned());
+                }
+                changed.extend(names);
             }
-            changed.extend(names.into_iter().flatten());
             if !changed.is_empty() {
                 return Err(Error::Changed(changed.join(" and ")));
             }
@@ -530,14 +569,10 @@ impl Journal {
     /// Read saved model references without resolving providers or acquiring execution ownership.
     /// # Errors
     /// Rejects unsupported, damaged, unsafe or differently bound settings.
-    pub fn model_configuration(
-        store: &Path,
-        id: &str,
-    ) -> Result<Option<crate::model_configuration::ResumeModelConfiguration>> {
+    pub fn model_configuration(store: &Path, id: &str) -> Result<Option<ResumeModelConfiguration>> {
         let status = Self::inspect(store, id)?;
         let directory = directory(&store.join("generations").join(id))?;
-        let saved: Option<crate::model_configuration::ResumeModelConfiguration> =
-            record(&directory, "model.json")?;
+        let saved: Option<ResumeModelConfiguration> = record(&directory, "model.json")?;
         if let Some(saved) = &saved {
             Self::validate_model_configuration(&status, saved)?;
         }
@@ -545,7 +580,7 @@ impl Journal {
     }
     fn validate_model_configuration(
         status: &Status,
-        saved: &crate::model_configuration::ResumeModelConfiguration,
+        saved: &ResumeModelConfiguration,
     ) -> Result<()> {
         if saved.version != 1 || status.executor.as_ref() != Some(&saved.identity) {
             return Err(Error::Invalid(
@@ -556,7 +591,7 @@ impl Journal {
     }
     pub(crate) fn save_model_configuration(
         &self,
-        saved: Option<crate::model_configuration::ResumeModelConfiguration>,
+        saved: Option<ResumeModelConfiguration>,
     ) -> Result<()> {
         if let Some(saved) = saved {
             Self::validate_model_configuration(&self.status, &saved)?;
@@ -618,13 +653,10 @@ impl ModelExecutor for Executor<'_> {
     fn recovery_identity(&self) -> Option<String> {
         self.inner.recovery_identity()
     }
-    fn resume_configuration(&self) -> Option<crate::model_configuration::ResumeModelConfiguration> {
+    fn resume_configuration(&self) -> Option<ResumeModelConfiguration> {
         self.inner.resume_configuration()
     }
-    fn changed_configuration(
-        &self,
-        saved: &crate::model_configuration::ResumeModelConfiguration,
-    ) -> Option<String> {
+    fn changed_configuration(&self, saved: &ResumeModelConfiguration) -> Option<String> {
         self.inner.changed_configuration(saved)
     }
     fn execute<'a>(&'a self, request: ModelRequest, cancel: &'a Cancellation) -> ModelFuture<'a> {
@@ -879,6 +911,7 @@ mod tests {
                 "policy".into(),
                 false,
                 kind,
+                None,
             )
         };
         assert!(open(Kind::Create).is_err(), "a document ID stays bounded");
@@ -944,6 +977,112 @@ mod tests {
         // Continuing adds them.
         open(&request(), saved, "policy").unwrap();
         assert!(parts.exists());
+    }
+    /// Has an identity of everything, like the standalone executor, and names only the model.
+    struct Settings(crate::model_configuration::ModelConfiguration, &'static str);
+    impl ModelExecutor for Settings {
+        fn recovery_identity(&self) -> Option<String> {
+            Some(identity(&format!("{:?}{}", self.0, self.1)))
+        }
+        fn resume_configuration(&self) -> Option<ResumeModelConfiguration> {
+            Some(ResumeModelConfiguration {
+                version: 1,
+                identity: self.recovery_identity()?,
+                options: self.0.clone(),
+                selection_fingerprint: String::new(),
+                config_fingerprint: None,
+            })
+        }
+        fn changed_configuration(&self, saved: &ResumeModelConfiguration) -> Option<String> {
+            (saved.options.model != self.0.model).then(|| "model".into())
+        }
+        fn execute<'a>(&'a self, _: ModelRequest, _: &'a Cancellation) -> ModelFuture<'a> {
+            panic!("only opened")
+        }
+    }
+    #[test]
+    fn a_refusal_names_changes_from_the_saved_model_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = crate::model_configuration::ModelConfiguration {
+            config_path: "/config.toml".into(),
+            profile: None,
+            context: None,
+            model: Some("one".into()),
+            provider: None,
+            endpoint: None,
+            auth_profile: None,
+            max_output_tokens: 1000,
+            timeout: std::time::Duration::from_secs(1),
+        };
+        let open = |request: &GenerateRequest, model: &Settings, preparation: &str| {
+            Journal::open_kind(
+                directory.path(),
+                request,
+                model.recovery_identity(),
+                preparation.into(),
+                false,
+                Kind::Create,
+                Some(model),
+            )
+        };
+        let refusal = |request: &GenerateRequest, model: &Settings, preparation: &str| {
+            open(request, model, preparation).err().unwrap().to_string()
+        };
+        let saved = Settings(original.clone(), "file");
+        let journal = open(&request(), &saved, "policy").unwrap();
+        journal
+            .save_model_configuration(saved.resume_configuration())
+            .unwrap();
+        drop(journal);
+
+        let mut model = original.clone();
+        model.model = Some("two".into());
+        let mut timeout = original.clone();
+        timeout.timeout *= 2;
+        let mut several = model.clone();
+        several.timeout *= 2;
+        several.max_output_tokens *= 2;
+        several.config_path = "/other.toml".into();
+        for (options, changed) in [
+            (model.clone(), "its model changed"),
+            (timeout, "its timeout changed"),
+            (
+                several,
+                "its model and timeout and output token limit and choice of model configuration file changed",
+            ),
+        ] {
+            let message = refusal(&request(), &Settings(options, "file"), "policy");
+            assert!(message.contains(changed), "{message}");
+        }
+        let edited = Settings(original, "edited file");
+        let message = refusal(&request(), &edited, "policy");
+        assert!(
+            message.contains("its model configuration file"),
+            "{message}"
+        );
+        let mut other = request();
+        other.source_title = "Other".into();
+        let message = refusal(&other, &Settings(model, "file"), "other");
+        assert!(
+            message.contains("its request and source policy and model changed"),
+            "{message}"
+        );
+
+        // Without saved settings, what else changed is still named.
+        fs::remove_file(
+            directory
+                .path()
+                .join("generations/recovery-test/model.json"),
+        )
+        .unwrap();
+        let message = refusal(&other, &edited, "policy");
+        assert!(
+            message.contains("its request and model selection or settings changed"),
+            "{message}"
+        );
+        let message = refusal(&request(), &edited, "policy");
+        assert!(message.contains("not recorded"), "{message}");
+        open(&request(), &saved, "policy").unwrap();
     }
     #[test]
     fn ownership_versions_damage_and_changed_selection_fail_closed() {
