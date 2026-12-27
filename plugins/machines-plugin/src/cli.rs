@@ -2,7 +2,7 @@
 use crate::{
     care,
     carry::{self, ended, forget_work, keep_work},
-    choose::{AT_ONCE, Chosen, One, Which, at_once, choose, is_pattern},
+    choose::{AT_ONCE, Chosen, LOOKS_AT_ONCE, One, Which, at_once, choose, is_pattern},
     claude::{self, ClaudeSignIn, SignIn},
     config::{self, AgentConfig, MachinesConfig, Settings},
     copy,
@@ -30,6 +30,7 @@ use bcode_session_models::{SessionId, SessionSummary};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use futures_util::future::BoxFuture;
 use std::{
+    collections::BTreeSet,
     fmt::Write as _,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -218,7 +219,7 @@ enum Operation {
     /// Set a machine up again, giving it a new identity at the broker.
     ///
     /// Use it after a failure, or to change what kind of machine it is. It adds no layers; `apply`
-    /// does.
+    /// does. Asks before it replaces files that were changed there.
     Setup {
         name: String,
         /// Kind of machine, from the configuration [default: as before].
@@ -227,18 +228,24 @@ enum Operation {
         /// What Claude Code signs in with there.
         #[arg(long, value_name = "SIGN_IN")]
         claude: Option<ClaudeSignIn>,
+        /// Do not ask, whatever is replaced.
+        #[arg(long, short)]
+        yes: bool,
     },
     /// Send your current configuration, Git identity and credentials to machines again.
     ///
     /// `open` and `start` do this by themselves when something changed. They do not notice new
-    /// output of a credential's command, and send none of Bcode's configuration, such as
-    /// instructions and skills, where its settings were edited; this sets those aside as
+    /// output of a credential's command, and replace nothing that was changed on the machine. This
+    /// names what was changed and asks before it is replaced. Edited settings are also set aside as
     /// `bcode.toml.replaced`.
     ///
     /// `--all` and patterns mean the running machines that were set up from this computer.
     Sync {
         #[command(flatten)]
         which: Which,
+        /// Do not ask, whatever is replaced.
+        #[arg(long, short)]
+        yes: bool,
     },
     /// Add layers from the configuration to machines. Those they already have are skipped.
     Apply(Apply),
@@ -330,7 +337,7 @@ struct Prepare {
     /// Hours it may take before the machine stops by itself [default: as configured, else 2].
     #[arg(long)]
     hours: Option<f64>,
-    /// Do not ask, should the provider say that something is lost with it.
+    /// Do not ask, whatever is replaced or the provider says is lost with it.
     #[arg(long, short)]
     yes: bool,
 }
@@ -447,6 +454,9 @@ struct Add {
     /// Sign Claude Code in there, in place of the sign-in it has.
     #[arg(long, value_name = "SIGN_IN")]
     claude: Option<ClaudeSignIn>,
+    /// Do not ask, whatever is replaced.
+    #[arg(long, short)]
+    yes: bool,
 }
 
 /// The command contribution for statically linked hosts.
@@ -576,6 +586,7 @@ async fn run_with(
             name,
             profile,
             claude,
+            yes,
         } => {
             let (provider, machine) = find(providers, &name).await?;
             let mut record = record::load(&provider.info.provider_id, &machine).unwrap_or_default();
@@ -584,10 +595,11 @@ async fn run_with(
             }
             record.claude = claude.or(record.claude);
             let wares = Wares::read(settings, provider, record, false).await?;
+            wares.agree(provider, &machine, SET_UP, yes).await?;
             wares.set_up(provider, &machine).await?;
             setup::use_new_settings(provider, &machine).await
         }
-        Operation::Sync { which } => sync(providers, settings, &which).await,
+        Operation::Sync { which, yes } => sync(providers, settings, &which, yes).await,
         // Handled above: they need neither providers nor a daemon.
         Operation::ClaudeToken { .. }
         | Operation::GithubLogin { .. }
@@ -941,6 +953,46 @@ impl Wares {
         })
     }
 
+    /// Whether a machine gets more than files. A computer the user already had is left alone, unless
+    /// it has something to give back.
+    fn shares(&self, provider: &Provider<'_>, machine: &Machine) -> bool {
+        let before = record::load(&provider.info.provider_id, machine);
+        let untouched = before.is_none_or(|before| before.sent == self.record.sent);
+        !(provider.info.existing && self.share.is_empty() && untouched)
+    }
+
+    /// What was changed on a machine and would be replaced by sending everything again, one line each.
+    /// `files` tells that those of the settings are sent too, as when it is set up.
+    async fn replaced(
+        &self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+        files: bool,
+    ) -> Result<Vec<String>, String> {
+        let files = if files { &*self.config.files } else { &[] };
+        if files.is_empty() && !self.shares(provider, machine) {
+            return Ok(Vec::new());
+        }
+        let files = setup::home_paths("files", files)?;
+        let changed = self.share.changed(provider, machine, &files).await?;
+        Ok(ending::replaced(&changed.all()))
+    }
+
+    /// Ask before setting a machine up replaces files that were changed there.
+    async fn agree(
+        &self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+        words: (&str, &str),
+        yes: bool,
+    ) -> Result<(), String> {
+        if yes {
+            return Ok(());
+        }
+        let lines = self.replaced(provider, machine, true).await?;
+        ending::agree_to(words, &[Lost::of(machine.name.clone(), &lines)], yes)
+    }
+
     async fn set_up(mut self, provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
         self.share.complete().await?;
         install::ensure(provider, machine, self.config.bcode.as_deref()).await?;
@@ -966,19 +1018,18 @@ impl Wares {
         record::save(provider, machine, &self.record)
     }
 
-    /// Send what may have changed, without setting the machine up from the start.
+    /// Send what may have changed, without setting the machine up from the start. Returns whether
+    /// everything was sent, which is so unless something was changed there and is not to be replaced.
     async fn send(
         mut self,
         provider: &Provider<'_>,
         machine: &Machine,
         replace: bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         self.share.complete().await?;
-        let before = record::load(&provider.info.provider_id, machine);
-        // A computer the user already had is left alone, unless it has something to give back.
-        let untouched = before.is_none_or(|before| before.sent == self.record.sent);
-        let shares = !(provider.info.existing && self.share.is_empty() && untouched);
-        if shares && !self.share.send(provider, machine, replace).await? {
+        let shares = self.shares(provider, machine);
+        let whole = !shares || self.share.send(provider, machine, replace).await?;
+        if !whole {
             // They differ until they are sent, so that this is told again.
             self.record.sent = None;
         }
@@ -988,9 +1039,13 @@ impl Wares {
         if shares {
             setup::use_new_settings(provider, machine).await?;
         }
-        record::save(provider, machine, &self.record)
+        record::save(provider, machine, &self.record)?;
+        Ok(whole)
     }
 }
+
+/// What a question says is done when a machine is set up.
+const SET_UP: (&str, &str) = ("Set up", "sent");
 
 /// Bring a running machine up to date before it is used. Whatever goes wrong with that is shown,
 /// and the machine is used as it is.
@@ -1030,7 +1085,7 @@ async fn refresh_one(
         Ok(wares) if wares.record.sent == sent => Ok(()),
         Ok(wares) => {
             eprintln!("{name}: sending what changed in your settings");
-            wares.send(provider, machine, false).await
+            wares.send(provider, machine, false).await.map(drop)
         }
         Err(error) => Err(error),
     };
@@ -1039,7 +1094,25 @@ async fn refresh_one(
     }
 }
 
-async fn sync(providers: &Providers<'_>, settings: &Settings, which: &Which) -> Result<(), String> {
+/// What was changed on a machine, and sending the settings again would replace, one line each.
+pub(crate) async fn replaced_by_sync(
+    settings: &Settings,
+    provider: &Provider<'_>,
+    machine: Machine,
+) -> Result<Vec<String>, String> {
+    let machine = provider.usable(machine)?;
+    let record = record::load(&provider.info.provider_id, &machine).unwrap_or_default();
+    let wares = Wares::read(settings, provider, record, false).await?;
+    wares.replaced(provider, &machine, false).await
+}
+
+/// Send the settings again, after a question where something was changed that they replace.
+async fn sync(
+    providers: &Providers<'_>,
+    settings: &Settings,
+    which: &Which,
+    yes: bool,
+) -> Result<(), String> {
     let mut chosen = choose(providers, which)
         .await
         .found()?
@@ -1052,14 +1125,40 @@ async fn sync(providers: &Providers<'_>, settings: &Settings, which: &Which) -> 
              named,
          }| { *named || record::load(&provider.info.provider_id, machine).is_some() },
     );
+    // The machines where something is replaced, which the user agreed to.
+    let mut agreed = BTreeSet::new();
+    if !yes {
+        let mut looks: Vec<BoxFuture<'_, _>> = Vec::new();
+        for one in &chosen.machines {
+            let look = replaced_by_sync(settings, one.provider, one.machine.clone());
+            looks.push(Box::pin(look));
+        }
+        let looks = at_once(LOOKS_AT_ONCE, looks).await;
+        let mut lost = Vec::new();
+        for (one, lines) in chosen.machines.iter().zip(looks) {
+            // Sending fails for the same reason, and otherwise replaces nothing.
+            let lines = lines.unwrap_or_default();
+            if !lines.is_empty() {
+                agreed.insert(one.key());
+            }
+            lost.push(Lost::of(one.machine.name.clone(), &lines));
+        }
+        ending::agree_to(("Send your settings to", "sent"), &lost, yes)?;
+    }
+    let agreed = &agreed;
     chosen
         .each(|provider, machine| {
             Box::pin(async move {
+                let key = (provider.info.provider_id.clone(), machine.id.clone());
                 let machine = provider.usable(machine)?;
                 let record = record::load(&provider.info.provider_id, &machine).unwrap_or_default();
                 let wares = Wares::read(settings, provider, record, false).await?;
-                wares.send(provider, &machine, true).await?;
-                Ok("has your current settings".to_owned())
+                let replace = yes || agreed.contains(&key);
+                if wares.send(provider, &machine, replace).await? {
+                    Ok("has your current settings".to_owned())
+                } else {
+                    Err("it has not got everything".to_owned())
+                }
             })
         })
         .await
@@ -1159,6 +1258,38 @@ fn preparing(
     Ok(vec![first, Ability::Stop])
 }
 
+/// The machine to prepare, once it runs for so long.
+async fn turned_on(
+    owner: &Provider<'_>,
+    known: Option<Machine>,
+    name: &str,
+    config: &MachinesConfig,
+    lifetime_seconds: u64,
+) -> Result<Machine, String> {
+    let machine = match known {
+        Some(machine) if machine.state == MachineState::Running => {
+            owner.extend(&machine.id, lifetime_seconds).await?
+        }
+        Some(machine) => {
+            let machine = stopped(owner, machine).await?;
+            owner.start(&machine.id, lifetime_seconds).await?
+        }
+        None => {
+            let request = MachineCreateRequest {
+                name: name.to_owned(),
+                copy_of: None,
+                address: None,
+                size: config.size.clone(),
+                project: config.project.clone(),
+                origin: origin().await,
+                lifetime_seconds,
+            };
+            owner.create(request).await?
+        }
+    };
+    wait(owner, machine).await
+}
+
 async fn prepare(
     client: &BcodeClient,
     providers: &Providers<'_>,
@@ -1207,28 +1338,13 @@ async fn prepare(
     let lifetime_seconds = lifetime(hours.or(wares.config.hours))?;
     let does = preparing(owner, known.as_ref().map(|it| &it.1), lifetime_seconds)?;
     ending::agree_told(&does, ("Prepare", "prepared"), &[(owner, &name)], yes)?;
-    let machine = match known {
-        Some((_, machine)) if machine.state == MachineState::Running => {
-            owner.extend(&machine.id, lifetime_seconds).await?
-        }
-        Some((_, machine)) => {
-            let machine = stopped(owner, machine).await?;
-            owner.start(&machine.id, lifetime_seconds).await?
-        }
-        None => {
-            let request = MachineCreateRequest {
-                name: name.clone(),
-                copy_of: None,
-                address: None,
-                size: wares.config.size.clone(),
-                project: wares.config.project.clone(),
-                origin: origin().await,
-                lifetime_seconds,
-            };
-            owner.create(request).await?
-        }
-    };
-    let machine = wait(owner, machine).await?;
+    let is_new = known.is_none();
+    let known = known.map(|(_, machine)| machine);
+    let machine = turned_on(owner, known, &name, &wares.config, lifetime_seconds).await?;
+    if !is_new {
+        let agreed = wares.agree(owner, &machine, ("Prepare", "sent"), yes).await;
+        agreed.map_err(|error| format!("{error}\n{name} is {}", status(&machine)))?;
+    }
     // While it is signed in it is no machine to copy, so it gets no record that keeps it so.
     record::forget(&owner.info.provider_id, &machine.id)?;
     let installed = install::ensure(owner, &machine, wares.config.bcode.as_deref()).await;
@@ -1737,6 +1853,7 @@ async fn add(providers: &Providers<'_>, settings: &Settings, arguments: Add) -> 
         name,
         provider,
         claude,
+        yes,
     } = arguments;
     let name = name.unwrap_or_else(|| host_name(&address).to_owned());
     check_name(&name).map_err(|error| format!("{error}; choose one with --name"))?;
@@ -1759,7 +1876,11 @@ async fn add(providers: &Providers<'_>, settings: &Settings, arguments: Add) -> 
             lifetime_seconds: 0,
         })
         .await?;
-    wares.set_up(provider, &machine).await.map_err(|error| {
+    let set_up = async {
+        wares.agree(provider, &machine, SET_UP, yes).await?;
+        wares.set_up(provider, &machine).await
+    };
+    set_up.await.map_err(|error| {
         format!(
             "{name} was added but not set up: {error}\n\
              Try again with `bcode machine setup {name}`."

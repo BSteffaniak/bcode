@@ -45,6 +45,29 @@ impl Home {
         self.sh("sh -s", share.script().expect("script").as_bytes());
     }
 
+    /// What sending this would replace there.
+    fn changed(&self, share: &Share) -> Changed {
+        let staged = tempfile::tempdir().expect("directory");
+        let home = self.0.path().to_str().expect("text");
+        let names = share.stage(staged.path(), home).expect("stage");
+        let mut wanted = sums("c", staged.path(), &names).expect("sums");
+        wanted.push_str(&share.credential_sums().expect("sums"));
+        changed_there(&self.sh(CHANGED, wanted.as_bytes())).expect("answer")
+    }
+
+    async fn send(&self, share: &Share) {
+        let staged = tempfile::tempdir().expect("directory");
+        let home = self.0.path().to_str().expect("text");
+        let names = share.stage(staged.path(), home).expect("stage");
+        let packed = if names.is_empty() {
+            Vec::new()
+        } else {
+            archive(staged.path(), &names).await.expect("archive")
+        };
+        self.sh(&configuration_command(&names), &packed);
+        self.receive(share);
+    }
+
     fn password(&self, host: &str) -> String {
         let question = format!("protocol=https\nhost={host}\n\n");
         self.sh("git credential fill 2>/dev/null || :", question.as_bytes())
@@ -222,14 +245,10 @@ async fn the_configuration_arrives_with_the_machines_paths() {
         let packed = archive(staged.path(), &names).await.expect("archive");
         home.sh(&configuration_command(&names), &packed);
     };
-    let probe = || {
-        let answer = home.sh(&probe_command(true), b"");
-        let (home, edited) = probed(&answer).expect("answer");
-        assert_eq!(home, there);
-        edited
-    };
+    let edited = |share: &Share| !home.changed(share).configuration.is_empty();
+    let settings = |text: &str| share(text, Vec::new());
 
-    assert!(!probe());
+    assert!(!edited(&settings("two = 2")));
     send(&share(
         &format!("path = \"{here}/y\""),
         vec![skills.clone(), providers],
@@ -248,12 +267,12 @@ async fn the_configuration_arrives_with_the_machines_paths() {
         home.read(".config/bcode/skills/one/SKILL.md"),
         format!("See {here}/x")
     );
-    assert!(!probe());
+    assert!(!edited(&settings("two = 2")));
 
     // What an agent changed there is noticed, and set aside instead of lost.
     fs::write(home.path(".config/bcode/bcode.toml"), "mine = true").expect("edit");
     fs::write(home.path(".config/bcode/auth-broker-device.json"), "key").expect("device");
-    assert!(probe());
+    assert!(edited(&settings("two = 2")));
     send(&share("two = 2", vec![skills])).await;
     assert_eq!(home.read(".config/bcode/bcode.toml"), "two = 2");
     assert_eq!(
@@ -335,8 +354,7 @@ async fn agents_are_told_the_users_instructions_and_then_the_machines() {
         send(&only).await;
         assert_eq!(home.read(file), "Of this computer.\n\nFor all machines.\n");
         assert_eq!(home.read(settings), "own = 1");
-        let answer = home.sh(&probe_command(false), b"");
-        assert!(!probed(&answer).expect("answer").1);
+        assert_eq!(home.changed(&only), Changed::default());
     }
     send(&Share::default()).await;
     assert_eq!(home.read(file), "Of this computer.\n");
@@ -498,4 +516,91 @@ async fn settings_that_were_changed_there_are_held_back() {
         Ok(true)
     );
     assert_eq!(home.read(settings), "two = 2");
+}
+
+#[test]
+fn checksums_are_those_of_the_program() {
+    for data in [&b""[..], b"a", b"it's\n", &[0xff; 300], &vec![7; 70_000]] {
+        let home = Home::new();
+        assert_eq!(home.sh("cksum", data).trim_end(), cksum(data));
+    }
+}
+
+#[tokio::test]
+async fn only_what_was_changed_there_is_told() {
+    let source = tempfile::tempdir().expect("directory");
+    let skills = source.path().join("skills");
+    fs::create_dir_all(skills.join("a b")).expect("skills");
+    let skill = skills.join("a b/SKILL.md");
+    fs::write(&skill, "one").expect("skill");
+    fs::write(skills.join("same"), "same").expect("skill");
+    let own = source.path().join("AGENTS.md");
+    fs::write(&own, "Mine.").expect("own");
+    let share = Share {
+        configuration: Some(Configuration {
+            settings: "one = 1".to_owned(),
+            entries: vec![skills, own.clone()],
+            ..Configuration::default()
+        }),
+        ..everything()
+    };
+    let home = Home::new();
+    let write = |path: &str, text: &str| {
+        let path = home.path(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+        fs::write(path, text).expect("file");
+    };
+    let nothing = Changed::default();
+    assert_eq!(home.changed(&share), nothing);
+    // What was there before Bcode sent anything counts, unless it is the same.
+    write(".config/bcode/skills/a b/SKILL.md", "theirs");
+    write(".config/bcode/skills/same", "same");
+    write(".config/bcode/skills/other", "is not touched");
+    write(".secret/it's", "theirs");
+    let skill_there = "~/.config/bcode/skills/a b/SKILL.md".to_owned();
+    let secret = "~/.secret/it's".to_owned();
+    let changed = home.changed(&share);
+    assert_eq!(changed.configuration, std::slice::from_ref(&skill_there));
+    assert_eq!(changed.credentials, std::slice::from_ref(&secret));
+
+    home.send(&share).await;
+    assert_eq!(home.changed(&share), nothing);
+    // Neither does it when it only changed here.
+    fs::write(&skill, "two").expect("skill");
+    fs::write(&own, "Mine, too.").expect("own");
+    assert_eq!(home.changed(&share), nothing);
+    home.send(&share).await;
+    assert_eq!(home.changed(&share), nothing);
+
+    // Whatever is sent, also when it is no longer.
+    write(".config/bcode/skills/a b/SKILL.md", "edited");
+    write(".config/bcode/skills/new", "made there");
+    write(".config/bcode/bcode.toml", "edited = 1");
+    write(".config/bcode/AGENTS.md", "edited");
+    write(".secret/it's", "edited");
+    let edited = [
+        "~/.config/bcode/AGENTS.md".to_owned(),
+        "~/.config/bcode/bcode.toml".to_owned(),
+        skill_there,
+        "~/.config/bcode/skills/new".to_owned(),
+    ];
+    for share in [&share, &Share::default()] {
+        let mut changed = home.changed(share);
+        changed.configuration.sort();
+        assert_eq!(changed.configuration, edited);
+        assert_eq!(changed.credentials, std::slice::from_ref(&secret));
+        assert_eq!(changed.files, Vec::<String>::new());
+    }
+    // A sign-in beside the one that was sent is taken away with it.
+    home.send(&share).await;
+    let hosts = home.read(".config/gh/hosts.yml");
+    write(
+        ".config/gh/hosts.yml",
+        &format!("{hosts}ghe.example:\n    oauth_token: other\n"),
+    );
+    let changed = home.changed(&share).credentials;
+    assert!(
+        matches!(&changed[..], [one] if one.ends_with("/.config/gh/hosts.yml")),
+        "{changed:?}"
+    );
 }

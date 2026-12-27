@@ -150,7 +150,9 @@ what `run` prints on a machine, the first megabyte is kept.
 or goes on by itself after a usage limit, where work was not pushed or Git could not tell, where a machine
 keeps nothing, or where its provider could not say what it can do. `recover` asks where an agent works.
 Every other command that changes something at a service, and an [action](#services), asks where the provider
-says that something is lost. The question tells what is lost on each machine:
+says that something is lost. `copy`, `sync`, `setup`, `add` and `prepare` ask where they replace files that
+[exist](#files) or were [changed on the machine](#what-a-machine-gets-from-you). The question tells what is
+lost on each machine:
 
 ```text
 $ bcode machine stop 'bm*'
@@ -225,9 +227,9 @@ bcode machine copy settings.json 'bm*:'  # to several
 ```
 
 A path on a machine is written `NAME:PATH`, from the home directory. A directory that exists gets the copy
-in it, and one that ends in `/` is created. Files with the same name are replaced; nothing is deleted. Write
-`./a:b` for a file here with a colon in its name. `~/docs` on a machine is `docs`; another user's `~name` is
-refused. Both sides need `tar`.
+in it, and one that ends in `/` is created. Nothing that exists is replaced without a question: `copy` looks
+at every target first and names the files. Files beside them stay. Write `./a:b` for a file here with a
+colon in its name. `~/docs` on a machine is `docs`; another user's `~name` is refused. Both sides need `tar`.
 
 A copy is called as you wrote it, never as the other computer says, so that a machine cannot choose which of
 your files is replaced. What has no name of its own, as in `web:.`, comes into a directory with the machine's
@@ -271,12 +273,18 @@ config = ["~/machines/untrusted.toml"]            # except what is named here
 With `inherit = false`, what earlier levels share does not count either. Only `config` and
 `instructions` add up: the files of every level count, in this order.
 
-`open` and `start` send what changed here since the last time. When Bcode's settings were edited on
-the machine, they leave those alone and say so; changed instructions, skills and the like then do not
-arrive either, and you are told each time until you `sync`. `sync` always sends everything, runs the commands of
-your credentials again, and keeps an edited `bcode.toml` as `bcode.toml.replaced`; `sync --all` does
-it for every running machine you set up from this computer. Only `bcode machine setup NAME` copies the
-[`files`](#configuration) you list again and repeats your `setup` script.
+`open` and `start` send what changed here since the last time. They never replace what was changed on the
+machine. When that is a part of Bcode's configuration, such as its settings, instructions or a skill, none
+of the configuration is sent; when it is a file that a credential is put in, no credential is. You are told
+which files it is about, each time until you `sync`.
+
+`sync` always sends everything and runs the commands of your credentials again. It asks before it replaces
+what was changed there, and names those files; `--yes` skips the question. An edited `bcode.toml` is also
+kept beside the new one, as `bcode.toml.replaced`. `sync --all` does it for every running machine you set up
+from this computer. Only `bcode machine setup NAME` copies the [`files`](#configuration) you list again and
+repeats your `setup` script. It asks in the same way, as do `add` and `prepare`. A machine that got its files
+from an older Bcode cannot tell which were changed, so that you may be asked once about files that only
+differ from yours.
 
 New sessions there use what was sent. For that, Bcode on the machine is restarted when it has nothing
 to do. While an agent works, it is left alone and you are told which session is in the way: new

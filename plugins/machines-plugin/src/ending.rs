@@ -16,6 +16,30 @@ pub struct Lost {
     pub losses: Losses,
 }
 
+/// How many files a question names at most for one machine.
+const MOST_FILES: usize = 20;
+
+impl Lost {
+    /// One that loses this, one line each.
+    pub fn of(name: String, lines: &[String]) -> Self {
+        let losses = lines
+            .iter()
+            .fold(Losses::default(), |losses, line| losses.and(Some(line)));
+        Self { name, losses }
+    }
+}
+
+/// What is lost when these files are replaced, or taken away for new ones.
+pub fn replaced(paths: &[String]) -> Vec<String> {
+    let mut lines: Vec<_> = (paths.iter().take(MOST_FILES))
+        .map(|path| format!("{path} as it is now"))
+        .collect();
+    if let Some(more @ 1..) = paths.len().checked_sub(MOST_FILES) {
+        lines.push(format!("and {more} more files as they are now"));
+    }
+    lines
+}
+
 /// What each of these machines would lose. Of those that lose nothing, there is only the name.
 pub async fn losses(ending: Ending, machines: &[One<'_, '_>]) -> Vec<Lost> {
     let mut looks: Vec<BoxFuture<'_, _>> = Vec::new();

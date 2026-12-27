@@ -1,8 +1,9 @@
 //! `bcode machine copy`: files to, from and between machines, over the way that every provider has.
 use crate::{
-    choose::{Which, choose, is_pattern},
+    choose::{LOOKS_AT_ONCE, Which, at_once, choose, is_pattern},
     cli::{check_name, printable, printable_lines},
     config::local_path,
+    ending::{self, Lost},
     find::find,
     providers::{Provider, Providers},
     run::Printed,
@@ -11,32 +12,77 @@ use crate::{
 use bcode_machine_models::{Machine, MachineCommand, MachineState};
 use clap::Args;
 use futures_util::future::BoxFuture;
-use std::{path::Path, process::Stdio};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    process::Stdio,
+};
+use tokio::io::AsyncReadExt as _;
 
 /// How [`SEND`] ends when there is nothing to send. What the receiver says then is of no use.
 const NOTHING_THERE: i32 = 3;
 /// How much of what a side says about its failure is kept, in bytes.
 const MOST_SAID: usize = 2000;
 
+/// Separates what is there from what a shell prints first.
+const MARK: &str = "--- there ---";
+
+/// Finds what is to be sent.
+const FROM: &str = r#"[ -e "$s" ] || [ -L "$s" ] || { echo "there is no $s" >&2; exit 3; }
+if [ -d "$s" ]; then s=$(cd -- "$s" && pwd -P) || exit 1; fi
+if [ "$s" = / ]; then echo "a whole disk is not copied" >&2; exit 3; fi
+"#;
+
 /// Writes a file or directory as an archive with that alone. A Mac would add files of its own with
 /// the attributes of others.
 const SEND: &str = r#"COPYFILE_DISABLE=1; export COPYFILE_DISABLE
-[ -e "$s" ] || [ -L "$s" ] || { echo "there is no $s" >&2; exit 3; }
-if [ -d "$s" ]; then s=$(cd -- "$s" && pwd -P) || exit 1; fi
-if [ "$s" = / ]; then echo "a whole disk is not copied" >&2; exit 3; fi
 cd -- "$(dirname -- "$s")" && exec tar -cf - -- "$(basename -- "$s")""#;
 
-/// Puts the one thing that arrives into a directory that exists, as `$n`, or gives it the name that is
-/// written. It is unpacked beside that first, so that what another computer sends can only be there, and
-/// what that computer calls it is not used: it could be the name of any file here. For the same reason
-/// nothing is written through links that came with an earlier copy, which `tar` replaces.
+/// Tells of everything in a file or directory whether it is a directory, `d`, or not, `f`.
+const KINDS: &str = r#"kinds() {
+    if [ -d "$1" ] && [ ! -L "$1" ]; then
+        (cd -- "$1" && find . -type d | sed 's/^/d /' && find . ! -type d | sed 's/^/f /')
+    else echo 'f .'; fi
+}
+"#;
+
+/// Where the one thing that arrives is put: into a directory that exists or ends in `/`, as `$n`, or
+/// under the name that is written.
+const TO: &str = r#"into=
+if [ -d "$t" ]; then into=$t; else case $t in */) into=$t ;; esac; fi
+if [ -n "$into" ]; then
+    to=${into%/}/$n
+    if [ -L "$to" ] && [ -d "$to" ]; then
+        echo "$to is a link to a directory; name that directory to copy into it" >&2; exit 1
+    fi
+else into=$(dirname -- "$t"); to=$t; fi
+"#;
+
+/// Tells what exists of the things that [`KINDS`] names, and would not be there any more as it is. With
+/// `strict`, a line that names nothing counts too: it is of a name with a line break.
+const TAKEN: &str = r#"taken() {
+    if [ ! -e "$to" ] && [ ! -L "$to" ]; then cat >/dev/null; return 0; fi
+    while IFS= read -r one; do
+        case $one in 'd .'* | 'f .'*) ;; *) [ -z "$strict" ] || printf '%s\n' "$one"; continue ;; esac
+        at=$to${one#? .}
+        if [ -d "$at" ] && [ ! -L "$at" ]; then
+            case $one in
+            d*) continue ;;
+            'f .') echo "$to is a directory" >&2; return 1 ;;
+            esac
+        fi
+        if [ -e "$at" ] || [ -L "$at" ]; then printf '%s\n' "$at"; fi
+    done
+}
+"#;
+
+/// Puts the one thing that arrives where [`TO`] says. It is unpacked beside that first, so that what
+/// another computer sends can only be there, and what that computer calls it is not used: it could be
+/// the name of any file here. For the same reason nothing is written through links that came with an
+/// earlier copy, which `tar` replaces. Unless `$y` tells that the user agreed, nothing is replaced: it
+/// may have come since somebody looked, or be more than the sender said.
 const RECEIVE: &str = r#"umask 022
 COPYFILE_DISABLE=1; export COPYFILE_DISABLE
-case $t in */) mkdir -p -- "$t" || exit 1 ;; esac
-if [ -d "$t" ]; then into=$t; to=$t/$n; else into=$(dirname -- "$t"); to=$t; fi
-if [ "$to" != "$t" ] && [ -L "$to" ] && [ -d "$to" ]; then
-    echo "$to is a link to a directory; name that directory to copy into it" >&2; exit 1
-fi
 mkdir -p -- "$into" && p=$(mktemp -d "$into/.copy.XXXXXX") || exit 1
 trap 'rm -rf -- "$p"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -45,6 +91,13 @@ got=$(ls -A -- "$p")
 [ -n "$got" ] || { echo "nothing arrived" >&2; exit 1; }
 got=$p/$got
 [ -e "$got" ] || [ -L "$got" ] || { echo "more than one thing arrived" >&2; exit 1; }
+if [ -z "$y" ]; then
+    strict=1
+    had=$(kinds "$got" | taken) || exit 1
+    if [ -n "$had" ]; then
+        echo "nobody agreed to replace $(printf '%s\n' "$had" | head -n 3)" >&2; exit 1
+    fi
+fi
 if [ ! -d "$to" ]; then mv -f -- "$got" "$to"
 elif [ -d "$got" ] && [ ! -L "$got" ]; then
     (cd -- "$got" && tar -cf - .) | tar -xof - -C "$to"
@@ -56,6 +109,9 @@ pub struct Copy {
     /// home directory there. Several machines, as in 'web*:notes', get the same.
     #[arg(required = true, num_args = 2.., value_name = "PATH")]
     paths: Vec<String>,
+    /// Do not ask, whatever is replaced.
+    #[arg(long, short)]
+    yes: bool,
 }
 
 /// Where a file is.
@@ -177,8 +233,11 @@ struct Source {
     name: String,
 }
 
+/// How one end of a copy failed: its exit code and what it said.
+type Failed = (Option<i32>, String);
+
 /// Wait for one end of a copy. Fails with what it said, and with its exit code.
-async fn end(mut child: tokio::process::Child) -> Result<(), (Option<i32>, String)> {
+async fn end(mut child: tokio::process::Child) -> Result<(), Failed> {
     let mut said = Printed::new(MOST_SAID);
     if let Some(errors) = child.stderr.take() {
         said.read(errors).await;
@@ -198,17 +257,69 @@ async fn end(mut child: tokio::process::Child) -> Result<(), (Option<i32>, Strin
     Err((status.code(), text))
 }
 
-/// Copy to `path`.
-async fn carry(from: &Source, to: &Side, path: &str) -> Result<(), String> {
-    let names = [("s", &*from.path)];
-    let mut sender = (from.side).start(&names, SEND, Stdio::null(), Stdio::piped())?;
+/// Start a script on both sides, of which the second reads what the first writes.
+fn joined(
+    from: &Source,
+    send: &str,
+    to: &Side,
+    names: &[(&str, &str)],
+    take: &str,
+    output: Stdio,
+) -> Result<(tokio::process::Child, tokio::process::Child), String> {
+    let what = [("s", &*from.path)];
+    let mut sender = (from.side).start(&what, send, Stdio::null(), Stdio::piped())?;
     let archive = sender.stdout.take().ok_or("there is no output to send")?;
     let archive: Stdio = archive
         .try_into()
         .map_err(|error: std::io::Error| error.to_string())?;
-    let names = [("t", path), ("n", &*from.name)];
-    let taker = to.start(&names, RECEIVE, archive, Stdio::null())?;
-    let ended = futures_util::future::join(end(sender), end(taker)).await;
+    let taker = to.start(names, take, archive, output)?;
+    Ok((sender, taker))
+}
+
+/// Copy to `path`. What exists there is only replaced when the user agreed to that.
+async fn carry(from: &Source, to: &Side, path: &str, agreed: bool) -> Result<(), String> {
+    let names = [
+        ("t", path),
+        ("n", &*from.name),
+        ("y", if agreed { "1" } else { "" }),
+    ];
+    let send = [FROM, SEND].concat();
+    let take = [KINDS, TO, TAKEN, RECEIVE].concat();
+    let (sender, taker) = joined(from, &send, to, &names, &take, Stdio::null())?;
+    both(futures_util::future::join(end(sender), end(taker)).await)
+}
+
+/// What exists at `path` and would be replaced, by its path there.
+async fn look(from: &Source, to: &Side, path: &str) -> Result<Vec<String>, String> {
+    let names = [("t", path), ("n", &*from.name), ("strict", "")];
+    let send = [FROM, KINDS, "kinds \"$s\""].concat();
+    let take = [TO, TAKEN, &format!("echo '{MARK}'; taken")].concat();
+    let (sender, mut taker) = joined(from, &send, to, &names, &take, Stdio::piped())?;
+    let mut told = Vec::new();
+    let output = taker.stdout.take();
+    let read = async {
+        if let Some(mut output) = output {
+            // The end of the program tells whether that was all.
+            let _ = output.read_to_end(&mut told).await;
+        }
+    };
+    let (ended, ()) =
+        futures_util::future::join(futures_util::future::join(end(sender), end(taker)), read).await;
+    both(ended)?;
+    let told = String::from_utf8_lossy(&told);
+    let (_, there) = (told.rsplit_once(&format!("{MARK}\n")))
+        .ok_or("what is there now could not be looked up")?;
+    let all: BTreeSet<_> = there.lines().map(Path::new).collect();
+    // What is reached through a link that is replaced stays where it is.
+    let whole = |path: &&str| {
+        let mut above = Path::new(path).ancestors().skip(1);
+        !above.any(|above| all.contains(above))
+    };
+    Ok(there.lines().filter(whole).map(str::to_owned).collect())
+}
+
+/// Why a copy failed, when one of its ends did.
+fn both(ended: (Result<(), Failed>, Result<(), Failed>)) -> Result<(), String> {
     // When one end fails, the other mostly does too, and nobody can tell which was the first.
     match ended {
         (Ok(()), Ok(())) => Ok(()),
@@ -221,29 +332,38 @@ async fn carry(from: &Source, to: &Side, path: &str) -> Result<(), String> {
     }
 }
 
+impl Source {
+    fn here(path: &str) -> Result<Self, String> {
+        let path = path_here(path)?;
+        let name = match name_in(&path) {
+            Some(name) => name.to_owned(),
+            None => name_here(&path)?,
+        };
+        let side = Side::here();
+        Ok(Self { side, path, name })
+    }
+
+    async fn on(provider: &Provider<'_>, machine: Machine, path: &str) -> Result<Self, String> {
+        let path = path_there(path)?;
+        // Only this computer may choose it.
+        let name = name_in(path).unwrap_or(&machine.name).to_owned();
+        check_file_name(&name)?;
+        let side = Side::on(provider, machine).await?;
+        let path = path.to_owned();
+        Ok(Self { side, path, name })
+    }
+}
+
 async fn source(providers: &Providers<'_>, word: &str) -> Result<Source, String> {
     match place(word) {
-        Place::Here(path) => {
-            let path = path_here(path)?;
-            let name = match name_in(&path) {
-                Some(name) => name.to_owned(),
-                None => name_here(&path)?,
-            };
-            let side = Side::here();
-            Ok(Source { side, path, name })
-        }
+        Place::Here(path) => Source::here(path),
         Place::On(name, _) if is_pattern(name) || name.contains(',') => {
             Err("copy from one machine at a time".to_owned())
         }
         Place::On(name, path) => {
-            let path = path_there(path)?;
+            path_there(path)?;
             let (provider, machine) = find(providers, name).await?;
-            // Only this computer may choose it.
-            let name = name_in(path).unwrap_or(&machine.name).to_owned();
-            check_file_name(&name)?;
-            let side = Side::on(provider, machine).await?;
-            let path = path.to_owned();
-            Ok(Source { side, path, name })
+            Source::on(provider, machine, path).await
         }
     }
 }
@@ -252,6 +372,32 @@ async fn source(providers: &Providers<'_>, word: &str) -> Result<Source, String>
 fn check_file_name(name: &str) -> Result<(), String> {
     if name.contains('/') || ["", ".", ".."].contains(&name) {
         return Err(format!("{} cannot be the name of a file", printable(name)));
+    }
+    Ok(())
+}
+
+/// What is lost of files on a machine, by their paths there.
+fn lost_there(paths: &[String]) -> Vec<String> {
+    let whole = |path: &String| match path.strip_prefix("./").unwrap_or(path) {
+        path if path.starts_with('/') => path.to_owned(),
+        path => format!("~/{path}"),
+    };
+    ending::replaced(&paths.iter().map(whole).collect::<Vec<_>>())
+}
+
+/// Copy to this computer.
+async fn to_here(sources: &[Source], path: &str, yes: bool) -> Result<(), String> {
+    let here = Side::here();
+    let mut there = Vec::new();
+    if !yes {
+        for source in sources {
+            there.extend(look(source, &here, path).await?);
+        }
+        let lost = Lost::of("this computer".to_owned(), &ending::replaced(&there));
+        ending::agree_to(("Copy to", "copied"), &[lost], yes)?;
+    }
+    for source in sources {
+        carry(source, &here, path, yes || !there.is_empty()).await?;
     }
     Ok(())
 }
@@ -277,22 +423,45 @@ pub async fn copy(providers: &Providers<'_>, options: &Copy) -> Result<(), Strin
         sources.push(source(providers, word).await?);
     }
     let Some(machines) = machines else {
-        for source in &sources {
-            carry(source, &Side::here(), &path).await?;
-        }
-        return Ok(());
+        return to_here(&sources, &path, options.yes).await;
     };
     let which = Which::new(&[machines.to_owned()], false);
     let (sources, path) = (&sources, &*path);
-    choose(providers, &which)
-        .await
-        .found()?
-        .in_state(&which, &[MachineState::Running])
+    let chosen =
+        (choose(providers, &which).await.found()?).in_state(&which, &[MachineState::Running]);
+    // The machines where something is replaced, which the user agreed to.
+    let mut agreed = BTreeMap::new();
+    if !options.yes {
+        let mut looks: Vec<BoxFuture<'_, _>> = Vec::new();
+        for one in &chosen.machines {
+            looks.push(Box::pin(async move {
+                let mut there = Vec::new();
+                let to = Side::on(one.provider, one.machine.clone()).await?;
+                for source in sources {
+                    there.extend(look(source, &to, path).await?);
+                }
+                Ok::<_, String>(there)
+            }));
+        }
+        let looks = at_once(LOOKS_AT_ONCE, looks).await;
+        let mut lost = Vec::new();
+        for (one, there) in chosen.machines.iter().zip(looks) {
+            // Copying to it fails for the same reason, and otherwise replaces nothing.
+            let there = there.unwrap_or_default();
+            lost.push(Lost::of(one.machine.name.clone(), &lost_there(&there)));
+            agreed.insert(one.key(), !there.is_empty());
+        }
+        ending::agree_to(("Copy to", "copied"), &lost, false)?;
+    }
+    let (agreed, yes) = (&agreed, options.yes);
+    chosen
         .each(|provider, machine| {
             let copied: BoxFuture<'_, _> = Box::pin(async move {
+                let key = (provider.info.provider_id.clone(), machine.id.clone());
+                let agreed = yes || agreed.get(&key).is_some_and(|agreed| *agreed);
                 let to = Side::on(provider, machine).await?;
                 for source in sources {
-                    carry(source, &to, path).await?;
+                    carry(source, &to, path, agreed).await?;
                 }
                 Ok("has it".to_owned())
             });
@@ -318,7 +487,13 @@ mod tests {
 
     async fn copied(fleet: &Fleet, paths: &[&str]) -> Result<(), String> {
         let paths = paths.iter().map(|path| (*path).to_owned()).collect();
-        copy(&fleet.fakes().providers(), &Copy { paths }).await
+        copy(&fleet.fakes().providers(), &Copy { paths, yes: false }).await
+    }
+
+    /// The same, after the user agreed.
+    async fn replaced(fleet: &Fleet, paths: &[&str]) -> Result<(), String> {
+        let paths = paths.iter().map(|path| (*path).to_owned()).collect();
+        copy(&fleet.fakes().providers(), &Copy { paths, yes: true }).await
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -331,6 +506,7 @@ mod tests {
         std::fs::write(here.path().join("it's/a b"), "one").expect("file");
 
         // To several, under a new name, and a second time into what is there.
+        // Nothing of this exists yet, not even the second time, as it goes into the directory then.
         for text in ["one", "two"] {
             std::fs::write(here.path().join("it's/a b"), text).expect("file");
             let done = copied(&fleet, &[&path("it's"), "bm*:to/here"]).await;
@@ -428,7 +604,12 @@ mod tests {
         std::fs::write(site.join("file"), "theirs").expect("file");
         std::fs::create_dir(site.join("docs")).expect("directory");
         std::fs::write(site.join("docs/file"), "theirs").expect("file");
-        assert_eq!(copied(&fleet, &["web:site", &to]).await, Ok(()));
+        // The link is replaced, and with it nothing of where it leads.
+        let error = copied(&fleet, &["web:site", &to]).await;
+        let error = error.expect_err("nobody to ask");
+        assert!(error.contains("/site/docs as it is now"), "{error}");
+        assert!(!error.contains("docs/file"), "{error}");
+        assert_eq!(replaced(&fleet, &["web:site", &to]).await, Ok(()));
         let read = |path: std::path::PathBuf| std::fs::read_to_string(path).expect("file");
         assert_eq!(read(mine.join("file")), "mine");
         assert_eq!(names(&mine), ["file"]);
@@ -501,7 +682,7 @@ mod tests {
         }
         // One that looks like an option, or like a home directory.
         assert_eq!(copied(&fleet, &[&note, "web:-a/-b"]).await, Ok(()));
-        assert_eq!(copied(&fleet, &["web:-a/-b", &back]).await, Ok(()));
+        assert_eq!(replaced(&fleet, &["web:-a/-b", &back]).await, Ok(()));
         assert_eq!(copied(&fleet, &[&note, "web:./~b"]).await, Ok(()));
         assert!(home.join("~b").exists());
     }
@@ -520,7 +701,7 @@ mod tests {
         let providers = fakes.providers();
         let (provider, machine) = find(&providers, "web").await.expect("machine");
         let to = Side::on(provider, machine).await.expect("side");
-        let error = carry(&source.expect("source"), &to, "x").await;
+        let error = carry(&source.expect("source"), &to, "x", false).await;
         let error = error.expect_err("full");
         assert!(
             error.contains("could not write it: No space  [31mleft"),
@@ -548,5 +729,85 @@ mod tests {
         assert!(!fleet.home("naps").join("new").exists());
         assert_eq!(copied("naps:new").await, Ok(()));
         assert!(fleet.home("naps").join("new").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_that_exists_is_replaced_without_a_question() {
+        let fleet = Fleet::new(["bm1", "bm2", "bm3"]);
+        let here = tempfile::tempdir().expect("directory");
+        let path = |name: &str| here.path().join(name).display().to_string();
+        let notes = here.path().join("notes");
+        std::fs::create_dir_all(notes.join("sub")).expect("directory");
+        std::fs::write(notes.join("a b"), "new").expect("file");
+        std::fs::write(notes.join("sub/c"), "new").expect("file");
+        for name in ["bm1", "bm3"] {
+            std::fs::create_dir_all(fleet.home(name).join("to/notes/sub")).expect("directory");
+        }
+        fleet.write("bm1", "to/notes/a b", "old");
+        fleet.write("bm1", "to/notes/kept", "old");
+        let on = |name: &str, file: &str| {
+            std::fs::read_to_string(fleet.home(name).join(file)).unwrap_or_default()
+        };
+        // There is no terminal to ask in here.
+        let words = [&*path("notes"), "bm*:to/"];
+        let error = copied(&fleet, &words).await.expect_err("nobody to ask");
+        assert!(
+            error.contains("bm1 loses:\n  ~/to/notes/a b as it is now\n"),
+            "{error}"
+        );
+        assert!(
+            error.contains("Nothing is lost on bm2, bm3.") && error.contains("--yes"),
+            "{error}"
+        );
+        assert!(!error.contains("kept") && !error.contains("sub"), "{error}");
+        assert_eq!(on("bm1", "to/notes/a b"), "old");
+        assert!(!fleet.home("bm2").join("to").exists());
+        // Directories alone are joined, and nothing is lost by that.
+        assert_eq!(
+            copied(&fleet, &[&path("notes"), "bm2,bm3:to/"]).await,
+            Ok(())
+        );
+        assert_eq!(on("bm3", "to/notes/sub/c"), "new");
+        assert_eq!(replaced(&fleet, &words).await, Ok(()));
+        assert_eq!(on("bm1", "to/notes/a b"), "new");
+        assert_eq!(on("bm1", "to/notes/kept"), "old");
+
+        // To this computer too.
+        fleet.write("bm1", "log", "theirs");
+        std::fs::write(here.path().join("log"), "mine").expect("file");
+        let words = ["bm1:log", &*path("log")];
+        let error = copied(&fleet, &words).await.expect_err("nobody to ask");
+        let lost = format!("this computer loses:\n  {} as it is now", path("log"));
+        assert!(error.contains(&lost), "{error}");
+        let read = || std::fs::read_to_string(here.path().join("log")).expect("file");
+        assert_eq!(read(), "mine");
+        assert_eq!(replaced(&fleet, &words).await, Ok(()));
+        assert_eq!(read(), "theirs");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_came_after_the_look_is_not_replaced_either() {
+        let fleet = Fleet::new(["web"]);
+        let here = tempfile::tempdir().expect("directory");
+        let note = here.path().join("note").display().to_string();
+        std::fs::write(&note, "new").expect("file");
+        fleet.write("web", "note", "old");
+        let fakes = fleet.fakes();
+        let providers = fakes.providers();
+        let (provider, machine) = find(&providers, "web").await.expect("machine");
+        let to = Side::on(provider, machine).await.expect("side");
+        let from = Source::here(&note).expect("source");
+        let read = || std::fs::read_to_string(fleet.home("web").join("note")).expect("file");
+        let error = carry(&from, &to, ".", false).await.expect_err("refused");
+        assert!(error.contains("nobody agreed to replace ./note"), "{error}");
+        assert_eq!(read(), "old");
+        assert_eq!(carry(&from, &to, ".", true).await, Ok(()));
+        assert_eq!(read(), "new");
+        // Nothing is left of what was refused.
+        let left = names(&fleet.home("web"));
+        assert!(
+            left.iter().all(|name| !name.starts_with(".copy")),
+            "{left:?}"
+        );
     }
 }

@@ -367,7 +367,16 @@ pub async fn archive(home: &Path, files: &[&str]) -> Result<Vec<u8>, String> {
 fn unpack_command(files: &[&str]) -> String {
     let files: Vec<_> = files.iter().map(|file| quote(file)).collect();
     let writable = format!("chmod -R u+w {}", files.join(" "));
-    format!("cd && {{ {writable} 2>/dev/null; tar -xf - && {writable}; }}")
+    // Later this tells what was changed there.
+    let names: Vec<_> = (files.iter())
+        .map(|file| quote(&format!("./{file}")))
+        .collect();
+    let note = format!(
+        "(umask 077 && mkdir -p .config/bcode/machine && cd .config/bcode/machine && : >home-sums && \
+         cd && {{ find {} ! -type d -exec cksum {{}} + >.config/bcode/machine/home-sums 2>/dev/null || :; }})",
+        names.join(" ")
+    );
+    format!("cd && {{ {writable} 2>/dev/null; tar -xf - && {writable} && {note}; }}")
 }
 
 fn init_command(url: &str, name: &str) -> String {

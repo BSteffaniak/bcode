@@ -229,3 +229,45 @@ async fn a_command_for_one_machine_is_done_to_no_other() {
     assert_eq!(known.filter(|(it, _)| it.machine == "old").count(), 1);
     record::forget("one", "old").expect("forgotten");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sending_the_settings_asks_where_something_was_changed_there() {
+    let fleet = Fleet::new(["sent1", "sent2"]);
+    let directory = tempfile::tempdir().expect("directory");
+    let own = directory.path().join("told.md");
+    std::fs::write(&own, "Told.").expect("file");
+    let settings = Settings::of(&format!(
+        "inherit = false\ngithub = \"none\"\ngit_author = false\ninstructions = [{:?}]\n",
+        own.display().to_string()
+    ));
+    let fakes = fleet.fakes();
+    let does = async |words: &[&str]| does_with(&settings, &fakes, words).await;
+    let file = ".config/bcode/AGENTS.md";
+    let read = |name: &str| std::fs::read_to_string(fleet.home(name).join(file)).expect("file");
+    for name in ["sent1", "sent2"] {
+        std::fs::create_dir_all(fleet.home(name).join(".config/bcode")).expect("directory");
+    }
+    // Twice, as nothing changed there.
+    for _ in 0..2 {
+        assert_eq!(does(&["sync", "sent1", "sent2"]).await, Ok(()));
+    }
+    let told = read("sent1");
+    fleet.write("sent1", file, "Changed there.");
+    std::fs::write(&own, "Told again.").expect("file");
+    let error = does(&["sync", "sent*"]).await.expect_err("nobody to ask");
+    assert!(
+        error.contains("sent1 loses:\n  ~/.config/bcode/AGENTS.md as it is now\n"),
+        "{error}"
+    );
+    assert!(error.contains("Nothing is lost on sent2."), "{error}");
+    assert_eq!(
+        (read("sent1"), read("sent2")),
+        ("Changed there.".to_owned(), told)
+    );
+    assert_eq!(does(&["sync", "sent*", "--yes"]).await, Ok(()));
+    assert_eq!(read("sent1"), read("sent2"));
+    assert!(read("sent1").contains("Told again."));
+    for name in ["sent1", "sent2"] {
+        record::forget("one", name).expect("forgotten");
+    }
+}

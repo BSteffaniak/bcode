@@ -94,6 +94,16 @@ pub struct One<'b, 'a> {
     pub named: bool,
 }
 
+impl One<'_, '_> {
+    /// What tells it from every other one.
+    pub fn key(&self) -> (String, String) {
+        (
+            self.provider.info.provider_id.clone(),
+            self.machine.id.clone(),
+        )
+    }
+}
+
 /// Find the machines that the user means, each once. Without a name and without `all`, there are
 /// none.
 pub async fn choose<'b, 'a>(providers: &'b Providers<'a>, which: &Which) -> Chosen<'b, 'a> {

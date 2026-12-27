@@ -3,6 +3,7 @@
 //! The machine keeps its credentials and notes of what it got in `~/.config/bcode/machine`, so that
 //! sending again replaces them and nothing stays behind on a machine that should no longer have it.
 use crate::{
+    cli::printable,
     config::{self, CredentialConfig, MachinesConfig},
     github::{self, Github},
     providers::Provider,
@@ -37,6 +38,31 @@ const MARK: &str = "--- machine ---";
 const DIRECTORY: &str = "d=\"$HOME/.config/bcode/machine\"";
 /// Links in a configuration directory could lead back into it.
 const DEPTH: usize = 16;
+
+/// What was changed on a machine since it got it, or was there before, by its path there. Sending
+/// everything again would replace it or take it away.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct Changed {
+    /// Of Bcode's configuration.
+    configuration: Vec<String>,
+    /// Files that credentials are put in.
+    credentials: Vec<String>,
+    /// Of the files that the setting `files` names.
+    files: Vec<String>,
+}
+
+impl Changed {
+    /// All of it.
+    pub fn all(self) -> Vec<String> {
+        [self.configuration, self.credentials, self.files].concat()
+    }
+}
+
+/// The configuration as one machine gets it.
+struct Staged<'a> {
+    directory: tempfile::TempDir,
+    names: Vec<&'a str>,
+}
 
 /// Everything for one machine, read before the machine is touched.
 #[derive(Debug, Default)]
@@ -173,46 +199,116 @@ impl Share {
         Ok(text)
     }
 
-    /// Give the machine all of this, in place of what it got before. When Bcode's settings were
-    /// edited there, `replace` decides whether the edited file is set aside or kept in use, and
-    /// then none of the configuration is sent. Returns whether everything was sent.
+    /// Lay the configuration out for this machine, which tells where its home directory is.
+    async fn staged(
+        &self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+    ) -> Result<Staged<'_>, String> {
+        let command = login(&format!("echo '{MARK}'; echo \"$HOME\""));
+        let answer = remote(provider, machine, &command, &[]).await?;
+        let home = home_there(&answer).ok_or("unexpected output from the machine")?;
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let names = self.stage(directory.path(), home)?;
+        Ok(Staged { directory, names })
+    }
+
+    /// What was changed there, and sending this would replace or take away. `files` are those of the
+    /// setting with that name, when they are sent too. This changes nothing there.
+    pub async fn changed(
+        &self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+        files: &[&str],
+    ) -> Result<Changed, String> {
+        let staged = self.staged(provider, machine).await?;
+        self.changed_from(provider, machine, &staged, files).await
+    }
+
+    async fn changed_from(
+        &self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+        staged: &Staged<'_>,
+        files: &[&str],
+    ) -> Result<Changed, String> {
+        let mut wanted = sums("c", staged.directory.path(), &staged.names)?;
+        wanted.push_str(&self.credential_sums()?);
+        if !files.is_empty() {
+            let home = std::env::home_dir().ok_or("the home directory is unknown")?;
+            wanted.push_str(&sums("h", &home, files)?);
+        }
+        let answer = remote(provider, machine, &login(CHANGED), wanted.as_bytes()).await?;
+        changed_there(&answer).ok_or_else(|| "unexpected output from the machine".to_owned())
+    }
+
+    /// The files that credentials are put in, as [`sums`] tells them. Nobody knows yet what a command
+    /// would give.
+    fn credential_sums(&self) -> Result<String, String> {
+        let mut all = String::new();
+        for credential in &self.credentials {
+            let Some(file) = &credential.config.to.file else {
+                continue;
+            };
+            let sum = (credential.value.as_deref()).map_or_else(|| "- -".to_owned(), cksum);
+            for file in home_paths("credentials", std::slice::from_ref(file))? {
+                let _ = writeln!(all, "k {sum} ./{file}");
+            }
+        }
+        Ok(all)
+    }
+
+    /// Give the machine all of this, in place of what it got before. When something of it was changed
+    /// there, `replace` tells whether the user agreed that this is lost. Otherwise it stays, and either
+    /// none of the configuration is sent or none of the rest. Returns whether everything was sent.
     pub async fn send(
         &self,
         provider: &Provider<'_>,
         machine: &Machine,
         replace: bool,
     ) -> Result<bool, String> {
-        let settings = (self.configuration.as_ref())
-            .is_some_and(|configuration| !configuration.settings.is_empty());
-        let answer = remote(provider, machine, &login(&probe_command(settings)), &[]).await?;
-        let (home, edited) = probed(&answer).ok_or("unexpected output from the machine")?;
-        let held_back = edited && !replace;
-        if held_back {
-            eprintln!(
-                "{}: Bcode's settings were changed there and stay; `bcode machine sync {}` \
-                 replaces them",
-                machine.name, machine.name
-            );
+        let staged = self.staged(provider, machine).await?;
+        let changed = if replace {
+            Changed::default()
         } else {
-            let staged = tempfile::tempdir().map_err(|error| error.to_string())?;
-            let names = self.stage(staged.path(), home)?;
-            let packed = if names.is_empty() {
+            self.changed_from(provider, machine, &staged, &[]).await?
+        };
+        if changed.configuration.is_empty() {
+            let packed = if staged.names.is_empty() {
                 Vec::new()
             } else {
-                archive(staged.path(), &names).await?
+                archive(staged.directory.path(), &staged.names).await?
             };
-            let command = login(&configuration_command(&names));
+            let command = login(&configuration_command(&staged.names));
             remote(provider, machine, &command, &packed).await?;
         }
-        // On standard input, where no other user of the machine can see it.
-        remote(
-            provider,
-            machine,
-            &login("sh -s"),
-            self.script()?.as_bytes(),
-        )
-        .await
-        .map(|_| !held_back)
+        if changed.credentials.is_empty() {
+            // On standard input, where no other user of the machine can see it.
+            let script = self.script()?;
+            remote(provider, machine, &login("sh -s"), script.as_bytes()).await?;
+        }
+        for (paths, what) in [
+            (&changed.configuration, "none of Bcode's configuration"),
+            (
+                &changed.credentials,
+                "neither credentials nor Git's settings",
+            ),
+        ] {
+            if !paths.is_empty() {
+                eprintln!(
+                    "{0}: {1} changed there, so {what} {2} sent; `bcode machine sync {0}` replaces \
+                     that",
+                    machine.name,
+                    few(paths),
+                    if what.starts_with("none") {
+                        "is"
+                    } else {
+                        "are"
+                    },
+                );
+            }
+        }
+        Ok(changed == Changed::default())
     }
 
     /// Lay the configuration out as the machine gets it, and name its parts.
@@ -656,23 +752,113 @@ fn walk(
     Ok(())
 }
 
-/// `settings` tells that Bcode's settings are to be sent. Those of a computer that never got any
-/// are of no concern otherwise.
-fn probe_command(settings: bool) -> String {
-    format!(
-        r#"{DIRECTORY}
-echo '{MARK}'; echo "$HOME"
-f="$HOME/.config/bcode/bcode.toml"
-if [ -e "$f" ] && {{ {settings} || [ -e "$d/config-sum" ]; }} && [ "$(cksum <"$f")" != "$(cat "$d/config-sum" 2>/dev/null)" ]; then echo edited; else echo; fi"#
-    )
+/// The machine's home directory.
+fn home_there(answer: &str) -> Option<&str> {
+    let (_, answer) = answer.rsplit_once(MARK)?;
+    let home = answer.trim_start_matches('\n').lines().next()?;
+    home.starts_with('/').then(|| home.trim_end_matches('/'))
 }
 
-/// The machine's home directory, and whether its Bcode settings are not those it got.
-fn probed(answer: &str) -> Option<(&str, bool)> {
+/// Some of these paths, for one line.
+fn few(paths: &[String]) -> String {
+    let (first, more) = paths.split_at(paths.len().min(3));
+    let first: Vec<_> = first.iter().map(|path| printable(path)).collect();
+    let more = match more.len() {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    let were = if paths.len() == 1 { "was" } else { "were" };
+    format!("{}{more} {were}", first.join(", "))
+}
+
+/// The checksum and the size of this, as the program `cksum` tells them. Every machine has that.
+fn cksum(data: &[u8]) -> String {
+    let add = |crc: u32, byte: u8| {
+        (0..8).fold(crc ^ (u32::from(byte) << 24), |crc, _| {
+            (crc << 1) ^ if crc >> 31 == 1 { 0x04C1_1DB7 } else { 0 }
+        })
+    };
+    let crc = data.iter().fold(0, |crc, byte| add(crc, *byte));
+    let size = data.len().to_le_bytes();
+    let used = size.iter().rposition(|byte| *byte != 0);
+    let size = &size[..used.map_or(0, |last| last + 1)];
+    let crc = !size.iter().fold(crc, |crc, byte| add(crc, *byte));
+    format!("{crc} {}", data.len())
+}
+
+/// The checksums of all files below these names in a directory, after a word for what they are.
+fn sums(kind: &str, directory: &Path, names: &[&str]) -> Result<String, String> {
+    let mut all = String::new();
+    for name in names {
+        let entry = directory.join(name);
+        walk(&entry, Path::new(name), DEPTH, &mut |path, file| {
+            let sum = cksum(&fs::read(file)?);
+            let _ = writeln!(all, "{kind} {sum} ./{}", path.display());
+            Ok(())
+        })
+        .map_err(|error| format!("could not read {}: {error}", entry.display()))?;
+    }
+    Ok(all)
+}
+
+/// Reads what is to be sent, in lines of [`sums`]. Prints what exists of that, or was sent before,
+/// and is neither as it was sent nor as it is to be, after the word for what it is. Instructions
+/// that were not sent stay in front of those that are.
+const CHANGED: &str = r#"d="$HOME/.config/bcode/machine"
+c="$HOME/.config/bcode"
+LC_ALL=C; export LC_ALL
+t=$(mktemp -d) && cd || exit 1
+trap 'rm -rf "$t"' EXIT
+cat >"$t/wanted"
+wanted() { sed -n "s/^$1 //p" "$t/wanted"; }
+paths() { wanted "$1" | sed 's/^[^ ]* [^ ]* //'; }
+changed() {
+    { echo -; cat "$3" 2>/dev/null; wanted "$1"; } >"$t/known"
+    (cd "$2" 2>/dev/null && sort -u | while IFS= read -r f; do [ ! -f "$f" ] || cksum "$f"; done) |
+        grep -vxF -f "$t/known" | sed "s/^[0-9]* [0-9]* /$1 /"
+}
+echo '--- machine ---'
+{
+    cat "$d/config-sums"
+    [ ! -e "$d/config-sum" ] || echo "$(cat "$d/config-sum") ./bcode.toml"
+} >"$t/sums" 2>/dev/null
+own=./AGENTS.md
+{
+    if [ -e "$d/config-files" ]; then while IFS= read -r name; do
+        [ "$name" != AGENTS.md ] || own=
+        (cd "$c" && find "./$name" ! -type d 2>/dev/null)
+    done <"$d/config-files"; fi
+    paths c | grep -vxF "${own:--}"
+} | changed c "$c" "$t/sums"
+{ [ ! -e "$d/files" ] || sed 's/^/.\//' "$d/files"; paths k; } | while IFS= read -r f; do
+    for one in "$d/credentials"/*; do ! cmp -s "$one" "$f" || continue 2; done
+    printf '%s\n' "$f"
+done | changed k "$HOME" /dev/null
+paths h | changed h "$HOME" "$d/home-sums"
+hosts="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml"
+if [ -e "$d/gh" ] && [ -s "$d/credentials/github" ] && grep -qF "$(cat "$d/credentials/github")" "$hosts" 2>/dev/null &&
+    grep 'oauth_token:' "$hosts" | grep -qvF "$(cat "$d/credentials/github")"; then echo "k $hosts"; fi
+exit 0
+"#;
+
+/// What [`CHANGED`] printed, with whole paths.
+fn changed_there(answer: &str) -> Option<Changed> {
     let (_, answer) = answer.rsplit_once(MARK)?;
-    let mut lines = answer.trim_start_matches('\n').lines();
-    let home = lines.next().filter(|home| home.starts_with('/'))?;
-    Some((home.trim_end_matches('/'), lines.next() == Some("edited")))
+    let mut changed = Changed::default();
+    for line in answer.lines().filter(|line| !line.is_empty()) {
+        let (kind, path) = line.split_once(' ')?;
+        let below = |directory: &str| {
+            (path.strip_prefix("./"))
+                .map_or_else(|| path.to_owned(), |path| format!("{directory}/{path}"))
+        };
+        match kind {
+            "c" => changed.configuration.push(below("~/.config/bcode")),
+            "k" => changed.credentials.push(below("~")),
+            "h" => changed.files.push(below("~")),
+            _ => return None,
+        }
+    }
+    Some(changed)
 }
 
 /// Unpack the configuration from standard input in place of what it had before. Instructions that
@@ -697,15 +883,26 @@ if [ -e "$d/own.md" ]; then {{ echo; cat AGENTS.md; }} >>"$d/own.md"; mv "$d/own
     if settings {
         unpack.push_str("cksum <bcode.toml >\"$d/config-sum\"\n");
     }
+    if !names.is_empty() {
+        let paths: Vec<_> = names.iter().map(|name| format!("./{name}")).collect();
+        let _ = writeln!(
+            unpack,
+            "find {} ! -type d -exec cksum {{}} + >\"$d/config-sums\"",
+            paths.join(" ")
+        );
+    }
     format!(
         r#"set -e
 {DIRECTORY}
 umask 077
 mkdir -p "$d"
 cd "$HOME/.config/bcode"
-if [ -e bcode.toml ] && {{ {settings} || [ -e "$d/config-sum" ]; }} && [ "$(cksum <bcode.toml)" != "$(cat "$d/config-sum" 2>/dev/null)" ]; then mv bcode.toml bcode.toml.replaced; fi
+if [ -e bcode.toml ] && {{ {settings} || [ -e "$d/config-sum" ]; }} && [ "$(cksum <bcode.toml)" != "$(cat "$d/config-sum" 2>/dev/null)" ]; then
+    n=; while [ -e "bcode.toml.replaced$n" ]; do n=$((${{n:-1}} + 1)); done
+    mv bcode.toml "bcode.toml.replaced$n"
+fi
 if [ -e "$d/config-files" ]; then while IFS= read -r name; do chmod -R u+w "./$name" 2>/dev/null || :; rm -rf "./$name"; done <"$d/config-files"; fi
-rm -f "$d/config-files" "$d/config-sum" "$d/own.md"
+rm -f "$d/config-files" "$d/config-sum" "$d/config-sums" "$d/own.md"
 if [ -e "$d/AGENTS.md" ] || [ -L "$d/AGENTS.md" ]; then mv -f "$d/AGENTS.md" AGENTS.md; fi
 {unpack}"#
     )
