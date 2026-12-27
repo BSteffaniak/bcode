@@ -33,6 +33,7 @@ pub mod prompt_contribution;
 pub mod read_admission;
 pub mod session_derivation;
 pub mod settled_turn;
+pub mod tool_events;
 pub mod tool_service;
 /// Human-friendly path presentation helpers.
 pub use bcode_path_display as path;
@@ -46,6 +47,11 @@ pub mod workspace_access;
 pub mod worktree_host;
 pub use definition::nested_service::{NestedCall, NestedServiceError, ServiceOutcome};
 pub use definition::{InvocationHost, InvocationHostPort, ProductInvocationContext};
+pub use tool_events::{
+    DEFAULT_TRANSIENT_PROGRESS_MAX_ENCODED_BYTES, DEFAULT_TRANSIENT_PROGRESS_MIN_INTERVAL_MS,
+    PresentationUpdateError, PrimaryPresentationPublisher, ToolEventSink, TransientProgressError,
+    TransientProgressLimits, TransientProgressPublisher,
+};
 pub use workspace_access::WorkspaceContext;
 
 /// The shared SDK, for macro expansions in plugin crates (`declared_plugin!`).
@@ -391,27 +397,27 @@ impl std::fmt::Debug for ServiceEventEmitter {
     }
 }
 
-/// Wakes a thread parked waiting for event credit.
-struct ParkedThread(std::thread::Thread);
+/// Wait on the calling thread for `future` to finish.
+///
+/// For a producer with a thread of its own, such as one reading a process's output, that sends
+/// events under the consumer's credit. Code on an async executor awaits instead.
+pub fn on_this_thread<T>(future: impl Future<Output = T>) -> T {
+    /// Wakes the thread waiting for the future.
+    struct Parked(std::thread::Thread);
+    impl std::task::Wake for Parked {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
 
-impl std::task::Wake for ParkedThread {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
     }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-/// Park the calling thread until `poll` is ready.
-pub(crate) fn park_until_ready<T>(
-    mut poll: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<T>,
-) -> T {
-    let waker = std::task::Waker::from(Arc::new(ParkedThread(std::thread::current())));
+    let waker = std::task::Waker::from(Arc::new(Parked(std::thread::current())));
     let mut cx = std::task::Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
     loop {
-        match poll(&mut cx) {
+        match future.as_mut().poll(&mut cx) {
             std::task::Poll::Ready(value) => return value,
             // A spurious unpark only polls again.
             std::task::Poll::Pending => std::thread::park(),
@@ -443,6 +449,21 @@ impl ServiceEventEmitter {
             tool_events: Some(sink),
             ..Self::default()
         }
+    }
+
+    /// This emitter as the typed event sink of a tool call.
+    #[must_use]
+    pub fn tool_sink(&self) -> ToolEventSink {
+        let ready = self.clone();
+        let emitter = self.clone();
+        let failed = |details| bmux_plugin_sdk::PluginError::ServiceProtocol { details };
+        ToolEventSink::with_credit(
+            move |event| {
+                let frame = bmux_plugin_sdk::encode_service_message(&event)?;
+                emitter.emit_now(&frame).map_err(failed)
+            },
+            move |cx| ready.poll_ready(cx).map_err(failed),
+        )
     }
 
     /// Bound a callback emitter by its consumer's credit window.
@@ -497,7 +518,7 @@ impl ServiceEventEmitter {
 
     /// Park the calling thread until the consumer holds credit for the next event.
     fn wait_ready(&self) -> Result<(), String> {
-        park_until_ready(|cx| self.poll_ready(cx))
+        on_this_thread(std::future::poll_fn(|cx| self.poll_ready(cx)))
     }
 
     /// Emit an incremental service event payload.
@@ -566,737 +587,6 @@ impl ServiceEventEmitter {
 
 unsafe impl Send for ServiceEventEmitter {}
 unsafe impl Sync for ServiceEventEmitter {}
-
-/// Default maximum encoded transient progress envelope accepted by the host.
-pub const DEFAULT_TRANSIENT_PROGRESS_MAX_ENCODED_BYTES: usize = 256 * 1024;
-/// Default producer cadence for replaceable transient progress snapshots.
-pub const DEFAULT_TRANSIENT_PROGRESS_MIN_INTERVAL_MS: u64 = 50;
-
-/// Host-advertised bounds for transient plugin progress.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TransientProgressLimits {
-    /// Maximum encoded contribution envelope size.
-    pub max_encoded_bytes: usize,
-    /// Minimum interval between non-terminal producer updates.
-    pub min_interval_ms: u64,
-}
-
-impl Default for TransientProgressLimits {
-    fn default() -> Self {
-        Self {
-            max_encoded_bytes: DEFAULT_TRANSIENT_PROGRESS_MAX_ENCODED_BYTES,
-            min_interval_ms: DEFAULT_TRANSIENT_PROGRESS_MIN_INTERVAL_MS,
-        }
-    }
-}
-
-/// Failure returned while publishing an invocation-owned presentation update.
-#[derive(Debug)]
-pub enum PresentationUpdateError {
-    /// The host rejected the event; no presentation revision was committed.
-    EventRejected(String),
-    /// The host did not provide an incremental event callback.
-    Unavailable,
-    /// The invocation was cancelled before publication.
-    Cancelled,
-    /// No later monotonic revision can be represented.
-    RevisionExhausted,
-    /// Typed payload or update serialization failed.
-    Encode(serde_json::Error),
-    /// The encoded update exceeded the host-advertised bound.
-    TooLarge { actual: usize, maximum: usize },
-}
-
-impl std::fmt::Display for PresentationUpdateError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::EventRejected(message) => formatter.write_str(message),
-            Self::Unavailable => formatter.write_str("presentation updates are unavailable"),
-            Self::Cancelled => formatter.write_str("presentation update was cancelled"),
-            Self::RevisionExhausted => formatter.write_str("presentation revision exhausted"),
-            Self::Encode(error) => {
-                write!(formatter, "presentation update encoding failed: {error}")
-            }
-            Self::TooLarge { actual, maximum } => write!(
-                formatter,
-                "encoded presentation update contains {actual} bytes but maximum is {maximum}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for PresentationUpdateError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Encode(error) => Some(error),
-            Self::EventRejected(_)
-            | Self::Unavailable
-            | Self::Cancelled
-            | Self::RevisionExhausted
-            | Self::TooLarge { .. } => None,
-        }
-    }
-}
-
-impl From<serde_json::Error> for PresentationUpdateError {
-    fn from(error: serde_json::Error) -> Self {
-        Self::Encode(error)
-    }
-}
-
-/// `event` as the `invoke_tool` operation's typed event frame.
-fn tool_event_frame(event: &bcode_tool::TypedToolEvent) -> Result<Vec<u8>, serde_json::Error> {
-    bcode_tool::encode_tool_event(event).map_err(<serde_json::Error as serde::ser::Error>::custom)
-}
-
-/// Small replace-oriented publisher for one invocation-owned primary presentation.
-///
-/// Every successful call emits one monotonic replacement. Invocation lifecycle closure is owned
-/// by the host; plugin code does not remove or promote this presentation at completion.
-///
-/// Keep one publisher per invocation: another starts again at the first revision, and the host
-/// silently discards its updates until they pass the last revision it accepted.
-#[derive(Debug, Clone)]
-pub struct PrimaryPresentationPublisher {
-    events: ServiceEventEmitter,
-    invocation_id: String,
-    producer_id: String,
-    generation: u64,
-    revision: u64,
-    schema: String,
-    schema_version: u32,
-    retention: bcode_tool::ToolPresentationRetention,
-    limits: TransientProgressLimits,
-    cancellation: ServiceCancellation,
-    last_emitted_at: Option<Instant>,
-}
-
-impl PrimaryPresentationPublisher {
-    /// Create a primary presentation publisher using host limits and cancellation.
-    #[must_use]
-    #[allow(clippy::too_many_arguments)] // Identity, schema, and host policy are explicit.
-    pub fn with_limits_and_cancellation(
-        events: ServiceEventEmitter,
-        invocation_id: impl Into<String>,
-        producer_id: impl Into<String>,
-        schema: impl Into<String>,
-        schema_version: u32,
-        retention: bcode_tool::ToolPresentationRetention,
-        limits: TransientProgressLimits,
-        cancellation: ServiceCancellation,
-    ) -> Self {
-        Self {
-            events,
-            invocation_id: invocation_id.into(),
-            producer_id: producer_id.into(),
-            generation: 0,
-            revision: 0,
-            schema: schema.into(),
-            schema_version,
-            retention,
-            limits,
-            cancellation,
-            last_emitted_at: None,
-        }
-    }
-
-    /// Return whether the producer cadence permits another replacement now.
-    #[must_use]
-    pub fn is_ready(&self) -> bool {
-        self.events.is_available()
-            && !self.cancellation.is_cancelled()
-            && self.last_emitted_at.is_none_or(|emitted_at| {
-                emitted_at.elapsed() >= Duration::from_millis(self.limits.min_interval_ms)
-            })
-    }
-
-    /// Replace the current primary payload while changing its producer-owned visual schema.
-    ///
-    /// This keeps primary identity and revision continuity while allowing one invocation to move
-    /// from a compact request visual to a richer result visual.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, rejected by
-    /// the host, or cannot be encoded.
-    pub fn replace_as<T: Serialize + ?Sized>(
-        &mut self,
-        schema: impl Into<String>,
-        schema_version: u32,
-        payload: &T,
-    ) -> Result<u64, PresentationUpdateError> {
-        self.replace_value_as(
-            serde_json::to_value(payload)?,
-            None,
-            schema.into(),
-            schema_version,
-        )
-    }
-
-    /// Replace the current primary payload and artifact while changing its visual schema.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, rejected by
-    /// the host, or cannot be encoded.
-    pub fn replace_with_artifact_as<T: Serialize + ?Sized>(
-        &mut self,
-        schema: impl Into<String>,
-        schema_version: u32,
-        payload: &T,
-        artifact: bcode_tool::ToolContributionArtifact,
-    ) -> Result<u64, PresentationUpdateError> {
-        self.replace_value_as(
-            serde_json::to_value(payload)?,
-            Some(artifact),
-            schema.into(),
-            schema_version,
-        )
-    }
-
-    /// Replace the current primary payload and artifact under another schema when cadence permits.
-    /// Finalized artifacts bypass cadence.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, rejected by
-    /// the host, or cannot be encoded.
-    pub fn replace_with_artifact_as_if_ready<T: Serialize + ?Sized>(
-        &mut self,
-        schema: impl Into<String>,
-        schema_version: u32,
-        payload: &T,
-        artifact: bcode_tool::ToolContributionArtifact,
-    ) -> Result<Option<u64>, PresentationUpdateError> {
-        let schema = schema.into();
-        if artifact.finalized {
-            return self
-                .replace_with_artifact_as(schema, schema_version, payload, artifact)
-                .map(Some);
-        }
-        if !self.is_ready() {
-            if self.cancellation.is_cancelled() {
-                return Err(PresentationUpdateError::Cancelled);
-            }
-            if !self.events.is_available() {
-                return Err(PresentationUpdateError::Unavailable);
-            }
-            return Ok(None);
-        }
-        self.replace_with_artifact_as(schema, schema_version, payload, artifact)
-            .map(Some)
-    }
-
-    /// Replace the current primary payload and return its revision.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, rejected by
-    /// the host, or cannot be encoded.
-    pub fn replace<T: Serialize + ?Sized>(
-        &mut self,
-        payload: &T,
-    ) -> Result<u64, PresentationUpdateError> {
-        self.replace_value(serde_json::to_value(payload)?, None)
-    }
-
-    /// Replace the current primary payload with an artifact revision.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, rejected by
-    /// the host, or cannot be encoded.
-    pub fn replace_with_artifact<T: Serialize + ?Sized>(
-        &mut self,
-        payload: &T,
-        artifact: bcode_tool::ToolContributionArtifact,
-    ) -> Result<u64, PresentationUpdateError> {
-        self.replace_value(serde_json::to_value(payload)?, Some(artifact))
-    }
-
-    /// Replace the current primary payload only when the cadence permits it.
-    ///
-    /// Returns `Ok(None)` without serializing when an update is intentionally coalesced.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, rejected by
-    /// the host, or cannot be encoded.
-    pub fn replace_if_ready<T: Serialize + ?Sized>(
-        &mut self,
-        payload: &T,
-    ) -> Result<Option<u64>, PresentationUpdateError> {
-        if !self.is_ready() {
-            if self.cancellation.is_cancelled() {
-                return Err(PresentationUpdateError::Cancelled);
-            }
-            if !self.events.is_available() {
-                return Err(PresentationUpdateError::Unavailable);
-            }
-            return Ok(None);
-        }
-        self.replace(payload).map(Some)
-    }
-
-    /// Replace the current primary payload and artifact only when cadence permits it.
-    ///
-    /// Finalized artifacts bypass cadence so the last complete checkpoint is emitted before the
-    /// invocation returns. Returns `Ok(None)` without serializing other coalesced updates.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, rejected by
-    /// the host, or cannot be encoded.
-    pub fn replace_with_artifact_if_ready<T: Serialize + ?Sized>(
-        &mut self,
-        payload: &T,
-        artifact: bcode_tool::ToolContributionArtifact,
-    ) -> Result<Option<u64>, PresentationUpdateError> {
-        if artifact.finalized {
-            return self.replace_with_artifact(payload, artifact).map(Some);
-        }
-        if !self.is_ready() {
-            if self.cancellation.is_cancelled() {
-                return Err(PresentationUpdateError::Cancelled);
-            }
-            if !self.events.is_available() {
-                return Err(PresentationUpdateError::Unavailable);
-            }
-            return Ok(None);
-        }
-        self.replace_with_artifact(payload, artifact).map(Some)
-    }
-
-    /// Return the last successfully emitted revision.
-    #[must_use]
-    pub const fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    fn replace_value(
-        &mut self,
-        payload: serde_json::Value,
-        artifact: Option<bcode_tool::ToolContributionArtifact>,
-    ) -> Result<u64, PresentationUpdateError> {
-        self.replace_value_as(payload, artifact, self.schema.clone(), self.schema_version)
-    }
-
-    fn replace_value_as(
-        &mut self,
-        payload: serde_json::Value,
-        artifact: Option<bcode_tool::ToolContributionArtifact>,
-        schema: String,
-        schema_version: u32,
-    ) -> Result<u64, PresentationUpdateError> {
-        if self.cancellation.is_cancelled() {
-            return Err(PresentationUpdateError::Cancelled);
-        }
-        if !self.events.is_available() {
-            return Err(PresentationUpdateError::Unavailable);
-        }
-        let revision = self
-            .revision
-            .checked_add(1)
-            .ok_or(PresentationUpdateError::RevisionExhausted)?;
-        let update = bcode_tool::ToolPresentationUpdate {
-            invocation_id: self.invocation_id.clone(),
-            producer_id: self.producer_id.clone(),
-            generation: self.generation,
-            revision,
-            identity: bcode_tool::ToolPresentationIdentity::Primary,
-            retention: self.retention,
-            schema: schema.clone(),
-            schema_version,
-            artifact,
-            payload,
-        };
-        let encoded = tool_event_frame(&bcode_tool::TypedToolEvent::Presentation(update))?;
-        if encoded.len() > self.limits.max_encoded_bytes {
-            return Err(PresentationUpdateError::TooLarge {
-                actual: encoded.len(),
-                maximum: self.limits.max_encoded_bytes,
-            });
-        }
-        self.events
-            .try_emit(&encoded)
-            .map_err(PresentationUpdateError::EventRejected)?;
-        self.schema = schema;
-        self.schema_version = schema_version;
-        self.revision = revision;
-        self.last_emitted_at = Some(Instant::now());
-        Ok(revision)
-    }
-}
-
-/// Failure returned while publishing transient plugin progress.
-#[derive(Debug)]
-pub enum TransientProgressError {
-    /// The host rejected the event; no progress sequence was committed.
-    EventRejected(String),
-    /// The host did not provide an incremental event callback.
-    Unavailable,
-    /// The invocation was cancelled before publication.
-    Cancelled,
-    /// The progress scope has already emitted terminal cleanup.
-    Finished,
-    /// No later monotonic sequence can be represented.
-    SequenceExhausted,
-    /// Typed payload or envelope serialization failed.
-    Encode(serde_json::Error),
-    /// The encoded envelope exceeded the host-advertised bound.
-    TooLarge { actual: usize, maximum: usize },
-}
-
-impl std::fmt::Display for TransientProgressError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::EventRejected(message) => formatter.write_str(message),
-            Self::Unavailable => formatter.write_str("transient progress events are unavailable"),
-            Self::Cancelled => formatter.write_str("transient progress invocation was cancelled"),
-            Self::Finished => formatter.write_str("transient progress scope is already finished"),
-            Self::SequenceExhausted => {
-                formatter.write_str("transient progress sequence is exhausted")
-            }
-            Self::Encode(error) => write!(formatter, "transient progress encoding failed: {error}"),
-            Self::TooLarge { actual, maximum } => write!(
-                formatter,
-                "transient progress envelope contains {actual} bytes but maximum is {maximum}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for TransientProgressError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Encode(error) => Some(error),
-            Self::EventRejected(_)
-            | Self::Unavailable
-            | Self::Cancelled
-            | Self::Finished
-            | Self::SequenceExhausted
-            | Self::TooLarge { .. } => None,
-        }
-    }
-}
-
-impl From<serde_json::Error> for TransientProgressError {
-    fn from(error: serde_json::Error) -> Self {
-        Self::Encode(error)
-    }
-}
-
-/// Scoped producer for one replaceable live tool progress contribution.
-///
-/// The publisher fixes progress placement and transient persistence so plugin authors cannot
-/// accidentally make intermediate state durable. Each successful mutation receives the next
-/// monotonic sequence number. The host-advertised byte limit is enforced before the payload
-/// crosses the plugin ABI; the cadence limit applies only through the `*_if_ready` methods and
-/// [`Self::is_ready`]. Call [`Self::finish`] at every terminal boundary; the host also clears
-/// remaining transient state when the invocation terminates unexpectedly.
-///
-/// Give each publisher of an invocation its own contribution ID, also after [`Self::finish`]:
-/// one that reuses an ID starts again at the first sequence, and the host silently discards its
-/// updates until they pass the last sequence it accepted.
-#[derive(Debug, Clone)]
-pub struct TransientProgressPublisher {
-    events: ServiceEventEmitter,
-    invocation_id: String,
-    contribution_id: String,
-    producer_id: String,
-    schema: String,
-    schema_version: u32,
-    sequence: u64,
-    finished: bool,
-    limits: TransientProgressLimits,
-    cancellation: ServiceCancellation,
-    last_emitted_at: Option<Instant>,
-}
-
-impl TransientProgressPublisher {
-    /// Create a scoped transient progress publisher.
-    #[must_use]
-    pub fn new(
-        events: ServiceEventEmitter,
-        invocation_id: impl Into<String>,
-        contribution_id: impl Into<String>,
-        producer_id: impl Into<String>,
-        schema: impl Into<String>,
-        schema_version: u32,
-    ) -> Self {
-        Self {
-            events,
-            invocation_id: invocation_id.into(),
-            contribution_id: contribution_id.into(),
-            producer_id: producer_id.into(),
-            schema: schema.into(),
-            schema_version,
-            sequence: 0,
-            finished: false,
-            limits: TransientProgressLimits::default(),
-            cancellation: ServiceCancellation::default(),
-            last_emitted_at: None,
-        }
-    }
-
-    /// Create a scoped publisher using host-advertised progress limits.
-    #[must_use]
-    pub fn with_limits(
-        events: ServiceEventEmitter,
-        invocation_id: impl Into<String>,
-        contribution_id: impl Into<String>,
-        producer_id: impl Into<String>,
-        schema: impl Into<String>,
-        schema_version: u32,
-        limits: TransientProgressLimits,
-    ) -> Self {
-        Self::with_limits_and_cancellation(
-            events,
-            invocation_id,
-            contribution_id,
-            producer_id,
-            schema,
-            schema_version,
-            limits,
-            ServiceCancellation::default(),
-        )
-    }
-
-    /// Create a scoped publisher using host limits and invocation cancellation.
-    #[must_use]
-    #[allow(clippy::too_many_arguments)] // Identity and host policy remain explicit at construction.
-    pub fn with_limits_and_cancellation(
-        events: ServiceEventEmitter,
-        invocation_id: impl Into<String>,
-        contribution_id: impl Into<String>,
-        producer_id: impl Into<String>,
-        schema: impl Into<String>,
-        schema_version: u32,
-        limits: TransientProgressLimits,
-        cancellation: ServiceCancellation,
-    ) -> Self {
-        Self {
-            events,
-            invocation_id: invocation_id.into(),
-            contribution_id: contribution_id.into(),
-            producer_id: producer_id.into(),
-            schema: schema.into(),
-            schema_version,
-            sequence: 0,
-            finished: false,
-            limits,
-            cancellation,
-            last_emitted_at: None,
-        }
-    }
-
-    /// Return the host-advertised bounds applied by this publisher.
-    #[must_use]
-    pub const fn limits(&self) -> TransientProgressLimits {
-        self.limits
-    }
-
-    /// Return whether a non-terminal snapshot can be emitted at the configured cadence.
-    #[must_use]
-    pub fn is_ready(&self) -> bool {
-        !self.finished
-            && !self.cancellation.is_cancelled()
-            && self.events.is_available()
-            && self.last_emitted_at.is_none_or(|emitted_at| {
-                emitted_at.elapsed() >= Duration::from_millis(self.limits.min_interval_ms)
-            })
-    }
-
-    /// Publish a replacement snapshot and return its sequence.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when progress is unavailable, cancelled, finished, oversized, exhausted,
-    /// rejected by the host, or cannot be encoded.
-    pub fn upsert<T: Serialize + ?Sized>(
-        &mut self,
-        payload: &T,
-    ) -> Result<u64, TransientProgressError> {
-        let payload = serde_json::to_value(payload)?;
-        self.emit(bcode_tool::ToolContributionOperation::Upsert, payload, None)
-    }
-
-    /// Publish a replacement snapshot carrying one host-readable live artifact reference.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when progress is unavailable, cancelled, finished, oversized, exhausted,
-    /// rejected by the host, or cannot be encoded.
-    pub fn upsert_with_artifact<T: Serialize + ?Sized>(
-        &mut self,
-        payload: &T,
-        artifact: bcode_tool::ToolContributionArtifact,
-    ) -> Result<u64, TransientProgressError> {
-        let payload = serde_json::to_value(payload)?;
-        self.emit(
-            bcode_tool::ToolContributionOperation::Upsert,
-            payload,
-            Some(artifact),
-        )
-    }
-
-    /// Append one producer-defined bounded payload batch and return its sequence.
-    ///
-    /// High-rate append schemas must remain latest-state materializable by the host; this API does
-    /// not make append history durable.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when progress is unavailable, cancelled, finished, oversized, exhausted,
-    /// rejected by the host, or cannot be encoded.
-    pub fn append<T: Serialize + ?Sized>(
-        &mut self,
-        payload: &T,
-    ) -> Result<u64, TransientProgressError> {
-        let payload = serde_json::to_value(payload)?;
-        self.emit(bcode_tool::ToolContributionOperation::Append, payload, None)
-    }
-
-    /// Publish a replacement snapshot only when the configured producer cadence permits it.
-    ///
-    /// Returns `Ok(None)` when an update is intentionally skipped before serialization.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when progress is unavailable, cancelled, finished, oversized, exhausted,
-    /// rejected by the host, or cannot be encoded.
-    pub fn upsert_if_ready<T: Serialize + ?Sized>(
-        &mut self,
-        payload: &T,
-    ) -> Result<Option<u64>, TransientProgressError> {
-        if !self.is_ready() {
-            if self.finished {
-                return Err(TransientProgressError::Finished);
-            }
-            if self.cancellation.is_cancelled() {
-                return Err(TransientProgressError::Cancelled);
-            }
-            if !self.events.is_available() {
-                return Err(TransientProgressError::Unavailable);
-            }
-            return Ok(None);
-        }
-        self.upsert(payload).map(Some)
-    }
-
-    /// Publish a live artifact snapshot only when the configured producer cadence permits it.
-    ///
-    /// Finalized artifacts bypass cadence.
-    ///
-    /// Returns `Ok(None)` when an update is intentionally skipped before serialization.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when progress is unavailable, cancelled, finished, oversized, exhausted,
-    /// rejected by the host, or cannot be encoded.
-    pub fn upsert_with_artifact_if_ready<T: Serialize + ?Sized>(
-        &mut self,
-        payload: &T,
-        artifact: bcode_tool::ToolContributionArtifact,
-    ) -> Result<Option<u64>, TransientProgressError> {
-        if artifact.finalized {
-            return self.upsert_with_artifact(payload, artifact).map(Some);
-        }
-        if !self.is_ready() {
-            if self.finished {
-                return Err(TransientProgressError::Finished);
-            }
-            if self.cancellation.is_cancelled() {
-                return Err(TransientProgressError::Cancelled);
-            }
-            if !self.events.is_available() {
-                return Err(TransientProgressError::Unavailable);
-            }
-            return Ok(None);
-        }
-        self.upsert_with_artifact(payload, artifact).map(Some)
-    }
-
-    /// Remove the active progress contribution and return its terminal sequence.
-    ///
-    /// Repeated calls are idempotent and return the last emitted sequence.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when progress is unavailable, oversized, exhausted, rejected by the host,
-    /// or the removal envelope cannot be encoded.
-    pub fn finish(&mut self) -> Result<u64, TransientProgressError> {
-        if self.finished {
-            return Ok(self.sequence);
-        }
-        let sequence = self.emit(
-            bcode_tool::ToolContributionOperation::Remove,
-            serde_json::Value::Null,
-            None,
-        )?;
-        self.finished = true;
-        Ok(sequence)
-    }
-
-    /// Return the last successfully emitted sequence.
-    #[must_use]
-    pub const fn sequence(&self) -> u64 {
-        self.sequence
-    }
-
-    fn emit(
-        &mut self,
-        operation: bcode_tool::ToolContributionOperation,
-        payload: serde_json::Value,
-        artifact: Option<bcode_tool::ToolContributionArtifact>,
-    ) -> Result<u64, TransientProgressError> {
-        if self.finished {
-            return Err(TransientProgressError::Finished);
-        }
-        if self.cancellation.is_cancelled()
-            && operation != bcode_tool::ToolContributionOperation::Remove
-        {
-            return Err(TransientProgressError::Cancelled);
-        }
-        if !self.events.is_available() {
-            return Err(TransientProgressError::Unavailable);
-        }
-        let sequence = self
-            .sequence
-            .checked_add(1)
-            .ok_or(TransientProgressError::SequenceExhausted)?;
-        let event = bcode_tool::ToolContributionEvent {
-            invocation_id: self.invocation_id.clone(),
-            contribution_id: self.contribution_id.clone(),
-            sequence,
-            producer_id: self.producer_id.clone(),
-            schema: self.schema.clone(),
-            schema_version: self.schema_version,
-            operation,
-            persistence: bcode_tool::ToolContributionPersistence::Transient,
-            artifact,
-            payload,
-        };
-        let envelope = bcode_tool::ToolContributionEnvelope::new(
-            bcode_tool::ToolContributionPlacement::Progress,
-            event,
-        );
-        let encoded =
-            tool_event_frame(&bcode_tool::TypedToolEvent::ContributionEnvelope(envelope))?;
-        if encoded.len() > self.limits.max_encoded_bytes {
-            return Err(TransientProgressError::TooLarge {
-                actual: encoded.len(),
-                maximum: self.limits.max_encoded_bytes,
-            });
-        }
-        self.events
-            .try_emit(&encoded)
-            .map_err(TransientProgressError::EventRejected)?;
-        self.sequence = sequence;
-        self.last_emitted_at = Some(Instant::now());
-        Ok(sequence)
-    }
-}
 
 /// Renderer- and transport-neutral request routed through the native invocation bridge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1835,64 +1125,6 @@ impl NativeServiceContext {
     {
         self.config.typed_or_default()
     }
-
-    /// Create a scoped primary presentation publisher using host-advertised limits.
-    #[must_use]
-    pub fn primary_presentation(
-        &self,
-        invocation_id: impl Into<String>,
-        schema: impl Into<String>,
-        schema_version: u32,
-    ) -> PrimaryPresentationPublisher {
-        self.primary_presentation_with_retention(
-            invocation_id,
-            schema,
-            schema_version,
-            bcode_tool::ToolPresentationRetention::RetainLatest,
-        )
-    }
-
-    /// Create a scoped primary presentation publisher with an explicit retention policy.
-    #[must_use]
-    pub fn primary_presentation_with_retention(
-        &self,
-        invocation_id: impl Into<String>,
-        schema: impl Into<String>,
-        schema_version: u32,
-        retention: bcode_tool::ToolPresentationRetention,
-    ) -> PrimaryPresentationPublisher {
-        PrimaryPresentationPublisher::with_limits_and_cancellation(
-            self.events.clone(),
-            invocation_id,
-            self.plugin_id.clone(),
-            schema,
-            schema_version,
-            retention,
-            self.transient_progress_limits,
-            self.cancellation.clone(),
-        )
-    }
-
-    /// Create a scoped transient progress publisher using host-advertised limits.
-    #[must_use]
-    pub fn transient_progress(
-        &self,
-        invocation_id: impl Into<String>,
-        contribution_id: impl Into<String>,
-        schema: impl Into<String>,
-        schema_version: u32,
-    ) -> TransientProgressPublisher {
-        TransientProgressPublisher::with_limits_and_cancellation(
-            self.events.clone(),
-            invocation_id,
-            contribution_id,
-            self.plugin_id.clone(),
-            schema,
-            schema_version,
-            self.transient_progress_limits,
-            self.cancellation.clone(),
-        )
-    }
 }
 
 /// Host event delivered to a native plugin.
@@ -2414,6 +1646,7 @@ pub mod prelude {
     pub use crate::definition::{
         BcodePluginService, PluginDefinition, PluginMetadata, ProductComponentExtension,
         ProductInvocationContext, ProductRegistrations, SharedProductHostBridge,
+        product_invocation,
     };
     #[cfg(feature = "tui")]
     pub use crate::tui::{
@@ -2432,11 +1665,12 @@ pub mod prelude {
         NativeServiceContext, PluginError, PluginEvent, PresentationUpdateError,
         PrimaryPresentationPublisher, ServiceBridge, ServiceBridgeCallback, ServiceBridgeError,
         ServiceBridgeRequest, ServiceBridgeResponse, ServiceError, ServiceEventCallback,
-        ServiceEventEmitter, ServiceRequest, ServiceResponse, TransientProgressError,
-        TransientProgressLimits, TransientProgressPublisher, call_endpoint, command_service,
-        decode_endpoint_request, decode_endpoint_request_payload, decode_endpoint_response,
-        decode_endpoint_response_payload, endpoint_request, endpoint_request_payload,
-        endpoint_response, prepare_tool, prepare_tool_from_definitions, tool_service,
+        ServiceEventEmitter, ServiceRequest, ServiceResponse, ToolEventSink,
+        TransientProgressError, TransientProgressLimits, TransientProgressPublisher, call_endpoint,
+        command_service, decode_endpoint_request, decode_endpoint_request_payload,
+        decode_endpoint_response, decode_endpoint_response_payload, endpoint_request,
+        endpoint_request_payload, endpoint_response, on_this_thread, prepare_tool,
+        prepare_tool_from_definitions, tool_events, tool_service,
     };
 }
 
@@ -2508,10 +1742,8 @@ mod tests {
         assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
     use super::{
-        PresentationUpdateError, PrimaryPresentationPublisher, SERVICE_BRIDGE_STATUS_OK,
-        ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation,
-        ServiceEventEmitter, ServiceRequest, ServiceResponse, TransientProgressError,
-        TransientProgressLimits, TransientProgressPublisher,
+        SERVICE_BRIDGE_STATUS_OK, ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse,
+        ServiceCancellation, ServiceEventEmitter, ServiceRequest, ServiceResponse,
     };
     use serde::{Deserialize, Serialize};
     use std::ffi::c_void;
@@ -2574,228 +1806,6 @@ mod tests {
         value: String,
     }
 
-    extern "C" fn collect_progress_event(
-        payload: *const u8,
-        payload_len: usize,
-        user_data: *mut c_void,
-    ) {
-        let events = unsafe { &*(user_data.cast::<Mutex<Vec<Vec<u8>>>>()) };
-        let payload = unsafe { std::slice::from_raw_parts(payload, payload_len) };
-        events
-            .lock()
-            .expect("event collector")
-            .push(payload.to_vec());
-    }
-
-    #[test]
-    fn primary_presentation_publisher_replaces_without_terminal_cleanup() {
-        let events: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-        let emitter = ServiceEventEmitter::new(
-            Some(collect_progress_event),
-            std::ptr::from_ref(&events).cast_mut().cast(),
-        );
-        let mut presentation = PrimaryPresentationPublisher::with_limits_and_cancellation(
-            emitter,
-            "call-1",
-            "example.plugin",
-            "example.presentation",
-            1,
-            bcode_tool::ToolPresentationRetention::RetainLatest,
-            TransientProgressLimits {
-                max_encoded_bytes: 1024,
-                min_interval_ms: 0,
-            },
-            ServiceCancellation::default(),
-        );
-
-        assert_eq!(
-            presentation
-                .replace(&serde_json::json!({"step": 1}))
-                .expect("first replacement"),
-            1
-        );
-        assert_eq!(
-            presentation
-                .replace(&serde_json::json!({"step": 2}))
-                .expect("second replacement"),
-            2
-        );
-        assert_eq!(
-            presentation
-                .replace_with_artifact_if_ready(
-                    &serde_json::json!({"step": 3}),
-                    bcode_tool::ToolContributionArtifact {
-                        artifact_id: "artifact-1".to_owned(),
-                        reference_key: "bytes".to_owned(),
-                        content_type: None,
-                        storage_uri: "file:///tmp/artifact".to_owned(),
-                        committed_bytes: 3,
-                        revision: 3,
-                        finalized: true,
-                        availability: Some("complete".to_owned()),
-                    },
-                )
-                .expect("finalized replacement"),
-            Some(3)
-        );
-
-        let decoded = events
-            .lock()
-            .expect("event collector")
-            .iter()
-            .map(|payload| {
-                bcode_tool::decode_presentation_update(payload).expect("presentation update")
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(decoded.len(), 3);
-        assert!(decoded.iter().all(|update| {
-            update.invocation_id == "call-1"
-                && update.producer_id == "example.plugin"
-                && update.identity == bcode_tool::ToolPresentationIdentity::Primary
-                && update.retention == bcode_tool::ToolPresentationRetention::RetainLatest
-        }));
-        assert_eq!(decoded[0].revision, 1);
-        assert_eq!(decoded[1].revision, 2);
-        assert_eq!(decoded[1].payload, serde_json::json!({"step": 2}));
-        assert_eq!(decoded[2].revision, 3);
-        assert!(
-            decoded[2]
-                .artifact
-                .as_ref()
-                .is_some_and(|artifact| artifact.finalized)
-        );
-        assert_eq!(
-            presentation
-                .replace_as(
-                    "example.presentation.final",
-                    2,
-                    &serde_json::json!({"step": 4}),
-                )
-                .expect("schema replacement"),
-            4
-        );
-        let final_update = events
-            .lock()
-            .expect("event collector")
-            .last()
-            .map(|payload| {
-                bcode_tool::decode_presentation_update(payload).expect("schema presentation update")
-            })
-            .expect("final presentation update");
-        assert_eq!(final_update.schema, "example.presentation.final");
-        assert_eq!(final_update.schema_version, 2);
-    }
-
-    #[test]
-    fn primary_presentation_publisher_enforces_limits_and_cancellation() {
-        let events: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-        let emitter = ServiceEventEmitter::new(
-            Some(collect_progress_event),
-            std::ptr::from_ref(&events).cast_mut().cast(),
-        );
-        let mut oversized = PrimaryPresentationPublisher::with_limits_and_cancellation(
-            emitter.clone(),
-            "call-1",
-            "example.plugin",
-            "example.presentation",
-            1,
-            bcode_tool::ToolPresentationRetention::ActiveOnly,
-            TransientProgressLimits {
-                max_encoded_bytes: 1,
-                min_interval_ms: 0,
-            },
-            ServiceCancellation::default(),
-        );
-        assert!(matches!(
-            oversized.replace(&serde_json::json!({"value": "large"})),
-            Err(PresentationUpdateError::TooLarge { maximum: 1, .. })
-        ));
-        assert_eq!(oversized.revision(), 0);
-
-        let cancellation = ServiceCancellation::default();
-        let mut cancelled = PrimaryPresentationPublisher::with_limits_and_cancellation(
-            emitter,
-            "call-2",
-            "example.plugin",
-            "example.presentation",
-            1,
-            bcode_tool::ToolPresentationRetention::RetainLatest,
-            TransientProgressLimits::default(),
-            cancellation.clone(),
-        );
-        cancellation.cancel();
-        assert!(matches!(
-            cancelled.replace(&serde_json::json!({"step": 1})),
-            Err(PresentationUpdateError::Cancelled)
-        ));
-    }
-
-    #[test]
-    fn transient_progress_publisher_owns_safe_envelope_defaults_and_cleanup() {
-        let events: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-        let emitter = ServiceEventEmitter::new(
-            Some(collect_progress_event),
-            std::ptr::from_ref(&events).cast_mut().cast(),
-        );
-        let mut progress = TransientProgressPublisher::new(
-            emitter,
-            "call-1",
-            "preview",
-            "example.plugin",
-            "example.progress",
-            1,
-        );
-
-        assert_eq!(
-            progress
-                .upsert(&serde_json::json!({"step": 1}))
-                .expect("first progress"),
-            1
-        );
-        assert_eq!(
-            progress
-                .upsert(&serde_json::json!({"step": 2}))
-                .expect("second progress"),
-            2
-        );
-        assert_eq!(
-            progress
-                .append(&serde_json::json!({"lines": ["next"]}))
-                .expect("append progress"),
-            3
-        );
-        assert_eq!(progress.finish().expect("finish progress"), 4);
-        assert_eq!(progress.finish().expect("repeat finish"), 4);
-
-        let decoded = events
-            .lock()
-            .expect("event collector")
-            .iter()
-            .map(|payload| {
-                bcode_tool::decode_contribution_envelope(payload).expect("progress envelope")
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(decoded.len(), 4);
-        assert!(decoded.iter().all(|envelope| {
-            envelope.placement == bcode_tool::ToolContributionPlacement::Progress
-                && envelope.contribution.persistence
-                    == bcode_tool::ToolContributionPersistence::Transient
-        }));
-        assert_eq!(decoded[0].contribution.sequence, 1);
-        assert_eq!(decoded[1].contribution.sequence, 2);
-        assert_eq!(decoded[2].contribution.sequence, 3);
-        assert_eq!(
-            decoded[2].contribution.operation,
-            bcode_tool::ToolContributionOperation::Append
-        );
-        assert_eq!(decoded[3].contribution.sequence, 4);
-        assert_eq!(
-            decoded[3].contribution.operation,
-            bcode_tool::ToolContributionOperation::Remove
-        );
-        assert_eq!(decoded[3].contribution.payload, serde_json::Value::Null);
-    }
-
     #[test]
     fn plugin_config_context_round_trips_optional_state_root_and_defaults_compatibly() {
         let context = super::PluginConfigContext {
@@ -2815,190 +1825,6 @@ mod tests {
         }))
         .expect("legacy config context decodes");
         assert!(legacy.state_root.is_none());
-    }
-
-    #[test]
-    fn native_service_context_progress_helper_uses_host_identity_and_limits() {
-        let events: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-        let context = super::NativeServiceContext {
-            plugin_id: "example.plugin".to_owned(),
-            request: ServiceRequest {
-                interface_id: "example/v1".to_owned(),
-                operation: "run".to_owned(),
-                payload: Vec::new(),
-            },
-            config: super::PluginConfigContext::default(),
-            events: ServiceEventEmitter::new(
-                Some(collect_progress_event),
-                std::ptr::from_ref(&events).cast_mut().cast(),
-            ),
-            cancellation: ServiceCancellation::default(),
-            bridge: ServiceBridge::default(),
-            host: crate::InvocationHostPort::default(),
-            transient_progress_limits: TransientProgressLimits {
-                max_encoded_bytes: 1024,
-                min_interval_ms: 7,
-            },
-        };
-        let mut progress = context.transient_progress("call-1", "preview", "example.progress", 1);
-        assert_eq!(progress.limits(), context.transient_progress_limits);
-        progress
-            .upsert(&serde_json::json!({"step": 1}))
-            .expect("context progress");
-        let envelope: bcode_tool::ToolContributionEnvelope = {
-            let encoded = events.lock().expect("event collector");
-            bcode_tool::decode_tool_event_value(&encoded[0]).expect("progress envelope")
-        };
-        assert_eq!(envelope.contribution.producer_id, context.plugin_id);
-    }
-
-    #[test]
-    fn transient_progress_publisher_enforces_availability_bounds_and_cadence() {
-        let mut unavailable = TransientProgressPublisher::new(
-            ServiceEventEmitter::default(),
-            "call-1",
-            "preview",
-            "example.plugin",
-            "example.progress",
-            1,
-        );
-        assert!(matches!(
-            unavailable.upsert(&serde_json::json!({"step": 1})),
-            Err(TransientProgressError::Unavailable)
-        ));
-        assert_eq!(unavailable.sequence(), 0);
-
-        let events: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-        let emitter = ServiceEventEmitter::new(
-            Some(collect_progress_event),
-            std::ptr::from_ref(&events).cast_mut().cast(),
-        );
-        let mut bounded = TransientProgressPublisher::with_limits(
-            emitter.clone(),
-            "call-1",
-            "preview",
-            "example.plugin",
-            "example.progress",
-            1,
-            TransientProgressLimits {
-                max_encoded_bytes: 1,
-                min_interval_ms: 0,
-            },
-        );
-        assert!(matches!(
-            bounded.upsert(&serde_json::json!({"step": 1})),
-            Err(TransientProgressError::TooLarge { maximum: 1, .. })
-        ));
-        assert_eq!(bounded.sequence(), 0);
-        assert!(events.lock().expect("event collector").is_empty());
-
-        let mut cadence = TransientProgressPublisher::with_limits(
-            emitter.clone(),
-            "call-1",
-            "preview",
-            "example.plugin",
-            "example.progress",
-            1,
-            TransientProgressLimits {
-                max_encoded_bytes: 1024,
-                min_interval_ms: 60_000,
-            },
-        );
-        assert_eq!(
-            cadence
-                .upsert_if_ready(&serde_json::json!({"step": 1}))
-                .expect("first snapshot"),
-            Some(1)
-        );
-        assert_eq!(
-            cadence
-                .upsert_if_ready(&serde_json::json!({"step": 2}))
-                .expect("coalesced snapshot"),
-            None
-        );
-        assert_eq!(cadence.finish().expect("terminal cleanup"), 2);
-        assert!(matches!(
-            cadence.upsert(&serde_json::json!({"step": 3})),
-            Err(TransientProgressError::Finished)
-        ));
-        assert_eq!(cadence.finish().expect("idempotent cleanup"), 2);
-
-        let cancelled = ServiceCancellation::default();
-        let mut cancelled_progress = TransientProgressPublisher::with_limits_and_cancellation(
-            emitter,
-            "call-cancelled",
-            "preview",
-            "example.plugin",
-            "example.progress",
-            1,
-            TransientProgressLimits {
-                max_encoded_bytes: 1024,
-                min_interval_ms: 0,
-            },
-            cancelled.clone(),
-        );
-        cancelled.cancel();
-        assert!(matches!(
-            cancelled_progress.upsert(&serde_json::json!({"step": 1})),
-            Err(TransientProgressError::Cancelled)
-        ));
-        assert_eq!(cancelled_progress.finish().expect("cancelled cleanup"), 1);
-    }
-
-    #[test]
-    fn transient_progress_publisher_reports_serialization_failure() {
-        struct BrokenPayload;
-        impl Serialize for BrokenPayload {
-            fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
-            where
-                S: serde::Serializer,
-            {
-                Err(serde::ser::Error::custom("broken payload"))
-            }
-        }
-
-        let events: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-        let emitter = ServiceEventEmitter::new(
-            Some(collect_progress_event),
-            std::ptr::from_ref(&events).cast_mut().cast(),
-        );
-        let mut progress = TransientProgressPublisher::new(
-            emitter,
-            "call-1",
-            "preview",
-            "example.plugin",
-            "example.progress",
-            1,
-        );
-        assert!(matches!(
-            progress.upsert(&BrokenPayload),
-            Err(TransientProgressError::Encode(_))
-        ));
-        assert_eq!(progress.sequence(), 0);
-        assert!(events.lock().expect("event collector").is_empty());
-    }
-
-    #[test]
-    fn transient_progress_publisher_rejects_exhausted_sequence() {
-        let events: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-        let emitter = ServiceEventEmitter::new(
-            Some(collect_progress_event),
-            std::ptr::from_ref(&events).cast_mut().cast(),
-        );
-        let mut progress = TransientProgressPublisher::new(
-            emitter,
-            "call-1",
-            "preview",
-            "example.plugin",
-            "example.progress",
-            1,
-        );
-        progress.sequence = u64::MAX;
-        assert!(matches!(
-            progress.upsert(&serde_json::json!({"step": 1})),
-            Err(TransientProgressError::SequenceExhausted)
-        ));
-        assert!(events.lock().expect("event collector").is_empty());
     }
 
     #[test]

@@ -84,15 +84,10 @@ impl bcode_tool::contract::v2::Tool for ShellPlugin {
         &self,
         cx: &Call,
         request: ToolInvocationRequest,
-        events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
+        events: ToolEventSink,
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
     ) -> author::Result<ToolInvocationResponse> {
-        let context = tool_service::invocation_context(
-            cx,
-            SHELL_PLUGIN_ID,
-            ServiceEventEmitter::from_tool_events(events),
-        )?;
-        Ok(invoke_tool_with_context(context, request).await)
+        Ok(run_tool(product_invocation(cx)?, events, request).await)
     }
 }
 
@@ -190,19 +185,19 @@ impl view_contract::v1::BackgroundJobView for ShellPlugin {
     }
 }
 
-/// Run one prepared tool call with an explicit product context: what the `tool/v2` provider
-/// does with the context the host resolved. The crate's integration tests supply their own
-/// host bridge here.
+/// Run one prepared tool call with the settings, host and cancellation of `context`: what the
+/// `tool/v2` provider does with those of its call. Tests supply their own.
 #[doc(hidden)]
-pub async fn invoke_tool_with_context(
-    context: NativeServiceContext,
+pub async fn run_tool(
+    context: ProductInvocationContext,
+    events: ToolEventSink,
     request: ToolInvocationRequest,
 ) -> ToolInvocationResponse {
     let host = context.host.clone();
     let cancellation = context.cancellation.clone();
     let takes_input = host.is_available() && request.name == SHELL_RUN_TOOL_NAME;
     invocation_input::run(host, cancellation, takes_input, move |inputs, jobs| {
-        invoke_tool(&context, request, &StdMutex::new(inputs), jobs)
+        invoke_tool(&context, events, request, &StdMutex::new(inputs), jobs)
     })
     .await
     .unwrap_or_else(|error| ToolInvocationResponse {
@@ -597,7 +592,8 @@ fn list_tools() -> ToolList {
 }
 
 fn invoke_tool(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
+    events: ToolEventSink,
     request: ToolInvocationRequest,
     inputs: &StdMutex<Inputs>,
     jobs: &dyn JobHost,
@@ -656,25 +652,20 @@ fn invoke_tool(
             &descriptor,
         );
     }
-    let primary_presentation = Arc::new(StdMutex::new(
-        PrimaryPresentationPublisher::with_limits_and_cancellation(
-            context.events.clone(),
-            &request.tool_call_id,
-            "bcode.shell",
-            "bcode.tool.request.shell.run",
-            SHELL_SCHEMA_VERSION,
-            bcode_tool::ToolPresentationRetention::RetainLatest,
-            context.transient_progress_limits,
-            context.cancellation.clone(),
-        ),
-    ));
+    let primary_presentation = Arc::new(StdMutex::new(context.primary_presentation(
+        &events,
+        SHELL_PLUGIN_ID,
+        &request.tool_call_id,
+        "bcode.tool.request.shell.run",
+        SHELL_SCHEMA_VERSION,
+    )));
     if let Ok(mut presentation) = primary_presentation.lock() {
-        let _ = presentation.replace(&arguments);
+        let _ = on_this_thread(presentation.replace(&arguments));
     }
     match request.name.as_str() {
         "shell.run" => run_shell_tool(
             context,
-            context.events.clone(),
+            events,
             &request.tool_call_id,
             arguments,
             descriptor.workspace_root.as_deref(),
@@ -697,7 +688,7 @@ fn invoke_tool(
 }
 
 fn shell_job_tool(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     jobs: &dyn JobHost,
     descriptor: &ShellPreparationDescriptor,
     arguments: serde_json::Value,
@@ -732,7 +723,7 @@ fn shell_job_tool(
 /// the foreground asks for: the same command, working directory and
 /// environment as a foreground run, as a job that outlives the invocation.
 fn run_background_shell_tool(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     jobs: &dyn JobHost,
     tool_call_id: &str,
     arguments: serde_json::Value,
@@ -819,8 +810,8 @@ fn run_background_shell_tool(
 }
 
 fn run_shell_tool(
-    context: &NativeServiceContext,
-    events: ServiceEventEmitter,
+    context: &ProductInvocationContext,
+    events: ToolEventSink,
     tool_call_id: &str,
     arguments: serde_json::Value,
     session_cwd: Option<&std::path::Path>,
@@ -850,7 +841,7 @@ fn run_shell_tool(
     let arguments_json = serde_json::to_value(&arguments).unwrap_or_else(|_| json!({}));
     emit_tool_lifecycle(
         &events,
-        &ToolInvocationLifecycleEvent {
+        ToolInvocationLifecycleEvent {
             invocation_id: tool_call_id.to_owned(),
             sequence: 1,
             stage: ToolInvocationLifecycleStage::Progress,
@@ -1215,7 +1206,7 @@ struct TerminalRunPaths<'a> {
 
 #[cfg(all(test, unix))]
 fn run_terminal_shell_command(
-    events: ServiceEventEmitter,
+    events: ToolEventSink,
     cancellation: &bcode_plugin_sdk::ServiceCancellation,
     progress_limits: bcode_plugin_sdk::TransientProgressLimits,
     tool_call_id: &str,
@@ -1237,7 +1228,7 @@ fn run_terminal_shell_command(
 
 #[allow(clippy::too_many_arguments)]
 fn run_terminal_shell_command_with_config(
-    events: ServiceEventEmitter,
+    events: ToolEventSink,
     cancellation: &bcode_plugin_sdk::ServiceCancellation,
     progress_limits: bcode_plugin_sdk::TransientProgressLimits,
     tool_call_id: &str,
@@ -1270,7 +1261,7 @@ fn run_terminal_shell_command_with_config(
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)] // Testable environment boundary keeps execution inputs explicit.
 fn run_terminal_shell_command_with_environment(
-    events: ServiceEventEmitter,
+    events: ToolEventSink,
     cancellation: &bcode_plugin_sdk::ServiceCancellation,
     progress_limits: bcode_plugin_sdk::TransientProgressLimits,
     tool_call_id: &str,
@@ -1296,7 +1287,7 @@ fn run_terminal_shell_command_with_environment(
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)] // Testable environment boundary keeps execution inputs explicit.
 fn run_terminal_shell_command_with_clock(
-    events: ServiceEventEmitter,
+    events: ToolEventSink,
     cancellation: &bcode_plugin_sdk::ServiceCancellation,
     progress_limits: bcode_plugin_sdk::TransientProgressLimits,
     tool_call_id: &str,
@@ -1490,10 +1481,12 @@ impl TerminalCaptureUpdates {
         } else if let Some(semantic) = semantic
             && let Some(presentation) = &self.presentation
         {
-            let _ = presentation
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .replace_as("bcode.shell.output", 1, &semantic);
+            let _ = on_this_thread(
+                presentation
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .replace_as("bcode.shell.output", 1, &semantic),
+            );
         }
     }
 }
@@ -1505,7 +1498,7 @@ fn wait_for_terminal_shell_status(
     timeout: Duration,
     clock: &crate::wait_clock::WaitClock,
     tool_call_id: &str,
-    events: &ServiceEventEmitter,
+    events: &ToolEventSink,
     control: Option<&ShellInvocationActionReader<'_>>,
     updates: Option<&TerminalCaptureUpdates>,
 ) -> Result<TerminalShellStatus, String> {
@@ -1526,7 +1519,7 @@ fn wait_for_terminal_shell_status(
             cancelled = true;
             emit_tool_lifecycle(
                 events,
-                &ToolInvocationLifecycleEvent {
+                ToolInvocationLifecycleEvent {
                     invocation_id: tool_call_id.to_owned(),
                     sequence: 2,
                     stage: ToolInvocationLifecycleStage::Progress,
@@ -1541,7 +1534,7 @@ fn wait_for_terminal_shell_status(
             timed_out = true;
             emit_tool_lifecycle(
                 events,
-                &ToolInvocationLifecycleEvent {
+                ToolInvocationLifecycleEvent {
                     invocation_id: tool_call_id.to_owned(),
                     sequence: 2,
                     stage: ToolInvocationLifecycleStage::Progress,
@@ -1863,7 +1856,7 @@ fn private_step_environment(
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_terminal_shell_command_inner(
-    events: ServiceEventEmitter,
+    events: ToolEventSink,
     cancellation: &bcode_plugin_sdk::ServiceCancellation,
     progress_limits: bcode_plugin_sdk::TransientProgressLimits,
     tool_call_id: &str,
@@ -1966,7 +1959,7 @@ fn run_terminal_shell_command_inner(
         latest: Arc::clone(&latest_commit),
         observer: shell_capture_observer(
             Some(semantic_presentation),
-            events.clone(),
+            &events,
             tool_call_id,
             arguments.timeout_ms.unwrap_or(DEFAULT_SHELL_TIMEOUT_MS),
             arguments_json.clone(),
@@ -1983,7 +1976,7 @@ fn run_terminal_shell_command_inner(
         move || {
             let result = read_limited_streaming(
                 &mut reader,
-                events,
+                &events,
                 &tool_call_id,
                 &ShellVisualStreamContext {
                     columns,
@@ -2508,7 +2501,7 @@ impl RetainedStream {
 #[allow(clippy::too_many_lines)]
 fn read_limited_streaming<R>(
     mut reader: R,
-    events: ServiceEventEmitter,
+    events: &ToolEventSink,
     tool_call_id: &str,
     visual_context: &ShellVisualStreamContext,
     paths: TerminalStreamPaths,
@@ -2785,7 +2778,7 @@ fn artifact_writer(path: Option<&Path>) -> Result<Box<dyn Write + Send>, String>
 
 fn shell_recording_commit_observer(
     existing_presentation: Option<Arc<StdMutex<PrimaryPresentationPublisher>>>,
-    events: ServiceEventEmitter,
+    events: &ToolEventSink,
     tool_call_id: &str,
     timeout_ms: u64,
     arguments: serde_json::Value,
@@ -2808,7 +2801,7 @@ fn shell_recording_commit_observer(
 
 fn shell_capture_observer(
     existing_presentation: Option<Arc<StdMutex<PrimaryPresentationPublisher>>>,
-    events: ServiceEventEmitter,
+    events: &ToolEventSink,
     tool_call_id: &str,
     timeout_ms: u64,
     arguments: serde_json::Value,
@@ -2821,7 +2814,7 @@ fn shell_capture_observer(
     let presentation = existing_presentation.unwrap_or_else(|| {
         Arc::new(StdMutex::new(
             PrimaryPresentationPublisher::with_limits_and_cancellation(
-                events,
+                events.clone(),
                 &tool_call_id,
                 "bcode.shell",
                 SHELL_RUN_SCHEMA,
@@ -2878,33 +2871,29 @@ fn shell_capture_observer(
             false
         };
         if publish_immediately {
-            presentation
-                .replace_with_artifact_as(
-                    SHELL_RUN_SCHEMA,
-                    SHELL_SCHEMA_VERSION,
-                    &payload,
-                    artifact,
-                )
-                .is_ok()
+            on_this_thread(presentation.replace_with_artifact_as(
+                SHELL_RUN_SCHEMA,
+                SHELL_SCHEMA_VERSION,
+                &payload,
+                artifact,
+            ))
+            .is_ok()
         } else {
-            presentation
-                .replace_with_artifact_as_if_ready(
-                    SHELL_RUN_SCHEMA,
-                    SHELL_SCHEMA_VERSION,
-                    &payload,
-                    artifact,
-                )
-                .is_ok_and(|revision| revision.is_some())
+            on_this_thread(presentation.replace_with_artifact_as_if_ready(
+                SHELL_RUN_SCHEMA,
+                SHELL_SCHEMA_VERSION,
+                &payload,
+                artifact,
+            ))
+            .is_ok_and(|revision| revision.is_some())
         }
     })
 }
 
-fn emit_tool_lifecycle(events: &ServiceEventEmitter, event: &ToolInvocationLifecycleEvent) {
-    if let Ok(payload) =
-        bcode_tool::encode_tool_event(&bcode_tool::TypedToolEvent::Lifecycle(event.clone()))
-    {
-        events.emit(&payload);
-    }
+fn emit_tool_lifecycle(events: &ToolEventSink, event: ToolInvocationLifecycleEvent) {
+    let event = bcode_tool::TypedToolEvent::Lifecycle(event);
+    // A command goes on without anyone who watches it.
+    let _ = on_this_thread(tool_events::send(events, &event));
 }
 
 #[cfg(test)]
@@ -3321,21 +3310,8 @@ mod tests {
     fn host_shell_configuration_bypasses_repository_and_fails_closed() {
         let workspace = tempfile::tempdir().unwrap();
         std::fs::write(workspace.path().join("bcode.toml"), "invalid TOML !!!").unwrap();
-        let mut context = NativeServiceContext {
-            plugin_id: "bcode.shell".to_string(),
-            request: ServiceRequest {
-                interface_id: bcode_tool::contract::INTERFACE_ID_STR.to_string(),
-                operation: bcode_tool::contract::OP_INVOKE_TOOL.as_str().to_string(),
-                payload: Vec::new(),
-            },
-            config: bcode_plugin_sdk::PluginConfigContext::default(),
-            events: ServiceEventEmitter::default(),
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-            bridge: ServiceBridge::default(),
-            host: bcode_plugin_sdk::InvocationHostPort::default(),
-            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-        };
-        let invoke = |context: &NativeServiceContext, _id: &str| {
+        let mut context = ProductInvocationContext::default();
+        let invoke = |context: &ProductInvocationContext| {
             let request = ToolInvocationRequest {
                 tool_call_id: "test-active-resize".to_string(),
                 name: "shell.run".to_string(),
@@ -3349,10 +3325,7 @@ mod tests {
                 })
                 .unwrap(),
             };
-            let encoded = serde_json::to_vec(context).unwrap();
-            // Runtime callbacks are deliberately not serialized in the portable context.
-            let decoded: NativeServiceContext = serde_json::from_slice(&encoded).unwrap();
-            futures::executor::block_on(invoke_tool_with_context(decoded, request))
+            futures::executor::block_on(run_tool(context.clone(), unobserved(), request))
         };
         for invalid in [
             json!(null),
@@ -3360,7 +3333,7 @@ mod tests {
             json!({"env": {"mode": "private-invalid-value"}}),
         ] {
             context.config.config = json!({"shell": invalid});
-            let response = invoke(&context, "invalid-config");
+            let response = invoke(&context);
             assert!(response.is_error);
             assert_eq!(
                 response.output,
@@ -3369,7 +3342,7 @@ mod tests {
             assert!(!workspace.path().join("marker").exists());
         }
         context.config.config = json!({"shell": {"env": {"mode": "inherit"}}});
-        let response = invoke(&context, "trusted-config");
+        let response = invoke(&context);
         assert!(!response.is_error, "{}", response.output);
         assert_eq!(
             std::fs::read(workspace.path().join("marker")).unwrap(),
@@ -3562,7 +3535,6 @@ mod tests {
         assert!(encoded.get("ui").is_none());
     }
 
-    use std::ffi::c_void;
     use std::sync::Mutex;
 
     #[test]
@@ -3728,26 +3700,9 @@ mod tests {
         assert_eq!(payload["command"], "echo test");
     }
 
-    extern "C" fn capture_service_event(
-        payload: *const u8,
-        payload_len: usize,
-        user_data: *mut c_void,
-    ) {
-        // SAFETY: tests pass a live `Mutex<Vec<Vec<u8>>>` pointer for the entire invocation and the
-        // emitter invokes this callback synchronously.
-        let events = unsafe { &*(user_data.cast::<Mutex<Vec<Vec<u8>>>>()) };
-        // SAFETY: the emitter provides a valid payload pointer and length for this callback.
-        let payload = unsafe { std::slice::from_raw_parts(payload, payload_len) };
-        events.lock().expect("event lock").push(payload.to_vec());
-    }
-
     #[test]
     fn shell_primary_presentation_keeps_identity_generation_and_revision_across_schema_change() {
-        let events = Mutex::new(Vec::<Vec<u8>>::new());
-        let emitter = ServiceEventEmitter::new(
-            Some(capture_service_event),
-            std::ptr::from_ref(&events).cast_mut().cast(),
-        );
+        let (emitter, events) = bcode_plugin_sdk::tool_events::recording();
         let presentation = Arc::new(StdMutex::new(
             PrimaryPresentationPublisher::with_limits_and_cancellation(
                 emitter.clone(),
@@ -3768,14 +3723,16 @@ mod tests {
             "columns": 100,
             "rows": 30
         });
-        presentation
-            .lock()
-            .expect("presentation")
-            .replace(&arguments)
-            .expect("request presentation");
+        on_this_thread(
+            presentation
+                .lock()
+                .expect("presentation")
+                .replace(&arguments),
+        )
+        .expect("request presentation");
         let observer = shell_recording_commit_observer(
             Some(Arc::clone(&presentation)),
-            emitter,
+            &emitter,
             "call-continuity",
             30_000,
             arguments.clone(),
@@ -3793,12 +3750,7 @@ mod tests {
             finalized: true,
         });
 
-        let updates = events
-            .lock()
-            .expect("events")
-            .iter()
-            .filter_map(|payload| bcode_tool::decode_presentation_update(payload).ok())
-            .collect::<Vec<_>>();
+        let updates = events.presentations();
         assert_eq!(updates.len(), 3);
         assert_eq!(updates[0].schema, "bcode.tool.request.shell.run");
         assert!(
@@ -3834,14 +3786,10 @@ mod tests {
 
     #[test]
     fn shell_recording_publishes_first_output_revision_without_waiting_for_cadence() {
-        let events = Mutex::new(Vec::<Vec<u8>>::new());
-        let emitter = ServiceEventEmitter::new(
-            Some(capture_service_event),
-            std::ptr::from_ref(&events).cast_mut().cast(),
-        );
+        let (emitter, events) = bcode_plugin_sdk::tool_events::recording();
         let observer = shell_recording_commit_observer(
             None,
-            emitter,
+            &emitter,
             "live-recording",
             DEFAULT_SHELL_TIMEOUT_MS,
             serde_json::json!({"command": "printf hello"}),
@@ -3864,10 +3812,8 @@ mod tests {
         });
 
         let revisions = events
-            .lock()
-            .expect("events")
-            .iter()
-            .filter_map(|payload| bcode_tool::decode_presentation_update(payload).ok())
+            .presentations()
+            .into_iter()
             .filter_map(|update| update.artifact)
             .map(|artifact| artifact.revision)
             .collect::<Vec<_>>();
@@ -3883,11 +3829,7 @@ mod tests {
     #[test]
     fn recording_and_semantic_updates_keep_one_artifact_bearing_primary() {
         for together in [false, true] {
-            let events = Mutex::new(Vec::<Vec<u8>>::new());
-            let emitter = ServiceEventEmitter::new(
-                Some(capture_service_event),
-                std::ptr::from_ref(&events).cast_mut().cast(),
-            );
+            let (emitter, events) = bcode_plugin_sdk::tool_events::recording();
             let semantic = Arc::new(StdMutex::new(None));
             let latest = Arc::new(StdMutex::new(None));
             let updates = TerminalCaptureUpdates {
@@ -3898,7 +3840,7 @@ mod tests {
                 recording_pending: std::cell::Cell::new(false),
                 observer: shell_capture_observer(
                     None,
-                    emitter,
+                    &emitter,
                     "combined-capture",
                     DEFAULT_SHELL_TIMEOUT_MS,
                     json!({"command": "printf first"}),
@@ -3928,9 +3870,9 @@ mod tests {
                 complete: false,
             });
             updates.publish();
-            let publication_count = events.lock().expect("events").len();
+            let publication_count = events.all().len();
             updates.publish();
-            assert_eq!(events.lock().expect("events").len(), publication_count);
+            assert_eq!(events.all().len(), publication_count);
             // Commit-only publication must retain the most recent plain semantic snapshot.
             *latest.lock().expect("commit") = Some(recording::ShellRecordingCommit {
                 path: PathBuf::from("combined.bcsr"),
@@ -3938,12 +3880,7 @@ mod tests {
                 ..commit
             });
             updates.publish();
-            let updates: Vec<bcode_tool::ToolPresentationUpdate> = events
-                .lock()
-                .expect("events")
-                .iter()
-                .map(|payload| bcode_tool::decode_tool_event_value(payload).expect("presentation"))
-                .collect();
+            let updates = events.presentations();
             assert_eq!(updates.len(), if together { 2 } else { 3 });
             for update in &updates {
                 assert_eq!(update.schema, SHELL_RUN_SCHEMA);
@@ -3979,14 +3916,10 @@ mod tests {
 
     #[test]
     fn recording_output_after_first_commit_obeys_cadence_but_finalization_does_not() {
-        let events = Mutex::new(Vec::<Vec<u8>>::new());
-        let emitter = ServiceEventEmitter::new(
-            Some(capture_service_event),
-            std::ptr::from_ref(&events).cast_mut().cast(),
-        );
+        let (emitter, events) = bcode_plugin_sdk::tool_events::recording();
         let observer = shell_recording_commit_observer(
             None,
-            emitter,
+            &emitter,
             "paced-recording",
             DEFAULT_SHELL_TIMEOUT_MS,
             json!({"command": "stream"}),
@@ -4003,18 +3936,14 @@ mod tests {
                 finalized: false,
             });
         }
-        assert_eq!(events.lock().expect("events").len(), 2);
+        assert_eq!(events.all().len(), 2);
         observer(recording::ShellRecordingCommit {
             path: PathBuf::from("paced.bcsr"),
             committed_bytes: recording::RECORDING_HEADER_AND_START_BYTES + 100,
             finalized: true,
         });
-        let events = events.lock().expect("events");
-        assert_eq!(events.len(), 3);
-        let last: bcode_tool::ToolPresentationUpdate =
-            bcode_tool::decode_tool_event_value(events.last().unwrap())
-                .expect("final presentation");
-        drop(events);
+        assert_eq!(events.all().len(), 3);
+        let last = events.presentations().pop().expect("final presentation");
         let artifact = last.artifact.expect("final recording");
         assert!(artifact.finalized);
         assert_eq!(
@@ -4023,28 +3952,14 @@ mod tests {
         );
     }
 
-    struct CapturedServiceEvent {
-        payload: Vec<u8>,
+    struct TimedEvent {
+        event: bcode_tool::ToolEvent,
         observed_at: Instant,
     }
 
-    extern "C" fn capture_timed_service_event(
-        payload: *const u8,
-        payload_len: usize,
-        user_data: *mut c_void,
-    ) {
-        // SAFETY: tests pass a live `Mutex<Vec<CapturedServiceEvent>>` pointer for the entire
-        // invocation and the emitter invokes this callback synchronously.
-        let events = unsafe { &*(user_data.cast::<Mutex<Vec<CapturedServiceEvent>>>()) };
-        // SAFETY: the emitter provides a valid payload pointer and length for this callback.
-        let payload = unsafe { std::slice::from_raw_parts(payload, payload_len) };
-        events
-            .lock()
-            .expect("event lock")
-            .push(CapturedServiceEvent {
-                payload: payload.to_vec(),
-                observed_at: Instant::now(),
-            });
+    /// Accepts events nobody watches.
+    fn unobserved() -> ToolEventSink {
+        ToolEventSink::new(|_| Ok(()))
     }
 
     /// One shell input with `payload`.
@@ -4235,7 +4150,7 @@ mod tests {
         // however slowly a loaded machine starts the shell.
         let now = Instant::now();
         let response = run_terminal_shell_command_with_clock(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-bcode-runtime",
@@ -4366,7 +4281,7 @@ mod tests {
         let environment = isolated_config_environment("timeout");
         let started = Instant::now();
         let response = run_terminal_shell_command_with_environment(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test",
@@ -4402,7 +4317,7 @@ mod tests {
         let environment = isolated_config_environment("timeout-own-group");
         let directory = tempfile::tempdir().expect("directory");
         let response = run_terminal_shell_command_with_environment(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-timeout-own-group",
@@ -4498,7 +4413,7 @@ mod tests {
         });
         let started = Instant::now();
         let response = run_terminal_shell_command_with_environment(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &cancellation,
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-cancellation-process-group",
@@ -4541,7 +4456,7 @@ mod tests {
         });
         let started = Instant::now();
         let response = run_terminal_shell_command_with_environment(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &cancellation,
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-windows-cancellation",
@@ -4588,7 +4503,7 @@ mod tests {
     fn shell_pipeline_preserves_failing_left_side_status() {
         let environment = isolated_config_environment("pipeline");
         let response = run_terminal_shell_command_with_environment(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test",
@@ -4626,7 +4541,7 @@ mod tests {
             [json!({"type": "input", "text": "hello\r"})],
         );
         let response = run_terminal_shell_command_with_environment(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-typed-input",
@@ -4670,7 +4585,7 @@ mod tests {
         let environment = isolated_config_environment("long-output-artifact");
         let artifact_dir = tempfile::tempdir().expect("artifact dir");
         let response = run_terminal_shell_command_with_environment(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-long-output",
@@ -4742,7 +4657,7 @@ mod tests {
             sender.try_send(input).expect("queued");
             let started = Instant::now();
             let response = run_terminal_shell_command_with_environment(
-                ServiceEventEmitter::default(),
+                unobserved(),
                 &bcode_plugin_sdk::ServiceCancellation::default(),
                 bcode_plugin_sdk::TransientProgressLimits::default(),
                 "test-malformed-input",
@@ -4788,7 +4703,7 @@ mod tests {
                 .map(|(columns, rows)| json!({"type":"resize","columns":columns,"rows":rows})),
         );
         let response = run_terminal_shell_command_with_environment(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-active-resize",
@@ -4848,7 +4763,7 @@ mod tests {
         let environment = isolated_config_environment("output-lines");
         for (command, lines) in [("seq 3000", 3000), ("printf 'one'", 1), ("true", 0)] {
             let response = run_terminal_shell_command_with_environment(
-                ServiceEventEmitter::default(),
+                unobserved(),
                 &bcode_plugin_sdk::ServiceCancellation::default(),
                 bcode_plugin_sdk::TransientProgressLimits::default(),
                 "test-output-lines",
@@ -4889,7 +4804,7 @@ mod tests {
         let environment = isolated_config_environment("bounded-large-terminal");
         let artifact_dir = tempfile::tempdir().expect("artifact dir");
         let response = run_terminal_shell_command_with_environment(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-bounded-large-terminal",
@@ -4951,11 +4866,7 @@ mod tests {
     fn terminal_invocation_publishes_one_valid_authoritative_recording() {
         let environment = isolated_config_environment("recording-integration");
         let artifact_dir = tempfile::tempdir().expect("artifact dir");
-        let events = Mutex::new(Vec::<Vec<u8>>::new());
-        let emitter = ServiceEventEmitter::new(
-            Some(capture_service_event),
-            std::ptr::from_ref(&events).cast_mut().cast(),
-        );
+        let (emitter, events) = bcode_plugin_sdk::tool_events::recording();
         let response = run_terminal_shell_command_with_environment(
             emitter,
             &bcode_plugin_sdk::ServiceCancellation::default(),
@@ -5023,10 +4934,8 @@ mod tests {
         )));
         assert!(!path.with_extension("shell-recording.partial").exists());
         let artifact_updates = events
-            .lock()
-            .expect("events")
-            .iter()
-            .filter_map(|payload| bcode_tool::decode_presentation_update(payload).ok())
+            .presentations()
+            .into_iter()
             .filter_map(|update| update.artifact)
             .map(|artifact| {
                 (
@@ -5127,7 +5036,7 @@ mod tests {
                 cancellation.cancel();
             }
             let response = run_terminal_shell_command_with_environment(
-                ServiceEventEmitter::default(),
+                unobserved(),
                 &cancellation,
                 bcode_plugin_sdk::TransientProgressLimits::default(),
                 name,
@@ -5193,7 +5102,7 @@ mod tests {
     fn terminal_mode_returns_semantic_terminal_result() {
         let environment = isolated_config_environment("terminal");
         let response = run_terminal_shell_command_with_environment(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-terminal-semantic",
@@ -5244,7 +5153,7 @@ mod tests {
     fn terminal_mode_executes_cmd_through_native_pty() {
         let environment = isolated_config_environment("windows-terminal");
         let response = run_terminal_shell_command_with_environment(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-windows-terminal-semantic",
@@ -5290,7 +5199,7 @@ mod tests {
     #[test]
     fn terminal_mode_preserves_ansi_output() {
         let response = run_terminal_shell_command(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-terminal-ansi",
@@ -5508,7 +5417,7 @@ mod tests {
             ..ShellToolConfig::default()
         };
         let response = run_terminal_shell_command_inner(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-explicit-budget",
@@ -5745,7 +5654,7 @@ mod tests {
                 let started = Instant::now();
                 let mut output = read_limited_streaming(
                     std::io::Cursor::new(&input),
-                    ServiceEventEmitter::default(),
+                    &unobserved(),
                     "benchmark-call",
                     &context,
                     TerminalStreamPaths {
@@ -5800,7 +5709,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("artifacts");
         let started = Instant::now();
         let response = run_terminal_shell_command_with_environment(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "inherited-stdin",
@@ -5852,7 +5761,7 @@ mod tests {
         });
         let started = Instant::now();
         let response = run_terminal_shell_command_with_environment(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &cancellation,
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "cancel-inherited-stdin",
@@ -5888,7 +5797,7 @@ mod tests {
         let environment = isolated_config_environment("inherited-stdin-eof");
         let dir = tempfile::tempdir().expect("artifacts");
         let response = run_terminal_shell_command_with_environment(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "inherited-stdin-eof",
@@ -5929,7 +5838,7 @@ mod tests {
         let missing = dir.path().join("does-not-exist");
         let marker = dir.path().join("ran");
         let response = run_terminal_shell_command_with_environment(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "missing-cwd",
@@ -5970,7 +5879,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("artifacts");
         let started = Instant::now();
         let response = run_terminal_shell_command_with_environment(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "output-flood",
@@ -6008,7 +5917,7 @@ mod tests {
         let latest = Arc::new(StdMutex::new(None));
         let output = read_limited_streaming(
             std::io::Cursor::new(b"loading 1\rloading 2\x1b[31m red\x1b[0m\nfinished\n"),
-            ServiceEventEmitter::new(None, std::ptr::null_mut()),
+            &unobserved(),
             "semantic-capture",
             &ShellVisualStreamContext {
                 columns: 80,
@@ -6138,7 +6047,7 @@ mod tests {
         let environment = isolated_config_environment("binary-terminal");
         let dir = tempfile::tempdir().expect("artifacts");
         let response = run_terminal_shell_command_with_environment(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "binary-terminal",
@@ -6228,7 +6137,7 @@ mod tests {
             Duration::from_secs(10),
             &crate::wait_clock::WaitClock::default(),
             "cancel-test",
-            &ServiceEventEmitter::default(),
+            &unobserved(),
             None,
             None,
         )
@@ -6250,7 +6159,7 @@ mod tests {
             Duration::ZERO,
             &crate::wait_clock::WaitClock::default(),
             "timeout-test",
-            &ServiceEventEmitter::default(),
+            &unobserved(),
             None,
             None,
         )
@@ -6288,15 +6197,19 @@ mod tests {
         ipc_bytes: usize,
     }
 
-    fn publication_workload_metrics(events: &[CapturedServiceEvent]) -> PublicationWorkloadMetrics {
+    fn publication_workload_metrics(events: &[TimedEvent]) -> PublicationWorkloadMetrics {
         let mut previous_bytes = 0_u64;
         let mut committed_deltas = Vec::new();
         let mut ipc_bytes = 0_usize;
         for event in events {
-            ipc_bytes = ipc_bytes.saturating_add(event.payload.len());
-            let update: bcode_tool::ToolPresentationUpdate =
-                bcode_tool::decode_tool_event_value(&event.payload)
-                    .expect("artifact presentation update");
+            let encoded =
+                bmux_plugin_sdk::encode_service_message(&event.event).expect("event encodes");
+            ipc_bytes = ipc_bytes.saturating_add(encoded.len());
+            let Ok(bcode_tool::TypedToolEvent::Presentation(update)) =
+                bcode_tool::TypedToolEvent::from_event(event.event.clone())
+            else {
+                panic!("artifact presentation update");
+            };
             assert_eq!(
                 update.identity,
                 bcode_tool::ToolPresentationIdentity::Primary
@@ -6352,17 +6265,21 @@ mod tests {
         let started = Instant::now();
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("many-chunks.bcsr");
-        let events = Mutex::new(Vec::<CapturedServiceEvent>::new());
-        let emitter = ServiceEventEmitter::new(
-            Some(capture_timed_service_event),
-            std::ptr::from_ref(&events).cast_mut().cast(),
-        );
+        let events = Arc::new(Mutex::new(Vec::<TimedEvent>::new()));
+        let observed = Arc::clone(&events);
+        let emitter = ToolEventSink::new(move |event| {
+            observed.lock().expect("event lock").push(TimedEvent {
+                event,
+                observed_at: Instant::now(),
+            });
+            Ok(())
+        });
         let mut output = read_limited_streaming(
             FixedChunkReader {
                 remaining_bytes: output_bytes,
                 chunk: vec![b'x'; chunk_bytes],
             },
-            emitter,
+            &emitter,
             "many-chunks",
             &ShellVisualStreamContext {
                 columns: 80,
@@ -6528,14 +6445,10 @@ mod tests {
             progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
             cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
         };
-        let baseline_events = Mutex::new(Vec::<Vec<u8>>::new());
-        let baseline_emitter = ServiceEventEmitter::new(
-            Some(capture_service_event),
-            std::ptr::from_ref(&baseline_events).cast_mut().cast(),
-        );
+        let (baseline_emitter, baseline_events) = bcode_plugin_sdk::tool_events::recording();
         read_limited_streaming(
             std::io::Cursor::new(bytes),
-            baseline_emitter,
+            &baseline_emitter,
             "call",
             &context,
             TerminalStreamPaths {
@@ -6552,14 +6465,10 @@ mod tests {
         .expect("baseline stream");
 
         let dir = tempfile::tempdir().expect("temp dir");
-        let recorded_events = Mutex::new(Vec::<Vec<u8>>::new());
-        let recorded_emitter = ServiceEventEmitter::new(
-            Some(capture_service_event),
-            std::ptr::from_ref(&recorded_events).cast_mut().cast(),
-        );
+        let (recorded_emitter, recorded_events) = bcode_plugin_sdk::tool_events::recording();
         let mut recorded_output = read_limited_streaming(
             std::io::Cursor::new(bytes),
-            recorded_emitter,
+            &recorded_emitter,
             "call",
             &context,
             TerminalStreamPaths {
@@ -6581,16 +6490,14 @@ mod tests {
             .finish(1, Some(0), None, false, false)
             .expect("finish recording");
 
-        assert!(baseline_events.lock().expect("baseline lock").is_empty());
-        let recorded_events = recorded_events.lock().expect("recorded lock");
-        assert!(!recorded_events.is_empty());
-        assert!(recorded_events.iter().all(|payload| {
-            bcode_tool::decode_presentation_update(payload).is_ok_and(|update| {
-                update.identity == bcode_tool::ToolPresentationIdentity::Primary
-                    && update.artifact.is_some()
-            })
+        assert_eq!(baseline_events.all(), []);
+        let updates = recorded_events.presentations();
+        assert_ne!(updates, []);
+        assert_eq!(updates.len(), recorded_events.all().len());
+        assert!(updates.iter().all(|update| {
+            update.identity == bcode_tool::ToolPresentationIdentity::Primary
+                && update.artifact.is_some()
         }));
-        drop(recorded_events);
     }
 
     #[cfg(feature = "tui")]
@@ -6600,7 +6507,7 @@ mod tests {
         let path = dir.path().join("filtered.bcsr");
         let mut output = read_limited_streaming(
             std::io::Cursor::new(b"hidden prelude\n__MARK__\nvisible\n"),
-            ServiceEventEmitter::default(),
+            &unobserved(),
             "call",
             &ShellVisualStreamContext {
                 columns: 80,
@@ -6645,7 +6552,7 @@ mod tests {
     fn prelude_gate_config_can_keep_prelude_in_clean_output() {
         let output = read_limited_streaming(
             std::io::Cursor::new(b"prelude\n__MARK__\nhello\n"),
-            ServiceEventEmitter::default(),
+            &unobserved(),
             "call",
             &ShellVisualStreamContext {
                 columns: 80,
@@ -6682,7 +6589,7 @@ mod tests {
     fn prelude_gate_config_can_keep_prelude_in_replay_output() {
         let output = read_limited_streaming(
             std::io::Cursor::new(b"prelude\n__MARK__\nhello\n"),
-            ServiceEventEmitter::default(),
+            &unobserved(),
             "call",
             &ShellVisualStreamContext {
                 columns: 80,
@@ -7019,7 +6926,7 @@ mod tests {
             return;
         }
         let response = run_terminal_shell_command_with_config(
-            ServiceEventEmitter::default(),
+            unobserved(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-blocked-envrc",

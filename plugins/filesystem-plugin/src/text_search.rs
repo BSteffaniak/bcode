@@ -240,7 +240,7 @@ pub async fn search_text(
             break report.limit.is_none();
         }
         if let Some(progress) = progress.as_deref_mut() {
-            progress.maybe_visited("grep", files.visited);
+            progress.maybe_visited("grep", files.visited).await;
         }
         if batch.last {
             break false;
@@ -249,11 +249,13 @@ pub async fn search_text(
         batch_files = (batch_files * 2).min(MAX_BATCH_FILES);
     };
     if let Some(progress) = progress {
-        progress.emit(format!(
-            "grep: visited {} entries; found {}",
-            files.visited,
-            report.len()
-        ));
+        progress
+            .emit(format!(
+                "grep: visited {} entries; found {}",
+                files.visited,
+                report.len()
+            ))
+            .await;
     }
     let walked = report.walked.take();
     if let Some(path) = files.leave_out_denied_names(walked, readable).await {

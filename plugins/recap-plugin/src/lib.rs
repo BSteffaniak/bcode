@@ -105,7 +105,8 @@ impl RecapPlugin {
     /// Run one operation on the plugin's own runtime, awaited from the host's executor.
     async fn run(
         &self,
-        context: NativeServiceContext,
+        context: ProductInvocationContext,
+        events: Option<ToolEventSink>,
         operation: String,
         invocation: String,
         args: BTreeMap<String, String>,
@@ -117,7 +118,15 @@ impl RecapPlugin {
             .map_err(|_| "recap runtime unavailable")?;
         runtime
             .execute(async move {
-                operations::run(&context, &operation, &invocation, &args, &root).await
+                operations::run(
+                    &context,
+                    events.as_ref(),
+                    &operation,
+                    &invocation,
+                    &args,
+                    &root,
+                )
+                .await
             })
             .await
             .map_err(|_| "recap runtime unavailable")?
@@ -172,16 +181,11 @@ impl bcode_command::contract::v1::Commands for RecapPlugin {
                 "recap requires canonical workspace context",
             ));
         };
-        let context = bcode_plugin_sdk::definition::product_service_context(
-            cx,
-            PLUGIN_ID,
-            bcode_command::contract::INTERFACE_ID_STR,
-            bcode_command::contract::OP_INVOKE.as_str(),
-            ServiceEventEmitter::default(),
-        )?;
+        let context = product_invocation(cx)?;
         let result = self
             .run(
                 context,
+                None,
                 request.command_id.clone(),
                 request.command_id,
                 request.args,
@@ -242,13 +246,16 @@ impl bcode_tool::contract::v2::Tool for RecapPlugin {
         };
         let args = serde_json::from_value(request.arguments)
             .map_err(|_| author::Error::service("invalid_request", "invalid recap arguments"))?;
-        let context = tool_service::invocation_context(
-            cx,
-            PLUGIN_ID,
-            ServiceEventEmitter::from_tool_events(events),
-        )?;
+        let context = product_invocation(cx)?;
         let result = self
-            .run(context, request.name, request.tool_call_id, args, root)
+            .run(
+                context,
+                Some(events),
+                request.name,
+                request.tool_call_id,
+                args,
+                root,
+            )
             .await;
         Ok(ToolInvocationResponse {
             is_error: result.is_err(),

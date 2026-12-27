@@ -89,24 +89,20 @@ impl bcode_tool::contract::v2::Tool for OcrPlugin {
         events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
     ) -> author::Result<ToolInvocationResponse> {
-        let context = tool_service::invocation_context(
-            cx,
-            OCR_PLUGIN_ID,
-            ServiceEventEmitter::from_tool_events(events),
-        )?;
-        Ok(self.invoke_tool(&context, &request).await)
+        let context = product_invocation(cx)?;
+        Ok(self.invoke_tool(&context, &events, &request).await)
     }
 }
 
 #[derive(Clone)]
 struct ProgressReporter {
-    events: ServiceEventEmitter,
+    events: ToolEventSink,
     tool_call_id: String,
     sequence: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ProgressReporter {
-    fn new(events: ServiceEventEmitter, tool_call_id: String) -> Self {
+    fn new(events: ToolEventSink, tool_call_id: String) -> Self {
         Self {
             events,
             tool_call_id,
@@ -114,17 +110,14 @@ impl ProgressReporter {
         }
     }
 
-    fn emit(&self, message: impl Into<String>) {
+    async fn emit(&self, message: impl Into<String>) {
         let sequence = self
             .sequence
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .saturating_add(1);
         let event = progress_lifecycle_event(&self.tool_call_id, sequence, message.into());
-        if let Ok(payload) =
-            bcode_tool::encode_tool_event(&bcode_tool::TypedToolEvent::Lifecycle(event))
-        {
-            self.events.emit(&payload);
-        }
+        let _ =
+            tool_events::send(&self.events, &bcode_tool::TypedToolEvent::Lifecycle(event)).await;
     }
 }
 
@@ -295,26 +288,26 @@ fn apply_ocr_preparation(
 impl OcrPlugin {
     async fn invoke_tool(
         &self,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
+        events: &ToolEventSink,
         invocation: &ToolInvocationRequest,
     ) -> ToolInvocationResponse {
-        let mut presentation = PrimaryPresentationPublisher::with_limits_and_cancellation(
-            context.events.clone(),
-            &invocation.tool_call_id,
+        let mut presentation = context.primary_presentation(
+            events,
             OCR_PLUGIN_ID,
+            &invocation.tool_call_id,
             OCR_REQUEST_SCHEMA,
             1,
-            bcode_tool::ToolPresentationRetention::RetainLatest,
-            context.transient_progress_limits,
-            context.cancellation.clone(),
         );
-        let _ = presentation.replace(&request_visual_payload(
-            &invocation.name,
-            &invocation.arguments,
-        ));
+        let _ = presentation
+            .replace(&request_visual_payload(
+                &invocation.name,
+                &invocation.arguments,
+            ))
+            .await;
         match invocation.name.as_str() {
             "ocr.extract" => {
-                self.invoke_extract(invocation, context.events.clone(), &context.cancellation)
+                self.invoke_extract(invocation, events.clone(), &context.cancellation)
                     .await
             }
             "ocr.status" => invoke_status(&invocation.tool_call_id),
@@ -331,7 +324,7 @@ impl OcrPlugin {
     async fn invoke_extract(
         &self,
         invocation: &ToolInvocationRequest,
-        events: ServiceEventEmitter,
+        events: ToolEventSink,
         cancellation: &bcode_plugin_sdk::ServiceCancellation,
     ) -> ToolInvocationResponse {
         let mut request =
@@ -355,7 +348,7 @@ impl OcrPlugin {
             Err(error) => return tool_error(format!("OCR runtime unavailable: {error}")),
         };
         let progress = ProgressReporter::new(events, invocation.tool_call_id.clone());
-        progress.emit("OCR extraction started");
+        progress.emit("OCR extraction started").await;
         let extraction = runtime.execute(extract_async(
             request,
             descriptor
@@ -592,7 +585,7 @@ async fn extract_async(
         OcrSource::Url(url) => {
             let directory = ocr_scratch_directory()?;
             if let Some(progress) = &progress {
-                progress.emit(format!("OCR download started: {url}"));
+                progress.emit(format!("OCR download started: {url}")).await;
             }
             let limits = download::Limits {
                 max_bytes: request
@@ -607,11 +600,13 @@ async fn extract_async(
         }
     };
     if let Some(progress) = &progress {
-        progress.emit(format!(
-            "OCR source path: {}",
-            display(&input_path, &working_directory)
-        ));
-        progress.emit(format!("{engine} OCR started"));
+        progress
+            .emit(format!(
+                "OCR source path: {}",
+                display(&input_path, &working_directory)
+            ))
+            .await;
+        progress.emit(format!("{engine} OCR started")).await;
     }
     let full_text = run_ocr_engine(
         &engine,

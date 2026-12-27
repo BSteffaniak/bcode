@@ -113,12 +113,8 @@ impl bcode_tool::contract::v2::Tool for WorktreePlugin {
         events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
     ) -> author::Result<ToolInvocationResponse> {
-        let context = tool_service::invocation_context(
-            cx,
-            WORKTREE_PLUGIN_ID,
-            ServiceEventEmitter::from_tool_events(events),
-        )?;
-        Ok(invoke_tool(&context, &request).await)
+        let context = product_invocation(cx)?;
+        Ok(invoke_tool(&context, &events, &request).await)
     }
 }
 
@@ -395,7 +391,8 @@ fn list_tools() -> ToolList {
 }
 
 async fn invoke_tool(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
+    events: &ToolEventSink,
     invocation: &ToolInvocationRequest,
 ) -> ToolInvocationResponse {
     let descriptor = match serde_json::from_value::<WorktreePreparationDescriptor>(
@@ -409,20 +406,19 @@ async fn invoke_tool(
     if context.cancellation.is_cancelled() {
         return tool_error("worktree tool cancelled".to_string());
     }
-    let mut presentation = PrimaryPresentationPublisher::with_limits_and_cancellation(
-        context.events.clone(),
-        &invocation.tool_call_id,
+    let mut presentation = context.primary_presentation(
+        events,
         WORKTREE_PLUGIN_ID,
+        &invocation.tool_call_id,
         WORKTREE_REQUEST_SCHEMA,
         1,
-        bcode_tool::ToolPresentationRetention::RetainLatest,
-        context.transient_progress_limits,
-        context.cancellation.clone(),
     );
-    let _ = presentation.replace(&worktree_request_payload(
-        &invocation.name,
-        &without_blank_arguments(invocation.arguments.clone()),
-    ));
+    let _ = presentation
+        .replace(&worktree_request_payload(
+            &invocation.name,
+            &without_blank_arguments(invocation.arguments.clone()),
+        ))
+        .await;
     match invocation.name.as_str() {
         "worktree.list" => invoke_list(invocation, &descriptor),
         "worktree.create" => invoke_create(invocation, &descriptor),

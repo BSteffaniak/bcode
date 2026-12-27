@@ -1,5 +1,5 @@
 //! Canonical-workspace confined direct recap library operations.
-use bcode_plugin_sdk::NativeServiceContext;
+use bcode_plugin_sdk::{ProductInvocationContext, ToolEventSink};
 use bcode_recap::diagnostics::{Event, Observer as _, Operation, Status};
 use bcode_recap::{
     contracts::GenerationIntent,
@@ -194,8 +194,11 @@ pub fn policy_operations(
 }
 
 /// Run one recap operation confined to `root`.
+///
+/// `events` is the sink of a tool call; an operation run as a command has none.
 pub async fn run(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
+    events: Option<&ToolEventSink>,
     operation: &str,
     invocation: &str,
     args: &BTreeMap<String, String>,
@@ -238,7 +241,7 @@ pub async fn run(
         .to_string_lossy()
         .into_owned();
     let observer = Operation::new(operation_id);
-    let cancel = operation_cancellation(context, invocation, &root)
+    let cancel = operation_cancellation(context, events, invocation, &root)
         .observed(std::sync::Arc::new(observer.clone()));
     let result = run_engine(
         Invocation {
@@ -285,7 +288,7 @@ pub async fn run(
 
 #[derive(Clone, Copy)]
 struct Invocation<'a> {
-    context: &'a NativeServiceContext,
+    context: &'a ProductInvocationContext,
     operation: &'a str,
     args: &'a BTreeMap<String, String>,
     root: &'a Path,
@@ -400,34 +403,41 @@ fn validate_store_root(store_root: &Path) -> Result<(), String> {
 #[derive(Debug)]
 struct PluginActivity {
     timeline: bcode_recap::activity::Timeline,
-    publisher: std::sync::Mutex<bcode_plugin_sdk::TransientProgressPublisher>,
+    publisher: Option<std::sync::Mutex<bcode_plugin_sdk::TransientProgressPublisher>>,
 }
 impl bcode_recap::diagnostics::Observer for PluginActivity {
     fn observe(&self, _event: bcode_recap::diagnostics::Event) {}
     fn activity(&self, event: bcode_recap::activity::Activity) {
         bcode_recap::activity::ActivitySink::emit(&self.timeline, event);
-        if let Ok(mut publisher) = self.publisher.try_lock() {
-            let _=publisher.upsert_if_ready(&serde_json::json!({"version":1,"provisional":true,"recent":self.timeline.recent(16)}));
+        if let Some(publisher) = &self.publisher
+            && let Ok(mut publisher) = publisher.try_lock()
+        {
+            let _ = bcode_plugin_sdk::on_this_thread(publisher.upsert_if_ready(&serde_json::json!({"version":1,"provisional":true,"recent":self.timeline.recent(16)})));
         }
     }
 }
 
 fn operation_cancellation(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
+    events: Option<&ToolEventSink>,
     invocation: &str,
     root: &Path,
 ) -> Cancellation {
     let activity = PluginActivity {
         timeline: bcode_recap::activity::Timeline::default(),
-        publisher: std::sync::Mutex::new(context.transient_progress(
-            invocation,
-            "recap-activity",
-            "bcode.recap.activity",
-            1,
-        )),
+        publisher: events.map(|events| {
+            std::sync::Mutex::new(context.transient_progress(
+                events,
+                super::PLUGIN_ID,
+                invocation,
+                "recap-activity",
+                "bcode.recap.activity",
+                1,
+            ))
+        }),
     };
     let cancel = Cancellation::default().observed(std::sync::Arc::new(activity));
-    if bcode_plugin_sdk::tool_service::is_tool_request(&context.request) {
+    if events.is_some() {
         cancel.set_process_admission(std::sync::Arc::new(
             super::process_admission::HostProcessAdmission {
                 host: context.host.clone(),
@@ -497,25 +507,13 @@ fn engine_options(store_root: &Path) -> EngineOptions {
 
 #[cfg(test)]
 mod tests {
-    use bcode_plugin_sdk::{NativeServiceContext, ServiceRequest};
+    use bcode_plugin_sdk::ProductInvocationContext;
+
     #[test]
     fn denied_inference_does_not_create_store_or_extract_media() {
         let workspace = tempfile::tempdir().unwrap();
         std::fs::write(workspace.path().join("video.mp4"), b"not-probed").unwrap();
-        let context = NativeServiceContext {
-            plugin_id: crate::PLUGIN_ID.into(),
-            request: ServiceRequest {
-                interface_id: bcode_command::contract::INTERFACE_ID_STR.into(),
-                operation: "invoke".into(),
-                payload: Vec::new(),
-            },
-            config: bcode_plugin_sdk::PluginConfigContext::default(),
-            events: bcode_plugin_sdk::ServiceEventEmitter::default(),
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-            bridge: bcode_plugin_sdk::ServiceBridge::default(),
-            host: bcode_plugin_sdk::InvocationHostPort::default(),
-            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-        };
+        let context = ProductInvocationContext::default();
         let args = std::collections::BTreeMap::from([
             ("id".into(), "denied".into()),
             ("source".into(), "video.mp4".into()),
@@ -523,9 +521,9 @@ mod tests {
         let runtime = bcode_model_provider_runtime::ProviderRuntime::new().unwrap();
         let root = workspace.path().to_path_buf();
         let result = runtime
-            .block_on(
-                async move { super::run(&context, "recap.create", "receipt", &args, &root).await },
-            )
+            .block_on(async move {
+                super::run(&context, None, "recap.create", "receipt", &args, &root).await
+            })
             .unwrap();
         assert!(result.is_err());
         assert!(!workspace.path().join(".recap").exists());

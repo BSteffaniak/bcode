@@ -60,14 +60,14 @@ const WEB_INSPECT_RESULT_SCHEMA: &str = "bcode.web-search.inspect_result";
 
 #[derive(Clone)]
 struct ProgressReporter {
-    events: ServiceEventEmitter,
+    events: ToolEventSink,
     tool_call_id: String,
     redactor: Redactor,
     sequence: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ProgressReporter {
-    fn new(events: ServiceEventEmitter, tool_call_id: String, redactor: Redactor) -> Self {
+    fn new(events: ToolEventSink, tool_call_id: String, redactor: Redactor) -> Self {
         Self {
             events,
             tool_call_id,
@@ -76,18 +76,15 @@ impl ProgressReporter {
         }
     }
 
-    fn emit(&self, message: impl AsRef<str>) {
+    async fn emit(&self, message: impl AsRef<str>) {
         let message = self.redactor.text(message.as_ref());
         let sequence = self
             .sequence
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .saturating_add(1);
         let event = progress_lifecycle_event(&self.tool_call_id, sequence, message);
-        if let Ok(payload) =
-            bcode_tool::encode_tool_event(&bcode_tool::TypedToolEvent::Lifecycle(event))
-        {
-            self.events.emit(&payload);
-        }
+        let _ =
+            tool_events::send(&self.events, &bcode_tool::TypedToolEvent::Lifecycle(event)).await;
     }
 }
 
@@ -190,7 +187,7 @@ impl activation::point::Behavior for WebSearchPlugin {
 /// own provider runtime and are awaited, never blocked on, from the host's executor.
 impl bcode_tool::contract::v2::Tool for WebSearchPlugin {
     async fn list_tools(&self, cx: &Call) -> author::Result<ToolList> {
-        let context = service_context(cx, ServiceEventEmitter::default())?;
+        let context = product_invocation(cx)?;
         let credentials = ProviderCredentials::read(&context).await?;
         Ok(list_tools(&context.config, &credentials))
     }
@@ -200,7 +197,7 @@ impl bcode_tool::contract::v2::Tool for WebSearchPlugin {
         cx: &Call,
         request: bcode_tool::ToolPreparationRequest,
     ) -> author::Result<bcode_tool::ToolPreparationResponse> {
-        let context = service_context(cx, ServiceEventEmitter::default())?;
+        let context = product_invocation(cx)?;
         let credentials = ProviderCredentials::read(&context).await?;
         prepare_web_tool(&request, &context.config, &credentials).map_err(author::Error::from)
     }
@@ -212,15 +209,12 @@ impl bcode_tool::contract::v2::Tool for WebSearchPlugin {
         events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
     ) -> author::Result<ToolInvocationResponse> {
-        let context = service_context(cx, ServiceEventEmitter::from_tool_events(events))?;
+        let context = product_invocation(cx)?;
         let credentials = ProviderCredentials::read(&context).await?;
-        Ok(self.invoke_tool(&context, credentials, &request).await)
+        Ok(self
+            .invoke_tool(&context, &events, credentials, &request)
+            .await)
     }
-}
-
-/// The product service context of the tool operation `cx` serves.
-fn service_context(cx: &Call, events: ServiceEventEmitter) -> author::Result<NativeServiceContext> {
-    tool_service::invocation_context(cx, WEB_SEARCH_PLUGIN_ID, events)
 }
 
 const WEB_API_KEY_PROVIDERS: &[(&str, &str, &[&str])] = &[
@@ -316,7 +310,8 @@ fn exa_auth_provider_contribution() -> AuthProviderContribution {
 impl WebSearchPlugin {
     async fn invoke_tool(
         &self,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
+        events: &ToolEventSink,
         credentials: ProviderCredentials,
         invocation: &ToolInvocationRequest,
     ) -> ToolInvocationResponse {
@@ -324,29 +319,28 @@ impl WebSearchPlugin {
             return tool_error("web tool cancelled".to_string());
         }
         if let Some(schema) = web_request_schema(&invocation.name) {
-            let mut presentation = PrimaryPresentationPublisher::with_limits_and_cancellation(
-                context.events.clone(),
-                &invocation.tool_call_id,
+            let mut presentation = context.primary_presentation(
+                events,
                 WEB_SEARCH_PLUGIN_ID,
+                &invocation.tool_call_id,
                 schema,
                 1,
-                bcode_tool::ToolPresentationRetention::RetainLatest,
-                context.transient_progress_limits,
-                context.cancellation.clone(),
             );
-            let _ = presentation.replace(&web_request_visual_payload(
-                &invocation.name,
-                &invocation.arguments,
-            ));
+            let _ = presentation
+                .replace(&web_request_visual_payload(
+                    &invocation.name,
+                    &invocation.arguments,
+                ))
+                .await;
         }
         let redactor = call_redactor(&context.config, &credentials);
         let response = match invocation.name.as_str() {
             "web.search" => {
-                self.invoke_search(context, credentials, &redactor, invocation)
+                self.invoke_search(context, events, credentials, &redactor, invocation)
                     .await
             }
             "web.fetch" => {
-                self.invoke_fetch(context, credentials, &redactor, invocation)
+                self.invoke_fetch(context, events, credentials, &redactor, invocation)
                     .await
             }
             "web.status" => invoke_status(&context.config, &credentials),
@@ -358,7 +352,8 @@ impl WebSearchPlugin {
 
     async fn invoke_search(
         &self,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
+        events: &ToolEventSink,
         credentials: ProviderCredentials,
         redactor: &Redactor,
         invocation: &ToolInvocationRequest,
@@ -379,11 +374,13 @@ impl WebSearchPlugin {
             Err(error) => return tool_error(format!("web runtime unavailable: {error}")),
         };
         let progress = ProgressReporter::new(
-            context.events.clone(),
+            events.clone(),
             invocation.tool_call_id.clone(),
             redactor.clone(),
         );
-        progress.emit(format!("search: query {}", request.query));
+        progress
+            .emit(format!("search: query {}", request.query))
+            .await;
         match runtime
             .execute(run_cancellable(
                 search_async(
@@ -405,7 +402,8 @@ impl WebSearchPlugin {
 
     async fn invoke_fetch(
         &self,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
+        events: &ToolEventSink,
         credentials: ProviderCredentials,
         redactor: &Redactor,
         invocation: &ToolInvocationRequest,
@@ -426,11 +424,13 @@ impl WebSearchPlugin {
             Err(error) => return tool_error(format!("web runtime unavailable: {error}")),
         };
         let progress = ProgressReporter::new(
-            context.events.clone(),
+            events.clone(),
             invocation.tool_call_id.clone(),
             redactor.clone(),
         );
-        progress.emit(format!("fetch: requesting {}", request.url));
+        progress
+            .emit(format!("fetch: requesting {}", request.url))
+            .await;
         match runtime
             .execute(run_cancellable(
                 fetch_async(request, plugin_config, credentials, Some(progress)),
@@ -704,7 +704,7 @@ struct ProviderCredentials {
 
 impl ProviderCredentials {
     /// Read the keys configured for the plugin's providers from the host of this call.
-    async fn read(context: &NativeServiceContext) -> author::Result<Self> {
+    async fn read(context: &ProductInvocationContext) -> author::Result<Self> {
         let providers = std::iter::once(EXA_PROVIDER_ID)
             .chain(WEB_API_KEY_PROVIDERS.iter().map(|(id, _, _)| *id));
         let credentials = match context
@@ -1105,7 +1105,9 @@ async fn search_async(
     let provider = search_provider(request.provider.as_deref(), &config, &credentials)?;
     adapt_provider_options(&mut request, &provider)?;
     if let Some(progress) = &progress {
-        progress.emit(format!("search: provider selected: {provider}"));
+        progress
+            .emit(format!("search: provider selected: {provider}"))
+            .await;
     }
     let response = match provider.as_str() {
         "brave" => search_brave(request, &config, &credentials).await,
@@ -1122,10 +1124,12 @@ async fn search_async(
         ))),
     }?;
     if let Some(progress) = &progress {
-        progress.emit(format!(
-            "search: provider {provider} returned {} results",
-            response.results.len()
-        ));
+        progress
+            .emit(format!(
+                "search: provider {provider} returned {} results",
+                response.results.len()
+            ))
+            .await;
     }
     Ok(response)
 }
@@ -1673,7 +1677,7 @@ async fn fetch_async(
     validate_url(&request.url)?;
     if request.render {
         if let Some(progress) = &progress {
-            progress.emit("fetch: using rendered fetch adapter");
+            progress.emit("fetch: using rendered fetch adapter").await;
         }
         let mut response = fetch_rendered(&request, &config).await?;
         apply_prompt_extraction(&mut response, &request, &config, &credentials).await?;
@@ -1688,11 +1692,13 @@ async fn fetch_async(
     };
     apply_prompt_extraction(&mut response, &request, &config, &credentials).await?;
     if let Some(progress) = &progress {
-        progress.emit(format!(
-            "fetch: extracted {} bytes via {}",
-            response.text.len(),
-            response.fallback_used
-        ));
+        progress
+            .emit(format!(
+                "fetch: extracted {} bytes via {}",
+                response.text.len(),
+                response.fallback_used
+            ))
+            .await;
     }
     Ok(response)
 }
@@ -1740,7 +1746,9 @@ async fn fetch_through_reader(
         format!("The address was not sent to a reader service because {reason}.")
     } else {
         if let Some(progress) = progress {
-            progress.emit("fetch: sending the address to the reader service r.jina.ai");
+            progress
+                .emit("fetch: sending the address to the reader service r.jina.ai")
+                .await;
         }
         match fetch_jina_reader_async(request, config, progress).await {
             Ok(mut response) => {
@@ -2049,7 +2057,9 @@ async fn fetch_plain_async(
     let status = response.status();
     let final_url = response.url().to_string();
     if let Some(progress) = &progress {
-        progress.emit(format!("fetch: response {status} from {final_url}"));
+        progress
+            .emit(format!("fetch: response {status} from {final_url}"))
+            .await;
     }
     let content_type = response
         .headers()
@@ -2058,7 +2068,9 @@ async fn fetch_plain_async(
         .map(ToString::to_string);
     let (body, truncated) = read_body_prefix(response, max_bytes).await?;
     if let Some(progress) = &progress {
-        progress.emit(format!("fetch: received {} bytes", body.len()));
+        progress
+            .emit(format!("fetch: received {} bytes", body.len()))
+            .await;
     }
     let raw = String::from_utf8_lossy(&body);
     let (title, text, markdown) = if content_type
@@ -2105,7 +2117,9 @@ async fn fetch_jina_reader_async(
     let status = response.status();
     let final_url = response.url().to_string();
     if let Some(progress) = progress {
-        progress.emit(format!("fetch: Jina response {status} from {final_url}"));
+        progress
+            .emit(format!("fetch: Jina response {status} from {final_url}"))
+            .await;
     }
     if !status.is_success() {
         return Err(WebError::InvalidRequest(format!(
@@ -2119,7 +2133,9 @@ async fn fetch_jina_reader_async(
         .map(ToString::to_string);
     let (body, truncated) = read_body_prefix(response, max_bytes).await?;
     if let Some(progress) = progress {
-        progress.emit(format!("fetch: received {} bytes", body.len()));
+        progress
+            .emit(format!("fetch: received {} bytes", body.len()))
+            .await;
     }
     let text = String::from_utf8_lossy(&body).to_string();
     if let Some(failure) = reader_reported_failure(&text) {
@@ -3430,22 +3446,12 @@ mod tests {
     }
 
     fn provider_credentials(keys: &ConfiguredKeys) -> ProviderCredentials {
-        let context = NativeServiceContext {
-            plugin_id: WEB_SEARCH_PLUGIN_ID.to_owned(),
-            request: ServiceRequest {
-                interface_id: bcode_tool::contract::INTERFACE_ID_STR.to_owned(),
-                operation: bcode_tool::contract::OP_INVOKE_TOOL.as_str().to_owned(),
-                payload: Vec::new(),
-            },
-            config: bcode_plugin_sdk::PluginConfigContext::default(),
-            events: ServiceEventEmitter::default(),
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-            bridge: ServiceBridge::default(),
+        let context = bcode_plugin_sdk::ProductInvocationContext {
             host: bcode_plugin_sdk::InvocationHostPort::serving(
                 std::sync::Arc::new(keys.clone()),
                 bcode_plugin_sdk::ServiceCancellation::default(),
             ),
-            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+            ..Default::default()
         };
         futures::executor::block_on(ProviderCredentials::read(&context)).expect("credentials")
     }

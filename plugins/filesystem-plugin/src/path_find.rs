@@ -367,7 +367,7 @@ impl Search {
                     admitted => admitted?,
                 }
                 if let Some(progress) = progress.as_deref_mut() {
-                    progress.maybe_visited("find", self.visited);
+                    progress.maybe_visited("find", self.visited).await;
                 }
                 if budget.timed_out {
                     break 'levels;
@@ -381,10 +381,12 @@ impl Search {
             level = std::mem::take(&mut self.next);
         }
         if let Some(progress) = progress {
-            progress.emit(format!(
-                "find: visited {} entries; matched {}",
-                self.visited, self.matched
-            ));
+            progress
+                .emit(format!(
+                    "find: visited {} entries; matched {}",
+                    self.visited, self.matched
+                ))
+                .await;
         }
         let interruption = budget.interruption("find").map(|reason| {
             format!("{reason}. Levels below the search path that were searched completely: {searched_levels}")

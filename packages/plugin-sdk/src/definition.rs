@@ -107,6 +107,55 @@ pub struct ProductInvocationContext {
     pub cancellation: ServiceCancellation,
 }
 
+impl ProductInvocationContext {
+    /// The publisher of the invocation's primary presentation: its latest revision is kept, and
+    /// the host's limits and the invocation's cancellation apply.
+    #[must_use]
+    pub fn primary_presentation(
+        &self,
+        events: &crate::ToolEventSink,
+        producer_id: impl Into<String>,
+        invocation_id: impl Into<String>,
+        schema: impl Into<String>,
+        schema_version: u32,
+    ) -> crate::PrimaryPresentationPublisher {
+        crate::PrimaryPresentationPublisher::with_limits_and_cancellation(
+            events.clone(),
+            invocation_id,
+            producer_id,
+            schema,
+            schema_version,
+            bcode_tool::ToolPresentationRetention::RetainLatest,
+            self.transient_progress_limits,
+            self.cancellation.clone(),
+        )
+    }
+
+    /// The publisher of one live progress contribution, under the host's limits and the
+    /// invocation's cancellation.
+    #[must_use]
+    pub fn transient_progress(
+        &self,
+        events: &crate::ToolEventSink,
+        producer_id: impl Into<String>,
+        invocation_id: impl Into<String>,
+        contribution_id: impl Into<String>,
+        schema: impl Into<String>,
+        schema_version: u32,
+    ) -> crate::TransientProgressPublisher {
+        crate::TransientProgressPublisher::with_limits_and_cancellation(
+            events.clone(),
+            invocation_id,
+            contribution_id,
+            producer_id,
+            schema,
+            schema_version,
+            self.transient_progress_limits,
+            self.cancellation.clone(),
+        )
+    }
+}
+
 /// Outcome of one dispatched product host bridge operation.
 ///
 /// A bridge that fails after dispatch reports a product result, carried in the

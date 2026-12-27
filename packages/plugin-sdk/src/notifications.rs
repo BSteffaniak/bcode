@@ -178,8 +178,7 @@ fn emit(
     events: &TypedServiceEventSink<PluginNotification>,
     notification: PluginNotification,
 ) -> bool {
-    crate::park_until_ready(|cx| events.poll_ready(cx)).is_ok()
-        && events.try_emit(notification).is_ok()
+    crate::on_this_thread(events.emit(notification)).is_ok()
 }
 
 #[cfg(test)]

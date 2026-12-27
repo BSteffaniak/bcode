@@ -22,8 +22,8 @@ use bcode_plugin_sdk::background_job::host_contract::client::RegisterEndpoint;
 use bcode_plugin_sdk::background_job::{JobRequest, StatusResponse};
 use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
 use bcode_plugin_sdk::{
-    InvocationHost, InvocationHostPort, NativeServiceContext, NestedCall, PluginConfigContext,
-    ServiceBridge, ServiceCancellation, ServiceEventEmitter, ServiceOutcome, ServiceRequest,
+    InvocationHost, InvocationHostPort, NestedCall, PluginConfigContext, ProductInvocationContext,
+    ServiceCancellation, ServiceOutcome, ToolEventSink,
 };
 use bcode_shell_plugin::ShellPlugin;
 use bcode_tool::contract::v2::Tool as _;
@@ -51,27 +51,18 @@ impl InvocationHost for FakeHost {
     }
 }
 
-fn context(host: &Arc<FakeHost>) -> NativeServiceContext {
-    NativeServiceContext {
-        plugin_id: "bcode.shell".to_owned(),
-        request: ServiceRequest {
-            interface_id: bcode_tool::contract::INTERFACE_ID_STR.to_owned(),
-            operation: bcode_tool::contract::OP_INVOKE_TOOL.as_str().to_owned(),
-            payload: Vec::new(),
-        },
+fn context(host: &Arc<FakeHost>) -> ProductInvocationContext {
+    ProductInvocationContext {
         // An explicit shell section keeps the user's configuration out of the test.
         config: PluginConfigContext {
             config: json!({"shell": {"env": {"mode": "inherit"}}}),
             ..PluginConfigContext::default()
         },
-        events: ServiceEventEmitter::default(),
-        cancellation: ServiceCancellation::default(),
-        bridge: ServiceBridge::default(),
         host: InvocationHostPort::serving(
             Arc::clone(host) as Arc<dyn InvocationHost>,
             ServiceCancellation::default(),
         ),
-        transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+        ..ProductInvocationContext::default()
     }
 }
 
@@ -148,8 +139,9 @@ impl Session {
             },
         ))
         .expect("preparation");
-        let response = futures::executor::block_on(bcode_shell_plugin::invoke_tool_with_context(
+        let response = futures::executor::block_on(bcode_shell_plugin::run_tool(
             context(&self.host),
+            ToolEventSink::new(|_| Ok(())),
             ToolInvocationRequest {
                 tool_call_id: call_id.to_owned(),
                 name: tool.to_owned(),

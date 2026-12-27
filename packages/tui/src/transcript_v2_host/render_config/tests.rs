@@ -254,8 +254,9 @@ async fn a_shell_result_header_counts_the_rows_of_the_command() {
         )
         .await
         .expect("preparation");
-    let response = bcode_shell_plugin::invoke_tool_with_context(
+    let response = bcode_shell_plugin::run_tool(
         shell_context(),
+        bcode_plugin_sdk::ToolEventSink::new(|_| Ok(())),
         bcode_tool::ToolInvocationRequest {
             tool_call_id: "call".to_owned(),
             name: "shell.run".to_owned(),
@@ -315,27 +316,12 @@ async fn a_shell_result_header_counts_the_rows_of_the_command() {
 
 /// A shell invocation without a host, kept from reading the user's configuration.
 #[cfg(unix)]
-fn shell_context() -> bcode_plugin_sdk::NativeServiceContext {
-    use bcode_plugin_sdk::{
-        InvocationHostPort, PluginConfigContext, ServiceBridge, ServiceCancellation,
-        ServiceEventEmitter, ServiceRequest, TransientProgressLimits,
-    };
-
-    bcode_plugin_sdk::NativeServiceContext {
-        plugin_id: "bcode.shell".to_owned(),
-        request: ServiceRequest {
-            interface_id: bcode_tool::contract::INTERFACE_ID_STR.to_owned(),
-            operation: bcode_tool::contract::OP_INVOKE_TOOL.as_str().to_owned(),
-            payload: Vec::new(),
-        },
-        config: PluginConfigContext {
+fn shell_context() -> bcode_plugin_sdk::ProductInvocationContext {
+    bcode_plugin_sdk::ProductInvocationContext {
+        config: bcode_plugin_sdk::PluginConfigContext {
             config: serde_json::json!({ "shell": { "env": { "mode": "inherit" } } }),
-            ..PluginConfigContext::default()
+            ..bcode_plugin_sdk::PluginConfigContext::default()
         },
-        events: ServiceEventEmitter::default(),
-        cancellation: ServiceCancellation::default(),
-        bridge: ServiceBridge::default(),
-        host: InvocationHostPort::default(),
-        transient_progress_limits: TransientProgressLimits::default(),
+        ..bcode_plugin_sdk::ProductInvocationContext::default()
     }
 }

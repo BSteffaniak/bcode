@@ -95,52 +95,6 @@ fn portable_dispatch_without_bound_product_host_fails_closed() {
     assert!(product_invocation(&call).is_err());
 }
 
-#[derive(Debug)]
-struct RejectEvents;
-impl bmux_plugin_sdk::ServiceEventSink for RejectEvents {
-    fn emit_event(&self, _event: bmux_plugin_sdk::ServiceEvent) -> bmux_plugin_sdk::Result<()> {
-        Err(bmux_plugin_sdk::PluginError::ServiceProtocol {
-            details: "closed".to_owned(),
-        })
-    }
-}
-
-#[test]
-fn rejected_event_does_not_advance_publisher_authority() {
-    let emitter = ServiceEventEmitter::from_shared(
-        bmux_plugin_sdk::PluginInvocationId::new(),
-        bmux_plugin_sdk::ServiceEventSinkHandle::new(RejectEvents),
-    );
-    let mut progress = crate::TransientProgressPublisher::new(
-        emitter.clone(),
-        "call",
-        "progress",
-        "bcode.adapter-test",
-        "test",
-        1,
-    );
-    assert!(matches!(
-        progress.upsert(&serde_json::json!({"step": 1})),
-        Err(crate::TransientProgressError::EventRejected(_))
-    ));
-    assert_eq!(progress.sequence(), 0);
-    let mut primary = crate::PrimaryPresentationPublisher::with_limits_and_cancellation(
-        emitter,
-        "call",
-        "bcode.adapter-test",
-        "test",
-        1,
-        bcode_tool::ToolPresentationRetention::ActiveOnly,
-        TransientProgressLimits::default(),
-        ServiceCancellation::default(),
-    );
-    assert!(matches!(
-        primary.replace(&serde_json::json!({"step": 1})),
-        Err(crate::PresentationUpdateError::EventRejected(_))
-    ));
-    assert_eq!(primary.revision(), 0);
-}
-
 fn nested_request() -> crate::ServiceBridgeRequest {
     crate::ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
         invocation_id: "call".to_owned(),

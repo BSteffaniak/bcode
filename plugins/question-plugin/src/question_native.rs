@@ -4,7 +4,8 @@ use bcode_plugin_models::interaction_controller::{controller_contract, durable_c
 use bcode_plugin_sdk::definition::invocation_services::{
     Exchange, ExchangeOutcome, ResponsePolicy,
 };
-use bcode_plugin_sdk::{NativeServiceContext, ServiceEventEmitter, prepare_tool, tool_service};
+use bcode_plugin_sdk::definition::product_invocation;
+use bcode_plugin_sdk::{ProductInvocationContext, prepare_tool};
 use bcode_tool::{
     ToolCompatibilityAlias, ToolDefinition, ToolInvocationRequest, ToolInvocationResponse, ToolList,
 };
@@ -70,14 +71,10 @@ impl bcode_tool::contract::v2::Tool for QuestionPlugin {
         &self,
         cx: &Call,
         request: ToolInvocationRequest,
-        events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
+        _events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
     ) -> author::Result<ToolInvocationResponse> {
-        let context = tool_service::invocation_context(
-            cx,
-            "bcode.question",
-            ServiceEventEmitter::from_tool_events(events),
-        )?;
+        let context = product_invocation(cx)?;
         Ok(invoke_tool(&context, request).await)
     }
 }
@@ -195,7 +192,7 @@ fn canonical_input_schema() -> Value {
 }
 
 async fn invoke_tool(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
     invocation: ToolInvocationRequest,
 ) -> ToolInvocationResponse {
     if invocation.name == question_background::MANAGE_TOOL_NAME {

@@ -90,25 +90,21 @@ impl bcode_tool::contract::v2::Tool for DocumentPlugin {
         events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
     ) -> author::Result<ToolInvocationResponse> {
-        let context = tool_service::invocation_context(
-            cx,
-            DOCUMENT_PLUGIN_ID,
-            ServiceEventEmitter::from_tool_events(events),
-        )?;
-        Ok(self.invoke_tool(&context, &request).await)
+        let context = product_invocation(cx)?;
+        Ok(self.invoke_tool(&context, &events, &request).await)
     }
 }
 
 #[derive(Clone)]
 struct ProgressReporter {
-    events: ServiceEventEmitter,
+    events: ToolEventSink,
     tool_call_id: String,
     working_directory: PathBuf,
     sequence: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ProgressReporter {
-    fn new(events: ServiceEventEmitter, tool_call_id: String, working_directory: PathBuf) -> Self {
+    fn new(events: ToolEventSink, tool_call_id: String, working_directory: PathBuf) -> Self {
         Self {
             events,
             tool_call_id,
@@ -117,24 +113,22 @@ impl ProgressReporter {
         }
     }
 
-    fn emit_path(&self, label: &str, path: &Path) {
+    async fn emit_path(&self, label: &str, path: &Path) {
         self.emit(format!(
             "{label}: {}",
             display(path, &self.working_directory)
-        ));
+        ))
+        .await;
     }
 
-    fn emit(&self, message: impl Into<String>) {
+    async fn emit(&self, message: impl Into<String>) {
         let sequence = self
             .sequence
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .saturating_add(1);
         let event = progress_lifecycle_event(&self.tool_call_id, sequence, message.into());
-        if let Ok(payload) =
-            bcode_tool::encode_tool_event(&bcode_tool::TypedToolEvent::Lifecycle(event))
-        {
-            self.events.emit(&payload);
-        }
+        let _ =
+            tool_events::send(&self.events, &bcode_tool::TypedToolEvent::Lifecycle(event)).await;
     }
 }
 
@@ -279,29 +273,29 @@ fn apply_document_preparation(
 impl DocumentPlugin {
     async fn invoke_tool(
         &self,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
+        events: &ToolEventSink,
         invocation: &ToolInvocationRequest,
     ) -> ToolInvocationResponse {
         if context.cancellation.is_cancelled() {
             return tool_error("document tool cancelled".to_string());
         }
-        let mut presentation = PrimaryPresentationPublisher::with_limits_and_cancellation(
-            context.events.clone(),
-            &invocation.tool_call_id,
+        let mut presentation = context.primary_presentation(
+            events,
             DOCUMENT_PLUGIN_ID,
+            &invocation.tool_call_id,
             DOCUMENT_REQUEST_SCHEMA,
             1,
-            bcode_tool::ToolPresentationRetention::RetainLatest,
-            context.transient_progress_limits,
-            context.cancellation.clone(),
         );
-        let _ = presentation.replace(&request_visual_payload(
-            &invocation.name,
-            &invocation.arguments,
-        ));
+        let _ = presentation
+            .replace(&request_visual_payload(
+                &invocation.name,
+                &invocation.arguments,
+            ))
+            .await;
         match invocation.name.as_str() {
             "document.extract" => {
-                self.invoke_extract(invocation, context.events.clone(), &context.cancellation)
+                self.invoke_extract(invocation, events.clone(), &context.cancellation)
                     .await
             }
             "document.status" => invoke_status(&invocation.tool_call_id),
@@ -318,7 +312,7 @@ impl DocumentPlugin {
     async fn invoke_extract(
         &self,
         invocation: &ToolInvocationRequest,
-        events: ServiceEventEmitter,
+        events: ToolEventSink,
         cancellation: &bcode_plugin_sdk::ServiceCancellation,
     ) -> ToolInvocationResponse {
         let mut request =
@@ -348,7 +342,7 @@ impl DocumentPlugin {
                 .workspace_root
                 .unwrap_or_else(|| PathBuf::from(".")),
         );
-        progress.emit("document extraction started");
+        progress.emit("document extraction started").await;
         let extraction = runtime.execute(extract_async(request, Some(progress)));
         let Some(outcome) = until_cancelled(cancellation, extraction).await else {
             return tool_error("document tool cancelled".to_owned());
@@ -558,7 +552,9 @@ async fn extract_async(
     let (document_path, content_type) = match &source {
         DocumentSource::Url(url) => {
             if let Some(progress) = &progress {
-                progress.emit(format!("document download started: {url}"));
+                progress
+                    .emit(format!("document download started: {url}"))
+                    .await;
             }
             let limits = download::Limits {
                 max_bytes: request
@@ -569,20 +565,22 @@ async fn extract_async(
             };
             let download = download::download(url, scratch.path(), limits).await?;
             if let Some(progress) = &progress {
-                progress.emit(format!("document received {} bytes", download.bytes));
+                progress
+                    .emit(format!("document received {} bytes", download.bytes))
+                    .await;
             }
             (download.path, download.content_type)
         }
         DocumentSource::Path(path) => {
             if let Some(progress) = &progress {
-                progress.emit_path("document source path", path);
+                progress.emit_path("document source path", path).await;
             }
             (path.clone(), None)
         }
     };
     require_pdf(&document_path, content_type.as_deref()).await?;
     if let Some(progress) = &progress {
-        progress.emit("document text extraction started");
+        progress.emit("document text extraction started").await;
     }
     let extraction = extract::extract_pdf_text(
         &document_path,
@@ -596,11 +594,13 @@ async fn extract_async(
     let mut text = extraction.text;
     text.truncate(text.floor_char_boundary(max_bytes));
     if let Some(progress) = &progress {
-        progress.emit(format!(
-            "document text extracted by {}: {full_text_bytes} bytes{}",
-            extraction.extractor,
-            if truncated { " (truncated)" } else { "" }
-        ));
+        progress
+            .emit(format!(
+                "document text extracted by {}: {full_text_bytes} bytes{}",
+                extraction.extractor,
+                if truncated { " (truncated)" } else { "" }
+            ))
+            .await;
     }
     Ok(ExtractResponse {
         source: source.as_string(),

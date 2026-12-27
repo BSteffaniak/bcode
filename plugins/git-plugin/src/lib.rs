@@ -92,12 +92,8 @@ impl bcode_tool::contract::v2::Tool for GitPlugin {
         events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
     ) -> author::Result<ToolInvocationResponse> {
-        let context = tool_service::invocation_context(
-            cx,
-            GIT_PLUGIN_ID,
-            ServiceEventEmitter::from_tool_events(events),
-        )?;
-        Ok(invoke_tool(&self.runtime, &context, &request).await)
+        let context = product_invocation(cx)?;
+        Ok(invoke_tool(&self.runtime, &context, &events, &request).await)
     }
 }
 
@@ -163,14 +159,15 @@ fn list_tools() -> ToolList {
 
 async fn invoke_tool(
     runtime: &RetainedRuntime,
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
+    events: &ToolEventSink,
     invocation: &ToolInvocationRequest,
 ) -> ToolInvocationResponse {
     if context.cancellation.is_cancelled() {
         return tool_error("git tool cancelled".to_string());
     }
     match invocation.name.as_str() {
-        "git.clone" | "github.clone" => invoke_clone(runtime, context, invocation).await,
+        "git.clone" | "github.clone" => invoke_clone(runtime, context, events, invocation).await,
         _ => ToolInvocationResponse {
             output: format!("unsupported Git tool: {}", invocation.name),
             is_error: true,
@@ -183,24 +180,22 @@ async fn invoke_tool(
 
 async fn invoke_clone(
     runtime: &RetainedRuntime,
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
+    events: &ToolEventSink,
     invocation: &ToolInvocationRequest,
 ) -> ToolInvocationResponse {
     let request = match serde_json::from_value::<CloneRequest>(invocation.arguments.clone()) {
         Ok(request) => request,
         Err(error) => return tool_error(error.to_string()),
     };
-    let mut presentation = PrimaryPresentationPublisher::with_limits_and_cancellation(
-        context.events.clone(),
-        &invocation.tool_call_id,
+    let mut presentation = context.primary_presentation(
+        events,
         GIT_PLUGIN_ID,
+        &invocation.tool_call_id,
         GIT_CLONE_REQUEST_SCHEMA,
         1,
-        bcode_tool::ToolPresentationRetention::RetainLatest,
-        context.transient_progress_limits,
-        context.cancellation.clone(),
     );
-    let _ = presentation.replace(&request);
+    let _ = presentation.replace(&request).await;
     let descriptor = match serde_json::from_value::<GitPreparationDescriptor>(
         invocation.preparation_descriptor.clone(),
     ) {
@@ -1056,20 +1051,7 @@ mod tests {
             host_context: host_context(root.path(), Some(&root.path().join("artifacts"))),
         };
         let descriptor = git_preparation_descriptor(&preparation).expect("Git descriptor");
-        let context = NativeServiceContext {
-            plugin_id: GIT_PLUGIN_ID.to_owned(),
-            request: ServiceRequest {
-                interface_id: bcode_tool::contract::INTERFACE_ID_STR.to_owned(),
-                operation: bcode_tool::contract::OP_INVOKE_TOOL.as_str().to_owned(),
-                payload: Vec::new(),
-            },
-            config: bcode_plugin_sdk::PluginConfigContext::default(),
-            events: ServiceEventEmitter::default(),
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-            bridge: ServiceBridge::default(),
-            host: bcode_plugin_sdk::InvocationHostPort::default(),
-            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-        };
+        let context = bcode_plugin_sdk::ProductInvocationContext::default();
         let invocation: ToolInvocationRequest = serde_json::from_value(serde_json::json!({
             "tool_call_id": "call",
             "name": definition.name,
@@ -1080,6 +1062,7 @@ mod tests {
         let response = futures::executor::block_on(invoke_tool(
             &RetainedRuntime::default(),
             &context,
+            &ToolEventSink::new(|_| Ok(())),
             &invocation,
         ));
         assert!(response.is_error);

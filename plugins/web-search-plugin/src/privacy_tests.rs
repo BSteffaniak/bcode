@@ -1,6 +1,7 @@
 //! Whole tool calls against a local server: what they send to whom, and what they tell.
 
 use super::*;
+use bcode_plugin_sdk::tool_events::recording;
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -149,20 +150,6 @@ impl Outcome {
     }
 }
 
-extern "C" fn record_event(payload: *const u8, length: usize, user_data: *mut std::ffi::c_void) {
-    // SAFETY: the plugin passes the payload it just encoded, and `user_data` is the `Mutex` that
-    // `call` keeps alive for the whole call.
-    let (payload, events) = unsafe {
-        (
-            std::slice::from_raw_parts(payload, length),
-            &*user_data.cast::<Mutex<String>>(),
-        )
-    };
-    let mut events = events.lock().unwrap_or_else(PoisonError::into_inner);
-    events.push_str(&String::from_utf8_lossy(payload));
-    events.push('\n');
-}
-
 fn call(
     endpoints: Endpoints,
     config: serde_json::Value,
@@ -188,26 +175,14 @@ fn call_cancellable(
     arguments: serde_json::Value,
     cancellation: &bcode_plugin_sdk::ServiceCancellation,
 ) -> Outcome {
-    let events = Mutex::new(String::new());
-    let context = NativeServiceContext {
-        plugin_id: WEB_SEARCH_PLUGIN_ID.to_owned(),
-        request: ServiceRequest {
-            interface_id: bcode_tool::contract::INTERFACE_ID_STR.to_owned(),
-            operation: bcode_tool::contract::OP_INVOKE_TOOL.as_str().to_owned(),
-            payload: Vec::new(),
-        },
+    let (events, recorded) = recording();
+    let context = bcode_plugin_sdk::ProductInvocationContext {
         config: bcode_plugin_sdk::PluginConfigContext {
             config,
             ..bcode_plugin_sdk::PluginConfigContext::default()
         },
-        events: ServiceEventEmitter::new(
-            Some(record_event),
-            std::ptr::from_ref(&events).cast_mut().cast(),
-        ),
         cancellation: cancellation.clone(),
-        bridge: ServiceBridge::default(),
-        host: bcode_plugin_sdk::InvocationHostPort::default(),
-        transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+        ..Default::default()
     };
     let credentials = ProviderCredentials {
         keys: keyed
@@ -222,11 +197,12 @@ fn call_cancellable(
     let mut request = json!({"tool_call_id": "call", "name": tool});
     request["arguments"] = arguments;
     let request = serde_json::from_value(request).expect("request");
-    let response = futures::executor::block_on(plugin.invoke_tool(&context, credentials, &request));
+    let response =
+        futures::executor::block_on(plugin.invoke_tool(&context, &events, credentials, &request));
     drop(plugin);
     Outcome {
         response,
-        events: events.into_inner().unwrap_or_else(PoisonError::into_inner),
+        events: format!("{:?}", recorded.all()),
     }
 }
 

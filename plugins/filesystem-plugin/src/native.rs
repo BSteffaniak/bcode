@@ -87,12 +87,8 @@ impl<C: path_search::SearchClock + Default + 'static> bcode_tool::contract::v2::
         events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
     ) -> author::Result<ToolInvocationResponse> {
-        let context = tool_service::invocation_context(
-            cx,
-            FILESYSTEM_PLUGIN_ID,
-            ServiceEventEmitter::from_tool_events(events),
-        )?;
-        Ok(invoke_tool(&context, &request).await)
+        let context = product_invocation(cx)?;
+        Ok(invoke_tool(&context, &events, &request).await)
     }
 }
 
@@ -105,13 +101,7 @@ impl<C: path_search::SearchClock + Default + 'static>
         cx: &Call,
         request: bcode_filesystem_models::SearchPathsInput,
     ) -> author::Result<bcode_filesystem_models::SearchPathsOutput> {
-        let context = bcode_plugin_sdk::definition::product_service_context(
-            cx,
-            FILESYSTEM_PLUGIN_ID,
-            bcode_filesystem_models::contract::INTERFACE_ID_STR,
-            bcode_filesystem_models::contract::OP_SEARCH_PATHS.as_str(),
-            ServiceEventEmitter::default(),
-        )?;
+        let context = product_invocation(cx)?;
         let (host, cancellation) = (context.host, context.cancellation);
         let clock = Arc::clone(&self.clock);
         Ok(path_search::serve_search(&host, &cancellation, &self.runtime, request, clock).await)
@@ -119,7 +109,7 @@ impl<C: path_search::SearchClock + Default + 'static>
 }
 
 struct ProgressReporter {
-    events: ServiceEventEmitter,
+    events: ToolEventSink,
     tool_call_id: String,
     sequence: u64,
     next_visited_report: usize,
@@ -140,7 +130,7 @@ fn progress_lifecycle_event(
 }
 
 impl ProgressReporter {
-    const fn new(events: ServiceEventEmitter, tool_call_id: String) -> Self {
+    const fn new(events: ToolEventSink, tool_call_id: String) -> Self {
         Self {
             events,
             tool_call_id,
@@ -149,19 +139,17 @@ impl ProgressReporter {
         }
     }
 
-    fn emit(&mut self, message: impl Into<String>) {
+    async fn emit(&mut self, message: impl Into<String>) {
         self.sequence = self.sequence.saturating_add(1);
         let event = progress_lifecycle_event(&self.tool_call_id, self.sequence, message.into());
-        if let Ok(payload) =
-            bcode_tool::encode_tool_event(&bcode_tool::TypedToolEvent::Lifecycle(event))
-        {
-            self.events.emit(&payload);
-        }
+        let _ =
+            tool_events::send(&self.events, &bcode_tool::TypedToolEvent::Lifecycle(event)).await;
     }
 
-    fn maybe_visited(&mut self, kind: &str, visited_entries: usize) {
+    async fn maybe_visited(&mut self, kind: &str, visited_entries: usize) {
         if visited_entries >= self.next_visited_report {
-            self.emit(format!("{kind}: visited {visited_entries} entries"));
+            self.emit(format!("{kind}: visited {visited_entries} entries"))
+                .await;
             self.next_visited_report = self.next_visited_report.saturating_add(250);
         }
     }
@@ -369,9 +357,7 @@ fn filesystem_workspace_root(
 }
 
 /// The directory of the session's saved artifacts.
-fn session_artifact_root(
-    request: &bcode_tool::ToolPreparationRequest,
-) -> Result<PathBuf, String> {
+fn session_artifact_root(request: &bcode_tool::ToolPreparationRequest) -> Result<PathBuf, String> {
     let mut matching = request
         .host_context
         .iter()
@@ -876,27 +862,32 @@ fn filesystem_request_payload(operation: &str, arguments: &serde_json::Value) ->
     )
 }
 
-fn publish_filesystem_result_presentation(
+async fn publish_filesystem_result_presentation(
     presentation: &mut PrimaryPresentationPublisher,
     response: &ToolInvocationResponse,
 ) {
     if let Some(ToolInvocationResult::Artifact { artifact }) = &response.result {
-        let _ = presentation.replace_as(
-            artifact.schema.clone(),
-            artifact.schema_version,
-            &artifact.metadata,
-        );
+        let _ = presentation
+            .replace_as(
+                artifact.schema.clone(),
+                artifact.schema_version,
+                &artifact.metadata,
+            )
+            .await;
     } else {
         let payload = json!({
             "output": response.output,
             "is_error": response.is_error,
         });
-        let _ = presentation.replace_as("bcode.filesystem.result", 1, &payload);
+        let _ = presentation
+            .replace_as("bcode.filesystem.result", 1, &payload)
+            .await;
     }
 }
 
 async fn invoke_tool(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
+    events: &ToolEventSink,
     request: &ToolInvocationRequest,
 ) -> ToolInvocationResponse {
     if context.cancellation.is_cancelled() {
@@ -920,7 +911,7 @@ async fn invoke_tool(
         None
     };
     if request.name == "filesystem.multi_edit" {
-        return invoke_batch(context, request).await;
+        return invoke_batch(context, events, request).await;
     }
     let descriptor = match serde_json::from_value::<FilesystemPreparationDescriptor>(
         request.preparation_descriptor.clone(),
@@ -933,9 +924,14 @@ async fn invoke_tool(
         }
     };
     let request_payload = filesystem_request_payload(&request.name, &request.arguments);
-    let mut presentation =
-        context.primary_presentation(&request.tool_call_id, FILESYSTEM_REQUEST_SCHEMA, 1);
-    let _ = presentation.replace(&request_payload);
+    let mut presentation = context.primary_presentation(
+        events,
+        FILESYSTEM_PLUGIN_ID,
+        &request.tool_call_id,
+        FILESYSTEM_REQUEST_SCHEMA,
+        1,
+    );
+    let _ = presentation.replace(&request_payload).await;
     let mut arguments = request.arguments.clone();
     if let Err(error) = apply_filesystem_preparation(&mut arguments, &descriptor) {
         return tool_error(error);
@@ -955,9 +951,15 @@ async fn invoke_tool(
             Err(error) => tool_error(error),
         },
         "filesystem.exists" => tool_exists(arguments, None, &request.tool_call_id),
-        "filesystem.list" => tool_list(arguments, None, context, &request.tool_call_id).await,
-        "filesystem.find" => tool_find(arguments, None, context, &request.tool_call_id).await,
-        "filesystem.grep" => tool_grep(arguments, None, context, &request.tool_call_id).await,
+        "filesystem.list" => {
+            tool_list(arguments, None, context, events, &request.tool_call_id).await
+        }
+        "filesystem.find" => {
+            tool_find(arguments, None, context, events, &request.tool_call_id).await
+        }
+        "filesystem.grep" => {
+            tool_grep(arguments, None, context, events, &request.tool_call_id).await
+        }
         "filesystem.stat" => tool_stat(arguments, None, &request.tool_call_id),
         "artifact.metadata" => tool_artifact_metadata(arguments, None, &request.tool_call_id),
         "artifact.read" => tool_artifact_read(arguments, None, &request.tool_call_id),
@@ -970,20 +972,28 @@ async fn invoke_tool(
             result: None,
         },
     };
-    publish_filesystem_result_presentation(&mut presentation, &response);
+    publish_filesystem_result_presentation(&mut presentation, &response).await;
     response
 }
 
 async fn invoke_batch(
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
+    events: &ToolEventSink,
     request: &ToolInvocationRequest,
 ) -> ToolInvocationResponse {
-    let mut presentation =
-        context.primary_presentation(&request.tool_call_id, FILESYSTEM_REQUEST_SCHEMA, 1);
-    let _ = presentation.replace(&filesystem_request_payload(
-        &request.name,
-        &request.arguments,
-    ));
+    let mut presentation = context.primary_presentation(
+        events,
+        FILESYSTEM_PLUGIN_ID,
+        &request.tool_call_id,
+        FILESYSTEM_REQUEST_SCHEMA,
+        1,
+    );
+    let _ = presentation
+        .replace(&filesystem_request_payload(
+            &request.name,
+            &request.arguments,
+        ))
+        .await;
     let checked = serde_json::from_value::<batch_request::PreparedBatch>(
         request.preparation_descriptor.clone(),
     )
@@ -1009,7 +1019,7 @@ async fn invoke_batch(
         Err(error) => Err(error),
     };
     let response = batch_tool_response(checked, &request.tool_call_id);
-    publish_filesystem_result_presentation(&mut presentation, &response);
+    publish_filesystem_result_presentation(&mut presentation, &response).await;
     response
 }
 
@@ -1857,22 +1867,23 @@ fn tool_exists(
 async fn tool_list(
     arguments: serde_json::Value,
     cwd: Option<&Path>,
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
+    events: &ToolEventSink,
     tool_call_id: &str,
 ) -> ToolInvocationResponse {
     let result = match serde_json::from_value::<ListRequest>(arguments) {
         Ok(mut request) => {
             request.path = resolve_session_path(cwd, &request.path);
-            let mut progress = ProgressReporter::new(context.events.clone(), tool_call_id.to_string());
-            progress.emit("list: scanning entries");
+            let mut progress = ProgressReporter::new(events.clone(), tool_call_id.to_string());
+            progress.emit("list: scanning entries").await;
             list_directory(
                 &request,
                 &context.host,
                 context.cancellation.clone(),
                 Some(&mut progress),
             )
-                .await
-                .map_err(serde_json::Error::io)
+            .await
+            .map_err(serde_json::Error::io)
         }
         Err(error) => Err(error),
     };
@@ -1888,22 +1899,25 @@ async fn tool_list(
 async fn tool_find(
     arguments: serde_json::Value,
     cwd: Option<&Path>,
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
+    events: &ToolEventSink,
     tool_call_id: &str,
 ) -> ToolInvocationResponse {
     let result = match serde_json::from_value::<FindRequest>(arguments) {
         Ok(mut request) => {
             request.path = resolve_session_path(cwd, &request.path);
-            let mut progress = ProgressReporter::new(context.events.clone(), tool_call_id.to_string());
-            progress.emit(format!("find: searching for {}", request.pattern));
+            let mut progress = ProgressReporter::new(events.clone(), tool_call_id.to_string());
+            progress
+                .emit(format!("find: searching for {}", request.pattern))
+                .await;
             path_find::find_paths(
                 &request,
                 &context.host,
                 &context.cancellation,
                 Some(&mut progress),
             )
-                .await
-                .map_err(serde_json::Error::io)
+            .await
+            .map_err(serde_json::Error::io)
         }
         Err(error) => Err(error),
     };
@@ -1926,21 +1940,27 @@ fn denied_message(denied: usize) -> Option<String> {
 }
 
 fn skipped(denied: usize) -> BTreeMap<&'static str, usize> {
-    (denied > 0).then_some(("denied", denied)).into_iter().collect()
+    (denied > 0)
+        .then_some(("denied", denied))
+        .into_iter()
+        .collect()
 }
 
 async fn tool_grep(
     arguments: serde_json::Value,
     cwd: Option<&Path>,
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
+    events: &ToolEventSink,
     tool_call_id: &str,
 ) -> ToolInvocationResponse {
-    let (events, cancellation) = (&context.events, &context.cancellation);
+    let cancellation = &context.cancellation;
     let result = match serde_json::from_value::<GrepRequest>(arguments) {
         Ok(mut request) => {
             request.path = resolve_session_path(cwd, &request.path);
             let mut progress = ProgressReporter::new(events.clone(), tool_call_id.to_string());
-            progress.emit(format!("grep: searching for {}", request.pattern));
+            progress
+                .emit(format!("grep: searching for {}", request.pattern))
+                .await;
             text_search::search_text(&request, &context.host, cancellation, Some(&mut progress))
                 .await
                 .map_err(serde_json::Error::io)
@@ -1950,7 +1970,7 @@ async fn tool_grep(
     if let Ok(response) = &result
         && !cancellation.is_cancelled()
     {
-        emit_grep_context_candidates(response, tool_call_id, events);
+        emit_grep_context_candidates(response, tool_call_id, events).await;
     }
     // Without indentation, so that `max_bytes` bounds what the model gets.
     let result = result.and_then(|response| {
@@ -1997,10 +2017,10 @@ fn grep_context_candidates(
         .collect()
 }
 
-fn emit_grep_context_candidates(
+async fn emit_grep_context_candidates(
     response: &GrepResponse,
     tool_call_id: &str,
-    events: &ServiceEventEmitter,
+    events: &ToolEventSink,
 ) {
     for candidate in grep_context_candidates(response, tool_call_id) {
         let Ok(payload) = serde_json::to_value(&candidate) else {
@@ -2021,18 +2041,18 @@ fn emit_grep_context_candidates(
                 payload,
             },
         );
-        if let Ok(bytes) = bcode_tool::encode_tool_event(
+        let _ = tool_events::send(
+            events,
             &bcode_tool::TypedToolEvent::ContributionEnvelope(envelope),
-        ) {
-            events.emit(&bytes);
-        }
+        )
+        .await;
     }
 }
 
 #[cfg(test)]
 mod judgement_context_producer_tests {
     use super::*;
-    use std::sync::Mutex;
+    use bcode_plugin_sdk::tool_events::recording;
 
     fn response(lines: &[&str]) -> GrepResponse {
         GrepResponse {
@@ -2052,14 +2072,6 @@ mod judgement_context_producer_tests {
         }
     }
 
-    extern "C" fn capture(payload: *const u8, len: usize, context: *mut std::ffi::c_void) {
-        // SAFETY: the emitter calls synchronously while this test's collector is alive.
-        let captured = unsafe { &*context.cast::<Mutex<Vec<Vec<u8>>>>() };
-        // SAFETY: the emitter supplies a valid payload pointer and byte length.
-        let bytes = unsafe { std::slice::from_raw_parts(payload, len) };
-        captured.lock().unwrap().push(bytes.to_vec());
-    }
-
     #[test]
     fn real_search_lines_emit_bounded_transient_correlated_evidence_without_mutating_response() {
         let found = response(&[
@@ -2067,17 +2079,14 @@ mod judgement_context_producer_tests {
             "parser token lookahead regression",
         ]);
         let original = serde_json::to_value(&found).unwrap();
-        let captured = Mutex::new(Vec::<Vec<u8>>::new());
-        let events = ServiceEventEmitter::new(
-            Some(capture),
-            std::ptr::from_ref(&captured).cast_mut().cast(),
-        );
-        emit_grep_context_candidates(&found, "call-a", &events);
-        let messages = captured.lock().unwrap().clone();
+        let (events, recorded) = recording();
+        on_this_thread(emit_grep_context_candidates(&found, "call-a", &events));
+        let messages = recorded.all();
         assert_eq!(messages.len(), 2);
-        for (index, message) in messages.iter().enumerate() {
-            let envelope: bcode_tool::ToolContributionEnvelope =
-                bcode_tool::decode_tool_event_value(message).unwrap();
+        for (index, message) in messages.into_iter().enumerate() {
+            let bcode_tool::TypedToolEvent::ContributionEnvelope(envelope) = message else {
+                panic!("not a contribution envelope: {message:?}");
+            };
             let contribution = envelope.contribution;
             assert_eq!(contribution.invocation_id, "call-a");
             assert_eq!(contribution.producer_id, FILESYSTEM_PLUGIN_ID);
@@ -2255,11 +2264,13 @@ async fn list_directory(
         listing.collect(directory, progress.as_deref_mut()).await?;
     }
     if let Some(progress) = progress {
-        progress.emit(format!(
-            "list: visited {} entries; retained {}",
-            listing.budget.visited_entries,
-            listing.entries.len()
-        ));
+        progress
+            .emit(format!(
+                "list: visited {} entries; retained {}",
+                listing.budget.visited_entries,
+                listing.entries.len()
+            ))
+            .await;
     }
     Ok(listing.finish())
 }
@@ -2323,7 +2334,9 @@ impl<R: text_search::Readable> Listing<'_, R> {
                 break;
             }
             if let Some(progress) = progress.as_deref_mut() {
-                progress.maybe_visited("list", self.budget.visited_entries);
+                progress
+                    .maybe_visited("list", self.budget.visited_entries)
+                    .await;
             }
             match entry {
                 Ok(entry) => self.found.push(entry),
@@ -2943,24 +2956,7 @@ mod tests {
     }
 
     use super::*;
-    use std::ffi::c_void;
-    use std::sync::Mutex;
-
-    extern "C" fn capture_presentation_update(
-        payload: *const u8,
-        payload_len: usize,
-        user_data: *mut c_void,
-    ) {
-        // SAFETY: this test keeps the collector alive and the emitter invokes synchronously.
-        let updates = unsafe { &*(user_data.cast::<Mutex<Vec<Vec<u8>>>>()) };
-        // SAFETY: the emitter supplies a valid payload pointer and length for the callback.
-        let payload = unsafe { std::slice::from_raw_parts(payload, payload_len) };
-        updates
-            .lock()
-            .expect("update collector")
-            .push(payload.to_vec());
-    }
-
+    use bcode_plugin_sdk::tool_events::recording;
     /// Answers by a function which paths a call may read.
     pub struct Answers<F>(pub F);
 
@@ -2983,7 +2979,7 @@ mod tests {
     }
 
     /// Source parts answered by a function.
-    struct Parts<F>(Mutex<F>);
+    struct Parts<F>(std::sync::Mutex<F>);
 
     impl<F: FnMut(usize, &[u8]) -> serde_json::Value + Send> super::SourceParts for Parts<F> {
         fn write(
@@ -2999,7 +2995,10 @@ mod tests {
         bytes: &[u8],
         write: impl FnMut(usize, &[u8]) -> serde_json::Value + Send,
     ) -> serde_json::Value {
-        settled(super::retain_source_parts(bytes, &Parts(Mutex::new(write))))
+        settled(super::retain_source_parts(
+            bytes,
+            &Parts(std::sync::Mutex::new(write)),
+        ))
     }
 
     fn invoke_tool_with_captured_presentations(
@@ -3030,22 +3029,13 @@ mod tests {
         ToolInvocationResponse,
         Vec<bcode_tool::ToolPresentationUpdate>,
     ) {
-        let updates = Mutex::new(Vec::<Vec<u8>>::new());
-        let context = NativeServiceContext {
-            plugin_id: FILESYSTEM_PLUGIN_ID.to_owned(),
-            request: bcode_plugin_sdk::tool_service::list_tools_request().expect("tool request"),
+        let (events, recorded) = recording();
+        let context = bcode_plugin_sdk::ProductInvocationContext {
             config: bcode_plugin_sdk::PluginConfigContext {
                 config,
                 ..bcode_plugin_sdk::PluginConfigContext::default()
             },
-            events: ServiceEventEmitter::new(
-                Some(capture_presentation_update),
-                std::ptr::from_ref(&updates).cast_mut().cast(),
-            ),
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-            bridge: bcode_plugin_sdk::ServiceBridge::default(),
-            host: bcode_plugin_sdk::InvocationHostPort::default(),
-            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+            ..Default::default()
         };
         let prepared = prepare_tool(
             &bcode_tool::ToolPreparationRequest {
@@ -3062,6 +3052,7 @@ mod tests {
         .expect("tool preparation");
         let response = settled(invoke_tool(
             &context,
+            &events,
             &ToolInvocationRequest {
                 tool_call_id: tool_call_id.to_owned(),
                 name: name.to_owned(),
@@ -3069,15 +3060,7 @@ mod tests {
                 preparation_descriptor: prepared.descriptor,
             },
         ));
-        let updates = updates
-            .lock()
-            .expect("updates")
-            .iter()
-            .map(|payload| {
-                bcode_tool::decode_presentation_update(payload).expect("presentation update")
-            })
-            .collect();
-        (response, updates)
+        (response, recorded.presentations())
     }
 
     #[test]
@@ -3597,11 +3580,7 @@ mod tests {
 
     #[test]
     fn batch_response_publishes_versioned_outcomes() {
-        let updates = Mutex::new(Vec::<Vec<u8>>::new());
-        let events = ServiceEventEmitter::new(
-            Some(capture_presentation_update),
-            std::ptr::from_ref(&updates).cast_mut().cast(),
-        );
+        let (events, recorded) = recording();
         let mut presentation = PrimaryPresentationPublisher::with_limits_and_cancellation(
             events,
             "batch-call",
@@ -3615,23 +3594,20 @@ mod tests {
         let outcome = json!({"version":1,"is_error":true,"files":[{"path":"target","status":"unknown","error":"inspect before retrying","change":null}]});
         let response = batch_tool_response(Ok(outcome), "batch-call");
         assert!(response.is_error);
-        publish_filesystem_result_presentation(&mut presentation, &response);
-        let updates = updates.lock().unwrap();
+        on_this_thread(publish_filesystem_result_presentation(
+            &mut presentation,
+            &response,
+        ));
+        let updates = recorded.presentations();
         assert_eq!(updates.len(), 1);
-        let update: bcode_tool::ToolPresentationUpdate =
-            bcode_tool::decode_tool_event_value(&updates[0]).unwrap();
-        drop(updates);
+        let update = &updates[0];
         assert_eq!(update.schema, "bcode.filesystem.batch");
         assert_eq!(update.revision, 1);
     }
 
     #[test]
     fn filesystem_primary_presentation_replaces_request_with_file_change() {
-        let updates = Mutex::new(Vec::<Vec<u8>>::new());
-        let events = ServiceEventEmitter::new(
-            Some(capture_presentation_update),
-            std::ptr::from_ref(&updates).cast_mut().cast(),
-        );
+        let (events, recorded) = recording();
         let mut presentation = PrimaryPresentationPublisher::with_limits_and_cancellation(
             events,
             "call-1",
@@ -3642,12 +3618,11 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             bcode_plugin_sdk::ServiceCancellation::default(),
         );
-        presentation
-            .replace(&filesystem_request_payload(
-                "filesystem.write",
-                &json!({"path": "new.rs", "contents": "fn main() {}"}),
-            ))
-            .expect("request presentation");
+        settled(presentation.replace(&filesystem_request_payload(
+            "filesystem.write",
+            &json!({"path": "new.rs", "contents": "fn main() {}"}),
+        )))
+        .expect("request presentation");
         let response = ToolInvocationResponse {
             output: "wrote 12 bytes".to_owned(),
             is_error: false,
@@ -3663,16 +3638,12 @@ mod tests {
                 Some(1),
             )),
         };
-        publish_filesystem_result_presentation(&mut presentation, &response);
+        on_this_thread(publish_filesystem_result_presentation(
+            &mut presentation,
+            &response,
+        ));
 
-        let updates = updates
-            .lock()
-            .expect("update collector")
-            .iter()
-            .map(|payload| {
-                bcode_tool::decode_presentation_update(payload).expect("typed presentation update")
-            })
-            .collect::<Vec<_>>();
+        let updates = recorded.presentations();
         assert_eq!(updates.len(), 2);
         assert_eq!(updates[0].revision, 1);
         assert_eq!(updates[0].schema, FILESYSTEM_REQUEST_SCHEMA);
@@ -4104,7 +4075,9 @@ mod tests {
     }
 
     fn list(path: &Path, recursive: bool, max_entries: Option<usize>) -> ListResponse {
-        list_readable(path, recursive, max_entries, |paths| Ok(vec![true; paths.len()]))
+        list_readable(path, recursive, max_entries, |paths| {
+            Ok(vec![true; paths.len()])
+        })
     }
 
     fn list_readable(
@@ -4153,10 +4126,7 @@ mod tests {
         let readable = |paths: &[PathBuf]| {
             Ok(paths
                 .iter()
-                .map(|path| {
-                    path.ends_with("public")
-                        || !path.iter().any(|name| name == "secret")
-                })
+                .map(|path| path.ends_with("public") || !path.iter().any(|name| name == "secret"))
                 .collect())
         };
         let names = |response: &ListResponse| {
@@ -4203,7 +4173,13 @@ mod tests {
             max_entries: None,
             timeout_ms: None,
         };
-        let error = settled(list_directory(&list, &unanswered, cancellation.clone(), None)).unwrap_err();
+        let error = settled(list_directory(
+            &list,
+            &unanswered,
+            cancellation.clone(),
+            None,
+        ))
+        .unwrap_err();
         assert_eq!(error.to_string(), "no answer");
         let find = FindRequest {
             path: root.clone(),
@@ -4212,7 +4188,13 @@ mod tests {
             max_results: None,
             timeout_ms: None,
         };
-        let error = settled(path_find::find_paths(&find, &unanswered, &cancellation, None)).unwrap_err();
+        let error = settled(path_find::find_paths(
+            &find,
+            &unanswered,
+            &cancellation,
+            None,
+        ))
+        .unwrap_err();
         assert_eq!(error.to_string(), "no answer");
         let _ = std::fs::remove_dir_all(root);
     }

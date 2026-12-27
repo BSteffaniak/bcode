@@ -91,13 +91,9 @@ impl bcode_tool::contract::v2::Tool for VimEditPlugin {
         events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
     ) -> author::Result<ToolInvocationResponse> {
-        let context = tool_service::invocation_context(
-            cx,
-            VIM_EDIT_PLUGIN_ID,
-            ServiceEventEmitter::from_tool_events(events),
-        )?;
+        let context = product_invocation(cx)?;
         self.runtime
-            .run_blocking(move || invoke_tool(&context, request))
+            .run_blocking(move || invoke_tool(&context, &events, request))
             .await
             .map_err(|_| author::Error::service("unavailable", "Vim edit runtime unavailable"))
     }
@@ -347,44 +343,6 @@ fn list_tools() -> ToolList {
     )
 }
 
-#[derive(Debug, Clone)]
-struct VimProgressContext {
-    events: ServiceEventEmitter,
-    limits: bcode_plugin_sdk::TransientProgressLimits,
-    cancellation: bcode_plugin_sdk::ServiceCancellation,
-}
-
-impl VimProgressContext {
-    fn primary_presentation(
-        &self,
-        invocation_id: &str,
-        schema: &str,
-    ) -> PrimaryPresentationPublisher {
-        PrimaryPresentationPublisher::with_limits_and_cancellation(
-            self.events.clone(),
-            invocation_id,
-            VIM_EDIT_PLUGIN_ID,
-            schema,
-            1,
-            bcode_tool::ToolPresentationRetention::RetainLatest,
-            self.limits,
-            self.cancellation.clone(),
-        )
-    }
-}
-
-fn invoke_tool(
-    context: &NativeServiceContext,
-    request: ToolInvocationRequest,
-) -> ToolInvocationResponse {
-    let progress = VimProgressContext {
-        events: context.events.clone(),
-        limits: context.transient_progress_limits,
-        cancellation: context.cancellation.clone(),
-    };
-    invoke_tool_request_with_events(request, &progress)
-}
-
 #[cfg(test)]
 fn invoke_tool_request(mut request: ToolInvocationRequest) -> ToolInvocationResponse {
     let definition = match request.name.as_str() {
@@ -405,17 +363,18 @@ fn invoke_tool_request(mut request: ToolInvocationRequest) -> ToolInvocationResp
         Ok(prepared) => prepared.descriptor,
         Err(error) => return vim_edit_error_response(None, error),
     };
-    let progress = VimProgressContext {
-        events: ServiceEventEmitter::default(),
-        limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-        cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-    };
-    invoke_tool_request_with_events(request, &progress)
+    invoke_tool(
+        &ProductInvocationContext::default(),
+        &ToolEventSink::new(|_| Ok(())),
+        request,
+    )
 }
 
-fn invoke_tool_request_with_events(
+/// Run one prepared call on the calling thread.
+fn invoke_tool(
+    context: &ProductInvocationContext,
+    events: &ToolEventSink,
     request: ToolInvocationRequest,
-    progress: &VimProgressContext,
 ) -> ToolInvocationResponse {
     let descriptor = match serde_json::from_value::<VimEditPreparationDescriptor>(
         request.preparation_descriptor.clone(),
@@ -431,8 +390,14 @@ fn invoke_tool_request_with_events(
 
     let request_schema = vim_edit_request_schema(&request.name).unwrap_or(VIM_EDIT_LIVE_SCHEMA);
     let request_payload = vim_edit_request_payload(&request.name, &request.arguments);
-    let mut presentation = progress.primary_presentation(&request.tool_call_id, request_schema);
-    let _ = presentation.replace(&request_payload);
+    let mut presentation = context.primary_presentation(
+        events,
+        VIM_EDIT_PLUGIN_ID,
+        &request.tool_call_id,
+        request_schema,
+        1,
+    );
+    let _ = on_this_thread(presentation.replace(&request_payload));
     let mut arguments = request.arguments;
     if let Err(error) = apply_vim_edit_preparation(&mut arguments, &descriptor) {
         return vim_edit_error_response(None, error);
@@ -483,7 +448,7 @@ fn tool_vim_edit_with_nvim_executable_for_test(
         tool_name,
         nvim_executable,
         PrimaryPresentationPublisher::with_limits_and_cancellation(
-            ServiceEventEmitter::default(),
+            ToolEventSink::new(|_| Ok(())),
             tool_call_id,
             VIM_EDIT_PLUGIN_ID,
             vim_edit_request_schema(tool_name).unwrap_or(VIM_EDIT_LIVE_SCHEMA),
@@ -709,7 +674,7 @@ fn emit_vim_live_phase(
     path: Option<&str>,
     error: Option<&str>,
 ) {
-    let _ = progress.replace_as(
+    let _ = on_this_thread(progress.replace_as(
         VIM_EDIT_LIVE_SCHEMA,
         1,
         &json!({
@@ -718,7 +683,7 @@ fn emit_vim_live_phase(
             "path": path,
             "error": error,
         }),
-    );
+    ));
 }
 
 fn emit_vim_live_frame(
@@ -727,7 +692,7 @@ fn emit_vim_live_frame(
     phase: &str,
     frame: &VimEditFrame,
 ) {
-    let _ = progress.replace_if_ready(&json!({
+    let _ = on_this_thread(progress.replace_if_ready(&json!({
         "tool_name": tool_name,
         "phase": phase,
         "path": frame.path.display().to_string(),
@@ -743,7 +708,7 @@ fn emit_vim_live_frame(
         "context": frame.context.clone(),
         "changed": frame.changed,
         "message": frame.message.clone(),
-    }));
+    })));
 }
 
 fn vim_edit_success_response(
@@ -767,7 +732,7 @@ fn vim_edit_success_response(
     };
     let playback = vim_edit_playback_payload(tool_name, path, result, mode, original_arguments);
     let response = playback_tool_response(&output, tool_call_id, &playback);
-    let _ = presentation.replace_as(VIM_EDIT_PLAYBACK_SCHEMA, 1, &playback);
+    let _ = on_this_thread(presentation.replace_as(VIM_EDIT_PLAYBACK_SCHEMA, 1, &playback));
     response
 }
 
@@ -844,7 +809,7 @@ fn vim_edit_multi_file_success_response(
         "frames_truncated": frames_truncated,
     });
     let response = playback_tool_response(&output, tool_call_id, &output);
-    let _ = presentation.replace_as(VIM_EDIT_PLAYBACK_SCHEMA, 1, &output);
+    let _ = on_this_thread(presentation.replace_as(VIM_EDIT_PLAYBACK_SCHEMA, 1, &output));
     response
 }
 
@@ -1177,6 +1142,7 @@ pub fn vim_edit_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bcode_plugin_sdk::tool_events::recording;
 
     #[test]
     fn vim_edit_requests_remove_legacy_visuals_and_map_contribution_schemas() {
@@ -1190,16 +1156,9 @@ mod tests {
         );
         assert_eq!(vim_edit_request_schema("unknown"), None);
     }
-    use std::ffi::c_void;
-
-    extern "C" fn collect_event(payload: *const u8, len: usize, user_data: *mut c_void) {
-        let events = unsafe { &mut *(user_data.cast::<Vec<bcode_tool::ToolPresentationUpdate>>()) };
-        let payload = unsafe { std::slice::from_raw_parts(payload, len) };
-        events.push(bcode_tool::decode_presentation_update(payload).expect("presentation update"));
-    }
 
     fn test_presentation(
-        emitter: ServiceEventEmitter,
+        emitter: ToolEventSink,
         invocation_id: &str,
         tool_name: &str,
     ) -> PrimaryPresentationPublisher {
@@ -1490,11 +1449,7 @@ mod tests {
         }
         let file = tempfile::NamedTempFile::new().expect("temp file");
         std::fs::write(file.path(), "foo bar").expect("write temp file");
-        let mut events = Vec::<bcode_tool::ToolPresentationUpdate>::new();
-        let emitter = ServiceEventEmitter::new(
-            Some(collect_event),
-            std::ptr::addr_of_mut!(events).cast::<c_void>(),
-        );
+        let (emitter, recorded) = recording();
         let response = tool_vim_edit_with_nvim_executable(
             json!({ "path": file.path(), "steps": [{ "keys": "w" }, { "keys": "b" }] }),
             None,
@@ -1504,6 +1459,7 @@ mod tests {
             None,
             test_presentation(emitter, "call-live", "vim_edit.preview"),
         );
+        let events = recorded.presentations();
         assert!(!response.is_error, "{}", response.output);
         let live_events = events
             .iter()
@@ -1525,11 +1481,7 @@ mod tests {
     fn live_event_stream_emits_error_for_missing_nvim() {
         let file = tempfile::NamedTempFile::new().expect("temp file");
         std::fs::write(file.path(), "foo").expect("write temp file");
-        let mut events = Vec::<bcode_tool::ToolPresentationUpdate>::new();
-        let emitter = ServiceEventEmitter::new(
-            Some(collect_event),
-            std::ptr::addr_of_mut!(events).cast::<c_void>(),
-        );
+        let (emitter, recorded) = recording();
         let response = tool_vim_edit_with_nvim_executable(
             json!({ "path": file.path(), "steps": [{ "keys": "w" }] }),
             None,
@@ -1539,6 +1491,7 @@ mod tests {
             Some(PathBuf::from("definitely-missing-bcode-plugin-nvim")),
             test_presentation(emitter, "call-error", "vim_edit.preview"),
         );
+        let events = recorded.presentations();
         assert!(response.is_error);
         assert_eq!(
             events.first().map(|event| &event.payload["phase"]),
@@ -1563,11 +1516,7 @@ mod tests {
             },
             events: Vec::new(),
         };
-        let mut events = Vec::<bcode_tool::ToolPresentationUpdate>::new();
-        let emitter = ServiceEventEmitter::new(
-            Some(collect_event),
-            std::ptr::addr_of_mut!(events).cast::<c_void>(),
-        );
+        let (emitter, recorded) = recording();
         let mut presentation = test_presentation(emitter, "call-1", "vim_edit.preview");
         let response = vim_edit_success_response(
             "src/lib.rs",
@@ -1585,6 +1534,7 @@ mod tests {
         assert_eq!(artifact.schema, VIM_EDIT_PLAYBACK_SCHEMA);
         assert_eq!(artifact.producer_plugin_id, VIM_EDIT_PLUGIN_ID);
         assert_eq!(artifact.metadata["path"], "src/lib.rs");
+        let events = recorded.presentations();
         let playback = events
             .iter()
             .find(|event| event.schema == VIM_EDIT_PLAYBACK_SCHEMA)
