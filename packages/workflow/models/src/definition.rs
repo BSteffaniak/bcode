@@ -129,7 +129,7 @@ pub struct WorkflowPolicy {
     /// Scheduling priority; higher first.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub priority: i32,
-    /// The permission profile. It is only recorded and does not restrict the run's steps.
+    /// A permission profile. Nothing enforces one yet, so a definition that names one is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<String>,
     /// Default retry policy for steps.

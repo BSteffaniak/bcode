@@ -450,7 +450,7 @@ Two refinements:
 
 **Admission** is the point where all policy is pinned:
 
-* the permission profile, inherited by children;
+* the permission profile, inherited by children (not implemented: a definition with one is refused);
 * configurable limits: depth, descendants, concurrency, budget and wall time, with no hard-coded caps;
 * named **pools** and a **priority** used to order runs. A pool's limit is configured on, and
   enforced by, each daemon's engine over the runs it drives. A run has one driver at a time, so

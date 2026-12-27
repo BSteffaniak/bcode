@@ -365,6 +365,74 @@ async fn recursive_calls_are_governed_only_by_limits(backend: Backend) {
     }
 }
 
+/// Nothing enforces a permission profile, so no run starts that names one: not by its own
+/// definition, not by its submission, and not as a called workflow.
+async fn a_permission_profile_refuses_the_run(backend: Backend) {
+    let store = Store::new(backend).await;
+    let (clock, world) = setup();
+    let engine = engine(&store, "a", &clock, &world);
+    let refused = |result: Result<_, EngineError>| {
+        let error = result.map(|_: crate::Submitted| ()).expect_err("refused");
+        let EngineError::Validation(diagnostics) = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(diagnostics[0].code, "permission_profile_unsupported");
+        assert!(diagnostics[0].message.contains("review"));
+    };
+    let plain = Workflow::new("plain", vec![plugin("x", "echo", Value::Null)]);
+    let mut restricted = plain.clone();
+    restricted.name = "restricted".into();
+    restricted.policy.permissions = Some("review".into());
+    refused(
+        engine
+            .submit(submission(restricted.clone(), Value::Null))
+            .await,
+    );
+    let policy = AdmissionPolicy {
+        permissions: Some("review".into()),
+        ..AdmissionPolicy::default()
+    };
+    refused(
+        engine
+            .submit(submission(plain, Value::Null).with_policy(policy))
+            .await,
+    );
+
+    // An earlier version may have stored such a definition.
+    store
+        .storage
+        .pin_definition(
+            &crate::hash::definition_ref(&restricted).expect("hash"),
+            &restricted,
+            START,
+        )
+        .await
+        .expect("stored");
+    let caller = Workflow::new(
+        "caller",
+        vec![Step::new(
+            "call".into(),
+            StepKind::Call(CallStep {
+                workflow: "restricted".into(),
+                hash: None,
+                params: None,
+            }),
+        )],
+    );
+    let run = engine
+        .submit(submission(caller, Value::Null))
+        .await
+        .expect("submit")
+        .run
+        .id;
+    engine.run_until_idle().await.expect("run");
+    let outcome = serde_json::to_string(&root_outcome(&engine, &run).await).expect("json");
+    assert!(
+        outcome.contains("permission_profile_unsupported"),
+        "{outcome}"
+    );
+}
+
 async fn aborting_a_call_aborts_the_child_run_first(backend: Backend) {
     let store = Store::new(backend).await;
     let (clock, world) = setup();
@@ -536,5 +604,6 @@ both_backends!(
     loop_and_map_inputs_become_their_bodies_input,
     recursive_calls_are_governed_only_by_limits,
     aborting_a_call_aborts_the_child_run_first,
+    a_permission_profile_refuses_the_run,
     plan_edits_change_only_unstarted_work,
 );
