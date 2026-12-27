@@ -57,11 +57,11 @@ anywhere else alone and says so. It never trusts an `.envrc` in a directory abov
 
 ### When setup fails
 
-A failed setup step, such as a command that fails or a `direnv` that is not installed, does not undo
-the worktree. `worktree create`, the agent tool and the TUI report the worktree and its branch, with
+A failed setup step, such as a setup file that cannot be read, a command that fails or a `direnv` that
+is not installed, does not undo the worktree. Neither does a failing `post-checkout` hook. `worktree create`, the agent tool and the TUI report the worktree and its branch, with
 a warning that names the step, and JSON output has `"setup_failed": true`. Steps after the failed one
-do not run, except for `direnv allow`. The warning leaves out what a setup command printed: run the
-command in the worktree to see it.
+do not run, except for `direnv allow`. The warning names a setup command by its file and position, and
+leaves out its text and what it printed: run the command in the worktree to see why it failed.
 
 Work that starts unattended needs the setup. A delegated child, `bcode feedback fix` and Blims task
 work do not start in such a worktree. They fail with the same reason and name the worktree, which

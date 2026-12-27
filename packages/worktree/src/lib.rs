@@ -186,15 +186,14 @@ pub fn validate_registered_worktree(
 /// root, named after `request.name`.
 ///
 /// Unless `request.no_setup` is set, the configured setup runs after creation, including shell
-/// commands from the repository's setup config files (files that fail to load are skipped), and
-/// when `direnv_allow` is on the new worktree's `.envrc` is trusted if it is a file inside the
-/// worktree or a symbolic link to the main worktree's `.envrc`, as setup can create it. A link to
-/// anywhere else is not trusted and gives a warning in the response. An `.envrc` in a directory
-/// above is ignored.
+/// commands from the repository's setup config files, and when `direnv_allow` is on the new
+/// worktree's `.envrc` is trusted if it is a file inside the worktree or a symbolic link to the
+/// main worktree's `.envrc`, as setup can create it. A link to anywhere else is not trusted and
+/// gives a warning in the response. An `.envrc` in a directory above is ignored.
 ///
-/// When setup or `direnv allow` fails, the worktree stays and is returned with `setup_failed` and a
-/// warning that names the step. A caller that needs a fully set up worktree must check
-/// `setup_failed`.
+/// When setup, `direnv allow` or the repository's `post-checkout` hook fails, the worktree stays
+/// and is returned with `setup_failed` and a warning that names the step. A caller that needs a
+/// fully set up worktree must check `setup_failed`.
 ///
 /// # Errors
 ///
@@ -249,8 +248,9 @@ fn create_worktree_with_direnv(
         WorktreeError::InvalidRequest(format!("cannot resolve source checkout: {error}"))
     })?;
     let source_has_local_changes = worktree_is_dirty(&source_directory);
-    setup_create_worktree(
+    let hook_failed = add_worktree(
         &repo,
+        cwd,
         &path,
         &WorktreeCreateOptions {
             branch: branch_ref,
@@ -260,6 +260,13 @@ fn create_worktree_with_direnv(
         },
     )?;
     let mut warnings = Vec::new();
+    if hook_failed {
+        warnings.push(
+            "the post-checkout hook of the repository failed, so what it prepares may be missing \
+             from the worktree"
+                .to_owned(),
+        );
+    }
     let provenance = current_head_ref(&path).ok().map(|base_commit| {
         bcode_worktree_models::WorktreeCreationProvenance {
             source_directory,
@@ -270,7 +277,7 @@ fn create_worktree_with_direnv(
     if provenance.is_none() {
         warnings.push("the commit of the new worktree could not be read".to_owned());
     }
-    let mut setup_failed = false;
+    let mut setup_failed = hook_failed;
     let mut setup_applied = false;
     if config.worktree.setup.enabled && !request.no_setup {
         match apply_setup(config, &repo_root, &path) {
@@ -307,6 +314,22 @@ fn create_worktree_with_direnv(
         session: None,
         warnings,
     })
+}
+
+/// Have Git create the worktree. Returns whether its `post-checkout` hook failed. Git reports that
+/// like a failed creation, but removes the worktree again after every failure before the hook.
+fn add_worktree(
+    repo: &worktree_setup_git::Repository,
+    cwd: &Path,
+    path: &Path,
+    options: &WorktreeCreateOptions,
+) -> Result<bool, WorktreeError> {
+    let was_there = validate_registered_worktree(cwd, path).is_ok();
+    match setup_create_worktree(repo, path, options) {
+        Ok(()) => Ok(false),
+        Err(_) if !was_there && validate_registered_worktree(cwd, path).is_ok() => Ok(true),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Directory under which [`create_worktree`] places a new worktree without an explicit path.
@@ -854,12 +877,21 @@ fn apply_setup(config: &BcodeConfig, repo_root: &Path, path: &Path) -> Result<()
     if config_paths.is_empty() {
         return Ok(());
     }
-    let loaded = config_paths
-        .iter()
-        .filter_map(|config_path| load_config(config_path, repo_root).ok())
-        .collect::<Vec<_>>();
-    if loaded.is_empty() {
-        return Ok(());
+    let mut loaded = Vec::new();
+    for config_path in &config_paths {
+        match load_config(config_path, repo_root) {
+            Ok(config) => loaded.push(config),
+            // Worktrees usually lie inside the repository, and one may hold unfinished edits.
+            Err(_) if is_in_linked_worktree(config_path, repo_root) => {}
+            Err(_) => {
+                let file = config_path.strip_prefix(repo_root).unwrap_or(config_path);
+                // The parser's own text can quote the file.
+                return Err(format!(
+                    "the setup file `{}` could not be read",
+                    file.display()
+                ));
+            }
+        }
     }
     let selected = if let Some(profile) = config.worktree.setup.profile.as_deref() {
         let profile_names = vec![profile.to_string()];
@@ -888,11 +920,26 @@ fn apply_setup(config: &BcodeConfig, repo_root: &Path, path: &Path) -> Result<()
                 )
             },
         )?;
-        for command in &loaded_config.config.post_setup {
-            run_setup_command(path, command)?;
+        for (index, command) in loaded_config.config.post_setup.iter().enumerate() {
+            run_setup_command(path, command).map_err(|reason| {
+                format!(
+                    "`postSetup` command {} of `{}` {reason}",
+                    index + 1,
+                    loaded_config.relative_path
+                )
+            })?;
         }
     }
     Ok(())
+}
+
+/// Whether `file` belongs to another checkout of the repository than its main one. A linked
+/// worktree has a `.git` file where a main one has a directory.
+fn is_in_linked_worktree(file: &Path, main_worktree: &Path) -> bool {
+    file.ancestors()
+        .skip(1)
+        .take_while(|directory| *directory != main_worktree)
+        .any(|directory| directory.join(".git").is_file())
 }
 
 /// Why copying or linking files failed. Names the file only by its path in a worktree.
@@ -921,8 +968,8 @@ fn file_operation_failure(error: &OperationError, repo_root: &Path, worktree: &P
     )
 }
 
-/// Run one `postSetup` command. The error names the command, but holds none of its output, which
-/// could contain secrets.
+/// Run one `postSetup` command. The error says how it failed, but quotes neither the command nor its
+/// output, which could contain secrets.
 fn run_setup_command(cwd: &Path, command: &str) -> Result<(), String> {
     let (shell, flag) = if cfg!(windows) {
         ("cmd", "/C")
@@ -933,10 +980,10 @@ fn run_setup_command(cwd: &Path, command: &str) -> Result<(), String> {
         .args([flag, command])
         .current_dir(cwd)
         .output();
-    let reason = match output {
+    Err(match output {
         Ok(output) if output.status.success() => return Ok(()),
         Ok(output) if output.status.code() == Some(127) => {
-            missing_program(&String::from_utf8_lossy(&output.stderr)).map_or_else(
+            missing_program(command, &String::from_utf8_lossy(&output.stderr)).map_or_else(
                 || "failed because a program that it runs was not found".to_owned(),
                 |program| format!("failed because `{program}` is not installed"),
             )
@@ -949,38 +996,20 @@ fn run_setup_command(cwd: &Path, command: &str) -> Result<(), String> {
             format!("could not run because `{shell}` is not installed")
         }
         Err(error) => format!("could not be started: {}", error.kind()),
-    };
-    Err(format!(
-        "the setup command `{}` {reason}",
-        command_summary(command)
-    ))
+    })
 }
 
-/// The program that a POSIX shell reports as not found on the last line of its `stderr`. Only a
-/// plain program name is taken from there, nothing else that a command may have printed.
-fn missing_program(stderr: &str) -> Option<&str> {
+/// The program that a POSIX shell reports as not found on the last line of its `stderr`. It must be
+/// a plain name that is a word of `command`, so nothing else that was printed is taken for one.
+fn missing_program<'a>(command: &str, stderr: &'a str) -> Option<&'a str> {
     let line = stderr.trim_end().lines().next_back()?;
     let line = line
         .strip_suffix(": command not found")
         .or_else(|| line.strip_suffix(": not found"))?;
     let program = line.rsplit(": ").next()?;
-    let is_name = !program.is_empty()
-        && program
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'));
-    is_name.then_some(program)
-}
-
-/// The start of `command` that identifies it on one line.
-fn command_summary(command: &str) -> String {
-    const MAX_CHARS: usize = 80;
-    let command = command.trim();
-    let line = command.lines().next().unwrap_or_default();
-    let mut summary = line.chars().take(MAX_CHARS).collect::<String>();
-    if summary.len() < command.len() {
-        summary.push('…');
-    }
-    summary
+    let not_in_name = |c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'));
+    let named = !program.is_empty() && command.split(not_in_name).any(|word| word == program);
+    named.then_some(program)
 }
 
 const fn base_ref_from_config(config: WorktreeBaseRefConfig) -> WorktreeBaseRef {
@@ -1694,7 +1723,11 @@ mod tests {
         let [warning, direnv] = response.warnings.as_slice() else {
             panic!("two warnings: {:?}", response.warnings);
         };
-        assert!(warning.contains("`echo no >&2; exit 3`"), "{warning}");
+        assert!(
+            warning.contains("`postSetup` command 1 of `worktree.config.toml` failed"),
+            "{warning}"
+        );
+        assert!(!warning.contains("echo"), "{warning}");
         assert!(warning.contains("failed with exit status: 3"), "{warning}");
         assert!(warning.contains("Later setup steps did not run"));
         assert!(direnv.contains("direnv allow"), "{direnv}");
@@ -1712,12 +1745,73 @@ mod tests {
             response.warnings
         );
         // Anything else that a command printed stays out of the warning.
-        assert_eq!(super::missing_program("key: a secret: not found\n"), None);
-        assert_eq!(super::missing_program("credential-output\n"), None);
+        for printed in ["tool: secret: not found\n", "secret\n"] {
+            assert_eq!(super::missing_program("tool --install", printed), None);
+        }
         let output =
             super::run_setup_command(&response.path, "printf 'credential-%s' output >&2; exit 3")
                 .expect_err("it fails");
         assert!(!output.contains("credential-output"), "{output}");
+    }
+
+    #[test]
+    fn a_setup_file_that_cannot_be_read_is_a_failed_setup() {
+        let repo = TempRepo::init();
+        std::fs::write(
+            repo.root.join("worktree.config.toml"),
+            "copy = [\"secret-text\"\n",
+        )
+        .expect("setup config");
+        let mut request = create_request("Unread");
+        request.no_setup = false;
+
+        let response = create_worktree(&bcode_config::BcodeConfig::default(), &request, &repo.root)
+            .expect("the worktree exists, so it is returned");
+
+        assert!(response.setup_failed);
+        assert!(!response.setup_applied);
+        let warning = &response.warnings[0];
+        assert!(
+            warning.contains("the setup file `worktree.config.toml` could not be read"),
+            "{warning}"
+        );
+        assert!(!warning.contains("secret-text"), "{warning}");
+
+        // The same file in another worktree is none of this one's business.
+        std::fs::rename(
+            repo.root.join("worktree.config.toml"),
+            response.path.join("worktree.config.toml"),
+        )
+        .expect("move to the other worktree");
+        request.name = "Next".to_owned();
+        let next = create_worktree(&bcode_config::BcodeConfig::default(), &request, &repo.root)
+            .expect("next worktree");
+        assert!(!next.setup_failed, "{:?}", next.warnings);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_checkout_hook_leaves_a_worktree_with_a_warning() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let repo = TempRepo::init();
+        let hook = repo.root.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).expect("hooks directory");
+        std::fs::write(&hook, "#!/bin/sh\necho secret-text >&2\nexit 3\n").expect("hook");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let config = bcode_config::BcodeConfig::default();
+        let request = create_request("Hooked");
+
+        let response = create_worktree(&config, &request, &repo.root)
+            .expect("the worktree exists, so it is returned");
+
+        assert!(response.setup_failed);
+        assert!(response.path.join("README.md").is_file());
+        assert_eq!(response.branch.as_deref(), Some("bcode/hooked"));
+        let warning = &response.warnings[0];
+        assert!(warning.contains("post-checkout hook"), "{warning}");
+        assert!(!warning.contains("secret-text"), "{warning}");
+        create_worktree(&config, &request, &repo.root)
+            .expect_err("a worktree that was there before is not taken for a new one");
     }
 
     #[cfg(unix)]

@@ -1141,7 +1141,8 @@ async fn no_child_starts_in_a_worktree_whose_setup_failed() {
         .await;
     assert_eq!(code, "native_delegation_worktree_failed");
     assert!(message.contains(".bcode/worktrees/lane"), "{message}");
-    assert!(message.contains("`exit 3`"), "{message}");
+    assert!(message.contains("`postSetup` command 1"), "{message}");
+    assert!(!message.contains("exit 3"), "{message}");
     assert!(repository.path().join(".bcode/worktrees/lane").is_dir());
     assert!(
         fixture

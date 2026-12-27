@@ -921,7 +921,7 @@ pub(crate) mod tests {
         assert_eq!(result["branch"], "bcode/half");
         assert_eq!(result["setup_failed"], true);
         let warning = result["warnings"][0].as_str().expect("warning");
-        assert!(warning.contains("`exit 3`"), "{warning}");
+        assert!(warning.contains("`postSetup` command 1"), "{warning}");
     }
 
     #[test]

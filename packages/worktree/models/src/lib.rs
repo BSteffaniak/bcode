@@ -191,7 +191,7 @@ pub struct WorktreeCreateResponse {
     pub created_branch: bool,
     /// Whether the configured setup ran to its end. `direnv allow` does not count here.
     pub setup_applied: bool,
-    /// Whether a setup step or `direnv allow` failed, so that the worktree exists but is not ready
+    /// Whether a setup step, `direnv allow` or the `post-checkout` hook failed, so that the worktree exists but is not ready
     /// for work that needs its setup. `warnings` say what failed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub setup_failed: bool,
@@ -203,7 +203,7 @@ pub struct WorktreeCreateResponse {
     #[serde(default)]
     pub session: Option<SessionSummary>,
     /// What creation left undone although it succeeded, for the user to read. Holds no absolute
-    /// path of its own and no output of a program.
+    /// path, no setup command and no output of a program.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
