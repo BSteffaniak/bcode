@@ -841,14 +841,20 @@ impl Interrupted {
     }
 }
 
-#[tokio::test]
-async fn a_second_question_is_shown_although_a_message_waited_behind_the_first() {
+/// A turn whose `count` calls each wait for the answer to a question.
+async fn waiting_for_answers(count: u64) -> Interrupted {
     let question = Call {
         plugin: "bcode.question",
         tool: "question",
         arguments: "{}",
     };
-    let interrupted = Box::pin(Interrupted::create(2, question, true, use_question_plugin)).await;
+    let interrupted = Box::pin(Interrupted::create(
+        count,
+        question,
+        true,
+        use_question_plugin,
+    ))
+    .await;
     // A question is saved only for a turn that runs.
     let (followup_commands, _followups) = tokio::sync::mpsc::channel(1);
     let (steering_commands, _steering) = tokio::sync::mpsc::channel(1);
@@ -878,10 +884,16 @@ async fn a_second_question_is_shown_although_a_message_waited_behind_the_first()
     };
     let runtimes = &interrupted.state.session_runtimes;
     runtimes.lock().await.insert(interrupted.session, earlier);
-    interrupted.ask_question(0).await;
-    interrupted.ask_question(1).await;
+    for index in 0..count {
+        interrupted.ask_question(index).await;
+    }
     runtimes.lock().await.remove(&interrupted.session);
+    interrupted
+}
 
+#[tokio::test]
+async fn a_second_question_is_shown_although_a_message_waited_behind_the_first() {
+    let interrupted = waiting_for_answers(2).await;
     interrupted.recover().await;
     let first = interrupted.questions().await;
     assert_eq!(first.len(), 1, "one after the other");
@@ -908,4 +920,31 @@ async fn a_second_question_is_shown_although_a_message_waited_behind_the_first()
         interrupted.ends(turn, ModelTurnOutcome::Completed).await;
     }
     interrupted.finish();
+}
+
+#[tokio::test]
+async fn an_answered_turn_goes_on_after_a_passing_storage_error() {
+    use crate::restart_answers::storage_faults;
+    for question in [false, true] {
+        let interrupted = if question {
+            waiting_for_answers(1).await
+        } else {
+            let interrupted = Interrupted::new(1).await;
+            interrupted.ask(0).await;
+            interrupted
+        };
+        interrupted.recover().await;
+        storage_faults::arm(interrupted.session, 4);
+        if question {
+            interrupted.answer_question("question-0").await;
+        } else {
+            assert!(interrupted.answer(0, true).await);
+        }
+        assert_eq!(storage_faults::left(interrupted.session), 0);
+        interrupted
+            .ends(&interrupted.turn, ModelTurnOutcome::Completed)
+            .await;
+        assert_eq!(interrupted.results(0).await.len(), 1);
+        interrupted.finish();
+    }
 }
