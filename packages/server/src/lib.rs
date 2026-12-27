@@ -14524,10 +14524,12 @@ async fn recover_submission_recipe(
             }))
         }
         Err(issue) => {
-            if record
-                .context_observation
-                .as_ref()
-                .is_none_or(|observation| observation.issue != issue)
+            // Only input that still waits records why it cannot run.
+            if record.status == bcode_session_models::SubmissionStatus::Pending
+                && record
+                    .context_observation
+                    .as_ref()
+                    .is_none_or(|observation| observation.issue != issue)
             {
                 state
                     .sessions
