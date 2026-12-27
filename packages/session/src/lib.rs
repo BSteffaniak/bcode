@@ -134,10 +134,11 @@ use bcode_session_models::{
     SessionDerivationPromptPage, SessionDerivationPromptQuery, SessionDerivationSourceSnapshot,
     SessionEvent, SessionEventKind, SessionEventProvenance, SessionHistoryAroundQuery,
     SessionHistoryDirection, SessionHistoryPage, SessionHistoryQuery, SessionHistoryWindow,
-    SessionId, SessionImportSummary, SessionInputHistoryEntry, SessionInspectionPage,
-    SessionInspectionQuery, SessionLiveEvent, SessionLiveEventKind, SessionMigrationProgress,
-    SessionMigrationStage, SessionOpenOperationId, SessionOpenOperationSnapshot,
-    SessionOpenTerminalOutcome, SessionSummary, SessionTitleSource, SessionVisibility,
+    SessionId, SessionImportSummary, SessionInputHistoryEntry, SessionInputHistoryPage,
+    SessionInspectionPage, SessionInspectionQuery, SessionLiveEvent, SessionLiveEventKind,
+    SessionMigrationProgress, SessionMigrationStage, SessionOpenOperationId,
+    SessionOpenOperationSnapshot, SessionOpenTerminalOutcome, SessionSummary, SessionTitleSource,
+    SessionVisibility,
 };
 pub use catalog::{
     CatalogLoadStatus, SessionCatalogEntry, SessionCatalogLoadStatus, SessionHealth,
@@ -3556,6 +3557,21 @@ impl SessionManager {
     ) -> Result<Vec<SessionInputHistoryEntry>, SessionError> {
         let handle = self.session_handle(session_id).await?;
         handle.input_history().await
+    }
+
+    /// Return the page of prompts before `before` that an attachment left out, given by
+    /// [`SessionAttachment::input_history_older_before`] or the previous page.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session does not exist or its input history is stale.
+    pub async fn session_input_history_before(
+        &self,
+        session_id: SessionId,
+        before: u64,
+    ) -> Result<SessionInputHistoryPage, SessionError> {
+        let handle = self.session_handle(session_id).await?;
+        handle.input_history_before(before).await
     }
 
     /// Return the latest session-specific runtime selection state.
@@ -9428,13 +9444,14 @@ mod tests {
             &attachment.history[0].kind,
             SessionEventKind::UserMessage { text, .. } if text == "message 204"
         ));
-        assert_eq!(attachment.input_history.len(), 205);
+        assert_eq!(attachment.input_history.len(), 100);
+        assert!(attachment.input_history_older_before.is_some());
         assert_eq!(
             attachment
                 .input_history
                 .first()
                 .map(|entry| entry.text.as_str()),
-            Some("message 0")
+            Some("message 105")
         );
         assert_eq!(
             attachment

@@ -1965,7 +1965,11 @@ pub struct AttachedSessionHistory {
     pub session: SessionSummary,
     /// Events replayed by the attach: the window it asked for, not necessarily all history.
     pub history: Vec<SessionEvent>,
+    /// The newest prompts, oldest first. An older daemon sends all.
     pub input_history: Vec<SessionInputHistoryEntry>,
+    /// Older prompts come before this sequence: see
+    /// [`BcodeClient::session_input_history_before`]. `None` if there are none.
+    pub input_history_older_before: Option<u64>,
     pub usage_summary: bcode_session_models::SessionUsageSummary,
     pub import_warnings: Vec<SessionImportWarning>,
     /// Persisted composer draft of the session, if any.
@@ -7183,6 +7187,26 @@ impl BcodeClient {
         }
     }
 
+    /// Read the page of prompts before `before` that an attachment left out, as named by
+    /// [`AttachedSessionHistory::input_history_older_before`] or the previous page.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the daemon cannot be reached or the input history cannot be read.
+    pub async fn session_input_history_before(
+        &self,
+        session_id: SessionId,
+        before: u64,
+    ) -> Result<bcode_session_models::SessionInputHistoryPage, ClientError> {
+        match self
+            .send_request(Request::SessionInputHistoryBefore { session_id, before })
+            .await?
+        {
+            ResponsePayload::SessionInputHistory { page } => Ok(page),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     /// Capture a bounded stable source snapshot for generic derivation.
     ///
     /// # Errors
@@ -8091,6 +8115,7 @@ impl ClientConnection {
             ResponsePayload::Attached {
                 history,
                 input_history,
+                input_history_older_before,
                 usage_summary,
                 import_warnings,
                 draft,
@@ -8103,6 +8128,7 @@ impl ClientConnection {
                 session,
                 history,
                 input_history,
+                input_history_older_before,
                 usage_summary: usage_summary.map_or_else(
                     bcode_session_models::SessionUsageSummary::default,
                     |summary| *summary,
@@ -8400,6 +8426,7 @@ impl ClientConnection {
             ResponsePayload::Attached {
                 history,
                 input_history,
+                input_history_older_before,
                 usage_summary,
                 import_warnings,
                 draft,
@@ -8412,6 +8439,7 @@ impl ClientConnection {
                 session,
                 history,
                 input_history,
+                input_history_older_before,
                 usage_summary: usage_summary.map_or_else(
                     bcode_session_models::SessionUsageSummary::default,
                     |summary| *summary,
@@ -8476,6 +8504,7 @@ impl ClientConnection {
             ResponsePayload::Attached {
                 history,
                 input_history,
+                input_history_older_before,
                 usage_summary,
                 import_warnings,
                 draft,
@@ -8488,6 +8517,7 @@ impl ClientConnection {
                 session,
                 history,
                 input_history,
+                input_history_older_before,
                 usage_summary: usage_summary.map_or_else(
                     bcode_session_models::SessionUsageSummary::default,
                     |summary| *summary,

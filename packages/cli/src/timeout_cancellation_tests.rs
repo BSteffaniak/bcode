@@ -67,6 +67,7 @@ async fn attach_peer(watch: &mut bcode_ipc::LocalIpcStream, session_id: SessionI
             session,
             history: Vec::new(),
             input_history: Vec::new(),
+            input_history_older_before: None,
             usage_summary: None,
             import_warnings: Vec::new(),
             draft: None,

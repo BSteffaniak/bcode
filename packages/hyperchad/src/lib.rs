@@ -4875,6 +4875,7 @@ mod tests {
             },
             history: Vec::new(),
             input_history: Vec::new(),
+            input_history_older_before: None,
             usage_summary: bcode_session_models::SessionUsageSummary::default(),
             import_warnings: Vec::new(),
             draft: None,

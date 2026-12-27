@@ -11,7 +11,11 @@ use tokio::sync::broadcast;
 pub struct SessionAttachment {
     pub session: SessionSummary,
     pub history: Vec<SessionEvent>,
+    /// The newest prompts, oldest first, bounded like a
+    /// [`bcode_session_models::SessionInputHistoryPage`].
     pub input_history: Vec<SessionInputHistoryEntry>,
+    /// The next older prompts come before this sequence. `None` if there are none.
+    pub input_history_older_before: Option<u64>,
     pub usage_summary: SessionUsageSummary,
     pub live_checkpoints: Vec<SessionLiveEvent>,
     pub events: broadcast::Receiver<SessionEvent>,

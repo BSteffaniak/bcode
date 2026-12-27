@@ -408,6 +408,7 @@ async fn serve_attachment(
             session,
             history: Vec::new(),
             input_history: Vec::new(),
+            input_history_older_before: None,
             usage_summary: None,
             import_warnings: Vec::new(),
             draft: Some("draft".into()),

@@ -2971,6 +2971,22 @@ pub struct SessionInputHistoryEntry {
     pub text: String,
 }
 
+/// Most prompts in one [`SessionInputHistoryPage`], and in the attachment to a session.
+pub const SESSION_INPUT_HISTORY_PAGE_ENTRIES: usize = 100;
+/// Most bytes of prompt text in one [`SessionInputHistoryPage`], and in the attachment to a
+/// session. A page holds at least one prompt, also when that is longer.
+pub const SESSION_INPUT_HISTORY_PAGE_BYTES: usize = 64 * 1024;
+
+/// Consecutive prompts of a session's input history.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInputHistoryPage {
+    /// Prompts, oldest first.
+    pub entries: Vec<SessionInputHistoryEntry>,
+    /// The next older prompts come before this sequence. `None` if there are none.
+    #[serde(default)]
+    pub older_before: Option<u64>,
+}
+
 /// Generic optional origin attached to an ordinary accepted turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnOrigin {

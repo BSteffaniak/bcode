@@ -200,12 +200,13 @@ use super::{
     model_context_events_from_history, state::LiveTextStreamKey, usize_to_u64,
 };
 use crate::db::{MaterializedProjection, SessionDb, SessionDbError};
+use crate::db_user_input_history::InputHistoryLimits;
 use crate::lease::SessionLeaseGuard;
 use bcode_metrics::MetricsContext;
 use bcode_session_models::{
     ProjectionWindowAnchor, SessionHistoryAroundQuery, SessionHistoryCursor,
     SessionHistoryDirection, SessionHistoryPage, SessionHistoryQuery, SessionHistoryWindow,
-    SessionId, SessionInspectionPage, SessionInspectionQuery, WorkId,
+    SessionId, SessionInputHistoryPage, SessionInspectionPage, SessionInspectionQuery, WorkId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
@@ -1443,6 +1444,14 @@ impl SessionHandle {
         .await?
     }
 
+    pub async fn input_history_before(
+        &self,
+        before: u64,
+    ) -> Result<SessionInputHistoryPage, SessionError> {
+        self.send(|reply| SessionCommand::InputHistoryBefore { before, reply })
+            .await?
+    }
+
     pub async fn current_context_epoch(&self) -> Result<u64, SessionError> {
         self.send(SessionCommand::CurrentContextEpoch).await?
     }
@@ -2108,6 +2117,10 @@ enum SessionCommand {
         reply: oneshot::Sender<Result<Option<SessionEvent>, SessionError>>,
     },
     InputHistory(oneshot::Sender<Result<Vec<SessionInputHistoryEntry>, SessionError>>),
+    InputHistoryBefore {
+        before: u64,
+        reply: oneshot::Sender<Result<SessionInputHistoryPage, SessionError>>,
+    },
     InputHistoryPage {
         before_sequence: Option<u64>,
         limit: usize,
@@ -3416,6 +3429,11 @@ impl SessionActor {
                 reply,
             } => Box::pin(async move {
                 let _ = reply.send(self.input_history_page(before_sequence, limit).await);
+                false
+            }),
+            SessionCommand::InputHistoryBefore { before, reply } => Box::pin(async move {
+                let page = self.input_history_window(Some(before), InputHistoryLimits::PAGE);
+                let _ = reply.send(page.await);
                 false
             }),
             SessionCommand::CurrentContextEpoch(reply) => Box::pin(async move {
@@ -5838,7 +5856,9 @@ impl SessionActor {
             );
         }
         let input_history_started_at = Instant::now();
-        let input_history = self.input_history().await?;
+        let input_history = self
+            .input_history_window(None, InputHistoryLimits::ATTACH)
+            .await?;
         let usage_summary = self.session_usage_summary().await?;
         if let Some(metrics) = &metrics {
             metrics.record_histogram(
@@ -5847,7 +5867,7 @@ impl SessionActor {
             );
             metrics.record_histogram(
                 "session.actor.attach.input_history_entry_count",
-                usize_to_u64(input_history.len()),
+                usize_to_u64(input_history.entries.len()),
             );
         }
         let subscribe_started_at = Instant::now();
@@ -5870,7 +5890,8 @@ impl SessionActor {
         Ok(SessionAttachment {
             session,
             history,
-            input_history,
+            input_history: input_history.entries,
+            input_history_older_before: input_history.older_before,
             usage_summary,
             live_checkpoints: self.state.live_text_checkpoints.values().cloned().collect(),
             events,
@@ -6188,30 +6209,41 @@ impl SessionActor {
             .ok_or(SessionError::NotFound(self.state.summary.id))
     }
 
-    async fn input_history(&mut self) -> Result<Vec<SessionInputHistoryEntry>, SessionError> {
+    /// The database, once its input history is known to reach the canonical tail.
+    async fn input_history_db(&mut self) -> Result<Option<SessionDatabaseRead<'_>>, SessionError> {
         let session_id = self.state.summary.id;
-        let expected_last_sequence = self.state.next_sequence.saturating_sub(1);
-        if let Some(db) = self.existing_session_db().await? {
-            let checkpoint = db
-                .materialized_projection_checkpoint(MaterializedProjection::InputHistory)
-                .await?;
-            if checkpoint.is_some_and(|checkpoint| checkpoint >= expected_last_sequence) {
-                return Ok(db.input_history().await?);
-            }
-            return Err(SessionError::ProjectionStale {
-                session_id,
-                projection: "input_history",
-                checkpoint,
-                expected: expected_last_sequence,
-            });
+        let expected = self.state.next_sequence.saturating_sub(1);
+        let Some(db) = self.existing_session_db().await? else {
+            return Ok(None);
+        };
+        let checkpoint = db
+            .materialized_projection_checkpoint(MaterializedProjection::InputHistory)
+            .await?;
+        if checkpoint.is_some_and(|checkpoint| checkpoint >= expected) {
+            return Ok(Some(db));
         }
-        if let Some(events) = &self.state.events {
-            return Ok(input_history_from_events(events));
+        Err(SessionError::ProjectionStale {
+            session_id,
+            projection: "input_history",
+            checkpoint,
+            expected,
+        })
+    }
+
+    /// The input history of a session without storage.
+    fn memory_input_history(&self) -> Result<Vec<SessionInputHistoryEntry>, SessionError> {
+        self.state
+            .events
+            .as_deref()
+            .map(input_history_from_events)
+            .ok_or(SessionError::NotFound(self.state.summary.id))
+    }
+
+    async fn input_history(&mut self) -> Result<Vec<SessionInputHistoryEntry>, SessionError> {
+        if let Some(db) = self.input_history_db().await? {
+            return Ok(db.input_history().await?);
         }
-        if self.store.is_some() {
-            return Err(SessionError::NotFound(self.state.summary.id));
-        }
-        Err(SessionError::NotFound(self.state.summary.id))
+        self.memory_input_history()
     }
 
     async fn input_history_page(
@@ -6219,31 +6251,39 @@ impl SessionActor {
         before_sequence: Option<u64>,
         limit: usize,
     ) -> Result<Vec<SessionInputHistoryEntry>, SessionError> {
-        let session_id = self.state.summary.id;
-        let expected_last_sequence = self.state.next_sequence.saturating_sub(1);
-        if let Some(db) = self.existing_session_db().await? {
-            let checkpoint = db
-                .materialized_projection_checkpoint(MaterializedProjection::InputHistory)
-                .await?;
-            if checkpoint.is_some_and(|checkpoint| checkpoint >= expected_last_sequence) {
-                return Ok(db.input_history_page(before_sequence, limit).await?);
-            }
-            return Err(SessionError::ProjectionStale {
-                session_id,
-                projection: "input_history",
-                checkpoint,
-                expected: expected_last_sequence,
-            });
+        if let Some(db) = self.input_history_db().await? {
+            return Ok(db.input_history_page(before_sequence, limit).await?);
         }
-        if let Some(events) = &self.state.events {
-            return Ok(input_history_from_events(events)
-                .into_iter()
-                .rev()
-                .filter(|entry| before_sequence.is_none_or(|before| entry.sequence < before))
-                .take(limit)
-                .collect());
+        Ok(self
+            .memory_input_history()?
+            .into_iter()
+            .rev()
+            .filter(|entry| before_sequence.is_none_or(|before| entry.sequence < before))
+            .take(limit)
+            .collect())
+    }
+
+    async fn input_history_window(
+        &mut self,
+        before: Option<u64>,
+        limits: InputHistoryLimits,
+    ) -> Result<SessionInputHistoryPage, SessionError> {
+        if let Some(db) = self.input_history_db().await? {
+            return Ok(db.input_history_window(before, limits).await?);
         }
-        Err(SessionError::NotFound(self.state.summary.id))
+        let mut entries = self.memory_input_history()?;
+        entries.retain(|entry| before.is_none_or(|before| entry.sequence < before));
+        let sizes: Vec<_> = entries
+            .iter()
+            .rev()
+            .map(|entry| (entry.sequence, usize_to_u64(entry.text.len())))
+            .collect();
+        let (count, older_before) = limits.apply(&sizes);
+        entries.drain(..entries.len() - count);
+        Ok(SessionInputHistoryPage {
+            entries,
+            older_before,
+        })
     }
 
     async fn interrupted_recovery_work(

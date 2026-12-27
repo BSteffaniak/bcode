@@ -2843,6 +2843,7 @@ async fn hydrated_search_hit_opens_canonical_around_sequence_window_and_anchors_
                 session: session_summary(session_id),
                 history: vec![canonical_event],
                 input_history: Vec::new(),
+                input_history_older_before: None,
                 usage_summary: bcode_session_models::SessionUsageSummary {
                     cumulative_metered_tokens: 1_234,
                     totals_micros: std::collections::BTreeMap::from([(
@@ -2921,6 +2922,7 @@ async fn async_session_open_preserves_typed_draft() {
             sequence: 1,
             text: "previous prompt".to_owned(),
         }],
+        input_history_older_before: None,
         usage_summary: bcode_session_models::SessionUsageSummary::default(),
         import_warnings: Vec::new(),
         draft: None,
@@ -2995,6 +2997,7 @@ fn finish_workspace_open(chat: &mut crate::session_flow::ActiveChat, id: Session
                 session,
                 history: Vec::new(),
                 input_history: Vec::new(),
+                input_history_older_before: None,
                 usage_summary: bcode_session_models::SessionUsageSummary::default(),
                 import_warnings: Vec::new(),
                 draft: Some("saved".into()),
@@ -3287,6 +3290,7 @@ async fn async_session_open_completion_preserves_plugin_host() {
         session: session_summary(session_id),
         history: Vec::new(),
         input_history: Vec::new(),
+        input_history_older_before: None,
         usage_summary: bcode_session_models::SessionUsageSummary::default(),
         import_warnings: Vec::new(),
         draft: None,

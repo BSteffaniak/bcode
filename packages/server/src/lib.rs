@@ -33,6 +33,8 @@ mod delegation_queue;
 mod delegation_queue_tests;
 mod disk_space;
 mod external_auth;
+#[cfg(all(test, unix))]
+mod input_history_tests;
 mod native_delegation;
 mod native_requests;
 mod open_work;
@@ -6448,6 +6450,7 @@ const fn request_kind(request: &Request) -> &'static str {
         Request::OpenSessionSubscriptions { .. } => "open_session_subscriptions",
         Request::SessionSubscribe { .. } => "session_subscribe",
         Request::SessionUnsubscribe { .. } => "session_unsubscribe",
+        Request::SessionInputHistoryBefore { .. } => "session_input_history_before",
         Request::ReconcileSessionChildren { .. } => "reconcile_session_children",
         Request::SessionChildren { .. } => "session_children",
         Request::ListSessionsWithScope { .. } => "list_sessions_with_scope",
@@ -8030,6 +8033,20 @@ fn handle_request_inner<'a>(
                 let response = result.map_or_else(
                     |error| Response::Err(ErrorResponse::new(error.code, error.message)),
                     |page| Response::Ok(ResponsePayload::SessionDerivationPrompts { page }),
+                );
+                send_response(writer, request_id, response).await
+            })
+        }
+        SessionLifecycleRequest::InputHistoryBefore { session_id, before } => {
+            Box::pin(async move {
+                let result = Box::pin(
+                    SessionApplicationHandle::new(state, client_id)
+                        .input_history_before(session_id, before),
+                )
+                .await;
+                let response = result.map_or_else(
+                    |error| Response::Err(ErrorResponse::new(error.code, error.message)),
+                    |page| Response::Ok(ResponsePayload::SessionInputHistory { page }),
                 );
                 send_response(writer, request_id, response).await
             })
@@ -12223,6 +12240,7 @@ async fn handle_attach_session(
                     session: attachment.session,
                     history: compact_attach_history(attachment.history),
                     input_history: attachment.input_history,
+                    input_history_older_before: attachment.input_history_older_before,
                     usage_summary: Some(Box::new(attachment.usage_summary)),
                     import_warnings: Vec::new(),
                     draft,
@@ -12495,6 +12513,7 @@ async fn finish_attach_session_projection_window_success(
         session: attachment.session,
         history: compacted_history,
         input_history: attachment.input_history,
+        input_history_older_before: attachment.input_history_older_before,
         usage_summary: Some(Box::new(attachment.usage_summary)),
         import_warnings: Vec::new(),
         draft,
@@ -12586,6 +12605,7 @@ async fn finish_attach_session_recent_success(
             session: attachment.session,
             history: compacted_history,
             input_history: attachment.input_history,
+            input_history_older_before: attachment.input_history_older_before,
             usage_summary: Some(Box::new(attachment.usage_summary)),
             import_warnings: Vec::new(),
             draft,
@@ -38717,6 +38737,7 @@ const fn response_payload_kind(response: &Response) -> &'static str {
         Response::Ok(payload) => match payload {
             ResponsePayload::ManagedSession { .. } => "managed_session",
             ResponsePayload::Attached { .. } => "attached",
+            ResponsePayload::SessionInputHistory { .. } => "session_input_history",
             ResponsePayload::SessionHistory { .. } => "session_history",
             ResponsePayload::SessionAdmission { .. } => "session_admission",
             ResponsePayload::SessionCompressed { .. } => "session_compressed",

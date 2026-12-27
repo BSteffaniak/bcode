@@ -282,6 +282,7 @@ async fn bounded_initial_history_returns_terminal_without_transport_work() {
             finished(session_id, "wanted", ModelTurnOutcome::Cancelled),
         ],
         input_history: Vec::new(),
+        input_history_older_before: None,
         submissions: Vec::new(),
         usage_summary: bcode_session_models::SessionUsageSummary::default(),
         import_warnings: Vec::new(),

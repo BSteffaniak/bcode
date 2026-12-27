@@ -57,6 +57,7 @@ use crate::db_runtime_work::{runtime_work_kind_name, runtime_work_status_name};
 const fn bool_to_value(value: bool) -> DatabaseValue {
     DatabaseValue::Int32(if value { 1 } else { 0 })
 }
+use crate::db_user_input_history::InputHistoryLimits;
 use crate::db_validation::{
     compaction_boundary, validate_append_identity, validate_append_tail,
     validate_canonical_event_identity, validate_context_occupancy_precondition,
@@ -74,9 +75,9 @@ use bcode_session_models::{
     ExecutionSessionProvenance, MAX_SESSION_HISTORY_READ_EVENTS, MAX_SESSION_INSPECTION_EVENTS,
     RuntimeWorkKind, RuntimeWorkStatus, SessionEvent, SessionEventKind, SessionHistoryAroundQuery,
     SessionHistoryCursor, SessionHistoryDirection, SessionHistoryPage, SessionHistoryQuery,
-    SessionHistoryWindow, SessionId, SessionInputHistoryEntry, SessionInspectionCategory,
-    SessionInspectionPage, SessionInspectionQuery, SessionSummary, SessionTokenUsage,
-    SessionUsageSummary, SessionVisibility, ToolInvocationResult, WorkId,
+    SessionHistoryWindow, SessionId, SessionInputHistoryEntry, SessionInputHistoryPage,
+    SessionInspectionCategory, SessionInspectionPage, SessionInspectionQuery, SessionSummary,
+    SessionTokenUsage, SessionUsageSummary, SessionVisibility, ToolInvocationResult, WorkId,
 };
 use switchy::{
     database::{
@@ -4469,6 +4470,15 @@ impl SessionDb {
         limit: usize,
     ) -> SessionDbResult<Vec<SessionInputHistoryEntry>> {
         crate::db_user_input_history::input_history_page(&**self.db, before_sequence, limit).await
+    }
+
+    /// Return the newest of the user's own inputs before `before` that `limits` allows.
+    pub(crate) async fn input_history_window(
+        &self,
+        before: Option<u64>,
+        limits: InputHistoryLimits,
+    ) -> SessionDbResult<SessionInputHistoryPage> {
+        crate::db_user_input_history::input_history_window(&**self.db, before, limits).await
     }
 
     /// Return `(created_at_ms, updated_at_ms)` from stored event activity timestamps.

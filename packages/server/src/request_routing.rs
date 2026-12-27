@@ -206,6 +206,10 @@ pub enum SessionLifecycleRequest {
         session_id: SessionId,
         query: bcode_session_models::SessionMilestoneQuery,
     },
+    InputHistoryBefore {
+        session_id: SessionId,
+        before: u64,
+    },
     SessionDerivationSnapshot {
         session_id: SessionId,
     },
@@ -1527,6 +1531,12 @@ impl RoutedRequest {
                 Self::SessionLifecycle(Box::new(SessionLifecycleRequest::SessionMilestones {
                     session_id,
                     query,
+                }))
+            }
+            Request::SessionInputHistoryBefore { session_id, before } => {
+                Self::SessionLifecycle(Box::new(SessionLifecycleRequest::InputHistoryBefore {
+                    session_id,
+                    before,
                 }))
             }
             Request::SessionDerivationSnapshot { session_id } => Self::SessionLifecycle(Box::new(

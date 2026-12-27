@@ -1624,6 +1624,14 @@ pub enum Request {
     SessionUnsubscribe {
         subscription_id: u64,
     },
+    /// Read the page of prompts before `before` that an attachment left out.
+    ///
+    /// Clients send this only when [`ResponsePayload::Attached`] named older prompts, which a
+    /// daemon that does not know this request never does.
+    SessionInputHistoryBefore {
+        session_id: SessionId,
+        before: u64,
+    },
 }
 
 /// Server stop request policy.
@@ -2094,6 +2102,8 @@ pub enum ResponsePayload {
         session_id: SessionId,
         session: SessionSummary,
         history: Vec<SessionEvent>,
+        /// The newest prompts, bounded like a
+        /// [`bcode_session_models::SessionInputHistoryPage`]. Older daemons send all.
         #[serde(default)]
         input_history: Vec<SessionInputHistoryEntry>,
         #[serde(default)]
@@ -2106,6 +2116,10 @@ pub enum ResponsePayload {
         runtime_selection: SessionRuntimeSelection,
         #[serde(default)]
         projection_window: Option<bcode_session_models::ProjectionWindow>,
+        /// Older prompts come before this sequence, see [`Request::SessionInputHistoryBefore`].
+        /// `None` if there are none.
+        #[serde(default)]
+        input_history_older_before: Option<u64>,
     },
     MessageSent,
     TurnCancellationRequested {
@@ -2618,6 +2632,10 @@ pub enum ResponsePayload {
     SessionUnsubscribed {
         subscription_id: u64,
         existed: bool,
+    },
+    /// One page of a session's prompts.
+    SessionInputHistory {
+        page: bcode_session_models::SessionInputHistoryPage,
     },
 }
 
@@ -5262,6 +5280,7 @@ mod tests {
             },
             history: Vec::new(),
             input_history: Vec::new(),
+            input_history_older_before: None,
             usage_summary: None,
             import_warnings: Vec::new(),
             draft: None,
@@ -5310,6 +5329,7 @@ mod tests {
             session: summary.clone(),
             history: Vec::new(),
             input_history: Vec::new(),
+            input_history_older_before: None,
             usage_summary: None,
             import_warnings: Vec::new(),
             draft: Some("draft text".to_owned()),
@@ -5325,6 +5345,86 @@ mod tests {
             panic!("decoded response should be attached");
         };
         assert_eq!(session, summary);
+    }
+
+    /// The replies that carry an attachment, as builds before paged input history know them. The
+    /// protocol version did not change, so both must read what the other one writes.
+    #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum UnpagedResponse {
+        Ok(UnpagedPayload),
+    }
+
+    #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum UnpagedPayload {
+        Attached {
+            session_id: SessionId,
+            session: SessionSummary,
+            history: Vec<SessionEvent>,
+            #[serde(default)]
+            input_history: Vec<SessionInputHistoryEntry>,
+            #[serde(default)]
+            usage_summary: Option<Box<bcode_session_models::SessionUsageSummary>>,
+            #[serde(default)]
+            import_warnings: Vec<SessionImportWarning>,
+            #[serde(default)]
+            draft: Option<String>,
+            #[serde(default)]
+            runtime_selection: SessionRuntimeSelection,
+            #[serde(default)]
+            projection_window: Option<bcode_session_models::ProjectionWindow>,
+        },
+    }
+
+    #[test]
+    fn attachments_with_and_without_paged_input_history_read_each_other() {
+        let session_id = SessionId::new();
+        let session: SessionSummary = serde_json::from_value(serde_json::json!({
+            "id": session_id, "name": null, "client_count": 1, "created_at_ms": 10,
+            "updated_at_ms": 20, "working_directory": "/tmp",
+        }))
+        .unwrap();
+        let entries = vec![SessionInputHistoryEntry {
+            sequence: 7,
+            timestamp_ms: 1,
+            text: "newest prompt".to_owned(),
+        }];
+        let unpaged = UnpagedResponse::Ok(UnpagedPayload::Attached {
+            session_id,
+            session: session.clone(),
+            history: Vec::new(),
+            input_history: entries.clone(),
+            usage_summary: None,
+            import_warnings: Vec::new(),
+            draft: Some("draft".to_owned()),
+            runtime_selection: SessionRuntimeSelection::default(),
+            projection_window: None,
+        });
+        let paged = |input_history_older_before| {
+            Response::Ok(ResponsePayload::Attached {
+                session_id,
+                session: session.clone(),
+                history: Vec::new(),
+                input_history: entries.clone(),
+                usage_summary: None,
+                import_warnings: Vec::new(),
+                draft: Some("draft".to_owned()),
+                runtime_selection: SessionRuntimeSelection::default(),
+                projection_window: None,
+                input_history_older_before,
+            })
+        };
+
+        // An older client of a newer daemon skips the cursor.
+        let sent = encode_response(&paged(Some(7))).unwrap();
+        assert_eq!(
+            decode_typed_stable::<UnpagedResponse>(&sent).unwrap(),
+            unpaged
+        );
+        // A newer client of an older daemon got every prompt, and so asks for no page.
+        let sent = encode_typed_stable(&unpaged).unwrap();
+        assert_eq!(decode_response(&sent).unwrap(), paged(None));
     }
 
     #[test]
@@ -6622,6 +6722,7 @@ mod tests {
                     session: session.clone(),
                     history: vec![event.clone()],
                     input_history: Vec::new(),
+                    input_history_older_before: None,
             usage_summary: None,
                     import_warnings: Vec::new(),
                     draft: Some("draft text".to_owned()),

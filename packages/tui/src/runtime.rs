@@ -1791,7 +1791,7 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
                 Response::Ok(ResponsePayload::Attached {
                     session_id: owner,
                     session: serde_json::from_value(serde_json::json!({"id":owner,"name":null,"client_count":1,"created_at_ms":0,"updated_at_ms":0,"working_directory":"/workspace"})).unwrap(),
-                    history: Vec::new(), input_history: Vec::new(), usage_summary: None, import_warnings: Vec::new(),
+                    history: Vec::new(), input_history: Vec::new(), input_history_older_before: None, usage_summary: None, import_warnings: Vec::new(),
                     draft: None, runtime_selection: bcode_session_models::SessionRuntimeSelection::default(), projection_window: None,
                 })
             }
@@ -2020,7 +2020,7 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
                 ResponsePayload::Attached {
                     session_id: owner,
                     session: serde_json::from_value(serde_json::json!({"id":owner,"name":null,"client_count":1,"created_at_ms":0,"updated_at_ms":0,"working_directory":"/workspace"})).unwrap(),
-                    history: Vec::new(), input_history: Vec::new(), usage_summary: None, import_warnings: Vec::new(),
+                    history: Vec::new(), input_history: Vec::new(), input_history_older_before: None, usage_summary: None, import_warnings: Vec::new(),
                     draft: Some("retained draft".into()), runtime_selection: bcode_session_models::SessionRuntimeSelection::default(), projection_window: None,
                 }
             }

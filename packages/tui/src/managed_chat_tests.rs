@@ -185,7 +185,7 @@ async fn peer(mut stream: bcode_ipc::LocalIpcStream, owner: bcode_session_models
             send(&mut stream, envelope.request_id, ResponsePayload::Attached {
                 session_id: owner,
                 session: serde_json::from_value(serde_json::json!({"id":owner,"name":null,"client_count":1,"created_at_ms":0,"updated_at_ms":0,"working_directory":"/workspace"})).unwrap(),
-                history: Vec::new(), input_history: vec![bcode_session_models::SessionInputHistoryEntry { sequence: 1, timestamp_ms: 0, text: "canonical previous input".into() }],
+                history: Vec::new(), input_history: vec![bcode_session_models::SessionInputHistoryEntry { sequence: 1, timestamp_ms: 0, text: "canonical previous input".into() }], input_history_older_before: None,
                 usage_summary: None, import_warnings: Vec::new(), draft: Some("canonical draft".into()),
                 runtime_selection: bcode_session_models::SessionRuntimeSelection::default(), projection_window: None,
             }).await;

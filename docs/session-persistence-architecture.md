@@ -1068,6 +1068,18 @@ unaffected. Reads stay bounded and non-mutating:
 * Without a checkpoint of this version (a session this build has not yet opened for writing),
   rows come from `input_messages`.
 
+An attachment carries only the newest of these inputs: at most 100, with at most 64 KiB of text
+(`SESSION_INPUT_HISTORY_PAGE_ENTRIES`, `SESSION_INPUT_HISTORY_PAGE_BYTES`). The lengths are read
+before the texts, so that no longer text is read. When older inputs exist,
+`Attached.input_history_older_before` names the sequence they come before, and a client reads them
+with `SessionInputHistoryBefore`, one page of the same size at a time. A page always contains at
+least one input, however long, so that a client gets through the whole history; an attachment does
+not, and may leave even the newest input to a page.
+
+The cursor and the request are additions within the protocol version. A daemon that does not know
+them sends every input and no cursor, so that a client never asks it for a page. A client that does
+not know them shows the inputs that the attachment carries.
+
 Session titles still derive from the first accepted submission, whoever produced it.
 
 ### Active skills

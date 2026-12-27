@@ -44,6 +44,20 @@ impl<'a> SessionApplicationHandle<'a> {
         Ok(())
     }
 
+    /// Read the page of prompts that an attachment left out.
+    pub(crate) async fn input_history_before(
+        &self,
+        session_id: SessionId,
+        before: u64,
+    ) -> Result<bcode_session_models::SessionInputHistoryPage, SessionApplicationFailure> {
+        self.selected_location(session_id).await?;
+        self.state
+            .sessions
+            .session_input_history_before(session_id, before)
+            .await
+            .map_err(|error| self.session_failure(&error))
+    }
+
     async fn selected_location(
         &self,
         session_id: SessionId,
