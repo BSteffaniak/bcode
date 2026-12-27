@@ -90,8 +90,9 @@ each agent.
 ## What a run does
 
 1. **Plan** selects the packages that changed since the job's last merged run and those it did not
-   finish, or all, or those you name, and spreads them over runners. The commits of a run say what it
-   covered. When nothing needed a change there are no commits, and the next run looks again.
+   finish, or all, also while no run is merged yet, or those you name, and spreads them over runners.
+   The commits of a run say what it covered. When nothing needed a change there are no commits, and
+   the next run looks again.
 2. **Work** runs several agents on each runner, each in a checkout of its own. They can read and edit
    files and nothing else: they run no commands and hold no right to change anything on GitHub.
    Changes outside of what the job allows are dropped. The job's checks follow. When one fails, the
@@ -116,7 +117,7 @@ packages are left for the next run.
 | `packages`, `all` | which packages, separated by commas, or all, instead of those that changed |
 | `guidance` | what the agents should observe besides, for this run |
 | `model` | Claude model |
-| `runners`, `per-runner`, `at-once` | 10 runners at most, 8 packages for each, 4 agents at once |
+| `runners`, `per-runner`, `at-once` | 10 runners at most, 8 packages for each, or more when the runners do not suffice, 4 agents at once |
 | `bcode` | Bcode to use: `latest`, which is the default, a release, or a branch, tag or full commit |
 | `setup` | shell commands that install what the job's checks need |
 
