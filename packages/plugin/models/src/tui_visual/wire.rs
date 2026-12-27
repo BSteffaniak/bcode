@@ -1,7 +1,7 @@
 //! Conversions between the visual adapter domain types and the `tui-visual-adapter/v1`
 //! records.
 //!
-//! Rows and offsets cross as `u64` (an offset beyond `usize` saturates and then fails
+//! Rows and offsets cross as `u64` (beyond `usize` they saturate, and such a row then fails
 //! validation), a working directory as its lossy UTF-8 string, artifact bytes as standard
 //! base64, and the resolved presentation and an embedded page as JSON: a presentation this
 //! build cannot read is dropped (the adapter keeps its own rendering), while a page that
