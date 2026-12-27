@@ -206,7 +206,8 @@ it starts, even if the browser flow is later abandoned.
   It requires `BCODE_NATIVE_CODEX_HOME` and is pinned to one machine's Codex `0.164.0` path and
   hash.
 * `packages/bcode/tests/harness_codex_acceptance.rs` (`#[ignore]`) — daemon journey: selected
-  model, approval, later turn, model switch, restart, recovery and resumed context:
+  model, approval, later turn, model switch, restart, recovery and resumed context. It spends
+  real turns of the signed-in Codex account:
 
   ```sh
   cargo test -p bcode --features app,static-bundled-codex-harness-plugin \
