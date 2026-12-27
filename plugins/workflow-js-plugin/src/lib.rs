@@ -25,7 +25,9 @@
 //! argument-less `new Date()` or `Math.random()`. `wf.now()` is the engine clock.
 //!
 //! A value passed to a `wf` call must not hold a promise or a handle that was not awaited: the
-//! call throws `invalid_call`. `wf.map` with an async mapper returns a promise, not a handle.
+//! call throws `invalid_call`. The members of `wf.all`, `wf.allSettled` and `wf.any` may
+//! themselves be handles. The entry point must not return one inside an object or array either: it
+//! would silently become `{}`. `wf.map` with an async mapper returns a promise, not a handle.
 
 mod plugin;
 mod quickjs;
