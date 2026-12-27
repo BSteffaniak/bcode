@@ -280,8 +280,8 @@ fn goes_on(name: &str, reason: &str) -> String {
         |(_, sessions)| format!("because of unfinished {sessions}"),
     );
     format!(
-        "Bcode there was not restarted {why}. Its agents use a new sign-in from their next message \
-         on, and new sessions the new settings. Only if you changed which plugins there are, new \
+        "Bcode there was not restarted {why}. Its agents use a new sign-in within a few seconds, \
+         and new sessions the new settings. Only if you changed which plugins there are, new \
          sessions wait until those are finished, and for changed environment variables, repeat \
          `bcode machine sync {name}` then."
     )

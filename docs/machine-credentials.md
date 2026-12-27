@@ -54,7 +54,7 @@ an older one are named, and you are asked whether they get the new one.
 `bcode machine credentials give claude` gives the one that is in use at any time later. It says of each machine
 whether it has it now, could not be reached, or is stopped and gets it when it starts. When some did not get
 it, the same command goes on. Sign-ins that did not come from here stay as they are. Agents that run use the new
-one from their next message on. Nothing is ended by this: `replace` and `revoke` do that.
+one a few seconds later, without a restart. Nothing is ended by this: `replace` and `revoke` do that.
 
 A token that was used by somebody else may have made more access for them. Look at the security log and
 the keys of the account too.
@@ -133,7 +133,9 @@ do not hold up the end of the old one.
 It can be stopped anywhere. The same command goes on from there, without another sign-in. When a machine
 cannot be reached, or the new one does not work there, the old one stays valid and the command says which
 machines still need it. One that is used up does not take the place of the old one either. An agent that works
-meanwhile uses the new one from its next message on, so the question names those.
+meanwhile goes on with the new one, so the question names those. Claude Code (tested with 2.1.358) reads it
+again while it runs, also within an answer, but needs up to two seconds for that. What it asks for in that time
+still uses the old one, and fails if that is ended by then. Send the message again in that case.
 
 ## Forgetting one
 

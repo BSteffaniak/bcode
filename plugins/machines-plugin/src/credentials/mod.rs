@@ -1560,7 +1560,7 @@ async fn hand_out(
     }
     let given = at_once(AT_ONCE, gifts).await;
     if reached {
-        say("Agents that run there use it from their next message on.");
+        say("Agents that run there use it a few seconds later, without a restart.");
     }
     let missing = given.iter().filter(|got| !**got).count();
     if missing == 0 {
@@ -1573,7 +1573,8 @@ async fn hand_out(
     ))
 }
 
-/// Give it to one machine. Returns whether that has it or will get it by itself, and what to say.
+/// Give it to one machine. Returns whether nothing is left to do for that, because it has it, will
+/// get it by itself or has another one by now, and what to say.
 async fn hand_to(
     kind: &Kind<'_>,
     olds: &BTreeSet<String>,
@@ -1594,7 +1595,8 @@ async fn hand_to(
             let given = swap(provider, machine, kind.slot, olds, Some(new)).await;
             provider.leave(&machine.id);
             match given {
-                Ok(_) => (true, "has it".to_owned()),
+                Ok(true) => (true, "has it".to_owned()),
+                Ok(false) => (true, "has another sign-in now, left alone".to_owned()),
                 Err(why) => (false, format!("did not get it: {why}")),
             }
         }

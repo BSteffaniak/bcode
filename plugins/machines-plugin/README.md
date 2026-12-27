@@ -398,7 +398,7 @@ go away and asks once, and `open` sends none of the configuration until then.
 
 New sessions there use what was sent. For that, Bcode on the machine is restarted when it has nothing
 to do. While sessions there are not finished, it is left alone and you are told which: their agents use a new
-sign-in from their next message on, and new sessions have the new settings, except for environment variables.
+sign-in within a few seconds, and new sessions have the new settings, except for environment variables.
 If the set of plugins changed, they only start when the others are finished, without anything else to do. For
 changed environment variables, repeat `sync` then.
 
