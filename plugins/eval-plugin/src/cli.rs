@@ -221,7 +221,7 @@ enum EvalCommand {
         #[arg(long)]
         json: bool,
         /// Exit with 10 when regressions are detected and with 13 when a comparison was not
-        /// possible, such as without a baseline.
+        /// possible, such as for a variant without a baseline.
         #[arg(long)]
         fail_on_regression: bool,
     },

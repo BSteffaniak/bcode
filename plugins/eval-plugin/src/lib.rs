@@ -6,7 +6,7 @@
 
 mod cli;
 
-/// Return the plugin-owned CLI grammar and invocation adapter for either packaging mode.
+/// Return the plugin-owned CLI grammar and invocation adapter.
 #[must_use]
 pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
     cli::registration()
