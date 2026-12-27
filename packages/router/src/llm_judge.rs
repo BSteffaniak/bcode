@@ -49,6 +49,9 @@ pub struct JudgeQuestion<'a> {
 }
 
 /// A usable answer of the judge.
+///
+/// Only the model is checked. The service tier and the reasoning effort may be
+/// ones that do not exist or that the model does not support.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JudgeAnswer {
     /// A candidate of the shortlist.
