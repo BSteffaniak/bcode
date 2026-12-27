@@ -821,7 +821,7 @@ fn execute_command_variant(
         },
     )?;
     let start = Instant::now();
-    let mut process = shell_command(&command);
+    let mut process = shell_command(&command, rep_dir);
     process
         .current_dir(workspace)
         .envs(&variant.env)
@@ -924,6 +924,14 @@ impl EnvVarGuard {
         let previous = std::env::var_os(key);
         unsafe {
             std::env::set_var(key, value);
+        }
+        Self { key, previous }
+    }
+
+    fn remove(key: &'static str) -> Self {
+        let previous = std::env::var_os(key);
+        unsafe {
+            std::env::remove_var(key);
         }
         Self { key, previous }
     }
@@ -1031,6 +1039,9 @@ fn prepare_agent_daemon_isolation(
             bcode_ipc::daemon_namespace(),
         ),
     ];
+    // The daemon starts the agent's commands, which inherit its environment.
+    guards.extend(GIT_REPOSITORY_VARIABLES.map(EnvVarGuard::remove));
+    guards.push(EnvVarGuard::set_path(GIT_CEILING, variant_dir));
     if let Some(config_toml) = &variant.config_toml {
         // The overlay reaches the spawned daemon through its environment only, so it never
         // touches declarative configuration files. Any overlay already present in the process
@@ -2499,7 +2510,7 @@ fn run_judge(
             required,
         } => {
             let command = command.replace("{{suite_dir}}", &suite_dir.display().to_string());
-            let mut child = shell_command(&command);
+            let mut child = shell_command(&command, rep_dir);
             child
                 .current_dir(workspace)
                 .env("BCODE_EVAL_WORKSPACE", workspace);
@@ -4286,6 +4297,11 @@ fn prepare_workspace(
         EvalIsolation::TempCopy => {
             if let Some(fixture) = &case.fixture {
                 copy_dir_all(&suite_dir.join(fixture), &workspace)?;
+                // A linked worktree or a submodule has a file here that leads to its repository.
+                let link = workspace.join(".git");
+                if link.is_file() {
+                    fs::remove_file(link)?;
+                }
                 initialize_workspace_git(&workspace, rep_dir);
             }
         }
@@ -4313,21 +4329,42 @@ fn copy_dir_all(source: &Path, destination: &Path) -> Result<(), EvalError> {
     Ok(())
 }
 
+/// The variables with which Git tells the commands it starts, such as hooks, which repository to
+/// use. With one of them a command would act on that repository instead of its workspace.
+const GIT_REPOSITORY_VARIABLES: [&str; 9] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
+
+/// The directory above which Git does not look for a repository.
+///
+/// The output directory usually lies in the caller's checkout, so Git would find that from a
+/// workspace without a repository. Git always looks in the directory where it starts, so the
+/// directory of the variant is the ceiling, not that of the repetition, where a command can start
+/// too. It has no effect on a fixture used in place, which lies elsewhere.
+const GIT_CEILING: &str = "GIT_CEILING_DIRECTORIES";
+
+/// A command that does not inherit the caller's Git repository.
+fn command_without_repository(program: &str) -> Command {
+    let mut command = Command::new(program);
+    for variable in GIT_REPOSITORY_VARIABLES {
+        command.env_remove(variable);
+    }
+    command
+}
+
 /// A git command that acts on `workspace` whatever repository the environment names, as it does
 /// below a git hook.
 fn workspace_git(workspace: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = command_without_repository("git");
     command.current_dir(workspace);
-    for variable in [
-        "GIT_COMMON_DIR",
-        "GIT_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_PREFIX",
-        "GIT_WORK_TREE",
-    ] {
-        command.env_remove(variable);
-    }
     command
 }
 
@@ -4404,7 +4441,7 @@ fn git_diff(workspace: &Path, rep_dir: &Path) -> Result<String, EvalError> {
     command.args(["diff", "--no-ext-diff", "--", "."]);
     if isolated {
         // A damaged repository in the workspace must not lead git to one around it.
-        command.env("GIT_CEILING_DIRECTORIES", rep_dir);
+        command.env(GIT_CEILING, rep_dir);
     }
     if budget.is_some() {
         let (code, expired, stdout, _) =
@@ -4533,9 +4570,13 @@ fn rendered_prompt(case: &EvalCase, variant: &EvalVariant) -> String {
     prompt
 }
 
-fn shell_command(command: &str) -> Command {
-    let mut shell = Command::new("sh");
-    shell.arg("-c").arg(command);
+/// A shell command of a suite. It finds no repository of the caller, unless the suite names one.
+fn shell_command(command: &str, rep_dir: &Path) -> Command {
+    let mut shell = command_without_repository("sh");
+    shell
+        .arg("-c")
+        .arg(command)
+        .env(GIT_CEILING, variant_artifact_dir(rep_dir));
     shell
 }
 

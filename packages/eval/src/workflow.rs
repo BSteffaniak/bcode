@@ -287,7 +287,7 @@ fn grade(
             let command = command
                 .replace("{{suite_dir}}", &suite_dir.display().to_string())
                 .replace("{{workspace}}", &workspace.display().to_string());
-            let mut process = shell_command(&command);
+            let mut process = shell_command(&command, rep_dir);
             process
                 .current_dir(workspace)
                 .env("BCODE_EVAL_WORKSPACE", workspace)

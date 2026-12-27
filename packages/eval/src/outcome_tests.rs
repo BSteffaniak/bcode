@@ -698,6 +698,108 @@ fn a_run_stores_only_changes_inside_its_workspace() {
 }
 
 #[test]
+fn commands_do_not_find_a_repository_around_the_output_directory() {
+    let fixture = Fixture::new();
+    make_dirty_repository(&fixture);
+    // Neither in the workspace nor in the directory of the repetition above it.
+    let check = "! git rev-parse --git-dir && cd .. && ! git rev-parse --git-dir";
+    let judge = format!(
+        "[[cases.judges]]\ntype = \"command\"\ncommand = {}\ntimeout_ms = 20000\nexpected_exit_code = 0\n",
+        toml_string(check)
+    );
+    let run = |id: &str, isolation: &str, suite: &str| {
+        let manifest = format!("{HEADER}{suite}").replace("temp_copy", isolation);
+        let run = fixture.run_manifest(id, &manifest);
+        assert_eq!(only(&run).effective_outcome(), Passed, "{id}: {run:?}");
+    };
+    run("around", "empty_temp", &command_suite(check, &judge));
+    // The repository that holds a fixture used in place is the right one.
+    fixture.write("case/file.txt", "old\n");
+    let suite = command_suite("git rev-parse --git-dir", "")
+        .replace("id = \"c\"\n", "id = \"c\"\nfixture = \"case\"\n");
+    run("place", "in_place", &suite);
+}
+
+#[test]
+fn a_copy_of_a_linked_worktree_is_a_repository_of_its_own() {
+    let fixture = Fixture::new();
+    let git = |args: &[&str]| {
+        let output = workspace_git(fixture.root.path())
+            .args(["-c", "user.name=a", "-c", "user.email=a@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    fixture.write("file.txt", "old\n");
+    git(&["init", "--quiet"]);
+    git(&["add", "file.txt"]);
+    git(&["commit", "--quiet", "--message", "first"]);
+    git(&["worktree", "add", "--quiet", "-b", "linked", "case"]);
+    let before = git(&["rev-parse", "linked"]);
+    let commit = "echo new > file.txt && git -c user.name=b -c user.email=b@example.invalid commit -qam theirs";
+    let suite =
+        command_suite(commit, "").replace("id = \"c\"\n", "id = \"c\"\nfixture = \"case\"\n");
+    let run = fixture.run("linked", &suite);
+    assert_eq!(only(&run).effective_outcome(), Passed, "{run:?}");
+    assert_eq!(git(&["rev-parse", "linked"]), before);
+    assert!(fixture.root.path().join("case/.git").is_file());
+}
+
+/// Runs itself again in a process with the variables that a git hook has.
+#[test]
+fn commands_do_not_see_the_repository_of_the_caller() {
+    const NAME: &str = "outcome_tests::commands_do_not_see_the_repository_of_the_caller";
+    if std::env::var_os("GIT_DIR").is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env("GIT_DIR", "/nonexistent/repository")
+            .env("GIT_INDEX_FILE", "/nonexistent/index")
+            .env("GIT_WORK_TREE", "/nonexistent")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.write("case/file.txt", "old\n");
+    // Git finds the repository of the workspace, and changes to it reach the diff.
+    let check = "test -z \"$GIT_DIR$GIT_INDEX_FILE$GIT_WORK_TREE\" && git rev-parse --git-dir";
+    let judge = format!(
+        "[[cases.judges]]\ntype = \"command\"\ncommand = {}\ntimeout_ms = 20000\nexpected_exit_code = 0\n",
+        toml_string(check)
+    );
+    let suite = command_suite(&format!("{check} && echo new > file.txt"), &judge)
+        .replace("id = \"c\"\n", "id = \"c\"\nfixture = \"case\"\n");
+    let run = fixture.run("hook", &suite);
+    assert_eq!(only(&run).effective_outcome(), Passed, "{run:?}");
+    assert!(stored_diff(&fixture, "hook").contains("-old\n+new\n"));
+
+    // A suite can still name a repository itself.
+    let own = command_suite("test \"$GIT_DIR\" = mine", "")
+        .replace("[[cases]]", "[variants.env]\nGIT_DIR = \"mine\"\n[[cases]]");
+    assert_eq!(only(&fixture.run("own", &own)).effective_outcome(), Passed);
+
+    let isolation = prepare_agent_daemon_isolation(
+        &load_suite(fixture.root.path().join("suite.toml"))
+            .unwrap()
+            .variants[0],
+        &fixture.root.path().join("agent/repetitions/0001"),
+    )
+    .unwrap();
+    assert!(std::env::var_os("GIT_DIR").is_none());
+    assert_eq!(
+        std::env::var_os(GIT_CEILING),
+        Some(fixture.root.path().join("agent").into_os_string())
+    );
+    drop(isolation);
+    assert!(std::env::var_os("GIT_DIR").is_some());
+}
+
+#[test]
 fn a_run_id_is_refused_while_its_results_exist() {
     let fixture = Fixture::new();
     let directory = fixture.simple_run("again", "test ! -e left.txt && touch left.txt");

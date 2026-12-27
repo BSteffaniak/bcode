@@ -95,6 +95,11 @@ Command templates receive concrete environment variables:
 * `BCODE_EVAL_PROMPT`
 * `BCODE_EVAL_ARTIFACT_DIR`
 
+The commands of executors and judges, and the isolated daemon of an agent, do not inherit the
+variables that name the caller's Git repository, such as `GIT_DIR` in a hook. A suite can set them in
+`env` for command variants. `GIT_CEILING_DIRECTORIES` keeps Git from finding a repository around the
+output directory. A shared daemon keeps its own environment, so none of this holds for its commands.
+
 This keeps the eval package leaf-only while still allowing full product behavior to be evaluated through normal public interfaces.
 
 `BCODE_EVAL_RUN_ID` is the id of the run and its output directory, not of the suite.
