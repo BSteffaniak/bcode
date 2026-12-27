@@ -6145,7 +6145,7 @@ impl BcodeClient {
 
     /// Probe models with a caller-retained cancellation identity.
     ///
-    /// `check_id` is 1 to 128 ASCII letters, digits, `-` or `_`. The other arguments are
+    /// `check_id` is 1 to 128 ASCII letters, digits, `-`, `_` or `.`. The other arguments are
     /// limited as for [`Self::check_models`].
     ///
     /// # Errors
