@@ -1,4 +1,4 @@
-//! Queue-observation invalidation shared by every renderer host.
+//! Queue and background-job observation invalidation shared by every renderer host.
 
 /// Whether a canonical lifecycle event invalidates the independently loaded queue observation.
 #[must_use]
@@ -42,6 +42,19 @@ pub fn submission_needing_record(
         },
         _ => None,
     }
+}
+
+/// Whether a canonical lifecycle event may have started or ended a background job, which is
+/// listed independently.
+#[must_use]
+pub const fn background_jobs_need_refresh(kind: &bcode_session_models::SessionEventKind) -> bool {
+    use bcode_session_models::SessionEventKind as Event;
+    matches!(
+        kind,
+        Event::ToolInvocationResultRecorded { .. }
+            | Event::SubmissionAccepted { .. }
+            | Event::ModelTurnFinished { .. }
+    )
 }
 
 #[cfg(test)]

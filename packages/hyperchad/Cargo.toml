@@ -46,6 +46,7 @@ url = { workspace = true }
 [dev-dependencies]
 bcode_agent_runtime = { workspace = true }
 bcode_config = { workspace = true }
+bcode_daemon_lifecycle = { workspace = true }
 bcode_fake_provider_plugin = { workspace = true, features = [
     "script-controls",
 ] }

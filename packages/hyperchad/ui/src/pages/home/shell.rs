@@ -20,6 +20,7 @@ use super::components::{
 use super::composer::composer;
 pub use super::composer::composer_identity;
 use super::interactions::interaction_request;
+use super::jobs::background_jobs_section;
 use super::navigation::session_navigation;
 use super::permissions::permission_request;
 use super::regions::{
@@ -146,6 +147,8 @@ pub fn home_content(
         navigation(snapshot, sessions, context),
         container! {
             (Moved::new(overview_region(snapshot, context)))
+            (Moved::new(background_jobs_region(snapshot, context)))
+            (Moved::new(PageRegion::StopJobQuestion.wrap(session_id, Vec::new())))
             (Moved::new(transcript_live_region(snapshot, context)))
             (Moved::new(request_region(RequestKind::Interactions, snapshot, context)))
             (Moved::new(request_region(RequestKind::Permissions, snapshot, context)))
@@ -169,6 +172,7 @@ pub fn live_regions(
     regions.extend(status_regions(snapshot));
     regions.extend(navigation(snapshot, sessions, context));
     regions.extend(overview_region(snapshot, context));
+    regions.extend(background_jobs_region(snapshot, context));
     regions.extend(transcript_live_region(snapshot, context));
     regions
 }
@@ -354,6 +358,16 @@ fn overview_region(
         (queue_recovery_panel(snapshot, context))
     };
     PageRegion::Overview.wrap(snapshot.session_id, panels)
+}
+
+fn background_jobs_region(
+    snapshot: &SessionViewSnapshot,
+    context: &impl PresentationContext,
+) -> Containers {
+    PageRegion::BackgroundJobs.wrap(
+        snapshot.session_id,
+        background_jobs_section(snapshot, context),
+    )
 }
 
 /// Render the region of the pending requests of one kind.

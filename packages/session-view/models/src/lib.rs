@@ -2095,6 +2095,10 @@ pub struct SessionRuntimeViewState {
     /// Queue observation failed; retained state is not currently authoritative.
     #[serde(default)]
     pub submission_queue_unavailable: bool,
+    /// The session's running and recently ended background jobs, once read. How far running
+    /// jobs have come may be older than the rest.
+    #[serde(default)]
+    pub background_jobs: Option<bcode_session_models::BackgroundJobList>,
     /// Selected provider plugin, when known.
     pub provider_plugin_id: Option<String>,
     /// User-facing requested model selection, when known.
@@ -2464,6 +2468,11 @@ pub enum SessionViewActionOutcome {
     WorkingDirectoryChanged { session: Box<SessionSummary> },
     /// Runtime-work cancellation request result.
     RuntimeWorkCancellationRequested { cancelled: bool },
+    /// The user asked to stop a background job.
+    BackgroundJobStopped {
+        /// The job afterwards, and whether the request ended it.
+        result: Box<bcode_session_models::BackgroundJobStop>,
+    },
     /// Context compaction request result.
     ContextCompacted { message: String },
 }
@@ -2654,6 +2663,20 @@ pub enum SessionViewAction {
         session_id: SessionId,
         /// Runtime work id.
         work_id: WorkId,
+    },
+    /// Stop a background job for the user.
+    StopBackgroundJob {
+        /// Session that owns the job.
+        session_id: SessionId,
+        /// The job.
+        job: bcode_session_models::BackgroundJobRef,
+    },
+    /// Let the session's turn end while a background job runs on.
+    LeaveBackgroundJobRunning {
+        /// Session that owns the job.
+        session_id: SessionId,
+        /// The job.
+        job: bcode_session_models::BackgroundJobRef,
     },
     /// Request context compaction for a session.
     CompactContext {

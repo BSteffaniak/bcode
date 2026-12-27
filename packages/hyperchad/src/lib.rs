@@ -317,6 +317,18 @@ struct CancelTurnForm {
 }
 
 #[derive(Debug, Deserialize)]
+struct StopBackgroundJobForm {
+    session_id: String,
+    plugin_id: String,
+    job_id: String,
+    #[serde(default)]
+    confirmed: bool,
+    /// Whether to close the question instead.
+    #[serde(default)]
+    dismiss: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct UpdateDraftForm {
     text: String,
 }
@@ -732,6 +744,7 @@ async fn session_view_from_attached_history(
     view.set_reasoning_presentation_policy(reasoning_presentation_policy);
     hydrate_session_model_status(client, attached.session.id, &mut view).await?;
     bcode_session_view::hydrate_submission_queue(client, attached.session.id, &mut view).await?;
+    refresh_background_jobs(client, attached.session.id, &mut view).await;
     hydrate_pending_permissions(client, attached.session.id, &mut view).await?;
     hydrate_pending_interactions(
         client,
@@ -741,6 +754,19 @@ async fn session_view_from_attached_history(
     )
     .await?;
     Ok(snapshot_from_view(&view, &attached))
+}
+
+/// Read the session's background jobs into `view`. Optional: without an answer the page keeps
+/// what it showed.
+async fn refresh_background_jobs(
+    client: &BcodeClient,
+    session_id: SessionId,
+    view: &mut SessionView,
+) {
+    if let Err(error) = bcode_session_view::hydrate_background_jobs(client, session_id, view).await
+    {
+        tracing::debug!(%session_id, %error, "background jobs could not be listed");
+    }
 }
 
 async fn hydrate_session_model_status(
@@ -2024,6 +2050,7 @@ pub fn router_from_state(state: HyperChadAppState) -> Router {
     let session_state = state.clone();
     let submit_state = state.clone();
     let cancel_state = state.clone();
+    let stop_job_state = state.clone();
     let draft_state = state.clone();
     let permission_state = state.clone();
     let permission_batch_state = state.clone();
@@ -2077,6 +2104,10 @@ pub fn router_from_state(state: HyperChadAppState) -> Router {
         .with_route("/actions/cancel-turn", move |request| {
             let state = cancel_state.clone();
             async move { state.handle_cancel_turn(request).await }
+        })
+        .with_route("/actions/stop-background-job", move |request| {
+            let state = stop_job_state.clone();
+            async move { state.handle_stop_background_job(request).await }
         })
         .with_route(
             RoutePath::LiteralPrefix("/actions/update-draft/".to_string()),
@@ -2650,6 +2681,71 @@ impl HyperChadAppState {
         }
     }
 
+    /// Ask before stopping a job; stop it once the form says that the user confirmed.
+    async fn handle_stop_background_job(&self, request: RouteRequest) -> Content {
+        if !self.authorizes(&request) {
+            return Self::unauthorized_action();
+        }
+        let Ok(form) = request.parse_form::<StopBackgroundJobForm>() else {
+            return Self::unreadable_form();
+        };
+        let Some(session_id) = parse_session_id(&form.session_id) else {
+            return Self::failed_action("invalid session id");
+        };
+        let no_question = || PageRegion::StopJobQuestion.wrap(Some(session_id), Vec::new());
+        if form.dismiss {
+            return View::builder().with_fragments(no_question()).build().into();
+        }
+        let job = bcode_session_models::BackgroundJobRef {
+            plugin_id: form.plugin_id,
+            job_id: form.job_id,
+        };
+        if !form.confirmed {
+            return self.ask_to_stop_background_job(session_id, &job).await;
+        }
+        let action = SessionViewAction::StopBackgroundJob { session_id, job };
+        let outcome = match execute_session_view_action(&self.client, action).await {
+            Ok(bcode_session_view_models::SessionViewActionOutcome::BackgroundJobStopped {
+                result,
+            }) => background_job_stop_status(&result),
+            Ok(_) => Ok("background job stopped"),
+            Err(error) => Err(client_error_message(&error)),
+        };
+        match outcome {
+            Ok(status) => self.completed_action(session_id, status, no_question()),
+            Err(message) => self.failed_session_action(Some(session_id), &message),
+        }
+    }
+
+    /// Show the question whether to stop `job`, if it still runs.
+    async fn ask_to_stop_background_job(
+        &self,
+        session_id: SessionId,
+        job: &bcode_session_models::BackgroundJobRef,
+    ) -> Content {
+        let list = match self.client.list_background_jobs(session_id).await {
+            Ok(list) => list,
+            Err(error) => {
+                return self.failed_session_action(Some(session_id), &client_error_message(&error));
+            }
+        };
+        let Some(listed) = list
+            .jobs
+            .iter()
+            .find(|listed| listed.job == *job && listed.can_stop())
+        else {
+            return self
+                .failed_session_action(Some(session_id), "the background job no longer runs");
+        };
+        let mut regions = bcode_hyperchad_ui::pages::home::stop_background_job_question(
+            session_id,
+            listed,
+            &self.presentation_context(true),
+        );
+        regions.extend(bcode_hyperchad_ui::pages::home::action_notice(None));
+        View::builder().with_fragments(regions).build().into()
+    }
+
     async fn handle_queue_recovery(
         &self,
         request: RouteRequest,
@@ -3129,6 +3225,22 @@ impl HyperChadAppState {
     }
 }
 
+/// What a request to stop a background job came to, or why it still needs attention.
+fn background_job_stop_status(
+    result: &bcode_session_models::BackgroundJobStop,
+) -> Result<&'static str, String> {
+    if result.job.can_stop() {
+        Err(format!(
+            "the background job cannot be stopped completely: {}",
+            result.job.state_text()
+        ))
+    } else if result.stopped {
+        Ok("background job stopped")
+    } else {
+        Ok("the background job had already ended")
+    }
+}
+
 /// Explain why an input to an interaction failed.
 fn interaction_error_message(error: &ClientError) -> String {
     match error {
@@ -3380,7 +3492,11 @@ async fn apply_watched_event_hydrated(
         _ => None,
     };
     let refresh_queue = matches!(&event, SessionWatchEvent::Durable(event) if bcode_session_view::submission_queue_needs_refresh(&event.kind));
+    let refresh_jobs = matches!(&event, SessionWatchEvent::Durable(event) if bcode_session_view::background_jobs_need_refresh(&event.kind));
     let resync = apply_watched_event(view, session_id, event);
+    if refresh_jobs {
+        refresh_background_jobs(client, session_id, view).await;
+    }
     if refresh_queue {
         bcode_session_view::hydrate_submission_queue(client, session_id, view).await?;
     }
@@ -5441,6 +5557,177 @@ mod tests {
         assert!(rendered.contains("Session unavailable"));
         assert!(!rendered.contains("IPC transport"));
         assert!(!rendered.contains("missing.sock"));
+    }
+
+    fn running_background_job() -> bcode_session_models::BackgroundJob {
+        bcode_session_models::BackgroundJob {
+            job: bcode_session_models::BackgroundJobRef {
+                plugin_id: "bcode.shell".to_owned(),
+                job_id: "job-1".to_owned(),
+            },
+            command: "make everything".to_owned(),
+            state: bcode_session_models::BackgroundJobState::Running,
+            holds_turn: false,
+            started_at_ms: 1,
+            runtime_ms: Some(1),
+            exit_code: None,
+            signal: None,
+            stop_cause: None,
+            remaining_processes: 0,
+            error: None,
+            output_bytes: 0,
+            output_truncated: false,
+        }
+    }
+
+    #[test]
+    fn a_stop_that_leaves_processes_is_a_failure() {
+        let mut result = bcode_session_models::BackgroundJobStop {
+            job: running_background_job(),
+            stopped: true,
+        };
+        result.job.state = bcode_session_models::BackgroundJobState::Exited;
+        result.job.stop_cause = Some(bcode_session_models::BackgroundJobStopCause::User);
+        assert_eq!(
+            background_job_stop_status(&result),
+            Ok("background job stopped")
+        );
+        result.stopped = false;
+        result.job.remaining_processes = 2;
+        let reason = background_job_stop_status(&result).expect_err("processes are left");
+        assert!(reason.contains("2 processes still run"), "{reason}");
+    }
+
+    /// Answer every connection like a daemon with `job`; a stop is counted in `stops`.
+    #[cfg(unix)]
+    async fn serve_background_job(
+        listener: bcode_ipc::LocalIpcListener,
+        job: bcode_session_models::BackgroundJob,
+        stops: Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use bcode_ipc::{Request, Response, ResponsePayload};
+        loop {
+            let mut stream = listener.accept().await.expect("connection");
+            let (job, stops) = (job.clone(), Arc::clone(&stops));
+            tokio::spawn(async move {
+                while let Ok(envelope) = bcode_ipc::recv_envelope(&mut stream).await {
+                    let answer = match bcode_ipc::decode_request(&envelope.payload) {
+                        Ok(Request::Hello { .. }) => Response::Ok(ResponsePayload::Hello {
+                            protocol_version: bcode_ipc::ProtocolVersion(
+                                bcode_ipc::CURRENT_PROTOCOL_VERSION,
+                            ),
+                            client_id: bcode_session_models::ClientId::new(),
+                            daemon: bcode_ipc::DaemonStatus {
+                                namespace: bcode_ipc::daemon_namespace(),
+                                protocol_version: u32::from(bcode_ipc::CURRENT_PROTOCOL_VERSION),
+                                artifact_id: Some(bcode_ipc::ArtifactId::current()),
+                                executable_digest: Some(
+                                    bcode_daemon_lifecycle::current_executable_identity()
+                                        .expect("own executable")
+                                        .1,
+                                ),
+                                build_fingerprint: bcode_ipc::BUILD_FINGERPRINT.into(),
+                                storage_writer_epoch: Some(
+                                    bcode_ipc::CURRENT_SESSION_STORAGE_WRITER_EPOCH,
+                                ),
+                                session_event_schema_version: Some(
+                                    bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+                                ),
+                                state_location_id: Some(bcode_ipc::state_location_id()),
+                                ..Default::default()
+                            },
+                        }),
+                        Ok(Request::ListBackgroundJobs { .. }) => {
+                            Response::Ok(ResponsePayload::BackgroundJobList {
+                                list: bcode_session_models::BackgroundJobList {
+                                    jobs: vec![job.clone()],
+                                    ..Default::default()
+                                },
+                            })
+                        }
+                        Ok(Request::StopBackgroundJob { job: stopped, .. })
+                            if stopped == job.job =>
+                        {
+                            stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let mut job = job.clone();
+                            job.state = bcode_session_models::BackgroundJobState::Exited;
+                            job.stop_cause =
+                                Some(bcode_session_models::BackgroundJobStopCause::User);
+                            Response::Ok(ResponsePayload::BackgroundJobStopped {
+                                result: bcode_session_models::BackgroundJobStop {
+                                    job,
+                                    stopped: true,
+                                },
+                            })
+                        }
+                        _ => Response::Err(bcode_ipc::ErrorResponse {
+                            code: "not_served".to_owned(),
+                            message: "not served here".to_owned(),
+                        }),
+                    };
+                    let envelope = bcode_ipc::response_envelope(envelope.request_id, &answer)
+                        .expect("response");
+                    if bcode_ipc::send_envelope(&mut stream, &envelope)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_a_background_job_needs_the_token_and_a_confirmation() {
+        let directory = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()
+            .expect("socket directory");
+        let endpoint = bcode_ipc::IpcEndpoint::unix_socket(directory.path().join("daemon.sock"));
+        let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).expect("listener");
+        let job = running_background_job();
+        let stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let daemon = tokio::spawn(serve_background_job(listener, job, Arc::clone(&stops)));
+        let router = router_from_state(HyperChadAppState::new(
+            BcodeClient::new(endpoint),
+            "stop-token",
+        ));
+        let session_id = SessionId::new();
+        let post = async |query: &str, confirmed: &str| {
+            let mut request = RouteRequest::from_path(
+                &format!("/actions/stop-background-job{query}"),
+                hyperchad::router::RequestInfo::default(),
+            );
+            request.headers.insert(
+                "content-type".to_owned(),
+                "application/x-www-form-urlencoded".to_owned(),
+            );
+            let form =
+                format!("session_id={session_id}&plugin_id=bcode.shell&job_id=job-1{confirmed}");
+            request.body = Some(Arc::new(form.into_bytes().into()));
+            let content = router
+                .navigate(request)
+                .await
+                .expect("stop route")
+                .expect("stop content");
+            format!("{content:?}")
+        };
+        let stopped = || stops.load(std::sync::atomic::Ordering::SeqCst);
+
+        for query in ["", "?token=wrong"] {
+            let page = post(query, "&confirmed=true").await;
+            assert!(page.contains("missing or invalid"), "{page}");
+            assert_eq!(stopped(), 0, "{query:?}");
+        }
+        let page = post("?token=stop-token", "").await;
+        assert!(page.contains("Stop this background job?"), "{page}");
+        assert!(page.contains("make everything"), "{page}");
+        assert_eq!(stopped(), 0, "the question alone stops nothing");
+        post("?token=stop-token", "&confirmed=true").await;
+        assert_eq!(stopped(), 1);
+        daemon.abort();
     }
 
     #[cfg(feature = "renderer-html-actix")]

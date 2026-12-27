@@ -1149,3 +1149,191 @@ async fn a_correction_after_an_unnoticed_submit_says_that_the_question_is_closed
     assert!(question.resolution().await?.contains("dark teal"));
     Ok(())
 }
+
+/// The background jobs that the daemon lists, as far as the application can tell.
+type Jobs = Arc<Mutex<Vec<bcode_session_models::BackgroundJob>>>;
+
+/// Relay every connection to the daemon, and answer in its place what is asked about `jobs`.
+async fn relay_jobs(root: PathBuf, jobs: Jobs) -> TestResult<()> {
+    let listener = tokio::net::UnixListener::bind(root.join("ipc/relay.sock"))?;
+    loop {
+        let (client, _) = listener.accept().await?;
+        let jobs = Arc::clone(&jobs);
+        let daemon = root.join("ipc/test.sock");
+        tokio::spawn(async move {
+            let Ok(daemon) = tokio::net::UnixStream::connect(daemon).await else {
+                return;
+            };
+            let (mut asked, answers) = client.into_split();
+            let (mut answered, mut requests) = daemon.into_split();
+            // Whole messages, so that answers of the relay and of the daemon do not mix.
+            let answers = Arc::new(tokio::sync::Mutex::new(answers));
+            let own_answers = Arc::clone(&answers);
+            let relayed = async move {
+                while let Ok(envelope) = bcode_ipc::recv_envelope(&mut answered).await {
+                    let sent =
+                        bcode_ipc::send_envelope(&mut *answers.lock().await, &envelope).await;
+                    if sent.is_err() {
+                        return;
+                    }
+                }
+            };
+            let asking = async move {
+                while let Ok(envelope) = bcode_ipc::recv_envelope(&mut asked).await {
+                    let sent = if let Some(answer) = answer_about(&jobs, &envelope) {
+                        bcode_ipc::send_envelope(&mut *own_answers.lock().await, &answer).await
+                    } else {
+                        bcode_ipc::send_envelope(&mut requests, &envelope).await
+                    };
+                    if sent.is_err() {
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                () = relayed => {}
+                () = asking => {}
+            }
+        });
+    }
+}
+
+/// The answer to a request about `jobs`, or nothing for any other message.
+fn answer_about(jobs: &Jobs, envelope: &bcode_ipc::Envelope) -> Option<bcode_ipc::Envelope> {
+    use bcode_ipc::{Request, ResponsePayload};
+    use bcode_session_models::{BackgroundJobList, BackgroundJobStop, BackgroundJobStopCause};
+
+    if envelope.kind != bcode_ipc::EnvelopeKind::Request {
+        return None;
+    }
+    let mut jobs = jobs.lock().expect("jobs");
+    let payload = match bcode_ipc::decode_request(&envelope.payload).ok()? {
+        Request::ListBackgroundJobs { .. } => ResponsePayload::BackgroundJobList {
+            list: BackgroundJobList {
+                jobs: jobs.clone(),
+                ..BackgroundJobList::default()
+            },
+        },
+        Request::StopBackgroundJob { job, .. } => {
+            let job = jobs.iter_mut().find(|listed| listed.job == job)?;
+            end(job);
+            job.stop_cause = Some(BackgroundJobStopCause::User);
+            ResponsePayload::BackgroundJobStopped {
+                result: BackgroundJobStop {
+                    job: job.clone(),
+                    stopped: true,
+                },
+            }
+        }
+        _ => return None,
+    };
+    drop(jobs);
+    bcode_ipc::response_envelope(envelope.request_id, &bcode_ipc::Response::Ok(payload)).ok()
+}
+
+fn running_job(id: &str) -> bcode_session_models::BackgroundJob {
+    bcode_session_models::BackgroundJob {
+        job: bcode_session_models::BackgroundJobRef {
+            plugin_id: "bcode.shell".to_owned(),
+            job_id: id.to_owned(),
+        },
+        command: format!("make {id}"),
+        state: bcode_session_models::BackgroundJobState::Running,
+        holds_turn: false,
+        started_at_ms: 1,
+        runtime_ms: Some(1),
+        exit_code: None,
+        signal: None,
+        stop_cause: None,
+        remaining_processes: 0,
+        error: None,
+        output_bytes: 0,
+        output_truncated: false,
+    }
+}
+
+const fn end(job: &mut bcode_session_models::BackgroundJob) {
+    job.state = bcode_session_models::BackgroundJobState::Exited;
+    job.exit_code = Some(3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_follow_the_background_jobs_and_stop_one_after_asking() -> TestResult<()> {
+    let jobs = Jobs::default();
+    let relayed = Arc::clone(&jobs);
+    let fixture = Fixture::start_through(relayed_endpoint, move |root| {
+        tokio::spawn(relay_jobs(root, relayed));
+    })
+    .await?;
+    let session_id = fixture.session("session with jobs").await?;
+    let first = Viewer::open(&fixture, session_id).await?;
+    let second = Viewer::open(&fixture, session_id).await?;
+    let (region, question) = (
+        format!("live-background-jobs-{session_id}"),
+        format!("stop-job-question-{session_id}"),
+    );
+    for id in [&region, &question] {
+        assert!(first.page.contains(&format!("id=\"{id}\"")), "{id}");
+    }
+
+    // An event of the session is the reason to look for a job that started.
+    *jobs.lock().expect("jobs") = vec![running_job("one"), running_job("two")];
+    first.send("start", "start the jobs").await?;
+    for viewer in [&first, &second] {
+        viewer.wait_for_update("make one").await?;
+    }
+    wait_until("the turn ended", || async {
+        let snapshot = fixture.state.session_snapshot(session_id).await?;
+        Ok(snapshot.runtime.active_turn_id.is_none()
+            && format!("{:?}", snapshot.transcript).contains("start the jobs"))
+    })
+    .await?;
+
+    // Stopping one asks first, in a region that updates leave alone.
+    let session = session_id.to_string();
+    let stop = |answer: &'static str| {
+        let fields = [
+            ("session_id", session.as_str()),
+            ("plugin_id", "bcode.shell"),
+            ("job_id", "one"),
+            (answer, "true"),
+        ];
+        let first = &first;
+        async move { first.post("stop-background-job", &fields).await }
+    };
+    let asked = stop("asked").await?;
+    assert!(asked.contains("Stop this background job?") && asked.contains("make one"));
+    assert!(replaced(&asked).contains(&question.as_str()));
+    let dismissed = stop("dismiss").await?;
+    assert_eq!(replaced(&dismissed), [question.as_str()]);
+    assert!(!dismissed.contains("Stop this background job?"));
+    assert!(jobs.lock().expect("jobs")[0].is_running());
+
+    for viewer in [&first, &second] {
+        viewer.forget_updates();
+    }
+    let stopped = stop("confirmed").await?;
+    assert!(stopped.contains("background job stopped"), "{stopped}");
+    assert!(replaced(&stopped).contains(&question.as_str()));
+    assert!(!stopped.contains("Stop this background job?"));
+    for answer in [&asked, &dismissed, &stopped] {
+        assert!(!answer.contains(COMPOSER));
+    }
+    for viewer in [&first, &second] {
+        viewer.wait_for_update("stopped by user").await?;
+    }
+
+    // The other job ends, and nothing tells the session.
+    assert!(!second.updates().contains("exited 3"));
+    end(&mut jobs.lock().expect("jobs")[1]);
+    for viewer in [&first, &second] {
+        viewer.wait_for_update("exited 3").await?;
+        let updates = viewer.updates();
+        assert!(updates.contains(&region));
+        assert!(!updates.contains(&question) && !updates.contains(COMPOSER));
+    }
+    // A page whose event stream is broken learns it when it asks.
+    let caught_up = second.ask().await?;
+    assert!(caught_up.contains("exited 3") && replaced(&caught_up).contains(&region.as_str()));
+    Ok(())
+}

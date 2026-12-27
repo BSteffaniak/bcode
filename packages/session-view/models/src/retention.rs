@@ -174,6 +174,7 @@ pub fn inspect_runtime(
         provider_progress,
         submission_queue,
         submission_queue_unavailable: _,
+        background_jobs,
         // A fixed-size enum value: no owned content to bound.
         permission_mode: _,
     } = value;
@@ -227,6 +228,9 @@ pub fn inspect_runtime(
     if let Some(queue) = submission_queue {
         inspect_submission_queue(&mut walker, queue)?;
     }
+    if let Some(list) = background_jobs {
+        inspect_background_jobs(&mut walker, list)?;
+    }
     if let Some(progress) = provider_progress {
         let crate::ProviderProgressView {
             turn_id,
@@ -245,6 +249,50 @@ pub fn inspect_runtime(
         walker.text(detail, 4)?;
     }
     Ok(walker.usage)
+}
+
+fn inspect_background_jobs(
+    walker: &mut Walker,
+    value: &bcode_session_models::BackgroundJobList,
+) -> Result<(), ObservationRetentionExceeded> {
+    let bcode_session_models::BackgroundJobList {
+        jobs,
+        more: _,
+        unavailable_plugins,
+    } = value;
+    for job in jobs {
+        let bcode_session_models::BackgroundJob {
+            job: bcode_session_models::BackgroundJobRef { plugin_id, job_id },
+            command,
+            state: _,
+            holds_turn: _,
+            started_at_ms: _,
+            runtime_ms: _,
+            exit_code: _,
+            signal: _,
+            stop_cause: _,
+            remaining_processes: _,
+            error,
+            output_bytes: _,
+            output_truncated: _,
+        } = job;
+        walker.nested(
+            ObservationRetentionUsage {
+                value_nodes: 2,
+                depth: 2,
+                ..Default::default()
+            },
+            2,
+        )?;
+        for text in [plugin_id, job_id, command] {
+            walker.text(text, 5)?;
+        }
+        walker.optional_text(error.as_ref(), 5)?;
+    }
+    for plugin_id in unavailable_plugins {
+        walker.text(plugin_id, 4)?;
+    }
+    Ok(())
 }
 
 fn inspect_submission_queue(

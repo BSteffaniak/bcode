@@ -27,8 +27,8 @@ use crate::{
     LatestSnapshotUpdates, LocalInteractionControllers, RenderSubscriptionScope,
     ScopedSnapshotUpdate, apply_watched_event_hydrated, browser_update_sender, catalog_view_status,
     client_error_message, hydrate_pending_interactions, hydrate_pending_permissions,
-    hydrate_session_model_status, hyperchad_projection_window_request, snapshot_from_view,
-    view_from_attached_history,
+    hydrate_session_model_status, hyperchad_projection_window_request, refresh_background_jobs,
+    snapshot_from_view, view_from_attached_history,
 };
 
 /// How long a session stays watched after a page last asked for it.
@@ -57,6 +57,10 @@ const MAX_COLLECTED_ITEMS: usize = crate::INITIAL_HISTORY_EVENT_LIMIT;
 /// Events that wait while a page update is prepared. The daemon keeps the rest, and asks for a
 /// resync when they become too many.
 const EVENT_BACKLOG: usize = 256;
+
+/// How often a watch looks whether a listed running job ended, which can happen without a session
+/// event.
+const JOB_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 
 /// The state of a session as its pages should show it.
 #[derive(Debug, Clone)]
@@ -534,6 +538,7 @@ impl SessionWatch {
         let _ = view.set_streaming_presentation_policy(self.context.streaming_presentation_policy);
         bcode_session_view::hydrate_submission_queue(&self.context.client, session_id, &mut view)
             .await?;
+        refresh_background_jobs(&self.context.client, session_id, &mut view).await;
         self.hydrate(&mut view).await?;
         Ok(Attached {
             events,
@@ -564,6 +569,7 @@ impl SessionWatch {
         self.publish_attached(&mut attached).await?;
         let transcript_len = |attached: &Attached| attached.view.snapshot().transcript.items.len();
         let first_len = transcript_len(&attached);
+        let mut next_job_check = Instant::now() + JOB_CHECK_INTERVAL;
         loop {
             if transcript_len(&attached) > first_len + MAX_COLLECTED_ITEMS {
                 return Err(Interruption::Grown);
@@ -571,6 +577,13 @@ impl SessionWatch {
             let deadline = attached
                 .view
                 .next_streaming_presentation_deadline(std::time::Instant::now());
+            let jobs_run = attached
+                .view
+                .snapshot()
+                .runtime
+                .background_jobs
+                .as_ref()
+                .is_some_and(bcode_session_models::BackgroundJobList::any_running);
             let event = tokio::select! {
                 event = attached.events.next() => Some(event?),
                 () = async {
@@ -588,7 +601,17 @@ impl SessionWatch {
                     self.publish_attached(&mut attached).await?;
                     continue;
                 }
-                () = self.live.refresh.notified() => None,
+                () = tokio::time::sleep_until(next_job_check), if jobs_run => {
+                    next_job_check = Instant::now() + JOB_CHECK_INTERVAL;
+                    if self.jobs_changed(&mut attached.view).await {
+                        self.publish_attached(&mut attached).await?;
+                    }
+                    continue;
+                }
+                () = self.live.refresh.notified() => {
+                    self.jobs_changed(&mut attached.view).await;
+                    None
+                }
             };
             if let Some(event) = event {
                 let mut changed = self.apply(&mut attached.view, event).await?;
@@ -606,6 +629,13 @@ impl SessionWatch {
             self.hydrate(&mut attached.view).await?;
             self.publish_attached(&mut attached).await?;
         }
+    }
+
+    /// Read the background jobs again. Returns whether the page shows them differently now.
+    async fn jobs_changed(&self, view: &mut SessionView) -> bool {
+        let shown = view.snapshot().revision;
+        refresh_background_jobs(&self.context.client, self.live.session_id, view).await;
+        view.snapshot().revision != shown
     }
 
     /// Apply one event. Returns whether it concerns the page.

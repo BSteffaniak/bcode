@@ -18,6 +18,8 @@ pub enum PresentationAction {
     CancelPendingSubmission,
     /// Cancel the active turn.
     CancelTurn,
+    /// Ask about stopping a background job, or stop it once confirmed.
+    StopBackgroundJob,
     /// Persist the draft for a session.
     UpdateDraft { session_id: SessionId },
     /// Resolve one permission request.
@@ -128,6 +130,7 @@ impl PresentationContext for StaticPresentationContext {
                 "/actions/cancel-pending-submission".to_owned()
             }
             PresentationAction::CancelTurn => "/actions/cancel-turn".to_owned(),
+            PresentationAction::StopBackgroundJob => "/actions/stop-background-job".to_owned(),
             PresentationAction::UpdateDraft { session_id } => {
                 format!("/actions/update-draft/{session_id}")
             }

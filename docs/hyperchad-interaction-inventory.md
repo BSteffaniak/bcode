@@ -18,6 +18,7 @@ Canonical `hx-*` and `fx-*` declarations are both valid HyperChad APIs. Choose t
 | Update composer draft | `textarea` with `hx-post` and `hx-trigger="change"` | Parse `UpdateDraftForm` | `SessionViewAction::UpdateDraft`, then render the notice, never the composer | Control change/form/route |
 | Submit message | `form` with `hx-post`, `hx-target`, `hx-swap` | Parse `PromptForm` | `SessionViewAction::SubmitMessage`, then an empty composer; a failure leaves the composer alone | Form/route/domain action |
 | Cancel turn | `form` with `hx-post`, `hx-target`, `hx-swap` | Parse `CancelTurnForm` | `SessionViewAction::CancelTurn`, then render | Form/route/domain action |
+| Stop a background job | `form` with `hx-post`, `hx-target`, `hx-swap` | Parse `StopBackgroundJobForm`; ask first, in a region of its own | `SessionViewAction::StopBackgroundJob` once confirmed, then render | Form/route/domain action |
 | Resolve one permission | `form` with `hx-post`, `hx-target`, `hx-swap` | Parse `PermissionForm` | `SessionViewAction::ResolvePermission`, then render | Form/route/domain action |
 | Resolve permission batch | `form` with `hx-post`, `hx-target`, `hx-swap` | Parse `PermissionBatchForm` | Resolve the authoritative pending batch, then render | Form/route/domain action |
 | Interactive tool input | `form` controls with `hx-post`, `hx-target`, `hx-swap` | Parse `InteractionForm`, map to `InteractionInput` | Local plugin controller plus daemon interaction resolution, then render | Form/route/interaction action |

@@ -20,6 +20,7 @@ impl PresentationContext for GuardedTestContext {
                 "/actions/cancel-pending-submission".to_owned()
             }
             PresentationAction::CancelTurn => "/actions/cancel-turn".to_owned(),
+            PresentationAction::StopBackgroundJob => "/actions/stop-background-job".to_owned(),
             PresentationAction::UpdateDraft { session_id } => {
                 format!("/actions/update-draft/{session_id}")
             }

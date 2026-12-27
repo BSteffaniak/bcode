@@ -29,8 +29,10 @@ mod queue_refresh;
 pub mod window_ops;
 
 #[cfg(feature = "client")]
-pub use actions::{execute_session_view_action, hydrate_submission_queue};
-pub use queue_refresh::{submission_needing_record, submission_queue_needs_refresh};
+pub use actions::{execute_session_view_action, hydrate_background_jobs, hydrate_submission_queue};
+pub use queue_refresh::{
+    background_jobs_need_refresh, submission_needing_record, submission_queue_needs_refresh,
+};
 
 use bcode_session_models::{
     SessionEvent, SessionEventKind, SessionId, SessionLiveEvent, SessionLiveEventKind,
@@ -5801,6 +5803,21 @@ impl SessionView {
         {
             self.snapshot.runtime.submission_queue_unavailable = false;
             self.snapshot.runtime.submission_queue = Some(status);
+            self.bump_revision();
+        }
+    }
+
+    /// Replace the background-job list. A list that differs only in how far running jobs have
+    /// come is not a change, so a view that nobody touches is not presented again for it.
+    pub fn set_background_jobs(&mut self, list: bcode_session_models::BackgroundJobList) {
+        if self
+            .snapshot
+            .runtime
+            .background_jobs
+            .as_ref()
+            .is_none_or(|shown| !shown.same_states(&list))
+        {
+            self.snapshot.runtime.background_jobs = Some(list);
             self.bump_revision();
         }
     }

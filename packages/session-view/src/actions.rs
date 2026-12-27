@@ -20,6 +20,19 @@ pub async fn hydrate_submission_queue(
     Ok(())
 }
 
+/// Read the session's bounded background-job list into the shared runtime projection.
+///
+/// # Errors
+/// Returns the transport or read error; the view then keeps the list it had.
+pub async fn hydrate_background_jobs(
+    client: &BcodeClient,
+    session_id: SessionId,
+    view: &mut crate::SessionView,
+) -> Result<(), ClientError> {
+    view.set_background_jobs(client.list_background_jobs(session_id).await?);
+    Ok(())
+}
+
 /// Execute one renderer-neutral session action through the daemon client.
 ///
 /// # Errors
@@ -209,6 +222,15 @@ pub async fn execute_session_view_action(
             session_id,
             work_id,
         } => execute_cancel_runtime_work(client, session_id, work_id).await,
+        SessionViewAction::StopBackgroundJob { session_id, job } => {
+            Ok(SessionViewActionOutcome::BackgroundJobStopped {
+                result: Box::new(client.stop_background_job(session_id, job).await?),
+            })
+        }
+        SessionViewAction::LeaveBackgroundJobRunning { session_id, job } => {
+            client.leave_background_job_running(session_id, job).await?;
+            Ok(SessionViewActionOutcome::None)
+        }
         SessionViewAction::CompactContext { session_id } => {
             execute_compact_context(client, session_id).await
         }

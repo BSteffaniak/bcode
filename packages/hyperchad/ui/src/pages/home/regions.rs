@@ -32,6 +32,10 @@ pub enum PageRegion {
     Notices,
     /// Title, active work and queue state.
     Overview,
+    /// Background jobs of the session.
+    BackgroundJobs,
+    /// The question whether to stop a background job.
+    StopJobQuestion,
     /// The newest part of the transcript, which follows the session.
     TranscriptTail,
     /// An older part of the transcript, which only this page shows.
@@ -58,6 +62,8 @@ impl PageRegion {
             Self::Lifecycle => "live-lifecycle",
             Self::Notices => "live-notices",
             Self::Overview => "live-overview",
+            Self::BackgroundJobs => "live-background-jobs",
+            Self::StopJobQuestion => "stop-job-question",
             Self::TranscriptTail => "live-transcript",
             Self::TranscriptWindow => "history-window",
             Self::Interactions => "live-interactions",
