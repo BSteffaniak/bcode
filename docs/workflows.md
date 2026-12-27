@@ -497,7 +497,6 @@ Schemas are enforced at runtime:
 [policy]
 pool = "reviews"        # named concurrency pool configured on the engine
 priority = 5            # higher runs are scheduled first
-permissions = "review"  # permission profile, inherited by child runs
 retry = 2               # default retry policy for steps without one
 
 [policy.limits]
@@ -508,6 +507,12 @@ max_wall_time_ms = 3600000  # the run is aborted past this
 ```
 
 All limits are optional; nothing is capped unless you set it.
+
+A policy cannot restrict what the steps may do. `permissions = "<profile>"` is reserved for that and
+nothing enforces it yet, so a definition or submission with it is refused
+(`permission_profile_unsupported`) instead of running without the restriction. The rules of each
+step's agent apply: give the steps an agent with
+[the rules they need](permissions.md#config-shape).
 
 Pools are configured on the engine, each with the most tasks it may run at once, and each
 daemon's engine enforces its own pools over the runs it drives. Each run is driven by one daemon

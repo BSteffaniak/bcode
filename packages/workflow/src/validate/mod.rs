@@ -188,6 +188,9 @@ impl<'a> Validator<'a> {
                     .on_field("policy.pool"),
             );
         }
+        if let Some(profile) = &workflow.policy.permissions {
+            self.push(unsupported_permissions(profile));
+        }
         self.diagnostics.extend(trigger::validate_bindings(
             workflow,
             self.triggers,
@@ -352,6 +355,20 @@ pub fn name_problem(name: &str) -> Option<String> {
         ));
     }
     None
+}
+
+/// The error for a run or definition that names a permission profile: nothing would enforce it.
+#[must_use]
+pub fn unsupported_permissions(profile: &str) -> Diagnostic {
+    Diagnostic::error(
+        "permission_profile_unsupported",
+        format!(
+            "the permission profile {profile:?} cannot be enforced, so the workflow does not run \
+             with it; remove `permissions` and restrict the agent of each step by its own \
+             permission rules"
+        ),
+    )
+    .on_field("policy.permissions")
 }
 
 /// Check a definition, with the built-in trigger kinds.

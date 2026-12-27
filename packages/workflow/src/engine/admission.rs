@@ -198,6 +198,12 @@ fn build(
         &submission.params,
     ));
     diagnostics.extend(unavailable_steps(core, &workflow.steps));
+    let submitted = submission.policy.as_ref();
+    diagnostics.extend(
+        submitted
+            .and_then(|policy| policy.permissions.as_deref())
+            .map(validate::unsupported_permissions),
+    );
     if !diagnostics.is_empty() {
         return Err(EngineError::Validation(diagnostics));
     }
@@ -279,6 +285,24 @@ fn limit_failure(message: String) -> PhaseError {
     PhaseError::Task(TaskError::terminal("limit_exceeded", message))
 }
 
+/// Refuse a called workflow that names a permission profile, which nothing would enforce.
+fn refuse_permission_profile(
+    workflow: &Workflow,
+    definition: &DefinitionRef,
+) -> Result<(), PhaseError> {
+    workflow
+        .policy
+        .permissions
+        .as_ref()
+        .map_or(Ok(()), |profile| {
+            let problem = validate::unsupported_permissions(profile).message;
+            Err(PhaseError::Task(TaskError::terminal(
+                "permission_profile_unsupported",
+                format!("the called workflow {definition} cannot run: {problem}"),
+            )))
+        })
+}
+
 /// Admit a child run for a `call` task, idempotently per calling task.
 pub async fn admit_child(
     core: &Core,
@@ -320,6 +344,7 @@ pub async fn admit_child(
                 format!("definition {definition} is not pinned"),
             ))
         })?;
+    refuse_permission_profile(&workflow, &definition)?;
     let invalid = validate::check_run_values(&workflow, &input, &params);
     if !invalid.is_empty() {
         return Err(PhaseError::Task(

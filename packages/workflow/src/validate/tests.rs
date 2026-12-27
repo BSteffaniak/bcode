@@ -273,6 +273,14 @@ fn agent_tool_deny_lists_are_refused_not_ignored() {
 }
 
 #[test]
+fn a_permission_profile_is_refused_not_ignored() {
+    let mut workflow = Workflow::new("review", vec![plugin("a")]);
+    assert_eq!(codes(&workflow), [""; 0]);
+    workflow.policy.permissions = Some("review".into());
+    assert_eq!(codes(&workflow), ["permission_profile_unsupported"]);
+}
+
+#[test]
 fn a_wait_prompt_is_a_checked_expression() {
     let wait = |key: &str, prompt: &str| {
         Step::new(
