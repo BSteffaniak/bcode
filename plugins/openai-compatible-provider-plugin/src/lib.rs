@@ -3987,37 +3987,25 @@ fn record_auth_candidate_quota_error(
     error: &ProviderError,
 ) -> Option<u64> {
     let profile = candidate.profile.as_deref()?;
-    let retry_at_unix = quota_error_retry_at_unix(error);
-    if let Some(retry_at_unix) = retry_at_unix {
-        auth_pool_state::mark_profile_quota_limited_until(
-            request.provider_context.auth_pool.as_deref(),
-            Some(profile),
-            quota_error_reason(error),
-            &error.message,
-            retry_at_unix,
-            error.retry.as_ref().and_then(|hint| hint.source.as_deref()),
-        );
-    } else {
-        auth_pool_state::mark_profile_quota_limited(
-            request.provider_context.auth_pool.as_deref(),
-            Some(profile),
-            quota_error_reason(error),
-            &error.message,
-            quota_error_cooldown(error),
-        );
+    let (retry_at_unix, ignored_setting) =
+        quota_error_retry_at_unix(error, &request.provider_context.auth_pool_routing);
+    if let Some(message) = ignored_setting {
+        turn.push(ProviderTurnEvent::Warning { message });
     }
-    let profile_retry_at = retry_at_unix.or_else(|| {
-        auth_pool_state::profile_cooldown_until(
-            request.provider_context.auth_pool.as_deref(),
-            Some(profile),
-        )
-    });
+    auth_pool_state::mark_profile_quota_limited_until(
+        request.provider_context.auth_pool.as_deref(),
+        Some(profile),
+        quota_error_reason(error),
+        &error.message,
+        retry_at_unix,
+        error.retry.as_ref().and_then(|hint| hint.source.as_deref()),
+    );
     turn.push(ProviderTurnEvent::Warning {
         message: format!(
             "OpenAI subscription auth profile '{profile}' appears quota-limited; trying the next configured subscription."
         ),
     });
-    profile_retry_at
+    Some(retry_at_unix)
 }
 
 fn warn_if_probing_cooldown_candidate(
@@ -4277,12 +4265,22 @@ async fn wait_for_retry_or_cancel(turn: &TurnState, wait_seconds: u64) -> bool {
     cancelled
 }
 
-fn quota_error_retry_at_unix(error: &ProviderError) -> Option<u64> {
-    error
-        .retry
-        .as_ref()
-        .and_then(|hint| hint.retry_at_unix)
-        .or_else(|| Some(unix_timestamp().saturating_add(quota_error_cooldown(error).as_secs())))
+/// When an account refused with `error` may be used again, and a warning when a cooldown setting
+/// had to be ignored. The provider's own reset time comes before the pool's cooldowns.
+fn quota_error_retry_at_unix(
+    error: &ProviderError,
+    routing: &bcode_model::ProviderAuthPoolRouting,
+) -> (u64, Option<String>) {
+    let hint = error.retry.as_ref();
+    if let Some(retry_at_unix) = hint.and_then(|hint| hint.retry_at_unix) {
+        return (retry_at_unix, None);
+    }
+    let now = unix_timestamp();
+    if let Some(retry_after_ms) = hint.and_then(|hint| hint.retry_after_ms) {
+        return (now.saturating_add(retry_after_ms.div_ceil(1_000)), None);
+    }
+    let (cooldown, ignored_setting) = quota_error_cooldown(error, routing);
+    (now.saturating_add(cooldown.as_secs()), ignored_setting)
 }
 
 fn can_failover_auth_error(error: &ProviderError, turn: &TurnState) -> bool {
@@ -4319,7 +4317,10 @@ fn quota_error_reason(error: &ProviderError) -> &'static str {
     let message = error.message.to_ascii_lowercase();
     if message.contains("week") || message.contains("weekly") {
         "weekly_quota"
-    } else if message.contains("rate limit") || message.contains("too many requests") {
+    } else if error.code.to_ascii_lowercase().contains("rate_limit")
+        || message.contains("rate limit")
+        || message.contains("too many requests")
+    {
         "rate_limit"
     } else {
         "quota"
@@ -4329,11 +4330,54 @@ fn quota_error_reason(error: &ProviderError) -> &'static str {
 const WEEKLY_QUOTA_COOLDOWN_SECONDS: u64 = 604_800;
 const RATE_LIMIT_COOLDOWN_SECONDS: u64 = 18_000;
 
-fn quota_error_cooldown(error: &ProviderError) -> Duration {
-    if quota_error_reason(error) == "weekly_quota" {
-        Duration::from_secs(WEEKLY_QUOTA_COOLDOWN_SECONDS)
-    } else {
-        Duration::from_secs(RATE_LIMIT_COOLDOWN_SECONDS)
+/// Longest cooldown a pool can set: about the longest period after which a quota is renewed.
+const MAX_COOLDOWN_SECONDS: u64 = 30 * 86_400;
+
+/// The pool's cooldown for the kind of `error`, or the built-in one when it sets none or one that
+/// is not a duration. A warning names a setting that does not apply as it is.
+fn quota_error_cooldown(
+    error: &ProviderError,
+    routing: &bcode_model::ProviderAuthPoolRouting,
+) -> (Duration, Option<String>) {
+    let quota = routing.quota.as_deref().cloned().unwrap_or_default();
+    let (setting, configured, default_seconds) = match quota_error_reason(error) {
+        "weekly_quota" => (
+            "weekly_cooldown",
+            quota.weekly_cooldown,
+            WEEKLY_QUOTA_COOLDOWN_SECONDS,
+        ),
+        "rate_limit" => (
+            "rate_limit_cooldown",
+            quota.rate_limit_cooldown,
+            RATE_LIMIT_COOLDOWN_SECONDS,
+        ),
+        _ => (
+            "unknown_cooldown",
+            quota.unknown_cooldown,
+            RATE_LIMIT_COOLDOWN_SECONDS,
+        ),
+    };
+    let default = Duration::from_secs(default_seconds);
+    match configured
+        .as_deref()
+        .map(|value| (value, parse_duration(value)))
+    {
+        None => (default, None),
+        Some((value, Some(cooldown))) if cooldown.as_secs() > MAX_COOLDOWN_SECONDS => (
+            Duration::from_secs(MAX_COOLDOWN_SECONDS),
+            Some(format!(
+                "The auth pool's quota setting {setting} = {value:?} is longer than the maximum; using {} instead.",
+                format_duration(MAX_COOLDOWN_SECONDS)
+            )),
+        ),
+        Some((_, Some(cooldown))) => (cooldown, None),
+        Some((value, None)) => (
+            default,
+            Some(format!(
+                "The auth pool's quota setting {setting} = {value:?} is not a duration such as \"30m\" or \"5h\"; using {} instead.",
+                format_duration(default_seconds)
+            )),
+        ),
     }
 }
 
@@ -14691,6 +14735,77 @@ mod tests {
             "maximum context length exceeded",
         );
         assert!(!is_subscription_quota_error(&context));
+    }
+
+    #[test]
+    fn pool_cooldowns_apply_per_kind_and_only_without_a_provider_reset_time() {
+        let pool = |quota| bcode_model::ProviderAuthPoolRouting {
+            quota: Some(Box::new(quota)),
+            ..Default::default()
+        };
+        let routing = pool(bcode_model::ProviderAuthPoolQuota {
+            unknown_cooldown: Some("10m".to_owned()),
+            rate_limit_cooldown: Some("20m".to_owned()),
+            weekly_cooldown: Some("2d".to_owned()),
+        });
+        let refused =
+            |message: &str| provider_error("refused", ProviderErrorCategory::RateLimit, message);
+        let wait = |error: &ProviderError, routing: &bcode_model::ProviderAuthPoolRouting| {
+            let before = unix_timestamp();
+            let (retry_at, warning) = quota_error_retry_at_unix(error, routing);
+            // The clock may move on by a second or two between the two readings.
+            (retry_at.saturating_sub(before) / 10 * 10, warning)
+        };
+        let defaults = bcode_model::ProviderAuthPoolRouting::default();
+        for (message, configured, default) in [
+            ("quota exceeded", 600, 18_000),
+            ("rate limit reached", 1_200, 18_000),
+            ("weekly quota exceeded", 172_800, 604_800),
+        ] {
+            assert_eq!(wait(&refused(message), &routing), (configured, None));
+            assert_eq!(wait(&refused(message), &defaults), (default, None));
+        }
+
+        let mut error = refused("weekly quota exceeded");
+        error.retry = Some(Box::new(bcode_model::ProviderRetryHint {
+            retry_after_ms: Some(90_000),
+            ..Default::default()
+        }));
+        assert_eq!(wait(&error, &routing), (90, None));
+        error.retry = Some(Box::new(bcode_model::ProviderRetryHint {
+            retry_at_unix: Some(4_000_000_000),
+            ..Default::default()
+        }));
+        assert_eq!(
+            quota_error_retry_at_unix(&error, &routing),
+            (4_000_000_000, None)
+        );
+
+        let invalid = pool(bcode_model::ProviderAuthPoolQuota {
+            weekly_cooldown: Some("soon".to_owned()),
+            ..Default::default()
+        });
+        let (seconds, warning) = wait(&refused("weekly quota exceeded"), &invalid);
+        assert_eq!(seconds, 604_800);
+        let warning = warning.expect("an unusable setting is named");
+        assert!(
+            warning.contains("weekly_cooldown") && warning.contains("soon"),
+            "{warning}"
+        );
+
+        for (value, seconds, warns) in [
+            ("1800", 1_800, false),
+            ("30d", 2_592_000, false),
+            ("31d", 2_592_000, true),
+            ("99999999999999999d", 2_592_000, true),
+        ] {
+            let set = pool(bcode_model::ProviderAuthPoolQuota {
+                weekly_cooldown: Some(value.to_owned()),
+                ..Default::default()
+            });
+            let (applied, warning) = wait(&refused("weekly quota exceeded"), &set);
+            assert_eq!((applied, warning.is_some()), (seconds, warns), "{value}");
+        }
     }
 
     #[test]

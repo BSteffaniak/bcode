@@ -236,6 +236,26 @@ reprime_after = "7d"
 
 `include_primary = false` primes only secondary subscriptions. `reprime_after` treats old priming successes as stale after the configured duration (`s`, `m`, `h`, or `d`).
 
+## Cooldowns
+
+When a provider refuses an account and names the time of its reset, the account rests until then.
+Only when it names none do the cooldowns of the pool apply:
+
+```toml
+[auth.pools.openai.quota]
+rate_limit_cooldown = "30m" # rate limits; default 5h
+weekly_cooldown = "2d"      # weekly quotas; default 7d
+unknown_cooldown = "1h"     # any other quota failure; default 5h
+```
+
+A value is a text: a whole number with the unit `s`, `m`, `h` or `d`, or one without a unit for
+seconds, as in `"1800"`. A number without the quotes is an error in the file, as for other texts. Any
+other text is ignored with a warning in the session, and so is what exceeds the maximum of 30 days.
+
+All projects share the accounts and their cooldowns, so `quota` is ignored in the `bcode.toml` and
+`.bcode/bcode.toml` of a repository. Set it in your own configuration. A change applies to failures from then on, not to cooldowns
+that already run; `bcode auth pool reset-cooldown` ends those.
+
 ## Provider-native reuse safety
 
 Bcode scopes provider-native conversation reuse state by auth profile. The host selects the subscription before planning reuse, so native provider response IDs and encrypted reasoning state are reused only with the same auth profile. If OpenAI quota handling falls back to a different subscription after the request was built, the plugin suppresses provider-native reuse state for that fallback request.

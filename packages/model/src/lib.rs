@@ -101,7 +101,7 @@ pub use bpdl::model_provider::{
     ModelVisibilitySource, NativeWebSearchRequest, NativeWebSearchResponse, NativeWebSearchResult,
     PromptCacheHints, PromptCacheMode, PromptCachePoint, PromptCacheSupport,
     ProviderAttemptOutcome, ProviderAttemptTiming, ProviderAuthCandidate, ProviderAuthContext,
-    ProviderAuthCredential, ProviderAuthDiagnostic, ProviderAuthPoolRouting,
+    ProviderAuthCredential, ProviderAuthDiagnostic, ProviderAuthPoolQuota, ProviderAuthPoolRouting,
     ProviderAuthStorageRef, ProviderCapabilities, ProviderCapabilitiesRequest, ProviderCapability,
     ProviderContextFormat, ProviderError, ProviderErrorCategory, ProviderErrorSource,
     ProviderFailureCapability, ProviderFailureContext, ProviderFailureSourceKind, ProviderMetadata,

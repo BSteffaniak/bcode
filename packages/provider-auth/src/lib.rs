@@ -1947,6 +1947,12 @@ pub fn selected_auth_pool_routing(
         return bcode_model::ProviderAuthPoolRouting::default();
     };
     let required_windows = pool.priming.required_windows.clone();
+    // Naming every field makes the compiler report a quota setting that is not passed on.
+    let bcode_config::AuthPoolQuotaConfig {
+        unknown_cooldown,
+        rate_limit_cooldown,
+        weekly_cooldown,
+    } = pool.quota.clone();
     bcode_model::ProviderAuthPoolRouting {
         strategy: Some(match pool.strategy {
             bcode_config::AuthPoolStrategy::Failover => "failover".to_string(),
@@ -1958,6 +1964,11 @@ pub fn selected_auth_pool_routing(
         priming_provider_windows: pool.priming.provider_windows,
         priming_fallback_reprime_after: pool.priming.fallback_reprime_after.clone(),
         priming_required_windows: required_windows,
+        quota: Some(Box::new(bcode_model::ProviderAuthPoolQuota {
+            unknown_cooldown,
+            rate_limit_cooldown,
+            weekly_cooldown,
+        })),
     }
 }
 
@@ -3742,6 +3753,29 @@ profiles = ["account"]
 
         assert!(routing.priming_enabled);
         assert!(routing.priming_required_windows.is_empty());
+    }
+
+    #[test]
+    fn quota_cooldowns_of_the_pool_reach_the_provider() {
+        let mut config = bcode_config::BcodeConfig::default();
+        config.auth.pools.insert(
+            "work".to_owned(),
+            bcode_config::AuthPoolConfig {
+                quota: bcode_config::AuthPoolQuotaConfig {
+                    unknown_cooldown: Some("10m".to_owned()),
+                    rate_limit_cooldown: Some("20m".to_owned()),
+                    weekly_cooldown: Some("2d".to_owned()),
+                },
+                ..bcode_config::AuthPoolConfig::default()
+            },
+        );
+
+        let routing = selected_auth_pool_routing(&config, Some("work"));
+
+        let quota = routing.quota.expect("the pool's cooldowns");
+        assert_eq!(quota.unknown_cooldown.as_deref(), Some("10m"));
+        assert_eq!(quota.rate_limit_cooldown.as_deref(), Some("20m"));
+        assert_eq!(quota.weekly_cooldown.as_deref(), Some("2d"));
     }
 
     #[test]

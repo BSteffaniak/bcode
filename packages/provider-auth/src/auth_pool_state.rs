@@ -110,24 +110,6 @@ pub fn is_profile_available(pool: Option<&str>, profile: Option<&str>) -> bool {
     })
 }
 
-/// Mark a profile as quota-limited for a duration.
-pub fn mark_profile_quota_limited(
-    pool: Option<&str>,
-    profile: Option<&str>,
-    reason: &str,
-    message: &str,
-    cooldown: Duration,
-) {
-    mark_profile_quota_limited_until(
-        pool,
-        profile,
-        reason,
-        message,
-        now_unix().saturating_add(cooldown.as_secs()),
-        None,
-    );
-}
-
 /// Mark a profile as quota-limited until an absolute Unix timestamp.
 pub fn mark_profile_quota_limited_until(
     pool: Option<&str>,
@@ -147,19 +129,6 @@ pub fn mark_profile_quota_limited_until(
         entry.last_error = Some(message.to_string());
         entry.reset_source = reset_source.map(ToString::to_string);
     });
-}
-
-/// Return the current cooldown deadline for a profile, when active.
-#[must_use]
-pub fn profile_cooldown_until(pool: Option<&str>, profile: Option<&str>) -> Option<u64> {
-    let key = state_key(pool, profile)?;
-    with_state(|state| {
-        state
-            .entries
-            .get(&key)
-            .map(|entry| entry.cooldown_until_unix)
-            .filter(|until| *until > now_unix())
-    })
 }
 
 /// Clear local quota-limited state for a profile.
