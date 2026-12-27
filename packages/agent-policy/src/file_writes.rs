@@ -36,7 +36,7 @@ pub enum Writes {
     Yes,
 }
 
-/// Whether the tool map of an agent enables tools, but none that changes files. The shell
+/// Whether an agent has a tool map, but it enables no tool that changes files. The shell
 /// equivalents of those are then denied too. An agent without a tool map says nothing about it.
 pub fn denied(tools: &BTreeMap<String, bool>) -> bool {
     !tools.is_empty()

@@ -1004,8 +1004,8 @@ fn preview_command_matches(
     matches
 }
 
-/// A preview locator index on the wire. Analysis limits keep subjects, layers and rules far
-/// below `u32::MAX`; an index beyond it saturates rather than wrapping.
+/// A preview locator index on the wire. Analysis limits keep subjects far below `u32::MAX`; an
+/// index beyond it saturates rather than wrapping.
 fn preview_index(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
 }

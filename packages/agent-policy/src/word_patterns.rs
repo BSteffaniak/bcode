@@ -442,7 +442,7 @@ pub fn compile(rules: &BTreeMap<String, Action>) -> Result<WordRules, String> {
     Ok(compiled)
 }
 
-/// Rules retain configuration order for diagnostic locators; the index only
+/// Rules are sorted by pattern for diagnostic locators; the index only
 /// selects candidates and never changes precedence or dynamic-executable denies.
 #[derive(Debug, Default)]
 pub struct WordRules {

@@ -14,7 +14,7 @@ pub struct CompiledCommandLayer {
 }
 
 impl CompiledCommandLayer {
-    /// Merge indexed and wildcard candidates in configuration order. Legacy
+    /// Merge indexed and wildcard candidates, sorted by pattern. Legacy
     /// globs remain text globs: only a completely literal first word is indexed.
     pub fn legacy_candidates(&self, command: &str) -> impl Iterator<Item = (usize, &Rule)> {
         let mut indexed = command
