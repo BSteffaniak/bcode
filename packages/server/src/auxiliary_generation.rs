@@ -640,6 +640,12 @@ async fn stream(
     .await;
     // Preserve executor ownership while cancellation drains the remote invocation.
     let settlement = invocation.cancel_and_settle(Duration::from_secs(2)).await;
+    // What the provider had reported when the call was cancelled was used all the same.
+    while let Some(payload) = invocation.take_unread_event() {
+        if let Ok(ProviderTurnEvent::Usage { usage }) = bcode_model::decode_turn_event(&payload) {
+            collected.usage = Some(usage);
+        }
+    }
     drop(invocation);
     let cleanup = match settlement {
         bcode_plugin::PluginInvocationSettlement::Settled(response) => {

@@ -474,31 +474,41 @@ async fn a_slow_or_cancelled_generation_ends_and_its_use_still_counts() {
         (false, FailureKind::TimedOut),
         (true, FailureKind::Cancelled),
     ] {
-        let control = PluginStructuredGenerationControl::default();
-        let generation = fixture.client.generate_structured_output(
-            PluginStructuredGenerationRequest {
-                timeout_ms: if cancel { 60_000 } else { 1_500 },
-                ..request(Some("slow"))
-            },
-            control.clone(),
-        );
-        let stop = async {
-            while cancel && REQUESTS.lock().unwrap().is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut timeout_ms = if cancel { 60_000 } else { 1_500 };
+        let control = loop {
+            let control = PluginStructuredGenerationControl::default();
+            let generation = fixture.client.generate_structured_output(
+                PluginStructuredGenerationRequest {
+                    timeout_ms,
+                    ..request(Some("slow"))
+                },
+                control.clone(),
+            );
+            let stop = async {
+                while cancel && REQUESTS.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if cancel {
+                    control.cancel();
+                }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(90), async {
+                tokio::join!(generation, stop)
+            })
+            .await
+            .expect("the generation ends");
+            let Err(ClientError::StructuredGeneration(failure)) = result else {
+                panic!("unexpected {result:?}");
+            };
+            assert_eq!(failure.kind, kind);
+            // On a busy machine the time may run out before the model is asked, and nothing was
+            // used then.
+            if cancel || !REQUESTS.lock().unwrap().is_empty() {
+                break control;
             }
-            if cancel {
-                control.cancel();
-            }
+            timeout_ms *= 3;
+            assert!(timeout_ms < 60_000, "the model was never asked");
         };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
-            tokio::join!(generation, stop)
-        })
-        .await
-        .expect("the generation ends");
-        let Err(ClientError::StructuredGeneration(failure)) = result else {
-            panic!("unexpected {result:?}");
-        };
-        assert_eq!(failure.kind, kind);
         // The daemon hears of it from the closed connection, and settles the provider call.
         let session_id = control.session_id().unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {

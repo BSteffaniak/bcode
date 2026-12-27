@@ -3138,6 +3138,13 @@ impl StreamingServiceInvocation {
         }
     }
 
+    /// An event that arrived before the cancellation and that nobody read. Also after
+    /// [`Self::cancel_and_settle`], which discards what is only for presentation; a caller that
+    /// has to account for the call looks here for what the plugin had already reported.
+    pub fn take_unread_event(&mut self) -> Option<Vec<u8>> {
+        self.events.try_recv().ok()
+    }
+
     /// Settle a cancelled tool-service invocation using the shared bounded grace period.
     ///
     /// Returns the plugin's tool response when available. Unavailable or invalid responses
@@ -9744,6 +9751,9 @@ library = "libexample_plugin.dylib"
         );
         assert!(events_tx.send(b"late".to_vec()).is_err());
         assert!(invocation.next_event().await.is_err());
+        let unread = invocation.take_unread_event();
+        assert_eq!(unread.as_deref(), Some(&b"presentation"[..]));
+        assert_eq!(invocation.take_unread_event(), None);
         assert!(matches!(
             invocation.cancel_and_settle(Duration::ZERO).await,
             super::PluginInvocationSettlement::Unknown
