@@ -312,6 +312,7 @@ pub async fn restore(
     Ok(wait_for_provider_retry(
         state,
         session_id,
+        (turn_id, "waiting to ask the model again"),
         Duration::from_millis(
             checkpoint
                 .resume_at_ms
