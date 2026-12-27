@@ -501,7 +501,7 @@ mod tests {
                 .execute(db.database())
                 .await
                 .expect("checkpoint");
-            db.database().close().await.expect("close");
+            db.close().await.expect("close");
         };
         checkpoint(0).await;
         daemon.1.open.clear();

@@ -1377,9 +1377,6 @@ fn import_status(
     working_directory: &Path,
     text: Option<&str>,
 ) -> SessionCatalogStatus {
-    if let Some(status) = import_planning_status(inner, working_directory) {
-        return status;
-    }
     let sources = || {
         inner
             .sources
@@ -1391,15 +1388,6 @@ fn import_status(
                 _ => None,
             })
     };
-    if sources().next().is_none() {
-        return SessionCatalogStatus::Loaded;
-    }
-    match aggregate_status(&sources().map(SourceCache::status).collect::<Vec<_>>()) {
-        SessionCatalogStatus::Loaded => {}
-        // The page itself did not fail.
-        SessionCatalogStatus::Failed(message) => return SessionCatalogStatus::Degraded(message),
-        incomplete => return incomplete,
-    }
     // Discovery was for this directory; not every source names it again.
     let everywhere = bcode_session_models::SessionDiscoveryScope::AllWorkingDirectories;
     let imported = std::cell::LazyCell::new(|| {
@@ -1418,12 +1406,22 @@ fn import_status(
                     .contains(&(import.source_id.clone(), import.external_session_id.clone()))
         })
     });
+    // Sessions known to be missing say more than discovery that still runs or failed.
     if importable {
-        SessionCatalogStatus::Degraded(
+        return SessionCatalogStatus::Degraded(
             "sessions that can be imported require the compatibility listing API".into(),
-        )
-    } else {
-        SessionCatalogStatus::Loaded
+        );
+    }
+    if let Some(status) = import_planning_status(inner, working_directory) {
+        return status;
+    }
+    if sources().next().is_none() {
+        return SessionCatalogStatus::Loaded;
+    }
+    match aggregate_status(&sources().map(SourceCache::status).collect::<Vec<_>>()) {
+        // The page itself did not fail.
+        SessionCatalogStatus::Failed(message) => SessionCatalogStatus::Degraded(message),
+        status => status,
     }
 }
 
@@ -2701,6 +2699,49 @@ mod tests {
             .insert(directory.clone(), std::time::Instant::now());
         drop(inner);
         assert!(matches!(status().await, SessionCatalogStatus::Degraded(_)));
+    }
+
+    #[tokio::test]
+    async fn imports_known_to_be_missing_are_reported_while_discovery_runs() {
+        use bcode_session_models::{SessionCatalogStatus, SessionDiscoveryScope};
+        let catalog = SessionCatalog::default();
+        let root = tempfile::tempdir().unwrap();
+        let directory = super::normalize_path(root.path());
+        let scope = SessionDiscoveryScope::WorkingDirectory(directory.clone());
+        let status = |text| catalog.page_status(&[], &scope, text, None);
+        discovered(&catalog, &directory, Ok(vec![importable()])).await;
+
+        // The sources are being listed again.
+        let mut inner = catalog.inner.lock().await;
+        inner.import_plans.insert(directory.clone(), None);
+        drop(inner);
+        assert!(matches!(
+            status(None).await,
+            SessionCatalogStatus::Degraded(_)
+        ));
+        // None that is known matches this text.
+        assert_eq!(
+            status(Some("no such session")).await,
+            SessionCatalogStatus::Loading
+        );
+
+        // The source itself is being read again.
+        let mut inner = catalog.inner.lock().await;
+        inner.import_plans.clear();
+        for source in inner.sources.values_mut() {
+            source.state = super::SourceCacheState::Loading {
+                sessions: vec![importable()],
+            };
+        }
+        drop(inner);
+        assert!(matches!(
+            status(None).await,
+            SessionCatalogStatus::Degraded(_)
+        ));
+        assert_eq!(
+            status(Some("no such session")).await,
+            SessionCatalogStatus::Loading
+        );
     }
 
     #[tokio::test]
