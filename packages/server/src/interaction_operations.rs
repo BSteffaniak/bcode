@@ -1,5 +1,6 @@
 //! Transport-neutral application operations for permissions and pending tool exchanges.
 
+use crate::restart_answers::Decision;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -386,7 +387,7 @@ mod scoped_permission_tests {
     }
 
     #[tokio::test]
-    async fn remember_choices_store_the_proposed_rules_before_approving() {
+    async fn remember_choices_store_the_proposed_rules_of_the_answer_that_counts() {
         use bcode_session_models::{
             PermissionRememberOption, PermissionRememberScope, PermissionRuleProposal,
         };
@@ -403,19 +404,23 @@ mod scoped_permission_tests {
             }],
         }];
         register_checkpoint(&state, &web).await;
-        let stored = std::sync::Mutex::new(Vec::new());
-        let store = |agent: &str, rule: &PermissionRuleProposal| {
-            stored
+        let stored = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&stored);
+        let store: StoreRule = Arc::new(move |agent: &str, rule: &PermissionRuleProposal| {
+            recorder
                 .lock()
                 .unwrap()
                 .push((agent.to_owned(), rule.pattern.clone()));
-        };
+        });
         for refused in [
             (true, false, Some(PermissionRememberScope::ExactUrls)),
             (false, false, Some(PermissionRememberScope::Hosts)),
             (true, true, Some(PermissionRememberScope::Hosts)),
         ] {
-            assert!(!resolve_permission_remembering_with(&state, "web", refused, &store).await);
+            assert!(
+                !resolve_permission_remembering_with(&state, "web", refused, Arc::clone(&store))
+                    .await
+            );
         }
         assert!(
             stored.lock().unwrap().is_empty(),
@@ -427,7 +432,7 @@ mod scoped_permission_tests {
                 &state,
                 "web",
                 (true, false, Some(PermissionRememberScope::Hosts)),
-                &store,
+                store,
             )
             .await
         );
@@ -436,6 +441,44 @@ mod scoped_permission_tests {
             [("plan".to_owned(), "https://cdn.example/*".to_owned())]
         );
         assert_eq!(*web.decision.lock().await, Some(true));
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_does_not_count_stores_no_rule() {
+        use bcode_session_models::{
+            PermissionRememberOption, PermissionRememberScope, PermissionRuleProposal,
+        };
+        let (state, _, _, _) = fixture().await;
+        // Its session is gone, so no decision about it can be recorded.
+        let mut web = checkpoint(SessionId::new(), "web", 0, 1);
+        web.summary.batch = None;
+        web.summary.remember_options = vec![PermissionRememberOption {
+            scope: PermissionRememberScope::Hosts,
+            rules: vec![PermissionRuleProposal {
+                category: "web".into(),
+                pattern: "https://cdn.example/*".into(),
+                action: "allow".into(),
+            }],
+        }];
+        state
+            .pending_permissions
+            .lock()
+            .await
+            .insert("web".into(), web);
+        let stored = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let recorder = Arc::clone(&stored);
+        assert!(
+            !resolve_permission_remembering_with(
+                &state,
+                "web",
+                (true, false, Some(PermissionRememberScope::Hosts)),
+                Arc::new(move |_: &str, _: &PermissionRuleProposal| {
+                    recorder.store(true, std::sync::atomic::Ordering::SeqCst);
+                }),
+            )
+            .await
+        );
+        assert!(!stored.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -1513,6 +1556,7 @@ pub async fn permission_batch_decision(state: &ServerState, batch_id: &str) -> O
 pub async fn restore_permission(
     state: &ServerState,
     checkpoint: bcode_session::InvocationRecoveryCheckpoint,
+    prepare_until: tokio::time::Instant,
 ) -> Result<(), super::ServerError> {
     let (bcode_session_models::SessionEventKind::UserMessage { admission, .. }
     | bcode_session_models::SessionEventKind::SubmissionActivated { admission, .. }) =
@@ -1533,31 +1577,49 @@ pub async fn restore_permission(
     else {
         return Ok(());
     };
+    if state
+        .pending_permissions
+        .lock()
+        .await
+        .contains_key(permission_id)
+    {
+        return Ok(());
+    }
+    let agent_id = match &admission.execution.agent_profile {
+        Some(agent_id) => agent_id.clone(),
+        None => super::session_agent_selection(state, checkpoint.session_id()).await,
+    };
+    let mut summary = bcode_session_models::PermissionSummary {
+        native_request: None,
+        permission_id: permission_id.clone(),
+        session_id: checkpoint.session_id(),
+        tool_call_id: tool_call_id.clone(),
+        tool_name: tool_name.clone(),
+        arguments_json: arguments_json.clone(),
+        batch: None,
+        agent_id,
+        interaction_route: admission.execution.interaction_route.clone(),
+        policy_source: policy_source.clone(),
+        policy_reason: Some(crate::restart_answers::permission_note(
+            policy_reason.as_deref(),
+        )),
+        can_remember_policy: false,
+        resources: Vec::new(),
+        remember_options: Vec::new(),
+        owner: None,
+    };
+    let skill_decision_key = crate::restart_answers::restore_remember_choices(
+        state,
+        &checkpoint,
+        &mut summary,
+        prepare_until,
+    )
+    .await;
     let pending = PendingPermission {
-        summary: bcode_session_models::PermissionSummary {
-            native_request: None,
-            permission_id: permission_id.clone(),
-            session_id: checkpoint.session_id(),
-            tool_call_id: tool_call_id.clone(),
-            tool_name: tool_name.clone(),
-            arguments_json: arguments_json.clone(),
-            batch: None,
-            agent_id: admission
-                .execution
-                .agent_profile
-                .clone()
-                .unwrap_or_else(|| "build".into()),
-            interaction_route: admission.execution.interaction_route.clone(),
-            policy_source: policy_source.clone(),
-            policy_reason: policy_reason.clone(),
-            can_remember_policy: false,
-            resources: Vec::new(),
-            remember_options: Vec::new(),
-            owner: None,
-        },
+        summary,
         decision: Arc::new(Mutex::new(None)),
         notify: Arc::new(tokio::sync::Notify::new()),
-        skill_decision_key: None,
+        skill_decision_key,
         coordinator: crate::delegated_prompts::CoordinatorView::default(),
     };
     let mut recovered = state.recovered_permissions.lock().await;
@@ -1837,7 +1899,7 @@ fn malformed_conditional(
 }
 
 async fn resolve_permissions_conditional_owned(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     request: bcode_session_models::ConditionalPermissionDecision,
 ) -> bcode_session_models::ConditionalPermissionResult {
     use bcode_session_models::{
@@ -2015,7 +2077,7 @@ async fn complete_conditional_batch(
 }
 
 async fn complete_conditional_permissions(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     request: &bcode_session_models::ConditionalPermissionDecision,
     permissions: Vec<PendingPermission>,
     decision: Option<tokio::sync::MutexGuard<'_, Option<bool>>>,
@@ -2027,7 +2089,19 @@ async fn complete_conditional_permissions(
         .into_iter()
         .next()
         .expect("validated individual");
-    if complete_pending_permission(state, permission, request.approved, request.remember).await {
+    let recovered = state
+        .recovered_permissions
+        .lock()
+        .await
+        .contains_key(&permission.summary.permission_id);
+    let resolved = if recovered {
+        let permission_id = permission.summary.permission_id.clone();
+        restore_pending_permission(state, permission).await;
+        resolve_permission(state, &permission_id, request.approved, request.remember).await
+    } else {
+        complete_pending_permission(state, permission, request.approved, request.remember).await
+    };
+    if resolved {
         Result::Resolved { resolved: 1 }
     } else {
         Result::CompletionFailed
@@ -2064,10 +2138,10 @@ fn store_rule(agent_id: &str, rule: &bcode_session_models::PermissionRuleProposa
 
 /// Resolve one pending permission, approving it with the remember choice of
 /// `remember_scope` when given: the rules the permission policy proposed for that scope are
-/// stored for the requesting agent first. A scope the request does not offer, or one given
-/// with a denial, resolves nothing.
+/// stored for the requesting agent before the turn goes on, if this answer is the one that
+/// counts. A scope the request does not offer, or one given with a denial, resolves nothing.
 pub async fn resolve_permission_remembering(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     permission_id: &str,
     approved: bool,
     remember: bool,
@@ -2077,21 +2151,67 @@ pub async fn resolve_permission_remembering(
         state,
         permission_id,
         (approved, remember, remember_scope),
-        &store_rule,
+        Arc::new(store_rule),
     )
     .await
 }
 
+/// Stores a permission rule for an agent.
+type StoreRule = Arc<dyn Fn(&str, &bcode_session_models::PermissionRuleProposal) + Send + Sync>;
+
+/// What an answer makes the daemon remember once its decision is recorded.
+#[derive(Default)]
+struct Remember {
+    /// The decision itself, for calls that need the same skill decision.
+    skill_decision: bool,
+    /// Permission rules of an agent.
+    rules: Option<(
+        String,
+        Vec<bcode_session_models::PermissionRuleProposal>,
+        StoreRule,
+    )>,
+}
+
+impl Remember {
+    const fn skill_decision(remember: bool) -> Self {
+        Self {
+            skill_decision: remember,
+            rules: None,
+        }
+    }
+
+    /// Remember the recorded decision about a request with the skill decision key `key`.
+    fn store(self, key: Option<&SkillToolDecisionKey>, approved: bool) {
+        if self.skill_decision
+            && let Some(key) = key
+        {
+            remember_skill_tool_decision(
+                key.clone(),
+                if approved {
+                    SkillToolDecision::Allow
+                } else {
+                    SkillToolDecision::Deny
+                },
+            );
+        }
+        if approved && let Some((agent_id, rules, store)) = self.rules {
+            for rule in &rules {
+                store(&agent_id, rule);
+            }
+        }
+    }
+}
+
 /// [`resolve_permission_remembering`], storing remembered rules with `store`.
 async fn resolve_permission_remembering_with(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     permission_id: &str,
     (approved, remember, remember_scope): (
         bool,
         bool,
         Option<bcode_session_models::PermissionRememberScope>,
     ),
-    store: &(dyn Fn(&str, &bcode_session_models::PermissionRuleProposal) + Sync),
+    store: StoreRule,
 ) -> bool {
     let Some(scope) = remember_scope else {
         return resolve_permission(state, permission_id, approved, remember).await;
@@ -2111,52 +2231,179 @@ async fn resolve_permission_remembering_with(
     let Some((agent_id, option)) = offered else {
         return false;
     };
-    for rule in &option.rules {
-        store(&agent_id, rule);
-    }
-    resolve_permission(state, permission_id, true, false).await
+    let remember = Remember {
+        skill_decision: false,
+        rules: Some((agent_id, option.rules, store)),
+    };
+    resolve_permission_with(state, permission_id, true, remember).await
 }
 
 /// Resolve one pending permission without transport framing.
+///
+/// The session of a request an earlier daemon asked goes on afterwards (see
+/// [`crate::restart_answers`]).
 pub async fn resolve_permission(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     permission_id: &str,
     approved: bool,
     remember: bool,
 ) -> bool {
-    let checkpoint = state
+    resolve_permission_with(
+        state,
+        permission_id,
+        approved,
+        Remember::skill_decision(remember),
+    )
+    .await
+}
+
+async fn resolve_permission_with(
+    state: &Arc<ServerState>,
+    permission_id: &str,
+    approved: bool,
+    remember: Remember,
+) -> bool {
+    let recovered = state
         .recovered_permissions
         .lock()
         .await
         .get(permission_id)
-        .cloned();
-    if let Some(checkpoint) = checkpoint {
-        return Box::pin(resolve_recovered_permission(
-            state,
-            permission_id,
-            &checkpoint,
-            approved,
-            remember,
-        ))
-        .await;
+        .map(bcode_session::InvocationRecoveryCheckpoint::session_id);
+    if let Some(session_id) = recovered {
+        let state = Arc::clone(state);
+        let permission_id = permission_id.to_owned();
+        // A client that disconnects must not leave the answer half settled.
+        return tokio::spawn(async move {
+            let decision = if approved {
+                Decision::Approved
+            } else {
+                Decision::Denied(refusal(&state, &permission_id).await)
+            };
+            let resolved = Box::pin(resolve_recovered_permission(
+                &state,
+                &permission_id,
+                decision,
+                remember,
+                true,
+            ))
+            .await;
+            if resolved {
+                crate::restart_answers::continue_session(&state, session_id).await;
+            }
+            resolved
+        })
+        .await
+        .unwrap_or(false);
     }
     let Some(permission) = take_pending_permission_for_individual(state, permission_id).await
     else {
         return false;
     };
-    complete_pending_permission(state, permission, approved, remember).await
+    Box::pin(complete_pending_permission_inner(
+        state, permission, approved, remember,
+    ))
+    .await
 }
 
+/// Who declines the pending permission `permission_id`.
+async fn refusal(state: &ServerState, permission_id: &str) -> PermissionDenial {
+    state
+        .pending_permissions
+        .lock()
+        .await
+        .get(permission_id)
+        .and_then(|pending| pending.coordinator.refusal())
+        .map_or(
+            PermissionDenial::Declined,
+            PermissionDenial::DeclinedByCoordinator,
+        )
+}
+
+/// Keep `permission` answerable unless its request is pending already.
+async fn restore_pending_permission(state: &ServerState, permission: PendingPermission) {
+    let mut pending = state.pending_permissions.lock().await;
+    if !pending.contains_key(&permission.summary.permission_id) {
+        pending.insert(permission.summary.permission_id.clone(), permission);
+    }
+}
+
+/// How often a decision is offered to a history that other events keep advancing.
+const DECISION_ATTEMPTS: usize = 16;
+
+/// Append the decision about the call of `checkpoint`, if it is still the undecided request the
+/// user was asked about. Other events may be appended meanwhile: the request is then read and
+/// compared again, never taken for unchanged.
+async fn decide_recovered_call(
+    state: &ServerState,
+    checkpoint: &bcode_session::InvocationRecoveryCheckpoint,
+    tool_call_id: &str,
+    approved: bool,
+) -> Option<(
+    bcode_session::InvocationRecoveryCheckpoint,
+    bcode_session_models::SessionEvent,
+)> {
+    for _ in 0..DECISION_ATTEMPTS {
+        let current = state
+            .sessions
+            .invocation_recovery_checkpoint(
+                checkpoint.session_id(),
+                tool_call_id,
+                checkpoint.request().sequence,
+                1024,
+            )
+            .await
+            .ok()?;
+        // An append during the read leaves nothing to compare.
+        if let Some(current) = current {
+            if current.turn() != checkpoint.turn()
+                || current.request() != checkpoint.request()
+                || current.permission() != checkpoint.permission()
+            {
+                return None;
+            }
+            match state
+                .sessions
+                .append_recovered_permission_decision(&current, approved)
+                .await
+            {
+                Ok(event) => return Some((current, event)),
+                Err(bcode_session::SessionError::AppendGenerationChanged { .. }) => {}
+                Err(_) => return None,
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    None
+}
+
+/// Record the decision about a call an earlier daemon asked for, and that the call was not
+/// executed. With `resume` its turn is prepared to go on; the caller then recovers the session.
+///
+/// Only the first decision counts: a later one finds no request, or a decided one.
 async fn resolve_recovered_permission(
     state: &ServerState,
     permission_id: &str,
-    checkpoint: &bcode_session::InvocationRecoveryCheckpoint,
-    approved: bool,
-    remember: bool,
+    decision: Decision,
+    remember: Remember,
+    resume: bool,
 ) -> bool {
-    if remember {
+    let recovered = || async {
+        state
+            .recovered_permissions
+            .lock()
+            .await
+            .get(permission_id)
+            .cloned()
+    };
+    let Some(checkpoint) = recovered().await else {
         return false;
-    }
+    };
+    // Recovery must see the decision only together with the result of its call.
+    let lock = crate::restart_answers::recovery_lock(state, checkpoint.session_id()).await;
+    let _serialized = lock.lock().await;
+    let Some(checkpoint) = recovered().await else {
+        return false;
+    };
     let Ok(summary) = state
         .sessions
         .session_summary(checkpoint.session_id())
@@ -2174,30 +2421,8 @@ async fn resolve_recovered_permission(
     else {
         return false;
     };
-    let Ok(Some(current)) = state
-        .sessions
-        .invocation_recovery_checkpoint(
-            checkpoint.session_id(),
-            tool_call_id,
-            checkpoint.request().sequence,
-            1024,
-        )
-        .await
-    else {
-        return false;
-    };
-    if current.turn() != checkpoint.turn()
-        || current.request() != checkpoint.request()
-        || current.permission() != checkpoint.permission()
-    {
-        return false;
-    }
-    // This is a fresh validation of the exact original request. A commit conflict below
-    // is returned to the caller, never retried against a silently advanced generation.
-    let Ok(event) = state
-        .sessions
-        .append_recovered_permission_decision(&current, approved)
-        .await
+    let Some((current, event)) =
+        decide_recovered_call(state, &checkpoint, tool_call_id, decision.approved()).await
     else {
         return false;
     };
@@ -2208,6 +2433,18 @@ async fn resolve_recovered_permission(
         .await
         .remove(permission_id);
     let pending = state.pending_permissions.lock().await.remove(permission_id);
+    remember.store(
+        pending
+            .as_ref()
+            .and_then(|pending| pending.skill_decision_key.as_ref()),
+        decision.approved(),
+    );
+    if let Err(error) =
+        crate::restart_answers::settle_permission(state, &current, &decision, resume).await
+    {
+        // The decision stands. Recovery settles the call without continuing its turn.
+        tracing::warn!(session_id = %checkpoint.session_id(), %error, "an answered call was not settled");
+    }
     if let Some(pending) = pending {
         notify_interaction_destination(state, &pending.summary);
     }
@@ -2221,7 +2458,10 @@ pub async fn complete_pending_permission(
     remember: bool,
 ) -> bool {
     Box::pin(complete_pending_permission_inner(
-        state, permission, approved, remember,
+        state,
+        permission,
+        approved,
+        Remember::skill_decision(remember),
     ))
     .await
 }
@@ -2230,32 +2470,32 @@ async fn complete_pending_permission_inner(
     state: &ServerState,
     permission: PendingPermission,
     approved: bool,
-    remember: bool,
+    remember: Remember,
 ) -> bool {
-    let checkpoint = state
+    let recovered = state
         .recovered_permissions
         .lock()
         .await
-        .get(&permission.summary.permission_id)
-        .cloned();
-    if let Some(checkpoint) = checkpoint {
-        let resolved = Box::pin(resolve_recovered_permission(
+        .contains_key(&permission.summary.permission_id);
+    if recovered {
+        // Only the end or the cancellation of a turn decides a recovered request here, so its
+        // turn does not go on.
+        let permission_id = permission.summary.permission_id.clone();
+        // The unresolved request stays visible when its fenced decision is refused.
+        restore_pending_permission(state, permission).await;
+        let decision = if approved {
+            Decision::Approved
+        } else {
+            Decision::Denied(PermissionDenial::Cancelled)
+        };
+        return Box::pin(resolve_recovered_permission(
             state,
-            &permission.summary.permission_id,
-            &checkpoint,
-            approved,
+            &permission_id,
+            decision,
             remember,
+            false,
         ))
         .await;
-        if !resolved {
-            // Live cancellation callers may already have removed the summary. Keep the
-            // unresolved recovered request visible when its fenced decision is refused.
-            let mut pending = state.pending_permissions.lock().await;
-            if !pending.contains_key(&permission.summary.permission_id) {
-                pending.insert(permission.summary.permission_id.clone(), permission);
-            }
-        }
-        return resolved;
     }
     // Never release a waiting invocation on a decision that has not been recorded.
     // A failed append fails closed; it must not become an in-memory approval.
@@ -2267,18 +2507,8 @@ async fn complete_pending_permission_inner(
     )
     .await;
     let approved = approved && recorded;
-    if remember
-        && recorded
-        && let Some(key) = permission.skill_decision_key.clone()
-    {
-        remember_skill_tool_decision(
-            key,
-            if approved {
-                SkillToolDecision::Allow
-            } else {
-                SkillToolDecision::Deny
-            },
-        );
+    if recorded {
+        remember.store(permission.skill_decision_key.as_ref(), approved);
     }
     *permission.decision.lock().await = Some(approved);
     crate::xray_tools::emit_tool(
@@ -2351,7 +2581,11 @@ pub async fn pending_permission_for_owner(
         .map(|(id, _)| id.clone())
 }
 
-/// Deny and complete every pending permission without an owner for one cancelled session.
+/// Deny and complete every pending permission without an owner for one session whose running
+/// turn ended or was cancelled.
+///
+/// A request restored after a daemon restart belongs to an earlier turn and goes on waiting: only
+/// its answer or the cancellation of its own turn decides it.
 pub async fn cancel_pending_permissions_for_session(state: &ServerState, session_id: SessionId) {
     let batches = state
         .pending_permission_batches
@@ -2369,6 +2603,7 @@ pub async fn cancel_pending_permissions_for_session(state: &ServerState, session
     }
 
     let permissions = {
+        let recovered = state.recovered_permissions.lock().await;
         let mut pending = state.pending_permissions.lock().await;
         // Requests owned by something other than a tool call (a fence's resources) belong to
         // no turn: ending or cancelling the turn leaves them waiting.
@@ -2377,6 +2612,7 @@ pub async fn cancel_pending_permissions_for_session(state: &ServerState, session
             .filter(|(_, permission)| {
                 permission.summary.session_id == session_id && permission.summary.owner.is_none()
             })
+            .filter(|(permission_id, _)| !recovered.contains_key(*permission_id))
             .map(|(permission_id, _)| permission_id.clone())
             .collect::<Vec<_>>();
         let mut permissions = Vec::with_capacity(permission_ids.len());
@@ -3022,6 +3258,55 @@ pub async fn register_background_exchange(
     }
 }
 
+/// Advertise the question an earlier daemon's invocation waits for, so that every client can list
+/// and answer it as before. Nothing in this daemon waits for it: its answer continues the turn
+/// through [`crate::restart_answers`]. One that is already pending stays as it is.
+pub async fn register_recovered_exchange(
+    state: &ServerState,
+    session_id: SessionId,
+    request: &bcode_session_models::ToolExchangeRequest,
+) {
+    if state
+        .pending_tool_exchanges
+        .lock()
+        .await
+        .contains_key(&request.exchange_id)
+    {
+        return;
+    }
+    let route = state
+        .sessions
+        .submission_queue_status(session_id)
+        .await
+        .ok()
+        .and_then(|queue| queue.oldest)
+        .and_then(|record| record.submission.admission.execution.interaction_route);
+    let mut exchanges = state.pending_tool_exchanges.lock().await;
+    let std::collections::btree_map::Entry::Vacant(entry) =
+        exchanges.entry(request.exchange_id.clone())
+    else {
+        return;
+    };
+    entry.insert(PendingToolExchange {
+        summary: PendingToolExchangeSummary {
+            native_request: None,
+            background: false,
+            interaction_route: route.clone(),
+            session_id,
+            request: request.clone(),
+        },
+        resolution: Arc::new(Mutex::new(None)),
+        notify: Arc::new(tokio::sync::Notify::new()),
+        background: None,
+    });
+    drop(exchanges);
+    state.activity_changes.for_session(session_id).notify();
+    notify_route_destination(state, route.as_ref());
+    if route.is_some() {
+        crate::child_outcome_notifications::waiting_on_user(state, session_id);
+    }
+}
+
 /// Stop advertising the background interactions of a session that no longer exists.
 pub async fn drop_background_exchanges(state: &ServerState, session_id: SessionId) {
     let mut controllers = state.interaction_controllers.lock().await;
@@ -3520,7 +3805,15 @@ pub async fn commit_tool_exchange(
     ))
     .await
     {
-        Ok(Some((_, committed_here))) => return Ok(committed_here),
+        Ok(Some((_, committed_here))) => {
+            crate::restart_answers::question_answered(
+                state,
+                pending.summary.session_id,
+                &pending.summary.request.invocation_id,
+            )
+            .await;
+            return Ok(committed_here);
+        }
         Ok(None) => {}
         Err(error) => {
             tracing::warn!(

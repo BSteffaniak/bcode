@@ -173,8 +173,8 @@ session, not the terminal window, browser mount, or client connection. The same 
 contract serves terminal and browser consumers. Disconnecting the last consumer is not
 an answer, cancellation, or permission to discard an acknowledged selection.
 
-Implementation is staged; this section describes the target contract, not a claim that
-restart recovery is already available.
+Implementation is staged; this section describes the target contract. What a restart does
+today is described under "Answers after a daemon restart".
 
 ### Authority and producer contract
 
@@ -214,10 +214,42 @@ schema steps and their rows extension projections
 (`packages/session/src/db_durable_interaction_storage.rs`), so an existing session gains them
 and catches up from its canonical events when it is next opened for writing.
 
+### Answers after a daemon restart
+
+A call that waited for permission, or for the answer to a blocking question, does not survive
+its daemon. When the session is recovered, its request is listed again and every client can
+answer it. `packages/server/src/restart_answers.rs` settles the answer:
+
+* **Permission.** The call never started, because each dispatch is recorded before the tool
+  runs. The decision and one "not executed" result are recorded, for an approval and for a
+  denial. The call is not run; the model is told and can ask for it again. The request tells
+  the user so. A remember choice is offered again and applies to later calls.
+* **Question.** The producer commits the answer as the result of the original call.
+* **The turn.** Once no call of the turn waits any more, the same submission goes on with its
+  next model request, from a provider retry checkpoint
+  (`packages/server/src/provider_retry_recovery.rs`). If its original model and provider
+  configuration or its progress is not available, the turn ends with a message. Queued input
+  runs afterwards either way.
+* **Turns outside the queue.** The turn of a skill is not the turn of its submission, so it cannot go
+  on: an answer settles the call and ends the turn. Later input may run while its request waits. The
+  end or cancellation of such a later turn leaves the request alone, and an answer leaves the later
+  turn alone. A cancellation reaches the waiting turn once nothing else runs.
+* **Several questions.** One question at a time holds the turn. The next is listed when the answer to
+  the one before is settled.
+* **Possible starts.** An approved call without a result and without a restored request may have
+  started. It is reported as a tool whose outcome could not be verified.
+* **Later answers.** Only the first answer counts, whichever client gives it.
+
+A decision needs only the unchanged request, so it also counts after the session moved to another
+working directory. The checkpoint holds the counters the canonical history proves. Retry and correction counts of
+the interrupted turn start again. A daemon that stops between recording an answer and writing
+the checkpoint leaves a turn that ends as interrupted.
+
 ### Original accepted-turn continuation
 
 Producer `Complete` publishes the original tool result; it does not by itself resume the
-model. The session stores continuation records; the model-loop resume below is not wired.
+model. The server resumes it as described above. The dedicated resume below, which would
+restore the complete loop state and could dispatch the original call, is not wired.
 The following schema/API names are an integration proposal, not implemented interfaces.
 Storage/model ownership must be agreed before adding the server continuation module.
 No historical reconstruction or runtime migration is part of this path.

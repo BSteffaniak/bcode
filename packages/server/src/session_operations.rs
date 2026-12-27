@@ -1520,6 +1520,20 @@ async fn starting_turn(
         })
 }
 
+/// Whether the session's runtime runs a turn or is about to.
+async fn runs_a_turn(state: &ServerState, session_id: bcode_session_models::SessionId) -> bool {
+    let runtime = state
+        .session_runtimes
+        .lock()
+        .await
+        .get(&session_id)
+        .cloned();
+    let Some(runtime) = runtime else {
+        return false;
+    };
+    runtime.phase.lock().await.has_active_work() || runtime.current_turn.lock().await.is_some()
+}
+
 /// Request canonical turn cancellation through the queued command path.
 ///
 /// A target that has not started yet is taken out of the queue; other queued input stays.
@@ -1545,7 +1559,13 @@ pub async fn cancel_turn(
                 "multiple recovered interactions require targeted cancellation".into(),
             ));
         }
-        first
+        match first {
+            Some(turn_id) => Some(turn_id),
+            // A request restored for another turn must not draw the cancellation away from
+            // the turn that runs.
+            None if runs_a_turn(state, session_id).await => None,
+            None => super::restart_answers::turn_waiting_for_permission(state, session_id).await,
+        }
     } else {
         expected_turn_id
     };
@@ -1574,9 +1594,11 @@ pub async fn cancel_turn(
     } else {
         false
     };
-    if !live_target && let Some(turn_id) = expected_turn_id.as_deref() {
-        super::finish_recovered_interaction_cancellation(state, session_id, turn_id).await?;
-    }
+    let question_cancelled = if !live_target && let Some(turn_id) = expected_turn_id.as_deref() {
+        super::finish_recovered_interaction_cancellation(state, session_id, turn_id).await?
+    } else {
+        false
+    };
     if !live_target && let Some(turn_id) = expected_turn_id.as_deref() {
         match Box::pin(super::submission_recovery::end_interrupted_turn(
             state, session_id, turn_id,
@@ -1589,6 +1611,13 @@ pub async fn cancel_turn(
                     state, session_id, turn_id,
                 ))
                 .await?
+                    || Box::pin(super::restart_answers::cancel_waiting_turn(
+                        state,
+                        session_id,
+                        turn_id,
+                        question_cancelled,
+                    ))
+                    .await?
                 {
                     return Ok(true);
                 }

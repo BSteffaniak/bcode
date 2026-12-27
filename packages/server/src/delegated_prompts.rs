@@ -155,6 +155,11 @@ async fn decide(
         .await
         .contains_key(request_id);
     let answered = if recovered {
+        if !approve {
+            pending
+                .coordinator
+                .set_refusal(Some(reason.unwrap_or_default()));
+        }
         Box::pin(interaction_operations::resolve_permission(
             state, request_id, approve, false,
         ))
