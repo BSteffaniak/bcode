@@ -44,7 +44,8 @@ pub struct SkillPromptCatalogOptions {
     pub sources: bcode_config::SkillPromptSourcesConfig,
     /// Catalog rendering mode.
     pub mode: SkillPromptCatalogMode,
-    /// Optional maximum bytes returned. A truncated catalog can lose its closing tags.
+    /// Optional maximum bytes returned. A catalog that does not fit ends after a whole skill, with
+    /// a `<truncated>` mark.
     pub max_bytes: Option<usize>,
     /// Optional maximum description characters per skill; a truncated description also gets a
     /// trailing `…`.
@@ -246,23 +247,19 @@ fn is_user_config(skill: &SkillSummary) -> bool {
 }
 
 /// Format a compact XML-style skill catalog for model prompt injection.
+///
+/// It is empty when no advertised skill fits into [`SkillPromptCatalogOptions::max_bytes`].
 #[must_use]
 pub fn format_skill_catalog_for_prompt(
     list: &SkillList,
     options: &SkillPromptCatalogOptions,
 ) -> String {
-    if options.mode == SkillPromptCatalogMode::Off || options.max_bytes == Some(0) {
-        return String::new();
-    }
-    let visible_skills = list
-        .skills
-        .iter()
-        .filter(|skill| options.advertises(skill))
-        .collect::<Vec<_>>();
-    if visible_skills.is_empty() {
-        return String::new();
-    }
+    const TRUNCATED: &str = "\n  <truncated>true</truncated>";
+    const END: &str = "\n</available_skills>";
 
+    if options.mode == SkillPromptCatalogMode::Off {
+        return String::new();
+    }
     let mut output = String::from(
         "\n\nThe following Bcode skills provide specialized instructions for specific tasks.\n\
 Use available Bcode filesystem/document tools to load a skill file when the task matches its description.\n\
@@ -270,9 +267,16 @@ User skills are discovered from configured roots including ~/.config/bcode/skill
 When a skill file references a relative path, resolve it against the skill directory.\n\n\
 <available_skills>",
     );
+    let max_bytes = options.max_bytes.unwrap_or(usize::MAX);
+    // Where to cut when a later skill does not fit: after the last one that leaves room for the
+    // mark.
+    let mut cut = None;
     let mut truncated = false;
 
-    for skill in visible_skills {
+    for skill in list.skills.iter().filter(|skill| options.advertises(skill)) {
+        if output.len() + TRUNCATED.len() + END.len() <= max_bytes && output.ends_with("</skill>") {
+            cut = Some(output.len());
+        }
         let mut block = String::from("\n  <skill>");
         block.push_str("\n    <id>");
         block.push_str(&escape_xml(skill.id.as_str()));
@@ -310,23 +314,22 @@ When a skill file references a relative path, resolve it against the skill direc
         }
         block.push_str("\n  </skill>");
 
-        if options.max_bytes.is_some_and(|max_bytes| {
-            output.len() + block.len() + "\n</available_skills>".len() > max_bytes
-        }) {
+        output.push_str(&block);
+        if output.len() + END.len() > max_bytes {
             truncated = true;
             break;
         }
-        output.push_str(&block);
     }
     if truncated {
-        output.push_str("\n  <truncated>true</truncated>");
+        let Some(cut) = cut else {
+            return String::new();
+        };
+        output.truncate(cut);
+        output.push_str(TRUNCATED);
+    } else if !output.ends_with("</skill>") {
+        return String::new();
     }
-    output.push_str("\n</available_skills>");
-    if let Some(max_bytes) = options.max_bytes
-        && output.len() > max_bytes
-    {
-        truncate_utf8_bytes(&mut output, max_bytes);
-    }
+    output.push_str(END);
     output
 }
 
@@ -1462,34 +1465,60 @@ mod tests {
     }
 
     #[test]
-    fn prompt_catalog_explicit_byte_limit_is_utf8_safe() {
+    fn a_cut_catalog_is_well_formed_and_ends_after_a_whole_skill() {
+        let names = ["é".repeat(40), "b".repeat(5), "c <&> d".to_string()];
         let list = SkillList {
-            skills: vec![SkillSummary {
-                id: SkillId::new("unicode-skill"),
-                name: "é".repeat(100),
-                source: SkillSource {
-                    kind: SkillSourceKind::Repository,
-                    label: "test".to_string(),
-                    path: Some("skills/unicode-skill/SKILL.md".to_string()),
-                    precedence: 0,
-                },
-                description: None,
-                version: None,
-                activation: SkillActivation::default(),
-                diagnostics: Vec::new(),
-                disable_model_invocation: false,
-            }],
+            skills: names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| SkillSummary {
+                    id: SkillId::new(format!("skill-{index}")),
+                    name: name.clone(),
+                    source: SkillSource {
+                        kind: SkillSourceKind::Repository,
+                        label: "test".to_string(),
+                        path: Some(format!("skills/skill-{index}/SKILL.md")),
+                        precedence: 0,
+                    },
+                    description: Some(name.clone()),
+                    version: None,
+                    activation: SkillActivation::default(),
+                    diagnostics: Vec::new(),
+                    disable_model_invocation: false,
+                })
+                .collect(),
             diagnostics: Vec::new(),
         };
-        let options = SkillPromptCatalogOptions {
-            max_bytes: Some(255),
-            ..SkillPromptCatalogOptions::default()
+        let catalog = |max_bytes| {
+            format_skill_catalog_for_prompt(
+                &list,
+                &SkillPromptCatalogOptions {
+                    max_bytes,
+                    ..SkillPromptCatalogOptions::default()
+                },
+            )
         };
-
-        let output = format_skill_catalog_for_prompt(&list, &options);
-
-        assert!(output.len() <= 255);
-        assert!(std::str::from_utf8(output.as_bytes()).is_ok());
+        let full = catalog(None);
+        let mut most = 0;
+        for max_bytes in 0..=full.len() {
+            let output = catalog(Some(max_bytes));
+            assert!(output.len() <= max_bytes);
+            let shown = output.matches("<skill>").count();
+            assert!(shown >= most, "more room never shows fewer skills");
+            most = shown;
+            if output.is_empty() {
+                continue;
+            }
+            assert_ne!(shown, 0);
+            let end = if shown == names.len() {
+                "\n  </skill>\n</available_skills>"
+            } else {
+                "\n  </skill>\n  <truncated>true</truncated>\n</available_skills>"
+            };
+            let skills = output.strip_suffix(end).expect("whole skills and an end");
+            assert!(full.starts_with(skills));
+        }
+        assert_eq!(catalog(Some(full.len())), full);
     }
 
     #[test]

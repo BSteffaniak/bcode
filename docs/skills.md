@@ -145,7 +145,7 @@ Catalog behavior:
 * Skills with `disable_model_invocation = true` are omitted from the catalog.
 * Skill context, catalog output, and catalog descriptions are untruncated by default. `skills.max_context_bytes`, `skills.prompt.max_bytes`, and `skills.prompt.max_description_chars` apply optional explicit limits.
 * Skill definition reads and transcript previews remain bounded by default through configurable `skills.max_skill_file_bytes` and `skills.preview_max_chars`.
-* Catalog output may include a truncation marker when `skills.prompt.max_bytes` is configured.
+* A catalog that does not fit into `skills.prompt.max_bytes` ends after a whole skill, followed by `<truncated>true</truncated>`. When not even one skill fits, there is no catalog.
 
 The catalog uses an XML-style format similar to Pi/Agent Skills:
 
