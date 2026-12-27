@@ -5,6 +5,7 @@ on:
     paths:
       - "packages/hyperchad/**"
       - "packages/tui-web/**"
+      - "packages/tui-transcript/**"
       - "packages/tui-components/**"
       - "packages/cli/**"
       - "scripts/*tui-web*"
@@ -17,6 +18,7 @@ on:
     paths:
       - "packages/hyperchad/**"
       - "packages/tui-web/**"
+      - "packages/tui-transcript/**"
       - "packages/tui-components/**"
       - "packages/cli/**"
       - "scripts/*tui-web*"
