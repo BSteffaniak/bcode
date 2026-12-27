@@ -120,6 +120,7 @@ pub fn named_config_path(cli_path: Option<&Path>) -> Result<Option<PathBuf>, Con
 
 fn xdg_config_path() -> Option<PathBuf> {
     let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|h| {

@@ -161,6 +161,21 @@ fn a_named_config_that_does_not_exist_is_an_error() {
 }
 
 #[test]
+fn an_empty_xdg_config_home_counts_as_unset() {
+    // The ./brouter.toml is broken, so that taking it is an error.
+    let home = Home::new("typo = 1");
+    let directory = home.path(".config/brouter");
+    std::fs::create_dir_all(&directory).expect("directory should be created");
+    std::fs::write(directory.join("brouter.toml"), CONFIG).expect("config should be written");
+    let output = home
+        .command(&["validate"])
+        .env("XDG_CONFIG_HOME", "")
+        .output()
+        .expect("brouter should run");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+}
+
+#[test]
 fn logs_without_a_file_do_not_mix_with_results() {
     // The provider cannot be reached, which is logged.
     let home =
