@@ -4333,6 +4333,8 @@ fn map_scoped_stream_item(
 struct SdkToolRoundObserver {
     agent_name: Option<String>,
     hooks: AgentHooks,
+    /// Inline tools whose handler failures end the turn.
+    turn_failing_tools: BTreeSet<String>,
     error: Mutex<Option<BcodeError>>,
 }
 
@@ -4342,15 +4344,31 @@ impl fmt::Debug for SdkToolRoundObserver {
             .debug_struct("SdkToolRoundObserver")
             .field("agent_name", &self.agent_name)
             .field("hooks", &self.hooks)
+            .field("turn_failing_tools", &self.turn_failing_tools)
             .finish_non_exhaustive()
     }
 }
 
 impl SdkToolRoundObserver {
     fn new(agent: &Agent) -> Self {
+        // A custom invoker decides itself what a failure is.
+        let turn_failing_tools = if agent.tool_failure_policy == ToolFailurePolicy::FailTurn
+            && agent.tool_invoker.is_none()
+        {
+            agent
+                .tool_catalog
+                .tools()
+                .into_iter()
+                .filter(|tool| matches!(tool.source, ToolSource::Inline))
+                .map(|tool| tool.definition.name)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         Self {
             agent_name: agent.name.clone(),
             hooks: agent.hooks.clone(),
+            turn_failing_tools,
             error: Mutex::new(None),
         }
     }
@@ -4400,6 +4418,12 @@ impl ToolRoundObserver for SdkToolRoundObserver {
                 },
             )
             .map_err(|error| self.record_error(error))
+    }
+
+    fn failure_ends_turn(&self, call: &ToolCall, error: &RuntimeError) -> bool {
+        // Denied, unprepared and unknown calls never reached a handler.
+        matches!(error, RuntimeError::ToolExecution { .. })
+            && self.turn_failing_tools.contains(&call.name)
     }
 }
 
@@ -4614,14 +4638,17 @@ fn text_from_message(message: &ModelMessage) -> Option<String> {
 
 /// Policy for inline tool handler failures.
 ///
-/// It does not apply to plugin-backed tools or to a custom [`AgentBuilder::tool_invoker`]. A
-/// [`ToolApplicationError`] is always returned to the model.
+/// A handler fails by returning an `Err` with a message. Arguments that a typed tool cannot decode
+/// are such a failure too.
+///
+/// The policy does not apply to plugin-backed tools or to a custom
+/// [`AgentBuilder::tool_invoker`]. A [`ToolApplicationError`] is always returned to the model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ToolFailurePolicy {
-    /// Fail the tool call with an error.
+    /// End the turn with [`RuntimeError::ToolExecution`]; the model does not see the failure.
     ///
-    /// [`Agent::execute_tool_call`] returns the error. A generation does not stop: the model
-    /// receives the error as an error tool result.
+    /// The other tool calls of the same model response still finish first.
+    /// [`Agent::execute_tool_call`] returns the error as well.
     #[default]
     FailTurn,
     /// Convert the failure into an error tool result so the model can recover.

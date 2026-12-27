@@ -5,10 +5,11 @@
 #![cfg(feature = "testing")]
 
 use bcode::{
-    AgentLoopStopContext, AgentTurnRequest, BcodeError, CancellationToken, FallbackPolicy,
+    Agent, AgentLoopStopContext, AgentTurnRequest, BcodeError, CancellationToken, FallbackPolicy,
     InMemoryModelResponseCache, MessageRole, ModelContentBlock, ModelMessage, ModelMiddleware,
-    ModelResponseCacheStatus, ModelSelector, ObjectStreamItem, ProviderError,
-    ProviderErrorCategory, ProviderTurnEvent, RetryPolicy, StopReason, StructuredOutputOptions,
+    ModelResponseCacheStatus, ModelSelector, ObjectStreamItem, PermissionDecision,
+    PermissionPolicy, ProviderError, ProviderErrorCategory, ProviderTurnEvent, RetryPolicy,
+    RuntimeError, RuntimeFuture, RuntimePermissionRequest, StopReason, StructuredOutputOptions,
     TextStreamItem, ToolCall, ToolChoice, ToolDefinition, ToolFailurePolicy,
     ToolInvocationResponse, TypedTool, generate_object_builder, generate_text_builder,
     stream_object_builder, stream_text_builder,
@@ -421,54 +422,137 @@ async fn fallback_policy_sends_the_request_to_the_next_model() {
     assert_fell_back(probe.requests());
 }
 
+#[derive(Debug)]
+struct DenyAll;
+
+impl PermissionPolicy for DenyAll {
+    fn evaluate_tool_call<'a>(
+        &'a self,
+        _request: &'a RuntimePermissionRequest,
+    ) -> RuntimeFuture<'a, PermissionDecision> {
+        Box::pin(async { Ok(PermissionDecision::Deny("denied".to_owned())) })
+    }
+}
+
+fn call(id: &str, tool: &str) -> ProviderTurnEvent {
+    ProviderTurnEvent::ToolCallFinished {
+        call: ToolCall {
+            id: id.to_owned(),
+            name: tool.to_owned(),
+            arguments: serde_json::json!({}),
+        },
+    }
+}
+
+/// Run a turn whose model calls a failing and then a working tool, and count the working one's runs.
+async fn run_failing_tool(
+    streaming: bool,
+    policy: Option<ToolFailurePolicy>,
+    provider: ScriptedProvider,
+) -> (bcode::Result<String>, usize) {
+    let runs = Arc::new(Mutex::new(0));
+    let fail = |_| -> Result<ToolInvocationResponse, String> { Err("handler failed".to_owned()) };
+    let counted = Arc::clone(&runs);
+    let work = move |_| {
+        *counted.lock().expect("runs") += 1;
+        Ok(ToolInvocationResponse {
+            output: "worked".to_owned(),
+            is_error: false,
+            content: Vec::new(),
+            full_output: None,
+            result: None,
+        })
+    };
+    let result = if streaming {
+        let mut builder = stream_text_builder()
+            .inline_tool(definition("fails"), fail)
+            .inline_tool(definition("works"), work);
+        if let Some(policy) = policy {
+            builder = builder.tool_failure_policy(policy);
+        }
+        finish_text(builder.run(provider)).await
+    } else {
+        let mut builder = generate_text_builder()
+            .inline_tool(definition("fails"), fail)
+            .inline_tool(definition("works"), work);
+        if let Some(policy) = policy {
+            builder = builder.tool_failure_policy(policy);
+        }
+        builder
+            .run(&mut provider.clone())
+            .await
+            .map(|response| response.text)
+    };
+    let runs = *runs.lock().expect("runs");
+    (result, runs)
+}
+
 #[tokio::test]
-async fn tool_failure_policy_decides_what_the_model_sees() {
+async fn tool_failure_policy_decides_whether_the_turn_goes_on() {
     for streaming in [false, true] {
         for policy in [
-            ToolFailurePolicy::ReturnToModel,
-            ToolFailurePolicy::FailTurn,
+            None,
+            Some(ToolFailurePolicy::FailTurn),
+            Some(ToolFailurePolicy::ReturnToModel),
         ] {
             let provider = ScriptedProvider::new([
-                calling("inline"),
+                ScriptedProviderTurn::new().events([
+                    ProviderTurnEvent::TurnStarted,
+                    call("call-1", "fails"),
+                    call("call-2", "works"),
+                    ProviderTurnEvent::TurnFinished {
+                        stop_reason: StopReason::ToolCall,
+                    },
+                ]),
                 ScriptedProviderTurn::complete_text(ANSWER),
             ]);
             let probe = provider.probe();
-            let fail =
-                |_| -> Result<ToolInvocationResponse, String> { Err("handler failed".to_owned()) };
-            if streaming {
-                let stream = stream_text_builder()
-                    .inline_tool(definition("inline"), fail)
-                    .tool_failure_policy(policy)
-                    .run(provider);
-                finish_text(stream).await.expect("text stream");
-            } else {
-                generate_text_builder()
-                    .inline_tool(definition("inline"), fail)
-                    .tool_failure_policy(policy)
-                    .run(&mut provider.clone())
-                    .await
-                    .expect("text generation");
-            }
+            let (result, runs) = run_failing_tool(streaming, policy, provider).await;
+            let case = format!("{policy:?}, streaming: {streaming}");
+            assert_eq!(runs, 1, "the other call of the batch runs: {case}");
             let requests = probe.requests();
-            let seen = requests[1]
-                .request
-                .messages
-                .iter()
-                .flat_map(|message| &message.content)
-                .find_map(|block| match block {
-                    ModelContentBlock::ToolResult { result } => Some(result.output.as_str()),
-                    _ => None,
-                })
-                .expect("tool result");
-            assert!(seen.contains("handler failed"));
-            // Only the returned handler message reaches the model without the runtime's error.
-            assert_eq!(
-                seen == "handler failed",
-                policy == ToolFailurePolicy::ReturnToModel,
-                "{policy:?}, streaming: {streaming}: {seen}"
-            );
+            if policy == Some(ToolFailurePolicy::ReturnToModel) {
+                assert_eq!(result.expect("the model recovers"), ANSWER, "{case}");
+                let seen = requests[1]
+                    .request
+                    .messages
+                    .iter()
+                    .flat_map(|message| &message.content)
+                    .find_map(|block| match block {
+                        ModelContentBlock::ToolResult { result } => Some(result.output.as_str()),
+                        _ => None,
+                    });
+                assert_eq!(seen, Some("handler failed"), "{case}");
+            } else {
+                let error = result.expect_err("the failure ends the turn");
+                assert!(
+                    matches!(
+                        &error,
+                        BcodeError::Runtime(RuntimeError::ToolExecution { tool_name, message })
+                            if tool_name == "fails" && message.contains("handler failed")
+                    ),
+                    "{case}: {error:?}"
+                );
+                assert_eq!(requests.len(), 1, "the model is not asked again: {case}");
+            }
         }
     }
+}
+
+#[tokio::test]
+async fn a_denied_call_does_not_end_the_turn() {
+    let provider = ScriptedProvider::new([
+        calling("inline"),
+        ScriptedProviderTurn::complete_text(ANSWER),
+    ]);
+    let response = Agent::builder()
+        .inline_tool(definition("inline"), |_| Err("unused".to_owned()))
+        .custom_permission_policy(DenyAll)
+        .build()
+        .run(&mut provider.clone(), "call it")
+        .await
+        .expect("the model learns of the denial");
+    assert_eq!(response.text, ANSWER);
 }
 
 #[tokio::test]

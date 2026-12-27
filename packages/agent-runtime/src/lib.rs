@@ -1237,6 +1237,15 @@ pub trait ToolRoundObserver: Send + Sync {
     fn after_tool_call(&self, _call: &ToolCall, _output: &ToolExecutionOutput) -> Result<()> {
         Ok(())
     }
+
+    /// Whether a call that failed without a response ends the turn with its error.
+    ///
+    /// By default the model receives the error as an error tool result and the turn goes on. The
+    /// turn ends only after all calls of the batch have settled and were observed. If several
+    /// calls end it, the turn reports the error of the first one in request order.
+    fn failure_ends_turn(&self, _call: &ToolCall, _error: &RuntimeError) -> bool {
+        false
+    }
 }
 
 /// Tool-round observer that performs no host-specific work.
@@ -3806,6 +3815,7 @@ where
     {
         return Err(RuntimeError::ToolEffectsUnresolved);
     }
+    let mut ends_turn = None;
     for (call, result) in calls.iter().zip(batch.results) {
         let model_result = match result {
             Ok(output) => {
@@ -3834,6 +3844,9 @@ where
                     return Err(RuntimeError::Cancelled);
                 }
                 all_events.push(event);
+                if ends_turn.is_none() && observer.failure_ends_turn(call, &error) {
+                    ends_turn = Some(error);
+                }
                 result
             }
         };
@@ -3844,7 +3857,7 @@ where
             }],
         });
     }
-    Ok(())
+    ends_turn.map_or(Ok(()), Err)
 }
 
 const TOOL_HOST_CONTEXT_MAX_ENTRIES: usize = 32;

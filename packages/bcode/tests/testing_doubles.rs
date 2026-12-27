@@ -119,6 +119,7 @@ async fn scripted_tool_probe_releases_success_error_delay_and_exhaustion() {
                 bcode::AgentBuilder::from_context(session_id, "/".into()),
                 tool_definition(),
             )
+            .tool_failure_policy(bcode::ToolFailurePolicy::ReturnToModel)
             .custom_permission_policy(ScriptedPermissionPolicy::new([PermissionDecision::Allow]))
             .build();
         let response = agent
@@ -361,6 +362,7 @@ async fn scripted_tool_delay_error_and_cancellation_are_network_free() {
     let failing = ScriptedTool::new([ScriptedToolOutcome::Error("fixture failure".to_string())]);
     let failing_agent = failing
         .register(Agent::builder(), tool_definition())
+        .tool_failure_policy(bcode::ToolFailurePolicy::ReturnToModel)
         .custom_permission_policy(ScriptedPermissionPolicy::new([PermissionDecision::Allow]))
         .build();
     let failed_response = failing_agent

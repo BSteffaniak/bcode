@@ -66,6 +66,8 @@ consumption; construct a fresh source for each run.
 
 Applications can register local inline tools or use typed tools whose Rust input generates a JSON Schema and whose output becomes structured model-visible data. The same runtime handles provider-requested tool batches, permission decisions, cancellation, and round limits.
 
+An inline tool handler that returns an `Err` ends the turn with that error. So that the model sees the error and can recover, set `tool_failure_policy(ToolFailurePolicy::ReturnToModel)`, or return a response with `is_error`. Arguments that do not match a typed tool's schema count as such an `Err` too.
+
 Use plugin-backed tools when behavior should be manifest-discoverable, independently packaged or disabled, or shared with the Bcode product. Embedded applications can provide a `PluginRuntimeHost` and ask `Bcode` to discover manifest-declared tool services.
 
 Examples:
