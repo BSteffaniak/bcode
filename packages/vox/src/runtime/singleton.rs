@@ -25,7 +25,7 @@ pub(super) fn reserve() -> Result<Reservation> {
 /// Reserve actual capture ownership without waiting.
 ///
 /// # Errors
-/// Returns `Busy` for contention, `Invalid` for unsafe path ownership or modes,
+/// Returns `Busy` for contention, `Connection` for unsafe path ownership or modes,
 /// and `Io` when the canonical runtime directory or lock cannot be opened.
 #[cfg(target_os = "linux")]
 pub(super) fn reserve() -> Result<Reservation> {
@@ -40,7 +40,7 @@ pub(super) fn reserve() -> Result<Reservation> {
     for parent in [&root, &run, &users] {
         let metadata = parent.metadata()?;
         if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-            return Err(Error::Invalid(
+            return Err(Error::Connection(
                 "canonical runtime parents must be root-owned and not publicly writable".into(),
             ));
         }
@@ -70,7 +70,7 @@ fn reserve_in(directory: &std::fs::File, uid: u32) -> Result<Reservation> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let metadata = directory.metadata()?;
     if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
-        return Err(Error::Invalid(
+        return Err(Error::Connection(
             "runtime directory must be private and owned by the current user".into(),
         ));
     }
@@ -88,7 +88,7 @@ fn reserve_in(directory: &std::fs::File, uid: u32) -> Result<Reservation> {
         || metadata.mode() & 0o077 != 0
         || metadata.nlink() != 1
     {
-        return Err(Error::Invalid(
+        return Err(Error::Connection(
             "capture lock must be a private, singly-linked regular file".into(),
         ));
     }
@@ -221,7 +221,10 @@ mod tests {
         let (temp, directory, uid) = private_root();
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755))
             .expect("public mode");
-        assert!(reserve_in(&directory, uid).is_err());
+        assert!(matches!(
+            reserve_in(&directory, uid),
+            Err(Error::Connection(_))
+        ));
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700))
             .expect("private mode");
         let target = temp.path().join("target");
@@ -235,6 +238,9 @@ mod tests {
         );
         std::fs::remove_file(&lock).expect("remove fixture symlink");
         std::fs::hard_link(&target, &lock).expect("hardlink fixture");
-        assert!(reserve_in(&directory, uid).is_err());
+        assert!(matches!(
+            reserve_in(&directory, uid),
+            Err(Error::Connection(_))
+        ));
     }
 }
