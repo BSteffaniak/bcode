@@ -15,7 +15,7 @@
 //! (compaction, a cut turn, another model or wire surface) it is left out, and the request stays
 //! valid without it.
 //!
-//! None of these types implement a derived `Debug`: signatures and thinking must not reach logs.
+//! The types here that hold signatures or thinking do not derive `Debug`: neither may reach logs.
 
 use base64::Engine as _;
 use bcode_model::{
