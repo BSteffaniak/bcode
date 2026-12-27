@@ -461,6 +461,9 @@ pub struct SourceRules {
     pub deny: Vec<String>,
 }
 
+/// Why a URL that [`SourceRules`] deny is not fetched.
+pub const DENIED_BY_SOURCES: &str = "denied by [page] sources";
+
 fn is_url_entry(entry: &str) -> bool {
     entry.contains("://")
 }
@@ -524,6 +527,8 @@ pub struct Transport {
     pub http_origin: Option<url::Origin>,
     /// Whether plain HTTP to loopback hosts is admitted.
     pub loopback_http: bool,
+    /// Rules whose denials hold for every request, also after a redirect.
+    pub sources: SourceRules,
 }
 
 impl Transport {
@@ -535,15 +540,27 @@ impl Transport {
             http_origin: None,
             loopback_http: cfg!(debug_assertions)
                 && std::env::var(LOOPBACK_HTTP_ENV).is_ok_and(|value| value == "1"),
+            sources: SourceRules::default(),
         }
     }
 
-    /// Whether `url` may be fetched.
+    /// This transport, which also refuses what `rules` deny.
+    #[must_use]
+    pub fn with_sources(mut self, rules: &SourceRules) -> Self {
+        self.sources = rules.clone();
+        self
+    }
+
+    /// Whether `url` may be fetched. A fetch asks this for its URL and for every redirect.
     ///
     /// # Errors
     ///
-    /// Returns the reason when the scheme or host is not admitted.
+    /// Returns the reason when the scheme or host is not admitted, or [`Self::sources`] deny
+    /// the URL.
     pub fn admits(&self, url: &Url) -> Result<(), String> {
+        if self.sources.decide(url) == SourceDecision::Deny {
+            return Err(DENIED_BY_SOURCES.to_owned());
+        }
         match url.scheme() {
             "https" => Ok(()),
             "http" if self.http_origin.as_ref() == Some(&url.origin()) => Ok(()),
@@ -711,8 +728,7 @@ pub struct Localized {
 /// One page's fetching state: the budget left and what was fetched.
 struct Session<'a> {
     fetcher: &'a dyn Fetcher,
-    rules: &'a SourceRules,
-    transport: &'a Transport,
+    transport: Transport,
     limits: FetchLimits,
     bytes: u64,
     requests: usize,
@@ -765,7 +781,7 @@ impl Session<'_> {
         self.requests += 1;
         let fetched = match self
             .fetcher
-            .fetch(url, self.transport, budget, self.limits.timeout)
+            .fetch(url, &self.transport, budget, self.limits.timeout)
         {
             Ok(fetched) => fetched,
             Err(reason) => {
@@ -799,8 +815,8 @@ impl Session<'_> {
                     "a stylesheet's resource on another host than the stylesheet is not fetched",
                 );
                 None
-            } else if self.rules.decide(&url) == SourceDecision::Deny {
-                self.issue(&url, "denied by [page] sources");
+            } else if self.transport.sources.decide(&url) == SourceDecision::Deny {
+                self.issue(&url, DENIED_BY_SOURCES);
                 None
             } else if import && depth == 0 {
                 self.issue(
@@ -920,8 +936,8 @@ pub fn asset_path(url: &Url) -> String {
 /// What fetched stylesheets reference is inlined into them when it is on the stylesheet's
 /// origin and `rules` do not deny it.
 ///
-/// `approved` is matched against [`ResourceRef::url`] as [`discover`] returns it, and `rules`
-/// do not filter it.
+/// `approved` is matched against [`ResourceRef::url`] as [`discover`] returns it. What `rules`
+/// deny is not fetched even when it is approved, or when another URL redirects to it.
 #[must_use]
 pub fn localize(
     html: &str,
@@ -967,8 +983,7 @@ pub fn localize_with(
 ) -> Localized {
     let mut session = Session {
         fetcher,
-        rules,
-        transport,
+        transport: transport.clone().with_sources(rules),
         limits,
         bytes: 0,
         requests: 0,

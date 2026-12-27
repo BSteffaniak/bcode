@@ -124,8 +124,13 @@ struct PluginPageConfig {
 }
 
 impl PluginPageConfig {
-    fn of(settings: &PluginConfigContext) -> Self {
-        serde_json::from_value(settings.config.clone()).unwrap_or_default()
+    /// The configuration, or why it cannot be read: it may turn scripts off or deny sources.
+    fn of(settings: &PluginConfigContext) -> Result<Self, String> {
+        if settings.config.is_null() {
+            return Ok(Self::default());
+        }
+        serde_json::from_value(settings.config.clone())
+            .map_err(|error| format!("the [page] configuration cannot be read: {error}"))
     }
 
     fn source_rules(&self) -> SourceRules {
@@ -208,8 +213,11 @@ impl Plugin for PagePlugin {
 /// The plugin configuration the host resolved for the invocation `cx` serves.
 fn configuration(cx: &Call) -> author::Result<PluginPageConfig> {
     bcode_plugin_sdk::definition::product_invocation(cx)
-        .map(|invocation| PluginPageConfig::of(&invocation.config))
         .map_err(|error| author::Error::service("unavailable", error.message()))
+        .and_then(|invocation| {
+            PluginPageConfig::of(&invocation.config)
+                .map_err(|error| author::Error::service("invalid_configuration", error))
+        })
 }
 
 /// The page tools.

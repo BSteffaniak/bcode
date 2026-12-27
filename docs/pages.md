@@ -153,6 +153,7 @@ after approval.
   `*.example.com` for subdomains, `host:port`) or exact URLs. Allowed URLs are fetched without
   asking, denied ones are never fetched, everything else is asked about (the default). An
   exact URL outranks a host; at the same rank `deny` outranks `ask`, which outranks `allow`.
+  A denied source is not fetched after a redirect either.
 * **Safety rails.** `https` only (redirects included). At most 24 resources, 6 MiB per
   image or media resource, `[page.limits] library_mb` (12 MiB, at most 16) per script or
   stylesheet, 32 MiB per page, 20 seconds per request. A `GET` without cookies or

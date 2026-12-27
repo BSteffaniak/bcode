@@ -206,7 +206,8 @@ mod tests {
             let config = PluginPageConfig::of(&bcode_plugin_sdk::PluginConfigContext {
                 config,
                 ..Default::default()
-            });
+            })
+            .expect("configuration");
             configured_sections(&request(&[PAGE_CREATE]), &config)
         };
         assert_eq!(ask(serde_json::Value::Null).len(), 1);

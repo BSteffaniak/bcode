@@ -38,7 +38,7 @@ fn client(transport: &Transport, timeout: Duration) -> Result<reqwest::Client, S
             if attempt.previous().len() >= MAX_REDIRECTS {
                 attempt.error("too many redirects")
             } else if transport.admits(attempt.url()).is_err() {
-                attempt.error("redirected to a URL that is not https")
+                attempt.error("redirected to a URL that is not admitted")
             } else {
                 attempt.follow()
             }
@@ -156,6 +156,7 @@ mod tests {
         Transport {
             http_origin: None,
             loopback_http: true,
+            ..Transport::default()
         }
     }
 
@@ -196,6 +197,44 @@ mod tests {
             .fetch(&url, &Transport::default(), 1024, Duration::from_secs(1))
             .unwrap_err();
         assert!(error.contains("only https"), "{error}");
+    }
+
+    /// A redirect counts like the first URL: the rules decide about each one.
+    #[test]
+    fn a_page_gets_nothing_from_a_denied_source_behind_a_redirect() {
+        use crate::resources::{FetchLimits, SourceRules, localize};
+
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+        let page = |denied: &str| {
+            let target = serve(vec![ok.to_vec()]);
+            let redirect = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let first = serve(vec![redirect.into_bytes()]);
+            let port = |url: &Url| format!("127.0.0.1:{}", url.port().unwrap());
+            let rules = SourceRules {
+                allow: vec![port(&first)],
+                deny: vec![denied.replace("TARGET", &port(&target))],
+                ..SourceRules::default()
+            };
+            localize(
+                &format!("<script src=\"{first}\"></script>"),
+                None,
+                &std::iter::once(first.to_string()).collect(),
+                &rules,
+                &loopback(),
+                &HttpFetcher::new(),
+                FetchLimits::default(),
+            )
+        };
+        let denied = page("TARGET");
+        assert!(denied.fetched.is_empty() && denied.assets.is_empty());
+        assert!(
+            denied.issues[0].reason.contains("not admitted"),
+            "{:?}",
+            denied.issues
+        );
+        assert_eq!(page("other.example").fetched.len(), 1);
     }
 
     #[test]

@@ -410,13 +410,13 @@ fn transport_admits_https_the_opened_origin_and_test_loopback() {
     assert!(strict.admits(&local).is_err());
     let opened = Transport {
         http_origin: Some(http.origin()),
-        loopback_http: false,
+        ..Transport::default()
     };
     assert!(opened.admits(&http).is_ok());
     assert!(opened.admits(&local).is_err());
     let tests = Transport {
-        http_origin: None,
         loopback_http: true,
+        ..Transport::default()
     };
     assert!(tests.admits(&local).is_ok());
     assert!(tests.admits(&http).is_err());

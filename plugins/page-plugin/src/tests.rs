@@ -196,6 +196,22 @@ fn configuration_narrows_page_policy_and_sessions_without_storage_fail_clearly()
 }
 
 #[test]
+fn a_configuration_that_cannot_be_read_does_not_become_the_default() {
+    let read = |config| {
+        PluginPageConfig::of(&PluginConfigContext {
+            config,
+            ..Default::default()
+        })
+    };
+    let denied = json!({"js": "off", "sources": {"deny": ["cdn.example"]}});
+    assert_eq!(read(denied.clone()).unwrap().sources.deny, ["cdn.example"]);
+    let mut broken = denied;
+    broken["network_hosts"] = json!("cdn.example");
+    assert!(read(broken).unwrap_err().contains("cannot be read"));
+    assert!(read(serde_json::Value::Null).is_ok());
+}
+
+#[test]
 fn preparation_asks_before_opening_outside_the_transcript() {
     let request = |arguments: serde_json::Value| bcode_tool::ToolPreparationRequest {
         invocation: bcode_tool::ToolInvocationDescriptor {
