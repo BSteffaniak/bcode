@@ -299,6 +299,7 @@ pub async fn run_setup_screen(
 async fn run_setup_in_shell(
     terminal_shell: &mut TerminalShell,
     allow_discovery: bool,
+    connect_provider: Option<&str>,
 ) -> Result<bcode_settings::SetupContinuation, TuiError> {
     let store = bcode_settings::SettingsStore::default();
     let config = bcode_config::load_config()?;
@@ -341,6 +342,7 @@ async fn run_setup_in_shell(
         store,
         shell,
         &config.tui,
+        connect_provider,
     ))
     .await
 }
@@ -350,16 +352,24 @@ async fn run_onboarding_runtime<W: io::Write>(
     store: bcode_settings::SettingsStore,
     shell: onboarding::OnboardingShell,
     tui_config: &bcode_config::TuiConfig,
+    connect_provider: Option<&str>,
 ) -> Result<bcode_settings::SetupContinuation, TuiError> {
     let area = terminal.area();
     let theme = theme::resolve_configured_theme(tui_config, std::path::Path::new("."));
-    let program = onboarding_program::OnboardingProgram::new(store, shell, &theme, area)?;
+    let mut program = onboarding_program::OnboardingProgram::new(store, shell, &theme, area)?;
+    if let Some(provider) = connect_provider {
+        program.connect_provider(provider);
+    }
     let presenter = onboarding_program::onboarding_presenter(terminal);
     let (runtime, handle) = bmux_tui_runtime::Runtime::new(
         program,
         presenter,
         bmux_tui_runtime::RuntimeConfig::default(),
     );
+    if connect_provider.is_some() {
+        // A form that opens later starts this polling itself.
+        let _ = handle.try_send(onboarding_program::OnboardingMessage::AuthProgress);
+    }
     let mut input = bmux_tui_runtime::TerminalInput::start::<onboarding_program::OnboardingProgram>(
         handle,
         onboarding_program::OnboardingMessage::InputFailed,

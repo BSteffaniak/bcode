@@ -78,6 +78,13 @@ impl OnboardingProgram {
         self.continuation
     }
 
+    /// Open the connection form at `provider`.
+    pub fn connect_provider(&mut self, provider: &str) {
+        let mut form = super::setup_connection_form::ConnectionForm::new(false);
+        form.choose_provider(provider);
+        self.connection_form = Some(form);
+    }
+
     fn refresh_persisted_state(&mut self) -> Result<(), TuiError> {
         self.health = self.store.health();
         self.readiness = self.store.readiness_report()?;
@@ -725,6 +732,28 @@ mod tests {
             restoration.await.unwrap();
         }
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn a_provider_named_at_the_start_opens_its_connection_form() {
+        let temp = tempfile::tempdir().unwrap();
+        let theme = crate::theme::resolve_configured_theme(
+            &bcode_config::TuiConfig::default(),
+            temp.path(),
+        );
+        let mut program = super::OnboardingProgram::new(
+            bcode_settings::SettingsStore::from_settings_db_path(temp.path().join("settings.db")),
+            crate::onboarding::OnboardingShell::from_reconciliation(
+                &[],
+                &bcode_settings::SetupConfigSummary::default().reconciliation_input(),
+            ),
+            &theme,
+            bmux_tui::geometry::Rect::new(0, 0, 80, 24),
+        )
+        .unwrap();
+        assert!(program.connection_form.is_none());
+        program.connect_provider("example");
+        assert!(program.connection_form.is_some());
     }
 
     #[test]

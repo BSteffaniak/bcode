@@ -954,9 +954,7 @@ async fn launch_connected(
             Box::pin(super::handle_onboard_command_in_shell(
                 shell,
                 &super::OnboardOptions {
-                    provider: Some(provider_id),
                     no_credential_discovery: no_discovery,
-                    experience_mode: super::OnboardExperienceMode::ControlCenter,
                     launch,
                     ..super::OnboardOptions::default()
                 },

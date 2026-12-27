@@ -978,6 +978,11 @@ async fn handle_cli(cli: Cli) -> Result<(), CliError> {
             control_center,
             secure_import_env,
         } => {
+            if control_center {
+                eprintln!(
+                    "warning: --control-center has no effect: setup and settings are the same screen, which `bcode onboard` opens."
+                );
+            }
             handle_onboard_flags(
                 reset,
                 onboard_output_mode(dry_run, non_interactive),
@@ -986,11 +991,6 @@ async fn handle_cli(cli: Cli) -> Result<(), CliError> {
                     OnboardLaunchMode::SkipLaunch
                 } else {
                     OnboardLaunchMode::LaunchWhenReady
-                },
-                if control_center {
-                    OnboardExperienceMode::ControlCenter
-                } else {
-                    OnboardExperienceMode::FirstRun
                 },
                 secure_import_env,
                 cli.no_credential_discovery,
@@ -2017,7 +2017,6 @@ async fn handle_onboard_flags(
     output_mode: OnboardOutputMode,
     provider: Option<String>,
     launch_mode: OnboardLaunchMode,
-    experience_mode: OnboardExperienceMode,
     secure_import_env: Option<String>,
     no_credential_discovery: bool,
 ) -> Result<(), CliError> {
@@ -2026,7 +2025,6 @@ async fn handle_onboard_flags(
         output_mode,
         provider,
         launch_mode,
-        experience_mode,
         secure_import_env,
         no_credential_discovery,
         // The `onboard` subcommand does not take execution-mode flags.
@@ -2060,20 +2058,12 @@ enum OnboardLaunchMode {
     SkipLaunch,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum OnboardExperienceMode {
-    #[default]
-    FirstRun,
-    ControlCenter,
-}
-
 #[derive(Debug, Clone, Default)]
 struct OnboardOptions {
     reset: bool,
     output_mode: OnboardOutputMode,
     provider: Option<String>,
     launch_mode: OnboardLaunchMode,
-    experience_mode: OnboardExperienceMode,
     secure_import_env: Option<String>,
     no_credential_discovery: bool,
     /// Launch-scoped turn defaults (such as `--yolo`) for the session onboarding starts.
@@ -2146,6 +2136,9 @@ fn print_onboarding_preview(
             .snapshot_text()
     );
     println!("Automatic credential discovery: {discovery_enabled}");
+    if let Some(provider) = &options.provider {
+        println!("Preview only: setup would open at connecting the provider '{provider}'.");
+    }
     if options.reset || options.secure_import_env.is_some() {
         println!("Preview only: reset and credential import were not performed.");
     }
@@ -2188,17 +2181,6 @@ async fn handle_onboard_command_impl(
     )
     .unwrap_or(u64::MAX);
     let detection = bcode_settings::detect_setup_environment_with_policy(discovery_enabled, now_ms);
-    store.put_control_state(
-        "onboarding.experience_mode",
-        &serde_json::json!({
-            "mode": match options.experience_mode {
-                OnboardExperienceMode::FirstRun => "first_run",
-                OnboardExperienceMode::ControlCenter => "control_center",
-            },
-            "selected_at_ms": now_ms,
-        }),
-        now_ms,
-    )?;
     store.save_setup_detection_snapshot(&detection)?;
     let config = bcode_config::load_config()?;
     let auth_detection = bcode_settings::detect_auth_security_from_config(&config);
@@ -2233,9 +2215,6 @@ async fn handle_onboard_command_impl(
     store.visit_onboarding_section(bcode_settings::SetupSectionId::Welcome, now_ms)?;
     let summary = bcode_settings::SetupConfigSummary::from_config(&config);
     let mut input = summary.reconciliation_input();
-    if let Some(provider) = options.provider.as_deref() {
-        println!("onboarding provider hint (not configured): {provider}");
-    }
     let progress = store.onboarding_progress()?;
     input.current_section = progress
         .and_then(|progress| progress.last_section)
@@ -2303,7 +2282,9 @@ async fn handle_onboard_launch_in_shell(
     store: &bcode_settings::SettingsStore,
     now_ms: u64,
 ) -> Result<(), CliError> {
-    let launch = shell.run_setup(discovery_enabled).await?;
+    let launch = shell
+        .run_setup_connecting(discovery_enabled, options.provider.as_deref())
+        .await?;
     if launch == bcode_settings::SetupContinuation::Launch
         && options.launch_mode == OnboardLaunchMode::LaunchWhenReady
     {
@@ -3178,14 +3159,15 @@ enum Commands {
         /// Print a non-interactive onboarding summary.
         #[arg(long)]
         non_interactive: bool,
-        /// Print a provider hint; it is neither preselected nor configured.
+        /// Open setup at connecting this provider, by its ID or name. Nothing is configured
+        /// until you confirm there.
         #[arg(long, value_name = "PROVIDER")]
         provider: Option<String>,
         /// Do not launch a session after onboarding completes.
         #[arg(long)]
         skip_launch: bool,
-        /// Record Settings / Control Center mode; the setup map opens unchanged.
-        #[arg(long)]
+        /// Accepted for compatibility without effect: setup and settings are one screen.
+        #[arg(long, hide = true)]
         control_center: bool,
         /// Securely import one detected environment credential into sshenv.
         #[arg(long = "secure-import-env", value_name = "ENV_VAR")]
@@ -21866,6 +21848,20 @@ fn print_model_usage_event(
 
 #[cfg(test)]
 mod auth_cli_tests {
+    #[test]
+    fn onboard_still_accepts_the_control_center_flag() {
+        use clap::Parser as _;
+        let cli = super::Cli::try_parse_from(["bcode", "onboard", "--control-center"])
+            .expect("scripts that pass the flag go on working");
+        assert!(matches!(
+            cli.command,
+            Some(super::Commands::Onboard {
+                control_center: true,
+                ..
+            })
+        ));
+    }
+
     #[test]
     fn credential_discovery_flag_is_global() {
         use clap::Parser as _;

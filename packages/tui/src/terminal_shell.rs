@@ -157,7 +157,20 @@ impl TerminalShell {
         &mut self,
         allow_discovery: bool,
     ) -> Result<bcode_settings::SetupContinuation, TuiError> {
-        let result = crate::run_setup_in_shell(self, allow_discovery).await;
+        self.run_setup_connecting(allow_discovery, None).await
+    }
+
+    /// [`Self::run_setup`], opened at connecting the provider with the ID or display name
+    /// `provider`. An unknown one is named, and the choice of providers is shown.
+    ///
+    /// # Errors
+    /// Returns setup, configuration, or terminal errors.
+    pub async fn run_setup_connecting(
+        &mut self,
+        allow_discovery: bool,
+        provider: Option<&str>,
+    ) -> Result<bcode_settings::SetupContinuation, TuiError> {
+        let result = crate::run_setup_in_shell(self, allow_discovery, provider).await;
         complete_runtime_screen(&mut self.handoff_blocked, result)
     }
 
