@@ -340,10 +340,10 @@ fn validate_recovery_writer(
 
 /// Normalize one canonical payload into the final current representation.
 ///
-/// `decode_current` must be the strict current persistence decoder. It runs once the envelope
-/// passes compatibility checks, and the payload's declared schema and kind then decide whether
-/// its result is used or a historical adapter applies. The resulting event schema is always the
-/// supplied current schema.
+/// `decode_current` must decode the current event shape without rejecting historical schema
+/// versions, or compatible historical events fail. It runs once the envelope passes compatibility
+/// checks, and the payload's declared schema and kind then decide whether its result is used or a
+/// historical adapter applies. The resulting event schema is always the supplied current schema.
 ///
 /// # Errors
 ///
@@ -418,8 +418,9 @@ fn historical_conversion_counts<'a>(
 
 /// Decode one canonical payload for writable migration.
 ///
-/// `decode_current` must be the strict current persistence decoder. The payload's
-/// declared schema and kind decide whether its result or a historical adapter is used.
+/// `decode_current` must decode the current event shape without rejecting historical
+/// schema versions. The payload's declared schema and kind decide whether its result
+/// or a historical adapter is used.
 ///
 /// # Errors
 ///
