@@ -1974,7 +1974,7 @@ pub struct DaemonStatus {
     /// Process identifier, when available.
     #[serde(default)]
     pub pid: Option<u32>,
-    /// Random per-process identity token.
+    /// Per-process identity token.
     #[serde(default)]
     pub instance_id: String,
     /// Daemon start time in Unix milliseconds.
