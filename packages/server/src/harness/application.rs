@@ -11,12 +11,16 @@ use bcode_harness_models::{
 use bcode_session_models::{ClientId, SessionId};
 use std::{sync::Arc, sync::atomic::Ordering};
 
+/// How long a page that is not to wait itself queues behind another one of its session. The other can
+/// be held until the native agent writes something, and records whatever that is.
+const QUEUES_FOR: std::time::Duration = std::time::Duration::from_secs(1);
+
 type ObservationGuards = std::collections::BTreeMap<
     (SessionId, u64, String, String),
     std::sync::Weak<tokio::sync::Mutex<()>>,
 >;
 
-fn observation_guard(
+pub(super) fn observation_guard(
     owner: &HarnessOwner,
 ) -> Result<Arc<tokio::sync::Mutex<()>>, ManagedHarnessError> {
     static GUARDS: std::sync::OnceLock<std::sync::Mutex<ObservationGuards>> =
@@ -180,7 +184,8 @@ impl<'a, S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessAppli
     /// `wait_millis` lets an adapter hold the page until native output arrives. Returns the
     /// committed page's progress: observations, hydration requests the host must answer and
     /// transient live updates. Live-only streaming pages are progress, so the daemon watch
-    /// asks for the next page immediately instead of backing off mid-stream.
+    /// asks for the next page immediately instead of backing off mid-stream. Without a wait it
+    /// leaves the page to another poller that holds one for long.
     /// # Errors
     /// Rejects stale caller/instance/generation, unavailable state and failed canonical commits.
     pub async fn poll_observations(
@@ -194,7 +199,14 @@ impl<'a, S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessAppli
             return Err(ManagedHarnessError::StaleOwner);
         }
         let guard = observation_guard(&initial)?;
-        let observer = guard.lock().await;
+        let observer = if wait_millis == 0 {
+            match tokio::time::timeout(QUEUES_FOR, guard.lock()).await {
+                Ok(observer) => observer,
+                Err(_) => return Ok(0),
+            }
+        } else {
+            guard.lock().await
+        };
         let owner = self.owner(query.session_id.into()).await?;
         if owner != initial {
             return Err(ManagedHarnessError::StaleOwner);

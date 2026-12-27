@@ -298,6 +298,12 @@ async fn attachment_poll_commits_empty_cursor_before_next_native_observe() {
             .as_deref(),
         Some("poll-3")
     );
+    // Whoever attaches does not wait for a page that somebody else holds.
+    let guard = super::application::observation_guard(&owner).unwrap();
+    let held = guard.lock().await;
+    assert_eq!(app.poll_observations(&query, 0).await.unwrap(), 0);
+    drop(held);
+    assert_eq!(calls.lock().await.len(), 3);
     assert_attachment_poll_history(&sessions, durable.session_id).await;
     let wrong = bcode_plugin_sdk::managed_session::ManagedSessionPollRequest {
         generation: 2,
