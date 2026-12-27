@@ -870,6 +870,7 @@ pub async fn go_on(options: GoOnOptions) -> Result<(), CliError> {
     let (mut sessions, mut failures) = (Vec::new(), 0);
     while let Some((session_id, told)) = told.next().await {
         let queued = matches!(told, Ok(GoesOn::Queued));
+        let went_on = matches!(told, Ok(GoesOn::Has | GoesOn::Queued | GoesOn::ByItself));
         let problem = told.as_ref().err().map(ToString::to_string);
         failures += usize::from(problem.is_some());
         if !options.json {
@@ -877,12 +878,13 @@ pub async fn go_on(options: GoOnOptions) -> Result<(), CliError> {
                 Ok(GoesOn::Has) => "goes on",
                 Ok(GoesOn::Queued) => "goes on as soon as its agent can take a message",
                 Ok(GoesOn::ByItself) => "went on meanwhile",
+                Ok(GoesOn::Cancelled) => "stays stopped, as its wait was cancelled meanwhile",
                 Err(_) => problem.as_deref().unwrap_or_default(),
             };
             println!("{session_id}  {words}");
         }
         sessions.push(serde_json::json!({
-            "session_id": session_id, "queued": queued, "problem": problem,
+            "session_id": session_id, "went_on": went_on, "queued": queued, "problem": problem,
         }));
     }
     if options.json {
@@ -904,6 +906,8 @@ enum GoesOn {
     Has,
     Queued,
     ByItself,
+    /// Somebody cancelled its wait, so that it gets no message.
+    Cancelled,
 }
 
 /// The sessions that a usage limit stopped, or only `session_id`.
@@ -917,12 +921,21 @@ async fn limited_sessions(session_id: Option<SessionId>) -> Result<Vec<SessionId
 }
 
 async fn tell_to_go_on(session_id: SessionId, text: &str) -> Result<GoesOn, CliError> {
-    let start = BcodeClient::default_endpoint()
-        .end_managed_limit_wait(session_id, managed::ManagedLimitAction::GoOn)
-        .await?
-        .starts_in_ms;
-    let Some(start) = start else {
-        return Ok(GoesOn::ByItself);
+    let ask = || async {
+        BcodeClient::default_endpoint()
+            .end_managed_limit_wait(session_id, managed::ManagedLimitAction::GoOn)
+            .await
+    };
+    let without_message = |answer: &managed::ManagedEndLimitWait| {
+        if answer.cancelled {
+            GoesOn::Cancelled
+        } else {
+            GoesOn::ByItself
+        }
+    };
+    let answer = ask().await?;
+    let Some(start) = answer.starts_in_ms else {
+        return Ok(without_message(&answer));
     };
     tokio::time::sleep(Duration::from_millis(start)).await;
     let directory = BcodeClient::default_endpoint_without_runtime_context()
@@ -934,7 +947,7 @@ async fn tell_to_go_on(session_id: SessionId, text: &str) -> Result<GoesOn, CliE
         Ok(false) => Ok(GoesOn::Has),
         Err(NotGiven {
             fate: Fate::WentOn, ..
-        }) => Ok(GoesOn::ByItself),
+        }) => Ok(without_message(&ask().await?)),
         Err(failure) => Err(failure.error),
     }
 }

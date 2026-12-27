@@ -26,6 +26,7 @@
 //! A wait that ends without the session going on, since that is switched off, leaves a session that
 //! the limit stopped ([`UsageLimits::all_stopped`]). It holds nothing back, and is kept until its
 //! agent gets a message or some days passed, so that all such sessions can be told to go on at once.
+//! So does a daemon that ends while the message to go on is under way, or before its turn ends.
 //!
 //! Whoever tells an agent to go on asks for a moment first ([`UsageLimits::next_start`]), since the
 //! sessions of one sign-in start apart from each other however they start. The submission ID of
@@ -40,7 +41,7 @@ use bcode_harness_models::{
 };
 use bcode_session_models::SessionId;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -149,7 +150,7 @@ enum Phase {
     Trying,
     /// Somebody cancelled the wait. Until the reset, queued input would only fail.
     Cancelled,
-    /// The limit is over, but the session did not go on.
+    /// The limit is over, but the session did not go on, or its daemon ended before that was known.
     Stopped,
 }
 
@@ -377,6 +378,8 @@ struct Inner {
     last_start: BTreeMap<String, u64>,
     /// When somebody lets a session go on that asked for a moment.
     reserved: BTreeMap<SessionId, u64>,
+    /// The sessions whose last wait somebody cancelled, and which did not go on since.
+    cancelled: BTreeSet<SessionId>,
 }
 
 impl Inner {
@@ -417,20 +420,55 @@ impl Inner {
             .collect::<Vec<_>>();
         for session in cancelled {
             self.remove(session);
+            self.cancelled.insert(session);
         }
     }
 
-    /// Go on with the wait of an ended daemon.
-    fn take_over(&mut self, stored: Stored, mut record: Record, now: u64) {
+    /// What another daemon has written down of `session` by now, if the limit still stops it.
+    fn foreign_stopped(&mut self, session: SessionId) -> Option<&Record> {
+        let path = self.foreign.get(&session)?.path.clone();
+        if cancel_mark(&path).exists() {
+            self.cancelled.insert(session);
+            return None;
+        }
+        let Some(record) = read(&path) else {
+            // One that is there is being written, as when its session goes on.
+            if !path.exists() {
+                self.foreign.remove(&session);
+            }
+            return None;
+        };
+        if record.phase == Phase::Cancelled {
+            self.cancelled.insert(session);
+        }
+        let foreign = self.foreign.get_mut(&session)?;
+        // Another wait than the one that ended here.
+        foreign.is_over &= foreign.record.reached_at_ms == record.reached_at_ms;
+        foreign.record = record;
+        (!foreign.is_over && is_stopped(&foreign.record)).then_some(&foreign.record)
+    }
+
+    /// Go on with the wait of an ended daemon. Its session may have `gone_on` here.
+    fn take_over(&mut self, stored: Stored, mut record: Record, gone_on: bool, now: u64) {
         if cancel_mark(&stored.path).exists() {
             let _ = std::fs::remove_file(cancel_mark(&stored.path));
             record.phase = Phase::Cancelled;
             record.continue_at_ms = None;
         }
         if matches!(record.phase, Phase::Claimed | Phase::Trying) {
-            // Its message was under way, or its turn ran, when the daemon ended.
-            stored.remove();
-            return;
+            if gone_on {
+                stored.remove();
+                return;
+            }
+            // Its message was under way, or its turn ran, when the daemon ended. It is not told
+            // again by itself, but somebody may do that.
+            if record.phase == Phase::Trying {
+                // The message of the turn that did not end is no sign that it went on.
+                record.position = None;
+            }
+            record.phase = Phase::Stopped;
+            record.claim = None;
+            record.continue_at_ms = None;
         }
         if record.phase == Phase::Waiting && !record.gave_up {
             record.continue_at_ms = self.continues.then(|| {
@@ -440,6 +478,9 @@ impl Inner {
             });
         }
         let session = record.session_id;
+        if record.phase == Phase::Cancelled {
+            self.cancelled.insert(session);
+        }
         let mut entry = Entry {
             record,
             stored: Some(stored),
@@ -568,6 +609,7 @@ impl UsageLimits {
             record.continue_at_ms = Some(record.schedule(now));
         }
         inner.foreign.remove(&session);
+        inner.cancelled.remove(&session);
         tracing::info!(%session, resets_at_ms = record.resets_at_ms, continue_at_ms = record.continue_at_ms, attempts = record.attempts, "session waits for its usage limit");
         inner.entries.insert(session, Entry { record, stored });
         inner.store(session);
@@ -603,13 +645,11 @@ impl UsageLimits {
         let mut inner = self.lock();
         inner.heed_cancellations();
         let Some(entry) = inner.entries.get_mut(&session) else {
-            let foreign = inner.foreign.get_mut(&session);
-            let is_stopped = (foreign.as_ref())
-                .is_some_and(|foreign| !foreign.is_over && is_stopped(&foreign.record));
-            if goes_on || asked && !is_stopped {
+            if goes_on || asked && inner.foreign_stopped(session).is_none() {
                 return Err(ClaimGone);
             }
-            return Ok(foreign.map(|foreign| {
+            inner.cancelled.remove(&session);
+            return Ok(inner.foreign.get_mut(&session).map(|foreign| {
                 foreign.is_over = true;
                 Interrupted::Foreign
             }));
@@ -638,6 +678,7 @@ impl UsageLimits {
             record.attempts = 0;
         }
         entry.save();
+        inner.cancelled.remove(&session);
         drop(inner);
         Ok(Some(Interrupted::Own(before)))
     }
@@ -674,14 +715,13 @@ impl UsageLimits {
     pub fn next_start(&self, session: SessionId, now: u64) -> Option<u64> {
         let mut inner = self.lock();
         inner.heed_cancellations();
-        let foreign = (inner.foreign.get(&session))
-            .filter(|foreign| !foreign.is_over)
-            .map(|foreign| &foreign.record);
-        let sign_in = (inner.entries.get(&session))
-            .map(|entry| &entry.record)
-            .or(foreign)
-            .filter(|record| is_stopped(record))
-            .map(|record| record.sign_in.clone())?;
+        let record = if inner.entries.contains_key(&session) {
+            (inner.entries.get(&session).map(|entry| &entry.record))
+                .filter(|record| is_stopped(record))
+        } else {
+            inner.foreign_stopped(session)
+        };
+        let sign_in = record?.sign_in.clone();
         // Whoever asks again gets the same moment, as only one of the messages counts.
         let farthest = inner.farthest(now);
         inner.reserved.retain(|_, at| (now..=farthest).contains(at));
@@ -717,6 +757,7 @@ impl UsageLimits {
         }
         if (inner.entries.get(&session)).is_some_and(|entry| entry.record.phase == Phase::Stopped) {
             inner.remove(session);
+            inner.cancelled.insert(session);
             return false;
         }
         let Some(entry) = inner
@@ -730,8 +771,32 @@ impl UsageLimits {
         entry.record.claim = None;
         entry.record.continue_at_ms = None;
         entry.save();
+        inner.cancelled.insert(session);
         drop(inner);
         true
+    }
+
+    /// Somebody cancelled a message to go on that was queued, so that `session` does not go on after
+    /// all. It is as if its wait was cancelled.
+    pub fn go_on_withdrawn(&self, session: SessionId) {
+        let mut inner = self.lock();
+        inner.cancelled.insert(session);
+        if let Some(entry) = inner.entries.get_mut(&session) {
+            if entry.record.phase == Phase::Trying {
+                entry.record.phase = Phase::Cancelled;
+                entry.record.continue_at_ms = None;
+                entry.save();
+            }
+        } else if let Some(foreign) = inner.foreign.get_mut(&session) {
+            foreign.is_over = false;
+            drop(inner);
+            self.cancel(session);
+        }
+    }
+
+    /// Whether somebody cancelled the last wait of `session`, which did not go on since.
+    pub fn was_cancelled(&self, session: SessionId) -> bool {
+        self.lock().cancelled.contains(&session)
     }
 
     /// Whether queued input stays queued, because it would only reach the limit again.
@@ -751,7 +816,9 @@ impl UsageLimits {
 
     /// Forget a deleted session.
     pub fn forget(&self, session: SessionId) {
-        self.lock().remove(session);
+        let mut inner = self.lock();
+        inner.remove(session);
+        inner.cancelled.remove(&session);
     }
 
     /// The wait of `session`, if it waits.
@@ -855,7 +922,10 @@ impl UsageLimits {
                 }
                 continue;
             };
-            inner.take_over(stored, record, now);
+            let gone_on = before.get(&record.session_id).is_some_and(|before| {
+                before.is_over && before.record.reached_at_ms == record.reached_at_ms
+            });
+            inner.take_over(stored, record, gone_on, now);
         }
     }
 

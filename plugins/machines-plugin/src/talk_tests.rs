@@ -198,6 +198,12 @@ fn it_is_told_which_agents_go_on_and_why_others_do_not() {
         told(&[good.clone(), good.clone()]),
         Ok("2 agents go on".to_owned())
     );
+    // Somebody cancelled the wait of another one meanwhile.
+    let cancelled = r#"{"session_id":"c","went_on":false,"queued":false,"problem":null}"#;
+    assert_eq!(
+        told(&[good.clone(), cancelled.to_owned()]),
+        Ok("one agent goes on".to_owned())
+    );
     let failed = ended(&list(&[good, session("\"its tool is not signed in\"")]), 1);
     assert_eq!(
         failed,

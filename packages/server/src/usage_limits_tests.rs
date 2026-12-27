@@ -2,7 +2,6 @@
 
 use super::*;
 use bcode_harness_models::{HarnessAuthCustody, HarnessCompleteness, HarnessTerminalDisposition};
-use std::collections::BTreeSet;
 
 /// 2026-01-01 00:00 UTC, in milliseconds.
 const T0: u64 = 1_767_225_600_000;
@@ -794,4 +793,65 @@ fn what_did_not_go_on_is_forgotten_after_some_days_or_a_cancellation() {
     assert_eq!(limits.all_stopped().len(), 1);
     assert_eq!(due(&limits, reset + STOPPED_KEPT), []);
     assert_eq!((limits.all_stopped().len(), files()), (0, 0));
+}
+
+#[test]
+fn what_another_daemon_did_meanwhile_counts_before_the_next_look_at_its_waits() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = waiting_limits(root.path());
+    let other = waiting_limits(root.path());
+    let sessions = [0; 4].map(|_| SessionId::new());
+    let [went_on, over, cancelled, marked] = sessions;
+    for session in sessions {
+        hit(&owner, session, Some(T0 + HOUR), T0);
+    }
+    other.adopt(T0);
+    writes(&owner, went_on, T0);
+    writes(&owner, over, T0);
+    let ended = page(over, vec![ended()]);
+    owner.observed(over, &sign_in("a"), &ended, None, T0);
+    assert!(owner.cancel(cancelled));
+    std::fs::write(
+        root.path().join(DIRECTORY).join(format!("{marked}.cancel")),
+        b"",
+    )
+    .unwrap();
+    for (session, is_cancelled) in [
+        (went_on, false),
+        (over, false),
+        (cancelled, true),
+        (marked, true),
+    ] {
+        assert!(asked(&other, session, "1", T0).is_err());
+        assert_eq!(other.next_start(session, T0), None);
+        assert_eq!(other.was_cancelled(session), is_cancelled);
+    }
+}
+
+#[test]
+fn a_session_whose_daemon_ended_while_it_went_on_can_be_told_to() {
+    let root = tempfile::tempdir().unwrap();
+    let first = waiting_limits(root.path());
+    let (claimed, tries) = (SessionId::new(), SessionId::new());
+    hit(&first, claimed, Some(T0 + MINUTE), T0);
+    let at = continues_at(&first, claimed);
+    assert_eq!(due(&first, at), [claimed]);
+    let observations = page(tries, vec![limit(Some(T0 + HOUR)), ended()]);
+    first.observed(tries, &sign_in("a"), &observations, Some(3), T0);
+    writes(&first, tries, at).unwrap();
+    drop(first);
+
+    let next = waiting_limits(root.path());
+    next.adopt(at);
+    let stopped = next.all_stopped();
+    let stopped = stopped.iter().map(|wait| wait.session_id);
+    assert_eq!(
+        stopped.collect::<BTreeSet<_>>(),
+        BTreeSet::from([claimed, tries])
+    );
+    // The message whose turn did not end is no sign that the session went on.
+    assert_eq!(next.position(tries), None);
+    // Neither goes on by itself.
+    assert_eq!((next.pending(), due(&next, at + 9 * HOUR)), (0, vec![]));
+    asked(&next, claimed, "1", at).unwrap().unwrap();
 }

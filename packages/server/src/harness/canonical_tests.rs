@@ -1343,6 +1343,50 @@ fn held(id: &str, text: &str) -> (String, String) {
 }
 
 #[tokio::test]
+async fn a_cancellation_withdraws_a_queued_message_to_go_on_and_no_other() {
+    use bcode_harness_models as harness;
+    let asked = format!("{}1", crate::usage_limits::ASKED_ID);
+    // One that was refused as busy got another identity.
+    let renewed = bcode_session_view::external_projection::next_resend_submission_id(&asked);
+    let queue = Box::pin(HeldInput::new(&["own", &asked, &renewed, "later"])).await;
+    let (state, session) = (&queue.state, queue.owner.session_id);
+    let limit = harness::HarnessObservation {
+        observation_id: "limit".into(),
+        session_id: session.to_string(),
+        generation: 1,
+        native_correlations: Vec::new(),
+        completeness: harness::HarnessCompleteness::Complete,
+        kind: harness::HarnessUsageLimit {
+            resets_at_ms: Some(5_000_000),
+            window: None,
+        }
+        .observation(),
+    };
+    let sign_in = harness::HarnessAuthBinding {
+        provider_id: "fake".into(),
+        profile: "a".into(),
+        credential_namespace: "/fake".into(),
+        custody: harness::HarnessAuthCustody::NativeManaged,
+    };
+    let limits = &state.usage_limits;
+    limits.configure(None, true, true);
+    limits.observed(session, &sign_in, &[limit], None, 1_000_000);
+    // It was queued, so the session waits no longer.
+    limits.turn_begins(session, &asked, 1_000_000).unwrap();
+    assert!(limits.waiting(session).is_none() && !limits.holds_input(session));
+
+    let cancel = || crate::harness_dispatch::cancel_limit_wait(state, session);
+    assert!(cancel().await.unwrap());
+    let own = [held("own", "own"), held("later", "later")];
+    assert_eq!(queue.held().await, own);
+    // They would only reach the limit.
+    assert!(limits.holds_input(session) && limits.was_cancelled(session));
+    assert!(limits.turn_begins(session, &asked, 1_000_000).is_err());
+    assert!(!cancel().await.unwrap());
+    assert_eq!(queue.held().await, own);
+}
+
+#[tokio::test]
 async fn a_message_that_can_never_be_sent_leaves_the_queue_and_history_tells_it() {
     let queue = Box::pin(HeldInput::new(&["invalid", "unsupported", "unauthorized"])).await;
     for (text, refusal) in [

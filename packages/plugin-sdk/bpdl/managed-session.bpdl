@@ -162,6 +162,8 @@ interface managed-session {
         waited: bool,
         /// In how many milliseconds the caller may give the agent a message to go on.
         starts_in_ms: u64?,
+        /// Whether somebody cancelled the wait, and the session did not go on since.
+        cancelled: bool,
     }
 
     /// Held input, oldest first, and whether a requested withdrawal took effect.

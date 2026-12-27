@@ -338,8 +338,15 @@ struct WentOn {
 #[derive(serde::Deserialize)]
 struct OneWentOn {
     session_id: String,
+    /// Not when somebody cancelled its wait meanwhile. An older Bcode does not tell.
+    #[serde(default = "yes")]
+    went_on: bool,
     #[serde(default)]
     problem: Option<String>,
+}
+
+const fn yes() -> bool {
+    true
 }
 
 /// How many agents go on, and why others do not. Nothing when the command did not come to its end.
@@ -366,7 +373,9 @@ fn went_on(output: &str) -> Option<Result<String, String>> {
             Some(format!("{}: {problem}", printable(&one.session_id)))
         })
         .collect();
-    let count = answer.sessions.len() - problems.len();
+    let count = (answer.sessions.iter())
+        .filter(|one| one.went_on && one.problem.is_none())
+        .count();
     let words = match count {
         0 if problems.is_empty() => "no agent is stopped by a usage limit".to_owned(),
         1 => "one agent goes on".to_owned(),

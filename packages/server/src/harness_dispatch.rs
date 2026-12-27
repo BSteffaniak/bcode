@@ -2347,6 +2347,10 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             if goes_on && self.runtime.holds_input(session) {
                 return Err(ManagedHarnessError::Conflict);
             }
+            // One that an earlier daemon queued goes out yet, though this one counts it as stopped.
+            if !goes_on && !queued_go_ons(state, session).await?.is_empty() {
+                return Err(ManagedHarnessError::WentOn);
+            }
             if let Some(position) = state.usage_limits.position(session)
                 && crate::usage_limits::moved_on(&state.sessions, session, position)
                     .await
@@ -3409,11 +3413,13 @@ async fn dispatch_request(
                     managed::ManagedEndLimitWait {
                         waited: start.is_some(),
                         starts_in_ms: start.map(|at| at - now),
+                        cancelled: start.is_none() && state.usage_limits.was_cancelled(session_id),
                     }
                 }
                 managed::ManagedLimitAction::Cancel => managed::ManagedEndLimitWait {
-                    waited: state.usage_limits.cancel(session_id),
+                    waited: cancel_limit_wait(state, session_id).await?,
                     starts_in_ms: None,
+                    cancelled: state.usage_limits.was_cancelled(session_id),
                 },
             };
             respond::<client::EndLimitWaitEndpoint>(&ended)
@@ -3425,6 +3431,50 @@ async fn dispatch_request(
         }
         _ => Err(failure(ManagedHarnessError::Invalid)),
     }
+}
+
+/// The messages in the queue of `session_id` by which somebody let it go on after a limit.
+async fn queued_go_ons(
+    state: &crate::ServerState,
+    session_id: SessionId,
+) -> Result<Vec<String>, ManagedHarnessError> {
+    let queued = state
+        .sessions
+        .native_input_queue(session_id, bcode_session::NativeInputQueueChange::List)
+        .await
+        .map_err(|_| ManagedHarnessError::Storage)?;
+    Ok((queued.into_iter())
+        .map(|input| input.submission_id)
+        .filter(|id| id.starts_with(crate::usage_limits::ASKED_ID))
+        .collect())
+}
+
+/// Neither wait for a usage limit any longer nor go on, also when the message for that is queued
+/// behind other work. Whether there was something to end. What the user queued stays.
+///
+/// # Errors
+/// Fails when the queued input cannot be read or withdrawn. The wait itself has ended then.
+pub async fn cancel_limit_wait(
+    state: &Arc<crate::ServerState>,
+    session_id: SessionId,
+) -> Result<bool, ErrorResponse> {
+    let mut ended = state.usage_limits.cancel(session_id);
+    for submission_id in queued_go_ons(state, session_id).await.map_err(failure)? {
+        let backend = state
+            .managed_sessions
+            .get()
+            .ok_or_else(|| failure(ManagedHarnessError::Unavailable))?;
+        // One that is being sent now is past this, and its turn has to be stopped.
+        if backend
+            .withdraw_queued_input(session_id, &submission_id)
+            .await
+            .map_err(failure)?
+        {
+            state.usage_limits.go_on_withdrawn(session_id);
+            ended = true;
+        }
+    }
+    Ok(ended)
 }
 
 /// The waits for a usage limit that a client asks for. They name sessions and times only.

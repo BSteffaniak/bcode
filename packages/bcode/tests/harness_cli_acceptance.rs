@@ -2076,6 +2076,7 @@ fn one_command_lets_every_agent_go_on_that_a_limit_stopped_and_no_other() {
             .iter()
             .map(|one| {
                 assert_eq!(one["problem"], Value::Null, "{}", told.output);
+                assert_eq!(one["went_on"], true, "{}", told.output);
                 one["session_id"].as_str().unwrap().to_owned()
             })
             .collect::<Vec<_>>()
