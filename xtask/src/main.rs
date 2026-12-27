@@ -480,27 +480,39 @@ fn discover_tesseract_upstream() -> Result<()> {
 }
 
 fn update_tesseract_policy(options: &Options) -> Result<()> {
-    let root = workspace_root();
-    let policy_path = root.join("packages/tesseract-sys/bundled/sync-policy.toml");
     let mut update = recommended_tesseract_policy_update(&discover_upstream_tesseract_state()?);
     if options.prune_tesseract_policy {
         let latest = update.policy.latest.clone();
         update.policy.versions.retain(|version| version == &latest);
         update.tesseract_added.clear();
     }
-    let rendered = render_tesseract_sync_policy(&update.policy);
-    write_generated_file(&policy_path, &rendered, options)?;
-    println!(
-        "{} Tesseract policy: default={}, latest={}, versions={}, leptonica={}, tessdata={}",
-        options.generated_write_mode.outcome("updated"),
-        update.policy.default,
-        update.policy.latest,
-        update.policy.versions.join(","),
-        update.policy.leptonica_default,
-        update.policy.tessdata_commit
-    );
+    let report = apply_tesseract_policy(&workspace_root(), &update.policy, options, sha256_url)?;
+    println!("{report}");
+    Ok(())
+}
+
+/// Write `policy` and everything generated from it below `root`, and say what happened.
+///
+/// `checksum` returns the SHA-256 of what a URL serves.
+fn apply_tesseract_policy(
+    root: &Path,
+    policy: &TesseractSyncPolicy,
+    options: &Options,
+    checksum: impl Fn(&str) -> Result<String>,
+) -> Result<String> {
+    let policy_path = root.join("packages/tesseract-sys/bundled/sync-policy.toml");
+    write_generated_file(&policy_path, &render_tesseract_sync_policy(policy), options)?;
     // Not read back from the file, which a dry run leaves as it was.
-    sync_tesseract_catalog(&update.policy, options)
+    let catalog = sync_tesseract_catalog(root, policy, options, checksum)?;
+    Ok(format!(
+        "{} Tesseract policy: default={}, latest={}, versions={}, leptonica={}, tessdata={}\n{catalog}",
+        options.generated_write_mode.outcome("updated"),
+        policy.default,
+        policy.latest,
+        policy.versions.join(","),
+        policy.leptonica_default,
+        policy.tessdata_commit
+    ))
 }
 
 fn discover_upstream_tesseract_state() -> Result<UpstreamTesseractState> {
@@ -637,11 +649,19 @@ fn render_tesseract_sync_policy(policy: &TesseractSyncPolicy) -> String {
 fn update_tesseract_catalog(options: &Options) -> Result<()> {
     let root = workspace_root();
     let policy_path = root.join("packages/tesseract-sys/bundled/sync-policy.toml");
-    sync_tesseract_catalog(&read_tesseract_sync_policy(&policy_path)?, options)
+    let policy = read_tesseract_sync_policy(&policy_path)?;
+    let report = sync_tesseract_catalog(&root, &policy, options, sha256_url)?;
+    println!("{report}");
+    Ok(())
 }
 
-fn sync_tesseract_catalog(policy: &TesseractSyncPolicy, options: &Options) -> Result<()> {
-    let root = workspace_root();
+/// Write the catalog and the features of `policy` below `root`, and say what happened.
+fn sync_tesseract_catalog(
+    root: &Path,
+    policy: &TesseractSyncPolicy,
+    options: &Options,
+    checksum: impl Fn(&str) -> Result<String>,
+) -> Result<String> {
     let catalog_path = root.join("packages/tesseract-sys/bundled/catalog.generated.toml");
     validate_tesseract_sync_policy(policy)?;
 
@@ -650,7 +670,7 @@ fn sync_tesseract_catalog(policy: &TesseractSyncPolicy, options: &Options) -> Re
         .iter()
         .map(|version| {
             let url = tesseract_source_url(version);
-            let sha256 = sha256_url(&url)?;
+            let sha256 = checksum(&url)?;
             Ok(ResolvedTesseractVersion {
                 version: version.clone(),
                 url,
@@ -662,7 +682,7 @@ fn sync_tesseract_catalog(policy: &TesseractSyncPolicy, options: &Options) -> Re
 
     let leptonica_url = leptonica_source_url(&policy.leptonica_default);
     let leptonica = ResolvedArtifact {
-        sha256: sha256_url(&leptonica_url)?,
+        sha256: checksum(&leptonica_url)?,
         url: leptonica_url,
     };
     let tessdata = policy
@@ -673,7 +693,7 @@ fn sync_tesseract_catalog(policy: &TesseractSyncPolicy, options: &Options) -> Re
             Ok((
                 language.clone(),
                 ResolvedArtifact {
-                    sha256: sha256_url(&url)?,
+                    sha256: checksum(&url)?,
                     url,
                 },
             ))
@@ -682,15 +702,14 @@ fn sync_tesseract_catalog(policy: &TesseractSyncPolicy, options: &Options) -> Re
 
     let catalog = render_tesseract_catalog(policy, &resolved_tesseract, &leptonica, &tessdata);
     write_generated_file(&catalog_path, &catalog, options)?;
-    sync_tesseract_feature_blocks(&root, policy, options)?;
+    sync_tesseract_feature_blocks(root, policy, options)?;
 
-    println!(
+    Ok(format!(
         "{} bundled Tesseract catalog: {} version(s), {} tessdata language(s)",
         options.generated_write_mode.outcome("synced"),
         policy.versions.len(),
         policy.tessdata_languages.len()
-    );
-    Ok(())
+    ))
 }
 
 fn read_tesseract_sync_policy(path: &Path) -> Result<TesseractSyncPolicy> {
@@ -4396,6 +4415,58 @@ mod tests {
                 "{manifest} feature block drifted from the Tesseract feature generator"
             );
         }
+    }
+
+    #[test]
+    fn a_dry_run_shows_the_catalog_of_the_proposed_policy_and_writes_nothing() {
+        const GENERATED: [&str; 2] = [
+            "packages/tesseract-sys/bundled/sync-policy.toml",
+            "packages/tesseract-sys/bundled/catalog.generated.toml",
+        ];
+        let root = workspace_root();
+        let temp = tempfile::tempdir().expect("temp dir");
+        let files = GENERATED.into_iter().chain(TESSERACT_FEATURE_MANIFESTS);
+        for file in files.clone() {
+            let destination = temp.path().join(file);
+            fs::create_dir_all(destination.parent().expect("parent")).expect("directory");
+            fs::copy(root.join(file), destination).expect("copy");
+        }
+        let contents = || {
+            files
+                .clone()
+                .map(|file| fs::read_to_string(temp.path().join(file)).expect("file"))
+                .collect::<Vec<_>>()
+        };
+        let before = contents();
+        let mut proposed =
+            read_tesseract_sync_policy(&temp.path().join(GENERATED[0])).expect("policy");
+        proposed.versions.push("5.999.0".to_owned());
+        proposed.latest = "5.999.0".to_owned();
+        let apply = |mode| {
+            let options = Options {
+                generated_write_mode: mode,
+                ..Options::help()
+            };
+            apply_tesseract_policy(temp.path(), &proposed, &options, |_| Ok("0".repeat(64)))
+        };
+
+        let report = apply(GeneratedWriteMode::DryRun).expect("dry run");
+        assert_eq!(contents(), before);
+        let catalog = format!(
+            "dry run, nothing written: bundled Tesseract catalog: {} version(s)",
+            proposed.versions.len()
+        );
+        assert!(report.contains(&catalog), "{report}");
+        assert!(report.contains("latest=5.999.0"), "{report}");
+        assert!(apply(GeneratedWriteMode::Check).is_err());
+        assert_eq!(contents(), before);
+
+        // The same policy does change every file when it is written.
+        apply(GeneratedWriteMode::Write).expect("write");
+        let written = contents();
+        assert!(written.iter().zip(&before).all(|(new, old)| new != old));
+        assert!(written[1].contains("5.999.0"));
+        apply(GeneratedWriteMode::Check).expect("up to date");
     }
 
     #[test]
