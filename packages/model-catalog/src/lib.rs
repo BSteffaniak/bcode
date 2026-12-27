@@ -4129,8 +4129,8 @@ status = "stable"
         let provider = document.providers.get_mut("bedrock").expect("bedrock");
         let entry = provider
             .models
-            .get_mut("anthropic.claude-sonnet-4")
-            .expect("sonnet family");
+            .get_mut("anthropic.claude-haiku-4")
+            .expect("haiku family");
         entry.pricing = Some(CatalogPricing {
             currency: "USD".to_string(),
             unit: bcode_model_catalog_models::CatalogPricingUnit::PerMillionTokens,
@@ -4147,19 +4147,298 @@ status = "stable"
         let canonical = catalog
             .enrich_model(
                 "bedrock",
-                test_model_info("anthropic.claude-sonnet-4-20250514-v1:0"),
+                test_model_info("anthropic.claude-haiku-4-5-20251001-v1:0"),
             )
             .pricing
             .expect("canonical pricing");
         let regional = catalog
             .enrich_model(
                 "bedrock",
-                test_model_info("us.anthropic.claude-sonnet-4-20250514-v1:0"),
+                test_model_info("us.anthropic.claude-haiku-4-5-20251001-v1:0"),
             )
             .pricing
             .expect("regional pricing");
 
         assert_eq!(regional, canonical);
+    }
+
+    /// Cost in micros of one request, priced like the usage that the Bedrock plugin reports.
+    fn bedrock_cost(
+        catalog: &ModelCatalog,
+        model_id: &str,
+        cache_ttl_seconds: Option<u64>,
+        [input, cache_read, cache_write, output]: [u32; 4],
+    ) -> Option<u64> {
+        use bcode_model::ModelPricingBucket as Bucket;
+        let total = input + cache_read + cache_write;
+        let usage = bcode_model::TokenUsage {
+            input_tokens: Some(total),
+            output_tokens: Some(output),
+            cached_input_tokens: Some(cache_read),
+            cache_write_input_tokens: Some(cache_write),
+            details: [
+                (Bucket::Input, input, None),
+                (Bucket::CacheReadInput, cache_read, None),
+                (Bucket::CacheWriteInput, cache_write, cache_ttl_seconds),
+                (Bucket::Output, output, None),
+            ]
+            .into_iter()
+            .filter(|(_, tokens, _)| *tokens > 0)
+            .map(
+                |(bucket, tokens, cache_ttl_seconds)| bcode_model::ModelTokenUsageDetail {
+                    bucket,
+                    modality: bcode_model::ModelTokenModality::Text,
+                    tokens,
+                    cache_ttl_seconds,
+                },
+            )
+            .collect(),
+            pricing_context: bcode_model::ModelPricingContext {
+                service_tier: Some("standard".to_string()),
+                invocation_class: Some(bcode_model::ModelInvocationClass::OnDemand),
+                billing_scope: Some(bcode_model::model_billing_scope_from_effective_id(model_id)),
+                request_input_tokens: Some(u64::from(total)),
+                cache_ttl_seconds,
+            },
+            ..bcode_model::TokenUsage::default()
+        };
+        catalog
+            .enrich_model("bedrock", test_model_info(model_id))
+            .pricing?
+            .estimate_cost(&usage)
+            .map(|estimate| estimate.total_micros)
+    }
+
+    /// ID, display name, API and default effort. Only the bare IDs of models that Mantle serves use
+    /// Messages.
+    const NEWER_CLAUDE_IDS: &[(&str, &str, bcode_model::ModelApiSurface, &str)] = {
+        use bcode_model::ModelApiSurface::{Converse, Messages};
+        &[
+            (
+                "global.anthropic.claude-opus-5-6",
+                "Claude Opus 5.6",
+                Converse,
+                "medium",
+            ),
+            (
+                "us.anthropic.claude-opus-5-6",
+                "Claude Opus 5.6",
+                Converse,
+                "medium",
+            ),
+            (
+                "anthropic.claude-opus-5-5",
+                "Claude Opus 5.5",
+                Messages,
+                "medium",
+            ),
+            (
+                "eu.anthropic.claude-opus-5-5",
+                "Claude Opus 5.5",
+                Converse,
+                "medium",
+            ),
+            (
+                "global.anthropic.claude-sonnet-5-6",
+                "Claude Sonnet 5.6",
+                Converse,
+                "medium",
+            ),
+            (
+                "anthropic.claude-sonnet-5-5",
+                "Claude Sonnet 5.5",
+                Messages,
+                "high",
+            ),
+            (
+                "global.anthropic.claude-sonnet-5-5",
+                "Claude Sonnet 5.5",
+                Converse,
+                "high",
+            ),
+            (
+                "anthropic.claude-haiku-5-5",
+                "Claude Haiku 5.5",
+                Messages,
+                "medium",
+            ),
+            (
+                "global.anthropic.claude-haiku-5-5",
+                "Claude Haiku 5.5",
+                Converse,
+                "medium",
+            ),
+            (
+                "eu.anthropic.claude-fable-5-2",
+                "Claude Fable 5.2",
+                Converse,
+                "high",
+            ),
+            (
+                "global.anthropic.claude-mythos-5-2",
+                "Claude Mythos 5.2",
+                Converse,
+                "high",
+            ),
+        ]
+    };
+
+    #[test]
+    fn bedrock_newer_claude_ids_resolve_to_their_own_model() {
+        let catalog = ModelCatalog::load_bundled().expect("catalog should load");
+        for (model_id, name, surface, default_effort) in NEWER_CLAUDE_IDS.iter().copied() {
+            let model = catalog.enrich_model("bedrock", test_model_info(model_id));
+            assert_eq!(model.display_name, name, "{model_id}");
+            assert_eq!(model.api_surface, Some(surface), "{model_id}");
+            assert_eq!(model.context_window, Some(1_000_000), "{model_id}");
+            assert_eq!(model.max_output_tokens, Some(128_000), "{model_id}");
+            let reasoning = model.reasoning.expect("reasoning metadata");
+            assert_eq!(
+                reasoning.control,
+                Some(bcode_model::ReasoningControl::Adaptive),
+                "{model_id}"
+            );
+            assert_eq!(
+                reasoning.default_effort.as_deref(),
+                Some(default_effort),
+                "{model_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn bedrock_newer_claude_requests_cost_the_rate_of_their_id() {
+        let catalog = ModelCatalog::load_bundled().expect("catalog should load");
+        // The cost is that of 10,000 input, 10,000 cache read, 10,000 cache write and 1,000
+        // output tokens. Only Messages reports the lifetime of a cache write.
+        for (model_id, cache_ttl_seconds, cost) in [
+            ("global.anthropic.claude-opus-5-6", None, 112_000),
+            ("us.anthropic.claude-opus-5-6", None, 123_200),
+            ("anthropic.claude-opus-5-5", Some(300), 123_200),
+            ("eu.anthropic.claude-opus-5-5", None, 123_200),
+            ("global.anthropic.claude-sonnet-5-6", None, 56_000),
+            ("anthropic.claude-sonnet-5-5", Some(300), 61_600),
+            ("global.anthropic.claude-sonnet-5-5", None, 56_000),
+            ("anthropic.claude-haiku-5-5", Some(300), 3_135),
+            ("global.anthropic.claude-haiku-5-5", None, 2_850),
+            ("eu.anthropic.claude-fable-5-2", None, 244_200),
+            ("global.anthropic.claude-mythos-5-2", None, 222_000),
+        ] {
+            assert_eq!(
+                bedrock_cost(
+                    &catalog,
+                    model_id,
+                    cache_ttl_seconds,
+                    [10_000, 10_000, 10_000, 1_000]
+                ),
+                Some(cost),
+                "{model_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn bedrock_newer_claude_entries_capture_no_other_model() {
+        let catalog = ModelCatalog::load_bundled().expect("catalog should load");
+        for (model_id, name) in [
+            ("global.anthropic.claude-opus-5", "Claude Opus 5"),
+            ("us.anthropic.claude-opus-5-v1:0", "Claude Opus 5"),
+            ("global.anthropic.claude-opus-4-8", "Claude Opus 4.8"),
+            ("global.anthropic.claude-opus-4-7", "Claude Opus 4.7"),
+            ("global.anthropic.claude-sonnet-5", "Claude Sonnet 5"),
+            ("global.anthropic.claude-fable-5", "Claude Fable 5"),
+            ("global.anthropic.claude-fable-5-1", "Claude Fable 5.1"),
+            ("anthropic.claude-mythos-5", "Claude Mythos 5"),
+        ] {
+            let model = catalog.enrich_model("bedrock", test_model_info(model_id));
+            assert_eq!(model.display_name, name, "{model_id}");
+        }
+        // A later model that the catalog does not know yet must not get the price of an older one.
+        for model_id in [
+            "global.anthropic.claude-opus-5-9",
+            "global.anthropic.claude-sonnet-5-9",
+            "global.anthropic.claude-haiku-5-9",
+            "global.anthropic.claude-fable-5-9",
+            "global.anthropic.claude-mythos-5-9",
+        ] {
+            let model = catalog.enrich_model("bedrock", test_model_info(model_id));
+            assert!(model.pricing.is_none(), "{model_id} must have no price");
+        }
+        // GovCloud rates are higher than the encoded ones.
+        assert_eq!(
+            bedrock_cost(
+                &catalog,
+                "us-gov.anthropic.claude-opus-5-6",
+                None,
+                [10_000, 0, 0, 1_000]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn bedrock_haiku_5_5_charges_long_prompts_at_the_higher_rate() {
+        let catalog = ModelCatalog::load_bundled().expect("catalog should load");
+        let model_id = "global.anthropic.claude-haiku-5-5";
+        assert_eq!(
+            bedrock_cost(&catalog, model_id, None, [100_000, 0, 0, 1_000]),
+            Some(10_500)
+        );
+        // Cache reads count towards the threshold, and the higher rates apply to every token.
+        assert_eq!(
+            bedrock_cost(&catalog, model_id, None, [100_000, 100_000, 0, 1_000]),
+            Some(57_500)
+        );
+    }
+
+    #[test]
+    fn bedrock_claude_4_6_uses_adaptive_thinking_and_its_own_limits() {
+        let catalog = ModelCatalog::load_bundled().expect("catalog should load");
+        for (model_id, max_output_tokens) in [
+            ("us.anthropic.claude-opus-4-6-v1", 128_000),
+            ("global.anthropic.claude-sonnet-4-6", 64_000),
+        ] {
+            let model = catalog.enrich_model("bedrock", test_model_info(model_id));
+            assert_eq!(model.context_window, Some(1_000_000), "{model_id}");
+            assert_eq!(model.max_output_tokens, Some(max_output_tokens));
+            let reasoning = model.reasoning.expect("reasoning metadata");
+            assert_eq!(
+                reasoning.control,
+                Some(bcode_model::ReasoningControl::Adaptive),
+                "{model_id}"
+            );
+            assert_eq!(
+                bcode_model::ordered_reasoning_effort_values(&reasoning.effort_values),
+                ["low", "medium", "high", "max"]
+            );
+        }
+    }
+
+    #[test]
+    fn bedrock_does_not_offer_legacy_or_retired_claude_models() {
+        let catalog = ModelCatalog::load_bundled().expect("catalog should load");
+        for (model_id, selected_is_visible) in [
+            ("us.anthropic.claude-opus-4-5-20251101-v1:0", true),
+            ("us.anthropic.claude-opus-4-1-20250805-v1:0", true),
+            ("global.anthropic.claude-sonnet-4-5-20250929-v1:0", true),
+            ("us.anthropic.claude-sonnet-4-20250514-v1:0", false),
+            ("us.anthropic.claude-3-7-sonnet-20250219-v1:0", false),
+            ("anthropic.claude-3-5-sonnet-20241022-v2:0", false),
+            ("anthropic.claude-3-haiku-20240307-v1:0", false),
+        ] {
+            let mut models = [catalog.enrich_model("bedrock", test_model_info(model_id))];
+            assert_ne!(models[0].visibility, ModelVisibility::Visible, "{model_id}");
+            catalog.keep_deprecated_models(
+                "bedrock",
+                &mut models,
+                &BTreeSet::from([model_id.to_string()]),
+            );
+            assert_eq!(
+                models[0].visibility == ModelVisibility::Visible,
+                selected_is_visible,
+                "{model_id}"
+            );
+        }
     }
 
     fn test_model_info(model_id: &str) -> bcode_model::ModelInfo {
@@ -4372,9 +4651,9 @@ status = "stable"
     fn bedrock_converse_models_remain_visible() {
         let catalog = ModelCatalog::load_bundled().expect("catalog should load");
         for model_id in [
-            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-            "us.anthropic.claude-opus-4-1-20250805-v1:0",
-            "anthropic.claude-3-7-sonnet-20250219-v1:0",
+            "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            "global.anthropic.claude-sonnet-4-6",
+            "eu.anthropic.claude-opus-4-6-v1",
         ] {
             let discovered = bcode_model::ModelInfo {
                 model_id: model_id.to_string(),
@@ -4642,7 +4921,7 @@ status = "stable"
             ("us.anthropic.claude-fable-5-20250101-v1:0", true),
             ("global.anthropic.claude-fable-5-1", true),
             ("us.anthropic.claude-haiku-5-20250101-v1:0", false),
-            ("us.anthropic.claude-mythos-5-20250101-v1:0", false),
+            ("us.anthropic.claude-mythos-5-20250101-v1:0", true),
         ] {
             let discovered = bcode_model::ModelInfo {
                 model_id: model_id.to_string(),
@@ -5203,7 +5482,7 @@ status = "stable"
             .model("bedrock", "anthropic.claude-fable-5-1")
             .expect("Fable 5.1 entry");
         let cache = cache_info_from_catalog(&fable.capabilities);
-        assert_eq!(cache.min_prefix_tokens, Some(1_024));
+        assert_eq!(cache.min_prefix_tokens, Some(512));
         assert!(
             cache
                 .capabilities
@@ -5215,7 +5494,7 @@ status = "stable"
             ..ModelCacheInfo::default()
         };
         merge_model_cache(&mut merged, &fable.capabilities);
-        assert_eq!(merged.min_prefix_tokens, Some(1_024));
+        assert_eq!(merged.min_prefix_tokens, Some(512));
 
         let mut left = fable.capabilities.clone();
         left.prompt_cache_min_prefix_tokens = Some(2_048);
@@ -5243,8 +5522,12 @@ status = "stable"
         const VERIFIED: &[&str] = &["anthropic.claude-opus-5", "anthropic.claude-fable-5-1"];
         const UNVERIFIED: &[&str] = &[
             "anthropic.claude-opus-4-7",
+            "anthropic.claude-opus-4-8",
+            "anthropic.claude-opus-5-5",
             "anthropic.claude-sonnet-5",
+            "anthropic.claude-sonnet-5-5",
             "anthropic.claude-haiku-5",
+            "anthropic.claude-haiku-5-5",
             "anthropic.claude-fable-5",
             "anthropic.claude-mythos-5",
         ];
@@ -5709,10 +5992,14 @@ status = "stable"
             [
                 "anthropic.claude-fable-5",
                 "anthropic.claude-fable-5-1",
+                "anthropic.claude-haiku-5-5",
                 "anthropic.claude-mythos-5",
                 "anthropic.claude-opus-4-7",
+                "anthropic.claude-opus-4-8",
                 "anthropic.claude-opus-5",
+                "anthropic.claude-opus-5-5",
                 "anthropic.claude-sonnet-5",
+                "anthropic.claude-sonnet-5-5",
             ]
             .map(str::to_string)
             .into()

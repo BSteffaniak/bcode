@@ -56,7 +56,7 @@ prompt_cache = true
 model_id = "anthropic.claude-3-7-sonnet"
 display_name = "Claude 3.7 Sonnet"
 aliases = ["*claude-3-7-sonnet*", "*claude-3-7*"]
-status = "stable"
+status = "unavailable"
 bcode_support = "supported"
 family = "claude"
 context_window = 200000
@@ -138,11 +138,10 @@ effort_values = ["low", "medium", "high", "xhigh", "max"]
 default_effort = "high"
 raw_reasoning_supported = true
 
-# Messages-API-only Anthropic models ("bedrock-mantle"). These are served through the Anthropic
-# Messages API (`/anthropic/v1/messages`) and cannot be driven by the Converse adapter, so they
-# are marked with `api_surface = "messages"` and the provider routes them through the
-# `InvokeModelWithResponseStream` Messages adapter instead. Longest-match aliases ensure these
-# version-specific globs win over the broad Converse family entries above.
+# Anthropic models on the Messages API of `bedrock-mantle` (`/anthropic/v1/messages`). They are
+# marked with `api_surface = "messages"`, and the provider routes them through its Messages adapter.
+# Longest-match aliases ensure these version-specific globs win over the broad Converse family
+# entries above.
 #
 # Do not add a model here merely because it requires adaptive thinking. Adaptive thinking is
 # supported over Converse via `additionalModelRequestFields`; that is expressed by
@@ -150,7 +149,7 @@ raw_reasoning_supported = true
 [models."anthropic.claude-opus-4-7"]
 model_id = "anthropic.claude-opus-4-7"
 display_name = "Claude Opus 4.7"
-aliases = ["*claude-opus-4-7*", "*claude-opus-4-8*"]
+aliases = ["*claude-opus-4-7*"]
 status = "stable"
 bcode_support = "supported"
 family = "claude"
@@ -169,10 +168,35 @@ reasoning = true
 
 # Adaptive-thinking models must advertise effort values: the host only sends
 # `output_config.effort` when the requested value is one the model declares, and adaptive Claude
-# allocates its own depth from that effort. `xhigh` is accepted by the Opus 4.7+, Sonnet 5, and
-# Fable 5 generations; the narrower lines below stop at `high`.
+# allocates its own depth from that effort. `xhigh` and `max` are accepted by Claude 4.7 and
+# later.
 [models."anthropic.claude-opus-4-7".reasoning]
-effort_values = ["low", "medium", "high", "xhigh"]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "high"
+raw_reasoning_supported = true
+
+[models."anthropic.claude-opus-4-8"]
+model_id = "anthropic.claude-opus-4-8"
+display_name = "Claude Opus 4.8"
+aliases = ["*claude-opus-4-8*"]
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "messages"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "messages", integration = "bcode" }]
+thinking_mode = "adaptive"
+
+[models."anthropic.claude-opus-4-8".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+reasoning = true
+
+[models."anthropic.claude-opus-4-8".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
 default_effort = "high"
 raw_reasoning_supported = true
 
@@ -197,7 +221,7 @@ tool_use = true
 reasoning = true
 
 [models."anthropic.claude-sonnet-5".reasoning]
-effort_values = ["low", "medium", "high", "xhigh"]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
 default_effort = "high"
 raw_reasoning_supported = true
 
@@ -224,6 +248,1414 @@ reasoning = true
 effort_values = ["low", "medium", "high"]
 default_effort = "high"
 raw_reasoning_supported = true
+
+# Newer Claude models, each with its own limits and prices.
+#
+# AWS serves these models on two endpoints, and the model ID decides which one can answer:
+#
+#   * `bedrock-mantle` (Anthropic Messages) accepts only the bare `anthropic.` ID, and serves only
+#     some models. Those bare IDs are `api_surface = "messages"`.
+#   * `bedrock-runtime` accepts the `us.`, `eu.`, `global.` and other inference profile IDs, with
+#     adaptive thinking over Converse. These entries are `api_surface = "converse"`, and own the
+#     glob, so that profile ARNs also resolve to them. Models that Mantle does not serve have only
+#     this kind of entry.
+#
+# Prices are the Standard tier of the AWS Price List (AmazonBedrockFoundationModels, us-east-1):
+# `global` is Global CRIS; `geo` and `in_region` are the regional rate. Profile entries price only
+# `geo` and `global`, so that an ID whose scope is not known, such as the dearer `us-gov.`, gets no
+# price instead of a wrong one. Converse cache points always have the 5-minute lifetime, so its
+# entries advertise no selectable TTL and price cache writes at the 5-minute rate.
+#
+# `structured_outputs` is left out of the bare entries: it is not verified that these models accept
+# the forced tool that the Mantle adapter uses for it.
+[models."anthropic.claude-opus-5-6"]
+model_id = "anthropic.claude-opus-5-6"
+display_name = "Claude Opus 5.6"
+aliases = ["*claude-opus-5-6*"]
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "converse"
+thinking_mode = "adaptive"
+
+[models."anthropic.claude-opus-5-6".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+revision = "aws-price-list-2026-12-01"
+
+[[models."anthropic.claude-opus-5-6".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 4400000
+
+[[models."anthropic.claude-opus-5-6".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 220000
+
+[[models."anthropic.claude-opus-5-6".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 5500000
+
+[[models."anthropic.claude-opus-5-6".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 22000000
+
+[[models."anthropic.claude-opus-5-6".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 4000000
+
+[[models."anthropic.claude-opus-5-6".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 200000
+
+[[models."anthropic.claude-opus-5-6".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 5000000
+
+[[models."anthropic.claude-opus-5-6".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 20000000
+
+[models."anthropic.claude-opus-5-6".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+prompt_cache = true
+explicit_prompt_cache = true
+reasoning = true
+required_tool_choice = false
+named_tool_choice = false
+prompt_cache_min_prefix_tokens = 512
+
+[models."anthropic.claude-opus-5-6".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+raw_reasoning_supported = true
+
+[models."anthropic.claude-opus-5-5"]
+model_id = "anthropic.claude-opus-5-5"
+display_name = "Claude Opus 5.5"
+aliases = []
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "messages"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "messages", integration = "bcode" }]
+thinking_mode = "adaptive"
+
+[models."anthropic.claude-opus-5-5".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+revision = "aws-price-list-2026-11-01"
+
+[[models."anthropic.claude-opus-5-5".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "in_region"
+price_micros = 4400000
+
+[[models."anthropic.claude-opus-5-5".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "in_region"
+price_micros = 220000
+
+[[models."anthropic.claude-opus-5-5".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+cache_ttl_seconds = 300
+billing_scope = "in_region"
+price_micros = 5500000
+
+[[models."anthropic.claude-opus-5-5".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+cache_ttl_seconds = 3600
+billing_scope = "in_region"
+price_micros = 8800000
+
+[[models."anthropic.claude-opus-5-5".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "in_region"
+price_micros = 22000000
+
+[models."anthropic.claude-opus-5-5".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+prompt_cache = true
+explicit_prompt_cache = true
+reasoning = true
+required_tool_choice = false
+named_tool_choice = false
+prompt_cache_ttl_seconds = [300, 3600]
+prompt_cache_min_prefix_tokens = 512
+
+[models."anthropic.claude-opus-5-5".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+raw_reasoning_supported = true
+
+[models."global.anthropic.claude-opus-5-5"]
+model_id = "global.anthropic.claude-opus-5-5"
+display_name = "Claude Opus 5.5"
+aliases = ["*claude-opus-5-5*"]
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "converse"
+thinking_mode = "adaptive"
+
+[models."global.anthropic.claude-opus-5-5".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+revision = "aws-price-list-2026-11-01"
+
+[[models."global.anthropic.claude-opus-5-5".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 4400000
+
+[[models."global.anthropic.claude-opus-5-5".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 220000
+
+[[models."global.anthropic.claude-opus-5-5".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 5500000
+
+[[models."global.anthropic.claude-opus-5-5".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 22000000
+
+[[models."global.anthropic.claude-opus-5-5".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 4000000
+
+[[models."global.anthropic.claude-opus-5-5".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 200000
+
+[[models."global.anthropic.claude-opus-5-5".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 5000000
+
+[[models."global.anthropic.claude-opus-5-5".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 20000000
+
+[models."global.anthropic.claude-opus-5-5".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+prompt_cache = true
+explicit_prompt_cache = true
+reasoning = true
+required_tool_choice = false
+named_tool_choice = false
+prompt_cache_min_prefix_tokens = 512
+
+[models."global.anthropic.claude-opus-5-5".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+raw_reasoning_supported = true
+
+[models."anthropic.claude-sonnet-5-6"]
+model_id = "anthropic.claude-sonnet-5-6"
+display_name = "Claude Sonnet 5.6"
+aliases = ["*claude-sonnet-5-6*"]
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "converse"
+thinking_mode = "adaptive"
+
+[models."anthropic.claude-sonnet-5-6".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+revision = "aws-price-list-2026-12-01"
+
+[[models."anthropic.claude-sonnet-5-6".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 2200000
+
+[[models."anthropic.claude-sonnet-5-6".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 110000
+
+[[models."anthropic.claude-sonnet-5-6".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 2750000
+
+[[models."anthropic.claude-sonnet-5-6".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 11000000
+
+[[models."anthropic.claude-sonnet-5-6".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 2000000
+
+[[models."anthropic.claude-sonnet-5-6".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 100000
+
+[[models."anthropic.claude-sonnet-5-6".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 2500000
+
+[[models."anthropic.claude-sonnet-5-6".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 10000000
+
+[models."anthropic.claude-sonnet-5-6".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+prompt_cache = true
+explicit_prompt_cache = true
+reasoning = true
+required_tool_choice = false
+named_tool_choice = false
+prompt_cache_min_prefix_tokens = 512
+
+[models."anthropic.claude-sonnet-5-6".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+raw_reasoning_supported = true
+
+[models."anthropic.claude-sonnet-5-5"]
+model_id = "anthropic.claude-sonnet-5-5"
+display_name = "Claude Sonnet 5.5"
+aliases = []
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "messages"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "messages", integration = "bcode" }]
+thinking_mode = "adaptive"
+
+[models."anthropic.claude-sonnet-5-5".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+revision = "aws-price-list-2026-11-01"
+
+[[models."anthropic.claude-sonnet-5-5".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "in_region"
+price_micros = 2200000
+
+[[models."anthropic.claude-sonnet-5-5".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "in_region"
+price_micros = 110000
+
+[[models."anthropic.claude-sonnet-5-5".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+cache_ttl_seconds = 300
+billing_scope = "in_region"
+price_micros = 2750000
+
+[[models."anthropic.claude-sonnet-5-5".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+cache_ttl_seconds = 3600
+billing_scope = "in_region"
+price_micros = 4400000
+
+[[models."anthropic.claude-sonnet-5-5".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "in_region"
+price_micros = 11000000
+
+[models."anthropic.claude-sonnet-5-5".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+prompt_cache = true
+explicit_prompt_cache = true
+reasoning = true
+required_tool_choice = false
+named_tool_choice = false
+prompt_cache_ttl_seconds = [300, 3600]
+prompt_cache_min_prefix_tokens = 512
+
+[models."anthropic.claude-sonnet-5-5".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "high"
+raw_reasoning_supported = true
+
+[models."global.anthropic.claude-sonnet-5-5"]
+model_id = "global.anthropic.claude-sonnet-5-5"
+display_name = "Claude Sonnet 5.5"
+aliases = ["*claude-sonnet-5-5*"]
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "converse"
+thinking_mode = "adaptive"
+
+[models."global.anthropic.claude-sonnet-5-5".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+revision = "aws-price-list-2026-11-01"
+
+[[models."global.anthropic.claude-sonnet-5-5".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 2200000
+
+[[models."global.anthropic.claude-sonnet-5-5".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 110000
+
+[[models."global.anthropic.claude-sonnet-5-5".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 2750000
+
+[[models."global.anthropic.claude-sonnet-5-5".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 11000000
+
+[[models."global.anthropic.claude-sonnet-5-5".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 2000000
+
+[[models."global.anthropic.claude-sonnet-5-5".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 100000
+
+[[models."global.anthropic.claude-sonnet-5-5".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 2500000
+
+[[models."global.anthropic.claude-sonnet-5-5".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 10000000
+
+[models."global.anthropic.claude-sonnet-5-5".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+prompt_cache = true
+explicit_prompt_cache = true
+reasoning = true
+required_tool_choice = false
+named_tool_choice = false
+prompt_cache_min_prefix_tokens = 512
+
+[models."global.anthropic.claude-sonnet-5-5".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "high"
+raw_reasoning_supported = true
+
+# A Haiku 5.5 request with more than 100,000 input tokens pays the higher rates for all its tokens.
+[models."anthropic.claude-haiku-5-5"]
+model_id = "anthropic.claude-haiku-5-5"
+display_name = "Claude Haiku 5.5"
+aliases = []
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "messages"
+supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "messages", integration = "bcode" }]
+thinking_mode = "adaptive"
+
+[models."anthropic.claude-haiku-5-5".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+revision = "aws-price-list-2026-11-01"
+
+[[models."anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "in_region"
+max_request_input_tokens = 100000
+price_micros = 110000
+
+[[models."anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "in_region"
+max_request_input_tokens = 100000
+price_micros = 11000
+
+[[models."anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+cache_ttl_seconds = 300
+billing_scope = "in_region"
+max_request_input_tokens = 100000
+price_micros = 137500
+
+[[models."anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+cache_ttl_seconds = 3600
+billing_scope = "in_region"
+max_request_input_tokens = 100000
+price_micros = 220000
+
+[[models."anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "in_region"
+max_request_input_tokens = 100000
+price_micros = 550000
+
+[[models."anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "in_region"
+min_request_input_tokens = 100001
+price_micros = 550000
+
+[[models."anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "in_region"
+min_request_input_tokens = 100001
+price_micros = 55000
+
+[[models."anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+cache_ttl_seconds = 300
+billing_scope = "in_region"
+min_request_input_tokens = 100001
+price_micros = 687500
+
+[[models."anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+cache_ttl_seconds = 3600
+billing_scope = "in_region"
+min_request_input_tokens = 100001
+price_micros = 1100000
+
+[[models."anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "in_region"
+min_request_input_tokens = 100001
+price_micros = 2750000
+
+[models."anthropic.claude-haiku-5-5".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+prompt_cache = true
+explicit_prompt_cache = true
+reasoning = true
+prompt_cache_ttl_seconds = [300, 3600]
+prompt_cache_min_prefix_tokens = 512
+
+[models."anthropic.claude-haiku-5-5".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+raw_reasoning_supported = true
+
+[models."global.anthropic.claude-haiku-5-5"]
+model_id = "global.anthropic.claude-haiku-5-5"
+display_name = "Claude Haiku 5.5"
+aliases = ["*claude-haiku-5-5*"]
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "converse"
+thinking_mode = "adaptive"
+
+[models."global.anthropic.claude-haiku-5-5".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+revision = "aws-price-list-2026-11-01"
+
+[[models."global.anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+max_request_input_tokens = 100000
+price_micros = 110000
+
+[[models."global.anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+max_request_input_tokens = 100000
+price_micros = 11000
+
+[[models."global.anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+max_request_input_tokens = 100000
+price_micros = 137500
+
+[[models."global.anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+max_request_input_tokens = 100000
+price_micros = 550000
+
+[[models."global.anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+min_request_input_tokens = 100001
+price_micros = 550000
+
+[[models."global.anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+min_request_input_tokens = 100001
+price_micros = 55000
+
+[[models."global.anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+min_request_input_tokens = 100001
+price_micros = 687500
+
+[[models."global.anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+min_request_input_tokens = 100001
+price_micros = 2750000
+
+[[models."global.anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+max_request_input_tokens = 100000
+price_micros = 100000
+
+[[models."global.anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+max_request_input_tokens = 100000
+price_micros = 10000
+
+[[models."global.anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+max_request_input_tokens = 100000
+price_micros = 125000
+
+[[models."global.anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+max_request_input_tokens = 100000
+price_micros = 500000
+
+[[models."global.anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+min_request_input_tokens = 100001
+price_micros = 500000
+
+[[models."global.anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+min_request_input_tokens = 100001
+price_micros = 50000
+
+[[models."global.anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+min_request_input_tokens = 100001
+price_micros = 625000
+
+[[models."global.anthropic.claude-haiku-5-5".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+min_request_input_tokens = 100001
+price_micros = 2500000
+
+[models."global.anthropic.claude-haiku-5-5".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+prompt_cache = true
+explicit_prompt_cache = true
+reasoning = true
+prompt_cache_min_prefix_tokens = 512
+
+[models."global.anthropic.claude-haiku-5-5".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+raw_reasoning_supported = true
+
+[models."anthropic.claude-fable-5-2"]
+model_id = "anthropic.claude-fable-5-2"
+display_name = "Claude Fable 5.2"
+aliases = ["*claude-fable-5-2*"]
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "converse"
+thinking_mode = "adaptive"
+
+[models."anthropic.claude-fable-5-2".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+revision = "aws-price-list-2026-11-01"
+
+[[models."anthropic.claude-fable-5-2".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 8800000
+
+[[models."anthropic.claude-fable-5-2".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 220000
+
+[[models."anthropic.claude-fable-5-2".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 11000000
+
+[[models."anthropic.claude-fable-5-2".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 44000000
+
+[[models."anthropic.claude-fable-5-2".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 8000000
+
+[[models."anthropic.claude-fable-5-2".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 200000
+
+[[models."anthropic.claude-fable-5-2".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 10000000
+
+[[models."anthropic.claude-fable-5-2".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 40000000
+
+[models."anthropic.claude-fable-5-2".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+prompt_cache = true
+explicit_prompt_cache = true
+reasoning = true
+required_tool_choice = false
+named_tool_choice = false
+prompt_cache_min_prefix_tokens = 512
+
+[models."anthropic.claude-fable-5-2".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "high"
+raw_reasoning_supported = true
+
+[models."anthropic.claude-mythos-5-2"]
+model_id = "anthropic.claude-mythos-5-2"
+display_name = "Claude Mythos 5.2"
+aliases = ["*claude-mythos-5-2*"]
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "converse"
+thinking_mode = "adaptive"
+
+[models."anthropic.claude-mythos-5-2".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+revision = "aws-price-list-2026-11-01"
+
+[[models."anthropic.claude-mythos-5-2".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 8800000
+
+[[models."anthropic.claude-mythos-5-2".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 220000
+
+[[models."anthropic.claude-mythos-5-2".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 11000000
+
+[[models."anthropic.claude-mythos-5-2".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 44000000
+
+[[models."anthropic.claude-mythos-5-2".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 8000000
+
+[[models."anthropic.claude-mythos-5-2".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 200000
+
+[[models."anthropic.claude-mythos-5-2".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 10000000
+
+[[models."anthropic.claude-mythos-5-2".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 40000000
+
+[models."anthropic.claude-mythos-5-2".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+prompt_cache = true
+explicit_prompt_cache = true
+reasoning = true
+required_tool_choice = false
+named_tool_choice = false
+prompt_cache_min_prefix_tokens = 512
+
+[models."anthropic.claude-mythos-5-2".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "high"
+raw_reasoning_supported = true
+
+[models."anthropic.claude-mythos-5-1"]
+model_id = "anthropic.claude-mythos-5-1"
+display_name = "Claude Mythos 5.1"
+aliases = ["*claude-mythos-5-1*"]
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "converse"
+thinking_mode = "adaptive"
+
+[models."anthropic.claude-mythos-5-1".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+revision = "aws-price-list-2026-11-01"
+
+[[models."anthropic.claude-mythos-5-1".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 11000000
+
+[[models."anthropic.claude-mythos-5-1".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 275000
+
+[[models."anthropic.claude-mythos-5-1".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 13750000
+
+[[models."anthropic.claude-mythos-5-1".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 55000000
+
+[[models."anthropic.claude-mythos-5-1".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 10000000
+
+[[models."anthropic.claude-mythos-5-1".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 250000
+
+[[models."anthropic.claude-mythos-5-1".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 12500000
+
+[[models."anthropic.claude-mythos-5-1".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 50000000
+
+[models."anthropic.claude-mythos-5-1".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+prompt_cache = true
+explicit_prompt_cache = true
+reasoning = true
+required_tool_choice = false
+named_tool_choice = false
+prompt_cache_min_prefix_tokens = 512
+
+[models."anthropic.claude-mythos-5-1".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "high"
+raw_reasoning_supported = true
+
+# Opus 4.6 and Sonnet 4.6 accept adaptive thinking, and AWS deprecates thinking budgets on them. They
+# accept `max` but not `xhigh`. The Bedrock output limit of Sonnet 4.6 is 64K.
+[models."anthropic.claude-opus-4-6"]
+model_id = "anthropic.claude-opus-4-6"
+display_name = "Claude Opus 4.6"
+aliases = ["*claude-opus-4-6*"]
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "converse"
+thinking_mode = "adaptive"
+
+[models."anthropic.claude-opus-4-6".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+revision = "aws-price-list-2026-11-01"
+
+[[models."anthropic.claude-opus-4-6".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 5500000
+
+[[models."anthropic.claude-opus-4-6".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 550000
+
+[[models."anthropic.claude-opus-4-6".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 6875000
+
+[[models."anthropic.claude-opus-4-6".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 27500000
+
+[[models."anthropic.claude-opus-4-6".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 5000000
+
+[[models."anthropic.claude-opus-4-6".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 500000
+
+[[models."anthropic.claude-opus-4-6".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 6250000
+
+[[models."anthropic.claude-opus-4-6".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 25000000
+
+[models."anthropic.claude-opus-4-6".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+prompt_cache = true
+explicit_prompt_cache = true
+reasoning = true
+prompt_cache_min_prefix_tokens = 4096
+
+[models."anthropic.claude-opus-4-6".reasoning]
+effort_values = ["low", "medium", "high", "max"]
+default_effort = "high"
+raw_reasoning_supported = true
+
+[models."anthropic.claude-sonnet-4-6"]
+model_id = "anthropic.claude-sonnet-4-6"
+display_name = "Claude Sonnet 4.6"
+aliases = ["*claude-sonnet-4-6*"]
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 64000
+api_surface = "converse"
+thinking_mode = "adaptive"
+
+[models."anthropic.claude-sonnet-4-6".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+revision = "aws-price-list-2026-11-01"
+
+[[models."anthropic.claude-sonnet-4-6".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 3300000
+
+[[models."anthropic.claude-sonnet-4-6".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 330000
+
+[[models."anthropic.claude-sonnet-4-6".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 4125000
+
+[[models."anthropic.claude-sonnet-4-6".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 16500000
+
+[[models."anthropic.claude-sonnet-4-6".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 3000000
+
+[[models."anthropic.claude-sonnet-4-6".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 300000
+
+[[models."anthropic.claude-sonnet-4-6".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 3750000
+
+[[models."anthropic.claude-sonnet-4-6".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 15000000
+
+[models."anthropic.claude-sonnet-4-6".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+prompt_cache = true
+explicit_prompt_cache = true
+reasoning = true
+prompt_cache_min_prefix_tokens = 1024
+
+[models."anthropic.claude-sonnet-4-6".reasoning]
+effort_values = ["low", "medium", "high", "max"]
+default_effort = "high"
+raw_reasoning_supported = true
+
+# Claude models that AWS lists as Legacy are `deprecated`; those past their end of life on Bedrock are
+# `unavailable`. The dates are those of Bedrock, not of the Claude API.
+
+# Legacy until May 23, 2027.
+[models."anthropic.claude-opus-4-5"]
+model_id = "anthropic.claude-opus-4-5"
+display_name = "Claude Opus 4.5"
+aliases = ["*claude-opus-4-5*"]
+status = "deprecated"
+bcode_support = "supported"
+family = "claude"
+context_window = 200000
+max_output_tokens = 64000
+api_surface = "converse"
+thinking_mode = "budget"
+
+[models."anthropic.claude-opus-4-5".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+prompt_cache = true
+reasoning = true
+
+[models."anthropic.claude-opus-4-5".reasoning]
+effort_values = ["low", "medium", "high"]
+default_effort = "medium"
+raw_reasoning_supported = true
+
+# Legacy until January 8, 2027.
+[models."anthropic.claude-opus-4-1"]
+model_id = "anthropic.claude-opus-4-1"
+display_name = "Claude Opus 4.1"
+aliases = ["*claude-opus-4-1*"]
+status = "deprecated"
+bcode_support = "supported"
+family = "claude"
+context_window = 200000
+max_output_tokens = 32000
+api_surface = "converse"
+thinking_mode = "budget"
+
+[models."anthropic.claude-opus-4-1".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+prompt_cache = true
+reasoning = true
+
+[models."anthropic.claude-opus-4-1".reasoning]
+effort_values = ["low", "medium", "high"]
+default_effort = "medium"
+raw_reasoning_supported = true
+
+# Legacy until April 8, 2027.
+[models."anthropic.claude-sonnet-4-5"]
+model_id = "anthropic.claude-sonnet-4-5"
+display_name = "Claude Sonnet 4.5"
+aliases = ["*claude-sonnet-4-5*"]
+status = "deprecated"
+bcode_support = "supported"
+family = "claude"
+context_window = 200000
+max_output_tokens = 64000
+api_surface = "converse"
+thinking_mode = "budget"
+
+[models."anthropic.claude-sonnet-4-5".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+prompt_cache = true
+reasoning = true
+
+[models."anthropic.claude-sonnet-4-5".reasoning]
+effort_values = ["low", "medium", "high"]
+default_effort = "medium"
+raw_reasoning_supported = true
+
+# End of life October 14, 2026.
+[models."anthropic.claude-sonnet-4-20250514"]
+model_id = "anthropic.claude-sonnet-4-20250514"
+display_name = "Claude Sonnet 4"
+aliases = ["*claude-sonnet-4-20250514*"]
+status = "unavailable"
+bcode_support = "supported"
+family = "claude"
+context_window = 200000
+max_output_tokens = 64000
+api_surface = "converse"
+thinking_mode = "budget"
+
+[models."anthropic.claude-sonnet-4-20250514".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+prompt_cache = true
+reasoning = true
+
+[models."anthropic.claude-sonnet-4-20250514".reasoning]
+effort_values = ["low", "medium", "high"]
+default_effort = "medium"
+raw_reasoning_supported = true
+
+# End of life November 13, 2026, in the last regions.
+[models."anthropic.claude-3-5-sonnet"]
+model_id = "anthropic.claude-3-5-sonnet"
+display_name = "Claude 3.5 Sonnet"
+aliases = ["*claude-3-5-sonnet*"]
+status = "unavailable"
+bcode_support = "supported"
+family = "claude"
+
+[models."anthropic.claude-3-5-sonnet".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+prompt_cache = true
 
 [models."anthropic.claude-fable-5-1"]
 model_id = "anthropic.claude-fable-5-1"
@@ -376,8 +1808,7 @@ structured_outputs = true
 prompt_cache = true
 explicit_prompt_cache = true
 prompt_cache_ttl_seconds = [300, 3600]
-# Anthropic caches prefixes of at least 1024 tokens on Opus/Sonnet-class models.
-prompt_cache_min_prefix_tokens = 1024
+prompt_cache_min_prefix_tokens = 512
 reasoning = true
 
 [models."anthropic.claude-fable-5-1".reasoning]
@@ -406,7 +1837,7 @@ tool_use = true
 reasoning = true
 
 [models."anthropic.claude-fable-5".reasoning]
-effort_values = ["low", "medium", "high", "xhigh"]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
 default_effort = "high"
 raw_reasoning_supported = true
 
@@ -431,7 +1862,7 @@ tool_use = true
 reasoning = true
 
 [models."anthropic.claude-mythos-5".reasoning]
-effort_values = ["low", "medium", "high"]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
 default_effort = "high"
 raw_reasoning_supported = true
 
@@ -493,7 +1924,7 @@ raw_reasoning_supported = true
 model_id = "anthropic.claude-3-7"
 display_name = "Claude 3.7"
 aliases = ["*claude-3-7*"]
-status = "stable"
+status = "unavailable"
 bcode_support = "supported"
 family = "claude"
 context_window = 200000
@@ -520,11 +1951,11 @@ raw_reasoning_supported = true
 model_id = "anthropic.claude-3-haiku"
 display_name = "Claude 3 Haiku"
 aliases = ["*claude-3-haiku*"]
-status = "stable"
+status = "unavailable"
 bcode_support = "supported"
 family = "claude"
 context_window = 200000
-max_output_tokens = 64000
+max_output_tokens = 4000
 
 [models."anthropic.claude-3-haiku".capabilities]
 text_input = true
@@ -558,7 +1989,7 @@ prompt_cache = true
 model_id = "anthropic.claude-3-sonnet"
 display_name = "Claude 3 Sonnet"
 aliases = ["*claude-3-sonnet*"]
-status = "stable"
+status = "unavailable"
 bcode_support = "supported"
 family = "claude"
 context_window = 200000
