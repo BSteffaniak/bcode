@@ -331,7 +331,7 @@ fn status_of(
 
 /// Keep a look for later. One that tells of no agent, because the machine could not, does not take the
 /// place of what was known of them, and says what that was.
-fn remember(provider: &Provider<'_>, machine: &Machine, mut look: MachineLook) -> MachineLook {
+pub fn remember(provider: &Provider<'_>, machine: &Machine, mut look: MachineLook) -> MachineLook {
     let before = (look.agents_unknown && look.agents.is_empty())
         .then(|| look::kept(provider, machine))
         .flatten()
@@ -469,7 +469,7 @@ pub const fn word(state: &AgentState) -> &'static str {
 }
 
 /// A time span, such as `3m` or `2h05m`.
-fn span(milliseconds: u64) -> String {
+pub fn span(milliseconds: u64) -> String {
     let minutes = milliseconds / MINUTE;
     match minutes {
         0 => format!("{}s", milliseconds / 1000),

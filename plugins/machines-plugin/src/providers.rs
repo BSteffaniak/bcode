@@ -19,7 +19,7 @@ use bmux_plugin_sdk::TypedServiceEndpoint;
 use futures_util::future::{BoxFuture, join, join_all};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 use tokio::sync::OnceCell;
@@ -67,6 +67,8 @@ pub struct Providers<'a> {
     plugins: Vec<(Plugin, OnceCell<Provider<'a>>)>,
     /// How long one may take to list its machines.
     pub list_limit: Duration,
+    /// By plugin, those of providers that were asked before or may be asked.
+    channels: BTreeMap<String, Arc<Channels>>,
     /// The identifier of the one machine that a name may stand for, whatever is called so now.
     only: Mutex<Option<String>>,
 }
@@ -84,6 +86,7 @@ impl<'a> Providers<'a> {
             host,
             plugins,
             list_limit: LIST_LIMIT,
+            channels: BTreeMap::new(),
             only: Mutex::default(),
         }
     }
@@ -117,6 +120,21 @@ impl<'a> Providers<'a> {
                 drop(provider.take());
             }
         }
+    }
+
+    /// The same providers, asked again what they are and whether they can be used now. They use
+    /// the channels of the `earlier` ones, and none of theirs touches the terminal.
+    #[cfg(feature = "tui")]
+    pub fn quietly_after(mut self, earlier: Option<&Self>) -> Self {
+        if let Some(earlier) = earlier {
+            self.channels.clone_from(&earlier.channels);
+        }
+        for ((plugin_id, _), _) in &self.plugins {
+            self.channels
+                .entry(plugin_id.clone())
+                .or_insert_with(|| Arc::new(Channels::quiet()));
+        }
+        self
     }
 
     /// Every provider, whether or not it can be used now.
@@ -199,7 +217,7 @@ impl<'a> Providers<'a> {
                         ..info
                     },
                 ),
-                channels: Channels::default(),
+                channels: self.channels.get(plugin_id).cloned().unwrap_or_default(),
                 asleep: Mutex::default(),
                 agreed: Mutex::default(),
             }
@@ -240,7 +258,7 @@ pub struct Provider<'a> {
     pub offers: Offers,
     /// Why it could not say what it offers.
     pub undeclared: Option<String>,
-    pub channels: Channels,
+    pub channels: Arc<Channels>,
     /// Those of its machines that slept when it was last asked about any.
     asleep: Mutex<BTreeSet<String>>,
     /// What may lose something, and the user agreed to.

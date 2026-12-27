@@ -385,6 +385,34 @@ fn lost_there(paths: &[String]) -> Vec<String> {
     ending::replaced(&paths.iter().map(whole).collect::<Vec<_>>())
 }
 
+/// What a copy to a machine would replace there, one line each. It is looked up without changing
+/// anything.
+pub async fn replaced_there(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    from: &str,
+    to: &str,
+) -> Result<Vec<String>, String> {
+    let to = path_there(to)?;
+    let side = Side::on(provider, machine.clone()).await?;
+    look(&Source::here(from)?, &side, to)
+        .await
+        .map(|paths| lost_there(&paths))
+}
+
+/// What a copy from a machine would replace on this computer, one line each.
+pub async fn replaced_here(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    from: &str,
+    to: &str,
+) -> Result<Vec<String>, String> {
+    let from = Source::on(provider, machine.clone(), from).await?;
+    look(&from, &Side::here(), &path_here(to)?)
+        .await
+        .map(|paths| ending::replaced(&paths))
+}
+
 /// Copy to this computer.
 async fn to_here(sources: &[Source], path: &str, yes: bool) -> Result<(), String> {
     let here = Side::here();
@@ -795,6 +823,10 @@ mod tests {
         let fakes = fleet.fakes();
         let providers = fakes.providers();
         let (provider, machine) = find(&providers, "web").await.expect("machine");
+        let lost = replaced_there(provider, &machine, &note, "").await;
+        assert_eq!(lost, Ok(vec!["~/note as it is now".to_owned()]));
+        let lost = replaced_here(provider, &machine, "note", &note).await;
+        assert_eq!(lost, Ok(vec![format!("{note} as it is now")]));
         let to = Side::on(provider, machine).await.expect("side");
         let from = Source::here(&note).expect("source");
         let read = || std::fs::read_to_string(fleet.home("web").join("note")).expect("file");

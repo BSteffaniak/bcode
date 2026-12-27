@@ -166,7 +166,7 @@ pub async fn usage(providers: &Providers<'_>, which: &Which) -> Result<(), Strin
         .await
 }
 
-fn amounts(amounts: &[MachineAmount]) -> String {
+pub fn amounts(amounts: &[MachineAmount]) -> String {
     let each = amounts.iter();
     let each: Vec<_> = each
         .map(|one| format!("{:.2} {}", one.amount, one.unit))
@@ -251,7 +251,7 @@ pub async fn snapshots(providers: &Providers<'_>, command: Snapshots) -> Result<
 }
 
 /// The snapshots of every provider that keeps some, and why others' are missing.
-async fn all<'b, 'a>(
+pub async fn all<'b, 'a>(
     providers: &'b Providers<'a>,
 ) -> (Vec<(&'b Provider<'a>, Snapshot)>, Vec<String>) {
     let keep = providers.all().await.into_iter();
@@ -320,7 +320,7 @@ async fn list(providers: &Providers<'_>, json: bool) -> Result<(), String> {
     }
 }
 
-fn state(snapshot: &Snapshot) -> String {
+pub fn state(snapshot: &Snapshot) -> String {
     let mut words = vec![
         match snapshot.state {
             SnapshotState::Saving => "still being saved",

@@ -1,6 +1,6 @@
 //! Preparing a machine: Bcode, the user's files, its own broker identity, then the user's script.
 use crate::{
-    channel::{Channel, MOST_INPUT},
+    channel::MOST_INPUT,
     claude::{self, SignIn},
     config::{self, MachinesConfig},
     github,
@@ -61,10 +61,13 @@ pub async fn remote_within(
     let answer = async {
         let mut channel = match provider.channels.take(&machine.id) {
             Some(channel) => channel,
-            None => Channel::open(&provider.reach(&machine.id, false).await?)?,
+            None => (provider.channels).open(&provider.reach(&machine.id, false).await?)?,
         };
-        let ended = channel.run_into(command, &[], &mut output).await;
-        let succeeded = ended.ok_or("the connection ended")?;
+        let Some(succeeded) = channel.run_into(command, &[], &mut output).await else {
+            let words = channel.last_words().await;
+            let words = words.map_or_else(String::new, |words| format!(": {words}"));
+            return Err(format!("the connection ended{words}"));
+        };
         provider.channels.put(&machine.id, channel);
         if succeeded {
             Ok(())
@@ -94,12 +97,15 @@ pub async fn remote(
     }
     let mut channel = match provider.channels.take(&machine.id) {
         Some(channel) => channel,
-        None => Channel::open(&provider.reach(&machine.id, false).await?)?,
+        None => (provider.channels).open(&provider.reach(&machine.id, false).await?)?,
     };
-    let (succeeded, output) = channel
-        .run(command, input)
-        .await
-        .ok_or_else(|| format!("the connection to {} ended", machine.name))?;
+    let Some((succeeded, output)) = channel.run(command, input).await else {
+        let ended = format!("the connection to {} ended", machine.name);
+        return Err(match channel.last_words().await {
+            Some(words) => format!("{ended}: {words}"),
+            None => ended,
+        });
+    };
     provider.channels.put(&machine.id, channel);
     if !succeeded {
         return Err(format!("a command failed on {}", machine.name));
@@ -120,6 +126,11 @@ async fn remote_alone(
         .arg(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(if provider.channels.are_quiet() {
+            Stdio::null()
+        } else {
+            Stdio::inherit()
+        })
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| format!("could not run {}: {error}", reach.program))?;

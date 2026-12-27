@@ -1,0 +1,253 @@
+use super::*;
+use crate::{
+    find::tests::Fakes,
+    fleet::{Fleet as Machines, asking, finished, working},
+};
+use bcode_machines_ui::models::Life;
+
+/// Follows machines that fall asleep when nobody uses them, unless `sleepless`. Nothing here is
+/// ever given back, as the daemon would not be either.
+fn watch(mut machines: Machines, sleepless: bool) -> (&'static Machines, &'static Fakes, Watch) {
+    // A provider tells which of its machines sleep, also when none does.
+    if !sleepless && machines.fake.asleep.is_empty() {
+        machines.fake.asleep.push("nobody");
+    }
+    let machines: &'static Machines = Box::leak(Box::new(machines));
+    let fakes: &'static Fakes = Box::leak(Box::new(machines.fakes()));
+    let providers = Arc::new(fakes.providers().quietly_after(None));
+    let watch = Watch {
+        providers: tokio::sync::Mutex::new(Some((providers, Instant::now()))),
+        ..Watch::default()
+    };
+    (machines, fakes, watch)
+}
+
+/// Do what [`Watch::follow`] does in one round, and return the machines that were asked.
+async fn round(watch: &Watch) -> Vec<String> {
+    let listed = watch.list().await.expect("list");
+    watch.change(|seen| seen.take_list(listed));
+    looks(watch).await
+}
+
+async fn looks(watch: &Watch) -> Vec<String> {
+    let due = watch.change(Seen::due);
+    let mut asked = Vec::new();
+    for (key, thorough) in due {
+        let result = watch.look(&key, thorough).await;
+        watch.change(|seen| seen.take_look(&key, result));
+        asked.push(key.id);
+    }
+    asked
+}
+
+fn key(watch: &Watch, id: &str) -> MachineKey {
+    let find = |seen: &Seen| seen.machines.keys().find(|key| key.id == id).cloned();
+    watch.read(find).expect("machine")
+}
+
+fn life(watch: &Watch, id: &str) -> Life {
+    let shown = watch.read(|seen| fleet::fleet(seen, crate::cli::now()));
+    let mut machines = shown.machines.into_iter();
+    machines.find(|one| one.key.id == id).expect("machine").life
+}
+
+/// How often the way to a machine was asked for, which is what wakes one, and all else.
+fn reached(fakes: &Fakes) -> usize {
+    let asked = fakes.asked();
+    asked.iter().filter(|it| it.ends_with(" reach")).count()
+}
+
+/// Let what is due be due now.
+fn let_time_pass(watch: &Watch) {
+    watch.change(|seen| {
+        for one in seen.machines.values_mut() {
+            one.next_look = one.next_look.map(|_| Instant::now());
+            one.answered = None;
+            one.attended = None;
+        }
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_machine_on_which_an_agent_works_is_looked_at_again() {
+    let machines = Machines::new(["busy", "done", "waits"]);
+    machines.agents("busy", &[working("Fix it")]);
+    machines.agents("done", &[finished("Fixed it")]);
+    machines.agents("waits", &[asking("Which one", "a", "This or that?")]);
+    let (machines, fakes, watch) = watch(machines, false);
+    assert_eq!(round(&watch).await, ["busy", "done", "waits"]);
+    assert_eq!(reached(fakes), 3);
+
+    let alone = |id: &str| {
+        let key = key(&watch, id);
+        watch.read(|seen| seen.machines[&key].left_alone_since().is_some())
+    };
+    assert!(!alone("busy") && alone("done") && alone("waits"));
+    let way = watch.way(&key(&watch, "done")).await.expect("way");
+    let channels = Arc::clone(&way.provider().await.expect("provider").channels);
+    // An open connection may count as use.
+    assert!(channels.take("done").is_none() && channels.take("waits").is_none());
+    for _ in 0..3 {
+        let_time_pass(&watch);
+        assert_eq!(round(&watch).await, ["busy"]);
+    }
+
+    // It has done its work, which is seen once more.
+    machines.agents("busy", &[finished("Fixed it")]);
+    let_time_pass(&watch);
+    assert_eq!(round(&watch).await, ["busy"]);
+    let_time_pass(&watch);
+    assert_eq!(round(&watch).await, Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_the_user_uses_is_looked_at_for_a_while() {
+    let (_, _, watch) = watch(Machines::new(["web"]), false);
+    round(&watch).await;
+    let web = key(&watch, "web");
+    watch.attend(&web);
+    watch.change(|seen| {
+        let one = seen.machines.get_mut(&web).expect("machine");
+        one.next_look = Some(Instant::now());
+    });
+    assert_eq!(looks(&watch).await, ["web"]);
+    assert!(watch.read(|seen| seen.machines[&web].next_look.is_some()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_fell_asleep_since_the_last_list_is_not_woken() {
+    let mut machines = Machines::new(["naps"]);
+    let session = working("Fix it");
+    let id = session.glance.session_id;
+    machines.agents("naps", &[session]);
+    machines.write("naps", "history", "{\"events\": []}");
+    machines.fake.asleep = vec!["naps"];
+    let (_, fakes, watch) = watch(machines, false);
+    round(&watch).await;
+    let naps = key(&watch, "naps");
+    fakes.set("naps", MachineState::Stopped);
+    let_time_pass(&watch);
+    fakes.asked();
+
+    // The list still says that it runs.
+    assert_eq!(life(&watch, "naps"), Life::Running);
+    assert_eq!(looks(&watch).await, ["naps"]);
+    assert!(watch.talk(&naps, &id).await.is_none());
+    let way = watch.way_now(&naps).await.expect("way");
+    assert_eq!(way.machine.state, MachineState::Stopped);
+    assert_eq!(reached(fakes), 0);
+    round(&watch).await;
+    assert_eq!(life(&watch, "naps"), Life::Asleep);
+    assert_eq!(reached(fakes), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_conversation_of_one_that_is_left_alone_is_read_once() {
+    let machines = Machines::new(["web"]);
+    let session = finished("Fixed it");
+    let id = session.glance.session_id;
+    machines.agents("web", &[session]);
+    machines.write("web", "history", "{\"events\": []}");
+    let (machines, _, watch) = watch(machines, false);
+    round(&watch).await;
+    let web = key(&watch, "web");
+    let before = std::fs::read_to_string(machines.home("web").join("read")).unwrap_or_default();
+    let watch = Arc::new(watch);
+    let (sender, mut feed) = mpsc::channel(16);
+    let follow = Arc::clone(&watch).follow_conversation(web, id, sender, || None);
+    let follow = tokio::spawn(follow);
+    // Many times as long as between two reads.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(matches!(feed.try_recv(), Ok(FeedEvent::Snapshot(_))));
+    follow.abort();
+    let read = std::fs::read_to_string(machines.home("web").join("read")).expect("read");
+    assert_eq!(read.lines().count(), before.lines().count() + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_panel_leaves_those_that_sleep_or_are_off_alone() {
+    let mut machines = Machines::new(["naps", "off"]);
+    for machine in &mut machines.fake.machines {
+        machine.state = MachineState::Stopped;
+    }
+    machines.fake.asleep = vec!["naps"];
+    let (_, fakes, watch) = watch(machines, false);
+    let watch = Arc::new(watch);
+    let (sender, mut feed) = mpsc::channel(64);
+    let follow = tokio::spawn(Arc::clone(&watch).follow(sender, || None));
+    let first = feed.recv().await.expect("a list");
+    assert!(matches!(first, FeedEvent::Snapshot(_)));
+    // Also when the user wants to see everything anew.
+    watch.look_at_all();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    follow.abort();
+    assert_eq!(life(&watch, "naps"), Life::Asleep);
+    assert_eq!(life(&watch, "off"), Life::Stopped);
+    assert_eq!(reached(fakes), 0);
+    assert_eq!(fakes.changes(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn machines_that_never_sleep_are_looked_at_as_before() {
+    let (_, fakes, watch) = watch(Machines::new(["web"]), true);
+    round(&watch).await;
+    for _ in 0..2 {
+        let_time_pass(&watch);
+        assert_eq!(round(&watch).await, ["web"]);
+    }
+    assert_eq!(reached(fakes), 1, "the connection is kept");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fifty_machines_are_asked_some_at_a_time_and_shown_together() {
+    let names: Vec<_> = (0..50).map(|n| format!("m{n}")).collect();
+    let (_, fakes, watch) = watch(Machines::new(names.iter().map(|name| &**name)), true);
+    let listed = watch.list().await.expect("list");
+    watch.change(|seen| seen.take_list(listed));
+    let first = watch.change(Seen::due);
+    assert_eq!(first.len(), AT_ONCE);
+    assert_eq!(watch.change(Seen::due).len(), 0);
+    // Those that take long hold no other up, but not without a limit.
+    let earlier = Instant::now().checked_sub(SLOW).expect("earlier");
+    let get_slow = || {
+        watch.change(|seen| {
+            for one in seen.machines.values_mut() {
+                one.looking = one.looking.map(|_| earlier);
+            }
+        });
+    };
+    get_slow();
+    let second = watch.change(Seen::due);
+    assert!(second.len() == AT_ONCE && !second.contains(&first[0]));
+    get_slow();
+    assert_eq!(watch.change(Seen::due).len(), LOOKS_AT_ONCE - 2 * AT_ONCE);
+    get_slow();
+    assert_eq!(watch.change(Seen::due).len(), 0);
+
+    let watch = Arc::new(watch);
+    let (sender, mut feed) = mpsc::channel(64);
+    let redraws = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let redraw: Redraw = {
+        let redraws = Arc::clone(&redraws);
+        Arc::new(move || {
+            redraws.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })
+    };
+    let follow = Arc::clone(&watch).follow(sender, move || Some(Arc::clone(&redraw)));
+    let follow = tokio::spawn(follow);
+    let mut shown = 0;
+    loop {
+        let event = feed.recv().await.expect("a snapshot");
+        shown += 1;
+        if let FeedEvent::Snapshot(fleet) = event
+            && fleet.machines.len() == 50
+            && fleet.machines.iter().all(|one| one.reach == Reach::Reached)
+        {
+            break;
+        }
+    }
+    follow.abort();
+    assert_eq!(reached(fakes), 50);
+    assert!(shown < 25, "{shown} times for 50 answers");
+    assert!(redraws.load(std::sync::atomic::Ordering::Relaxed) <= shown);
+}

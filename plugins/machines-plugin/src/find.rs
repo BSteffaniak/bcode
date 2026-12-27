@@ -305,7 +305,7 @@ fn unanswered(name: &str, known: &Known, provider: &Provider<'_>, problem: &str)
 }
 
 /// Ask these providers at once. One that takes longer than `limit` hides no other's machines.
-async fn ask<'a, 'b>(providers: Vec<&'b Provider<'a>>, limit: Duration) -> Answers<'b, 'a> {
+pub async fn ask<'a, 'b>(providers: Vec<&'b Provider<'a>>, limit: Duration) -> Answers<'b, 'a> {
     let asked = providers.iter().map(async |provider| {
         if let Some(problem) = provider.problem() {
             return (Vec::new(), vec![problem]);

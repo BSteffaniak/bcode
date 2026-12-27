@@ -303,6 +303,13 @@ impl Settings {
         })
     }
 
+    /// The names of the kinds of machines, and whether it is the usual one.
+    #[cfg(feature = "tui")]
+    pub fn profiles(&self) -> impl Iterator<Item = (&str, bool)> {
+        let usual = self.usual_profile.as_deref();
+        (self.profiles.keys()).map(move |name| (&**name, usual == Some(name)))
+    }
+
     /// The named profile, or the usual one.
     pub fn profile(&self, named: Option<&str>) -> Result<Option<String>, String> {
         let Some(name) = named.or(self.usual_profile.as_deref()) else {

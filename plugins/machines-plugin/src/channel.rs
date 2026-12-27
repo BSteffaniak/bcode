@@ -4,10 +4,11 @@
 use crate::setup::quote;
 use base64::Engine as _;
 use bcode_machine_models::MachineCommand;
-use std::{collections::BTreeMap, fmt::Write as _, process::Stdio, sync::Mutex};
+use std::{collections::BTreeMap, fmt::Write as _, process::Stdio, sync::Mutex, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+    io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
+    task::JoinHandle,
 };
 
 /// Larger input gets its own connection. The shell holds what it reads here in memory.
@@ -16,24 +17,55 @@ pub const MOST_INPUT: usize = 1 << 20;
 /// Ends the input of a command, and with its status the output. The first is no base64.
 const END: &str = "--bcode-end--";
 
+/// Most bytes kept of what a quiet connection complains about.
+const MOST_WORDS: usize = 4096;
+
 pub struct Channel {
     /// Ends with the channel.
     _child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    /// What a quiet connection complained about, once it ended.
+    words: Option<JoinHandle<String>>,
 }
 
 impl Channel {
     pub fn open(reach: &MachineCommand) -> Result<Self, String> {
+        Self::start(reach, false)
+    }
+
+    /// One that leaves the terminal alone: it prints nothing there and asks nothing.
+    pub fn open_quietly(reach: &MachineCommand) -> Result<Self, String> {
+        Self::start(reach, true)
+    }
+
+    fn start(reach: &MachineCommand, quiet: bool) -> Result<Self, String> {
         let failed = |error| format!("could not run {}: {error}", reach.program);
-        let mut child = Command::new(&reach.program)
+        let mut command = Command::new(&reach.program);
+        command
             .args(&reach.args)
             .arg("exec sh")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(failed)?;
+            .kill_on_drop(true);
+        if quiet {
+            command
+                .stderr(Stdio::piped())
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .env("SSH_ASKPASS", "false");
+        }
+        let mut child = command.spawn().map_err(failed)?;
+        let words = child.stderr.take().map(|mut stderr| {
+            tokio::spawn(async move {
+                let mut words = Vec::new();
+                let mut part = [0; 1024];
+                while let Ok(read @ 1..) = stderr.read(&mut part).await {
+                    words.extend_from_slice(&part[..read]);
+                    words.drain(..words.len().saturating_sub(MOST_WORDS));
+                }
+                String::from_utf8_lossy(&words).into_owned()
+            })
+        });
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(format!("could not run {}", reach.program));
         };
@@ -41,7 +73,25 @@ impl Channel {
             _child: child,
             stdin,
             stdout: BufReader::new(stdout),
+            words,
         })
+    }
+
+    /// The last line that a quiet connection complained with before it ended.
+    pub async fn last_words(self) -> Option<String> {
+        let Self {
+            _child: child,
+            stdin,
+            stdout,
+            words,
+        } = self;
+        drop((stdin, stdout));
+        let words = tokio::time::timeout(Duration::from_secs(1), words?).await;
+        drop(child);
+        let words = words.ok()?.ok()?;
+        let line = words.lines().rev().find(|line| !line.trim().is_empty())?;
+        // Text from a machine must not control this terminal.
+        Some(line.trim().replace(char::is_control, " "))
     }
 
     /// Run a command line with this input. Returns whether it succeeded and what it printed, or
@@ -104,16 +154,40 @@ fn script(command: &str, input: &[u8]) -> String {
 
 /// The idle channels to a provider's machines.
 #[derive(Default)]
-pub struct Channels(Mutex<BTreeMap<String, Channel>>);
+pub struct Channels {
+    idle: Mutex<BTreeMap<String, Channel>>,
+    quiet: bool,
+}
 
 impl Channels {
+    /// With channels that leave the terminal alone.
+    #[cfg(feature = "tui")]
+    pub fn quiet() -> Self {
+        Self {
+            quiet: true,
+            ..Self::default()
+        }
+    }
+
+    pub const fn are_quiet(&self) -> bool {
+        self.quiet
+    }
+
+    pub fn open(&self, reach: &MachineCommand) -> Result<Channel, String> {
+        if self.quiet {
+            Channel::open_quietly(reach)
+        } else {
+            Channel::open(reach)
+        }
+    }
+
     /// Take the channel to this machine. Whoever does not finish with it does not put it back.
     pub fn take(&self, id: &str) -> Option<Channel> {
-        self.0.lock().ok()?.remove(id)
+        self.idle.lock().ok()?.remove(id)
     }
 
     pub fn put(&self, id: &str, channel: Channel) {
-        if let Ok(mut channels) = self.0.lock() {
+        if let Ok(mut channels) = self.idle.lock() {
             channels.insert(id.to_owned(), channel);
         }
     }

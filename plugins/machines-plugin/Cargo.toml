@@ -17,14 +17,19 @@ crate-type = ["rlib"]
 base64                     = { workspace = true }
 bcode_claude_code          = { workspace = true }
 bcode_client               = { workspace = true }
+bcode_command              = { workspace = true }
 bcode_config               = { workspace = true }
 bcode_config_layers        = { workspace = true }
 bcode_confined_fs          = { workspace = true }
+bcode_harness_models       = { workspace = true, optional = true }
 bcode_machine_models       = { workspace = true }
+bcode_machines_ui          = { workspace = true, optional = true }
 bcode_plugin_sdk           = { workspace = true }
 bcode_project_instructions = { workspace = true }
 bcode_session_models       = { workspace = true }
+bcode_tui_theme            = { workspace = true, features = ["components"], optional = true }
 bmux_plugin_sdk            = { workspace = true }
+bmux_tui                   = { workspace = true, optional = true }
 clap                       = { workspace = true, features = ["derive", "std"] }
 futures-util               = { workspace = true }
 rpassword                  = { workspace = true }
@@ -32,8 +37,11 @@ serde                      = { workspace = true, features = ["derive", "std"] }
 serde_json                 = { workspace = true }
 sha2                       = { workspace = true }
 tempfile                   = { workspace = true }
-tokio                      = { workspace = true, features = ["io-util", "process", "sync", "time"] }
+tokio                      = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 toml                       = { workspace = true, features = ["display"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process", "std"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
@@ -45,3 +53,12 @@ default          = []
 dynamic-backend  = []
 dynamic-frontend = []
 fail-on-warnings = []
+# The control panel, for programs with a terminal.
+tui = [
+    "tokio/signal",
+    "bcode_plugin_sdk/tui",
+    "dep:bcode_harness_models",
+    "dep:bcode_machines_ui",
+    "dep:bcode_tui_theme",
+    "dep:bmux_tui",
+]

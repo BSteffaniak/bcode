@@ -4,6 +4,18 @@ version = "0.0.1"
 
 categories = ["remote"]
 
+[[services]]
+class                 = "control"
+description           = "The /machines command"
+interface_id          = "commands/v1"
+invocation_operations = ["invoke"]
+name                  = "Machine Commands"
+
+[[tui_surfaces]]
+description = "See and steer all machines and the agents on them"
+kind        = "machines"
+title       = "Machines"
+
 [runtime]
 abi_version = 5
 library     = "libbcode_machines_plugin.dylib"

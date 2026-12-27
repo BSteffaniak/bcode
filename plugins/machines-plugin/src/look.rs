@@ -33,14 +33,22 @@ const SCRIPT: &str = concat!(include_str!("checkouts.sh"), include_str!("look.sh
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum At {
     Everything,
+    /// Everything but the checkouts, which take longest.
+    #[cfg(feature = "tui")]
+    AllButCheckouts,
     /// Only the agents, which is quicker.
     Agents,
 }
 
-fn script(at: At) -> String {
-    let only = if at == At::Agents { "1" } else { "" };
+pub fn script(at: At) -> String {
+    let (only, without) = match at {
+        At::Everything => ("", ""),
+        #[cfg(feature = "tui")]
+        At::AllButCheckouts => ("", "1"),
+        At::Agents => ("1", ""),
+    };
     format!(
-        "agents_only={only}\nearlier_sessions() {{\n{}\n}}\n{SCRIPT}\nlook",
+        "agents_only={only}\nno_checkouts={without}\nearlier_sessions() {{\n{}\n}}\n{SCRIPT}\nlook",
         work::list_sessions()
     )
 }
@@ -68,7 +76,7 @@ fn numbers(text: &str) -> impl Iterator<Item = Option<u64>> {
 
 /// What the script printed. A login shell may have printed more. `cut` says why it did not come to its
 /// end, which is an error when it told nothing yet.
-fn read(output: &str, at: At, cut: Option<String>) -> Result<MachineLook, String> {
+pub fn read(output: &str, at: At, cut: Option<String>) -> Result<MachineLook, String> {
     let mut look = MachineLook {
         version: MACHINE_STATUS_VERSION,
         observed_at_ms: current_unix_timestamp_ms(),

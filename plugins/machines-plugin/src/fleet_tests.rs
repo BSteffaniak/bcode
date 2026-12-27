@@ -20,6 +20,8 @@ case "$*" in
 "session status --json") cat "$HOME/status" ;;
 "session list --all-directories --json") cat "$HOME/sessions" ;;
 "permission list --json") cat "$HOME/permissions" ;;
+"interaction list --json") cat "$HOME/interactions" ;;
+"session history "*) echo "$*" >>"$HOME/read"; cat "$HOME/history" ;;
 *)
     echo "$*" >>"$HOME/asked"
     case "$*" in *--stdin*|*"--payload -"*) cat >>"$HOME/asked"; echo >>"$HOME/asked" ;; esac

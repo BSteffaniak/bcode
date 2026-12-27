@@ -4,7 +4,8 @@
 //! `bcode machine`: create, reach and remove remote machines that run Bcode.
 //!
 //! This plugin knows no service. Every enabled plugin that serves `machine-provider/v1` offers its
-//! machines here.
+//! machines here. With the feature `tui` it also has a control panel for them, which `bcode machine`
+//! and `/machines` show.
 
 mod care;
 mod carry;
@@ -25,6 +26,8 @@ mod layers;
 mod look;
 mod overview;
 mod packs;
+#[cfg(feature = "tui")]
+mod panel;
 mod providers;
 mod record;
 mod run;
@@ -37,15 +40,31 @@ mod task;
 mod unsaved;
 mod work;
 
-use bmux_plugin_sdk::author::{self, Declarations, Plugin};
-use std::future::{Future, ready};
+use bcode_command::{
+    CommandAction, CommandContribution, CommandEffect, CommandList, CommandOwner, CommandSurface,
+    InvokeCommandRequest, InvokeCommandResponse, SlashCommandContribution,
+};
+use bcode_plugin_sdk::activation::{self, ActivationContributions};
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use std::{
+    collections::BTreeSet,
+    future::{Future, ready},
+};
+
+const PLUGIN_ID: &str = "bcode.machines";
+/// The command that opens the control panel, and the kind of its surface.
+const OPEN: &str = "machines.open";
+const SURFACE: &str = "machines";
 
 /// Machine commands.
 #[derive(Default)]
 pub struct MachinesPlugin;
 
 impl Plugin for MachinesPlugin {
-    fn declare(_: &mut Declarations<Self>) {}
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn bcode_command::contract::v1::Commands>()
+            .extend::<activation::point::Point>();
+    }
 
     /// Go on with the work of machines that ended while this computer was off. This runs as the
     /// daemon starts.
@@ -58,6 +77,86 @@ impl Plugin for MachinesPlugin {
     }
 }
 
+impl activation::point::Behavior for MachinesPlugin {
+    fn contributions(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<ActivationContributions>> + Send {
+        ready(activation::contributions(&[open_command()], &[]))
+    }
+}
+
+/// `/machines`. It is contributed, not listed.
+impl bcode_command::contract::v1::Commands for MachinesPlugin {
+    fn list(&self, _cx: &Call) -> impl Future<Output = author::Result<CommandList>> + Send {
+        ready(Err(author::Error::service(
+            "unsupported_operation",
+            "the command is contributed instead of listed",
+        )))
+    }
+
+    fn invoke(
+        &self,
+        _cx: &Call,
+        request: InvokeCommandRequest,
+    ) -> impl Future<Output = author::Result<InvokeCommandResponse>> + Send {
+        ready(Ok(invoke(&request)))
+    }
+}
+
+fn open_command() -> CommandContribution {
+    CommandContribution {
+        id: OPEN.to_owned(),
+        title: "Machines".to_owned(),
+        description: Some("See and steer all machines and the agents on them".to_owned()),
+        category: Some("machines".to_owned()),
+        surfaces: BTreeSet::from([CommandSurface::Palette, CommandSurface::Slash]),
+        owner: CommandOwner::Plugin {
+            plugin_id: PLUGIN_ID.to_owned(),
+        },
+        action: CommandAction::Plugin {
+            plugin_id: PLUGIN_ID.to_owned(),
+            command_id: OPEN.to_owned(),
+        },
+        slash: Some(SlashCommandContribution {
+            name: "machines".to_owned(),
+            aliases: BTreeSet::new(),
+        }),
+        arguments: Vec::new(),
+        session: bcode_command::CommandSessionRequirement::Optional,
+        execution: bcode_command::CommandExecution::Normal,
+        caller_execution: false,
+        workspace: bcode_command::CommandWorkspaceRequirement::None,
+    }
+}
+
+fn invoke(request: &InvokeCommandRequest) -> InvokeCommandResponse {
+    let known = request.command_id == OPEN;
+    InvokeCommandResponse {
+        success: known,
+        message: (!known).then(|| "unknown machines command".to_owned()),
+        updated_model: None,
+        updated_provider: None,
+        updated_thinking: None,
+        effects: if known {
+            vec![CommandEffect::OpenPluginSurface {
+                surface_kind: SURFACE.to_owned(),
+                instance_id: SURFACE.to_owned(),
+                options: serde_json::json!({}),
+            }]
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+/// The control panel inside Bcode's terminal interface.
+#[cfg(feature = "tui")]
+#[must_use]
+pub fn tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {
+    panel::surface::tui_registry()
+}
+
 /// Return the plugin-owned local CLI contribution for bundled hosts.
 #[must_use]
 pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
@@ -67,20 +166,43 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
 bcode_plugin_sdk::declared_plugin!(
     MachinesPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
-    provides = [],
+    provides = [(
+        bcode_command::contract::SERVICE_DESCRIPTOR,
+        bcode_command::bpdl::SERVICE_PACKAGES
+    )],
     frontend = bcode_plugin_sdk::definition::ProductRegistrations {
         cli: Some(cli::registration()),
+        #[cfg(feature = "tui")]
+        frontend: Some(tui_registry),
         ..Default::default()
     },
 );
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn the_command_opens_the_declared_surface() {
+        let request = |id: &str| InvokeCommandRequest {
+            command_id: id.to_owned(),
+            args: std::collections::BTreeMap::new(),
+            context: None,
+        };
+        let opened = invoke(&request(OPEN));
+        assert!(opened.success);
+        let manifest: toml::Table = PLUGIN_MANIFEST.parse().expect("manifest");
+        let declared = manifest["tui_surfaces"][0]["kind"].as_str();
+        assert!(matches!(
+            &opened.effects[..],
+            [CommandEffect::OpenPluginSurface { surface_kind, .. }]
+                if Some(&**surface_kind) == declared
+        ));
+        assert!(!invoke(&request("other")).success);
+    }
+
     #[test]
     fn definition_is_the_embedded_declaration() {
-        assert_eq!(
-            super::plugin_definition().metadata.plugin_id,
-            "bcode.machines"
-        );
+        assert_eq!(plugin_definition().metadata.plugin_id, "bcode.machines");
     }
 }

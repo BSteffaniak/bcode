@@ -19,7 +19,8 @@ pub(super) async fn does_with(
     let client = BcodeClient::default_endpoint_without_runtime_context();
     let providers = fakes.providers();
     providers.mean_only(cli.machine_id);
-    run_with(&client, &providers, settings, cli.command).await
+    let command = cli.command.expect("command");
+    run_with(&client, &providers, settings, command).await
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1,0 +1,165 @@
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn shell(script: &str) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("sh");
+    command.args(["-c", script]);
+    command
+}
+
+/// What is told while it works.
+fn steps() -> (Arc<Mutex<Vec<String>>>, Progress) {
+    let steps = Arc::<Mutex<Vec<String>>>::default();
+    let told = Arc::clone(&steps);
+    let progress = move |step| told.lock().expect("steps").push(step);
+    (steps, Arc::new(progress))
+}
+
+/// Wait until a file holds something, and return it.
+async fn wait_for(path: &Path) -> String {
+    for _ in 0..500 {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if text.ends_with('\n') {
+            return text;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("nothing in {}", path.display());
+}
+
+fn is_there(process: &str) -> bool {
+    let process = process.trim().parse().expect("a number");
+    let process = rustix::process::Pid::from_raw(process).expect("a process");
+    // One that has ended may still wait for whoever collects it.
+    let state = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &process.as_raw_nonzero().to_string()])
+        .output()
+        .expect("ps");
+    let state = String::from_utf8(state.stdout).expect("text");
+    !state.trim().is_empty() && !state.trim().starts_with('Z')
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_gets_its_input_and_tells_its_steps_and_result() {
+    let works = Arc::<Works>::default();
+    let work = works.begin("Trying".to_owned(), true);
+    let (steps, progress) = steps();
+    let (_cancel, never) = Cancel::channel();
+    let script = "echo one >&2; cat; sleep 0.3; printf two >&2";
+    let done = run(shell(script), "given", true, &work, &progress, never).await;
+    assert_eq!(done, Ok("given".to_owned()));
+    assert_eq!(*steps.lock().expect("steps"), ["one", "two"]);
+    let (_cancel, never) = Cancel::channel();
+    let script = "echo 'error: no room' >&2; exit 1";
+    let done = run(shell(script), "", false, &work, &progress, never).await;
+    assert_eq!(done, Err("no room".to_owned()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_ends_everything_that_a_program_started() {
+    let place = tempfile::tempdir().expect("directory");
+    // What it started ignores the first signal, and the program itself is gone after it.
+    let script = format!(
+        "sh -c 'trap \"\" TERM; echo $$ >{0}/inner; while :; do sleep 0.1; done' &
+         trap 'echo cleaned >{0}/cleaned; exit' TERM
+         while :; do sleep 0.1; done",
+        place.path().display()
+    );
+    let works = Arc::<Works>::default();
+    let work = works.begin("Copying".to_owned(), true);
+    let all = Arc::clone(&works);
+    let (_, progress) = steps();
+    let (cancel, told) = Cancel::channel();
+    let running =
+        tokio::spawn(async move { run(shell(&script), "", false, &work, &progress, told).await });
+    let inner = wait_for(&place.path().join("inner")).await;
+    assert!(is_there(&inner));
+    cancel.send(()).expect("it runs");
+    // Whoever closes the panel right then waits until all of it has ended.
+    while all.leave().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(all.settled().await, (Vec::new(), Vec::new()));
+    assert!(!is_there(&inner));
+    assert_eq!(running.await.expect("ended"), Err(CANCELLED.to_owned()));
+    assert_eq!(wait_for(&place.path().join("cleaned")).await, "cleaned\n");
+    assert!(!is_there(&inner));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_takes_long_goes_on_without_the_panel() {
+    let place = tempfile::tempdir().expect("directory");
+    let end = place.path().join("end");
+    let script = format!(
+        "echo begun >&2; until [ -e {0}/go ]; do sleep 0.05; done; cat >{0}/end; echo finished",
+        place.path().display()
+    );
+    let works = Arc::<Works>::default();
+    let work = works.begin("Copying web".to_owned(), true);
+    let (_, progress) = steps();
+    let running = tokio::spawn(async move {
+        let (_cancel, never) = Cancel::channel();
+        run(shell(&script), "given\n", false, &work, &progress, never).await
+    });
+    works.leave();
+    let (failures, on) = works.settled().await;
+    assert_eq!(failures, Vec::<String>::new());
+    let [(what, log)] = &on[..] else {
+        panic!("one goes on: {on:?}");
+    };
+    assert_eq!(what, "Copying web");
+    // As when the panel's process ends.
+    running.abort();
+    assert_eq!(wait_for(log).await, "begun\n");
+    std::fs::write(place.path().join("go"), "").expect("written");
+    assert_eq!(wait_for(&end).await, "given\n");
+    for _ in 0..500 {
+        if std::fs::read_to_string(log).is_ok_and(|text| text == "begun\nfinished\n") {
+            return std::fs::remove_file(log).expect("removed");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("it did not tell that it finished");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_closes_the_panel_waits_for_an_answer_and_hears_of_a_failure() {
+    let works = Arc::<Works>::default();
+    let work = works.begin("Answering web".to_owned(), true);
+    let check = works.begin("Checking".to_owned(), false);
+    assert_eq!(works.leave(), ["Answering web"]);
+    let is_done = Arc::<AtomicBool>::default();
+    let done = Arc::clone(&is_done);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        done.store(true, Ordering::Relaxed);
+        work.failed("it is off");
+        drop(work);
+    });
+    let (failures, on) = works.settled().await;
+    assert!(is_done.load(Ordering::Relaxed) && on.is_empty());
+    assert_eq!(failures, ["Answering web: it is off"]);
+    drop(check);
+}
+
+#[test]
+fn the_reason_of_a_failure_is_told() {
+    let said = |lines: &[&str]| {
+        reason(
+            &lines
+                .iter()
+                .map(|line| (*line).to_owned())
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        said(&["web: starting", "error: no room", "try later"]),
+        "no room. try later"
+    );
+    assert_eq!(
+        said(&["error: plugin CLI command failed: web is off.", "Start it"]),
+        "web is off. Start it"
+    );
+    assert_eq!(said(&["web: starting"]), "web: starting");
+    assert_eq!(said(&[]), "it failed without a reason");
+}

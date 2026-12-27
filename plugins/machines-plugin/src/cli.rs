@@ -43,19 +43,22 @@ const MOST_FAILURES: u32 = 10;
 /// Copying a large disk takes minutes.
 const START_LIMIT: Duration = Duration::from_mins(20);
 /// How long one request to a provider may take.
-const PROVIDER_LIMIT: Duration = Duration::from_mins(5);
+pub(crate) const PROVIDER_LIMIT: Duration = Duration::from_mins(5);
 /// Listing starts a machine's daemon when it is not running yet.
 const SESSIONS_LIMIT: Duration = Duration::from_mins(1);
 
+/// Run Bcode on remote machines.
+///
+/// Without a command, this opens a control panel for all machines and the agents on them.
 #[derive(Debug, Parser)]
-#[command(name = "machine", about = "Run Bcode on remote machines")]
+#[command(name = "machine")]
 struct Cli {
     /// Do this with the machine of this identifier alone, and fail when it is gone. The names must
     /// follow its provider, as in `boat/web`. For programs that showed the machine before.
     #[arg(long, value_name = "ID", hide = true)]
     machine_id: Option<String>,
     #[command(subcommand)]
-    command: Operation,
+    command: Option<Operation>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -478,15 +481,48 @@ pub fn registration() -> StaticCliRegistration {
 fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
     Box::pin(async move {
         let cli = Cli::from_arg_matches(&matches).map_err(|error| error.to_string())?;
-        // Much of what goes wrong is told in the words of a machine or a service.
-        let exit_code = Box::pin(run(cli.command, cli.machine_id))
-            .await
-            .map_err(|error| printable_lines(&error))?;
+        let exit_code = if let Some(command) = cli.command {
+            // Much of what goes wrong is told in the words of a machine or a service.
+            Box::pin(run(command, cli.machine_id))
+                .await
+                .map_err(|error| printable_lines(&error))?
+        } else {
+            panel().await?;
+            0
+        };
         Ok(StaticCliOutcome {
             exit_code,
             ..StaticCliOutcome::default()
         })
     })
+}
+
+/// Show the control panel, which needs a terminal.
+#[cfg(feature = "tui")]
+async fn panel() -> Result<(), String> {
+    use std::io::IsTerminal as _;
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return Err(
+            "the control panel needs a terminal; `bcode machine list` and the other commands do \
+             not, see `bcode machine --help`"
+                .to_owned(),
+        );
+    }
+    carry::wake();
+    crate::panel::run().await
+}
+
+#[cfg(not(feature = "tui"))]
+#[allow(clippy::unused_async)] // As with the feature.
+async fn panel() -> Result<(), String> {
+    Err("this Bcode has no control panel; see `bcode machine --help`".to_owned())
+}
+
+/// Whether these are arguments of `bcode machine`.
+#[cfg(all(test, feature = "tui"))]
+pub(crate) fn is_understood(words: &[String]) -> bool {
+    let words = std::iter::once("machine").chain(words.iter().map(|word| &**word));
+    Cli::try_parse_from(words).is_ok()
 }
 
 /// Returns the exit status.
@@ -2350,7 +2386,7 @@ mod tests {
 
     fn parse(arguments: &[&str]) -> Result<Operation, clap::Error> {
         let arguments = std::iter::once("machine").chain(arguments.iter().copied());
-        Cli::try_parse_from(arguments).map(|cli| cli.command)
+        Cli::try_parse_from(arguments).map(|cli| cli.command.expect("command"))
     }
 
     #[test]

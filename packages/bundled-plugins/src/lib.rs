@@ -69,6 +69,8 @@ pub fn tui_registry(plugin_id: &str) -> Option<bcode_plugin_sdk::tui::PluginTuiR
         "bcode.worktree" => Some(bcode_worktree_plugin::worktree_tui_registry()),
         #[cfg(feature = "static-bundled-workflow-plugin")]
         "bcode.workflow" => Some(bcode_workflow_plugin::tui::tui_registry()),
+        #[cfg(feature = "static-bundled-machines-plugin")]
+        "bcode.machines" => Some(bcode_machines_plugin::tui_registry()),
         _ => None,
     }
 }
@@ -1070,6 +1072,41 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// One plugin that declares a surface without a frontend keeps the terminal interface from
+    /// loading the presentation of all others.
+    #[test]
+    fn bundled_plugins_with_surfaces_load_as_frontends() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _entered = runtime.enter();
+        let bundles = super::static_bundled_plugins();
+        let all = bcode_plugin::filter_selected_static_registrations(
+            &bundles,
+            &bcode_plugin::PluginSelection::all_enabled(),
+        )
+        .expect("bundle manifests");
+        for (manifest, registration) in all {
+            if manifest.tui_surfaces.is_empty() {
+                continue;
+            }
+            let host = super::test_host::load_selected(&[(manifest.clone(), registration)])
+                .unwrap_or_else(|error| panic!("{}: {error}", manifest.id));
+            let config = host.loaded_plugins()[0].config().clone();
+            let id = manifest.id.clone();
+            let deployment = bcode_plugin::FrontendDeployment::Static(registration.definition()());
+            let frontend = bcode_plugin::PluginRuntimeHost::from(host)
+                .load_frontend_component(manifest, deployment, config)
+                .unwrap_or_else(|error| panic!("{id} as a frontend: {error}"));
+            let extensions = frontend.frontend_extensions().expect("frontend extensions");
+            runtime
+                .block_on(extensions.resolve_frontend(None))
+                .unwrap_or_else(|error| panic!("{id} registers no frontend: {error:?}"));
+            frontend.deactivate().expect("frontend deactivation");
+        }
     }
 
     #[test]

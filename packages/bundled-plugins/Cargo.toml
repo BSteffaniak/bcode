@@ -171,7 +171,10 @@ static-bundled-harness-plugin = ["dep:bcode_harness_plugin"]
 static-bundled-inbox-plugin = ["dep:bcode_inbox_plugin"]
 static-bundled-jev-provider-plugin = ["dep:bcode_jev_provider_plugin"]
 static-bundled-loop-plugin = ["dep:bcode_loop_plugin"]
-static-bundled-machines-plugin = ["dep:bcode_machines_plugin"]
+static-bundled-machines-plugin = [
+    "dep:bcode_machines_plugin",
+    "bcode_machines_plugin/tui",
+]
 static-bundled-metrics-plugin = ["dep:bcode_metrics_plugin"]
 static-bundled-model-plugin = ["dep:bcode_model_plugin"]
 static-bundled-ocr-plugin = ["dep:bcode_ocr_plugin", "bcode_ocr_plugin/tui"]
