@@ -302,10 +302,11 @@ A native conversation uses the same Bcode agents as any conversation:
   certain becomes an ordinary native approval. Everything else is left to Claude Code's settings:
   Bcode's rules only take away here, so a rule that says `ask` does not ask again for what those
   settings allow. While a part of the rules [cannot be
-  read](permissions.md#when-the-configuration-cannot-be-read), it does ask. Permission bypass, tools without a `[[native_tools]]` declaration, bridged Bcode
-  tools and Claude Code's own plan file in plan mode are left to them too. A waiting call is carried
-  beside an observation page (`native_calls`) and its verdict by the next request
-  (`native_verdicts`); neither is recorded. When no verdict comes, Claude Code refuses the call.
+  read](permissions.md#when-the-configuration-cannot-be-read), it does ask. Permission bypass, tools
+  without a `[[native_tools]]` declaration, bridged Bcode tools and Claude Code's own plan file in
+  plan mode are left to them too. A waiting call is carried beside an observation page
+  (`native_calls`) and its verdict by the next request (`native_verdicts`); neither is recorded. When
+  no verdict comes, Claude Code refuses the call.
   Codex and Antigravity still report only what they ask to approve.
 * The daemon keeps a decision until its answer is recorded. A delivery that fails is logged without
   contents and tried again with the same response identity, with a pause that grows from 250
