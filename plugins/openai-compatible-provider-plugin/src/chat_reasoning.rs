@@ -10,7 +10,8 @@
 //! Reasoning goes back only when the catalog or a setting names the field for it; see
 //! [`ReasoningReplay`]. State is bound to the endpoint and model that produced it.
 //!
-//! The types that hold recorded reasoning implement no derived `Debug`, so it cannot reach logs.
+//! The types here that hold recorded reasoning implement no `Debug`, to keep it out of logs.
+//! [`ChatMessage`], which carries it in a request, implements `Debug` and prints it.
 
 use super::{
     ChatMessage, ChatMessageContent, OpenAiCompatibleDialect, ProviderErrorCategory, Settings,
