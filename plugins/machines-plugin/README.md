@@ -390,7 +390,8 @@ differ from yours.
 Settings that only the command which created a machine was given, as with `BCODE_CONFIG` or
 `BCODE_CONFIG_TOML`, stay with that machine and with the one that goes on with its work, also when you change
 your own. They are kept, with any keys written in them, in this computer's private record of the machine. `sync`
-names them, without their values, and so do `open`, `start`, `setup` and `continue` when they send something.
+names them, without their values, and so do `open`, `start`, `setup` and `continue` when they send something. When there is nothing to send, `open`
+and `start` only say how many there are.
 To change or remove them, as after a key was replaced, use `sync --as-given`:
 it replaces them by what only that command is given, and by nothing when that is nothing. It names the
 settings that go away and asks first.

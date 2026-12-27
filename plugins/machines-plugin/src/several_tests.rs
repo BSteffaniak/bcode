@@ -285,6 +285,11 @@ async fn settings_that_stay_with_a_machine_can_be_replaced() {
     assert!(told.contains(": a.key, rules.allow."), "{told}");
     assert!(told.contains("sync kept1 --as-given"), "{told}");
     assert!(!told.contains("old-key"), "{told}");
+    assert_eq!(
+        kept_briefly("kept1", &record).as_deref(),
+        Some("kept1 keeps 2 settings of its own; `bcode machine sync kept1` names them")
+    );
+    assert_eq!(kept_briefly("kept1", &Record::default()), None);
 
     // They stay, also over what the user changed since.
     assert_eq!(does(&["sync", "kept1"]).await, Ok(()));

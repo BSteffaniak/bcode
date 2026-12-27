@@ -1334,7 +1334,12 @@ async fn refresh_one(
     }
     let sent = record.sent.clone();
     let result = match Wares::read(settings, provider, record, false).await {
-        Ok(wares) if wares.record.sent == sent => Ok(()),
+        Ok(wares) if wares.record.sent == sent => {
+            if let Some(text) = kept_briefly(name, &wares.record) {
+                eprintln!("{text}");
+            }
+            Ok(())
+        }
         Ok(wares) => {
             eprintln!("{name}: sending what changed in your settings");
             let sent = wares.send(provider, machine, &Agreed::nothing()).await;
@@ -1458,7 +1463,16 @@ fn kept(name: &str, own: &[String], as_given: bool) -> String {
     text
 }
 
-/// The same for a machine that was just sent the settings, when it keeps any of its own.
+/// That a machine keeps settings of its own, when it does, where nothing was sent to it.
+fn kept_briefly(name: &str, record: &Record) -> Option<String> {
+    let own = share::setting_names(record.layer.as_deref()?).len();
+    let settings = if own == 1 { "setting" } else { "settings" };
+    (own > 0).then(|| {
+        format!("{name} keeps {own} {settings} of its own; `bcode machine sync {name}` names them")
+    })
+}
+
+/// The same as [`kept`] for a machine that was just sent the settings, when it keeps any of its own.
 fn still_kept(provider: &Provider<'_>, machine: &Machine) -> Option<String> {
     let layer = record::load(&provider.info.provider_id, machine)?.layer?;
     let own = share::setting_names(&layer);
