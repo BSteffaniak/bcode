@@ -219,6 +219,17 @@ try {
   await retried;
   await until(() => errors.some(error => error.includes('cannot be kept')), 'long draft after the retry');
   assert(!state.unresolvedSubmission, 'the message is still unresolved after the retry');
+
+  // One that is found too long only while the session is left is told, too.
+  await host.dispose();
+  recoveryState.value = undefined;
+  host = await mount();
+  host.focus();
+  await insert(`${message}${'x'.repeat(40000)}`);
+  document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+  const outcome = await host.settle(5000);
+  assert(outcome === 'returned', `the message that is too long was ${outcome}`);
+  assert(await host.settle(5000) === 'sent', 'the message that is too long is told twice');
   result.textContent = 'PASS typing, paste, copy and cut during slow refreshes and a stream; only bound keys captured; returned drafts survive a switch';
 } catch (error) {
   result.textContent = `FAIL ${error?.message ?? String(error)}`;

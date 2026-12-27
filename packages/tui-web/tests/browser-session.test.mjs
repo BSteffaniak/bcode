@@ -921,6 +921,25 @@ test('leaving a session tells what became of its message, and of an earlier one 
   }
 });
 
+test('leaving a session tells of a message that is too long when its turn comes', async () => {
+  const backend = slowBackend(), intents = [];
+  const f = await fixture({ enterSubmits: true, intents, fetch: (...request) => backend.fetch(...request) });
+  const host = await f.mounting;
+  const enter = { type: 'key', key: 'Enter', code: 'Enter' };
+  for (const text of ['first', 'second']) {
+    f.callbacks.onInput({ type: 'text', text });
+    f.callbacks.onInput(enter);
+  }
+  const leaving = host.settle(60000);
+  await settle();
+  f.instances[0].admit_submission = () => { intents.push({ type: 'unavailable', message: 'too long', unsent: true }); return false; };
+  backend.submissions[0].answer();
+  assert.equal(await leaving, 'returned');
+  await host.dispose();
+  assert.equal(backend.submissions.length, 1);
+  assert.equal(JSON.parse(f.recoveryState.value).editor.text, 'second');
+});
+
 test('opening a session waits a few times for a busy backend, and for nothing else', async () => {
   for (const [code, failures, reads] of [['browser_busy', 2, 3], ['browser_busy', 99, 5], ['session_unavailable', 1, 1]]) {
     let asked = 0;

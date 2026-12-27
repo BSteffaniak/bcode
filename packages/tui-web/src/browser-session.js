@@ -397,7 +397,8 @@ export async function mountBrowserSession({
   let submitting = null;
   // Whether a further message waits for it.
   let submissionWaits = false;
-  // What became of the last delivery: `sent`, `returned` to the composer, or `unresolved`.
+  // What became of the messages since the session is being left: all `sent`, one `returned` to the
+  // composer, or one `unresolved`, after which no other is sent.
   let delivered = 'sent';
   function publishState() {
     if (disposed) return;
@@ -1174,6 +1175,7 @@ export async function mountBrowserSession({
     switch (intent.type) {
       case 'unavailable':
         if (typeof intent.message !== 'string' || intent.message.length > 1024) throw new Error('invalid availability message');
+        if (intent.unsent === true && delivered === 'sent') delivered = 'returned';
         try { onError(intent.message); } catch { /* observer */ }
         break;
       case 'producer':
@@ -1258,7 +1260,7 @@ export async function mountBrowserSession({
     });
     submitting = delivery.then(returned => returned ? 'returned' : 'sent', () => 'unresolved').then(async outcome => {
       submitting = null;
-      delivered = outcome;
+      if (outcome !== 'sent') delivered = outcome;
       await step(() => present()).catch(report);
       return outcome === 'returned';
     });

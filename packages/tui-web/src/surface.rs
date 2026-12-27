@@ -1820,8 +1820,9 @@ impl SurfaceState {
         false
     }
 
+    /// Tell why a message was not sent. It is in the composer.
     fn tell(&mut self, message: &str) {
-        self.push_intent(serde_json::json!({"type":"unavailable","message":message}));
+        self.push_intent(serde_json::json!({"type":"unavailable","message":message,"unsent":true}));
     }
 
     /// Insert `text` at the cursor, unless the draft would exceed its limit.
