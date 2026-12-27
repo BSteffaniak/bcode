@@ -93,7 +93,7 @@ Global skill configuration:
 ```toml
 [skills]
 enabled = true
-auto_activate = "suggest" # off | suggest | on
+auto_activate = "suggest" # off | suggest | on; see "Invocation modes"
 include_repo_skills = true
 include_generic_repo_skills = true
 include_user_skills = true
@@ -293,11 +293,19 @@ By default the complete skill body is included. `skills.max_context_bytes` can a
 
 ### Suggestion
 
-In `suggest` mode, Bcode matches user prompts against indexed activation metadata and suggests relevant skills without applying them automatically.
+With `skills.auto_activate = "suggest"`, the default, a prompt that contains one of a skill's activation keywords makes Bcode suggest that skill in the session, without applying it. With `off`, nothing is suggested. The setting follows the session's configuration, as other skill settings do, from its next prompt on. Skills that are already active are left out.
 
 ### Automatic activation
 
-In `on` mode, Bcode may automatically activate matching skills, but this should remain conservative and fully auditable through session events and traces.
+With `skills.auto_activate = "on"`, Bcode also starts one matching skill, as if the prompt had been sent with `/skill <id>`: its instructions reach the model for that turn, and the skill does not stay active. The session names the skill and the keywords that started it, and records `SkillInvoked` and `SkillContextLoaded`.
+
+* The skill with the most matching keywords is started. The other matches are suggested.
+* A keyword counts only as whole words: `go` in `good` suggests a skill but does not start it.
+* Only skills that `/skill` could start are started, so never a disabled one. Skills hidden from the model, by `disable-model-invocation` or the allowlist, are only suggested.
+* The model does not change. A skill that requires a model is only suggested, and a preferred model or thinking effort is not applied.
+* A skill with tool rules is only suggested, because the rules hold only while a skill is active. Rules are any entry in `allowed-tools`, `tools`, `permissions.tools` or `permissions.categories`, or a `permissions.mode` other than `inherit`. With the mode `disabled` a skill has none. To work under the rules, activate the skill.
+* Only a message of a person starts a skill. For structured output, workflow steps, delegated tasks, and reports of child sessions, skills are only suggested, because there a program or a model chose the words.
+* A turn that brings skill instructions of its own starts no other skill.
 
 ## Plugin interface
 
