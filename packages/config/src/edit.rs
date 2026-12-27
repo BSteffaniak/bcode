@@ -1004,8 +1004,9 @@ pub fn plan_context_auth_profile(
 }
 
 /// Plan a complete default model selection in one atomic file replacement.
+///
 /// The caller must resolve the model through the catalog before presenting this edit.
-/// Also removes `model.profile`.
+/// Also removes `model.profile` and a remembered native tool.
 ///
 /// # Errors
 /// Returns an error for empty selection, invalid TOML, or inaccessible configuration.
@@ -1021,6 +1022,7 @@ pub fn plan_model_selection(
 ///
 /// Context selection never modifies global model defaults or sibling contexts.
 /// Also removes the target's `model.profile` and, when `auth_profile` is given, its `auth_pool`.
+/// A native tool that the same file remembers would win over the model, so it is forgotten.
 ///
 /// # Errors
 /// Rejects invalid context/account IDs, empty targets, and malformed configuration.
@@ -1062,6 +1064,8 @@ fn plan_model_target_edit(
     document.set_str(&key("provider_plugin_id"), provider_plugin_id)?;
     if let Some(model_id) = model_id {
         document.set_str(&key("model_id"), model_id)?;
+        // A remembered native tool would win over the model.
+        document.remove(&["execution", "default_selection"])?;
     } else {
         document.remove(&key("model_id"))?;
     }

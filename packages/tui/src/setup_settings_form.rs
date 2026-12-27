@@ -411,7 +411,7 @@ impl SetupSettingsForm {
             ) {
                 Ok(edit) => {
                     self.pending = Some(edit);
-                    "Review provider, account, model, context and file. Confirm saves this selection; Cancel cancels.".clone_into(&mut self.status);
+                    "Review the selection. Confirm saves it and forgets a remembered native tool; Cancel cancels.".clone_into(&mut self.status);
                 }
                 Err(_) => "Cannot safely edit model selection. Review configuration."
                     .clone_into(&mut self.status),
@@ -633,6 +633,53 @@ mod tests {
         assert_eq!(model["auth_profile"].as_str(), Some("account"));
         assert_eq!(model["provider_plugin_id"].as_str(), Some("example.plugin"));
         assert!(value.get("model").is_none());
+    }
+
+    #[test]
+    fn a_confirmed_discovered_model_replaces_a_remembered_native_tool() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("bcode.toml");
+        std::fs::write(
+            &path,
+            r#"# mine
+[contexts]
+active = "custom" # keep
+
+[contexts.entries.custom]
+label = "Custom"
+
+[execution.default_selection]
+model_id = "tool-model"
+route = { kind = "managed_harness", plugin_id = "example.tool", instance_id = "example" }
+"#,
+        )
+        .unwrap();
+        let load = || -> bcode_config::BcodeConfig {
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
+        };
+        let models: bcode_model::ModelList = serde_json::from_value(serde_json::json!({
+            "models": [{"model_id": "catalog-model", "display_name": "Catalog model"}]
+        }))
+        .unwrap();
+        let mut form = SetupSettingsForm::discovered_models(
+            &path,
+            Some("custom".to_owned()),
+            "example.plugin".to_owned(),
+            "account".to_owned(),
+            models,
+        );
+        form.submit();
+        assert!(form.status.contains("native tool"), "{}", form.status);
+        assert!(load().execution.default_selection.is_some());
+        form.submit();
+        assert_eq!(load().execution.default_selection, None);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(
+            value["contexts"]["entries"]["custom"]["model"]["model_id"].as_str(),
+            Some("catalog-model")
+        );
+        assert!(text.contains("# mine") && text.contains("# keep"), "{text}");
     }
 
     #[test]
