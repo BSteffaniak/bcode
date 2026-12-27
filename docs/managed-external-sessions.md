@@ -284,7 +284,7 @@ A native conversation uses the same Bcode agents as any conversation:
 * A read-only agent runs as the native agent's plan permission mode; any other agent runs in its
   default mode.
 * Harness plugins declare how their native tools map onto Bcode's tool policy
-  (`[[native_tools]]`: a shell command, reads, writes or edits of paths, a web fetch). For each native
+  (`[[native_tools]]`: a shell command, reads, searches, writes or edits of paths, a web fetch). For each native
   approval the daemon evaluates that operation under the conversation's agent **before** the
   page that raised it is committed, and commits its decision with the page
   (`host_decisions`, event schema 61 / writer 30). An allowed or denied approval is therefore
@@ -438,7 +438,8 @@ plugin direct execution authority, credentials, or synchronous daemon callbacks.
   which eligible Bcode tools are exposed to a managed harness:
   * `mode = "complement" | "all" | "none"` (default `"complement"`): `complement` omits tools
     listed in the target harness plugin's manifest `[managed_tools].covered_tools` while
-    exposing Bcode-unique tools; `all` exposes covered tools as well; `none` exposes no bridged
+    exposing Bcode-unique tools (and Bcode's searches where a `read` rule can refuse
+    [native ones](permissions.md#deny-rules-and-the-settings-of-native-agents)); `all` exposes covered tools as well; `none` exposes no bridged
     tools (overriding `include`).
   * `include` and `exclude` adjust the canonical tool set (`exclude` takes precedence over
     `include`), and `[harness.tools.instances.<instance-id>]` overrides `mode`, `include`, and

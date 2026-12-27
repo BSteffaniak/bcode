@@ -138,8 +138,9 @@ agents that it holds for.
 
 * **Codex: everything it asks to approve is refused.** Codex describes its approvals as text that the
   rules cannot read. Without the setting they all wait for you, also where a rule allows or denies the
-  command. With it they are all refused, **even what a rule allows**. What Codex does without asking,
-  by its own settings, and the Bcode tools it uses are not affected.
+  command; only what a tool asks that you [turned off](#tool-enablement) is refused. With it they are
+  all refused, **even what a rule allows**. What Codex does without asking, by its own settings, and the
+  Bcode tools it uses are not affected.
 * **Codex and Antigravity: the reason comes later.** Their protocols carry no reason with a refusal.
   The agent sees at once only that the call was refused, and the reason at the start of the next
   message it gets. In a run without further messages it never sees it. Claude Code gets the reason
@@ -153,6 +154,18 @@ its own settings apply, and is refused what the agent of the session denies. Tha
 whose rules deny edits and every command that they do not list. Rules that say `ask` or `allow` add
 nothing there: what Claude Code's settings allow runs without a question, unless a part of your
 [configuration cannot be read](#when-the-configuration-cannot-be-read).
+
+A native search returns names and lines from files that Bcode does not see one by one. So a search
+such as `Grep` or `Glob` of Claude Code is refused if a `read` rule denies anything below the directory
+that it searches, or could: with `"**/.env*" = "deny"`, that is every directory. Only what a rule for the
+whole directory allows, such as `/work/**` in front of a denial of `**`, is searched. Where rules can
+refuse a search, the agent also gets Bcode's `filesystem.grep` and `filesystem.find`, which
+[leave out what is denied](#files-found-below-a-named-directory). The refusal names those that the agent
+has. A single file is judged as a read. This holds for what Antigravity asks to search as well, and there
+a rule that asks about anything below the directory makes the search ask. A search that a shell command
+makes, such as `rg`, follows the command rules only, and a listing (`LS`) is judged as a read of its
+directory, so it can show the names of denied files. A read or search whose path Bcode cannot make out is
+asked for.
 
 The rules do not reach tools that Bcode does not know (those of your own MCP servers, and
 `PowerShell`, whose commands Bcode cannot read), files that a prompt pulls in with `@`, commands that
@@ -204,10 +217,13 @@ These rules apply only to the generic mutating and read-only operations; they do
 filesystem, shell, or web operation rules or disabled tools. Declarative and runtime-state
 overlays retain their usual precedence. Unlisted mutating tools still ask by default, and
 unlisted read-only tools are still allowed; a read-only tool listed as `ask` or `deny` asks or is
-refused. A file change that no `write` or `edit` rule matches counts as a mutating tool here. For a
-tool without an entry of its own, a `deny` for an alias counts, so `"filesystem.edit" = "deny"` and
-`"web.search" = "deny"` also stop the edit tools and web searches of native agents. A native tool
-that is itself called `edit` is denied by either name, whatever the other one says:
+refused. A file change that no `write` or `edit` rule matches counts as a mutating tool here. A
+`deny` also holds for a read or search that no `read` rule matches: `"filesystem.read" = "deny"`
+refuses `filesystem.read` and the reads and searches of native agents, except where a `read` rule
+allows the path. For a tool without an entry of its own, a `deny` for an alias counts, so
+`"filesystem.edit" = "deny"` and `"web.search" = "deny"` also stop the edit tools and web searches of
+native agents. A native tool that is itself called `edit` is denied by either name, whatever the
+other one says:
 
 ```toml
 [agent.build.permission.tools]
@@ -575,6 +591,8 @@ A tool that you turn off is off in native agents too, wherever [your rules reach
 | `web.search` | searching the web | `WebSearch` |
 
 * This holds for `false` in the agent's `tools` and for an entry in `[tools] disabled`. For a native tool both names in a row are aliases, so `false` for either turns it off: `edit = false` with `"filesystem.edit" = true` leaves Bcode's edit tool on and the native one off. That holds too when the native tool itself is called `edit` or `read`: `true` for one name never undoes `false` for the other. Only a name that belongs to the native tool alone, such as `Edit`, decides before both.
+* Bcode's own `filesystem.grep` and `filesystem.find` are tools of their own; turn them off by name too.
+* A tool that is off stays off when Bcode cannot make out what a call is for, such as a search whose path it cannot read.
 * `[tools] default = "none"` does **not** stop native commands, reads and web searches, because you may want just the agent's own tools. To stop them, turn off `shell.run`, `filesystem.read` and `web.search` by name. Native writes, edits and web fetches that no rule matches do need Bcode's tool to be enabled, so `none` denies them unless `enabled` lists it.
 
 An agent whose own `tools` map enables no tool that changes files (`filesystem.write`, `filesystem.edit`, `filesystem.multi_edit` and `vim_edit.apply` are `false` or missing) is also denied the shell equivalents `tee`, `touch`, `cp`, `mv`, `rm`, `mkdir` and `sed -i` in `shell.run`, even where `"*" = "allow"`. The built-in `plan` agent is one.
@@ -665,7 +683,7 @@ A mistyped action, a restriction whose pattern is not a valid glob, or a damaged
 
 * **What can be read stays in force.** Only the entry that cannot be read is left out, in either file. A `command_policy` with a mistake is left out as a whole, because its layers count only together. A file that is not TOML at all is left out as a whole. Rules that deny still deny.
 * **Everything that changes something asks**, even where a rule allows it, because the entry that cannot be read may forbid it. That covers writes, edits, shell commands, web requests and mutating tools.
-* **Reading** follows the rules that can be read. It asks as well when a whole file cannot be read, or when the entry that cannot be read is one of `read`, `external_directory` or `tools`, or a whole `agent`, `agent.<id>` or `permission` entry that could hold them, for any agent. The saved tool output of its own session stays readable for the artifact tools, unless a rule that can be read decides otherwise.
+* **Reading** follows the rules that can be read. It asks as well when a whole file cannot be read, or when the entry that cannot be read is one of `read`, `external_directory` or `tools`, or a whole `agent`, `agent.<id>` or `permission` entry that could hold them, for any agent. A search counts as reading, and while reading asks for such a reason, native agents also get Bcode's `filesystem.grep` and `filesystem.find`. The saved tool output of its own session stays readable for the artifact tools, unless a rule that can be read decides otherwise.
 * **Claude Code** calls that ask for one of these reasons are asked about, whatever Claude Code's own settings allow. What a rule that can be read denies is refused.
 * **Only a person answers.** [Turn pre-approvals](#turn-pre-approvals) do not answer these questions, and the answer cannot be remembered. An [agent that nobody attends](#agents-that-nobody-attends) is refused instead. In [permission bypass](#runtime-session-permission-mode) nothing asks, as always.
 * **The session shows a note** that names the entry and the file. It stays in the session's history, and the model does not see it. A problem that lasts is told once, not at every call; the session may be told again after the daemon restarts, or when the problem comes back. `bcode permission status` lists the problems of the daemon's own configuration.

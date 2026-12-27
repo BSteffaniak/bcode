@@ -21,7 +21,14 @@ const HOOK_ID: &str = "bcode-deny-rules";
 const HOOK_TIMEOUT_SECONDS: u32 = 600;
 /// The input fields that the manifest's `[[native_tools]]` read. The host gets no others, so the
 /// text of a written file does not travel with its path.
-const POLICY_FIELDS: [&str; 5] = ["command", "file_path", "notebook_path", "path", "url"];
+const POLICY_FIELDS: [&str; 6] = [
+    "command",
+    "file_path",
+    "notebook_path",
+    "path",
+    "pattern",
+    "url",
+];
 
 /// The hooks to register with a session.
 pub fn hooks() -> BTreeMap<String, Vec<HookMatcher>> {
@@ -89,9 +96,10 @@ impl NativeCalls {
         if self.decided_elsewhere(tool_name, input) {
             return Admission::Answer(no_opinion());
         }
-        let fields: BTreeMap<&str, &str> = POLICY_FIELDS
+        // As they are: the host asks for a call whose path is there and cannot be read.
+        let fields: BTreeMap<&str, &Value> = POLICY_FIELDS
             .into_iter()
-            .filter_map(|field| Some((field, input["tool_input"][field].as_str()?)))
+            .filter_map(|field| Some((field, input["tool_input"].get(field)?)))
             .collect();
         let call = HarnessNativeCall {
             call_id: request_id.to_owned(),
@@ -267,12 +275,32 @@ mod tests {
         }
         #[derive(serde::Deserialize)]
         struct NativeTool {
+            tool_name: String,
             fields: Vec<String>,
+            #[serde(default)]
+            patterns: Vec<String>,
         }
         let manifest: Manifest =
             toml::from_str(include_str!("../bcode-plugin.toml")).expect("the plugin manifest");
-        for field in manifest.native_tools.iter().flat_map(|tool| &tool.fields) {
-            assert!(POLICY_FIELDS.contains(&field.as_str()), "{field}");
+        assert!(
+            manifest
+                .native_tools
+                .iter()
+                .any(|tool| !tool.patterns.is_empty())
+        );
+        for tool in &manifest.native_tools {
+            for field in tool.fields.iter().chain(&tool.patterns) {
+                // Whatever is there reaches the host, also what no rule can read.
+                for value in [json!("/kept/**"), json!(["/kept"]), json!(null)] {
+                    let mut calls = calls();
+                    let input = json!({ field: value, "content": "not for the host" });
+                    calls.admit("a", &report(&tool.tool_name, &input, "default"));
+                    let offered = calls.offer();
+                    let given: Value =
+                        serde_json::from_str(&offered[0].input_json).expect("the reported input");
+                    assert_eq!(given, json!({ field: value }), "{}", tool.tool_name);
+                }
+            }
         }
     }
 

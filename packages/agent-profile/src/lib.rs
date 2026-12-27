@@ -81,6 +81,10 @@ pub enum ToolPolicyOperation {
     /// the rule for external directories does not. The tool owner checks that the paths, with
     /// links resolved, lie in the session's artifact directory.
     ReadSessionArtifact { paths: Vec<String> },
+    /// Evaluate read policy for a search below owner-extracted directories, whose results nobody
+    /// filters: a rule that can deny something below one denies the search, and one that can ask
+    /// about something asks. Without any path, the search may reach every file.
+    Search { paths: Vec<String> },
     /// Evaluate write/edit policy for owner-extracted paths.
     Write {
         paths: Vec<String>,
@@ -207,7 +211,7 @@ pub struct ToolPolicyAuthorizationMetadata {
 impl ToolPolicyAuthorizationMetadata {
     /// Return whether this operation is read-only.
     ///
-    /// Only `Web`, `Read`, `ReadSessionArtifact` and `ReadOnly` count; a `Compound` does not, whatever it contains.
+    /// Only `Web`, `Read`, `ReadSessionArtifact`, `Search` and `ReadOnly` count; a `Compound` does not, whatever it contains.
     #[must_use]
     pub const fn is_read_only(&self) -> bool {
         matches!(
@@ -215,6 +219,7 @@ impl ToolPolicyAuthorizationMetadata {
             ToolPolicyOperation::Web { .. }
                 | ToolPolicyOperation::Read { .. }
                 | ToolPolicyOperation::ReadSessionArtifact { .. }
+                | ToolPolicyOperation::Search { .. }
                 | ToolPolicyOperation::ReadOnly
         )
     }
@@ -228,6 +233,7 @@ impl ToolPolicyAuthorizationMetadata {
             ToolPolicyOperation::Read { .. } | ToolPolicyOperation::ReadSessionArtifact { .. } => {
                 "read"
             }
+            ToolPolicyOperation::Search { .. } => "search",
             ToolPolicyOperation::Write { .. } => "write",
             ToolPolicyOperation::Process { .. } => "process",
             ToolPolicyOperation::Compound { .. } => "compound",

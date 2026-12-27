@@ -10417,6 +10417,7 @@ impl Agent {
                     ToolPolicyOperation::Web { .. }
                         | ToolPolicyOperation::Read { .. }
                         | ToolPolicyOperation::ReadSessionArtifact { .. }
+                        | ToolPolicyOperation::Search { .. }
                         | ToolPolicyOperation::ReadOnly
                 )
             })

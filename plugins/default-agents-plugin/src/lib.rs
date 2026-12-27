@@ -807,6 +807,7 @@ fn despite_problem(
 fn only_reads(operation: &ToolPolicyOperation) -> bool {
     match operation {
         ToolPolicyOperation::Read { .. }
+        | ToolPolicyOperation::Search { .. }
         | ToolPolicyOperation::ReadSessionArtifact { .. }
         | ToolPolicyOperation::ReadOnly => true,
         ToolPolicyOperation::Compound { operations } => operations.iter().all(only_reads),
@@ -3008,6 +3009,12 @@ layers = [{ command = { "cargo *" = "dney" } }]
                 "{state}"
             );
             assert_eq!(decide("filesystem.edit", edit("/work/a")), Ask, "{state}");
+            // A search is a read: a problem that concerns only changes does not make it ask.
+            let search = |path: &str| ToolPolicyOperation::Search {
+                paths: vec![path.to_owned()],
+            };
+            assert_eq!(decide("Grep", search("/work/src")), expected, "{state}");
+            assert_eq!(decide("Grep", search("/work")), Deny, "{state}");
             // What Bcode saved for the session itself stays readable, unless a rule denies it.
             let saved = |path: &str| ToolPolicyOperation::ReadSessionArtifact {
                 paths: vec![path.to_owned()],

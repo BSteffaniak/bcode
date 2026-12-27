@@ -435,10 +435,18 @@ pub struct NativeToolPolicyDeclaration {
     pub operation: NativeToolOperation,
     /// Top-level input fields holding the command, paths or URL, in order.
     ///
-    /// Only string values count, not arrays of paths. A `read` whose fields hold none is
-    /// judged as `read_only`; the other operations that need a field are left to the user.
+    /// Only string values count, not arrays of paths. A call whose fields hold none cannot be judged,
+    /// so it is asked for, unless `path_optional` is set. A `read` or `search` is also asked for if
+    /// one of its fields holds anything but a string.
     #[serde(default)]
     pub fields: Vec<String>,
+    /// Top-level input fields of a `search` holding globs for paths. One can lead out of the
+    /// directory that is searched, as `/etc/*` does.
+    #[serde(default)]
+    pub patterns: Vec<String>,
+    /// Whether a `read` or `search` may leave its path out, and then means the working directory.
+    #[serde(default)]
+    pub path_optional: bool,
 }
 
 /// What a native tool does, for Bcode's tool policy.
@@ -449,6 +457,10 @@ pub enum NativeToolOperation {
     Command,
     /// Reads the paths in its fields.
     Read,
+    /// Searches the directories in its fields and returns what it finds below them, or the lines
+    /// in it. Bcode does not see the single files, so a `read` rule that denies any of them denies
+    /// the search.
+    Search,
     /// Writes whole files at the paths in its fields, new ones or in place of others. Judged as
     /// `filesystem.write`, by the `write` rules and by the `edit` rules.
     Write,

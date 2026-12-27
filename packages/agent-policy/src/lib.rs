@@ -506,6 +506,7 @@ fn evaluate_after_path(
         ToolPolicyOperation::Read { .. } | ToolPolicyOperation::ReadSessionArtifact { .. } => {
             evaluate_filesystem_path(config, request, &[&config.permission.read], cwd)
         }
+        ToolPolicyOperation::Search { paths } => evaluate_search(config, request, paths, cwd),
         ToolPolicyOperation::ReadOnly | ToolPolicyOperation::Mutating => {
             let mut result = if matches!(request.operation, ToolPolicyOperation::ReadOnly) {
                 evaluate_read_only(config, request)
@@ -668,6 +669,70 @@ fn evaluate_mutating_fallback(
     }
 }
 
+/// Judge a search as a read of its directories, and by the rules that can deny something below them
+/// or ask about it. Without a directory, everything counts as below.
+fn evaluate_search(
+    config: &AgentConfig,
+    request: &EvaluateToolCallRequest,
+    paths: &[String],
+    cwd: &Path,
+) -> PolicyEvaluation {
+    // The working directory by its whole name, as a directory: `/work/**` decides for it too.
+    let paths: Vec<String> = paths
+        .iter()
+        .map(|path| match path.as_str() {
+            "." if cwd.is_absolute() => cwd.join("").to_string_lossy().into_owned(),
+            path => path.to_owned(),
+        })
+        .collect();
+    let mut request = request.clone();
+    request.operation = ToolPolicyOperation::Search {
+        paths: paths.clone(),
+    };
+    let result = evaluate_filesystem_path(config, &request, &[&config.permission.read], cwd);
+    if result.response.decision == AgentDecision::Deny {
+        return result;
+    }
+    let mut places = Places::new(cwd);
+    let rules = places.compile(&config.permission.read);
+    let mut found = Vec::new();
+    if paths.is_empty() {
+        found.extend(rules.restricted_anywhere().map(|rule| (rule, None)));
+    }
+    for path in &paths {
+        let place = places.find(path);
+        let rule = rules.restricted_below(&mut places, &place);
+        found.extend(rule.map(|rule| (rule, Some(path))));
+    }
+    let of = |wanted| found.iter().find(|((_, action), _)| *action == wanted);
+    let Some(((pattern, action), path)) = of(Action::Deny).or_else(|| of(Action::Ask)) else {
+        return result;
+    };
+    let directory = path.map_or("/", |path| path.as_str());
+    let (agent, tool) = (&request.agent_id, &request.tool_name);
+    let (decision, reason) = if *action == Action::Deny {
+        (
+            AgentDecision::Deny,
+            format!(
+                "{agent} agent denied {tool} in '{directory}': it could show files that the rule \
+                 '{pattern}' denies; name a single file, or a directory without such files"
+            ),
+        )
+    } else if result.response.decision == AgentDecision::Ask {
+        return result;
+    } else {
+        (
+            AgentDecision::Ask,
+            format!(
+                "{agent} agent asks before {tool} in '{directory}': it could show files that the \
+                 rule '{pattern}' asks about"
+            ),
+        )
+    };
+    let pattern = Some((*pattern).to_owned());
+    evaluation(decision, reason, pattern, path.cloned())
+}
+
 /// Judge each path by every table of rules in `tables`. The strictest of the rules that match
 /// decides.
 fn evaluate_filesystem_path(
@@ -676,8 +741,9 @@ fn evaluate_filesystem_path(
     tables: &[&BTreeMap<String, Action>],
     cwd: &Path,
 ) -> PolicyEvaluation {
-    let without_rule = || match request.operation {
-        ToolPolicyOperation::Write { .. } => evaluate_mutating_fallback(config, request),
+    let without_rule = || match (&request.operation, tool_rule(config, request)) {
+        (ToolPolicyOperation::Write { .. }, _) => evaluate_mutating_fallback(config, request),
+        (_, Some((_, Action::Deny))) => evaluate_read_only(config, request),
         _ => evaluation(AgentDecision::Allow, String::new(), None, None),
     };
     let by_rule = |(pattern, action): (&str, Action), path: &str| {
@@ -1760,12 +1826,13 @@ fn external_path(
 
 /// Return candidate path resources produced by the tool owner.
 ///
-/// Only read and write operations yield paths; compound and process operations yield none.
+/// Only read, search and write operations yield paths; compound and process operations yield none.
 #[must_use]
 pub fn candidate_paths(request: &EvaluateToolCallRequest) -> Vec<String> {
     match &request.operation {
         ToolPolicyOperation::Read { paths }
         | ToolPolicyOperation::ReadSessionArtifact { paths }
+        | ToolPolicyOperation::Search { paths }
         | ToolPolicyOperation::Write { paths, .. } => paths.clone(),
         _ => Vec::new(),
     }
@@ -5359,6 +5426,64 @@ mod tests {
 
         assert_eq!(result.response.decision, AgentDecision::Allow);
         assert_eq!(result.matched_rule.as_deref(), Some("src/**"));
+    }
+
+    #[test]
+    fn a_tool_rule_denies_reads_and_searches_that_no_path_rule_matches() {
+        use AgentDecision::{Allow, Deny};
+        const READ: &str = "filesystem.read";
+        let decide = |tool: &str, read: &[(&str, Action)], rule: Action, operation| {
+            let config = AgentConfig {
+                accent: None,
+                tools: BTreeMap::new(),
+                permission: PermissionConfig {
+                    read: read
+                        .iter()
+                        .map(|(pattern, action)| ((*pattern).to_owned(), *action))
+                        .collect(),
+                    tools: BTreeMap::from([(READ.to_owned(), rule)]),
+                    ..PermissionConfig::default()
+                },
+            };
+            let request = EvaluateToolCallRequest {
+                client_profile: None,
+                claimed: false,
+                session_id: bcode_session_models::SessionId::new(),
+                agent_id: BUILD_AGENT.to_owned(),
+                tool_name: tool.to_owned(),
+                requires_permission: false,
+                operation,
+                aliases: vec![READ.to_owned(), "read".to_owned()],
+                policy_profile: None,
+                cwd: Some("/tmp/project".to_owned()),
+                effective_config_toml: None,
+            };
+            evaluate_tool_call(&config, &request, Path::new("/tmp/project"))
+                .response
+                .decision
+        };
+        for paths in [vec!["src/a".to_owned()], Vec::new()] {
+            for operation in [
+                ToolPolicyOperation::Read {
+                    paths: paths.clone(),
+                },
+                ToolPolicyOperation::Search {
+                    paths: paths.clone(),
+                },
+            ] {
+                // The tool of Bcode, and native ones.
+                for tool in [READ, "Read", "read"] {
+                    let decide = |read, rule| decide(tool, read, rule, operation.clone());
+                    assert_eq!(decide(&[], Action::Deny), Deny, "{tool}: {operation:?}");
+                    assert_eq!(decide(&[], Action::Ask), Allow, "{tool}: {operation:?}");
+                    let elsewhere = [("docs/**", Action::Allow)];
+                    assert_eq!(decide(&elsewhere, Action::Deny), Deny);
+                    let here = [("src/**", Action::Allow)];
+                    let expected = if paths.is_empty() { Deny } else { Allow };
+                    assert_eq!(decide(&here, Action::Deny), expected, "{operation:?}");
+                }
+            }
+        }
     }
 
     #[test]

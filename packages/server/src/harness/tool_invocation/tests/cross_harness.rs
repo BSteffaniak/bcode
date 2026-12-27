@@ -1067,6 +1067,38 @@ async fn native_file_changes_without_a_rule_follow_the_tools_of_the_agent() {
     drop(state);
 }
 
+/// Whether Bcode's `filesystem.grep` and `filesystem.find` are offered beside the searches of Claude
+/// Code.
+async fn offers_searches(state: &ServerState, session: SessionId) -> [bool; 2] {
+    let tools = super::super::resolve_exposed_tools(
+        state,
+        session,
+        CLAUDE_PLUGIN_ID,
+        "instance",
+        "build",
+        &TurnExecutionOptions::default(),
+    )
+    .await
+    .expect("tools");
+    ["filesystem.grep", "filesystem.find"]
+        .map(|name| tools.iter().any(|tool| tool.definition.name == name))
+}
+
+#[tokio::test]
+async fn searches_of_bcode_do_not_take_the_place_of_one_that_is_off() {
+    let (_root, state, session) = approvals_fixture().await;
+    let search = [("Grep", serde_json::json!({ "pattern": "a" }))];
+    let secret = "[agent.build.permission]\nread = { \"**/secret\" = \"deny\" }\n";
+    for (off, offered) in [("", true), ("\"filesystem.read\" = false", false)] {
+        let rules = format!("{secret}[agent.build.tools]\n{off}\n");
+        configure_rules(&state, session, &rules).await;
+        let verdicts = judged(&state, session, &search).await;
+        assert_eq!(verdicts[0].0, HarnessNativeVerdictKind::Deny, "{rules}");
+        assert_eq!(offers_searches(&state, session).await, [offered; 2]);
+    }
+    drop(state);
+}
+
 #[tokio::test]
 async fn native_tools_are_off_where_the_user_turned_the_tool_of_bcode_off() {
     use HarnessNativeVerdictKind::{Deny, Pass};
@@ -1082,7 +1114,7 @@ async fn native_tools_are_off_where_the_user_turned_the_tool_of_bcode_off() {
         ("Bash", serde_json::json!({ "command": "ls" })),
         ("Monitor", serde_json::json!({ "command": "ls" })),
         ("Read", serde_json::json!({ "file_path": "a" })),
-        // Without a path, a search names nothing that a rule could judge.
+        // Without a path, a search is one of the working directory.
         ("Grep", serde_json::json!({ "pattern": "a" })),
         ("Write", serde_json::json!({ "file_path": "a" })),
         ("Edit", serde_json::json!({ "file_path": "a" })),
@@ -1255,6 +1287,7 @@ async fn native_calls_ask_while_a_part_of_the_rules_cannot_be_read() {
         bash("cargo publish"),
         ("Write", serde_json::json!({ "file_path": "secret" })),
         ("Read", serde_json::json!({ "file_path": "a" })),
+        ("Grep", serde_json::json!({ "pattern": "KEY" })),
     ];
     let decisions = async |rules: &str, remembered: &str| {
         std::fs::write(&state_file, remembered).expect("state");
@@ -1268,7 +1301,7 @@ async fn native_calls_ask_while_a_part_of_the_rules_cannot_be_read() {
     let remembered = "[agent.build.permission]\ncommand = { \"cargo *\" = \"deny\" }\n";
     assert_eq!(
         decisions(&rules, remembered).await,
-        [Pass, Pass, Deny, Deny, Deny, Pass]
+        [Pass, Pass, Deny, Deny, Deny, Pass, Pass]
     );
     assert_eq!(permission_notes(&state, session).await, 0);
 
@@ -1276,8 +1309,9 @@ async fn native_calls_ask_while_a_part_of_the_rules_cannot_be_read() {
     let mistyped = rules.replace("**/secret", "**/[secret");
     assert_eq!(
         decisions(&mistyped, remembered).await,
-        [Ask, Ask, Deny, Deny, Ask, Pass]
+        [Ask, Ask, Deny, Deny, Ask, Pass, Pass]
     );
+    assert_eq!(offers_searches(&state, session).await, [false; 2]);
     // The approval that Claude Code then asks for is left to the user, without a second note.
     let input = calls[4].1.to_string();
     let kind = HarnessInteractionKind::Approval;
@@ -1296,13 +1330,14 @@ async fn native_calls_ask_while_a_part_of_the_rules_cannot_be_read() {
     let damaged = "[agent.build.permission\ncommand = { \"cargo *\" = \"deny\" }\n";
     assert_eq!(
         decisions(&rules, damaged).await,
-        [Ask, Ask, Deny, Ask, Deny, Ask]
+        [Ask, Ask, Deny, Ask, Deny, Ask, Ask]
     );
+    assert_eq!(offers_searches(&state, session).await, [true; 2]);
     // One entry that cannot be read leaves the other remembered denials.
     let one_mistake = remembered.replace(" }", ", \"make *\" = \"dney\" }");
     assert_eq!(
         decisions(&rules, &one_mistake).await,
-        [Ask, Ask, Deny, Deny, Deny, Pass]
+        [Ask, Ask, Deny, Deny, Deny, Pass, Pass]
     );
 
     // An agent that nobody attends is refused, but a read that a readable rule asks about is not
@@ -1311,7 +1346,236 @@ async fn native_calls_ask_while_a_part_of_the_rules_cannot_be_read() {
         format!("{mistyped}read = {{ \"**\" = \"ask\" }}\nrefuse_instead_of_asking = true\n");
     assert_eq!(
         decisions(&unattended, remembered).await,
-        [Deny, Deny, Deny, Deny, Deny, Ask]
+        [Deny, Deny, Deny, Deny, Deny, Ask, Ask]
     );
+    drop(state);
+}
+
+#[tokio::test]
+async fn a_native_read_whose_path_cannot_be_read_is_asked_for() {
+    use HarnessNativeVerdictKind::{Ask, Deny, Pass};
+    let (_root, state, session) = approvals_fixture().await;
+    let calls = [
+        ("Read", serde_json::json!({})),
+        ("Read", serde_json::json!({ "file_path": [".env"] })),
+        ("LS", serde_json::json!({})),
+        ("LS", serde_json::json!({ "path": [".env"] })),
+        ("Grep", serde_json::json!({ "pattern": "KEY" })),
+        (
+            "Grep",
+            serde_json::json!({ "pattern": "KEY", "path": [".env"] }),
+        ),
+    ];
+    let verdicts = judged(&state, session, &calls).await;
+    let decisions: Vec<_> = verdicts.iter().map(|(decision, _)| *decision).collect();
+    assert_eq!(decisions, [Ask, Ask, Pass, Ask, Pass, Ask]);
+    let grep_search = [native_request(
+        session,
+        "search",
+        HarnessInteractionKind::Approval,
+        Some("grep_search"),
+        r#"{"Query":"KEY"}"#,
+    )];
+    let decide = async || {
+        decide_page(&state, session, ANTIGRAVITY_PLUGIN_ID, &grep_search, &[])
+            .await
+            .into_iter()
+            .map(|decision| (decision.approved, decision.reason.is_some()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(decide().await, []);
+
+    // What is off is refused all the same.
+    for off in [
+        "[agent.build.tools]\n\"filesystem.read\" = false\n",
+        "[tools]\ndisabled = [\"filesystem.read\"]\n",
+        "[agent.build.permission.tools]\n\"filesystem.read\" = \"deny\"\n",
+    ] {
+        configure_rules(&state, session, off).await;
+        for (decision, reason) in judged(&state, session, &calls).await {
+            assert_eq!((decision, reason.is_some()), (Deny, true), "{off}");
+        }
+        assert_eq!(decide().await, [(false, true)], "{off}");
+    }
+    drop(state);
+}
+
+#[tokio::test]
+async fn a_native_search_is_refused_where_a_read_rule_denies_something() {
+    use HarnessNativeVerdictKind::{Deny, Pass};
+    let (root, state, session) = approvals_fixture().await;
+    std::fs::create_dir_all(root.path().join("src")).expect("directory");
+    std::fs::write(root.path().join("src/lib.rs"), "").expect("file");
+    let cwd = root.path().display().to_string();
+    let grep = |path: &str| {
+        (
+            "Grep",
+            serde_json::json!({ "pattern": "KEY", "path": path, "glob": ".env" }),
+        )
+    };
+    let calls = [
+        grep("."),
+        grep("src"),
+        grep("src/lib.rs"),
+        ("Grep", serde_json::json!({ "pattern": "KEY" })),
+        ("Glob", serde_json::json!({ "pattern": "*" })),
+        (
+            "Glob",
+            serde_json::json!({ "pattern": format!("{cwd}/private/*"), "path": "src" }),
+        ),
+        ("Read", serde_json::json!({ "file_path": "src/lib.rs" })),
+    ];
+    let private = format!("\"{cwd}/private/**\" = \"deny\"");
+    let only_here = format!("\"**\" = \"deny\", \"{cwd}/**\" = \"allow\"");
+    let everywhere = "\"**/.env*\" = \"deny\"";
+    for (read, expected) in [
+        (everywhere, [Deny, Deny, Pass, Deny, Deny, Deny, Pass]),
+        (&private, [Deny, Pass, Pass, Deny, Deny, Deny, Pass]),
+        ("\"**\" = \"ask\"", [Pass; 7]),
+        ("", [Pass; 7]),
+    ] {
+        let rules = format!("[agent.build.permission]\nread = {{ {read} }}\n");
+        configure_rules(&state, session, &rules).await;
+        let verdicts = judged(&state, session, &calls).await;
+        let decisions: Vec<_> = verdicts.iter().map(|(decision, _)| *decision).collect();
+        assert_eq!(decisions, expected, "{read}");
+        if let (Deny, reason) = &verdicts[3] {
+            let reason = reason.as_deref().expect("reason");
+            assert!(reason.contains("a single file"), "{reason}");
+            assert!(!reason.contains("filesystem."), "no harness runs: {reason}");
+        }
+        // Bcode's own searches take their place where they can be refused, and only there.
+        for plugin_id in ALL_HARNESS_PLUGIN_IDS {
+            let tools = super::super::resolve_exposed_tools(
+                &state,
+                session,
+                plugin_id,
+                "instance",
+                "build",
+                &TurnExecutionOptions::default(),
+            )
+            .await
+            .expect("tools");
+            let offers = |name: &str| tools.iter().any(|tool| tool.definition.name == name);
+            // Codex has no search of its own, and is offered them anyway.
+            let expected = read.contains("deny") || plugin_id == CODEX_PLUGIN_ID;
+            for search in ["filesystem.grep", "filesystem.find"] {
+                assert_eq!(offers(search), expected, "{plugin_id} {read}");
+            }
+            assert!(!offers("shell.run"));
+        }
+    }
+
+    // Rules that allow the whole project deny nothing in it.
+    let rules = format!("[agent.build.permission]\nread = {{ {only_here} }}\n");
+    configure_rules(&state, session, &rules).await;
+    let outside = ("Glob", serde_json::json!({ "pattern": "../*" }));
+    let verdicts = judged(&state, session, &[calls[3].clone(), outside]).await;
+    let decisions: Vec<_> = verdicts.iter().map(|(decision, _)| *decision).collect();
+    assert_eq!(decisions, [Pass, Deny]);
+
+    // An approval that the native agent asks for meets the same rules.
+    configure_rules(
+        &state,
+        session,
+        &format!("[agent.build.permission]\nread = {{ {everywhere} }}\n"),
+    )
+    .await;
+    let page = [native_request(
+        session,
+        "search",
+        HarnessInteractionKind::Approval,
+        Some("grep_search"),
+        r#"{"SearchPath":"src","Query":"KEY"}"#,
+    )];
+    let decided = decide_page(&state, session, ANTIGRAVITY_PLUGIN_ID, &page, &[]).await;
+    assert_eq!(decided.len(), 1);
+    assert!(!decided[0].approved);
+    drop(state);
+}
+
+#[tokio::test]
+async fn a_refused_search_names_only_the_searches_that_the_agent_has() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let sessions = bcode_session::SessionManager::persistent_with_metrics_and_lease_owner(
+        root.path(),
+        bcode_metrics::MetricsRegistry::disabled(),
+        bcode_session::lease::SessionLeaseOwnerContext {
+            build_fingerprint: Some("cross-harness-fixture".into()),
+            daemon_instance_id: Some("cross-harness-daemon".into()),
+            ..Default::default()
+        },
+    )
+    .expect("session manager");
+    let state = bundled_cross_harness_server(sessions, &[]);
+    let (session, _, _) =
+        configure_harness_session(&state, root.path(), "claude", CLAUDE_PLUGIN_ID).await;
+    let search = [("Grep", serde_json::json!({ "pattern": "KEY" }))];
+    for (more, named) in [
+        ("", ["filesystem.grep", "filesystem.find"].as_slice()),
+        (
+            "[agent.build.tools]\n\"filesystem.grep\" = false\n",
+            &["filesystem.find"],
+        ),
+        ("[harness.tools]\nmode = \"none\"\n", &[]),
+        // Nothing takes the place of a search that is off, also where Bcode's are there anyway.
+        (
+            "[agent.build.tools]\n\"filesystem.read\" = false\n[harness.tools]\nmode = \"all\"\n",
+            &[],
+        ),
+    ] {
+        let rules =
+            format!("[agent.build.permission]\nread = {{ \"**/.env*\" = \"deny\" }}\n{more}");
+        configure_rules(&state, session, &rules).await;
+        let verdicts = judged(&state, session, &search).await;
+        assert_eq!(verdicts[0].0, HarnessNativeVerdictKind::Deny);
+        let reason = verdicts[0].1.as_deref().expect("reason");
+        for search in ["filesystem.grep", "filesystem.find"] {
+            assert_eq!(reason.contains(search), named.contains(&search), "{reason}");
+        }
+    }
+    drop(state);
+}
+
+#[tokio::test]
+async fn a_native_search_asks_where_a_read_rule_asks_about_something_below() {
+    let (_root, state, session) = approvals_fixture().await;
+    let rules = "[agent.build.permission]\nread = { \"**/.env*\" = \"ask\" }\n";
+    let approval = HarnessInteractionKind::Approval;
+    for (plugin_id, tool, input) in [
+        (
+            ANTIGRAVITY_PLUGIN_ID,
+            "grep_search",
+            r#"{"SearchPath":"src"}"#,
+        ),
+        (
+            ANTIGRAVITY_PLUGIN_ID,
+            "find_by_name",
+            r#"{"SearchDirectory":"src","Pattern":"*"}"#,
+        ),
+    ] {
+        let page = [native_request(
+            session,
+            "search",
+            approval,
+            Some(tool),
+            input,
+        )];
+        configure_rules(&state, session, rules).await;
+        let decided = decide_page(&state, session, plugin_id, &page, &[]).await;
+        assert_eq!(decided, [], "{plugin_id} {tool}: the user answers");
+        let unattended = format!("{rules}refuse_instead_of_asking = true\n");
+        configure_rules(&state, session, &unattended).await;
+        let decided = decide_page(&state, session, plugin_id, &page, &[]).await;
+        assert!(unasked_reason(&decided[0]).contains("**/.env*"));
+        configure_rules(&state, session, "").await;
+        let decided = decide_page(&state, session, plugin_id, &page, &[]).await;
+        assert!(decided[0].approved, "{plugin_id} {tool}");
+    }
+    // Claude Code's own settings answer what a rule only asks about.
+    configure_rules(&state, session, rules).await;
+    let search = [("Grep", serde_json::json!({ "pattern": "KEY" }))];
+    let verdicts = judged(&state, session, &search).await;
+    assert_eq!(verdicts[0].0, HarnessNativeVerdictKind::Pass);
     drop(state);
 }

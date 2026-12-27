@@ -59,8 +59,12 @@ pub fn policy_operation(
                 analysis_error,
             }
         }
-        NativeToolOperation::Read if values.is_empty() => ToolPolicyOperation::ReadOnly,
-        NativeToolOperation::Read => ToolPolicyOperation::Read { paths: values },
+        NativeToolOperation::Search => ToolPolicyOperation::Search {
+            paths: searched(declaration, input)?,
+        },
+        NativeToolOperation::Read => ToolPolicyOperation::Read {
+            paths: read_paths(declaration, input)?,
+        },
         NativeToolOperation::Write | NativeToolOperation::Edit if values.is_empty() => return None,
         NativeToolOperation::Write => ToolPolicyOperation::Write {
             paths: values,
@@ -79,12 +83,161 @@ pub fn policy_operation(
     })
 }
 
+/// The strings in those of `fields` that `input` has, or `None` if one holds anything else.
+fn strings(fields: &[String], input: &serde_json::Value) -> Option<Vec<String>> {
+    let input = input.as_object()?;
+    fields
+        .iter()
+        .filter_map(|field| input.get(field))
+        .filter(|value| !value.is_null() && value.as_str() != Some(""))
+        .map(|value| {
+            let text = value.as_str().filter(|text| !text.trim().is_empty())?;
+            Some(text.to_owned())
+        })
+        .collect()
+}
+
+/// The paths that a native read or search names. Without one, it means the working directory if the
+/// tool says so, and is not understood otherwise.
+fn read_paths(
+    declaration: &NativeToolPolicyDeclaration,
+    input: &serde_json::Value,
+) -> Option<Vec<String>> {
+    let paths = strings(&declaration.fields, input)?;
+    if paths.is_empty() {
+        return declaration.path_optional.then(|| vec![".".to_owned()]);
+    }
+    Some(paths)
+}
+
+/// The directories that a native search reaches: those it names, or else the working directory, and
+/// those that a pattern leads to.
+fn searched(
+    declaration: &NativeToolPolicyDeclaration,
+    input: &serde_json::Value,
+) -> Option<Vec<String>> {
+    let mut directories = read_paths(declaration, input)?;
+    // The tool may take this for the user's home.
+    for directory in &mut directories {
+        if directory.starts_with('~') {
+            "/".clone_into(directory);
+        }
+    }
+    let patterns = strings(&declaration.patterns, input)?;
+    directories.extend(
+        patterns
+            .iter()
+            .filter_map(|pattern| pattern_directory(pattern)),
+    );
+    Some(directories)
+}
+
+/// Where the glob `pattern` leads if it may leave the directory that is searched.
+fn pattern_directory(pattern: &str) -> Option<String> {
+    let separator = |character| matches!(character, '/' | '\\');
+    let absolute = |text: &str| text.starts_with(separator) || text.get(1..2) == Some(":");
+    let mut parts = pattern.split(['{', ',']);
+    let first = parts.next().unwrap_or_default();
+    if pattern.starts_with('~') || pattern.contains("..") || parts.any(absolute) {
+        return Some("/".to_owned());
+    }
+    absolute(first).then(|| {
+        let literal = pattern.find(['*', '?', '[', '{']).unwrap_or(pattern.len());
+        let end = pattern[..literal].rfind(separator).unwrap_or_default();
+        pattern[..=end].to_owned()
+    })
+}
+
+/// Bcode's own searches, which leave out the files that a `read` rule denies.
+pub const FILTERED_SEARCHES: [&str; 2] = ["filesystem.grep", "filesystem.find"];
+
+/// Add to the refusal of a search which of Bcode's own searches the agent has.
+async fn name_own_searches(
+    state: &std::sync::Arc<crate::ServerState>,
+    session_id: SessionId,
+    agent_id: &str,
+    response: &mut bcode_agent_profile::EvaluateToolCallResponse,
+) {
+    let Some(reason) = &mut response.reason else {
+        return;
+    };
+    let Ok(Some(harness)) = state
+        .sessions
+        .session_external_harness_state(session_id)
+        .await
+    else {
+        return;
+    };
+    let offered = super::tool_invocation::offered_tools(
+        state,
+        session_id,
+        &harness.instance.plugin_id,
+        &harness.instance.instance_id,
+        agent_id,
+    )
+    .await;
+    let searches: Vec<&str> = FILTERED_SEARCHES
+        .into_iter()
+        .filter(|search| offered.contains(*search))
+        .collect();
+    if !searches.is_empty() {
+        reason.push_str("; or search with Bcode's ");
+        reason.push_str(&searches.join(" or "));
+        reason.push_str(", which leaves out what the rules deny");
+    }
+}
+
+/// Whether a `read` rule of `agent_id` can deny a native search of some directory, also one that
+/// cannot be read. Not where reading is turned off: nothing takes the place of the search there.
+pub async fn denies_searches(
+    state: &crate::ServerState,
+    session_id: SessionId,
+    agent_id: &str,
+) -> bool {
+    let config = state.session_config(session_id).await;
+    let aliases = tool_aliases(NativeToolOperation::Search);
+    let anywhere = ToolPolicyOperation::Search { paths: Vec::new() };
+    let Ok(request) = evaluation_request(
+        state, session_id, &config, agent_id, "search", aliases, anywhere,
+    )
+    .await
+    else {
+        return false;
+    };
+    let denies = call_policy(state, request.clone())
+        .await
+        .is_some_and(|response| match response.decision {
+            AgentDecision::Deny => true,
+            // It asks because a part of the rules cannot be read, and not because a rule says so.
+            AgentDecision::Ask => response.uncertain && response.configuration_problem.is_some(),
+            AgentDecision::Allow => false,
+        });
+    denies && !is_off(state, request).await
+}
+
+/// What to ask the policy to learn whether a tool is turned off, whatever the rules say about its
+/// paths: no such rule matches without one, and rules that cannot be read do not hold it back.
+const fn nothing_named() -> ToolPolicyOperation {
+    ToolPolicyOperation::ReadSessionArtifact { paths: Vec::new() }
+}
+
+/// Whether the tool that `request` is for is turned off.
+async fn is_off(
+    state: &crate::ServerState,
+    mut request: bcode_agent_profile::EvaluateToolCallRequest,
+) -> bool {
+    request.operation = nothing_named();
+    call_policy(state, request)
+        .await
+        .is_some_and(|response| response.decision == AgentDecision::Deny)
+}
+
 /// The names under which the user may turn off a native tool declared as `operation`: Bcode's own
 /// tool for it and the permission category, if that tool has one.
 const fn tool_aliases(operation: NativeToolOperation) -> &'static [&'static str] {
     match operation {
         NativeToolOperation::Command => &["shell.run", "command"],
-        NativeToolOperation::Read => &["filesystem.read", "read"],
+        NativeToolOperation::Read | NativeToolOperation::Search => &["filesystem.read", "read"],
         NativeToolOperation::Write => &["filesystem.write", "write"],
         NativeToolOperation::Edit => &["filesystem.edit", "edit"],
         NativeToolOperation::Web => &["web.fetch", "web"],
@@ -234,7 +387,7 @@ fn bounded_reason(reason: &str) -> String {
 /// What the session's rules say about native tool calls that wait. Bypass, and tools that no
 /// declaration covers, leave a call to the native agent's own settings, as does whatever the rules
 /// do not deny. A call that the rules cannot judge for certain, also because a part of them cannot
-/// be read, is asked for.
+/// be read, is asked for, unless its tool is turned off.
 pub async fn judge_calls(
     state: &std::sync::Arc<crate::ServerState>,
     session_id: SessionId,
@@ -250,16 +403,15 @@ pub async fn judge_calls(
             let operation = serde_json::from_str(&call.input_json)
                 .ok()
                 .and_then(|input| policy_operation(declaration, &input));
-            let evaluation = match operation {
-                Some(operation) => {
-                    let aliases = tool_aliases(declaration.operation);
-                    evaluate(state, session_id, &call.tool_name, aliases, operation)
-                        .await
-                        .ok()
-                }
-                None => None,
-            };
-            call_decision(evaluation.map(|evaluation| evaluation.response))
+            let is_judged = operation.is_some();
+            let operation = operation.unwrap_or_else(nothing_named);
+            let aliases = tool_aliases(declaration.operation);
+            let response = evaluate(state, session_id, &call.tool_name, aliases, operation)
+                .await
+                .ok()
+                .map(|evaluation| evaluation.response)
+                .filter(|response| is_judged || response.decision == AgentDecision::Deny);
+            call_decision(response)
         } else {
             (HarnessNativeVerdictKind::Pass, None)
         };
@@ -389,12 +541,57 @@ async fn evaluate(
         return Err(config.refuses_instead_of_asking("build"));
     };
     let agent_id = selection.agent_id.unwrap_or_else(|| "build".to_owned());
+    let search = matches!(operation, ToolPolicyOperation::Search { .. });
+    let request = evaluation_request(
+        state, session_id, &config, &agent_id, tool_name, aliases, operation,
+    )
+    .await?;
+    let mut response = call_policy(state, request.clone())
+        .await
+        .ok_or_else(|| config.refuses_instead_of_asking(&agent_id))?;
+    crate::session_notices::show_permission_problem(
+        state,
+        session_id,
+        response.configuration_problem.as_deref(),
+    )
+    .await;
+    // Under rules that cannot be read, an agent that nobody attends may be refused these too.
+    let may_search = !(response.never_asks && response.configuration_problem.is_some());
+    if search
+        && response.decision == AgentDecision::Deny
+        && !response.would_ask
+        && may_search
+        && !is_off(state, request).await
+    {
+        name_own_searches(state, session_id, &agent_id, &mut response).await;
+    }
+    let read_only = response.uncertain
+        && crate::agent_declares_read_only(state, Some(&config), &agent_id).await;
+    Ok(Evaluation {
+        response,
+        read_only,
+    })
+}
+
+/// The request to judge `operation` of a native tool, which `aliases` name too.
+///
+/// # Errors
+/// When the session cannot be read: whether the agent refuses instead of asking.
+async fn evaluation_request(
+    state: &crate::ServerState,
+    session_id: SessionId,
+    config: &bcode_config::BcodeConfig,
+    agent_id: &str,
+    tool_name: &str,
+    aliases: &[&str],
+    operation: ToolPolicyOperation,
+) -> Result<bcode_agent_profile::EvaluateToolCallRequest, bool> {
     let summary = state.sessions.session_summary(session_id).await;
-    let cwd = working_directory(summary, &config, &agent_id)?;
-    let request = bcode_agent_profile::EvaluateToolCallRequest {
+    let cwd = working_directory(summary, config, agent_id)?;
+    Ok(bcode_agent_profile::EvaluateToolCallRequest {
         client_profile: None,
         session_id,
-        agent_id: agent_id.clone(),
+        agent_id: agent_id.to_owned(),
         tool_name: tool_name.to_owned(),
         requires_permission: !matches!(operation, ToolPolicyOperation::ReadOnly),
         aliases: aliases.iter().map(|&alias| alias.to_owned()).collect(),
@@ -402,31 +599,23 @@ async fn evaluate(
         claimed: false,
         policy_profile: None,
         cwd: Some(cwd),
-        effective_config_toml: bcode_config::encode_effective_config(&config)
+        effective_config_toml: bcode_config::encode_effective_config(config)
             .ok()
             .map(Box::new),
-    };
-    let response = crate::call_agent_profile::<
-        bcode_agent_profile::contract::client::EvaluateToolCallEndpoint,
-    >(
+    })
+}
+
+async fn call_policy(
+    state: &crate::ServerState,
+    request: bcode_agent_profile::EvaluateToolCallRequest,
+) -> Option<bcode_agent_profile::EvaluateToolCallResponse> {
+    crate::call_agent_profile::<bcode_agent_profile::contract::client::EvaluateToolCallEndpoint>(
         state,
         bcode_agent_profile::wire::evaluate_tool_call_request(request),
     )
     .await
+    .ok()
     .map(bcode_agent_profile::EvaluateToolCallResponse::from)
-    .map_err(|_| config.refuses_instead_of_asking(&agent_id))?;
-    crate::session_notices::show_permission_problem(
-        state,
-        session_id,
-        response.configuration_problem.as_deref(),
-    )
-    .await;
-    let read_only = response.uncertain
-        && crate::agent_declares_read_only(state, Some(&config), &agent_id).await;
-    Ok(Evaluation {
-        response,
-        read_only,
-    })
 }
 
 /// Why the policy answered as it did, in its own words or by the rule that matched.
@@ -449,13 +638,13 @@ async fn agent_decision(
     input: Option<&serde_json::Value>,
 ) -> Option<AgentAnswer> {
     let tool_name = approval.tool_name.as_deref().unwrap_or("native_tool");
-    let aliases = declared_tool(state, plugin_id, tool_name)
-        .map_or(&[][..], |declaration| tool_aliases(declaration.operation));
+    let declared = declared_tool(state, plugin_id, tool_name);
+    let aliases = declared.map_or(&[][..], |declaration| tool_aliases(declaration.operation));
     let operation = declared_operation(state, plugin_id, approval, input);
     let unjudged = operation.as_ref().err().cloned();
-    // A call that no rule can judge is only asked about to learn whether anybody answers; what
-    // the policy decides about it is not used.
-    let operation = operation.unwrap_or(ToolPolicyOperation::Mutating);
+    // Of a call that no rule can judge, the policy says whether its tool is off and whether anybody
+    // answers.
+    let operation = operation.unwrap_or_else(|_| nothing_named());
     let refused = |why: &str| AgentAnswer {
         approved: false,
         // None of the refusals made here depends on how the call is written.
@@ -472,6 +661,12 @@ async fn agent_decision(
         Err(never_asks) => return never_asks.then(|| refused(crate::POLICY_UNAVAILABLE)),
     };
     if let Some(why) = unjudged {
+        if declared.is_some() && response.decision == AgentDecision::Deny {
+            return Some(AgentAnswer {
+                approved: false,
+                reason: policy_reason(response),
+            });
+        }
         return response.never_asks.then(|| refused(&why));
     }
     // A denial that holds only because the policy cannot tell exactly what the command does is
@@ -596,6 +791,8 @@ mod tests {
             tool_name: "tool".into(),
             operation,
             fields: fields.iter().map(|field| (*field).to_owned()).collect(),
+            patterns: vec!["pattern".into()],
+            path_optional: false,
         }
     }
 
@@ -640,13 +837,6 @@ mod tests {
         );
         assert_eq!(
             policy_operation(
-                &declaration(NativeToolOperation::Read, &["path"]),
-                &serde_json::json!({"pattern": "TODO"}),
-            ),
-            Some(ToolPolicyOperation::ReadOnly)
-        );
-        assert_eq!(
-            policy_operation(
                 &declaration(NativeToolOperation::Web, &["url"]),
                 &serde_json::json!({"url": "https://example.com"}),
             ),
@@ -654,6 +844,73 @@ mod tests {
                 url: Some("https://example.com".into())
             })
         );
+    }
+
+    #[test]
+    fn a_read_without_a_path_is_understood_only_where_the_tool_may_leave_it_out() {
+        for operation in [NativeToolOperation::Read, NativeToolOperation::Search] {
+            let required = declaration(operation, &["path"]);
+            let mut optional = required.clone();
+            optional.path_optional = true;
+            let here = vec![".".to_owned()];
+            let here = Some(match operation {
+                NativeToolOperation::Read => ToolPolicyOperation::Read { paths: here },
+                _ => ToolPolicyOperation::Search { paths: here },
+            });
+            for input in [
+                serde_json::json!({}),
+                serde_json::json!({"path": null}),
+                serde_json::json!({"path": ""}),
+            ] {
+                assert_eq!(policy_operation(&required, &input), None, "{input}");
+                assert_eq!(policy_operation(&optional, &input), here, "{input}");
+            }
+            // A path that is there and cannot be read is never taken for a missing one.
+            for input in [
+                serde_json::json!({"path": ["a"]}),
+                serde_json::json!({"path": {"text": "a"}}),
+                serde_json::json!({"path": 1}),
+                serde_json::json!({"path": " "}),
+                serde_json::json!("a"),
+            ] {
+                assert_eq!(policy_operation(&required, &input), None, "{input}");
+                assert_eq!(policy_operation(&optional, &input), None, "{input}");
+            }
+        }
+        let mut glob = declaration(NativeToolOperation::Search, &["path"]);
+        glob.path_optional = true;
+        let input = serde_json::json!({"pattern": ["/etc/*"]});
+        assert_eq!(policy_operation(&glob, &input), None);
+    }
+
+    #[test]
+    fn a_search_names_every_directory_that_it_can_reach() {
+        let mut glob = declaration(NativeToolOperation::Search, &["path"]);
+        glob.path_optional = true;
+        for (input, expected) in [
+            (serde_json::json!({"pattern": "**/*.rs"}), vec!["."]),
+            (
+                serde_json::json!({"path": "src", "pattern": "a/{b,c}*"}),
+                vec!["src"],
+            ),
+            (
+                serde_json::json!({"path": "src", "pattern": "/etc/ssh/*_key"}),
+                vec!["src", "/etc/ssh/"],
+            ),
+            (serde_json::json!({"pattern": "/*"}), vec![".", "/"]),
+            (serde_json::json!({"pattern": "../*"}), vec![".", "/"]),
+            (serde_json::json!({"pattern": "{a,/etc}/*"}), vec![".", "/"]),
+            (serde_json::json!({"pattern": "~/.ssh/*"}), vec![".", "/"]),
+            (serde_json::json!({"path": "~/.ssh"}), vec!["/"]),
+        ] {
+            assert_eq!(
+                policy_operation(&glob, &input),
+                Some(ToolPolicyOperation::Search {
+                    paths: expected.into_iter().map(str::to_owned).collect()
+                }),
+                "{input}"
+            );
+        }
     }
 
     const BRIDGE_APPROVAL_MANIFEST: &str = r#"

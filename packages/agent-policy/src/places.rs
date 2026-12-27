@@ -340,6 +340,44 @@ impl Rules {
         }
     }
 
+    /// The strictest rule that can deny something, or ask about it, wherever it is.
+    pub fn restricted_anywhere(&self) -> Option<(&str, Action)> {
+        let everywhere = || vec![String::new()];
+        let written = self.written.iter();
+        let placed = self.placed.iter();
+        stricter(
+            first_restriction(written.map(|rule| written_bound(rule, everywhere()))),
+            first_restriction(placed.map(|rule| rule.bound(everywhere()))),
+        )
+    }
+
+    /// The strictest rule that can deny something below a directory, or ask about it, or `None` if
+    /// surely none does. A file has nothing below it.
+    ///
+    /// Rules are taken in their order, and one that covers all that is below ends the search: with
+    /// `/work/** = "allow"`, a denial of `**` reaches nothing in `/work`.
+    pub fn restricted_below(&self, places: &mut Places, place: &Place) -> Option<(&str, Action)> {
+        if std::fs::metadata(place.path(View::System)).is_ok_and(|found| found.is_file()) {
+            return None;
+        }
+        let text = place.path(View::Text).to_string_lossy();
+        let written = self
+            .written
+            .iter()
+            .map(|rule| written_bound(rule, vec![text.to_string()]));
+        let written = first_restriction(written);
+        place.views.iter().fold(written, |found, (_, path)| {
+            let rules = self.placed.iter().map(|rule| {
+                let mut names = vec![path.to_string_lossy().into_owned()];
+                if let Some((file, name)) = &rule.file {
+                    names.extend(places.files.other_names(path, *file, name));
+                }
+                rule.bound(names)
+            });
+            stricter(found, first_restriction(rules))
+        })
+    }
+
     fn placed_rule(
         &self,
         places: &mut Places,
@@ -375,6 +413,125 @@ impl Rules {
             .iter()
             .find(matches)
             .map(|rule| (rule.pattern.as_str(), rule.action))
+    }
+}
+
+impl PlacedRule {
+    fn bound(&self, names: Vec<String>) -> Bound<'_> {
+        Bound {
+            pattern: &self.pattern,
+            glob: self.matcher.glob().glob(),
+            action: self.action,
+            // What is found can be named by an absolute path, which such a rule does not match.
+            absolute: !self.relative_only,
+            names,
+        }
+    }
+}
+
+/// A rule and the names of a directory whose content it is asked about. The empty name stands for
+/// everything.
+struct Bound<'r> {
+    pattern: &'r str,
+    glob: &'r str,
+    action: Action,
+    absolute: bool,
+    names: Vec<String>,
+}
+
+fn written_bound(rule: &PathRule, names: Vec<String>) -> Bound<'_> {
+    Bound {
+        pattern: &rule.pattern,
+        glob: rule.matcher.glob().glob(),
+        action: rule.action,
+        absolute: true,
+        names,
+    }
+}
+
+/// The first rule that can deny something below, or else the first that can ask about it. What
+/// comes after a rule that decides for everything there does not count.
+fn first_restriction<'r>(rules: impl Iterator<Item = Bound<'r>>) -> Option<(&'r str, Action)> {
+    let mut asks = None;
+    for rule in rules {
+        if rule.action != Action::Allow
+            && rule.names.iter().any(|name| reaches_below(rule.glob, name))
+        {
+            let found = Some((rule.pattern, rule.action));
+            if rule.action == Action::Deny {
+                return found;
+            }
+            asks = asks.or(found);
+        }
+        if rule.absolute && rule.names.iter().all(|name| covers_below(rule.glob, name)) {
+            break;
+        }
+    }
+    asks
+}
+
+/// The stricter of two findings, or the first of equal ones.
+fn stricter<'r>(
+    one: Option<(&'r str, Action)>,
+    two: Option<(&'r str, Action)>,
+) -> Option<(&'r str, Action)> {
+    let strictness =
+        |found: Option<(&str, Action)>| found.map(|(_, action)| action_precedence(action));
+    if strictness(two) > strictness(one) {
+        two
+    } else {
+        one
+    }
+}
+
+/// The text of a glob before its first special character, and the rest. Unlike in
+/// [`split_pattern`], it can end within a name.
+fn literal_beginning(glob: &str) -> (String, &str) {
+    let special = |character| {
+        matches!(character, '*' | '?' | '[' | ']' | '{' | '}')
+            || (character == '\\' && !cfg!(windows))
+    };
+    let (literal, rest) = glob.split_at(glob.find(special).unwrap_or(glob.len()));
+    (with_slashes(literal), rest)
+}
+
+fn with_slashes(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    }
+}
+
+/// What the names of everything in `directory` begin with.
+fn beginning_below(directory: &str) -> String {
+    let mut beginning = with_slashes(directory);
+    if !beginning.is_empty() && !beginning.ends_with('/') {
+        beginning.push('/');
+    }
+    beginning
+}
+
+/// Whether `glob` may match something below `directory`. Only its literal beginning can rule that
+/// out. Case does not, since some systems ignore it.
+fn reaches_below(glob: &str, directory: &str) -> bool {
+    let below = beginning_below(directory).to_lowercase();
+    let (literal, rest) = literal_beginning(glob);
+    let literal = literal.to_lowercase();
+    if rest.is_empty() {
+        literal.len() > below.len() && literal.starts_with(&below)
+    } else {
+        literal.starts_with(&below) || below.starts_with(&literal)
+    }
+}
+
+/// Whether `glob` surely matches everything below `directory`.
+fn covers_below(glob: &str, directory: &str) -> bool {
+    let below = beginning_below(directory);
+    match literal_beginning(glob) {
+        (literal, "*" | "**") => below.starts_with(&literal),
+        (literal, "{,/**}" | "{,/*}") => below.starts_with(&format!("{literal}/")),
+        _ => false,
     }
 }
 
@@ -464,6 +621,27 @@ impl Files {
         let identity = read_identity(path);
         self.identities.insert(path.to_owned(), identity);
         identity
+    }
+
+    /// What `path` is called if the file or directory `identity` is called `name`: `path` can be
+    /// below it, or above it.
+    fn other_names(&mut self, path: &Path, identity: Identity, name: &Path) -> Vec<String> {
+        let mut names = Vec::new();
+        for above in path.ancestors() {
+            if self.identity(above) == Some(identity) {
+                names.push(name.join(path.strip_prefix(above).unwrap_or(path)));
+            }
+        }
+        if let Some(own) = self.identity(path) {
+            let same = name
+                .ancestors()
+                .filter(|above| self.identity(above) == Some(own));
+            names.extend(same.map(Path::to_owned));
+        }
+        names
+            .into_iter()
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect()
     }
 
     /// Remove `.`, `..` and repeated separators, where `..` after a link is the parent of the
@@ -623,5 +801,94 @@ mod tests {
             places.find("/dev/fd/1").path(View::TextTarget),
             Path::new("/dev/fd/1")
         );
+    }
+
+    #[test]
+    fn a_denial_below_a_directory_is_found_unless_it_is_surely_none() {
+        let root = tempfile::tempdir().expect("directory");
+        let root = root.path().canonicalize().expect("path");
+        std::fs::create_dir_all(root.join("work/src/deep")).expect("directory");
+        std::fs::create_dir_all(root.join("other/secret")).expect("directory");
+        std::fs::write(root.join("work/src/file"), "").expect("file");
+        symlink(root.join("other"), root.join("work/link")).expect("link");
+        let at = |path: &str| root.join(path).display().to_string();
+        let deny = |pattern: &str| (pattern.to_owned(), Action::Deny);
+        let allow = |pattern: &str| (pattern.to_owned(), Action::Allow);
+        let ask = |pattern: &str| (pattern.to_owned(), Action::Ask);
+        let other = at("other");
+        let mut cases = vec![
+            (vec![], ".", false),
+            (vec![deny("**/.env*")], ".", true),
+            (vec![deny("**/.env*")], "src", true),
+            (vec![deny("**/.env*")], "src/file", false),
+            (vec![deny(".env*")], ".", true),
+            (vec![deny(".env")], ".", true),
+            (vec![deny(".env")], "src", false),
+            (vec![deny("src/deep/**")], ".", true),
+            (vec![deny("src/deep/**")], "src/../src", true),
+            (vec![deny("src/deep/a*")], "src/deep", true),
+            (vec![deny("src/deep/a*")], "src/deep/b", false),
+            (vec![deny("SRC/deep")], ".", true),
+            (vec![deny("src2/**")], "src", false),
+            (vec![deny(&at("other/secret/**"))], ".", false),
+            (vec![deny(&at("other/secret/**"))], "link", true),
+            (vec![deny(&at("other/secret/**"))], "..", true),
+            (vec![deny(&at("work/link/secret/**"))], &other, true),
+            // What is allowed as a whole cannot be denied by a rule after that one.
+            (vec![deny("**"), allow(&at("work/**"))], ".", false),
+            (vec![deny("**"), allow(&at("work/**"))], "..", true),
+            (vec![deny("**"), allow(&at("work/**/*.rs"))], ".", true),
+            (vec![allow("**"), deny(&at("work/src/**"))], ".", true),
+        ]
+        .into_iter()
+        .map(|(rules, path, denied)| (rules, path, denied.then_some(Action::Deny)))
+        .collect::<Vec<_>>();
+        cases.extend([
+            (
+                vec![deny("**"), ask(&at("work{,/**}"))],
+                "src",
+                Some(Action::Ask),
+            ),
+            (vec![ask("**/.env*")], ".", Some(Action::Ask)),
+            (vec![ask("**/.env*")], "src/file", None),
+            (vec![ask("src/deep/**")], "src/file", None),
+            (
+                vec![ask("**/.env*"), deny("**/*.key")],
+                ".",
+                Some(Action::Deny),
+            ),
+            (
+                vec![ask("**/.env*"), deny("src2/**")],
+                "src",
+                Some(Action::Ask),
+            ),
+            (vec![ask("**"), allow(&at("work/**"))], "src", None),
+        ]);
+        for (rules, path, expected) in cases {
+            let mut places = Places::new(&root.join("work"));
+            let compiled = places.compile(&rules.iter().cloned().collect());
+            let place = places.find(path);
+            let found = compiled.restricted_below(&mut places, &place);
+            assert_eq!(
+                found.map(|(_, action)| action),
+                expected,
+                "{rules:?} below {path}"
+            );
+            let strictest = rules
+                .iter()
+                .map(|(_, action)| *action)
+                .filter(|action| *action != Action::Allow)
+                .max_by_key(|action| action_precedence(*action));
+            assert_eq!(
+                compiled.restricted_anywhere().map(|(_, action)| action),
+                strictest,
+                "{rules:?}"
+            );
+        }
+        let mut places = Places::new(&root);
+        let compiled = places.compile(&BTreeMap::from([deny("**/a"), allow("*")]));
+        assert_eq!(compiled.restricted_anywhere(), Some(("**/a", Action::Deny)));
+        let compiled = places.compile(&BTreeMap::from([allow("**")]));
+        assert_eq!(compiled.restricted_anywhere(), None);
     }
 }

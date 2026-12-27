@@ -244,7 +244,9 @@ impl Grant {
             &self.call.harness.instance.instance_id,
         )
         .await;
-        let covered = covered_tools_for_plugin(state, &self.producer);
+        let covered =
+            covered_tools_for_agent(state, self.owner.session_id, &self.producer, &self.agent_id)
+                .await;
         if !exposure.allows_tool(name, &covered) {
             return false;
         }
@@ -277,6 +279,48 @@ fn covered_tools_for_plugin(state: &ServerState, plugin_id: &str) -> BTreeSet<St
                 .cloned()
                 .collect()
         })
+}
+
+/// The tools that the harness's own ones replace for an agent. Where its rules can refuse a native
+/// search, Bcode's searches are not among them.
+async fn covered_tools_for_agent(
+    state: &ServerState,
+    session_id: SessionId,
+    plugin_id: &str,
+    agent_id: &str,
+) -> BTreeSet<String> {
+    let mut covered = covered_tools_for_plugin(state, plugin_id);
+    let searches = super::native_policy::FILTERED_SEARCHES;
+    if searches.iter().any(|tool| covered.contains(*tool))
+        && super::native_policy::denies_searches(state, session_id, agent_id).await
+    {
+        covered.retain(|tool| !searches.contains(&tool.as_str()));
+    }
+    covered
+}
+
+/// The names of the tools that Bcode offers to an agent in a harness session.
+pub(super) async fn offered_tools(
+    state: &ServerState,
+    session_id: SessionId,
+    plugin_id: &str,
+    instance_id: &str,
+    agent_id: &str,
+) -> BTreeSet<String> {
+    let ceiling = TurnExecutionOptions::default();
+    resolve_exposed_tools(
+        state,
+        session_id,
+        plugin_id,
+        instance_id,
+        agent_id,
+        &ceiling,
+    )
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|tool| tool.definition.name)
+    .collect()
 }
 
 async fn exposure_for_session(
@@ -335,7 +379,7 @@ pub(super) async fn resolve_exposed_tools(
         .into_iter()
         .map(|(definition, policy)| (definition.name, policy))
         .collect();
-    let covered = covered_tools_for_plugin(state, plugin_id);
+    let covered = covered_tools_for_agent(state, session_id, plugin_id, agent_id).await;
     let read_only = ceiling.tools == bcode_session_models::TurnToolPolicy::ReadOnly;
     let mut candidates = Vec::new();
     for tool in catalog.tools() {

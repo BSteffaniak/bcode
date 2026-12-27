@@ -54,6 +54,7 @@ impl From<ToolPolicyOperation> for wire::ToolPolicyOperation {
             ToolPolicyOperation::ReadSessionArtifact { paths } => {
                 Self::ReadSessionArtifact { paths }
             }
+            ToolPolicyOperation::Search { paths } => Self::Search { paths },
             ToolPolicyOperation::Write { paths, category } => Self::Write { paths, category },
             ToolPolicyOperation::Process {
                 executable,
@@ -96,6 +97,7 @@ impl From<wire::ToolPolicyOperation> for ToolPolicyOperation {
             wire::ToolPolicyOperation::ReadSessionArtifact { paths } => {
                 Self::ReadSessionArtifact { paths }
             }
+            wire::ToolPolicyOperation::Search { paths } => Self::Search { paths },
             wire::ToolPolicyOperation::Write { paths, category } => Self::Write { paths, category },
             wire::ToolPolicyOperation::Process {
                 executable,
@@ -363,6 +365,9 @@ mod tests {
             },
             ToolPolicyOperation::ReadSessionArtifact {
                 paths: vec!["c".to_owned()],
+            },
+            ToolPolicyOperation::Search {
+                paths: vec!["d".to_owned()],
             },
             ToolPolicyOperation::Write {
                 paths: vec!["b".to_owned()],

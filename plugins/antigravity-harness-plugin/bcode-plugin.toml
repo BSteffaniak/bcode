@@ -148,12 +148,13 @@ tool_name = "read_file"
 
 [[native_tools]]
 fields    = ["SearchPath", "path"]
-operation = "read"
+operation = "search"
 tool_name = "grep_search"
 
 [[native_tools]]
 fields    = ["SearchDirectory", "path"]
-operation = "read"
+operation = "search"
+patterns  = ["Pattern"]
 tool_name = "find_by_name"
 
 [[native_tools]]
@@ -202,7 +203,7 @@ tool_name = "read"
 
 [[native_tools]]
 fields    = ["SearchPath", "SearchDirectory", "path"]
-operation = "read"
+operation = "search"
 tool_name = "search"
 
 [[native_tools]]

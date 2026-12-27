@@ -135,19 +135,23 @@ operation = "read"
 tool_name = "Read"
 
 [[native_tools]]
-fields    = ["path"]
-operation = "read"
-tool_name = "Grep"
+fields        = ["path"]
+operation     = "search"
+path_optional = true
+tool_name     = "Grep"
 
 [[native_tools]]
-fields    = ["path"]
-operation = "read"
-tool_name = "Glob"
+fields        = ["path"]
+operation     = "search"
+path_optional = true
+patterns      = ["pattern"]
+tool_name     = "Glob"
 
 [[native_tools]]
-fields    = ["path"]
-operation = "read"
-tool_name = "LS"
+fields        = ["path"]
+operation     = "read"
+path_optional = true
+tool_name     = "LS"
 
 [[native_tools]]
 fields    = ["file_path"]
