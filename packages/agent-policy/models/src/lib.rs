@@ -76,9 +76,8 @@ pub struct PermissionConfig {
     #[config_doc(map_key = "<tool-id>")]
     #[serde(default)]
     pub tools: BTreeMap<String, Action>,
-    /// Shell command rules: text globs in which only `*` is special. Matching does not
-    /// backtrack, so `a*b` does not match `abxb`. A command that no command rule of either
-    /// kind matches is denied.
+    /// Shell command rules: text globs in which only `*` is special. A command that no command
+    /// rule of either kind matches is denied.
     #[config_doc(map_key = "<pattern>")]
     #[serde(default)]
     pub command: BTreeMap<String, Action>,
