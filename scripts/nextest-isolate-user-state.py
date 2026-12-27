@@ -11,6 +11,8 @@ Appends to $NEXTEST_ENV, for every test:
   Bcode state ($BCODE_STATE_DIR, $XDG_STATE_HOME/bcode and $HOME/.local/state/bcode). Debug
   builds panic when a state directory resolves inside one of them, so a test that escapes the
   isolation above (clearing BCODE_STATE_DIR but keeping the real HOME, say) fails loudly.
+* BCODE_MODEL_CATALOG_CACHE_DIR: a directory without a cached catalog, so tests see the models of
+  this checkout and not those that the user's Bcode downloaded.
 * TMPDIR (Unix): a private directory for this run. A test that is stopped, or that aborts, cannot
   remove its own files, so a small detached process removes the directory when nextest has ended,
   however it ended. BCODE_KEEP_ARTIFACTS=1 keeps the directory.
@@ -104,6 +106,7 @@ if os.name == "posix":
     temporary = private_temporary_directory()
 with open(target, "a", encoding="utf-8") as stream:
     stream.write(f"BCODE_STATE_DIR={state}\n")
+    stream.write(f"BCODE_MODEL_CATALOG_CACHE_DIR={os.path.join(state, 'model-catalog-cache')}\n")
     if os.name == "posix":
         stream.write(f"TMPDIR={temporary}\n")
     if forbidden:
