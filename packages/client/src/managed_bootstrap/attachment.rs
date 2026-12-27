@@ -385,19 +385,17 @@ impl ManagedSessionCommandHandle {
             .pop())
     }
 
-    /// End the wait of this session for a usage limit. Returns whether it waited.
+    /// End the wait of this session for a usage limit. Returns what came of it.
     /// # Errors
     /// Returns authorization or transport failures.
     pub async fn end_limit_wait(
         &self,
         action: bcode_plugin_sdk::managed_session::ManagedLimitAction,
-    ) -> Result<bool, ClientError> {
-        Ok(self
-            .client
+    ) -> Result<bcode_plugin_sdk::managed_session::ManagedEndLimitWait, ClientError> {
+        self.client
             .inner
             .end_managed_limit_wait(self.session_id, action)
-            .await?
-            .waited)
+            .await
     }
 
     /// Read this session's composer draft, without submitting input.

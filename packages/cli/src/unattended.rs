@@ -725,21 +725,22 @@ pub async fn cancel(session_id: SessionId, clear_queue: bool) -> Result<bool, Cl
             commands.withdraw_queued_input(input.submission_id).await?;
         }
     }
-    let waited = commands
+    let ended = commands
         .end_limit_wait(managed::ManagedLimitAction::Cancel)
         .await?;
     if !is_working(&commands).await? {
-        return Ok(waited);
+        return Ok(ended.waited);
     }
     let generation = commands.binding().await?.target.generation();
     let response = commands
         .interrupt(generation, uuid::Uuid::new_v4().to_string())
         .await?;
     match response.kind {
-        // The wait ended, and nothing runs beside it.
+        // The wait ended, or a message to go on that is just being sent is not sent again, and
+        // nothing runs beside it.
         HarnessServiceResponseKind::Failure {
             response: HarnessFailure::Conflict,
-        } if waited => Ok(true),
+        } if ended.waited || ended.cancelled => Ok(true),
         HarnessServiceResponseKind::Failure { response } => {
             let advice = format!("`bcode tui {session_id}` shows what it does");
             Err(not_taken(match response {

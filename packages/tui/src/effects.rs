@@ -777,7 +777,7 @@ async fn request_native_interrupt(
     commands: &bcode_client::ManagedSessionCommandHandle,
     generation: Option<u64>,
     expected_submission_id: Option<String>,
-) -> Result<(), ClientError> {
+) -> Result<bcode_harness_models::HarnessServiceResponseKind, ClientError> {
     let expected =
         generation.ok_or_else(|| ClientError::Protocol("Managed generation is missing".into()))?;
     let response = commands
@@ -787,7 +787,7 @@ async fn request_native_interrupt(
             expected_submission_id,
         )
         .await?;
-    interrupt_acknowledged(&response.kind)
+    Ok(response.kind)
 }
 
 /// What to say when a stop only ended the wait for a usage limit.
@@ -810,16 +810,34 @@ async fn stop_native(
         .host_client()
         .session_activity(commands.session_id(), query)
         .await;
-    let states = page.map_or_default(|page| page.own.states);
+    // Unknown, a turn may run.
+    let runs = page.map_or(true, |page| runs_beside_wait(&page.own.states));
     let cancel = bcode_plugin_sdk::managed_session::ManagedLimitAction::Cancel;
     // Not knowing of a wait must not keep a running agent from being stopped.
-    let ended = commands.end_limit_wait(cancel).await.unwrap_or(false);
-    if ended && !runs_beside_wait(&states) {
+    let ended = commands.end_limit_wait(cancel).await;
+    if !runs && ended.as_ref().is_ok_and(|ended| ended.waited) {
         return Ok(false);
     }
-    request_native_interrupt(commands, generation, expected_submission_id)
-        .await
-        .map(|()| true)
+    let answer = request_native_interrupt(commands, generation, expected_submission_id).await?;
+    turn_was_stopped(
+        &answer,
+        ended.is_ok_and(|ended| ended.waited || ended.cancelled),
+    )
+}
+
+/// Whether a turn was asked to stop, by the `answer` to that. Where `wait_ended`, the stop had
+/// something to do also when no turn runs.
+fn turn_was_stopped(
+    answer: &bcode_harness_models::HarnessServiceResponseKind,
+    wait_ended: bool,
+) -> Result<bool, ClientError> {
+    use bcode_harness_models::{HarnessFailure, HarnessServiceResponseKind as Response};
+    match answer {
+        Response::Failure {
+            response: HarnessFailure::Conflict,
+        } if wait_ended => Ok(false),
+        answer => interrupt_acknowledged(answer).map(|()| true),
+    }
 }
 
 /// Whether a turn runs in a session of these `states` whose wait for a limit, or whose queued message
@@ -1050,6 +1068,24 @@ mod managed_model_filter_tests {
             })
             .is_ok()
         );
+    }
+
+    #[test]
+    fn a_stop_that_ended_a_wait_is_no_failure_when_no_turn_runs() {
+        use bcode_harness_models::{HarnessFailure, HarnessServiceResponseKind as Response};
+        let refused = |response| Response::Failure { response };
+        let conflict = refused(HarnessFailure::Conflict);
+        assert!(matches!(
+            super::turn_was_stopped(&conflict, true),
+            Ok(false)
+        ));
+        assert!(super::turn_was_stopped(&conflict, false).is_err());
+        // Whether a turn stopped is not known then.
+        assert!(super::turn_was_stopped(&refused(HarnessFailure::Uncertain), true).is_err());
+        let done = Response::Acknowledged {
+            mutation_id: "stop".into(),
+        };
+        assert!(matches!(super::turn_was_stopped(&done, true), Ok(true)));
     }
 
     #[test]
