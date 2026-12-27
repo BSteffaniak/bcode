@@ -266,7 +266,7 @@ pub fn failure_reason(error: &ProjectInstructionError) -> String {
         ProjectInstructionError::Io { source, .. } => {
             format!("it could not be read ({})", source.kind())
         }
-        ProjectInstructionError::OutsideRepository => "it could not be read".to_owned(),
+        ProjectInstructionError::OutsideRepository => "it lies outside the repository".to_owned(),
     }
 }
 

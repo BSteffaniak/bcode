@@ -74,8 +74,8 @@ pub struct SkippedInstructionFile {
 /// Project-instruction discovery failure.
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectInstructionError {
-    /// An absolute target path does not start with the canonical repository root, or the
-    /// repository root is not a directory.
+    /// An absolute target path does not start with the canonical repository root, the repository
+    /// root is not a directory, or an instruction file behind a linked directory lies elsewhere.
     #[error("project instruction path is outside the canonical repository root")]
     OutsideRepository,
     /// A target path contains a `..`, root, or prefix component after the repository root is
@@ -113,9 +113,8 @@ pub enum ProjectInstructionError {
 ///
 /// A file that cannot be used is left out and reported in
 /// [`ProjectInstructionDiscovery::skipped`]; the others still apply. That is an `AGENTS.md` that
-/// is itself a symlink, is not a regular file, exceeds `max_file_bytes`, is not valid UTF-8 or
-/// cannot be read. Symlinked directories along a target path
-/// are followed, so a file read through one can lie outside the repository root.
+/// is itself a symlink, lies outside the repository root behind a symlinked directory, is not a
+/// regular file, exceeds `max_file_bytes`, is not valid UTF-8 or cannot be read.
 ///
 /// # Errors
 ///
@@ -211,13 +210,17 @@ fn read_instruction_file(
     if !metadata.is_file() {
         return Err(ProjectInstructionError::AmbiguousPath);
     }
+    let real = candidate.canonicalize().map_err(io_error)?;
+    if !real.starts_with(root) {
+        return Err(ProjectInstructionError::OutsideRepository);
+    }
     if metadata.len() > max_file_bytes {
         return Err(ProjectInstructionError::Oversized {
             path: path(),
             limit: max_file_bytes,
         });
     }
-    let bytes = fs::read(&candidate).map_err(io_error)?;
+    let bytes = fs::read(&real).map_err(io_error)?;
     let sha256 = sha256_hex(&bytes);
     let content =
         String::from_utf8(bytes).map_err(|_| ProjectInstructionError::InvalidEncoding(path()))?;
@@ -455,6 +458,37 @@ mod tests {
             ),
             "{skipped:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follows_linked_directories_only_within_the_repository() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().expect("temp");
+        let outside = tempfile::tempdir().expect("outside");
+        fs::write(temp.path().join("AGENTS.md"), "root").expect("root file");
+        fs::write(outside.path().join("AGENTS.md"), "outside").expect("outside file");
+        fs::create_dir(temp.path().join("real")).expect("directory");
+        fs::write(temp.path().join("real/AGENTS.md"), "inside").expect("inside file");
+        symlink("real", temp.path().join("within")).expect("symlink");
+        symlink(outside.path(), temp.path().join("away")).expect("symlink");
+        let discover = |target: &str| {
+            discover_project_instructions(temp.path(), &[target.into()], 100).expect("discovery")
+        };
+        let within = discover("within/file");
+        assert_eq!(within.instructions.content(), "root\n\ninside");
+        assert!(within.skipped.is_empty());
+        let away = discover("away/file");
+        assert_eq!(away.instructions.content(), "root");
+        assert!(matches!(
+            &away.skipped[..],
+            [SkippedInstructionFile {
+                path,
+                error: ProjectInstructionError::OutsideRepository
+            }] if path == "away/AGENTS.md"
+        ));
+        fs::remove_file(outside.path().join("AGENTS.md")).expect("remove");
+        assert!(discover("away/file").skipped.is_empty());
     }
 
     #[test]
