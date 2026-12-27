@@ -860,6 +860,15 @@ fn openai_compatible_request_body(
         )
         | None => {}
     }
+    // OpenAI calls its standard tier `default` and does not document `standard`.
+    if object.get("service_tier").and_then(Value::as_str) == Some("standard")
+        && provider
+            .base_url
+            .as_deref()
+            .is_some_and(|url| url.contains("api.openai.com"))
+    {
+        object.insert("service_tier".to_string(), json!("default"));
+    }
     if request.is_streaming()
         && !request.extra.contains_key("stream_options")
         && provider_stream_options_supported(provider)
@@ -1848,6 +1857,25 @@ mod tests {
                 Some(expected),
                 "{parameters}"
             );
+        }
+    }
+
+    #[test]
+    fn openai_gets_its_own_name_of_the_standard_tier() {
+        let model = conversation_tests::model();
+        for (url, tier, expected) in [
+            ("https://api.openai.com/v1", "standard", "default"),
+            ("https://api.openai.com/v1", "priority", "priority"),
+            ("https://box.example/v1", "standard", "standard"),
+        ] {
+            let provider =
+                serde_json::from_value(json!({"base_url": url})).expect("provider should be valid");
+            let mut request = chat_request(false);
+            request
+                .extra
+                .insert("service_tier".to_string(), json!(tier));
+            let body = openai_compatible_request_body(&provider, &model, &request);
+            assert_eq!(body["service_tier"], expected, "{url} {tier}");
         }
     }
 

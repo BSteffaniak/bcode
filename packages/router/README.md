@@ -101,7 +101,8 @@ provider reports about it. That holds for a price of 0 too, which switches off c
 limits for the model. brouter warns if it replaces a known price.
 
 brouter also sends `reasoning_effort` with chat requests that do not set it, and
-`service_tier` for models with a `latency_class` attribute. If an
+`service_tier` for models with a `latency_class` attribute. OpenAI's API gets
+`default` instead of `standard`, as it calls that tier. If an
 OpenAI-compatible provider rejects these fields, remove them:
 
 ```toml
