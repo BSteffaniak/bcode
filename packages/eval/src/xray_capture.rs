@@ -70,7 +70,8 @@ pub struct EvalXrayEvidence {
     pub session_id: String,
     /// Whether attach returned its readiness barrier before execution submission.
     pub ready_before_submission: bool,
-    /// Whether the engine cutoff arrived and local JSONL was flushed successfully.
+    /// Whether the engine cutoff arrived without reported loss and the local
+    /// recording was finalized.
     pub delivery_complete: bool,
     /// Sensitive payload bundles are not reconstructed from canonical transcripts.
     pub payloads_complete: bool,
