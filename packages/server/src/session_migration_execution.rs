@@ -66,7 +66,7 @@ pub async fn classify_session_storage_for_maintenance(
         Err(error) => return blocked_storage(&error),
     };
     let result = classify_open_storage(&source).await;
-    if source.database().close().await.is_err() {
+    if source.close().await.is_err() {
         return MaintenanceStorageClassification::Unsupported {
             reason: MaintenanceStorageBlock::Unavailable,
         };
@@ -222,12 +222,13 @@ pub async fn migrate_session_storage_for_maintenance(
     check_maintenance_cancelled(control)?;
     let source = db::SessionDb::open_existing_turso_in_root(session_id, root).await?;
     let classification = classify_open_storage(&source).await;
-    let closed = source.database().close().await;
+    let closed = source.close().await;
     let classification = classification?;
-    closed.map_err(db::SessionDbError::from)?;
+    let closed = closed?;
     check_maintenance_cancelled(control)?;
     match classification {
         MaintenanceStorageClassification::SupportedHistorical { writer_epoch } => {
+            require_checkpointed(closed)?;
             execute_owned_legacy_storage(
                 OwnedLegacyMigration {
                     session_id,
@@ -265,10 +266,9 @@ pub async fn migrate_session_storage_for_maintenance(
         Ok::<(), SessionError>(())
     }
     .await;
-    let closed = current.database().close().await;
+    let closed = current.close().await;
     validated?;
-    closed.map_err(db::SessionDbError::from)?;
-    drop(current);
+    closed?;
     drop(write);
     drop(maintenance);
     drop(admission);
@@ -568,6 +568,15 @@ fn duration_millis(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Refuse to migrate a session whose last checkpoint did not complete. The cause is unknown, and it
+/// can be a failing disk or a damaged database.
+const fn require_checkpointed(closed: db::DatabaseClose) -> Result<(), db::SessionDbError> {
+    match closed {
+        db::DatabaseClose::Checkpointed => Ok(()),
+        db::DatabaseClose::CheckpointIncomplete => Err(db::SessionDbError::LogNotEmptied),
+    }
+}
+
 /// Current capabilities and operation context for one exclusively owned migration.
 struct OwnedLegacyMigration<'a> {
     pub(crate) session_id: SessionId,
@@ -608,11 +617,12 @@ pub async fn migrate_owned_session_storage(
     let write = lease::acquire_maintenance_session_write_lock(&maintenance, root, session_id)?;
     let source = db::SessionDb::open_existing_turso_in_root(session_id, root).await?;
     let classification = classify_open_storage(&source).await;
-    let closed = source.database().close().await;
+    let closed = source.close().await;
     let classification = classification?;
-    closed.map_err(db::SessionDbError::from)?;
+    let closed = closed?;
     let writer_epoch = match classification {
         MaintenanceStorageClassification::SupportedHistorical { writer_epoch } => {
+            require_checkpointed(closed)?;
             Some(writer_epoch)
         }
         MaintenanceStorageClassification::Current => None,
@@ -643,9 +653,9 @@ pub async fn migrate_owned_session_storage(
         lease::transition_session_maintenance_to_lease(maintenance, root, session_id, lease_owner)?;
     let current = db::SessionDb::open_existing_turso_in_root(session_id, root).await?;
     let validated = current.validate_write_readiness().await;
-    let closed = current.database().close().await;
+    let closed = current.close().await;
     validated?;
-    closed.map_err(db::SessionDbError::from)?;
+    closed?;
     Ok(lease)
 }
 
@@ -676,10 +686,10 @@ async fn execute_owned_legacy_storage(
     );
     let source = db::SessionDb::open_existing_turso_in_root(session_id, root).await?;
     let evidence_result = migration_source_evidence(&source).await;
-    let closed = source.database().close().await;
+    // The backup copies the files next, so every commit must be in the database file.
+    let closed = source.close_with_empty_log().await;
     let mut source_evidence = evidence_result?;
-    closed.map_err(db::SessionDbError::from)?;
-    drop(source);
+    closed?;
     let classification_error = source_evidence.classification_error.take();
     let backup_path = create_verified_migration_backup(
         root,
@@ -762,14 +772,13 @@ async fn execute_owned_legacy_storage(
         );
     }
     let validated = migrated.validate_write_readiness().await;
-    let closed = migrated.database().close().await;
+    let closed = migrated.close().await;
     validated?;
-    closed.map_err(db::SessionDbError::from)?;
+    closed?;
     metrics.record_histogram(
         "session.migration.write_readiness_duration_ms",
         readiness_timer.elapsed_ms(),
     );
-    drop(migrated);
     metrics.increment_counter("session.manager.storage_migration.completed_total");
     metrics.record_histogram(
         "session.manager.storage_migration.duration_ms",

@@ -214,7 +214,10 @@ async fn inventory_one(
             report.migrated_drafts += 1;
         }
     }
-    if let Err(error) = active.close().await.and(retired.close().await) {
+    // The active catalog may keep the drafts in its log. The retired catalog is removed next.
+    let closed = active.close().await;
+    let retired_closed = retired.close_with_empty_log().await;
+    if let Err(error) = closed.and(retired_closed) {
         drop(retired_catalog_lock);
         drop(catalog_lock);
         report.action = RetiredCatalogAction::Failed;

@@ -307,12 +307,17 @@ impl crate::SessionManager {
                 )
             }
             .await;
-            let close = database.close().await;
+            // The staged directory is moved next, so every commit must be in the database file.
+            let close = database.close_with_empty_log().await;
             let summary = summary?;
             close?;
             crate::derivation::write_staged_manifest(&staging, &summary)?;
             let staged = crate::db::session_dir_path(&staging, owner.session_id);
             std::fs::File::open(&staged)?.sync_all()?;
+            crate::db_close::require_empty_log(&crate::db::session_db_path(
+                &staging,
+                owner.session_id,
+            ))?;
             std::fs::rename(&staged, &canonical)?;
             std::fs::File::open(&root)?.sync_all()?;
             // Interrupted unpublished staging is never canonical and never authorizes

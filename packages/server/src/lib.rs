@@ -12200,6 +12200,9 @@ fn session_db_error_response(error: &bcode_session::db::SessionDbError) -> Error
             "session_database_locked",
             format!("{error}; {}", ownership_recovery_guidance()),
         ),
+        bcode_session::db::SessionDbError::LogNotEmptied => {
+            ErrorResponse::new("session_database_log_not_empty", error.to_string())
+        }
         bcode_session::db::SessionDbError::ProjectionIncompatible { .. }
         | bcode_session::db::SessionDbError::ProjectionStale { .. }
         | bcode_session::db::SessionDbError::ModelContextProjectionVersion { .. }

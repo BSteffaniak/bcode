@@ -327,6 +327,7 @@ const fn append_rejection_metric(error: &SessionDbError) -> &'static str {
         | SessionDbError::InvalidCompactionMarker { .. }
         | SessionDbError::InvalidData(_)
         | SessionDbError::InvalidRow { .. }
+        | SessionDbError::LogNotEmptied
         | SessionDbError::MigrationHistoryIncompatible { .. }
         | SessionDbError::HistoryReadLimitExceeded { .. } => {
             "session.actor.append_event.rejected.storage_error_total"
@@ -483,6 +484,7 @@ impl SessionHandle {
             lease: lease.map(Arc::new),
             ownership_guards: BTreeMap::new(),
             db_write_ready: db.is_some(),
+            db_close_failed: false,
             db,
             last_manifest_summary: None,
             memory_usage_timestamps: BTreeMap::new(),
@@ -2251,6 +2253,8 @@ struct SessionActor {
     /// schema steps and extension projections this build maintains. An owned read caches a
     /// plain handle, which the next write upgrades before using.
     db_write_ready: bool,
+    /// The connection stayed open after a close that failed. It must not be closed again.
+    db_close_failed: bool,
     lease: Option<Arc<SessionLeaseGuard>>,
     ownership_guards: BTreeMap<SessionOwnershipKind, u64>,
     /// Summary identity of the most recent successfully written `manifest.json`.
@@ -3846,34 +3850,31 @@ impl SessionActor {
         // The database is going idle, so make the display cache converge on the final summary
         // even when recent appends deferred an activity-only manifest rewrite.
         self.flush_deferred_manifest().await;
-        if let Err(error) = db.close().await {
+        // A connection is closed once, also when an earlier release had to retain it.
+        if !std::mem::take(&mut self.db_close_failed)
+            && let Err(error) = db.close_connection().await
+        {
             tracing::warn!(
                 session_id = %self.state.summary.id,
                 "failed to close session database on release: {error}"
             );
         }
-        // A close error may still have released the connection, and a successful close must still
-        // be confirmed, so terminality is decided by probing rather than by the close result.
-        match db.is_closed().await {
-            Ok(true) => {}
-            Ok(false) => {
+        // A close can fail and still have ended the connection, and a successful one must still be
+        // confirmed, so probing decides.
+        if !matches!(db.is_closed().await, Ok(true)) {
+            // After an incomplete checkpoint or a failed close, dropping the last handle ends the
+            // connection. Closing it again could lose commits (see `db_close::close`). A surviving
+            // clone would keep it open.
+            if let Err(db) = db.drop_last_handle() {
                 tracing::warn!(
                     session_id = %self.state.summary.id,
-                    "session database connection remained open after close; retaining ownership"
+                    "session database connection is still shared after close; retaining ownership"
                 );
                 self.db = Some(db);
-                return DatabaseRelease::Retained;
-            }
-            Err(error) => {
-                tracing::warn!(
-                    session_id = %self.state.summary.id,
-                    "could not verify session database closed; retaining ownership: {error}"
-                );
-                self.db = Some(db);
+                self.db_close_failed = true;
                 return DatabaseRelease::Retained;
             }
         }
-        drop(db);
         self.state.events = None;
         self.state.load_status = SessionLoadStatusKind::SummaryOnly;
         self.refresh_snapshot();

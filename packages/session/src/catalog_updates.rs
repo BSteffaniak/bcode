@@ -440,7 +440,9 @@ impl CatalogUpdateShared {
         let close_result = catalog.close().await;
         match write_result {
             Err(error) => Err(CatalogFlushError::BeforeCommit(error)),
-            Ok(()) => close_result.map_err(CatalogFlushError::AfterCommit),
+            Ok(()) => close_result
+                .map(drop)
+                .map_err(CatalogFlushError::AfterCommit),
         }
     }
 }

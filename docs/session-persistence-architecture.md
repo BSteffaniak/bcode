@@ -784,9 +784,9 @@ or when any registry record is malformed. It rechecks that evidence after acquir
 catalog maintenance lock. The retired and active catalogs are opened through typed `Database`
 operations; retired draft rows are copied only when their `updated_at_ms` is strictly newer than the
 active row. Equal or older retired drafts are reported as conflicts and skipped. Both databases are
-closed through `Database::close()` before the complete namespace directory is removed. Individual
-WAL/SHM files are never removed independently. Repeating cleanup after successful removal is an
-idempotent empty inventory.
+closed before the complete namespace directory is removed, and the retired one only counts as closed
+once its log is empty. Individual WAL/SHM files are never removed independently. Repeating cleanup
+after successful removal is an idempotent empty inventory.
 
 ## Generic session derivation
 
@@ -839,7 +839,7 @@ and queued memory is bounded by session count rather than event count.
 
 Each flush acquires catalog coordination for one bounded operation, writes the drained summaries in
 one transaction, and closes the database through Switchy's backend-neutral `Database` lifecycle.
-Bcode does not inspect, truncate, or otherwise manage WAL sidecars. Delayed writers compare
+An [incomplete checkpoint](#closing-a-database) does not fail the flush. Delayed writers compare
 `updated_at_ms` and cannot replace newer catalog rows. A failed pre-commit batch is merged back into
 the latest-value queue without failing the canonical append. Explicit deletion removes pending
 summary state and is serialized with catalog persistence so delayed work cannot resurrect a deleted
@@ -1437,6 +1437,43 @@ with a short-lived direct open. The `session.db.open_total` counter is the refer
 subsequent health probes. Per-transaction `connect()` calls inside Turso create logical connections
 on the already-open database (shared pager, WAL, and page cache) and cost single-digit microseconds;
 they are not file opens and are not pooled.
+
+### Closing a database
+
+Bcode counts on a commit when the commit itself succeeds, because Turso then has synced it to the
+write-ahead log. Closing a database also moves the log into the database file (a truncating
+checkpoint), and any other connection of the same process that reads or writes the database prevents
+that. The commits then stay in the log, and the next open reads them.
+
+So an incomplete checkpoint is an outcome of a close, and does not fail the work before it.
+`SessionDb::close` and `GlobalSessionDb::close` return `DatabaseClose::CheckpointIncomplete`, log a
+warning, and still end their connection. Ownership is released as after any other close. Every other
+failure of a close stays an error.
+
+The outcome does not mean that the data is safe. Turso reports I/O errors, failed syncs and
+corruption of a checkpoint in the same way as a reader, so the cause is unknown. Whatever needs the
+proof stops at it: the moves and removals below, and the migration of a session.
+
+A connection is closed once and dropped after a failure. Turso starts its log over in memory before
+it syncs the database file. When that sync fails, a second truncating checkpoint would find nothing
+to copy, and a sync that succeeds after a failed one does not prove that the pages reached the disk.
+It would then truncate the only durable copy. For the same reason nothing retries with a new
+connection: it shares that state in memory with every other handle of the process to the file. Only
+once all of them are gone does the next open read the log from disk again.
+
+The next close without other readers empties the log.
+
+The log is part of the database, so a database file is never copied, moved or removed on its own
+while the log may hold commits:
+
+* Staged sessions (new children, derivations, prepared harness sessions), the source of a migration
+  backup and a retired catalog are closed with `close_with_empty_log`. It tries once and fails with
+  `SessionDbError::LogNotEmptied` when the checkpoint does not complete. Staged sessions are checked
+  once more just before the rename that publishes them.
+* Session relocation, migration backups and repair backups handle the complete directory (repair of
+  a catalog: the database with its sidecars) under exclusive ownership. They must work after a
+  crash, so they take a log that still holds commits along with its database.
+* Deleting a session removes its directory with the log, because its history is to go.
 
 Required projections include current session state, input history, transcript spans, tool runs,
 artifact references, runtime work, cumulative request-deduplicated session usage and derived

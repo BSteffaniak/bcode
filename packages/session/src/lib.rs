@@ -60,6 +60,7 @@ mod current_schema;
 pub mod db;
 pub(crate) mod db_active_skills;
 pub(crate) mod db_artifact;
+pub(crate) mod db_close;
 pub(crate) mod db_connection;
 pub(crate) mod db_context;
 pub(crate) mod db_contract;
@@ -682,6 +683,7 @@ impl SessionError {
                 db::SessionDbError::Database(_) => "database_operation",
                 db::SessionDbError::Migration(_) => "database_migration",
                 db::SessionDbError::Io(_) => "database_io",
+                db::SessionDbError::LogNotEmptied => "database_log_not_empty",
                 db::SessionDbError::Lease(_) => "lease_unavailable",
                 db::SessionDbError::Serialize(_) => "event_serialization",
                 db::SessionDbError::PersistedEvent(_) => "persisted_event_invalid",
@@ -4231,6 +4233,7 @@ mod tests {
                 db::SessionDbError::Io(std::io::Error::other("secret/path")),
                 "database_io",
             ),
+            (db::SessionDbError::LogNotEmptied, "database_log_not_empty"),
         ];
         for (error, expected) in errors {
             assert_eq!(SessionError::Db(error).observation_category(), expected);

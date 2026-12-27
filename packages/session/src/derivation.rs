@@ -384,6 +384,12 @@ impl SessionManager {
             let _cleanup = std::fs::remove_dir_all(&staging_root);
             return Err(SessionError::DerivationPublicationConflict(destination_id));
         }
+        if let Err(error) =
+            crate::db_close::require_empty_log(&db::session_db_path(&staging_root, destination_id))
+        {
+            let _cleanup = fs::remove_dir_all(&staging_root);
+            return Err(error.into());
+        }
         fs::rename(&staged_dir, &canonical_dir)?;
         bcode_confined_fs::sync_directory_path(&root)?;
         let _cleanup = fs::remove_dir_all(&staging_root);
@@ -822,7 +828,8 @@ impl SessionManager {
         db.validate_write_readiness().await?;
         let state = self.load_db_session_state(destination_id, &db).await?;
         let summary = state.summary();
-        db.close().await?;
+        // The staged directory is moved next, so every commit must be in the database file.
+        db.close_with_empty_log().await?;
         write_staged_manifest(staging_root, &summary)?;
         Ok(summary)
     }

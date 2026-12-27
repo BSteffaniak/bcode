@@ -1966,6 +1966,11 @@ fn database_failure_details(
              newer Bcode",
         ),
         _ if error.is_lock_error() => DATABASE_LOCKED,
+        SessionDbError::LogNotEmptied => (
+            "session_database_log_not_empty",
+            "the session's database log could not be emptied; another reader uses the session, its \
+             disk fails, or it is damaged",
+        ),
         SessionDbError::ProjectionIncompatible { .. }
         | SessionDbError::ProjectionStale { .. }
         | SessionDbError::ModelContextProjectionVersion { .. }
@@ -2909,6 +2914,19 @@ mod tests {
                 "session_database_locked",
                 "{error:?}"
             );
+        }
+    }
+
+    /// Nobody else owns the session, so advice about its owner would mislead.
+    #[test]
+    fn a_log_that_could_not_be_emptied_is_not_reported_as_a_locked_database() {
+        let error =
+            bcode_session::SessionError::Db(bcode_session::db::SessionDbError::LogNotEmptied);
+        for response in [
+            session_failure(&error).code,
+            crate::session_error_response_for_daemon("daemon-self", &error).code,
+        ] {
+            assert_eq!(response, "session_database_log_not_empty");
         }
     }
 

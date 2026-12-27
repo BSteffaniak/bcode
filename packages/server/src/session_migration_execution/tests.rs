@@ -1,5 +1,6 @@
 use super::*;
 use bcode_session::artifact_storage::ArtifactMaintenanceCancellation;
+use bcode_session_models::SessionOpenTerminalOutcome;
 
 #[tokio::test]
 async fn released_historical_upgrade_reports_actual_execution_failure() {
@@ -89,6 +90,70 @@ async fn busy_reader_failure_allows_immediate_fresh_admission_after_release() {
         ),
         "{:?}",
         retry.operation.snapshot()
+    );
+}
+
+#[tokio::test]
+async fn an_incomplete_checkpoint_stops_a_migration_before_it_changes_anything() {
+    async fn migrate(root: &Path, id: SessionId) -> SessionOpenTerminalOutcome {
+        let admission = start_session_storage_maintenance(
+            id,
+            root.to_path_buf(),
+            2,
+            &bcode_session_migration::SessionMigrationOperations::default(),
+            MetricsRegistry::disabled(),
+            ArtifactMaintenanceCancellation::default(),
+        )
+        .await;
+        let mut updates = admission.operation.subscribe();
+        updates
+            .wait_for(|snapshot| snapshot.outcome.is_some())
+            .await
+            .expect("settled");
+        admission.operation.snapshot().outcome.expect("outcome")
+    }
+    let (root, _state, id, _, _) =
+        Box::pin(crate::storage_maintenance::historical_tests::historical_fixture()).await;
+    let open = || db::SessionDb::open_existing_turso_in_root(id, root.path());
+
+    // The log holds a commit, and a transaction of another connection still reads.
+    let other = open().await.expect("other connection");
+    let reader = other.database().begin_transaction().await.expect("reader");
+    reader
+        .select("events")
+        .execute(&*reader)
+        .await
+        .expect("read");
+    let writer = open().await.expect("writer");
+    writer
+        .database()
+        .update("session_storage_contract")
+        .value("writer_epoch", 2)
+        .execute(writer.database())
+        .await
+        .expect("commit to the log");
+    drop(writer);
+
+    let outcome = migrate(root.path(), id).await;
+    let SessionOpenTerminalOutcome::Failed { message, .. } = outcome else {
+        panic!("the migration went on: {outcome:?}");
+    };
+    assert!(message.contains("log could not be emptied"), "{message}");
+    // The transaction holds the only connection of `other`.
+    drop(reader);
+    assert_eq!(other.storage_writer_epoch().await.expect("epoch"), 2);
+    assert_eq!(
+        bcode_session_migration::retained_migration_backups(root.path(), id, 256)
+            .expect("backups")
+            .backups,
+        [] as [bcode_session_migration::RetainedMigrationBackupDiagnosis; 0]
+    );
+
+    drop(other);
+    let outcome = migrate(root.path(), id).await;
+    assert!(
+        matches!(outcome, SessionOpenTerminalOutcome::Ready),
+        "{outcome:?}"
     );
 }
 

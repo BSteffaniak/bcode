@@ -234,7 +234,7 @@ impl SessionManager {
             .map_err(SessionError::from);
         let close = database.close().await;
         match (result, close) {
-            (Ok(page), Ok(())) => Ok(page),
+            (Ok(page), Ok(_)) => Ok(page),
             (Err(error), _) => Err(error),
             (_, Err(error)) => Err(error.into()),
         }
@@ -798,6 +798,7 @@ impl SessionManager {
             eprintln!("workflow-stack phase=persistent_child_finalize.begin");
         }
         let stage_timer = timer(request.child_id, Stage::RenameAndSync);
+        crate::db_close::require_empty_log(&db::session_db_path(&staging, request.child_id))?;
         fs::rename(db::session_dir_path(&staging, request.child_id), &canonical)?;
         bcode_confined_fs::sync_directory_path(root)?;
         drop(stage_timer);
@@ -945,7 +946,8 @@ impl SessionManager {
             result = preparation => result,
         };
         let stage_timer = timer(request.child_id, Stage::DatabaseClose);
-        let close = database.close().await;
+        // The staged directory is moved next, so every commit must be in the database file.
+        let close = database.close_with_empty_log().await;
         drop(stage_timer);
         let summary = result?;
         close?;
@@ -1549,6 +1551,71 @@ mod tests {
         tokio::task::yield_now().await;
         manager.release_session_ownership(parent.id).await.unwrap();
         assert!(!manager.session_is_owned(parent.id).await);
+    }
+
+    /// Another connection of this process that reads `session_id` until it is dropped.
+    async fn read_session(
+        root: &std::path::Path,
+        session_id: SessionId,
+    ) -> (
+        db::SessionDb,
+        Box<dyn switchy::database::DatabaseTransaction>,
+    ) {
+        let database = db::SessionDb::open_existing_turso_in_root(session_id, root)
+            .await
+            .unwrap();
+        let reader = database.database().begin_transaction().await.unwrap();
+        reader.select("events").execute(&*reader).await.unwrap();
+        (database, reader)
+    }
+
+    #[tokio::test]
+    async fn a_reader_of_the_parent_or_child_does_not_fail_child_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = SessionManager::persistent(root.path()).unwrap();
+        let parent = manager
+            .create_session(None, root.path().to_path_buf())
+            .await
+            .unwrap();
+        manager.release_session_ownership(parent.id).await.unwrap();
+
+        // The parent is read, first by its own summary and then by the parent's actor.
+        let parent_reader = read_session(root.path(), parent.id).await;
+        let request = request(parent.id);
+        let child = manager.create_child_session(request.clone()).await.unwrap();
+
+        // Creating the same child again reads its published storage.
+        let child_reader = read_session(root.path(), child.id).await;
+        let again = manager.create_child_session(request).await.unwrap();
+        assert_eq!(again.id, child.id);
+
+        // A session whose log is busy is still released, with its connection.
+        manager.release_session_ownership(parent.id).await.unwrap();
+        assert!(!manager.session_is_owned(parent.id).await);
+        drop(parent_reader);
+        drop(child_reader);
+
+        let page = manager
+            .query_child_sessions(SessionChildQuery {
+                parent_id: parent.id,
+                after: None,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert!(page.complete);
+        assert!(page.children.iter().any(|entry| entry.id == child.id));
+        for session in [parent.id, child.id] {
+            let database = db::SessionDb::open_existing_turso_in_root(session, root.path())
+                .await
+                .unwrap();
+            assert_eq!(
+                database.close().await.unwrap(),
+                db::DatabaseClose::Checkpointed
+            );
+            crate::db_close::require_empty_log(&db::session_db_path(root.path(), session))
+                .expect("the next close empties the log");
+        }
     }
 
     #[tokio::test]

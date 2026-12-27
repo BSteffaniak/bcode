@@ -187,8 +187,7 @@ pub async fn compress_history_page_through(
                 || cancellation.check(),
             )
             .await;
-        let closed = db.database().close().await;
-        drop(db);
+        let closed = db.close().await;
         drop(maintenance);
         closed?;
         result

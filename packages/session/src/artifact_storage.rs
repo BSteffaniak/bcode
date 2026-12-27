@@ -222,10 +222,9 @@ pub async fn initialize_maintenance_access_cancellable(
         .await
         .map_err(io::Error::other)?;
     let valid = db.artifact_maintenance_page(None).await;
-    let closed = db.database().close().await;
+    let closed = db.close().await;
     closed.map_err(io::Error::other)?;
     valid.map_err(io::Error::other)?;
-    drop(db);
     cancellation.check()?;
     let root = root.to_path_buf();
     run_cancellable_artifact_work(cancellation.clone(), move || {
@@ -275,7 +274,7 @@ pub async fn maintenance_candidates_through(
         })
     }
     .await;
-    db.database().close().await.map_err(io::Error::other)?;
+    db.close().await.map_err(io::Error::other)?;
     result.map_err(io::Error::other)
 }
 
@@ -646,7 +645,7 @@ pub async fn compress_finalized_artifact_cancellable(
     } else {
         None
     };
-    let close_result = db.database().close().await;
+    let close_result = db.close().await;
     close_result.map_err(io::Error::other)?;
     if let (Some((now_ms, minimum_age_ms)), Some(timestamp)) = (age, finalized_age) {
         let timestamp = timestamp.map_err(io::Error::other)?;

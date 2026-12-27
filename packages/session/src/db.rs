@@ -28,6 +28,7 @@ use std::{
 
 use crate::current_schema::{global_migrations, session_migrations};
 use crate::db_artifact::{finalized_artifact_reference_from_row, project_artifact_references};
+pub use crate::db_close::DatabaseClose;
 use crate::db_connection::{
     init_turso_local_with_retry, is_database_lock_error, is_database_lock_error_message,
 };
@@ -231,6 +232,12 @@ pub enum SessionDbError {
         features: Vec<bcode_session_models::RecordedStorageFeature>,
         readable: bool,
     },
+    /// The write-ahead log was not emptied, so its database file cannot be copied, moved or removed.
+    #[error(
+        "the database log could not be emptied: another reader uses the database, its disk fails, \
+         or it is damaged"
+    )]
+    LogNotEmptied,
     /// Session migration history is not a known clean prefix of this build's migrations.
     #[error("unsupported or inconsistent session migration history: {reason}")]
     MigrationHistoryIncompatible { reason: String },
@@ -811,18 +818,43 @@ impl GlobalSessionDb {
         }
     }
 
-    /// Close the global catalog through the abstract database lifecycle.
+    /// Close the global catalog and release its connection and lock.
+    ///
+    /// After an incomplete checkpoint, a clone of this handle keeps both until it is dropped.
     ///
     /// # Errors
     ///
-    /// Returns an error if backend-specific graceful shutdown fails.
-    pub async fn close(&self) -> SessionDbResult<()> {
-        self.db.close().await?;
+    /// Returns an error if backend-specific graceful shutdown fails. An incomplete checkpoint is an
+    /// outcome that says nothing about the data (see [`DatabaseClose::CheckpointIncomplete`]).
+    pub async fn close(self) -> SessionDbResult<DatabaseClose> {
+        let closed = crate::db_close::close(&**self.db).await?;
+        if closed == DatabaseClose::CheckpointIncomplete {
+            tracing::warn!(
+                "the checkpoint at the close of the catalog did not complete, for an unknown \
+                 reason; usually another reader uses it"
+            );
+            // Only the last handle ends the connection, and the lock must not go before it.
+            return Ok(closed);
+        }
         self.catalog_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        Ok(())
+        Ok(closed)
+    }
+
+    /// Close the global catalog once its log is empty, so that its file can be removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionDbError::LogNotEmptied`] if the checkpoint did not complete, and an error
+    /// if backend-specific graceful shutdown fails.
+    pub async fn close_with_empty_log(self) -> SessionDbResult<()> {
+        let Self { db, catalog_lock } = self;
+        let closed = crate::db_close::close_with_empty_log(db).await;
+        // The lock must not go before the last connection.
+        drop(catalog_lock);
+        closed
     }
 
     async fn upsert_session_on(
@@ -1583,12 +1615,6 @@ impl SessionDb {
                 "session.migration.commit_duration_ms",
                 commit_timer.elapsed_ms(),
             );
-            let checkpoint_timer = metrics.timer();
-            db.db.sqlite_checkpoint_truncate().await?;
-            metrics.record_histogram(
-                "session.migration.wal_checkpoint_duration_ms",
-                checkpoint_timer.elapsed_ms(),
-            );
             Ok::<(), SessionDbError>(())
         }
         .await;
@@ -1597,6 +1623,8 @@ impl SessionDb {
         // `Database::close`, whose checkpoint would rewrite the pre-existing DB/WAL even
         // when the migration rolled back. Preserve the original failure as well.
         result?;
+        // The log keeps the commit until the caller closes. A checkpoint here would make that close
+        // the second one of the connection (see `db_close::close`).
         Ok(db)
     }
 
@@ -1738,14 +1766,61 @@ impl SessionDb {
         })
     }
 
-    /// Close this session database through the abstract database lifecycle.
+    /// Close this session database and release its connection.
+    ///
+    /// A clone of this handle keeps a connection open whose checkpoint did not complete.
     ///
     /// # Errors
     ///
-    /// Returns an error if backend-specific graceful shutdown fails.
-    pub(crate) async fn close(&self) -> SessionDbResult<()> {
-        self.db.close().await?;
-        Ok(())
+    /// Returns an error if backend-specific graceful shutdown fails. An incomplete checkpoint is an
+    /// outcome that says nothing about the data (see [`DatabaseClose::CheckpointIncomplete`]).
+    pub async fn close(self) -> SessionDbResult<DatabaseClose> {
+        self.close_connection().await
+    }
+
+    /// Close this session database once its log is empty, so that its file can be copied or moved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionDbError::LogNotEmptied`] if the checkpoint did not complete, and an error
+    /// if backend-specific graceful shutdown fails.
+    pub async fn close_with_empty_log(self) -> SessionDbResult<()> {
+        crate::db_close::close_with_empty_log(self.db).await
+    }
+
+    /// Close the connection, which stays open after a failure until its last handle drops. After a
+    /// failure, never call this again for the same connection (see `db_close::close`).
+    pub(crate) async fn close_connection(&self) -> SessionDbResult<DatabaseClose> {
+        let closed = crate::db_close::close(&**self.db).await?;
+        if closed == DatabaseClose::CheckpointIncomplete {
+            tracing::warn!(
+                session_id = %self.session_id,
+                "the checkpoint at the close of a session database did not complete, for an \
+                 unknown reason; usually another reader uses it"
+            );
+        }
+        Ok(closed)
+    }
+
+    /// A session database on a connection that a test provides.
+    #[cfg(test)]
+    pub(crate) fn from_connection(session_id: SessionId, db: Box<dyn Database>) -> Self {
+        Self {
+            session_id,
+            db: Arc::new(db),
+        }
+    }
+
+    /// End the connection by dropping it, or return it when another handle still shares it.
+    pub(crate) fn drop_last_handle(self) -> Result<(), Self> {
+        let Self { session_id, db } = self;
+        match Arc::try_unwrap(db) {
+            Ok(db) => {
+                drop(db);
+                Ok(())
+            }
+            Err(db) => Err(Self { session_id, db }),
+        }
     }
 
     /// Probe whether this session database connection is terminally closed.
@@ -8917,7 +8992,7 @@ mod tests {
             .await
             .expect("catalog initializes");
         assert!(!catalog.is_closed().await.expect("open probe"));
-        catalog.close().await.expect("catalog closes");
+        catalog.clone().close().await.expect("catalog closes");
         assert!(catalog.is_closed().await.expect("closed probe"));
     }
 
