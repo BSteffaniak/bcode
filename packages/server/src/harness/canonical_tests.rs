@@ -102,11 +102,33 @@ async fn prepared_confirmation_question_and_lifecycle_require_exact_live_cursor(
     Box::pin(check_prepared_observation_cursor()).await;
 }
 
+pub fn accepted(owner: &ExternalHarnessOwner) -> HarnessServiceResponseKind {
+    receipt(owner, HarnessDeliveryState::NativeAccepted)
+}
+
+pub fn receipt(
+    owner: &ExternalHarnessOwner,
+    state: HarnessDeliveryState,
+) -> HarnessServiceResponseKind {
+    HarnessServiceResponseKind::Receipt {
+        response: HarnessReceipt {
+            submission_id: "submit".into(),
+            attempt_id: "attempt".into(),
+            session_id: owner.session_id.to_string(),
+            generation: owner.generation,
+            state,
+            native_request_id: None,
+        },
+    }
+}
+
+/// Deliver the message `submit`, with this outcome.
 async fn record_prepared_submission(
     sessions: &bcode_session::SessionManager,
     owner: &ExternalHarnessOwner,
     instance: &HarnessInstance,
     prepared: &HarnessPreparedSession,
+    outcome: HarnessServiceResponseKind,
 ) {
     let submission = HarnessRequest {
         schema_version: HARNESS_SCHEMA_VERSION,
@@ -138,16 +160,7 @@ async fn record_prepared_submission(
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: "submit".into(),
                 operation: HarnessOperation::Submit,
-                kind: HarnessServiceResponseKind::Receipt {
-                    response: HarnessReceipt {
-                        submission_id: "submit".into(),
-                        attempt_id: "attempt".into(),
-                        session_id: owner.session_id.to_string(),
-                        generation: owner.generation,
-                        state: HarnessDeliveryState::NativeAccepted,
-                        native_request_id: None,
-                    },
-                },
+                kind: outcome,
             },
         )
         .await
@@ -359,6 +372,19 @@ async fn prepared_observation_fixture() -> (
     HarnessRequest,
     HarnessPreparedSession,
 ) {
+    Box::pin(submission_fixture(accepted)).await
+}
+
+/// A session whose agent was given one message, with this outcome.
+pub async fn submission_fixture(
+    outcome: impl FnOnce(&ExternalHarnessOwner) -> HarnessServiceResponseKind,
+) -> (
+    tempfile::TempDir,
+    bcode_session::SessionManager,
+    ExternalHarnessOwner,
+    HarnessRequest,
+    HarnessPreparedSession,
+) {
     use bcode_session::{SessionManager, lease::SessionLeaseOwnerContext};
     let root = tempfile::tempdir().unwrap();
     let sessions = SessionManager::persistent_with_metrics_and_lease_owner(
@@ -439,6 +465,7 @@ async fn prepared_observation_fixture() -> (
         &owner,
         &opening.instance,
         &prepared,
+        outcome(&owner),
     ))
     .await;
     (root, sessions, owner, opening, prepared)

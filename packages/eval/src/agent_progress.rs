@@ -230,6 +230,7 @@ pub async fn observe(
                     SessionActivityState::Idle
                         | SessionActivityState::Failed
                         | SessionActivityState::Interrupted
+                        | SessionActivityState::LimitWait
                 )
             }) && activity.own.evidence.as_ref().is_some_and(|evidence| {
                 evidence.running == 0

@@ -107,7 +107,7 @@ impl MonitorStatusStyles {
     pub const fn for_state(self, state: SessionActivityState) -> bmux_tui::style::Style {
         match state {
             SessionActivityState::Running => self.running,
-            SessionActivityState::Queued => self.queued,
+            SessionActivityState::Queued | SessionActivityState::LimitWait => self.queued,
             SessionActivityState::PermissionWait | SessionActivityState::InputWait => {
                 self.attention
             }
@@ -148,6 +148,7 @@ pub const fn status_label(state: SessionActivityState) -> (&'static str, &'stati
         SessionActivityState::InputWait => ("◇", "Needs input"),
         SessionActivityState::Failed => ("×", "Failed"),
         SessionActivityState::Interrupted => ("◼", "Interrupted"),
+        SessionActivityState::LimitWait => ("◔", "Usage limit"),
         SessionActivityState::Settled => ("✓", "Settled"),
         SessionActivityState::Idle => ("○", "Idle"),
         SessionActivityState::Unknown => ("◌", "Unverified"),

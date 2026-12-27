@@ -121,13 +121,26 @@ impl HarnessToolsConfig {
 }
 
 /// Top-level managed-harness configuration (`[harness]`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HarnessConfig {
     /// Configuration for bridging Bcode tools into managed harnesses.
     pub tools: HarnessToolsConfig,
     /// Bcode instructions delivered to managed harnesses next to their own system prompts.
     pub context: HarnessContextConfig,
+    /// Whether a session goes on by itself after a usage limit of its sign-in was reset. The
+    /// daemon reads this when it starts.
+    pub continue_after_limit: bool,
+}
+
+impl Default for HarnessConfig {
+    fn default() -> Self {
+        Self {
+            tools: HarnessToolsConfig::default(),
+            context: HarnessContextConfig::default(),
+            continue_after_limit: true,
+        }
+    }
 }
 
 /// Whether Bcode instructions accompany a managed harness's own system prompt.

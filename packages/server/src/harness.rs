@@ -67,7 +67,7 @@ pub(crate) use transport::{with_credential_admission, with_owner_configuration};
 #[cfg(test)]
 mod auth_status_tests;
 #[cfg(test)]
-mod canonical_tests;
+pub(crate) mod canonical_tests;
 #[cfg(test)]
 mod test_tool_queue;
 #[cfg(test)]
