@@ -382,7 +382,8 @@ impl SkillRegistry {
     /// # Errors
     ///
     /// Currently never returns an error. Unreadable source roots and skill files that cannot be
-    /// read or parsed are reported as diagnostics and skipped.
+    /// read or parsed are reported as diagnostics and skipped. Such a file still shadows a skill
+    /// with its ID from a lower-precedence source, which may have other rules.
     pub fn discover(
         roots: &[SkillSourceRoot],
         options: SkillRegistryOptions,
@@ -407,17 +408,21 @@ impl SkillRegistry {
             skills: self
                 .entries
                 .iter()
-                .filter(|(id, _)| !self.options.disabled_ids.contains(*id))
+                .filter(|(id, entry)| entry.readable && !self.options.disabled_ids.contains(*id))
                 .map(|(_, entry)| entry.summary.clone())
                 .collect(),
             diagnostics: self.diagnostics.clone(),
         }
     }
 
-    /// Return one skill summary, even if the skill is disabled.
+    /// Return one skill summary, even if the skill is disabled. There is none for a skill whose
+    /// file could not be read.
     #[must_use]
     pub fn summary(&self, skill_id: &SkillId) -> Option<&SkillSummary> {
-        self.entries.get(skill_id).map(|entry| &entry.summary)
+        self.entries
+            .get(skill_id)
+            .filter(|entry| entry.readable)
+            .map(|entry| &entry.summary)
     }
 
     /// Load and parse a full skill manifest.
@@ -582,12 +587,35 @@ impl SkillRegistry {
             Ok(manifest) => self.insert_skill(SkillEntry {
                 summary: manifest.summary,
                 path: skill_file,
+                readable: true,
             }),
-            Err(error) => self.diagnostics.push(diagnostic(
-                SkillDiagnosticSeverity::Warning,
-                error.to_string(),
-                Some(&skill_file),
-            )),
+            Err(error) => {
+                self.diagnostics.push(diagnostic(
+                    SkillDiagnosticSeverity::Warning,
+                    error.to_string(),
+                    Some(&skill_file),
+                ));
+                if let Some(id) =
+                    unreadable_skill_id(&skill_file, self.options.max_skill_file_bytes)
+                        .or(fallback_id)
+                        .and_then(|id| SkillId::from_str(&id).ok())
+                {
+                    self.insert_skill(SkillEntry {
+                        summary: SkillSummary {
+                            name: id.to_string(),
+                            id,
+                            description: None,
+                            version: None,
+                            source,
+                            activation: SkillActivation::default(),
+                            diagnostics: Vec::new(),
+                            disable_model_invocation: false,
+                        },
+                        path: skill_file,
+                        readable: false,
+                    });
+                }
+            }
         }
     }
 
@@ -636,6 +664,7 @@ impl SkillRegistry {
         self.insert_skill(SkillEntry {
             summary,
             path: PathBuf::new(),
+            readable: true,
         });
     }
 
@@ -661,6 +690,32 @@ impl SkillRegistry {
 struct SkillEntry {
     summary: SkillSummary,
     path: PathBuf,
+    /// Whether the file could be read. If not, the entry only keeps its ID from going to a skill
+    /// of a lower-precedence source.
+    readable: bool,
+}
+
+/// The ID that a skill file which cannot be loaded gives itself, as far as it can be told.
+fn unreadable_skill_id(path: &Path, max_skill_file_bytes: u64) -> Option<String> {
+    #[derive(Default, serde::Deserialize)]
+    struct Id {
+        id: Option<String>,
+    }
+    if fs::metadata(path).ok()?.len() > max_skill_file_bytes {
+        return None;
+    }
+    let contents = fs::read_to_string(path).ok()?;
+    if let Ok((front_matter, _)) = split_frontmatter(&contents)
+        && let Ok(id) = front_matter::parse::<Id>(front_matter)
+    {
+        return id.id;
+    }
+    contents.lines().find_map(|line| {
+        let value = line.strip_prefix("id")?.trim_start();
+        let value = value.strip_prefix([':', '='])?;
+        let value = value.split(" #").next()?.trim();
+        Some(value.trim_matches(['"', '\'']).to_owned())
+    })
 }
 
 fn find_skill_file(path: &Path) -> Option<PathBuf> {
@@ -1084,7 +1139,9 @@ struct RawSkillFrontmatter {
     disable_model_invocation: bool,
 }
 
+/// A key that is not known would be a rule that is not applied, so it is an error.
 #[derive(Debug, Default, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawSkillPermissions {
     #[serde(default)]
     tools: RawStringList,
@@ -1120,7 +1177,10 @@ impl<'de> serde::Deserialize<'de> for RawStringList {
                 Ok(RawStringList::default())
             }
 
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                if value.trim_start().starts_with('[') {
+                    return Err(E::custom(format!("`{value}` is not a valid list")));
+                }
                 Ok(RawStringList(split_compat_string_list(value)))
             }
 
@@ -1971,6 +2031,127 @@ Do things.",
             manifest.permissions.tools,
             vec!["Bash(git:*)", "Read(*)", "Edit(*)"]
         );
+    }
+
+    #[test]
+    fn every_form_of_a_tool_list_gives_the_same_policy() {
+        let source = SkillSource {
+            kind: SkillSourceKind::Compatibility,
+            label: "repo:.claude/skills".to_string(),
+            path: Some("/repo/.claude/skills/listed".to_string()),
+            precedence: 20,
+        };
+        let parse = |front_matter: &str| {
+            parse_skill_markdown(
+                &format!("---\n{front_matter}\n---\nInstructions"),
+                &source,
+                Some("listed"),
+            )
+        };
+        let expected = [
+            UnresolvedToolReference::compatibility_alias("claude", "Edit"),
+            UnresolvedToolReference::compatibility_alias("claude", "Read"),
+            UnresolvedToolReference::raw("category:write"),
+        ];
+        for key in [
+            "allowed-tools",
+            "allowed_tools",
+            "tools",
+            "permissions.tools",
+        ] {
+            for list in [
+                "\n- Edit\n- Read\n- category:write",
+                "\n  - Edit\n  - 'Read'  # comment\n\n  - \"category:write\"",
+                " [Edit, Read, 'category:write']",
+                " [\n    Edit,\n    Read,\n    category:write\n  ]",
+                " Edit, Read, category:write",
+                " \"Edit, Read, category:write\"",
+                " >-\n    Edit,\n    Read,\n    category:write",
+            ] {
+                let front_matter = key.strip_prefix("permissions.").map_or_else(
+                    || format!("description: Use when: needed\n{key}:{list}"),
+                    |key| format!("permissions:\n  {key}:{}", list.replace("\n-", "\n  -")),
+                );
+                let manifest =
+                    parse(&front_matter).unwrap_or_else(|error| panic!("{front_matter}: {error}"));
+                assert_eq!(manifest.permission_policy.tools, expected, "{front_matter}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_skill_that_cannot_be_read_keeps_its_id_from_a_laxer_one() {
+        let root = tempfile::tempdir().unwrap();
+        let write = |source: &str, directory: &str, contents: &str| {
+            let directory = root.path().join(source).join(directory);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("SKILL.md"), contents).unwrap();
+        };
+        write("user", "deploy", "---\nname: lax\n---\nUser");
+        write("user", "other", "---\nname: other\n---\nUser");
+        let roots = [("user", 30), ("repo", 10)].map(|(name, precedence)| {
+            SkillSourceRoot::new(
+                root.path().join(name),
+                SkillSourceKind::Repository,
+                name,
+                precedence,
+            )
+        });
+        let deploy = SkillId::new("deploy");
+        for (directory, contents) in [
+            (
+                "deploy",
+                "---\npermissions:\n  mode: strict\n  network: false\n---\nRepo",
+            ),
+            ("named", "---\nid: deploy\ntools: 5\n---\nRepo"),
+            ("named", "---\nid: \"deploy\" # x\ntools: [read\n---\nRepo"),
+            ("deploy", "No front matter"),
+        ] {
+            write("repo", directory, contents);
+            let registry =
+                SkillRegistry::discover(&roots, SkillRegistryOptions::default()).unwrap();
+            let ids = registry
+                .list()
+                .skills
+                .into_iter()
+                .map(|skill| skill.id.to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(ids, ["other"], "{contents}");
+            assert_eq!(registry.summary(&deploy), None, "{contents}");
+            assert!(registry.manifest(&deploy).is_err(), "{contents}");
+            fs::remove_dir_all(root.path().join("repo")).unwrap();
+        }
+    }
+
+    #[test]
+    fn rules_that_cannot_be_read_keep_the_skill_from_loading() {
+        let source = SkillSource {
+            kind: SkillSourceKind::Repository,
+            label: "repo".to_string(),
+            path: None,
+            precedence: 10,
+        };
+        for (rules, named) in [
+            ("allowed-tools: [read", "line 3"),
+            ("allowed-tools: [read] write", "line 3"),
+            ("allowed-tools: '[read] write'", "`[read] write`"),
+            ("allowed-tools:\n  read: true", "allowed-tools"),
+            ("tools:\n  - read\n  - write: true", "tools[1]"),
+            ("tools: 5", "tools"),
+            ("permissions:\n  mode: strictest", "permissions.mode"),
+            ("permissions:\n  tool: [read]", "`tool`"),
+            ("permissions: strict", "permissions"),
+            ("tools: read\ntools: write", "tools"),
+        ] {
+            let error = parse_skill_markdown(
+                &format!("---\nname: a\n{rules}\n---\nInstructions"),
+                &source,
+                Some("a"),
+            )
+            .expect_err(rules)
+            .to_string();
+            assert!(error.contains(named), "{rules}: {error}");
+        }
     }
 
     #[test]

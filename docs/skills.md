@@ -386,6 +386,12 @@ per tool catalog revision. Rules fail closed:
   is not remembered, and remembered decisions do not apply. The plugin is asked again after 30
   seconds.
 
+`allowed-tools`, `tools` and `permissions.tools` each take a block list, a list in brackets, or one
+text with commas. Names are not separated by spaces alone, and patterns such as `Bash(git:*)` match
+no tool; a name that matches no tool makes the skill ask about every tool. An empty list sets no
+rules. A skill does not load when one of these, or a key of `permissions`, cannot be read. No skill
+with the same ID from a lower-precedence source takes its place.
+
 Disabling a skill in the configuration, or turning skills off, keeps it from being activated anew. A
 session where it is already active keeps its tool rules and required model until it is deactivated
 there, and the reason of a denial says so. The active-skills list shows such a skill, and one that
