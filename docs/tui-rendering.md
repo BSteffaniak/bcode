@@ -690,6 +690,12 @@ offscreen_focus = "retain"
   leaves the question open. A host-owned row below the surface says so. One surface shows at a
   time: a newer request replaces an open question the user has not turned to, which comes back
   when the newer one ends.
+* No key, paste or click answers a request the user could not read. Its focused control (for a
+  click, any part of it) has to be on a presented frame with nothing over it, and then 500 ms have
+  to pass without input; earlier input starts that time over. Until then the composer keeps the
+  keys and a click on the request does nothing. A request that a dialog covered has to be read
+  again. This holds for every surface kind; the browser surface follows the same rule
+  (`bcode_tui_components::answer_guard`).
 * A surface that cannot open says why in the status row. Transient failures are retried with a
   growing pause; a permanent one (no renderer for it, an invalid request) is not, and neither holds
   up other requests.

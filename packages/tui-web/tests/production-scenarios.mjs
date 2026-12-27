@@ -189,6 +189,9 @@ export async function runProductionScenarios({configuration, wasm, mountInteract
           const reconnected = (await snapshot()).interactions.filter(value => !value.resolved);
           assert(reconnected.length === 1 && reconnected[0].interaction_id === identity, 'nonterminal reconnect duplicated or lost canonical question');
         }
+        // A question takes no key or click before it was on the screen for 500 ms.
+        await mounted.refresh();
+        await new Promise(resolve => setTimeout(resolve, 600));
         const stale = {...guard(), action:{type:'interaction', interaction_id:interaction.interaction_id,
           input:{type:'submit', value:{answers:[]}}}};
         if (scenario.kind === 'question-option') {

@@ -281,7 +281,7 @@ pub fn resolve_surface(
 }
 
 /// A message sent while the native agent's question is open answers that question, as in the
-/// native tool. Returns whether `text` was used as an answer; the open question's inline box
+/// native tool. Until the question was read, the message is an ordinary one. Returns whether `text` was used as an answer; the open question's inline box
 /// closes because the question is now answered.
 pub fn answer_open_question(
     chat: &mut ActiveChat,
@@ -302,14 +302,14 @@ pub fn answer_open_question(
         return false;
     }
     let surface_id = managed_controls::surface_interaction_id(&key);
-    if loop_state
+    if !loop_state
         .interactive_surface
         .as_ref()
-        .is_some_and(|surface| surface.interaction_id() == surface_id)
+        .is_some_and(|surface| surface.interaction_id() == surface_id && surface.was_read())
     {
-        loop_state.interactive_surface = None;
+        return false;
     }
-    loop_state.interactive_surface_queue.remove(&surface_id);
+    loop_state.interactive_surface = None;
     dispatch_response(
         chat,
         loop_state,
@@ -572,12 +572,40 @@ pub fn intercept_slash_outcome(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use bcode_session_view_models::external::{
         ExternalActionKind, ExternalActionView, ExternalChoiceView, ExternalInteractionView,
         ExternalProvenanceView,
     };
+
+    /// Stands for a question whose content does not matter.
+    struct UnusedSurface;
+
+    impl bcode_plugin_sdk::tui::PluginTuiSurface for UnusedSurface {
+        fn id(&self) -> &'static str {
+            "unused"
+        }
+
+        fn title(&self) -> &'static str {
+            "Unused"
+        }
+
+        fn render(
+            &mut self,
+            _area: bmux_tui::geometry::Rect,
+            _frame: &mut bmux_tui::paint::PaintCx<'_, '_>,
+        ) {
+        }
+
+        fn handle_event(
+            &mut self,
+            _event: &bmux_tui::event::Event,
+            _host: &dyn bcode_plugin_sdk::tui::PluginTuiHost,
+        ) -> bcode_plugin_sdk::tui::PluginTuiAction {
+            bcode_plugin_sdk::tui::PluginTuiAction::None
+        }
+    }
 
     fn chat(owner: bcode_session_models::SessionId) -> ActiveChat {
         let (event_sender, event_receiver) = super::super::history_flow::session_stream_channel();
@@ -597,7 +625,7 @@ mod tests {
         }
     }
 
-    fn interaction(kind: ExternalInteractionKind, request_id: &str) -> ExternalInteractionView {
+    pub fn interaction(kind: ExternalInteractionKind, request_id: &str) -> ExternalInteractionView {
         ExternalInteractionView {
             request_id: request_id.into(),
             provenance: ExternalProvenanceView {
@@ -942,8 +970,8 @@ mod tests {
         drop(chat);
     }
 
-    #[test]
-    fn a_message_sent_while_a_question_is_open_answers_it() {
+    #[tokio::test]
+    async fn a_message_sent_once_a_question_was_read_answers_it() {
         let owner = bcode_session_models::SessionId::new();
         let mut chat = chat(owner);
         let mut loop_state = ChatLoopState::new_access(None, None, None, false);
@@ -956,13 +984,41 @@ mod tests {
                 "q",
             )]);
         assert!(reconcile_interactions(&mut chat, &mut loop_state));
+        let id = loop_state
+            .next_surface_open_request()
+            .expect("queued surface")
+            .interaction_id()
+            .to_owned();
+        let surface = |id: &str| {
+            super::super::interactive_surface::InteractiveSurfaceState::from_surface_for_test(
+                id,
+                Box::new(UnusedSurface),
+                &super::super::keymap::BmuxKeyMap::from_config(&bcode_config::TuiConfig::default()),
+            )
+        };
+        assert!(
+            !answer_open_question(&mut chat, &mut loop_state, "hello"),
+            "queued"
+        );
+        loop_state.open_interactive_surface_for_test(surface(&id));
+        assert!(
+            !answer_open_question(&mut chat, &mut loop_state, "hello"),
+            "not read"
+        );
+        loop_state.install_interactive_surface_for_test(surface("another"));
+        assert!(
+            !answer_open_question(&mut chat, &mut loop_state, "hello"),
+            "another question was read"
+        );
+        loop_state.interactive_surface_queue.remove(&id);
+        loop_state.install_interactive_surface_for_test(surface(&id));
         assert!(!answer_open_question(&mut chat, &mut loop_state, "   "));
         assert!(answer_open_question(
             &mut chat,
             &mut loop_state,
             "what model are you?"
         ));
-        assert!(loop_state.next_surface_open_request().is_none());
+        assert!(loop_state.interactive_surface.is_none());
         let effects = drained(&mut chat);
         assert!(matches!(
             &effects[..],
