@@ -3926,8 +3926,16 @@ fn metrics_plugin_fixture(root: &std::path::Path) {
 /// root `plugins`. Every test shares the one installed library instead of loading
 /// a fresh copy.
 fn link_fixture_plugin(plugins: &std::path::Path, fixture: &str, plugin_id: &str) {
-    let variable = format!("BCODE_{fixture}_BACKEND_PLUGIN_ROOT");
-    let root = fixture_plugin_root(&variable);
+    link_installed_plugin(
+        plugins,
+        &format!("BCODE_{fixture}_BACKEND_PLUGIN_ROOT"),
+        plugin_id,
+    );
+}
+
+/// Link the plugin directory of the packaged fixture `variable` selects into `plugins`.
+fn link_installed_plugin(plugins: &std::path::Path, variable: &str, plugin_id: &str) {
+    let root = fixture_plugin_root(variable);
     let installed = root.join(plugin_id);
     assert!(
         installed.is_absolute() && installed.is_dir(),
@@ -4092,8 +4100,9 @@ fn plugin_service_help_discloses_failure_and_retry_semantics() {
     }
 }
 
-#[test]
-fn plugin_check_reports_backends_despite_two_frontends_of_one_plugin() {
+/// `plugin check` names `test.discovery`, which `break_plugin` installs so that it cannot be
+/// read, once, and still checks the backend and the frontend of the good plugins beside it.
+fn assert_check_goes_on_beside(break_plugin: impl Fn(&std::path::Path), reason: &str) {
     for json in [false, true] {
         let mut args = vec!["plugin", "check", "--root", "test-plugins"];
         if json {
@@ -4101,27 +4110,108 @@ fn plugin_check_reports_backends_despite_two_frontends_of_one_plugin() {
         }
         let output = run_cli_with_fixture(&args, false, Stdio::piped(), |root| {
             metrics_plugin_fixture(root);
-            // Discovery refuses two frontends of one plugin.
-            for digit in ['0', '1'] {
-                install_discovery_artifact(root, DISCOVERY_FIXTURE_DECLARATION, "frontend", digit);
-            }
+            std::fs::write(
+                root.join("bcode.toml"),
+                "[plugins]\nenabled = [\"bcode.metrics\", \"example.hello\"]\n",
+            )
+            .unwrap();
+            link_installed_plugin(
+                &root.join("test-plugins"),
+                "BCODE_HELLO_FRONTEND_PLUGIN_ROOT",
+                "example.hello",
+            );
+            break_plugin(root);
         });
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
-        assert!(stdout.contains("bcode.metrics"), "{stdout}{stderr}");
         assert!(
             stderr.contains("the plugin check found 1 problem"),
-            "{stderr}"
+            "{stdout}{stderr}"
         );
+        assert!(stdout.contains(reason), "{stdout}");
         if json {
             let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(rows[0]["status"], "ok");
-            assert_eq!(rows[1]["status"], "frontend_failed");
+            let results: Vec<_> = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| (row["plugin_id"].as_str(), row["status"].as_str()))
+                .collect();
+            assert_eq!(
+                results,
+                [
+                    (Some("test.discovery"), Some("failed")),
+                    (Some("bcode.metrics"), Some("ok")),
+                    (Some("example.hello"), Some("ok")),
+                ]
+            );
+            assert_eq!(rows[2]["component"], "frontend");
         } else {
-            assert!(stdout.contains("\tFRONTEND FAILED\t"), "{stdout}");
+            let lines: Vec<_> = stdout.lines().collect();
+            assert_eq!(lines.len(), 3, "{stdout}");
+            assert!(lines[0].starts_with("test.discovery\tFAILED\t"), "{stdout}");
+            assert_eq!(lines[1], "bcode.metrics\tOK");
+            assert_eq!(lines[2], "example.hello\tFRONTEND OK");
         }
     }
+}
+
+#[test]
+fn plugin_check_goes_on_beside_a_damaged_declaration() {
+    assert_check_goes_on_beside(
+        |root| {
+            install_discovery_artifact(root, DISCOVERY_FIXTURE_DECLARATION, "backend", '0');
+            let declaration = root
+                .join(discovery_artifact_dir(DISCOVERY_FIXTURE_DECLARATION))
+                .join("plugin.toml");
+            std::fs::write(declaration, "damaged").unwrap();
+        },
+        "declaration does not match its receipt digest",
+    );
+}
+
+#[test]
+fn plugin_check_goes_on_beside_two_builds_of_one_component() {
+    for component in ["backend", "frontend"] {
+        assert_check_goes_on_beside(
+            |root| {
+                for digit in ['0', '1'] {
+                    install_discovery_artifact(
+                        root,
+                        DISCOVERY_FIXTURE_DECLARATION,
+                        component,
+                        digit,
+                    );
+                }
+            },
+            "test.discovery",
+        );
+    }
+}
+
+#[test]
+fn plugin_check_goes_on_beside_different_builds_in_two_roots() {
+    let args = [
+        "plugin",
+        "check",
+        "--root",
+        "test-plugins",
+        "--root",
+        "other/test-plugins",
+    ];
+    let output = run_cli_with_fixture(&args, false, Stdio::piped(), |root| {
+        metrics_plugin_fixture(root);
+        install_discovery_artifact(root, DISCOVERY_FIXTURE_DECLARATION, "backend", '0');
+        let other = root.join("other");
+        install_discovery_artifact(&other, DISCOVERY_FIXTURE_DECLARATION, "backend", '1');
+    });
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
+    assert!(lines[0].starts_with("test.discovery\tFAILED\t"), "{stdout}");
+    assert_eq!(lines[1], "bcode.metrics\tOK");
 }
 
 #[test]

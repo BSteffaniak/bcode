@@ -2200,45 +2200,101 @@ fn discover_components_in_roots(
     role: bmux_plugin_sdk::definition::ComponentRole,
 ) -> Result<Vec<RegisteredPlugin>, PluginLoadError> {
     let mut plugins = Vec::new();
-    // Each registered plugin's library and declaration digests and artifact directory.
-    let mut registered = BTreeMap::<String, (String, String, PathBuf)>::new();
+    let mut registered = BTreeMap::new();
     for root in roots {
         let installed = bmux_plugin::discover_installed_components(root, role)?;
         for artifact in installed.into_values() {
-            if let Some((library, declaration, first)) = registered.get(&artifact.plugin_id) {
-                if *library == artifact.library_sha256
-                    && *declaration == artifact.declaration_sha256
-                {
-                    continue;
-                }
-                return Err(PluginLoadError::ConflictingInstalledPlugin {
-                    plugin_id: artifact.plugin_id,
-                    first: first.clone(),
-                    second: artifact.directory,
-                });
-            }
-            registered.insert(
-                artifact.plugin_id.clone(),
-                (
-                    artifact.library_sha256.clone(),
-                    artifact.declaration_sha256.clone(),
-                    artifact.directory.clone(),
-                ),
-            );
-            let manifest = toml::from_str(&artifact.declaration).map_err(|source| {
-                PluginLoadError::InstalledDeclaration {
-                    path: artifact.declaration_path.clone(),
-                    source: Box::new(source),
-                }
-            })?;
-            plugins.push(RegisteredPlugin {
-                manifest_path: artifact.declaration_path,
-                manifest,
-                library_path: Some(artifact.library_path),
-            });
+            plugins.extend(register_installed(&mut registered, artifact)?);
         }
     }
     Ok(plugins)
+}
+
+/// Register one component's artifact, unless an earlier root already installed the same one.
+fn register_installed(
+    registered: &mut BTreeMap<String, bmux_plugin::InstalledArtifact>,
+    artifact: bmux_plugin::InstalledArtifact,
+) -> Result<Option<RegisteredPlugin>, PluginLoadError> {
+    if let Some(first) = registered.get(&artifact.plugin_id) {
+        if first.library_sha256 == artifact.library_sha256
+            && first.declaration_sha256 == artifact.declaration_sha256
+        {
+            return Ok(None);
+        }
+        return Err(PluginLoadError::ConflictingInstalledPlugin {
+            plugin_id: artifact.plugin_id,
+            first: first.directory.clone(),
+            second: artifact.directory,
+        });
+    }
+    let manifest = toml::from_str(&artifact.declaration).map_err(|source| {
+        PluginLoadError::InstalledDeclaration {
+            path: artifact.declaration_path.clone(),
+            source: Box::new(source),
+        }
+    })?;
+    let plugin = RegisteredPlugin {
+        manifest_path: artifact.declaration_path.clone(),
+        manifest,
+        library_path: Some(artifact.library_path.clone()),
+    };
+    registered.insert(artifact.plugin_id.clone(), artifact);
+    Ok(Some(plugin))
+}
+
+/// What is installed in the plugin roots, with a result for each plugin.
+#[derive(Debug, Default)]
+pub struct InstalledPlugins {
+    /// The backends of the plugins that can be read.
+    pub backends: Vec<RegisteredPlugin>,
+    /// The frontends of the plugins that can be read.
+    pub frontends: Vec<RegisteredPlugin>,
+    /// Roots that cannot be listed, without a plugin ID, and then each plugin that cannot be
+    /// read or is installed in different builds. Neither component of such a plugin is listed.
+    pub failures: Vec<(Option<String>, PluginLoadError)>,
+}
+
+/// List the plugins installed in each root for a diagnosis: what is wrong with one plugin or
+/// root hides no other. Loading goes through [`discover_plugins_in_roots`], which refuses
+/// the whole listing instead.
+#[must_use]
+pub fn diagnose_plugins_in_roots(roots: &[PathBuf]) -> InstalledPlugins {
+    use bmux_plugin_sdk::definition::ComponentRole;
+    let mut found = InstalledPlugins::default();
+    let mut backends = BTreeMap::new();
+    let mut frontends = BTreeMap::new();
+    let mut failed = BTreeMap::<String, PluginLoadError>::new();
+    for root in roots {
+        let installed = match bmux_plugin::discover_installed_plugins(root) {
+            Ok(installed) => installed,
+            Err(error) => {
+                found.failures.push((None, error.into()));
+                continue;
+            }
+        };
+        for (plugin_id, plugin) in installed {
+            let result = plugin.map_err(PluginLoadError::from).and_then(|plugin| {
+                for artifact in plugin.active {
+                    let (registered, listed) = match artifact.component {
+                        ComponentRole::Backend => (&mut backends, &mut found.backends),
+                        ComponentRole::Frontend => (&mut frontends, &mut found.frontends),
+                    };
+                    listed.extend(register_installed(registered, artifact)?);
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                failed.entry(plugin_id).or_insert(error);
+            }
+        }
+    }
+    for listed in [&mut found.backends, &mut found.frontends] {
+        listed.retain(|plugin| !failed.contains_key(&plugin.manifest.id));
+    }
+    found
+        .failures
+        .extend(failed.into_iter().map(|(id, error)| (Some(id), error)));
+    found
 }
 
 /// Return manifest IDs for statically bundled plugin registrations.

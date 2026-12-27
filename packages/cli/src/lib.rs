@@ -12375,9 +12375,8 @@ fn write_plugin_services<'a, W: std::io::Write>(
 async fn check_plugins(roots: &[std::path::PathBuf], json: bool) -> Result<(), CliError> {
     let config = bcode_config::load_config()?;
     let selection = plugin_selection_for_config(&config);
-    let plugins = discover_plugins_for_cli(roots)?;
     // Backends come first, and each is printed at once: their callbacks may end the process.
-    let backends = check_selected_plugins(&selection, plugins, |backend| {
+    let report = |backend: &BackendCheck| {
         if !json {
             // Do not hold the stdout lock while executing plugin lifecycle callbacks.
             let mut output = std::io::stdout().lock();
@@ -12385,8 +12384,28 @@ async fn check_plugins(roots: &[std::path::PathBuf], json: bool) -> Result<(), C
             output.flush()?;
         }
         Ok(())
-    })?;
-    let frontends = check_installed_frontends(&selection, roots).await;
+    };
+    let installed = if roots.is_empty() {
+        bcode_plugin::diagnose_plugins_in_roots(&bcode_plugin::default_plugin_roots())
+    } else {
+        bcode_plugin::diagnose_plugins_in_roots(roots)
+    };
+    // Also of plugins that are not selected: a damaged one keeps Bcode from loading the others.
+    let mut backends = Vec::new();
+    for (plugin_id, error) in installed.failures {
+        let unreadable = BackendCheck {
+            plugin_id,
+            failure: Some(error.to_string()),
+        };
+        report(&unreadable)?;
+        backends.push(unreadable);
+    }
+    backends.extend(check_selected_plugins(
+        &selection,
+        installed.backends,
+        report,
+    )?);
+    let frontends = check_selected_frontends(&selection, installed.frontends).await;
     if json {
         let rows: Vec<_> = backends
             .iter()
@@ -12407,11 +12426,12 @@ async fn check_plugins(roots: &[std::path::PathBuf], json: bool) -> Result<(), C
     plugin_checks_result(&backends, &frontends)
 }
 
-/// What `plugin check` found out about one plugin's backend.
+/// What `plugin check` found out about one plugin's backend, or about a plugin that cannot be read.
 #[derive(Debug, PartialEq, Eq)]
 struct BackendCheck {
-    plugin_id: String,
-    /// Why it does not load, activate or stop.
+    /// `None` for a plugin root that cannot be listed.
+    plugin_id: Option<String>,
+    /// Why it cannot be read or does not load, activate or stop.
     failure: Option<String>,
 }
 
@@ -12430,10 +12450,14 @@ impl BackendCheck {
     }
 
     fn line(&self) -> String {
-        self.failure.as_ref().map_or_else(
-            || format!("{}\tOK", self.plugin_id),
-            |message| format!("{}\tFAILED\t{message}", self.plugin_id),
-        )
+        match (&self.plugin_id, &self.failure) {
+            (Some(plugin_id), None) => format!("{plugin_id}\tOK"),
+            (Some(plugin_id), Some(message)) => format!("{plugin_id}\tFAILED\t{message}"),
+            (None, message) => format!(
+                "<plugins>\tFAILED\t{}",
+                message.as_deref().unwrap_or_default()
+            ),
+        }
     }
 }
 
@@ -12444,8 +12468,6 @@ enum FrontendCheck {
     Fits(String),
     /// A host would leave the plugin's frontend out.
     LeftOut(bcode_plugin_sdk::definition::LeftOutFrontend),
-    /// The installed frontends could not be listed, so none was checked.
-    Undiscovered(String),
 }
 
 impl FrontendCheck {
@@ -12480,12 +12502,6 @@ impl FrontendCheck {
                 }
                 row
             }
-            Self::Undiscovered(message) => serde_json::json!({
-                "plugin_id": null,
-                "component": "frontend",
-                "status": "frontend_failed",
-                "message": message,
-            }),
         }
     }
 
@@ -12501,9 +12517,6 @@ impl FrontendCheck {
                     "FRONTEND LEFT OUT"
                 };
                 format!("{}\t{status}\t{left_out}", left_out.plugin_id)
-            }
-            Self::Undiscovered(message) => {
-                format!("<frontends>\tFRONTEND FAILED\tnone was checked: {message}")
             }
         }
     }
@@ -12530,23 +12543,7 @@ fn plugin_checks_result(
     }
 }
 
-/// Check each selected frontend installed in `roots`, or in the default roots if there are none.
-/// A frontend that fails does not end the check of the others.
-async fn check_installed_frontends(
-    selection: &bcode_plugin::PluginSelection,
-    roots: &[std::path::PathBuf],
-) -> Vec<FrontendCheck> {
-    let discovered = if roots.is_empty() {
-        bcode_plugin::discover_frontends_in_roots(&bcode_plugin::default_plugin_roots())
-    } else {
-        bcode_plugin::discover_frontends_in_roots(roots)
-    };
-    match discovered {
-        Ok(discovered) => check_selected_frontends(selection, discovered).await,
-        Err(error) => vec![FrontendCheck::Undiscovered(error.to_string())],
-    }
-}
-
+/// Check each selected discovered frontend. One that fails does not end the check of the others.
 async fn check_selected_frontends(
     selection: &bcode_plugin::PluginSelection,
     discovered: Vec<bcode_plugin::RegisteredPlugin>,
@@ -12616,7 +12613,7 @@ fn check_selected_plugins(
     for plugin in &plugins {
         let config = configs.remove(&plugin.manifest.id).unwrap_or_default();
         let check = BackendCheck {
-            plugin_id: plugin.manifest.id.clone(),
+            plugin_id: Some(plugin.manifest.id.clone()),
             failure: check_plugin(plugin, config)
                 .err()
                 .map(|error| error.to_string()),
@@ -12631,7 +12628,14 @@ fn check_plugin(
     plugin: &bcode_plugin::RegisteredPlugin,
     config: bcode_plugin::ResolvedPluginConfig,
 ) -> Result<(), bcode_plugin::PluginLoadError> {
-    let loaded = bcode_plugin::load_registered_plugin_with_config(plugin, config)?;
+    check_lifecycle(&bcode_plugin::load_registered_plugin_with_config(
+        plugin, config,
+    )?)
+}
+
+fn check_lifecycle(
+    loaded: &bcode_plugin::LoadedPlugin,
+) -> Result<(), bcode_plugin::PluginLoadError> {
     let activated = loaded.activate();
     // Also after a failed activation, which may have started something.
     let stopped = loaded.deactivate();

@@ -91,7 +91,7 @@ fn plugin_check_activates_each_selected_discovered_plugin() {
     assert_eq!(
         checks,
         [BackendCheck {
-            plugin_id: "example.hello".to_owned(),
+            plugin_id: Some("example.hello".to_owned()),
             failure: None,
         }]
     );
@@ -133,6 +133,80 @@ fn plugin_check_goes_on_after_a_backend_that_does_not_load() {
     ));
 }
 
+/// A plugin whose activation or stop hook fails.
+#[derive(Default)]
+struct FailingHooks<const ACTIVATE: bool, const STOP: bool>;
+
+const LIFECYCLE_MANIFEST: &str = r#"
+id = "fixture.lifecycle"
+name = "Lifecycle"
+version = "0.0.1"
+[runtime]
+type = "native"
+abi_version = 5
+library = "unused.dylib"
+"#;
+
+fn hook(fails: bool, name: &str) -> bmux_plugin_sdk::author::Result<()> {
+    if fails {
+        Err(bmux_plugin_sdk::author::Error::failed(format!(
+            "{name} hook fails"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+impl<const ACTIVATE: bool, const STOP: bool> bmux_plugin_sdk::author::Plugin
+    for FailingHooks<ACTIVATE, STOP>
+{
+    fn declare(_: &mut bmux_plugin_sdk::author::Declarations<Self>) {}
+
+    fn activate(
+        &self,
+        _: &mut bmux_plugin_sdk::author::Activation,
+    ) -> impl Future<Output = bmux_plugin_sdk::author::Result<()>> + Send {
+        std::future::ready(hook(ACTIVATE, "activate"))
+    }
+
+    fn deactivate(
+        &self,
+        _: &mut bmux_plugin_sdk::author::Deactivation,
+    ) -> impl Future<Output = bmux_plugin_sdk::author::Result<()>> + Send {
+        std::future::ready(hook(STOP, "deactivate"))
+    }
+}
+
+/// What the check of a plugin with these hooks says.
+fn check_hooks<const ACTIVATE: bool, const STOP: bool>() -> Result<(), String> {
+    let manifest: bcode_plugin::PluginManifest = toml::from_str(LIFECYCLE_MANIFEST).unwrap();
+    let config = bcode_plugin_config::bind_shared_plugin_activations(
+        &bcode_plugin::PluginSelection::all_enabled(),
+        [manifest.id.clone()],
+        BTreeMap::new(),
+    )
+    .remove(&manifest.id)
+    .unwrap();
+    let definition = bcode_plugin_sdk::definition::declared_plugin_definition::<
+        FailingHooks<ACTIVATE, STOP>,
+    >(LIFECYCLE_MANIFEST, &[], &[])
+    .unwrap();
+    let loaded =
+        bcode_plugin::load_plugin_definition_with_config(manifest, definition, config).unwrap();
+    check_lifecycle(&loaded).map_err(|error| error.to_string())
+}
+
+#[test]
+fn plugin_check_reports_a_failed_activation_and_a_failed_stop() {
+    assert_eq!(check_hooks::<false, false>(), Ok(()));
+    let activation = check_hooks::<true, false>().unwrap_err();
+    assert!(activation.contains("author_activation"), "{activation}");
+    let stop = check_hooks::<false, true>().unwrap_err();
+    assert!(stop.contains("author_deactivation"), "{stop}");
+    // The first failure is the one to repair.
+    assert_eq!(check_hooks::<true, true>().unwrap_err(), activation);
+}
+
 /// The packaged hello frontend's installed plugin root.
 fn hello_frontend_root() -> PathBuf {
     PathBuf::from(std::env::var_os("BCODE_HELLO_FRONTEND_PLUGIN_ROOT").expect(
@@ -146,7 +220,8 @@ async fn plugin_check_lists_an_installed_frontend_that_fits() {
     // Backend discovery, which decides what the daemon loads, does not see it.
     assert_eq!(discovered_hello(&root), []);
     let selection = plugin_selection_for_config(&hello_config());
-    let checks = check_installed_frontends(&selection, &[root]).await;
+    let installed = bcode_plugin::diagnose_plugins_in_roots(&[root]);
+    let checks = check_selected_frontends(&selection, installed.frontends).await;
     assert_eq!(checks, [FrontendCheck::Fits("example.hello".to_owned())]);
     assert_eq!(checks[0].line(), "example.hello\tFRONTEND OK");
     assert_eq!(
