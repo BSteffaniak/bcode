@@ -26,9 +26,9 @@ pub enum Error {
     /// Unknown, damaged, conflicting or unsafe durable state.
     #[error("generation checkpoint requires attention: {0}")]
     Invalid(&'static str),
-    /// What the saved work depends on is not what it was.
+    /// What the saved work depends on is not what it was. Holds a phrase like "its model".
     #[error(
-        "generation cannot be resumed: its {0} changed since it was saved; restore that to resume it, or start a new generation"
+        "generation cannot be resumed: {0} changed since it was saved; restore that to resume it, or start a new generation"
     )]
     Changed(String),
     /// The model identity is not the saved one, and nothing tells what differs.
@@ -140,12 +140,21 @@ pub fn changed_selection(saved: &str, current: &str) -> Option<Vec<String>> {
             .collect()
     })
 }
+/// What to name when only a resume with other options explains that the identities differ.
+const RESUMED_WITH: &str = "the model options that it was last resumed with";
 /// Name what differs between the settings saved in `root` and those of `model`, given that their
-/// identities differ. Empty if there are none, or they cannot be read.
-fn changed_model(root: &Path, model: &dyn ModelExecutor) -> Vec<String> {
+/// identities differ in `names`. Returns `names` if the settings do not tell more.
+fn changed_model(
+    root: &Path,
+    model: Option<&dyn ModelExecutor>,
+    names: Vec<String>,
+) -> Vec<String> {
+    let Some(model) = model else {
+        return names;
+    };
     let saved = record::<ResumeModelConfiguration>(root, "model.json");
     let (Ok(Some(saved)), Some(current)) = (saved, model.resume_configuration()) else {
-        return Vec::new();
+        return names;
     };
     let mut changed = Vec::from_iter(model.changed_configuration(&saved));
     let (before, now) = (&saved.options, &current.options);
@@ -158,15 +167,29 @@ fn changed_model(root: &Path, model: &dyn ModelExecutor) -> Vec<String> {
     if before.config_path != now.config_path {
         changed.push("choice of model configuration file".to_owned());
     }
-    // The identity covers the whole file, but the saved settings only what the model depends on.
-    // They are also replaced when a resume overrides them, and the identity is not.
-    if changed.is_empty() && before == now && !now.config_path.as_os_str().is_empty() {
-        changed.push(
-            "model configuration file, or the model options that it was last resumed with,"
-                .to_owned(),
-        );
+    if !changed.is_empty() {
+        return changed;
     }
-    changed
+    // The identity covers the whole file and how its path was written, but the saved settings only
+    // what the model depends on. They are also replaced when a resume overrides them, and the
+    // identity is not.
+    if names.is_empty() && before == now {
+        changed.push(if now.config_path.as_os_str().is_empty() {
+            RESUMED_WITH.to_owned()
+        } else {
+            format!("model configuration file, or how its path was written, or {RESUMED_WITH},")
+        });
+        return changed;
+    }
+    names
+}
+fn refusal(changed: &[String]) -> Error {
+    let changed = changed.join(" and ");
+    Error::Changed(if changed == RESUMED_WITH {
+        changed
+    } else {
+        format!("its {changed}")
+    })
 }
 /// Name the generation that refines `document` into `revision`.
 #[must_use]
@@ -352,8 +375,7 @@ impl Journal {
                 &identity_with_parts(current, &parts),
             );
             if let Some(names) = names {
-                let settings = model.map_or_else(Vec::new, |model| changed_model(&root, model));
-                let names = if settings.is_empty() { names } else { settings };
+                let names = changed_model(&root, model, names);
                 if names.is_empty() && changed.is_empty() {
                     return Err(Error::Unrecorded);
                 }
@@ -363,7 +385,7 @@ impl Journal {
                 changed.extend(names);
             }
             if !changed.is_empty() {
-                return Err(Error::Changed(changed.join(" and ")));
+                return Err(refusal(&changed));
             }
             status
         } else {
@@ -478,7 +500,9 @@ impl Journal {
     pub(crate) fn check_model_configuration(&self, executor: &dyn ModelExecutor) -> Result<()> {
         self.read("model.json")?
             .and_then(|saved| executor.changed_configuration(&saved))
-            .map_or(Ok(()), |changed| Err(Error::Changed(changed)))
+            .map_or(Ok(()), |changed| {
+                Err(Error::Changed(format!("its {changed}")))
+            })
     }
     /// The most recently opened generation, if it is an unfinished refinement of `document`.
     #[must_use]
@@ -1057,7 +1081,10 @@ mod tests {
         let edited = Settings(original, "edited file");
         let message = refusal(&request(), &edited, "policy");
         assert!(
-            message.contains("its model configuration file"),
+            message.contains(
+                "resumed: its model configuration file, or how its path was written, or the model \
+                 options that it was last resumed with, changed"
+            ),
             "{message}"
         );
         let mut other = request();
@@ -1083,6 +1110,65 @@ mod tests {
         let message = refusal(&request(), &edited, "policy");
         assert!(message.contains("not recorded"), "{message}");
         open(&request(), &saved, "policy").unwrap();
+    }
+    #[test]
+    fn a_refusal_names_the_options_of_the_last_resume() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = |seconds| {
+            let options = crate::model_configuration::ModelConfiguration {
+                config_path: std::path::PathBuf::new(),
+                profile: None,
+                context: None,
+                model: Some("one".into()),
+                provider: None,
+                endpoint: None,
+                auth_profile: None,
+                max_output_tokens: 1000,
+                timeout: std::time::Duration::from_secs(seconds),
+            };
+            Settings(options, "discovered")
+        };
+        let create = |request: &GenerateRequest, model: &Settings| {
+            Journal::open_kind(
+                directory.path(),
+                request,
+                model.recovery_identity(),
+                "policy".into(),
+                false,
+                Kind::Create,
+                Some(model),
+            )
+        };
+        // Created with one timeout, and resumed with another, which replaces the saved settings but
+        // not their identity.
+        let journal = create(&request(), &settings(120)).unwrap();
+        let created = settings(120).resume_configuration().unwrap();
+        let resumed = ResumeModelConfiguration {
+            options: settings(300).0,
+            ..created.clone()
+        };
+        for saved in [created, resumed] {
+            journal.save_model_configuration(Some(saved)).unwrap();
+        }
+        drop(journal);
+
+        let refusal =
+            |request: &GenerateRequest| create(request, &settings(300)).err().unwrap().to_string();
+        let message = refusal(&request());
+        assert!(
+            message.contains("resumed: the model options that it was last resumed with changed"),
+            "{message}"
+        );
+        let mut other = request();
+        other.source_title = "Other".into();
+        let message = refusal(&other);
+        assert!(
+            message.contains(
+                "resumed: its request and the model options that it was last resumed with changed"
+            ),
+            "{message}"
+        );
+        create(&request(), &settings(120)).unwrap();
     }
     #[test]
     fn ownership_versions_damage_and_changed_selection_fail_closed() {
