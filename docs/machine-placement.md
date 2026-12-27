@@ -124,9 +124,67 @@ the only one that is ready.
 
 ### The same choice everywhere
 
-The commands, the control panel, `/machines` and the tool for sessions' agents call the same
+The commands, the [control panel](#in-the-control-panel), `/machines` and the tool for sessions' agents call the same
 function. The request to allow an agent's tool shows the line before anything is made. An agent that names a place
 does not pass a limit; see [Judgment](#4-judgment).
+
+### In the control panel
+
+One form asks for the prompt and shows where it will run. It is the create form of #108
+(`packages/machines-ui/src/app/forms.rs`), with its fields in another order.
+
+```text
+╭ Start work ──────────────────────────────────────────────────────────────╮
+│ What is to be done?                                                      │
+│ ┌──────────────────────────────────────────────────────────────────────┐ │
+│ │ The tabs jump when a file is closed. Fix it.                         │ │
+│ └──────────────────────────────────────────────────────────────────────┘ │
+│ Where                                        2 HOURS     FREE            │
+│ › Automatic                                                              │
+│     plan (boat, default)                     0.07 USD    57.5 h of plan  │
+│     the free runners are full                                            │
+│   Your targets                                                           │
+│     runners                                  free        none, 5 for CI  │
+│     sprites                                  ≈0.33 USD   4.75 USD left   │
+│   Providers                                                              │
+│     boat.dev · large, 8 processors, 16 GB    0.14 USD    57.5 h of plan  │
+│   Running machines                                                       │
+│     web-2 · boat.dev, idle                   0.04 USD/h  3 h left        │
+│                                                                          │
+│ More: name, profile, hours, disk, harness, model                         │
+│  Start   Leave                                                           │
+╰──────────────────────────────────────────────────────────────────────────╯
+⏎ start · tab where · shift+⏎ new line · esc leave
+```
+
+* **The prompt has the keyboard first**, so that writing and Enter is all it takes. Enter starts from every field.
+* **"Automatic" is chosen beforehand** and shows what `place` says now: the choice, the reason and the cost. It is
+  asked for in the background and again when a field changes, and never holds up typing or Enter. The judge is not
+  asked for it; where it will be, the line says that an agent decides at the start. When all is full, it tells the
+  place in the queue.
+* **Then come** your targets and groups, every provider with its sizes, and running machines, idle ones first. Each row
+  has the price for the hours in the form and what is free. What is not known says so.
+* **A row against a rule** can be chosen and shows the warning. One that cannot work, such as a provider that is not
+  signed in, shows why and cannot be chosen.
+* **More** is folded. It has the other fields of today's form, each as configured. An empty name gets one, such as
+  `web-3`.
+* **A narrow terminal** puts price and room under the name instead of cutting them off.
+
+`c` opens it on "Automatic". `t` opens the same form on the selected machine and replaces the task form for one machine.
+With several marked ones, `t` stays as it is.
+
+**What was shown is what you agree to.** The choice is made again at the start, because others start work too. When it
+would cost more than the form showed, also because the judge took a larger size, nothing is made: the form shows the
+new choice and waits for another Enter.
+
+**Enter leads into the session.** The form closes, the new machine is selected, and its details show how far it is.
+The session opens there when the agent has the task. If you went elsewhere meanwhile, nothing takes the screen from you:
+a message says that it is ready, and `o` opens it. Without a prompt, Enter leads to Bcode on the machine, as `open`
+does. Inside Bcode without tmux, the panel shows the conversation in its details, as it does for every session.
+
+The form asks its host for the rows. They are plain data without terminal types, so that a web view can show the same.
+What the present code lacks is a field for one of a list with columns (its choices lie side by side), and a result of
+`Create` and `Task` that names the session instead of only a message.
 
 ## Configuration
 
@@ -808,7 +866,12 @@ sleep in the rest. Here Sprites cost 8 × (1.6 × 0.0385 + 4 × 0.021875 + 20 ×
    size.
 5. The queue, which is the default from then on.
 6. The judge, with the sizes that it may take, and the tool for sessions' agents.
-7. The control panel.
+7. The control panel: "Automatic", targets, prices and what is free in the form; limits, use and the queue.
+
+**The form without "Automatic" can come before all of this**, as soon as #108 is on master. The prompt first, providers
+with sizes, running machines, "More" and the way into the session need no step above. Until step 7, the configured
+provider is chosen beforehand, or none when there are several. Rows show what providers tell today, which is a
+description of each size and what is left of a plan, but no price. The project is not cloned before step 3.
 
 **Left out at first**, as nothing depends on it: repeating an old decision on demand, moving an entry before another
 one, and turns between projects in the queue.
