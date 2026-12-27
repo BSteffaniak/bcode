@@ -558,6 +558,23 @@ fn a_start_that_never_reached_the_broker_leaves_no_reservation() {
 }
 
 #[test]
+fn a_start_whose_connection_the_broker_dropped_stays_uncertain() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+    let address = listener.local_addr().expect("address");
+    std::thread::spawn(move || listener.incoming().for_each(drop));
+    let broker = Broker {
+        url: Url::parse(&format!("http://{address}/")).expect("test URL"),
+        token: "synthetic-lease".to_owned(),
+        expires_at: now() + 300,
+    };
+    let plugin = AuthBrokerProviderPlugin::default();
+    let (response, _) = serve(&plugin, &initial(), broker, None);
+    assert!(matches!(response, Err("broker_transport_failed")));
+    // The broker may have read the request, so the plugin refuses to go.
+    assert!(futures::executor::block_on(plugin.shutdown()).is_err());
+}
+
+#[test]
 fn malformed_poll_surfaces_unverified_cleanup_and_retains_the_turn_for_deactivation() {
     let mock = Mock::new(vec![
         step(
