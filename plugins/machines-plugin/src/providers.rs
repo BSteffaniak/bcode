@@ -2,7 +2,7 @@
 use crate::{
     channel::Channels,
     cli::{printable, printable_lines, status},
-    placement::starts::{Attempt, Starts},
+    placement::starts::{Attempt, Clock, Starts},
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
@@ -394,7 +394,7 @@ impl Provider<'_> {
 
     pub async fn machines(&self) -> Result<MachineList, String> {
         let now = crate::cli::now();
-        let known = Starts::here().listed(&self.info.provider_id, now);
+        let known = Starts::here().listed(&self.info.provider_id, Clock::now());
         let mut list = self.call::<api::ListMachinesEndpoint>(&()).await?;
         // One that is missing in a whole list was deleted elsewhere, or is of another account.
         let is_whole = list.problems.is_empty();

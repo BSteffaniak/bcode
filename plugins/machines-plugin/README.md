@@ -576,10 +576,11 @@ need = { processors = 4, memory_gb = 8 }
   then its name is taken, and the next start names it. Where nobody can tell, the name is free again after ten minutes,
   when the provider lists no such machine, and `bcode machine queue release NAME` gives up what is reserved.
 * **A machine that is deleted elsewhere** no longer counts once its provider lists all its machines without it, and
-  counts again when it is listed again. Where a provider cannot list all, `queue release NAME` stops counting it.
+  counts again when it is listed again. Where a provider cannot list all, `queue release NAME` stops counting it
+  in the same way.
 * **Machines of another account** of a provider do not count while you are signed in to this one.
-* **The control panel** leaves the place to these settings, so that their rules hold, unless you choose another
-  provider there or they lead to several.
+* **The control panel** keeps to these rules at every provider that the settings lead to. Another one that you choose
+  there counts as typed.
 
 ## Tasks
 

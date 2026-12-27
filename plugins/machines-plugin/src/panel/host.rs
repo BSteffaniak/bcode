@@ -443,8 +443,8 @@ fn configured(settings: &Settings, repository: Option<&str>, makers: &[Maker]) -
             .flat_map(|name| settings.placement.targets_of(name))
             .collect();
         for maker in makers {
-            // Whoever names a provider passes over limits, so that is done only where the settings
-            // may lead to another one. Without any, the only one is taken.
+            // It is named only where the settings may lead to another one. Without any, the only
+            // one is taken.
             let named = if leads_to.is_empty() {
                 !(only && maker.ready)
             } else {
@@ -455,15 +455,16 @@ fn configured(settings: &Settings, repository: Option<&str>, makers: &[Maker]) -
             let Ok(placed) = settings.placed(profile, &maker.id, false, is_elsewhere) else {
                 continue;
             };
-            let size = match &targets[..] {
-                // Among several, what the work needs decides.
-                [(_, target)] if !named => match target.size.list() {
+            let mut there = targets.iter().filter(|(_, one)| one.provider == maker.id);
+            let size = match (there.next(), there.next()) {
+                (None, _) => placed.size,
+                (Some((_, target)), None) => match target.size.list() {
                     [] => placed.size,
                     [only] => Some(only.clone()),
+                    // Among several, what the work needs decides.
                     _ => None,
                 },
-                [_, _, ..] if !named => None,
-                _ => placed.size,
+                (Some(_), Some(_)) => None,
             };
             configured.push(Configured {
                 profile: profile.map(str::to_owned),
@@ -788,13 +789,15 @@ mod tests {
         let small = Some("small".to_owned());
         assert_eq!(told(""), (None, [true, true], None));
         let near = told("target = \"near\"");
-        assert_eq!(near, (one.clone(), [false, true], small));
+        assert_eq!(near, (one.clone(), [false, true], small.clone()));
         // The work decides which of the sizes it is.
         for name in ["wide", "same"] {
             let several = told(&format!("target = \"{name}\""));
             assert_eq!(several, (one.clone(), [false, true], None));
         }
-        assert_eq!(told("target = \"both\"").1, [true, true]);
+        // The provider is named, and what is configured there goes on to hold.
+        let several = told("target = \"both\"");
+        assert_eq!(several, (None, [true, true], small));
         let provider = told("provider = \"one\"");
         assert_eq!(provider, (one, [false, true], None));
         // The project that the form is opened in counts, and others do not.

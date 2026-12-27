@@ -20,7 +20,7 @@ use crate::{
         decide::{Candidate, Decision, Kind, Question, Target},
         show,
         size::Need,
-        starts::{Failure, Held, Start, Starts},
+        starts::{Failure, Held, Ledger, Start, Starts},
     },
     providers::{self, Provider, Providers},
     record::{self, Named, Record},
@@ -447,6 +447,9 @@ pub(crate) struct Fresh {
     /// Provider to create it with.
     #[arg(long)]
     pub provider: Option<String>,
+    /// The same for the control panel: what the settings say of places at this provider holds.
+    #[arg(long, value_name = "PROVIDER", hide = true, conflicts_with_all = ["on", "target", "provider"])]
+    pub at_provider: Option<String>,
     /// The provider's name for a size, as `providers` shows them.
     #[arg(long)]
     pub size: Option<String>,
@@ -618,7 +621,7 @@ pub fn registration() -> StaticCliRegistration {
     StaticCliRegistration {
         requires_daemon: |matches| !match matches.subcommand() {
             Some(("claude-token" | "github-login", options)) => options.get_flag("forget"),
-            command => matches!(command, Some(("watch" | "queue", _))),
+            command => matches!(command, Some(("watch", _))),
         },
         command: Cli::command,
         invoke,
@@ -702,7 +705,9 @@ async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> 
     let providers = providers::enabled(&client).await?;
     providers.mean_only(machine);
     if let Operation::Queue(Queue::Release { name }) = &command {
-        return stop_counting(&providers, name).await.map(|()| 0);
+        let told = stop_counting(&providers, name).await?;
+        println!("{}", printable_lines(&told));
+        return Ok(0);
     }
     if matches!(command, Operation::Settle) {
         Starts::here().settle(&providers, true).await;
@@ -1782,10 +1787,8 @@ async fn make_to_prepare(
         .ask(providers, &[Ability::Create], origin.as_deref())
         .await;
     let (mut decision, mut held) = loop {
-        let (decision, held) = search.reserve(|ledger| {
-            ledger.is_unused(name, search.question.now)?;
-            Ok(name.to_owned())
-        })?;
+        let (decision, held) =
+            search.reserve(|ledger| given_name(ledger, name, search.question.now))?;
         if let Some(held) = held {
             break (decision, held);
         }
@@ -1816,6 +1819,15 @@ async fn make_to_prepare(
     let made: Result<Machine, Failure> = made.await;
     held.finish()?;
     made.map_err(|failure| failure.about(name))
+}
+
+/// The name that the user gave, unless something else is made of it.
+fn given_name(ledger: &Ledger, name: &str, now: u64) -> Result<String, String> {
+    ledger.is_unused(name, now)?;
+    if let Some(told) = ledger.may_turn_up(name, now) {
+        eprintln!("{told}");
+    }
+    Ok(name.to_owned())
 }
 
 /// Limits count a machine until the end that its service tells, which has the last word.
@@ -2030,8 +2042,9 @@ async fn seek<'s>(
     let config = &settings.placement;
     let profile = settings.profile(fresh.profile.as_deref())?;
     let profile = profile.as_deref();
+    let named = fresh.provider.as_ref().or(fresh.at_provider.as_ref());
     let (snapshot, provider) =
-        from_snapshot(providers, fresh.snapshot.clone(), fresh.provider.clone()).await?;
+        from_snapshot(providers, fresh.snapshot.clone(), named.cloned()).await?;
     let repository = origin.and_then(placement::repository);
     let usual_place = settings.usual_place(profile, repository.as_deref());
     let leads_to = settings.providers_of(&usual_place);
@@ -2039,10 +2052,9 @@ async fn seek<'s>(
     let wish = Wish {
         on: fresh.on.clone(),
         target: fresh.target.clone(),
-        // A snapshot is only at its own provider, which it names when nothing else does. What is
-        // configured there goes on to hold.
-        provider: if fresh.on.is_none() && fresh.target.is_none() && snapshot.is_some() && !is_there
-        {
+        // The panel names one, and a snapshot is only at its own. What is configured there goes on
+        // to hold.
+        provider: if fresh.on.is_none() && fresh.target.is_none() && !is_there {
             provider.clone()
         } else {
             fresh.provider.clone()
@@ -2051,6 +2063,9 @@ async fn seek<'s>(
     let mut places = placement::places(providers, config, &wish, usual_place).await?;
     if let (Some(name), Some(owner)) = (&snapshot, &provider) {
         (places.keep_only(owner)).map_err(|error| format!("the snapshot {name}: {error}"))?;
+    }
+    if let Some(at) = &fresh.at_provider {
+        places.keep_only(at)?;
     }
     let usual = settings.unplaced(profile)?;
     // A copy may be slow. One is still made where the packs are of another provider's machines.
@@ -2161,8 +2176,9 @@ fn release(name: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Have limits no longer count a machine that was made, unless its provider still lists it.
-async fn stop_counting(providers: &Providers<'_>, name: &str) -> Result<(), String> {
+/// Have limits no longer count a machine that was made, unless its provider still lists it. Returns
+/// what to tell.
+async fn stop_counting(providers: &Providers<'_>, name: &str) -> Result<String, String> {
     let starts = Starts::here();
     let made = starts.made(name, now());
     let on: BTreeSet<_> = (made.iter())
@@ -2181,9 +2197,13 @@ async fn stop_counting(providers: &Providers<'_>, name: &str) -> Result<(), Stri
         ));
     };
     // One that cannot tell is why there is this command.
-    let list = async { providers.named(id).await.ok()?.machines().await.ok() };
+    let list = async { providers.named(id).await?.machines().await };
     let list = tokio::time::timeout(providers::LIST_LIMIT, list).await;
-    let machines = list.ok().flatten().map_or_default(|list| list.machines);
+    let list = list.unwrap_or_else(|_| Err("it did not answer in time".to_owned()));
+    let (machines, problem) = match list {
+        Ok(list) => (list.machines, list.problems.into_iter().next()),
+        Err(error) => (Vec::new(), Some(error)),
+    };
     let is_there = |start: &&Start| {
         let mut ids = machines.iter().map(|machine| &*machine.id);
         ids.any(|id| start.machine.as_deref() == Some(id))
@@ -2198,8 +2218,14 @@ async fn stop_counting(providers: &Providers<'_>, name: &str) -> Result<(), Stri
     for start in gone {
         starts.give_up(start, now())?;
     }
-    println!("{called} on {id}: limits no longer count it.");
-    Ok(())
+    let told = format!("{called} on {id}: limits no longer count it.");
+    Ok(match problem {
+        Some(problem) => format!(
+            "{told} {id} could not tell whether it is gone: {problem}\nIf it is still there, it \
+             costs money, and counts again once it is listed."
+        ),
+        None => told,
+    })
 }
 
 /// What the store has for the layers of a new machine. It only saves time, so machines are made
@@ -2389,7 +2415,7 @@ async fn make<'a, 'b>(
         plan.sought.search.question.now = now;
         let (mut decision, held) = plan.sought.search.reserve(|ledger| {
             if let Some(name) = &plan.arguments.name {
-                return ledger.is_unused(name, now).map(|()| name.clone());
+                return given_name(ledger, name, now);
             }
             let of_starts = |name: &str| {
                 let mut starts = ledger.starts.iter();

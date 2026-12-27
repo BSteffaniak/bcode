@@ -402,7 +402,8 @@ fn create(new: &NewMachine) -> (Vec<String>, String) {
     let mut words = vec!["create".to_owned()];
     let given = [
         ("profile", &new.profile),
-        ("provider", &new.provider),
+        // What the settings say of places there goes on to hold.
+        ("at-provider", &new.provider),
         ("size", &new.size),
         ("project", &new.place),
     ];
@@ -501,6 +502,7 @@ mod tests {
         let new = NewMachine {
             name: "web".to_owned(),
             hours: Some(1.5),
+            provider: Some("some".to_owned()),
             place: Some("there".to_owned()),
             task: Some(task),
             ..NewMachine::default()
@@ -508,7 +510,7 @@ mod tests {
         let (words, input) = create(&new);
         assert_eq!(
             words.join(" "),
-            "create --project=there --hours=1.5 --task-file=- --model=-large -- web"
+            "create --at-provider=some --project=there --hours=1.5 --task-file=- --model=-large -- web"
         );
         assert_eq!(input, "--discard");
         for words in [

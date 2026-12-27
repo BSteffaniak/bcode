@@ -5,10 +5,11 @@ use crate::{
     find::tests::{Attempts, Fake, Fakes, machine},
     placement::{
         limits::Commitment,
-        starts::{Start, State},
+        starts::{Clock, Start, State},
     },
 };
 use bcode_machine_models::{Pool, Price, Rate, Room, Size, SizeList};
+use serde_json::json;
 
 fn size(value: &str, processors: u32, hour: f64) -> Size {
     Size {
@@ -247,12 +248,21 @@ fn started(provider: &str, name: &str, state: State) {
             keeps_disk: true,
             ..Commitment::default()
         },
+        since: earlier(3600),
         state,
         machine: (state == State::Done).then(|| name.to_owned()),
         ..Start::new(name, at)
     };
     let reserved = Starts::here().reserve(|_| ((), Some(start)));
     drop(reserved.expect("reserved"));
+}
+
+fn earlier(seconds: u64) -> Clock {
+    let Clock { wall, steady } = Clock::now();
+    Clock {
+        wall: wall - seconds,
+        steady: steady - seconds,
+    }
 }
 
 /// Change the files of the starts of this name.
@@ -297,7 +307,7 @@ async fn a_name_is_given_once_wherever_the_machine_is() {
     assert_eq!(made.map(|made| made.len()), Ok(1));
     // Another command is at it, or nobody knows what became of it.
     started("free", "twice2", State::Asked);
-    change("twice2", |start| start["since"] = now().into());
+    change("twice2", |start| start["since"] = json!(Clock::now()));
     for words in [&["twice2"][..], &["twice2", "--on", "paid"]] {
         let error = create("", &fakes, words).await.expect_err("asked for");
         assert!(error.contains("queue release twice2"), "{error}");
@@ -478,13 +488,23 @@ async fn a_machine_that_is_there_is_not_released() {
     let error = stop("rel1").await.expect_err("there");
     assert!(error.contains("still there on one"), "{error}");
     assert!(counts("rel1"));
-    assert_eq!(stop("rel2").await, Ok(()));
+    let told = stop("rel2").await.expect("nobody can tell");
+    assert!(
+        told.contains("could not tell") && told.contains("no answer"),
+        "{told}"
+    );
     assert!(!counts("rel2"));
     assert!(stop("rel2").await.is_err());
     let error = stop("rel3").await.expect_err("several");
     assert!(error.ends_with("name one of one/rel3, two/rel3"), "{error}");
-    assert_eq!(stop("two/rel3").await, Ok(()));
+    assert!(stop("two/rel3").await.is_ok());
     assert!(stop("rel3").await.is_err(), "the other one is there");
+    // It was there after all.
+    let mut fake = seller(Vec::new());
+    fake.machines = vec![machine("rel2", "rel2")];
+    let again = Fakes::new([("two", fake)]);
+    all_machines(&again.providers()).await;
+    assert!(counts("rel2"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -507,6 +527,56 @@ async fn a_machine_that_cannot_be_deleted_is_told_of() {
         "nothing else is made"
     );
     assert_eq!(start_of("stuck1").state, State::Done, "it counts");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_panel_keeps_to_the_limits_of_a_group_at_the_provider_it_shows() {
+    let fakes = Fakes::new([
+        ("free", seller(vec![size("a", 4, 0.0)])),
+        ("paid", seller(vec![size("b", 4, 0.1), size("c", 4, 0.2)])),
+        ("other", seller(vec![size("d", 4, 0.1)])),
+    ]);
+    // Only the group has a limit.
+    let rules = RULES.replace("limits = [{ most = 1, unit = \"machines\" }]", "");
+    let rules = rules.replace(
+        "of = [\"runners\", \"plan\"]",
+        "of = [\"runners\", \"plan\"]\nlimits = [{ most = 1, unit = \"machines\" }]",
+    );
+    // As the form names it: the second of the group, and not the first that has room.
+    let made = create(&rules, &fakes, &["panel1", "--at-provider", "paid"]).await;
+    assert_eq!(made, Ok(vec!["create panel1 Some(\"b\")".to_owned()]));
+    let counted = start_of("panel1").commitment.target;
+    assert_eq!(
+        counted.as_deref(),
+        Some("plan"),
+        "the group counts its targets"
+    );
+    for at in ["paid", "free"] {
+        let error = create(&rules, &fakes, &["panel2", "--at-provider", at]).await;
+        let error = error.expect_err("the group is full");
+        assert!(
+            error.contains("the group usual: 1 run, and the limit is 1"),
+            "{error}"
+        );
+    }
+    assert_eq!(fakes.changes(), Vec::<String>::new());
+    // The settings do not lead there, so that it is as if the user had typed it.
+    let made = create(&rules, &fakes, &["panel2", "--at-provider", "other"]).await;
+    assert_eq!(made.map(|made| made.len()), Ok(1));
+    assert_eq!(start_of("panel2").commitment.target, None);
+    let made = create("", &fakes, &["panel3", "--at-provider", "paid"]).await;
+    assert_eq!(made.map(|made| made.len()), Ok(1));
+}
+
+#[test]
+fn only_what_asks_no_provider_works_without_the_daemon() {
+    let needs = |words: &[&str]| {
+        let words = std::iter::once("machine").chain(words.iter().copied());
+        let matches = Cli::command().try_get_matches_from(words).expect("command");
+        (registration().requires_daemon)(&matches)
+    };
+    assert!(needs(&["queue", "release", "web"]));
+    assert!(!needs(&["watch"]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -543,9 +613,7 @@ async fn work_moves_on_after_a_failure_that_nobody_can_look_into() {
     let error = moves(&fakes).await.expect_err("too early");
     assert!(error.contains("queue release moved1"), "{error}");
     change("moved1", |start| {
-        for time in ["at", "since"] {
-            start[time] = (now() - 660).into();
-        }
+        start["since"] = json!(earlier(660));
     });
     // It may be among those that are not listed, or it is there.
     for other in [partly, has_one] {
@@ -558,8 +626,11 @@ async fn work_moves_on_after_a_failure_that_nobody_can_look_into() {
     }
     assert_eq!(moves(&fakes).await, Ok(()));
     assert_eq!(fakes.changes(), ["create moved1"]);
-    // Limits still count the first one.
-    let starts = Starts::here().read().starts;
-    let counted = starts.iter().filter(|start| start.may_exist(now()));
+    // Limits still count the first one, and whoever makes another one is told of it.
+    let ledger = Starts::here().read();
+    let counted = ledger.starts.iter().filter(|start| start.may_exist(now()));
     assert_eq!(counted.count(), 2);
+    let told = ledger.may_turn_up("moved1", now()).expect("told");
+    assert!(told.contains("cost money"), "{told}");
+    assert_eq!(ledger.may_turn_up("moved2", now()), None);
 }

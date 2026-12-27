@@ -36,9 +36,12 @@ impl Clock {
         let clock = rustix::time::ClockId::Boottime;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let clock = rustix::time::ClockId::Monotonic;
+        let steady = rustix::time::clock_gettime(clock).tv_sec;
+        let steady = u64::try_from(steady).unwrap_or_default();
         Self {
             wall: crate::cli::now(),
-            steady: u64::try_from(rustix::time::clock_gettime(clock).tv_sec).unwrap_or_default(),
+            // Tests look back also on a computer that was just started.
+            steady: if cfg!(test) { steady + 86_400 } else { steady },
         }
     }
 
@@ -93,8 +96,8 @@ pub struct Start {
     pub name: String,
     pub at: u64,
     pub state: State,
-    /// When the provider was asked, and then when the machine was made. Zero in earlier files.
-    pub since: u64,
+    /// When the provider was asked, and then when the machine was made.
+    pub since: Clock,
     /// Another machine may have its name, as the provider lists none. What it reserved stays.
     pub name_is_free: bool,
     /// Why it is where it is.
@@ -126,7 +129,7 @@ impl Start {
     /// can find out later what became of it.
     pub fn ask(&mut self, clock: Clock, project: Option<String>, is_attempt: bool) {
         self.state = State::Asked;
-        self.since = clock.wall;
+        self.since = clock;
         self.attempt = is_attempt.then(|| Attempt {
             name: self.id.clone(),
             create_before: clock.wall + CREATE_WITHIN,
@@ -145,7 +148,7 @@ impl Start {
         match tried {
             Tried::Made(machine) => {
                 self.state = State::Made;
-                self.since = clock.wall;
+                self.since = clock;
                 self.machine = Some(machine.id.clone());
                 true
             }
@@ -182,13 +185,8 @@ impl Start {
     }
 
     /// Whether its provider's list must show the machine by now, if there is one.
-    const fn is_shown(&self, now: u64) -> bool {
-        let since = if self.since > self.at {
-            self.since
-        } else {
-            self.at
-        };
-        since + SHOWN_AFTER < now
+    const fn is_shown(&self, clock: Clock) -> bool {
+        clock.at_least_since(self.since) >= SHOWN_AFTER
     }
 
     /// Whether the user means it.
@@ -241,6 +239,23 @@ impl Ledger {
             .iter()
             .filter(|start| start.state != State::Refused);
         counting.map(|start| start.commitment.clone()).collect()
+    }
+
+    /// What to say when another machine gets the name of a start that nobody can look for.
+    pub fn may_turn_up(&self, name: &str, now: u64) -> Option<String> {
+        let is_it = |start: &&Start| {
+            start.state == State::Asked
+                && start.name == name
+                && start.name_is_free
+                && start.may_exist(now)
+        };
+        self.starts.iter().find(is_it).map(|start| {
+            format!(
+                "{name}: an earlier command asked {0} for a machine of this name, which may still \
+                 turn up and cost money. Look for it with `bcode machine list`.",
+                start.commitment.provider
+            )
+        })
     }
 
     /// Nothing else is making a machine of this name.
@@ -617,14 +632,14 @@ impl Starts {
 
     /// The machines that a provider made for this computer and nobody deleted here, which its list
     /// must have by now.
-    pub fn listed(&self, provider: &str, now: u64) -> Vec<Listed> {
+    pub fn listed(&self, provider: &str, clock: Clock) -> Vec<Listed> {
         let starts = self.read().starts.into_iter();
         starts
             .filter(|start| {
                 matches!(start.state, State::Made | State::Done)
                     && start.commitment.provider == provider
                     && start.commitment.gone.is_none()
-                    && start.is_shown(now)
+                    && start.is_shown(clock)
             })
             .filter_map(|start| {
                 Some(Listed {
@@ -719,14 +734,14 @@ impl Starts {
         Ok(released)
     }
 
-    /// Limits no longer count this machine, which the user says is gone.
+    /// Limits no longer count this machine, which the user says is gone, until it is listed again.
     pub fn give_up(&self, start: &Start, now: u64) -> Result<(), String> {
         let mut held = self
             .take(&start.id)
             .ok_or_else(|| format!("{} is being made just now", start.name))?;
         held.finish()?;
         let id = held.start.machine.as_deref().unwrap_or_default();
-        self.is_gone(&held.start.commitment.provider, id, now)
+        self.is_missing(&held.start.commitment.provider, id, Some(now))
     }
 }
 
@@ -734,7 +749,7 @@ impl Starts {
 /// none of that name. It may still have made one, so that what is reserved stays.
 async fn free_name(providers: &Providers<'_>, mut held: Held) -> Result<(), String> {
     let start = &held.start;
-    if start.name_is_free || !start.is_shown(crate::cli::now()) {
+    if start.name_is_free || !start.is_shown(Clock::now()) {
         return Ok(());
     }
     let provider = providers.named(&start.commitment.provider).await?;
@@ -869,6 +884,14 @@ mod tests {
         assert!(settled(None, at(600, 1100)));
         // After a new start of the computer, at least the time since then has passed.
         assert!(!settled(None, at(9000, 400)));
+        // The same holds for when a list must show it.
+        let mut start = one("web", begun.wall);
+        start.ask(begun, None, false);
+        let shown = [at(90_000, 510), at(599, 1099), at(600, 1100)];
+        assert_eq!(
+            shown.map(|clock| start.is_shown(clock)),
+            [false, false, true]
+        );
         // The provider allows for more.
         let until = begun.wall + CREATE_WITHIN + 900;
         assert!(!settled(Some(until), at(700, 1200)));
