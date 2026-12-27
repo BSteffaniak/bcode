@@ -5497,6 +5497,10 @@ fn apply_root_slash_command_outcome(
             }
         }
         SlashCommandOutcome::PresetImport(text) => chat.app.push_ephemeral_system_plain(text),
+        SlashCommandOutcome::ImportSearch(text) => {
+            chat.app.push_ephemeral_system_plain(text);
+            chat.app.set_status("ready".to_owned());
+        }
         SlashCommandOutcome::Handled(status) => {
             chat.app.set_status(status);
             if chat.app.waits_for_limit() {
@@ -5504,16 +5508,22 @@ fn apply_root_slash_command_outcome(
                 chat.replace_effect(TuiEffect::LoadManagedQueue);
             }
         }
-        SlashCommandOutcome::SystemMarkdown(text) => chat.append_durable_presentation_note(
-            "bcode.host",
-            text,
-            bcode_command::CommandTextFormat::Markdown,
-        ),
-        SlashCommandOutcome::SystemPlain(text) => chat.append_durable_presentation_note(
-            "bcode.host",
-            text,
-            bcode_command::CommandTextFormat::PlainText,
-        ),
+        SlashCommandOutcome::SystemMarkdown(text) => {
+            chat.append_durable_presentation_note(
+                "bcode.host",
+                text,
+                bcode_command::CommandTextFormat::Markdown,
+            );
+            chat.app.set_status("ready".to_owned());
+        }
+        SlashCommandOutcome::SystemPlain(text) => {
+            chat.append_durable_presentation_note(
+                "bcode.host",
+                text,
+                bcode_command::CommandTextFormat::PlainText,
+            );
+            chat.app.set_status("ready".to_owned());
+        }
         SlashCommandOutcome::SetThinkingDisplay(show) => {
             chat.app.set_reasoning_visible(show);
             chat.app.set_status(if show {

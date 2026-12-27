@@ -12,6 +12,8 @@ Open the session picker or run:
 /rescan-imports
 ```
 
+The command searches again, waits for the result, and shows how many sessions each source offers or why a source failed.
+
 Import candidates are labeled with their source. Selecting one loads it through the source plugin, creates a normal Bcode session, records import provenance, and switches to the new session. A notice in the session lists what could not be represented exactly and what happened to an earlier import.
 
 ## Use the CLI

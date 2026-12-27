@@ -105,6 +105,7 @@ mod runtime_adapter;
 pub(crate) mod session_flow;
 pub(crate) mod session_picker;
 pub(crate) mod session_picker_render;
+mod session_rescan;
 pub mod session_search;
 pub mod session_search_effect;
 pub(crate) mod setup_board;

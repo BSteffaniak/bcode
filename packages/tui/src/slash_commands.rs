@@ -24,6 +24,9 @@ pub struct SlashExecutionContext<'a> {
 pub enum SlashCommandOutcome {
     /// Local-only preset review; never append account references to session history.
     PresetImport(String),
+    /// What a search for sessions to import found. The search takes a while, and another
+    /// session may be open by then, so that the result belongs to none.
+    ImportSearch(String),
     /// Command was handled in-place.
     Handled(String),
     /// Execute a plugin-owned slash command.
@@ -930,12 +933,15 @@ async fn execute_builtin(
             SlashCommandOutcome::PermissionBypass,
         )),
         BuiltinCommandId::Resync => resync_command(client, parts).await,
-        BuiltinCommandId::RescanImports => client.refresh_session_catalog(None).await.map(|list| {
-            SlashCommandOutcome::Handled(format!(
-                "session catalog refresh requested (revision {})",
-                list.catalog_revision
-            ))
-        }),
+        BuiltinCommandId::RescanImports => {
+            super::session_rescan::rescan(client).await.map(|list| {
+                let mut result = super::session_rescan::summary(&list);
+                if super::session_rescan::importable(&list).next().is_some() {
+                    result.push_str("\nOpen one with /sessions to import it.");
+                }
+                SlashCommandOutcome::ImportSearch(result)
+            })
+        }
         BuiltinCommandId::New => Ok(SlashCommandOutcome::NewDraftSession),
         BuiltinCommandId::Agent => {
             handle_agent_command(client, session_id, context.current_agent_id, parts).await

@@ -198,7 +198,7 @@ const BUILTIN_COMMANDS: &[BuiltinCommandSpec] = &[
         names: &["rescan-imports"],
         completions: &[completion!(
             "/rescan-imports",
-            "Rescan and open importable sessions"
+            "Search again for sessions of other agents"
         )],
     },
     BuiltinCommandSpec {

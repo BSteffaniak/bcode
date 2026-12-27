@@ -905,6 +905,163 @@ pub fn audit_no_secret_material(label: &str, payload: &str) -> SecretAuditReport
     }
 }
 
+/// Replace the parts of a message that look like a credential with `[hidden]`, so that the
+/// reason of a failure can be shown.
+///
+/// Hidden are:
+///
+/// * the value of a secret-like key such as `token`, `password`, `api_key` or `Authorization`,
+///   behind `:` or `=` with or without blanks, up to the end of its quotes
+/// * the word after `Bearer`, and after `Basic` unless it is an ordinary lowercase word
+/// * words with an `sk-` key, and URLs with a user name or password
+///
+/// A credential without any such mark is not recognized, so code that has a credential at hand
+/// must not put it into a message.
+#[must_use]
+pub fn redact_credentials(text: &str) -> String {
+    const HIDDEN: &str = "[hidden]";
+    let mut expected = Expected::Text;
+    text.split_inclusive(char::is_whitespace)
+        .map(|piece| {
+            let word = piece.trim_end();
+            if word.is_empty() {
+                return piece.to_owned();
+            }
+            let hide;
+            (hide, expected) = expected.read(word);
+            if hide {
+                format!("{HIDDEN}{}", &piece[word.len()..])
+            } else {
+                piece.to_owned()
+            }
+        })
+        .collect()
+}
+
+/// What the words before make of the next word.
+#[derive(Clone, Copy)]
+enum Expected {
+    /// Nothing special.
+    Text,
+    /// The name of a secret was the last word; `:` or `=` may follow.
+    Separator,
+    /// The value of a secret, or the scheme before it.
+    Value,
+    /// The credential of an authorization scheme; `certain` when no ordinary word follows it.
+    Credential { certain: bool },
+    /// The rest of a quoted secret.
+    Quoted(char),
+}
+
+impl Expected {
+    /// Whether to hide `word`, and what comes after it.
+    fn read(self, word: &str) -> (bool, Self) {
+        match self {
+            Self::Quoted(quote) => (true, Self::after_quoted(word, quote)),
+            Self::Value | Self::Separator if matches!(word, ":" | "=") => (false, Self::Value),
+            Self::Value => scheme(word).map_or_else(
+                || (true, Self::after_value(word)),
+                |_| (false, Self::Credential { certain: true }),
+            ),
+            Self::Separator if word.starts_with([':', '=']) => {
+                (true, Self::after_value(&word[1..]))
+            }
+            Self::Credential { certain }
+                if certain
+                    || !word
+                        .trim_end_matches(['.', ',', ';', ':'])
+                        .chars()
+                        .all(|character| character.is_ascii_lowercase()) =>
+            {
+                (true, Self::after_value(word))
+            }
+            Self::Text | Self::Separator | Self::Credential { .. } => Self::read_text(word),
+        }
+    }
+
+    fn read_text(word: &str) -> (bool, Self) {
+        if let Some(certain) = scheme(word) {
+            return (false, Self::Credential { certain });
+        }
+        // A word can hold several assignments, as compact JSON and a query do.
+        let mut next = Self::Text;
+        for part in word.split(['{', '}', ',', '&', '?', ';', '(', ')']) {
+            let Some((key, value)) = part.split_once([':', '=']) else {
+                if is_name_of_secret(part) {
+                    next = Self::Separator;
+                }
+                continue;
+            };
+            if !is_name_of_secret(key) {
+                continue;
+            }
+            let bare = value.trim_matches(['"', '\'', '\\']);
+            if bare.is_empty() && !value.contains("\"\"") && !value.contains("''") {
+                next = if value.is_empty() {
+                    Self::Value
+                } else {
+                    Self::after_value(value)
+                };
+            } else if let Some(certain) = scheme(value) {
+                next = Self::Credential { certain };
+            } else if !bare.is_empty() {
+                return (true, Self::after_value(value));
+            }
+        }
+        (has_marked_credential(word), next)
+    }
+
+    /// A value that opens a quote goes on until the quote ends.
+    fn after_value(value: &str) -> Self {
+        let value = value.trim_start_matches('\\');
+        match value.chars().next() {
+            Some(quote @ ('"' | '\'')) => Self::after_quoted(&value[1..], quote),
+            _ => Self::Text,
+        }
+    }
+
+    fn after_quoted(word: &str, quote: char) -> Self {
+        if word.contains(quote) {
+            Self::Text
+        } else {
+            Self::Quoted(quote)
+        }
+    }
+}
+
+/// Whether `word` is an authorization scheme, and then whether a credential must follow it.
+/// `basic` is an ordinary word, too.
+fn scheme(word: &str) -> Option<bool> {
+    let word = word.trim_matches(|character: char| !character.is_alphanumeric());
+    if word.eq_ignore_ascii_case("bearer") {
+        Some(true)
+    } else if word.eq_ignore_ascii_case("basic") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn is_name_of_secret(key: &str) -> bool {
+    let key = key
+        .trim_matches(|character: char| !character.is_alphanumeric())
+        .to_ascii_lowercase();
+    is_secret_like_key(&key) || key.ends_with("key") || key.ends_with("authorization")
+}
+
+fn has_marked_credential(word: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    let url_with_user = word.split_once("://").is_some_and(|(_, rest)| {
+        rest.split(['/', '?', '#'])
+            .next()
+            .is_some_and(|authority| authority.contains('@'))
+    });
+    url_with_user
+        || word
+            .split(|character: char| !character.is_ascii_alphanumeric() && character != '-')
+            .any(|part| part.starts_with("sk-"))
+}
+
 /// Recursively redact the values of secret-like JSON keys before storing diagnostic state.
 ///
 /// A key is secret-like if it contains `secret`, `token`, `password`, `api_key`, or
@@ -4074,5 +4231,51 @@ mod tests {
             status_for(SetupSectionId::Welcome),
             SetupSectionStatus::Unvisited
         );
+    }
+
+    #[test]
+    fn reasons_keep_their_words_and_lose_their_credentials() {
+        for plain in [
+            "I/O error: No such file or directory (os error 2)",
+            "server returned error task-failed: the provider refused this token.",
+            "see https://example.com/docs?page=2\nand retry",
+            "basic authentication is off, and the key is missing",
+            "{\"error\": \"model not found\", \"code\": 404}",
+        ] {
+            assert_eq!(redact_credentials(plain), plain);
+        }
+        assert_eq!(
+            redact_credentials("refused: Authorization: Bearer abc.def was not accepted"),
+            "refused: Authorization: Bearer [hidden] was not accepted"
+        );
+        assert_eq!(
+            redact_credentials("{\"access_token\": \"eyJ123\", \"error\": \"expired\"}"),
+            "{\"access_token\": [hidden] \"error\": \"expired\"}"
+        );
+        assert_eq!(
+            redact_credentials("password: \"one 123 two\" was refused"),
+            "password: [hidden] [hidden] [hidden] was refused"
+        );
+        for secret in [
+            "api_key = \"123\"",
+            "api_key =123",
+            "password: 123",
+            "Authorization: Basic YWJj123",
+            "Authorization:Basic YWJj123",
+            "authorization: 123",
+            "Basic YWJj123 was refused",
+            "{\"error\":\"expired\",\"access_token\":\"123\"}",
+            "{\"error\":\"expired\",\"access_token\": \"123\"}",
+            "{\\\"access_token\\\": \\\"123\\\"}",
+            "key sk-proj-123 refused",
+            "body {\"api_key\":\"sk-123\"}",
+            "url https://user:pw@example.com/v1 refused",
+            "GET /v1?access_token=123 failed",
+            "password=123",
+        ] {
+            let shown = redact_credentials(secret);
+            assert!(shown.contains("[hidden]"), "{shown}");
+            assert!(!shown.contains("123") && !shown.contains("pw@"), "{shown}");
+        }
     }
 }
