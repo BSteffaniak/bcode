@@ -524,6 +524,8 @@ fn fake_provider_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_fake_provider_plugin::PLUGIN_MANIFEST,
         bcode_fake_provider_plugin::plugin_definition,
     )
+    // Its models only simulate answers. Tests and evals name it in their configuration.
+    .with_default_activation(bcode_plugin::PluginDefaultActivation::Disabled)
 }
 
 #[cfg(feature = "static-bundled-file-references-plugin")]
@@ -1825,6 +1827,39 @@ mod tests {
                 .iter()
                 .all(|(manifest, _)| manifest.id != "bcode.vim-edit")
         );
+    }
+
+    #[cfg(feature = "static-bundled-fake-provider-plugin")]
+    #[test]
+    fn the_fake_provider_is_offered_only_when_the_configuration_names_it() {
+        const FAKE: &str = "bcode.fake-provider";
+        let plugins = super::static_bundled_plugins();
+        let defaults = bcode_plugin::static_bundled_default_plugin_ids(&plugins)
+            .expect("bundled manifests parse");
+        let selected = |config: &bcode_config::BcodeConfig| {
+            let selection =
+                bcode_config::plugin_selection_with_default_plugin_ids(config, &defaults);
+            bcode_plugin::filter_selected_static_registrations(&plugins, &selection)
+                .expect("selected bundled plugins")
+                .iter()
+                .any(|(manifest, _)| manifest.id == FAKE)
+        };
+
+        assert!(!selected(&bcode_config::BcodeConfig::default()));
+        assert!(selected(&bcode_config::BcodeConfig {
+            plugins: bcode_config::PluginConfig {
+                enabled: std::collections::BTreeSet::from([FAKE.to_owned()]),
+                ..bcode_config::PluginConfig::default()
+            },
+            ..bcode_config::BcodeConfig::default()
+        }));
+        assert!(selected(&bcode_config::BcodeConfig {
+            model: bcode_config::ModelConfig {
+                provider_plugin_id: Some(FAKE.to_owned()),
+                ..bcode_config::ModelConfig::default()
+            },
+            ..bcode_config::BcodeConfig::default()
+        }));
     }
 
     #[cfg(feature = "static-bundled-file-references-plugin")]
