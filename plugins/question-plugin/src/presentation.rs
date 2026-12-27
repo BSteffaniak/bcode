@@ -255,10 +255,7 @@ impl QuestionPresentation {
     /// Paint a clipped logical slice through the caller's root BMUX paint context.
     ///
     /// # Panics
-    /// Can panic if `snapshot`'s answers or selections do not cover its questions. Layout is
-    /// cached by `layout_revision` and width, so a snapshot that changes the layout without
-    /// changing either can panic too, for instance after an `Activate` that adds or clears a
-    /// validation error (debug assertions).
+    /// Can panic if `snapshot`'s answers or selections do not cover its questions.
     pub fn render_slice(
         &mut self,
         snapshot: &QuestionSnapshot,
