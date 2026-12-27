@@ -933,6 +933,33 @@ mod tests {
         assert_eq!(parse_surface_interaction_id("ordinary-exchange"), None);
     }
 
+    #[test]
+    fn choosing_an_option_answers_a_native_question_at_once() {
+        use bcode_question_plugin::parse_question_request;
+        use bcode_question_plugin::question_interaction::{
+            QuestionInteractionController, option_control_id,
+        };
+        let question = view(ExternalInteractionKind::Question, "q1");
+        let request = serde_json::from_str(&question_surface_request_json(&question)).unwrap();
+        let mut form = QuestionInteractionController::new(parse_question_request(request).unwrap());
+        let output = form.handle_input(bcode_tool::InteractionInput::Activate {
+            control_id: option_control_id(0, 1),
+        });
+        let bcode_tool::InteractionOutput::Submitted { payload } = output else {
+            panic!("one step answers the question: {output:?}");
+        };
+        assert_eq!(
+            question_response_value(
+                &question,
+                &bcode_session_models::ToolExchangeResolution::Responded { payload }
+            ),
+            Some(HarnessResponseValue::Answer {
+                choice_id: Some("b".into()),
+                text: "src/b.rs".into(),
+            })
+        );
+    }
+
     fn question_surface_request_json(view: &ExternalInteractionView) -> String {
         let request = question_surface_request(view).unwrap();
         request.request_json_for_test().to_owned()
