@@ -579,21 +579,41 @@ fn evaluate_web_url(config: &AgentConfig, request: &EvaluateToolCallRequest) -> 
     }
 }
 
-/// A read-only operation is allowed unless an exact tool rule (`permission.tools`) says to ask or
-/// deny.
+/// The rule of `permission.tools` for the tool, with the name that it is for. Without a rule for
+/// its own name, a tool is denied where one of its aliases is. For a [shared name](has_shared_name)
+/// such a denial wins over the rule for the name.
+fn tool_rule<'a>(
+    config: &'a AgentConfig,
+    request: &EvaluateToolCallRequest,
+) -> Option<(&'a String, Action)> {
+    let rules = &config.permission.tools;
+    let rule = |name: &String| rules.get_key_value(name).map(|(name, rule)| (name, *rule));
+    let own = rule(&request.tool_name);
+    let denied = || {
+        let mut aliases = request.aliases.iter().filter_map(rule);
+        aliases.find(|(_, action)| *action == Action::Deny)
+    };
+    if has_shared_name(request) {
+        denied().or(own)
+    } else {
+        own.or_else(denied)
+    }
+}
+
+/// A read-only operation is allowed unless a [tool rule](tool_rule) says to ask or deny.
 fn evaluate_read_only(config: &AgentConfig, request: &EvaluateToolCallRequest) -> PolicyEvaluation {
-    match config.permission.tools.get(&request.tool_name) {
-        Some(action @ (Action::Ask | Action::Deny)) => evaluation(
-            if *action == Action::Ask {
+    match tool_rule(config, request) {
+        Some((name, action @ (Action::Ask | Action::Deny))) => evaluation(
+            if action == Action::Ask {
                 AgentDecision::Ask
             } else {
                 AgentDecision::Deny
             },
             format!(
-                "{} agent tool rule for {}: {action:?}",
-                request.agent_id, request.tool_name
+                "{} agent tool rule for {name}: {action:?}",
+                request.agent_id
             ),
-            Some(request.tool_name.clone()),
+            Some(name.clone()),
             None,
         ),
         _ => evaluation(AgentDecision::Allow, String::new(), None, None),
@@ -605,17 +625,7 @@ fn evaluate_mutating_fallback(
     request: &EvaluateToolCallRequest,
 ) -> PolicyEvaluation {
     if tool_enabled(config, request) == Some(true) {
-        // Without a rule for its own name, a tool is denied where one of its aliases is.
-        let rules = &config.permission.tools;
-        let rule = rules.get_key_value(&request.tool_name).or_else(|| {
-            let mut aliases = request.aliases.iter();
-            aliases.find_map(|alias| {
-                rules
-                    .get_key_value(alias)
-                    .filter(|(_, action)| **action == Action::Deny)
-            })
-        });
-        if let Some((name, action)) = rule {
+        if let Some((name, action)) = tool_rule(config, request) {
             let decision = match action {
                 Action::Allow => AgentDecision::Allow,
                 Action::Ask => AgentDecision::Ask,
@@ -5353,16 +5363,11 @@ mod tests {
 
     #[test]
     fn a_tool_rule_for_an_alias_only_denies() {
-        use AgentDecision::{Ask, Deny};
-        for (rules, expected) in [
-            (vec![("filesystem.edit", Action::Deny)], Deny),
-            (vec![("edit", Action::Deny)], Deny),
-            (vec![("filesystem.edit", Action::Allow)], Ask),
-            (
-                vec![("filesystem.edit", Action::Deny), ("Edit", Action::Ask)],
-                Ask,
-            ),
-        ] {
+        use Action::{Allow as Allowed, Ask as Asks, Deny as Denied};
+        use AgentDecision::{Allow, Ask, Deny};
+        const EDIT: [&str; 2] = ["filesystem.edit", "edit"];
+        const SEARCH: [&str; 1] = ["web.search"];
+        let decide = |tool: &str, aliases: &[&str], rules: &[(&str, Action)]| {
             let config = AgentConfig {
                 accent: None,
                 tools: BTreeMap::from([("filesystem.edit".to_owned(), true)]),
@@ -5374,24 +5379,67 @@ mod tests {
                     ..PermissionConfig::default()
                 },
             };
+            let operation = if aliases == SEARCH {
+                ToolPolicyOperation::ReadOnly
+            } else {
+                ToolPolicyOperation::Write {
+                    paths: vec!["src/lib.rs".to_owned()],
+                    category: "edit".to_owned(),
+                }
+            };
             let request = EvaluateToolCallRequest {
                 client_profile: None,
                 claimed: false,
                 session_id: bcode_session_models::SessionId::new(),
                 agent_id: BUILD_AGENT.to_owned(),
-                tool_name: "Edit".to_owned(),
-                operation: ToolPolicyOperation::Write {
-                    paths: vec!["src/lib.rs".to_owned()],
-                    category: "edit".to_owned(),
-                },
-                aliases: vec!["filesystem.edit".to_owned(), "edit".to_owned()],
-                requires_permission: true,
+                tool_name: tool.to_owned(),
+                requires_permission: aliases == EDIT,
+                operation,
+                aliases: aliases.iter().map(|&alias| alias.to_owned()).collect(),
                 policy_profile: None,
                 cwd: Some("/tmp/project".to_owned()),
                 effective_config_toml: None,
             };
-            let result = evaluate_tool_call(&config, &request, Path::new("/tmp/project"));
-            assert_eq!(result.response.decision, expected, "{rules:?}");
+            evaluate_tool_call(&config, &request, Path::new("/tmp/project"))
+                .response
+                .decision
+        };
+        for (tool, aliases, rules, expected) in [
+            ("Edit", &EDIT[..], &[("filesystem.edit", Denied)][..], Deny),
+            ("Edit", &EDIT, &[("edit", Denied)], Deny),
+            ("Edit", &EDIT, &[("filesystem.edit", Allowed)], Ask),
+            (
+                "Edit",
+                &EDIT,
+                &[("filesystem.edit", Denied), ("Edit", Asks)],
+                Ask,
+            ),
+            // `edit` is a name of Bcode too, so it does not outweigh the other one.
+            (
+                "edit",
+                &EDIT,
+                &[("filesystem.edit", Denied), ("edit", Allowed)],
+                Deny,
+            ),
+            ("edit", &EDIT, &[("edit", Allowed)], Allow),
+            // For the tool of Bcode, `filesystem.edit` is its own name.
+            (
+                "filesystem.edit",
+                &EDIT,
+                &[("filesystem.edit", Allowed), ("edit", Denied)],
+                Allow,
+            ),
+            ("WebSearch", &SEARCH, &[("web.search", Denied)], Deny),
+            ("WebSearch", &SEARCH, &[("web.search", Asks)], Allow),
+            (
+                "WebSearch",
+                &SEARCH,
+                &[("web.search", Denied), ("WebSearch", Allowed)],
+                Allow,
+            ),
+            ("web.search", &SEARCH, &[("web.search", Denied)], Deny),
+        ] {
+            assert_eq!(decide(tool, aliases, rules), expected, "{tool}: {rules:?}");
         }
     }
 
