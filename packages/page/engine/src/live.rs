@@ -105,10 +105,6 @@ impl bmux_html::ConsoleSink for LogConsole {
 }
 
 /// `localStorage` of pages whose policy persists storage, kept under the session's page store.
-///
-/// The [`Default`] value has a limit of 0 bytes, so what pages store is silently not persisted;
-/// use [`Self::new`].
-#[derive(Default)]
 pub struct PageStorage {
     /// Persisted documents by base URL: their storage file.
     files: Mutex<BTreeMap<String, PathBuf>>,
