@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// Mirror `HyperChad`'s `gen --output <dir>` argument so catalog artifacts land beside the site.
 ///
 /// Only flags `HyperChad` itself accepts may appear on the command line; its `clap` parser runs
-/// afterwards and rejects anything else.
+/// before this and rejects anything else.
 fn static_output_dir_from_args() -> Option<std::path::PathBuf> {
     let mut args = std::env::args().skip(1);
     if !std::env::args().skip(1).any(|arg| arg == "gen") {
