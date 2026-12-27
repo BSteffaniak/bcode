@@ -2091,7 +2091,9 @@ pub struct SessionImportConfig {
     /// Whether session import plugins are enabled.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Intended to discover import sources when the server starts. Currently has no effect.
+    /// Whether the first session list after the daemon starts looks for sessions of other agents by
+    /// itself. When `false`, they are looked for only after a rescan (`/rescan-imports` or
+    /// `bcode session refresh`).
     #[serde(default = "default_true")]
     pub auto_discover_on_startup: bool,
     /// Whether already-imported external sessions are hidden from import candidates.

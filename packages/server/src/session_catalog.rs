@@ -39,6 +39,8 @@ struct SessionCatalogInner {
     import_plans: BTreeMap<PathBuf, Option<Vec<CatalogSourcePlan>>>,
     planning_generation: u64,
     retry_import_plans: BTreeMap<PathBuf, std::time::Instant>,
+    /// Whether the user asked to look for importable sessions since the daemon started.
+    imports_requested: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -305,12 +307,7 @@ impl SessionCatalog {
     ) -> SessionCatalogSnapshot {
         let working_directory = normalize_path(working_directory);
         self.ensure_sources(state, &working_directory).await;
-        let hide_imported = if state.locations.is_some() {
-            state.startup_config.session_import.hide_already_imported
-        } else {
-            bcode_config::load_config()
-                .map_or(true, |config| config.session_import.hide_already_imported)
-        };
+        let hide_imported = import_setting(state, |imports| imports.hide_already_imported);
         let inner = self.inner.lock().await;
         snapshot_locked(&inner, &working_directory, hide_imported)
     }
@@ -444,6 +441,12 @@ impl SessionCatalog {
         }
     }
 
+    /// How many directories importable sessions were looked for in.
+    #[cfg(test)]
+    pub async fn planned_imports(&self) -> usize {
+        self.inner.lock().await.import_plans.len()
+    }
+
     /// Force a catalog refresh for the selected sources.
     ///
     /// `None` or an empty `sources` selects all of them.
@@ -459,6 +462,9 @@ impl SessionCatalog {
         // their old cell, but cannot repopulate the invalidated cache.
         {
             let mut inner = self.inner.lock().await;
+            inner.imports_requested |= sources.is_none_or(|sources| {
+                sources.is_empty() || sources.iter().any(|source| source != NATIVE_SOURCE_ID)
+            });
             inner.planning_generation += 1;
             inner.import_plans.clear();
             inner.retry_import_plans.clear();
@@ -488,6 +494,14 @@ impl SessionCatalog {
     }
 
     async fn ensure_sources(&self, state: &Arc<ServerState>, working_directory: &Path) {
+        if !import_setting(state, |imports| imports.auto_discover_on_startup)
+            && !self.inner.lock().await.imports_requested
+        {
+            for plan in native_source_plans(state) {
+                self.ensure_source(state, plan).await;
+            }
+            return;
+        }
         let directory = working_directory.to_path_buf();
         let load_state = Arc::clone(state);
         let load_directory = directory.clone();
@@ -999,14 +1013,21 @@ fn native_source_plans(state: &ServerState) -> Vec<CatalogSourcePlan> {
     plans
 }
 
+/// A `session_import` setting as configured now, or on when the configuration cannot be read.
+fn import_setting(
+    state: &ServerState,
+    setting: impl FnOnce(&bcode_config::SessionImportConfig) -> bool,
+) -> bool {
+    if state.locations.is_some() {
+        setting(&state.startup_config.session_import)
+    } else {
+        bcode_config::load_config().map_or(true, |config| setting(&config.session_import))
+    }
+}
+
 async fn source_plans(state: &ServerState, working_directory: &Path) -> Vec<CatalogSourcePlan> {
     let mut plans = Vec::new();
-    let imports_enabled = if state.locations.is_some() {
-        state.startup_config.session_import.enabled
-    } else {
-        bcode_config::load_config().map_or(true, |config| config.session_import.enabled)
-    };
-    if !imports_enabled {
+    if !import_setting(state, |imports| imports.enabled) {
         return plans;
     }
     for plugin_id in crate::session_import::import_providers(state) {

@@ -31,8 +31,8 @@ enabled = false
 Unlisted compatible profiles remain enabled. `[session_import] enabled = false`
 overrides both global ChatGPT settings and profile settings. Invalid keys in the
 ChatGPT settings are rejected instead of silently ignoring a misspelled opt-out.
-`auto_discover_on_startup` controls startup discovery timing, not authorization for
-manual synchronization.
+`auto_discover_on_startup` controls when import candidates are looked for, not authorization
+for manual synchronization.
 
 Disabling must cancel pending work and prevent further retrieval; it must not delete
 already imported history. The policy evaluator returns eligibility only: callers
