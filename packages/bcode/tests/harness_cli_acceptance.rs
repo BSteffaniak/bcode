@@ -2240,7 +2240,7 @@ fn a_session_goes_on_after_its_usage_limit_also_when_its_daemon_was_restarted() 
     let cancelled = cli.run(&cli.config, &["cancel", &session]);
     assert!(cancelled.ok, "{}", cancelled.output);
     cli.await_activity(&session, at_rest);
-    assert!(listed().is_empty());
+    assert_eq!(listed(), [] as [serde_json::Value; 0]);
 
     // It waits again, and goes on by itself with the next daemon.
     let sent = cli.run(&cli.config, &["send", &session, "turn-2"]);
@@ -2266,7 +2266,7 @@ fn a_session_goes_on_after_its_usage_limit_also_when_its_daemon_was_restarted() 
     }
     cli.await_effect("turn-after-limit");
     cli.await_activity(&session, at_rest);
-    assert!(listed().is_empty());
+    assert_eq!(listed(), [] as [serde_json::Value; 0]);
     cli.stop();
 }
 
