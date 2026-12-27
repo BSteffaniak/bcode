@@ -128,6 +128,39 @@ fn direct_and_ipc_session_application_parity() {
     }
 }
 
+/// What a compaction attempt records of itself: its place in the queue, and its diagnostic
+/// traces. Neither is ever model input.
+fn is_compaction_record(event: &bcode_session_models::SessionEvent) -> bool {
+    is_compaction_submission(event) || is_compaction_diagnostic(event)
+}
+
+/// The queued compaction was accepted, started, or is over.
+fn is_compaction_submission(event: &bcode_session_models::SessionEvent) -> bool {
+    use bcode_session_models::{
+        SubmissionContextIssue, SubmissionWork, WorkSubmissionChange, WorkSubmissionOutcome,
+    };
+    let bcode_session_models::SessionEventKind::WorkSubmissionChanged { change, .. } = &event.kind
+    else {
+        return false;
+    };
+    match &**change {
+        WorkSubmissionChange::Accepted { submission } => {
+            matches!(submission.work.as_deref(), Some(SubmissionWork::Compaction))
+        }
+        WorkSubmissionChange::Started
+        | WorkSubmissionChange::Finished {
+            // One that had nothing to do counts as failed.
+            outcome: WorkSubmissionOutcome::Ended | WorkSubmissionOutcome::Failed,
+        }
+        // Without a model, as in these fixtures, nothing is recorded to run it with after a
+        // restart. A session runtime that starts for it notes that, and runs it all the same.
+        | WorkSubmissionChange::ContextObserved {
+            issue: SubmissionContextIssue::Unavailable,
+        } => true,
+        _ => false,
+    }
+}
+
 /// A compaction attempt's own diagnostic traces: its lifecycle (started, skipped or
 /// diagnostic, finished) and its persisted structured attempt diagnostics. They are
 /// canonical trace publication, never model input.
@@ -152,12 +185,11 @@ fn assert_compaction_input_equal(
     before: &bcode_session_models::SessionHistoryPage,
     after: &bcode_session_models::SessionHistoryPage,
 ) {
-    // A no-op emits canonical diagnostics. Preserve all other events exactly;
-    // only the compaction attempt's own diagnostic traces are non-input here.
+    // A no-op records only itself. Preserve all other events exactly.
     let input = |page: &bcode_session_models::SessionHistoryPage| {
         page.events
             .iter()
-            .filter(|event| !is_compaction_diagnostic(event))
+            .filter(|event| !is_compaction_record(event))
             .cloned()
             .collect::<Vec<_>>()
     };
@@ -182,9 +214,14 @@ fn assert_skipped_trace_appended(
         "existing canonical history is preserved"
     );
     let appended = &after.events[before.events.len()..];
+    let others = appended
+        .iter()
+        .filter(|event| !is_compaction_record(event))
+        .map(|event| &event.kind)
+        .collect::<Vec<_>>();
     assert!(
-        appended.iter().all(is_compaction_diagnostic),
-        "only compaction diagnostics may be appended for this empty fixture"
+        others.is_empty(),
+        "only the compaction's own records may be appended for this empty fixture: {others:?}"
     );
     assert!(
         appended.iter().any(|event| matches!(&event.kind,
