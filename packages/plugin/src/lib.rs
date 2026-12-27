@@ -435,9 +435,10 @@ pub struct NativeToolPolicyDeclaration {
     pub operation: NativeToolOperation,
     /// Top-level input fields holding the command, paths or URL, in order.
     ///
-    /// Only string values count, not arrays of paths. A call whose fields hold none cannot be judged,
-    /// so it is asked for, unless `path_optional` is set. A `read` or `search` is also asked for if
-    /// one of its fields holds anything but a string.
+    /// Only string values count, and for a tool that changes files also arrays of paths, each of
+    /// which is judged. A call whose fields hold none cannot be judged, so it is asked for, unless
+    /// `path_optional` is set. One that reads, searches or changes files is also asked for if one of
+    /// its fields holds anything else.
     #[serde(default)]
     pub fields: Vec<String>,
     /// Top-level input fields of a `search` holding globs for paths. One can lead out of the
@@ -464,6 +465,10 @@ pub enum NativeToolOperation {
     /// Writes whole files at the paths in its fields, new ones or in place of others. Judged as
     /// `filesystem.write`, by the `write` rules and by the `edit` rules.
     Write,
+    /// Writes whole files or changes them, and does not say which. Judged as `filesystem.write` by
+    /// the `write` rules and as `filesystem.edit` by the `edit` rules, and the stricter answer
+    /// counts. So both have to allow it, and the agent needs both tools.
+    WriteOrEdit,
     /// Changes the paths in its fields. Judged as `filesystem.edit`, by the `edit` rules.
     Edit,
     /// Fetches the URL in its first field.

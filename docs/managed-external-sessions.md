@@ -16,7 +16,7 @@ application operation explicitly creates an independently controlled Bcode child
 Portable contracts live in `bcode_harness_models`, plugin registration/routing in the
 plugin domains, and canonical external evidence in session models and persistence.
 `bcode_claude_code` is a protocol/process library independent of Bcode's application
-and persistence implementations. Antigravity, Claude Code and Codex integrations are
+and persistence implementations. Antigravity, Claude Code, Codex and OpenCode integrations are
 separately disableable plugins, as is the generic managed-session tool plugin.
 
 ## Identity and evidence
@@ -120,8 +120,7 @@ even with a steering target selected.
 
 Whether a running turn can be steered is the harness plugin's declaration. Supported and
 constrained steering are routed to the plugin, which enforces its own native constraint (for
-example, Codex steers only the exact expected native turn ID, and the native app-server
-rejects input for any other turn). When ordinary input (Enter or Send) cannot steer — the harness declares steering unsupported
+example, Codex and OpenCode steer only the exact expected native turn ID). When ordinary input (Enter or Send) cannot steer — the harness declares steering unsupported
 (Claude Code, and Antigravity, whose ACP transport has no mid-turn input), or the running
 native turn has no observed turn ID yet — it is queued as next-turn input instead, and the
 status line and its pending row say so (`Follow-up · queued`) with the plugin's stated reason.
@@ -229,8 +228,8 @@ bcode cancel ID            # do not go on; so do Esc and /stop in the terminal
 ```
 
 * **The harness reports it** as a `bcode.harness.usage_limit` observation in the page that ends the
-  turn, with the time of the reset and the kind of limit where it knows them. Claude Code and Codex
-  do, from their structured events. A server that is only busy, or a budget that is not reset, is
+  turn, with the time of the reset and the kind of limit where it knows them. Claude Code, Codex
+  and OpenCode do, from their structured events. A server that is only busy, or a budget that is not reset, is
   no usage limit.
 * **The daemon decides.** It asks the agent once to go on where it stopped, half a minute to one and
   a half minutes after the reset. The sessions of one sign-in go on at least 15 seconds apart, also
@@ -307,6 +306,8 @@ A native conversation uses the same Bcode agents as any conversation:
   plan mode are left to them too. A waiting call is carried beside an observation page
   (`native_calls`) and its verdict by the next request (`native_verdicts`); neither is recorded. When
   no verdict comes, Claude Code refuses the call.
+  OpenCode reports in this way the edits that "accept edits" would answer for the user. It asks for the
+  other uses of its tools, and those are ordinary native approvals.
   Codex and Antigravity still report only what they ask to approve.
 * The daemon keeps a decision until its answer is recorded. A delivery that fails is logged without
   contents and tried again with the same response identity, with a pause that grows from 250
@@ -366,6 +367,7 @@ included.
   | Claude Code | `--append-system-prompt`, given on every spawn |
   | Codex | `developerInstructions` on `thread/start` and `thread/resume` |
   | Antigravity | A `<bcode-instructions>` text block before the first prompt after the session is created or resumed (ACP has no system-prompt field) |
+  | OpenCode | An instruction entry of the session, set on every Open |
 
 * **Request-only.** The context is attached to the delivered copy of the request, never to the
   admitted or canonical one. It is not stored with the session, and a retried Open stays an
@@ -434,8 +436,11 @@ plugin direct execution authority, credentials, or synchronous daemon callbacks.
     Streamable HTTP MCP server (`bcode-tools` at `/mcp`), authenticated by a per-session random
     Bearer token and passed to `agy` via ACP `mcpServers`; serves read-only `bridged_tools` on
     pre-open `tools/list` and fails closed on `tools/call` whenever no queue is bound.
-    Antigravity asks for the tools once. When other tools are offered later, as after a change of agent or
-    rules, it learns of it when the conversation is closed and opened again.
+    Antigravity and OpenCode ask for the tools once. When other tools are offered later, as after a
+    change of agent or rules, they learn of it when the conversation is closed and opened again.
+  * *OpenCode* (`bcode.opencode-harness`): the same MCP server (`bcode_harness_mcp_bridge`), added
+    to the running private server over its API as `bcode-tools_<wire_name>`. It is not in
+    OpenCode's configuration, which the commands that OpenCode runs can read.
 * **Exposure configuration (`[harness.tools]`).** Global and per-instance configuration controls
   which eligible Bcode tools are exposed to a managed harness:
   * `mode = "complement" | "all" | "none"` (default `"complement"`): `complement` omits tools
@@ -449,7 +454,7 @@ plugin direct execution authority, credentials, or synchronous daemon callbacks.
     read-only `plan`) still apply on top of exposure filtering.
 * **Single-hop native approval delegation.** Harnesses whose native runtime prompts for MCP tool
   approvals declare `[managed_tools].bridge_tool_prefix` (currently `"mcp__bcode-tools__"` for
-  Claude Code and Antigravity; unset for Codex). While a live tool queue is bound for the
+  Claude Code and Antigravity, `"bcode-tools_"` for OpenCode; unset for Codex). While a live tool queue is bound for the
   session, `native_policy::decide_page` auto-approves native approval requests matching that
   prefix with a non-empty suffix so the real Bcode agent policy and user approval run once
   inside `ManagedToolBridge`. When no live queue is bound, matching requests are left for the
@@ -535,7 +540,7 @@ acknowledges without native effect when no turn or a different turn runs, so a l
 interrupt never stops the next turn. The TUI names the running submission, and a repeat press
 within two seconds names the same submission as the first press: pressing Esc twice on a stuck
 turn stops that turn and leaves the follow-up that started immediately afterwards running.
-Antigravity honors it; harnesses that do not track submissions interrupt whatever runs.
+Antigravity and OpenCode honor it; harnesses that do not track submissions interrupt whatever runs.
 
 ### Antigravity-native subagents
 
@@ -833,6 +838,16 @@ via `agy acp --login` (`harness-terminal-auth/v1`), discovers models via `agy mo
 completes foreground turns at `SubmissionTerminal`. Losing the native process reports a
 completeness gap without inventing a terminal outcome. See
 `plugins/antigravity-harness-plugin/README.md`.
+
+For OpenCode (installed `opencode` on `PATH` or named by `BCODE_NATIVE_OPENCODE_EXECUTABLE`; no login
+and no paid model, because the test serves the model itself):
+
+```sh
+cargo test -p bcode_opencode_harness_plugin --test harness -- --ignored
+```
+
+Each conversation has a private `opencode serve` process on the loopback address.
+`plugins/opencode-harness-plugin/README.md` has a table of what works.
 
 Observation clients must use the exact returned `next_after`, including `None` on
 an empty page, and adopt confirmed session bindings. Canonical history has a

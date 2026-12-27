@@ -101,6 +101,7 @@ bcode_bundled_plugins = { workspace = true, features = [
     "static-bundled-harness-plugin",
     "static-bundled-loop-plugin",
     "static-bundled-ocr-plugin",
+    "static-bundled-opencode-harness-plugin",
     "static-bundled-question-plugin",
     "static-bundled-shell-plugin",
     "static-bundled-web-search-plugin",

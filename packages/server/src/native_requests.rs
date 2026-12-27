@@ -1,9 +1,9 @@
 //! What native agents ask their user, beside what Bcode's own tools ask.
 //!
-//! A native agent (Claude Code, Codex, Antigravity) asks through its harness. Its unanswered
-//! requests are listed with Bcode's own pending permissions and questions and are answered under
-//! the ids given here, so the inbox and the command line show and settle everything that an agent
-//! waits for. Nothing is kept here: the native activity tracker knows what waits, the canonical
+//! A native agent (Claude Code, Codex, Antigravity, `OpenCode`) asks through its harness. Its
+//! unanswered requests are listed with Bcode's own pending permissions and questions and are
+//! answered under the ids given here, so the inbox and the command line show and settle everything
+//! that an agent waits for. Nothing is kept here: the native activity tracker knows what waits, the canonical
 //! session records it, and an answer goes through the ordinary managed `Respond` admission.
 
 use std::sync::Arc;

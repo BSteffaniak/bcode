@@ -1,0 +1,41 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Managed OpenCode server session backend for Bcode"
+edition     = { workspace = true }
+keywords    = ["bcode", "harness", "opencode", "plugin"]
+license     = { workspace = true }
+name        = "bcode_opencode_harness_plugin"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+# `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
+# component with one of them; workspace builds never select them.
+default          = []
+dynamic-backend  = []
+dynamic-frontend = []
+fail-on-warnings = []
+
+[dependencies]
+bcode_harness_mcp_bridge     = { workspace = true }
+bcode_harness_models         = { workspace = true }
+bcode_model_provider_runtime = { workspace = true }
+bcode_plugin_sdk             = { workspace = true }
+bcode_provider_auth_models   = { workspace = true }
+bmux_plugin_sdk              = { workspace = true }
+reqwest                      = { workspace = true, features = ["blocking", "json"] }
+semver                       = { workspace = true }
+serde                        = { workspace = true, features = ["derive", "std"] }
+serde_json                   = { workspace = true }
+sha2                         = { workspace = true }
+tempfile                     = { workspace = true }
+thiserror                    = { workspace = true }
+tokio                        = { workspace = true, features = ["rt", "time"] }
+uuid                         = { workspace = true, features = ["v4"] }
+zeroize                      = { workspace = true }
+

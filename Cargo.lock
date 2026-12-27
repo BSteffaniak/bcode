@@ -1918,6 +1918,7 @@ dependencies = [
  "bcode_ocr_plugin",
  "bcode_open_plugin",
  "bcode_openai_compatible_provider_plugin",
+ "bcode_opencode_harness_plugin",
  "bcode_opencode_session_import_plugin",
  "bcode_page_plugin",
  "bcode_pi_session_import_plugin",
@@ -2996,6 +2997,7 @@ dependencies = [
  "bcode_confined_fs",
  "bcode_harness_models",
  "bcode_model_provider_runtime",
+ "bcode_opencode_harness_plugin",
  "bcode_plugin_sdk",
  "bcode_session_models",
  "bcode_tool",
@@ -3539,6 +3541,28 @@ dependencies = [
  "bcode_session_models",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "bcode_opencode_harness_plugin"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_harness_mcp_bridge",
+ "bcode_harness_models",
+ "bcode_model_provider_runtime",
+ "bcode_plugin_sdk",
+ "bcode_provider_auth_models",
+ "bmux_plugin_sdk",
+ "reqwest 0.12.28",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

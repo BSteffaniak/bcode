@@ -65,13 +65,14 @@ pub fn policy_operation(
         NativeToolOperation::Read => ToolPolicyOperation::Read {
             paths: read_paths(declaration, input)?,
         },
-        NativeToolOperation::Write | NativeToolOperation::Edit if values.is_empty() => return None,
-        NativeToolOperation::Write => ToolPolicyOperation::Write {
-            paths: values,
-            category: bcode_agent_profile::WRITE_AND_EDIT_CATEGORY.to_owned(),
-        },
+        NativeToolOperation::Write | NativeToolOperation::WriteOrEdit => {
+            ToolPolicyOperation::Write {
+                paths: changed_paths(declaration, input)?,
+                category: bcode_agent_profile::WRITE_AND_EDIT_CATEGORY.to_owned(),
+            }
+        }
         NativeToolOperation::Edit => ToolPolicyOperation::Write {
-            paths: values,
+            paths: changed_paths(declaration, input)?,
             category: "edit".to_owned(),
         },
         NativeToolOperation::Web => ToolPolicyOperation::Web {
@@ -81,6 +82,29 @@ pub fn policy_operation(
             ToolPolicyOperation::ReadOnly
         }
     })
+}
+
+/// The paths that a native write or edit names, alone or in arrays, or `None` if it names none or
+/// one that cannot be read.
+fn changed_paths(
+    declaration: &NativeToolPolicyDeclaration,
+    input: &serde_json::Value,
+) -> Option<Vec<String>> {
+    let named = declaration
+        .fields
+        .iter()
+        .filter_map(|field| input.get(field))
+        .filter(|value| !value.is_null() && value.as_str() != Some(""));
+    let paths = named
+        .flat_map(|value| {
+            value
+                .as_array()
+                .map_or_else(|| std::slice::from_ref(value), Vec::as_slice)
+        })
+        .map(|path| path.as_str().filter(|path| !path.trim().is_empty()))
+        .map(|path| path.map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    (!paths.is_empty()).then_some(paths)
 }
 
 /// The strings in those of `fields` that `input` has, or `None` if one holds anything else.
@@ -195,10 +219,10 @@ pub async fn denies_searches(
     agent_id: &str,
 ) -> bool {
     let config = state.session_config(session_id).await;
-    let aliases = tool_aliases(NativeToolOperation::Search);
+    let aliases = tool_aliases(NativeToolOperation::Search).concat();
     let anywhere = ToolPolicyOperation::Search { paths: Vec::new() };
     let Ok(request) = evaluation_request(
-        state, session_id, &config, agent_id, "search", aliases, anywhere,
+        state, session_id, &config, agent_id, "search", &aliases, anywhere,
     )
     .await
     else {
@@ -232,19 +256,26 @@ async fn is_off(
         .is_some_and(|response| response.decision == AgentDecision::Deny)
 }
 
-/// The names under which the user may turn off a native tool declared as `operation`: Bcode's own
-/// tool for it and the permission category, if that tool has one.
-const fn tool_aliases(operation: NativeToolOperation) -> &'static [&'static str] {
+/// The names under which the user may turn off a native tool declared as `operation`: for each of
+/// Bcode's own tools that it stands for, that tool and its permission category, if it has one.
+const fn tool_aliases(operation: NativeToolOperation) -> &'static [&'static [&'static str]] {
     match operation {
-        NativeToolOperation::Command => &["shell.run", "command"],
-        NativeToolOperation::Read | NativeToolOperation::Search => &["filesystem.read", "read"],
-        NativeToolOperation::Write => &["filesystem.write", "write"],
-        NativeToolOperation::Edit => &["filesystem.edit", "edit"],
-        NativeToolOperation::Web => &["web.fetch", "web"],
-        NativeToolOperation::WebSearch => &["web.search"],
-        NativeToolOperation::ReadOnly => &[],
+        NativeToolOperation::Command => &[&["shell.run", "command"]],
+        NativeToolOperation::Read | NativeToolOperation::Search => &[&["filesystem.read", "read"]],
+        NativeToolOperation::Write => &[&["filesystem.write", "write"]],
+        NativeToolOperation::Edit => &[&["filesystem.edit", "edit"]],
+        NativeToolOperation::WriteOrEdit => {
+            &[&["filesystem.write", "write"], &["filesystem.edit", "edit"]]
+        }
+        NativeToolOperation::Web => &[&["web.fetch", "web"]],
+        NativeToolOperation::WebSearch => &[&["web.search"]],
+        NativeToolOperation::ReadOnly => &[&[]],
     }
 }
+
+/// The aliases that Bcode's tools declare beside their categories. Like those, they are names from
+/// outside for a native tool that is called the same.
+const DECLARED_ALIASES: [&str; 4] = ["find", "grep", "ls", "stat"];
 
 /// The whole input of the tool that `approval` asks for: the one its page carries when the preview
 /// is shortened, or else the preview. A shortened preview alone is not JSON and gives `None`.
@@ -523,8 +554,9 @@ fn working_directory(
         .map_err(|_| config.refuses_instead_of_asking(agent_id))
 }
 
-/// Evaluate `operation` of a native tool, which `aliases` name too, under the session's agent, and
-/// tell the session when a part of its rules cannot be read.
+/// Evaluate `operation` of a native tool under the session's agent, and tell the session when a part
+/// of its rules cannot be read. Each of `aliases` names a tool of Bcode that the native one stands
+/// for, and the strictest answer counts.
 ///
 /// # Errors
 /// When the policy could not be evaluated: whether the agent refuses instead of asking.
@@ -532,7 +564,7 @@ async fn evaluate(
     state: &std::sync::Arc<crate::ServerState>,
     session_id: SessionId,
     tool_name: &str,
-    aliases: &[&str],
+    aliases: &[&[&str]],
     operation: ToolPolicyOperation,
 ) -> Result<Evaluation, bool> {
     let config = state.session_config(session_id).await;
@@ -542,13 +574,39 @@ async fn evaluate(
     };
     let agent_id = selection.agent_id.unwrap_or_else(|| "build".to_owned());
     let search = matches!(operation, ToolPolicyOperation::Search { .. });
-    let request = evaluation_request(
-        state, session_id, &config, &agent_id, tool_name, aliases, operation,
-    )
-    .await?;
-    let mut response = call_policy(state, request.clone())
-        .await
-        .ok_or_else(|| config.refuses_instead_of_asking(&agent_id))?;
+    // A name that Bcode uses too is one from outside for the native tool, even when it is its own.
+    let shares_name = DECLARED_ALIASES.contains(&tool_name)
+        || aliases.iter().any(|names| names.contains(&tool_name));
+    let mut strictest = None;
+    // One tool's setting would stand in for that of another, so each has its own request.
+    for names in aliases {
+        let mut operation = operation.clone();
+        // What stands for several tools is judged as each of them, by the rules of that one.
+        if let (ToolPolicyOperation::Write { category, .. }, [_, own_category], true) =
+            (&mut operation, *names, aliases.len() > 1)
+        {
+            (*own_category).clone_into(category);
+        }
+        let mut names = names.to_vec();
+        if shares_name && !names.contains(&tool_name) {
+            names.push(tool_name);
+        }
+        let request = evaluation_request(
+            state, session_id, &config, &agent_id, tool_name, &names, operation,
+        )
+        .await?;
+        let response = call_policy(state, request.clone())
+            .await
+            .ok_or_else(|| config.refuses_instead_of_asking(&agent_id))?;
+        if strictest
+            .as_ref()
+            .is_none_or(|(_, other)| strictness(&response) > strictness(other))
+        {
+            strictest = Some((request, response));
+        }
+    }
+    let (request, mut response) =
+        strictest.ok_or_else(|| config.refuses_instead_of_asking(&agent_id))?;
     crate::session_notices::show_permission_problem(
         state,
         session_id,
@@ -571,6 +629,18 @@ async fn evaluate(
         response,
         read_only,
     })
+}
+
+/// How much `response` holds back, for the stricter of two answers.
+const fn strictness(response: &bcode_agent_profile::EvaluateToolCallResponse) -> u8 {
+    match response.decision {
+        AgentDecision::Allow => 0,
+        AgentDecision::Ask => 1,
+        // Stands in for a question.
+        AgentDecision::Deny if response.would_ask => 2,
+        AgentDecision::Deny if response.uncertain => 3,
+        AgentDecision::Deny => 4,
+    }
 }
 
 /// The request to judge `operation` of a native tool, which `aliases` name too.
@@ -639,7 +709,11 @@ async fn agent_decision(
 ) -> Option<AgentAnswer> {
     let tool_name = approval.tool_name.as_deref().unwrap_or("native_tool");
     let declared = declared_tool(state, plugin_id, tool_name);
-    let aliases = declared.map_or(&[][..], |declaration| tool_aliases(declaration.operation));
+    let aliases = tool_aliases(
+        declared.map_or(NativeToolOperation::ReadOnly, |declaration| {
+            declaration.operation
+        }),
+    );
     let operation = declared_operation(state, plugin_id, approval, input);
     let unjudged = operation.as_ref().err().cloned();
     // Of a call that no rule can judge, the policy says whether its tool is off and whether anybody

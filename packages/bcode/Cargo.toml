@@ -348,6 +348,10 @@ static-bundled-codex-session-import-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-codex-session-import-plugin",
 ]
+static-bundled-opencode-harness-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-opencode-harness-plugin",
+]
 static-bundled-opencode-session-import-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-opencode-session-import-plugin",
@@ -361,6 +365,7 @@ static-bundled-plugins = [
     "static-bundled-claude-code-plugin",
     "static-bundled-codex-harness-plugin",
     "static-bundled-harness-plugin",
+    "static-bundled-opencode-harness-plugin",
     "bundled-plugins",
     "cli",
     "static-bundled-compressed-session-search-plugin",

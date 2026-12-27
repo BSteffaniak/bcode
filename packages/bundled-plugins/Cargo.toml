@@ -49,6 +49,7 @@ bcode_open_plugin                       = { workspace = true, optional = true }
 bcode_openai_compatible_provider_plugin = { workspace = true, optional = true }
 bcode_claude_code_session_import_plugin = { workspace = true, optional = true }
 bcode_codex_session_import_plugin       = { workspace = true, optional = true }
+bcode_opencode_harness_plugin           = { workspace = true, optional = true }
 bcode_opencode_session_import_plugin    = { workspace = true, optional = true }
 bcode_page_plugin                       = { workspace = true, optional = true }
 bcode_pi_session_import_plugin          = { workspace = true, optional = true }
@@ -189,6 +190,7 @@ static-bundled-claude-code-session-import-plugin = [
 static-bundled-codex-session-import-plugin = [
     "dep:bcode_codex_session_import_plugin",
 ]
+static-bundled-opencode-harness-plugin = ["dep:bcode_opencode_harness_plugin"]
 static-bundled-opencode-session-import-plugin = [
     "dep:bcode_opencode_session_import_plugin",
 ]
@@ -208,6 +210,7 @@ static-bundled-plugins-without-lua = [
     "static-bundled-claude-code-plugin",
     "static-bundled-codex-harness-plugin",
     "static-bundled-harness-plugin",
+    "static-bundled-opencode-harness-plugin",
     "static-bundled-bedrock-provider-plugin",
     "static-bundled-blims-plugin",
     "static-bundled-bmux-plugin",

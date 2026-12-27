@@ -1,6 +1,6 @@
-//! Cross-harness managed-tool bridge integration tests exercising the three real bundled
-//! harness plugins (`bcode.claude-code`, `bcode.codex-harness`, `bcode.antigravity-harness`)
-//! alongside bundled Bcode tools (`bcode.ocr`, `bcode.harness`, `bcode.filesystem`,
+//! Cross-harness managed-tool bridge integration tests exercising the real bundled
+//! harness plugins (`bcode.claude-code`, `bcode.codex-harness`, `bcode.antigravity-harness`,
+//! `bcode.opencode-harness`) alongside bundled Bcode tools (`bcode.ocr`, `bcode.harness`, `bcode.filesystem`,
 //! `bcode.shell`, `bcode.web-search`, `bcode.question`, `bcode.default-agents`).
 
 use super::*;
@@ -18,8 +18,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const CLAUDE_PLUGIN_ID: &str = "bcode.claude-code";
 const CODEX_PLUGIN_ID: &str = "bcode.codex-harness";
 const ANTIGRAVITY_PLUGIN_ID: &str = "bcode.antigravity-harness";
-const ALL_HARNESS_PLUGIN_IDS: [&str; 3] =
-    [CLAUDE_PLUGIN_ID, CODEX_PLUGIN_ID, ANTIGRAVITY_PLUGIN_ID];
+const OPENCODE_PLUGIN_ID: &str = "bcode.opencode-harness";
+const ALL_HARNESS_PLUGIN_IDS: [&str; 4] = [
+    CLAUDE_PLUGIN_ID,
+    CODEX_PLUGIN_ID,
+    ANTIGRAVITY_PLUGIN_ID,
+    OPENCODE_PLUGIN_ID,
+];
 
 fn harness_capabilities() -> HarnessCapabilities {
     let supported = HarnessCapability {
@@ -46,6 +51,7 @@ fn harness_instance(instance_id: &str, plugin_id: &str) -> HarnessInstance {
         CLAUDE_PLUGIN_ID => "claude-code",
         CODEX_PLUGIN_ID => "bcode.codex",
         ANTIGRAVITY_PLUGIN_ID => "bcode.antigravity",
+        OPENCODE_PLUGIN_ID => "bcode.opencode",
         other => other,
     };
     HarnessInstance {
@@ -203,6 +209,13 @@ async fn bundled_harness_plugins_declare_tool_queue_and_managed_tools_manifests(
         Some("mcp__bcode-tools__")
     );
     assert_eq!(
+        manifests[OPENCODE_PLUGIN_ID]
+            .managed_tools
+            .bridge_tool_prefix
+            .as_deref(),
+        Some("bcode-tools_")
+    );
+    assert_eq!(
         manifests[CODEX_PLUGIN_ID].managed_tools.bridge_tool_prefix,
         None
     );
@@ -241,8 +254,8 @@ async fn assert_complement_and_all_modes(
     // Antigravity cannot ask the user by itself, so it needs Bcode's tool.
     assert_eq!(
         catalog.contains("question"),
-        plugin_id != CLAUDE_PLUGIN_ID,
-        "{plugin_id}: only Claude Code replaces Bcode's question tool with its own"
+        ![CLAUDE_PLUGIN_ID, OPENCODE_PLUGIN_ID].contains(&plugin_id),
+        "{plugin_id}: only Claude Code and OpenCode replace Bcode's question tool with their own"
     );
 
     // 2. Mode = All: exposes covered tools alongside Bcode-unique tools.
@@ -346,6 +359,7 @@ async fn cross_harness_exposure_filtering_modes_and_instance_overrides() {
         ("claude-main", CLAUDE_PLUGIN_ID, true),
         ("codex-main", CODEX_PLUGIN_ID, false),
         ("antigravity-main", ANTIGRAVITY_PLUGIN_ID, true),
+        ("opencode-main", OPENCODE_PLUGIN_ID, true),
     ] {
         let (session, caller, call) =
             configure_harness_session(&state, root.path(), instance_id, plugin_id).await;
@@ -728,6 +742,7 @@ async fn native_requests_that_would_ask_are_refused_when_nobody_attends_the_agen
     for (plugin_id, shell) in [
         (CLAUDE_PLUGIN_ID, "Bash"),
         (ANTIGRAVITY_PLUGIN_ID, "run_command"),
+        (OPENCODE_PLUGIN_ID, "shell"),
     ] {
         let field = state.plugins.registry().manifests()[plugin_id]
             .native_tools
@@ -1213,6 +1228,194 @@ async fn native_tools_are_off_where_the_user_turned_the_tool_of_bcode_off() {
 }
 
 #[tokio::test]
+async fn an_opencode_edit_needs_both_file_tools_and_meets_the_rules_of_both() {
+    const TEST: &str = "harness::tool_invocation::tests::cross_harness::an_opencode_edit_needs_both_file_tools_and_meets_the_rules_of_both";
+    const MARKER: &str = "BCODE_SERVER_ISOLATED_OPENCODE_EDIT";
+    if std::env::var_os(MARKER).is_none() {
+        run_with_own_permissions_state(TEST, MARKER);
+        return;
+    }
+    let state_file = std::env::var_os(PERMISSIONS_STATE).expect("state file");
+    let (_root, state, session) = approvals_fixture().await;
+    let input = r#"{"path":"src/lib.rs"}"#;
+    for (write, edit, tools, approved) in [
+        ("allow", "allow", "", true),
+        ("allow", "allow", "\"filesystem.edit\" = false", false),
+        ("allow", "allow", "\"filesystem.write\" = false", false),
+        ("allow", "allow", "edit = false", false),
+        ("allow", "allow", "write = false", false),
+        // OpenCode's tool has the name that is an alias in Bcode, and `false` for an alias holds.
+        (
+            "allow",
+            "allow",
+            "edit = false\n\"filesystem.edit\" = true",
+            false,
+        ),
+        (
+            "allow",
+            "allow",
+            "edit = true\n\"filesystem.edit\" = false",
+            false,
+        ),
+        (
+            "allow",
+            "allow",
+            "edit = true\n\"filesystem.write\" = false",
+            false,
+        ),
+        ("allow", "allow", "edit = true", true),
+        ("deny", "allow", "", false),
+        ("allow", "deny", "", false),
+    ] {
+        let rules = format!(
+            "[agent.build.permission]\nwrite = {{ \"src/**\" = \"{write}\" }}\n\
+             edit = {{ \"src/**\" = \"{edit}\" }}\n"
+        );
+        // Only this file may name a category.
+        let remembered = format!("[agent.build.tools]\n{tools}\n");
+        std::fs::write(&state_file, &remembered).expect("state");
+        configure_rules(&state, session, &rules).await;
+        let approval = HarnessInteractionKind::Approval;
+        let page = [native_request(
+            session,
+            "edit",
+            approval,
+            Some("edit"),
+            input,
+        )];
+        let decided = decide_page(&state, session, OPENCODE_PLUGIN_ID, &page, &[]).await;
+        assert_eq!(decided.len(), 1, "{rules}{remembered}");
+        assert_eq!(decided[0].approved, approved, "{rules}{remembered}");
+
+        // "Accept edits" asks for a verdict instead.
+        let call = HarnessNativeCall {
+            call_id: "edit".to_owned(),
+            tool_name: "edit".to_owned(),
+            input_json: input.to_owned(),
+        };
+        let judge = crate::harness::native_policy::judge_calls;
+        let verdicts = judge(&state, session, OPENCODE_PLUGIN_ID, &[call]).await;
+        let expected = if approved {
+            HarnessNativeVerdictKind::Pass
+        } else {
+            HarnessNativeVerdictKind::Deny
+        };
+        assert_eq!(verdicts[0].decision, expected, "{rules}{remembered}");
+    }
+    drop(state);
+}
+
+/// What the host says to one request of `OpenCode`: `None` when it is left to the user.
+async fn opencode_answer(
+    state: &Arc<ServerState>,
+    session: SessionId,
+    tool: &str,
+    input: &serde_json::Value,
+) -> Option<bool> {
+    let page = [native_request(
+        session,
+        "request",
+        HarnessInteractionKind::Approval,
+        Some(tool),
+        &input.to_string(),
+    )];
+    let decided = decide_page(state, session, OPENCODE_PLUGIN_ID, &page, &[]).await;
+    decided.first().map(|decision| decision.approved)
+}
+
+#[tokio::test]
+async fn an_opencode_edit_is_allowed_only_where_both_tables_allow_every_file() {
+    let (_root, state, session) = approvals_fixture().await;
+    let one = serde_json::json!({ "path": "src/a" });
+    let two = serde_json::json!({ "paths": ["src/a", "src/b"] });
+    let secret = serde_json::json!({ "paths": ["src/a", "src/secret"] });
+    let unreadable = serde_json::json!({ "paths": ["src/a", 1] });
+    let everything = "\"**\" = \"allow\"";
+    let but_secret = format!("{everything}, \"**/secret\" = \"deny\"");
+    let some = "\"src/a\" = \"allow\"";
+    for (write, edit, expected) in [
+        (everything, "", [None, None, None, None]),
+        ("", everything, [None, None, None, None]),
+        (
+            everything,
+            everything,
+            [Some(true), Some(true), Some(true), None],
+        ),
+        (
+            everything,
+            &but_secret,
+            [Some(true), Some(true), Some(false), None],
+        ),
+        ("", &but_secret, [None, None, Some(false), None]),
+        (some, some, [Some(true), None, None, None]),
+    ] {
+        let rules =
+            format!("[agent.build.permission]\nwrite = {{ {write} }}\nedit = {{ {edit} }}\n");
+        configure_rules(&state, session, &rules).await;
+        for (input, expected) in [&one, &two, &secret, &unreadable].into_iter().zip(expected) {
+            let answer = opencode_answer(&state, session, "edit", input).await;
+            assert_eq!(answer, expected, "{rules}{input}");
+        }
+    }
+    drop(state);
+}
+
+#[tokio::test]
+async fn tools_of_opencode_are_off_by_every_name_that_bcode_uses() {
+    const TEST: &str = "harness::tool_invocation::tests::cross_harness::tools_of_opencode_are_off_by_every_name_that_bcode_uses";
+    const MARKER: &str = "BCODE_SERVER_ISOLATED_OPENCODE_NAMES";
+    if std::env::var_os(MARKER).is_none() {
+        run_with_own_permissions_state(TEST, MARKER);
+        return;
+    }
+    let state_file = std::env::var_os(PERMISSIONS_STATE).expect("state file");
+    let (_root, state, session) = approvals_fixture().await;
+    configure_rules(&state, session, "").await;
+    let here = serde_json::json!({ "path": "." });
+    // Nothing here says what the call is for.
+    let nothing = serde_json::json!({ "resources": ["x"] });
+    for (tool, input, tools, expected) in [
+        ("grep", &here, "", Some(true)),
+        ("grep", &here, "\"filesystem.read\" = false", Some(false)),
+        (
+            "grep",
+            &here,
+            "grep = true\n\"filesystem.read\" = false",
+            Some(false),
+        ),
+        (
+            "grep",
+            &here,
+            "grep = false\n\"filesystem.read\" = true",
+            Some(false),
+        ),
+        // Bcode has no `glob`, so the name belongs to the tool of OpenCode alone.
+        (
+            "glob",
+            &here,
+            "glob = true\n\"filesystem.read\" = false",
+            Some(true),
+        ),
+        ("shell", &nothing, "", None),
+        ("shell", &nothing, "\"shell.run\" = false", Some(false)),
+        ("edit", &nothing, "", None),
+        ("edit", &nothing, "\"filesystem.edit\" = false", Some(false)),
+        ("edit", &nothing, "write = false", Some(false)),
+        (
+            "edit",
+            &nothing,
+            "edit = true\n\"filesystem.write\" = false",
+            Some(false),
+        ),
+    ] {
+        std::fs::write(&state_file, format!("[agent.build.tools]\n{tools}\n")).expect("state");
+        let answer = opencode_answer(&state, session, tool, input).await;
+        assert_eq!(answer, expected, "{tool} {input}: {tools}");
+    }
+    drop(state);
+}
+
+#[tokio::test]
 async fn a_native_write_meets_the_write_rules_and_the_edit_rules() {
     use HarnessNativeVerdictKind::{Deny, Pass};
     let (_root, state, session) = approvals_fixture().await;
@@ -1481,16 +1684,31 @@ async fn a_native_search_is_refused_where_a_read_rule_denies_something() {
         &format!("[agent.build.permission]\nread = {{ {everywhere} }}\n"),
     )
     .await;
-    let page = [native_request(
-        session,
-        "search",
-        HarnessInteractionKind::Approval,
-        Some("grep_search"),
-        r#"{"SearchPath":"src","Query":"KEY"}"#,
-    )];
-    let decided = decide_page(&state, session, ANTIGRAVITY_PLUGIN_ID, &page, &[]).await;
-    assert_eq!(decided.len(), 1);
-    assert!(!decided[0].approved);
+    for (plugin_id, tool, input) in [
+        (
+            ANTIGRAVITY_PLUGIN_ID,
+            "grep_search",
+            r#"{"SearchPath":"src","Query":"KEY"}"#,
+        ),
+        (
+            OPENCODE_PLUGIN_ID,
+            "grep",
+            r#"{"path":".","pattern":"KEY","include":".env"}"#,
+        ),
+        (OPENCODE_PLUGIN_ID, "glob", r#"{"path":".","pattern":"*"}"#),
+    ] {
+        let approval = HarnessInteractionKind::Approval;
+        let page = [native_request(
+            session,
+            "search",
+            approval,
+            Some(tool),
+            input,
+        )];
+        let decided = decide_page(&state, session, plugin_id, &page, &[]).await;
+        assert_eq!(decided.len(), 1, "{plugin_id} {tool}");
+        assert!(!decided[0].approved, "{plugin_id} {tool}");
+    }
     drop(state);
 }
 
@@ -1553,6 +1771,8 @@ async fn a_native_search_asks_where_a_read_rule_asks_about_something_below() {
             "find_by_name",
             r#"{"SearchDirectory":"src","Pattern":"*"}"#,
         ),
+        (OPENCODE_PLUGIN_ID, "grep", r#"{"path":"."}"#),
+        (OPENCODE_PLUGIN_ID, "glob", r#"{"path":"."}"#),
     ] {
         let page = [native_request(
             session,

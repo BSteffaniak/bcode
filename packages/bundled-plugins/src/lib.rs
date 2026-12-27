@@ -154,6 +154,8 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(codex_harness_plugin());
     #[cfg(feature = "static-bundled-harness-plugin")]
     plugins.push(harness_plugin());
+    #[cfg(feature = "static-bundled-opencode-harness-plugin")]
+    plugins.push(opencode_harness_plugin());
     plugins.reserve(0);
     #[cfg(feature = "static-bundled-bedrock-provider-plugin")]
     plugins.push(bedrock_provider_plugin());
@@ -600,6 +602,14 @@ fn codex_session_import_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
         bcode_codex_session_import_plugin::PLUGIN_MANIFEST,
         bcode_codex_session_import_plugin::plugin_definition,
+    )
+}
+
+#[cfg(feature = "static-bundled-opencode-harness-plugin")]
+fn opencode_harness_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
+        bcode_opencode_harness_plugin::PLUGIN_MANIFEST,
+        bcode_opencode_harness_plugin::plugin_definition,
     )
 }
 
@@ -1489,7 +1499,8 @@ mod tests {
         feature = "static-bundled-antigravity-harness-plugin",
         feature = "static-bundled-claude-code-plugin",
         feature = "static-bundled-codex-harness-plugin",
-        feature = "static-bundled-harness-plugin"
+        feature = "static-bundled-harness-plugin",
+        feature = "static-bundled-opencode-harness-plugin"
     ))]
     #[test]
     fn managed_harness_distribution_defaults_remain_individually_disableable() {
@@ -1501,6 +1512,7 @@ mod tests {
             "bcode.claude-code",
             "bcode.codex-harness",
             "bcode.harness",
+            "bcode.opencode-harness",
         ];
         let selection = bcode_config::plugin_selection_with_default_plugin_ids(
             &bcode_config::BcodeConfig::default(),
@@ -1534,7 +1546,8 @@ mod tests {
         feature = "static-bundled-antigravity-harness-plugin",
         feature = "static-bundled-claude-code-plugin",
         feature = "static-bundled-codex-harness-plugin",
-        feature = "static-bundled-harness-plugin"
+        feature = "static-bundled-harness-plugin",
+        feature = "static-bundled-opencode-harness-plugin"
     ))]
     #[test]
     fn managed_harness_plugins_declare_tool_queue_and_managed_tools_metadata() {
@@ -1544,6 +1557,7 @@ mod tests {
             "bcode.claude-code",
             "bcode.codex-harness",
             "bcode.antigravity-harness",
+            "bcode.opencode-harness",
         ];
         let selection = bcode_plugin::PluginSelection {
             mode: bcode_plugin::PluginSelectionMode::Explicit,
@@ -1619,6 +1633,13 @@ mod tests {
             Some("mcp__bcode-tools__")
         );
         assert!(covers(&antigravity, "filesystem.read"));
+
+        let opencode = manifest_for(&host, "bcode.opencode-harness");
+        assert_eq!(
+            opencode.managed_tools.bridge_tool_prefix.as_deref(),
+            Some("bcode-tools_")
+        );
+        assert!(covers(&opencode, "filesystem.read"));
         host.deactivate_all().expect("deactivate harness plugins");
     }
 
@@ -1626,7 +1647,8 @@ mod tests {
         feature = "static-bundled-antigravity-harness-plugin",
         feature = "static-bundled-claude-code-plugin",
         feature = "static-bundled-codex-harness-plugin",
-        feature = "static-bundled-harness-plugin"
+        feature = "static-bundled-harness-plugin",
+        feature = "static-bundled-opencode-harness-plugin"
     ))]
     #[test]
     fn disabling_one_managed_harness_preserves_peer_tool_queue_declarations() {
@@ -1636,6 +1658,7 @@ mod tests {
             "bcode.claude-code",
             "bcode.codex-harness",
             "bcode.antigravity-harness",
+            "bcode.opencode-harness",
         ];
 
         for disabled_id in harness_ids {

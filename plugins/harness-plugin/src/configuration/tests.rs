@@ -440,6 +440,10 @@ fn documented_examples_are_valid_configuration() {
             include_str!("../../../antigravity-harness-plugin/README.md"),
         ),
         (
+            "opencode",
+            include_str!("../../../opencode-harness-plugin/README.md"),
+        ),
+        (
             "native delegation",
             include_str!("../../../../docs/native-delegation.md"),
         ),
@@ -462,6 +466,14 @@ fn documented_examples_are_valid_configuration() {
                     }
                     "bcode.antigravity-harness" => {
                         serde_json::from_value::<bcode_antigravity_harness_plugin::config::Config>(
+                            config.clone(),
+                        )
+                        .unwrap()
+                        .validate_instance(instance)
+                        .unwrap();
+                    }
+                    "bcode.opencode-harness" => {
+                        serde_json::from_value::<bcode_opencode_harness_plugin::config::Config>(
                             config.clone(),
                         )
                         .unwrap()

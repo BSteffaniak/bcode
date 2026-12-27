@@ -1,0 +1,145 @@
+id      = "bcode.opencode-harness"
+name    = "Bcode OpenCode Harness"
+version = "0.0.1"
+
+[[services]]
+class        = "service"
+description  = "OpenCode sessions, each with a private server on the loopback address"
+interface_id = "harness/v1"
+name         = "OpenCode managed sessions"
+
+[[services]]
+class        = "query"
+description  = "Installed OpenCode programs, with their version and whether they can work"
+interface_id = "harness-candidates/v1"
+name         = "OpenCode setup candidates"
+
+[[services]]
+class        = "service"
+description  = "Models that the installed OpenCode offers, and the start of a session with one of them"
+interface_id = "harness-models/v1"
+name         = "OpenCode model selection"
+
+[[services]]
+class        = "service"
+description  = "Check of a resume before it starts, and proof that a session's server is gone"
+interface_id = "harness-recovery/v1"
+name         = "OpenCode recovery evidence"
+
+[[services]]
+class        = "query"
+description  = "OpenCode's own sign-in for the user's terminal; it starts nothing"
+interface_id = "harness-terminal-auth/v1"
+name         = "OpenCode native terminal login preparation"
+
+[[services]]
+class        = "service"
+description  = "Calls of Bcode's own tools, waiting for the daemon"
+interface_id = "harness-tool-queue/v1"
+name         = "Host-issued ordinary-tool queue"
+
+[managed_tools]
+bridge_tool_prefix = "bcode-tools_"
+covered_tools = [
+    "shell.run",
+    "filesystem.read",
+    "filesystem.exists",
+    "filesystem.list",
+    "filesystem.find",
+    "filesystem.grep",
+    "filesystem.stat",
+    "filesystem.write",
+    "filesystem.edit",
+    "filesystem.multi_edit",
+    "web.fetch",
+    "web.search",
+    "question",
+]
+
+# The main argument of each tool, for its row in the transcript.
+[[presentation.tools]]
+target_fields = ["command"]
+tool_name     = "shell"
+
+[[presentation.tools]]
+target_fields = ["path"]
+tool_name     = "read"
+
+[[presentation.tools]]
+target_fields = ["path"]
+tool_name     = "write"
+
+[[presentation.tools]]
+target_fields = ["path"]
+tool_name     = "edit"
+
+[[presentation.tools]]
+target_fields = ["pattern", "path"]
+tool_name     = "glob"
+
+[[presentation.tools]]
+target_fields = ["pattern", "path"]
+tool_name     = "grep"
+
+[[presentation.tools]]
+target_fields = ["url"]
+tool_name     = "webfetch"
+
+[[presentation.tools]]
+target_fields = ["query"]
+tool_name     = "websearch"
+
+[[presentation.tools]]
+target_fields = ["id", "name"]
+tool_name     = "skill"
+
+[[presentation.tools]]
+target_fields = ["description", "agent"]
+tool_name     = "subagent"
+
+# OpenCode's permission actions in terms of Bcode's tool policy. `edit` covers every change of a file,
+# whole new ones included, so the rules and the settings of both tools count.
+[[native_tools]]
+fields    = ["command"]
+operation = "command"
+tool_name = "shell"
+
+[[native_tools]]
+fields    = ["path", "paths"]
+operation = "write_or_edit"
+tool_name = "edit"
+
+[[native_tools]]
+fields    = ["path"]
+operation = "read"
+tool_name = "read"
+
+[[native_tools]]
+fields    = ["path"]
+operation = "search"
+patterns  = ["pattern"]
+tool_name = "glob"
+
+[[native_tools]]
+fields    = ["path"]
+operation = "search"
+tool_name = "grep"
+
+[[native_tools]]
+fields    = ["url"]
+operation = "web"
+tool_name = "webfetch"
+
+[[native_tools]]
+fields    = []
+operation = "web_search"
+tool_name = "websearch"
+
+[concurrency]
+# Each session has its own lock; starts, model lists and waits hold no other.
+type = "concurrent"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_opencode_harness_plugin.dylib"
+type        = "native"

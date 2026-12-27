@@ -15,6 +15,7 @@ members = [
     "plugins/claude-code-plugin",
     "plugins/codex-harness-plugin",
     "plugins/harness-plugin",
+    "plugins/opencode-harness-plugin",
     "packages/recap",
     "packages/recap/cli",
     "packages/vox",
@@ -238,6 +239,7 @@ bcode_codex_harness_plugin = { version = "0.0.1-alpha.1", default-features = fal
 bcode_harness_mcp_bridge = { version = "0.0.1-alpha.1", default-features = false, path = "packages/harness/mcp-bridge" }
 bcode_harness_models = { version = "0.0.1-alpha.1", default-features = false, path = "packages/harness/models" }
 bcode_harness_plugin = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/harness-plugin" }
+bcode_opencode_harness_plugin = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/opencode-harness-plugin" }
 bcode_xray = { version = "0.0.1-alpha.1", default-features = false, path = "packages/xray" }
 bcode_xray_inspector = { version = "0.0.1-alpha.1", default-features = false, path = "packages/xray/inspector" }
 bcode_xray_models = { version = "0.0.1-alpha.1", default-features = false, path = "packages/xray/models" }

@@ -29,7 +29,7 @@ their run.
 
 ### Native agents
 
-What a native agent (Claude Code, Codex, Antigravity) asks through its own harness is listed
+What a native agent (Claude Code, Codex, Antigravity, OpenCode) asks through its own harness is listed
 beside what Bcode's tools ask, as soon as the daemon has recorded it. What the agent's rules or a
 permission bypass answer is not listed: the daemon delivers that answer, with or without a client.
 Only when it could not send it at all does the request appear here.

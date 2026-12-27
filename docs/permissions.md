@@ -143,8 +143,8 @@ agents that it holds for.
   Bcode tools it uses are not affected.
 * **Codex and Antigravity: the reason comes later.** Their protocols carry no reason with a refusal.
   The agent sees at once only that the call was refused, and the reason at the start of the next
-  message it gets. In a run without further messages it never sees it. Claude Code gets the reason
-  with the refusal.
+  message it gets. In a run without further messages it never sees it. Claude Code and OpenCode get
+  the reason with the refusal.
 
 ### Deny rules and the settings of native agents
 
@@ -170,6 +170,10 @@ asked for.
 The rules do not reach tools that Bcode does not know (those of your own MCP servers, and
 `PowerShell`, whose commands Bcode cannot read), files that a prompt pulls in with `@`, commands that
 a skill runs while it loads, and what another hook of yours makes of a call after Bcode judged it.
+
+In OpenCode sessions the rules hold as well: Bcode has OpenCode ask for every use of a tool that reads,
+searches, edits, runs a command or fetches, and judges it. The
+[plugin's README](../plugins/opencode-harness-plugin/README.md#permissions) names the limits.
 
 Codex and Antigravity report only what they ask to approve, so rules do not reach what their own
 settings allow. See [managed external sessions](managed-external-sessions.md#agents-in-native-conversations).
@@ -581,16 +585,16 @@ A tool can also be named by an alias that its plugin declares or by its permissi
 
 A tool that you turn off is off in native agents too, wherever [your rules reach them](#deny-rules-and-the-settings-of-native-agents):
 
-| Off in Bcode | Off in the native agent | In Claude Code |
-| --- | --- | --- |
-| `shell.run` or `command` | running commands | `Bash`, `Monitor` |
-| `filesystem.read` or `read` | reading and searching files | `Read`, `Grep`, `Glob`, `LS` |
-| `filesystem.write` or `write` | writing whole files | `Write` |
-| `filesystem.edit` or `edit` | changing files | `Edit`, `MultiEdit`, `NotebookEdit` |
-| `web.fetch` or `web` | fetching web pages | `WebFetch` |
-| `web.search` | searching the web | `WebSearch` |
+| Off in Bcode | Off in the native agent | In Claude Code | In OpenCode |
+| --- | --- | --- | --- |
+| `shell.run` or `command` | running commands | `Bash`, `Monitor` | `shell` |
+| `filesystem.read` or `read` | reading and searching files | `Read`, `Grep`, `Glob`, `LS` | `read`, `grep`, `glob` |
+| `filesystem.write` or `write` | writing whole files | `Write` | `edit` |
+| `filesystem.edit` or `edit` | changing files | `Edit`, `MultiEdit`, `NotebookEdit` | `edit` |
+| `web.fetch` or `web` | fetching web pages | `WebFetch` | `webfetch` |
+| `web.search` | searching the web | `WebSearch` | `websearch` |
 
-* This holds for `false` in the agent's `tools` and for an entry in `[tools] disabled`. For a native tool both names in a row are aliases, so `false` for either turns it off: `edit = false` with `"filesystem.edit" = true` leaves Bcode's edit tool on and the native one off. That holds too when the native tool itself is called `edit` or `read`: `true` for one name never undoes `false` for the other. Only a name that belongs to the native tool alone, such as `Edit`, decides before both.
+* This holds for `false` in the agent's `tools` and for an entry in `[tools] disabled`. For a native tool both names in a row are aliases, so `false` for either turns it off: `edit = false` with `"filesystem.edit" = true` leaves Bcode's edit tool on and the native one off. That holds too when the native tool itself has a name that Bcode uses, as the ID, the category or a declared alias of a tool, such as `edit`, `read` or `grep`: `true` for one name never undoes `false` for the other. Only a name that belongs to the native tool alone, such as `Edit` or `glob`, decides before both.
 * Bcode's own `filesystem.grep` and `filesystem.find` are tools of their own; turn them off by name too.
 * A tool that is off stays off when Bcode cannot make out what a call is for, such as a search whose path it cannot read.
 * `[tools] default = "none"` does **not** stop native commands, reads and web searches, because you may want just the agent's own tools. To stop them, turn off `shell.run`, `filesystem.read` and `web.search` by name. Native writes, edits and web fetches that no rule matches do need Bcode's tool to be enabled, so `none` denies them unless `enabled` lists it.
