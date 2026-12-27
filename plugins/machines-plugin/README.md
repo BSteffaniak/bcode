@@ -80,9 +80,10 @@ provider.
 | `?` | all keys, and what the symbols mean |
 | `a`, `d`, `1`…`9` | allow or deny what an agent asks, or choose an answer |
 | `v` | show a long request at the whole height |
-| `m`, `i`, `t` | write to the agent, interrupt it, give a new task |
+| `c`, `t` | [start work](#start-work-in-the-panel) on a new machine, or on the selected one |
+| `m`, `i` | write to the agent, interrupt it |
 | `o`, `s` | open the whole session or a shell; ending it leads back here |
-| `c`, `e`, `x`, `S` | create a machine, extend, stop or start it |
+| `e`, `x`, `S` | extend a machine, stop or start it |
 | `u`, `l`, `f` | send settings again, add layers, copy files to it or from it |
 | `R`, `B`, `D` | rename it, bring back one that does not answer, delete it |
 | `L` | what it used, and what its provider wrote down about it |
@@ -103,6 +104,33 @@ has changed since, nothing is done and the panel says why. A new request takes a
 Of a long one it tells how many lines are left, and the arrow keys and the wheel move it before anything
 else. One of more than 20,000 characters is cut, says so, and is whole in its session. While you write,
 nothing else gets your keys, whatever happens on the machines.
+
+### Start work in the panel
+
+`c` and `t` open the same form. Write what is to be done and press enter: that works from every field, and
+shift and enter begin a new line. Only on the closed "More" enter unfolds it. "Where" lists every provider with
+its sizes and then the machines that you have, idle ones first. The arrow keys choose there, and tab goes on. A
+provider that is not ready says why and cannot be chosen. "More" holds the rest, such as name, profile, hours,
+disk, harness and model, and tells while it is closed what is set there. Whatever you leave empty is as
+configured, and a machine without a name is called after the repository that you are in, such as `web-3`.
+
+`t` begins with the selected machine, and `c` with a new one at the provider of your settings, or at the only
+one. When several could make it and your settings name none, you choose, and the form begins there from then on.
+The title always names the chosen place, with what it costs, as far as its provider tells that, and when the
+machine ends by itself. The open form follows what changes meanwhile, but never chooses another place for you.
+
+The panel then selects the machine and shows how far it is, and opens the session as soon as the agent has the
+task. When you went on to something else meanwhile, it only tells that it is ready, and `o` opens it. Without
+a task, a new machine is made all the same and Bcode opens there. Inside Bcode without tmux the panel shows the
+conversation instead.
+
+A text that was not started is there again the next time, whether you left the form, cancelled or the start
+failed. When its machine was already made, the form begins with that one and tells why it failed, so that you do
+not pay for a second.
+
+With several marked machines, `t` gives all of them the same task.
+
+### Actions
 
 Actions run beside each other and show on their row how far they are. Each is done with exactly the machine
 that you saw, and fails when that was replaced. `K` cancels one: its program here ends with all that it
@@ -703,6 +731,7 @@ daily_tokens = 5000000  # each machine's limit per UTC day, without cached input
 All but `provider` and `store` can also be set in `providers.NAME`, and all but `store` in
 `profiles.NAME`. The general `size` and `project` belong to the general `provider`: they do not count
 when a profile or `--provider` names another one, or names one while there is no general one.
+The `size` and `project` of a profile belong to its provider in the same way.
 
 With a [broker](../auth-broker-plugin/README.md), `create` gives each machine its own identity and
 connects Claude Code, Codex and Git to it, so there is nothing to sign in to. The machine holds no
