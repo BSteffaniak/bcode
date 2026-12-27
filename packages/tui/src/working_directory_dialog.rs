@@ -115,23 +115,10 @@ impl WorkingDirectoryDialog {
     }
 
     fn validated_path(&self) -> Result<PathBuf, String> {
-        let value = self.path.buffer().text().trim();
-        if value.is_empty() {
-            return Err("A working directory is required".to_owned());
-        }
-        let requested = PathBuf::from(value);
-        let resolved = if requested.is_absolute() {
-            requested
-        } else {
-            self.base.join(requested)
-        };
-        let metadata = std::fs::metadata(&resolved)
-            .map_err(|error| format!("Directory is not accessible: {error}"))?;
-        if !metadata.is_dir() {
-            return Err("Path exists but is not a directory".to_owned());
-        }
-        std::fs::canonicalize(&resolved)
-            .map_err(|error| format!("Directory is not accessible: {error}"))
+        bcode_session_view::catalog::resolve_session_directory(
+            &self.base,
+            self.path.buffer().text(),
+        )
     }
 }
 

@@ -12,6 +12,7 @@ mod queue_tests;
 
 #[cfg(feature = "client")]
 mod actions;
+pub mod catalog;
 pub mod child_activity;
 pub mod child_attention;
 pub mod compaction_activity;

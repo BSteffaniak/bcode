@@ -2849,7 +2849,7 @@ impl ChatLoopState {
                     self.session_picker_launch_directory.clone(),
                 )
             },
-            query: super::session_picker::catalog_query_from_filter(
+            query: bcode_session_view::catalog::catalog_query_from_filter(
                 picker.filter().buffer().text(),
             ),
             cursor: picker.catalog_cursor().cloned(),

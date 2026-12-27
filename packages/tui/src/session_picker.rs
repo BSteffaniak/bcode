@@ -15,6 +15,7 @@ use bcode_session_search::continuation::SearchRun;
 use bcode_session_search::{
     HydratedSessionSearchHit, SessionSearchPlanPolicy, SessionSearchRequest,
 };
+use bcode_session_view::catalog::{session_label, session_location_label, split_origin_filter};
 use bcode_session_view::navigation::{SessionNavigationKey, SessionTreeRow, project_session_tree};
 use bmux_tui::prelude::Line as ListItem;
 use bmux_tui::prelude::{Line, Span, Style};
@@ -1010,35 +1011,6 @@ fn search_result_item(
     ])
 }
 
-/// Filter prefix that selects sessions by the application that created them.
-const ORIGIN_FILTER_PREFIX: &str = "origin:";
-
-/// Split picker filter text into an origin filter (`origin:<app id>`) and free text.
-///
-/// The remaining words are the catalog text query. An `origin:` token without a value is
-/// ignored rather than matching nothing.
-#[must_use]
-pub fn catalog_query_from_filter(filter: &str) -> bcode_session_models::SessionCatalogQuery {
-    let (origin, text) = split_origin_filter(filter);
-    bcode_session_models::SessionCatalogQuery {
-        text: Some(text),
-        origin: origin.map(bcode_session_models::SessionOriginFilter::app),
-    }
-}
-
-fn split_origin_filter(filter: &str) -> (Option<String>, String) {
-    let mut origin = None;
-    let mut words = Vec::new();
-    for word in filter.split_whitespace() {
-        match word.strip_prefix(ORIGIN_FILTER_PREFIX) {
-            Some(app_id) if !app_id.is_empty() => origin = Some(app_id.to_ascii_lowercase()),
-            Some(_) => {}
-            None => words.push(word),
-        }
-    }
-    (origin, words.join(" "))
-}
-
 /// The "needs you" badge of a session with `count` pending inbox items.
 fn waiting_badge(count: u32) -> String {
     if count == 1 {
@@ -1049,21 +1021,7 @@ fn waiting_badge(count: u32) -> String {
 }
 
 fn session_item(session: &SessionSummary, muted: Style) -> ListItem {
-    let name = session.display_title();
-    let display_name = session.import.as_ref().map_or_else(
-        || name.to_owned(),
-        |import| {
-            if import.imported_at_ms == 0 {
-                format!("[{} import] {name}", import.source_id)
-            } else {
-                format!("[{}] {name}", import.source_id)
-            }
-        },
-    );
-    let display_name = match &session.origin {
-        Some(origin) => format!("[{}] {display_name}", origin.label()),
-        None => display_name,
-    };
+    let display_name = session_label(session);
     let id = session.id.to_string();
     let cwd = display_from_current_dir(&session.working_directory).to_string();
     let mut spans = vec![
@@ -1078,30 +1036,6 @@ fn session_item(session: &SessionSummary, muted: Style) -> ListItem {
     spans.push(Span::raw("  ·  "));
     spans.push(Span::styled(format!("#{}", &id[..8]), muted));
     Line::from_spans(spans)
-}
-
-/// Render the owning state location for a session, when aggregated discovery spans more
-/// than one location.
-///
-/// The primary location is not labeled, because labeling every row would be noise in the
-/// common single-location case. Ambiguity is always labeled: a session claimed by more than
-/// one location cannot be opened until explicit maintenance resolves the conflict, so the
-/// picker must say so rather than silently offering one claim.
-fn session_location_label(session: &SessionSummary) -> Option<String> {
-    let location = session.location.as_ref()?;
-    if location.ambiguous {
-        return Some("(ambiguous location — needs maintenance)".to_owned());
-    }
-    if location.primary {
-        return None;
-    }
-    Some(format!(
-        "({})",
-        location
-            .profile
-            .clone()
-            .unwrap_or_else(|| location.location_id.clone())
-    ))
 }
 
 fn session_matches(session: &SessionSummary, query: &str) -> bool {
@@ -1474,13 +1408,17 @@ mod tests {
         assert!(!super::session_matches(&native, "origin:bdata"));
         assert!(super::session_matches(&app_session, "bdata app"));
 
-        let query = super::catalog_query_from_filter("origin:BData  query plan");
+        let query =
+            bcode_session_view::catalog::catalog_query_from_filter("origin:BData  query plan");
         assert_eq!(query.text.as_deref(), Some("query plan"));
         assert_eq!(
             query.origin,
             Some(bcode_session_models::SessionOriginFilter::app("bdata"))
         );
-        assert_eq!(super::catalog_query_from_filter("origin: x").origin, None);
+        assert_eq!(
+            bcode_session_view::catalog::catalog_query_from_filter("origin: x").origin,
+            None
+        );
     }
 
     #[test]
