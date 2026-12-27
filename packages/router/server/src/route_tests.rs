@@ -761,6 +761,34 @@ async fn an_expired_pool_does_not_count() {
 }
 
 #[tokio::test]
+async fn a_pool_of_the_standard_tier_counts_under_the_name_that_openai_uses() {
+    let provider = Provider::choosing("good").await;
+    let config = parse(
+        config(&provider, &provider),
+        &json!({
+            "router": {"default_judge": false},
+            "providers": {"first": {
+                "base_url": "https://api.openai.com/v1",
+                "resource_pools": [{
+                    "id": "standard",
+                    "applies_to": {"attributes": {"service_tier": "standard"}},
+                }],
+            }},
+        }),
+    );
+    for (tier, sent, pools) in [
+        ("standard", "default", vec!["standard"]),
+        ("priority", "priority", vec![]),
+    ] {
+        let route = planned(&config, &request(&json!({"service_tier": tier}))).await;
+
+        let controls = route.decision.request_controls;
+        assert_eq!(controls.service_tier.as_deref(), Some(sent));
+        assert_eq!(controls.resource_pools, pools, "{tier}");
+    }
+}
+
+#[tokio::test]
 async fn telemetry_and_headers_tell_what_was_sent() {
     let provider = Provider::choosing("good").await;
     let config = parse(

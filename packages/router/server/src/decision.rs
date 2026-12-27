@@ -562,6 +562,8 @@ fn selector_matches_controls(
         } else if key == "latency_class" || key == "service_tier" {
             model.attributes.get("latency_class") == Some(value)
                 || controls.service_tier.as_ref() == Some(value)
+                // OpenAI is sent `default` for the tier that brouter calls `standard`.
+                || (value == "standard" && controls.service_tier.as_deref() == Some("default"))
         } else {
             model.attributes.get(key) == Some(value)
         }
