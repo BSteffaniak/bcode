@@ -81,8 +81,9 @@ enum Command {
     Verify {
         /// Provider id to verify. Supports `openai` and `bedrock`.
         ///
-        /// `bedrock` verifies `OpenAI` models hosted on the Bedrock Mantle endpoint and requires
-        /// `AWS_BEARER_TOKEN_BEDROCK`.
+        /// `bedrock` reaches only `OpenAI` models hosted on the Bedrock Mantle endpoint and requires
+        /// `AWS_BEARER_TOKEN_BEDROCK`. Other Bedrock catalog models are tried too and reported as
+        /// failed, so select the `OpenAI` ones with `--id-pattern '*openai.*'`.
         #[arg(long, default_value = "openai")]
         provider: String,
         /// Prompt sent to each model.

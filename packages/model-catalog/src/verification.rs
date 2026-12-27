@@ -56,6 +56,9 @@ impl std::fmt::Display for VerificationAuthMode {
 #[derive(Debug, Clone)]
 pub struct VerificationOptions {
     /// Provider id to verify: `openai` or `bedrock`.
+    ///
+    /// `bedrock` reaches only `OpenAI` models. Other Bedrock catalog models are tried too and
+    /// reported as failed, so select the `OpenAI` ones with the `id_pattern` `*openai.*`.
     pub provider: String,
     /// Prompt sent to each model.
     pub prompt: String,
