@@ -45,6 +45,9 @@ uuid                       = { workspace = true, features = ["std", "v4"] }
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process", "std", "time"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_SystemInformation"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 

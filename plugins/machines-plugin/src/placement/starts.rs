@@ -32,12 +32,7 @@ pub struct Clock {
 
 impl Clock {
     pub fn now() -> Self {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let clock = rustix::time::ClockId::Boottime;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let clock = rustix::time::ClockId::Monotonic;
-        let steady = rustix::time::clock_gettime(clock).tv_sec;
-        let steady = u64::try_from(steady).unwrap_or_default();
+        let steady = since_start();
         Self {
             wall: crate::cli::now(),
             // Tests look back also on a computer that was just started.
@@ -53,6 +48,24 @@ impl Clock {
             None => self.steady,
         }
     }
+}
+
+/// Seconds since this computer started, also those in which it slept where the system counts them.
+#[cfg(unix)]
+fn since_start() -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let clock = rustix::time::ClockId::Boottime;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let clock = rustix::time::ClockId::Monotonic;
+    u64::try_from(rustix::time::clock_gettime(clock).tv_sec).unwrap_or_default()
+}
+
+/// Seconds since this computer started, also those in which it slept.
+#[cfg(windows)]
+fn since_start() -> u64 {
+    // SAFETY: it takes nothing and only reads a counter.
+    let milliseconds = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    milliseconds / 1000
 }
 
 /// How far a start is.

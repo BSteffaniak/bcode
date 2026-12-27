@@ -362,7 +362,6 @@ pub fn wake() {
 
 /// Start the process that moves work on, unless it runs.
 fn start_watch() -> Result<(), String> {
-    use std::os::unix::process::CommandExt as _;
     // The program of a test runs tests, whatever it is told.
     if cfg!(test) {
         return Ok(());
@@ -370,21 +369,35 @@ fn start_watch() -> Result<(), String> {
     let start = || {
         let log = record::directory().join("watch.log");
         let log = OpenOptions::new().create(true).append(true).open(log)?;
-        std::process::Command::new(std::env::current_exe()?)
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command
             .args(["machine", "watch"])
             .env(WATCHED, "1")
             // It goes on for the user, also when an agent's command started it.
             .env_remove("BCODE_SESSION_ID")
-            .current_dir("/")
-            // Closing the terminal does not end it.
-            .process_group(0)
+            .current_dir(std::path::MAIN_SEPARATOR_STR)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
-            .stderr(log)
-            .spawn()
-            .map(drop)
+            .stderr(log);
+        outlive_terminal(&mut command);
+        command.spawn().map(drop)
     };
     start().map_err(|error: std::io::Error| format!("its work will not move on by itself: {error}"))
+}
+
+/// Closing the terminal does not end what `command` starts.
+fn outlive_terminal(command: &mut std::process::Command) {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(command, 0);
+    // A console without a window, which what it starts shares. Without any, each of those would
+    // open a window.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(
+        command,
+        0x0800_0000 | 0x0000_0200, // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    );
+    #[cfg(not(any(unix, windows)))]
+    let _ = command;
 }
 
 /// Move the work of every machine on that is about to end. Returns when there is none.

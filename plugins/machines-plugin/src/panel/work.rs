@@ -22,6 +22,7 @@ const MOST_TOLD: usize = 4000;
 /// Between two reads of what a program says.
 const READ_EVERY: Duration = Duration::from_millis(100);
 /// How long a program has to end by itself when it is cancelled.
+#[cfg(unix)]
 const PATIENCE: Duration = Duration::from_millis(500);
 /// How long is kept what those said that went on without the panel.
 const KEPT: Duration = Duration::from_hours(7 * 24);
