@@ -143,7 +143,8 @@ pub struct WorktreeCreateOperationError {
     /// Secret-safe diagnostic message.
     pub message: String,
     /// Worktree path when session finalization failed after creation. It is absent for other
-    /// failures, including setup failures that can leave a created worktree behind.
+    /// failures. A failed setup is no failure of the creation; see
+    /// [`WorktreeCreateResponse::setup_failed`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_path: Option<PathBuf>,
 }
@@ -188,8 +189,12 @@ pub struct WorktreeCreateResponse {
     pub branch: Option<String>,
     /// Whether a new branch was requested.
     pub created_branch: bool,
-    /// Whether setup was attempted.
+    /// Whether the configured setup ran to its end. `direnv allow` does not count here.
     pub setup_applied: bool,
+    /// Whether a setup step or `direnv allow` failed, so that the worktree exists but is not ready
+    /// for work that needs its setup. `warnings` say what failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setup_failed: bool,
     /// Creation-time provenance. Older responses omit this; absence is unknown,
     /// not proof that the source was clean or that contributions were integrated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,7 +202,8 @@ pub struct WorktreeCreateResponse {
     /// Updated or created session when requested.
     #[serde(default)]
     pub session: Option<SessionSummary>,
-    /// What creation left undone although it succeeded, for the user to read. Names no paths.
+    /// What creation left undone although it succeeded, for the user to read. Holds no absolute
+    /// path of its own and no output of a program.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }

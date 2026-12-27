@@ -586,7 +586,7 @@ fn list_definition() -> ToolDefinition {
 fn create_definition() -> ToolDefinition {
     ToolDefinition {
         name: "worktree.create".to_string(),
-        description: "Create a Git worktree using Bcode worktree configuration.".to_string(),
+        description: "Create a Git worktree using Bcode worktree configuration. When its setup fails, the result still names the created worktree, with setup_failed and what to do in warnings.".to_string(),
         input_schema: json!({
             "type": "object",
             "required": ["name"],
@@ -896,6 +896,32 @@ pub(crate) mod tests {
             ),
             ""
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_create_names_the_worktree_when_its_setup_fails() {
+        let repo = committed_repository();
+        std::fs::write(
+            repo.path().join("worktree.config.toml"),
+            "postSetup = [\"exit 3\"]\n",
+        )
+        .expect("setup config");
+        let descriptor = WorktreePreparationDescriptor {
+            cwd: Some(repo.path().to_path_buf()),
+            path: None,
+        };
+        let response = invoke_create(
+            &create_invocation(serde_json::json!({"name": "half"})),
+            &descriptor,
+        );
+        assert!(!response.is_error, "{}", response.output);
+        let result: serde_json::Value = serde_json::from_str(&response.output).expect("JSON");
+        assert!(Path::new(result["path"].as_str().expect("path")).is_dir());
+        assert_eq!(result["branch"], "bcode/half");
+        assert_eq!(result["setup_failed"], true);
+        let warning = result["warnings"][0].as_str().expect("warning");
+        assert!(warning.contains("`exit 3`"), "{warning}");
     }
 
     #[test]

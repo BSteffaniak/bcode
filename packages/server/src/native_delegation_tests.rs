@@ -1111,6 +1111,50 @@ async fn delegations_can_run_children_in_a_new_worktree() {
     drop(fixture);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn no_child_starts_in_a_worktree_whose_setup_failed() {
+    let fixture = Fixture::new().await;
+    let repository = repository();
+    std::fs::write(
+        repository.path().join("worktree.config.toml"),
+        "postSetup = [\"exit 3\"]\n",
+    )
+    .unwrap();
+    let parent = fixture
+        .state
+        .sessions
+        .create_session(None, repository.path().canonicalize().unwrap())
+        .await
+        .unwrap();
+    let child_id = SessionId::new();
+    let mut request = delegate_request(child_id);
+    request.create_worktree = Some(bcode_session_models::delegation::NativeWorktreeCreation {
+        name: "lane".into(),
+    });
+    let (code, message) = fixture
+        .failure(
+            parent.id,
+            native_delegation_contract::OP_DELEGATE.as_str(),
+            serde_json::to_value(&request).unwrap(),
+        )
+        .await;
+    assert_eq!(code, "native_delegation_worktree_failed");
+    assert!(message.contains(".bcode/worktrees/lane"), "{message}");
+    assert!(message.contains("`exit 3`"), "{message}");
+    assert!(repository.path().join(".bcode/worktrees/lane").is_dir());
+    assert!(
+        fixture
+            .state
+            .sessions
+            .session_summary_non_owning(child_id)
+            .await
+            .is_err(),
+        "no child is created"
+    );
+    drop(fixture);
+}
+
 #[tokio::test]
 async fn children_can_work_in_another_local_repository() {
     let fixture = Fixture::new().await;

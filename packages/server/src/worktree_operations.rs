@@ -27,7 +27,7 @@ pub fn list(
     bcode_worktree::list_worktrees(cwd)
 }
 
-/// Normalize domain failures without publishing Git stderr, paths, or setup output.
+/// Normalize domain failures without publishing Git stderr or paths.
 #[must_use]
 pub fn normalize_error(
     error: &bcode_worktree::WorktreeError,
@@ -45,9 +45,6 @@ pub fn normalize_error(
                 code: "worktree_remove_refused".into(),
                 message: refusal.to_string(),
             };
-        }
-        bcode_worktree::WorktreeError::Setup(_) => {
-            ("worktree_setup_failed", "worktree setup failed")
         }
         bcode_worktree::WorktreeError::Io(_) => {
             ("worktree_io_failed", "worktree filesystem operation failed")
@@ -69,10 +66,6 @@ mod tests {
                 "worktree_invalid_request",
             ),
             (
-                bcode_worktree::WorktreeError::Setup("credential-output".into()),
-                "worktree_setup_failed",
-            ),
-            (
                 bcode_worktree::WorktreeError::Io(std::io::Error::other("secret-path")),
                 "worktree_io_failed",
             ),
@@ -81,7 +74,6 @@ mod tests {
             let public = super::normalize_error(&error);
             assert_eq!(public.code, code);
             assert!(!public.message.contains("secret-path"));
-            assert!(!public.message.contains("credential-output"));
         }
     }
 

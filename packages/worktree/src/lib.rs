@@ -11,6 +11,7 @@ use bcode_worktree_models::{
     WorktreeListResponse, WorktreeRemoveResponse,
 };
 use sha2::{Digest as _, Sha256};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use thiserror::Error;
@@ -19,6 +20,7 @@ use worktree_setup_git::{
     WorktreeCreateOptions, create_worktree as setup_create_worktree, discover_repo, get_repo_root,
     get_workdir, get_worktrees, remove_worktree as setup_remove_worktree,
 };
+use worktree_setup_operations::OperationError;
 
 /// Errors returned by Bcode worktree operations.
 #[derive(Debug, Error)]
@@ -32,9 +34,6 @@ pub enum WorktreeError {
     /// Worktree removal was refused.
     #[error("worktree removal refused: {0}")]
     RemoveRefused(#[from] RemoveRefusal),
-    /// Worktree setup failed.
-    #[error("worktree setup failed: {0}")]
-    Setup(String),
     /// I/O failed.
     #[error("worktree I/O failed: {0}")]
     Io(#[from] std::io::Error),
@@ -193,18 +192,29 @@ pub fn validate_registered_worktree(
 /// anywhere else is not trusted and gives a warning in the response. An `.envrc` in a directory
 /// above is ignored.
 ///
+/// When setup or `direnv allow` fails, the worktree stays and is returned with `setup_failed` and a
+/// warning that names the step. A caller that needs a fully set up worktree must check
+/// `setup_failed`.
+///
 /// # Errors
 ///
 /// Returns an error when `cwd` or `request.path` is relative, the request is invalid, repository
 /// inspection fails, no unique name is free, the starting commit or source checkout cannot be
-/// resolved, or git worktree creation fails.
-///
-/// An error is also returned when reading the new checkout's `HEAD`, automatic setup, or
-/// `direnv allow` fails. These happen after creation, and the new worktree is not removed.
+/// resolved, or git worktree creation fails. What fails after that is a warning.
 pub fn create_worktree(
     config: &BcodeConfig,
     request: &WorktreeCreateRequest,
     cwd: &Path,
+) -> Result<WorktreeCreateResponse, WorktreeError> {
+    create_worktree_with_direnv(config, request, cwd, "direnv")
+}
+
+/// [`create_worktree`], running `direnv` as the direnv program.
+fn create_worktree_with_direnv(
+    config: &BcodeConfig,
+    request: &WorktreeCreateRequest,
+    cwd: &Path,
+    direnv: &str,
 ) -> Result<WorktreeCreateResponse, WorktreeError> {
     require_absolute(cwd)?;
     validate_create_request(request)?;
@@ -249,22 +259,40 @@ pub fn create_worktree(
             force: request.force,
         },
     )?;
-    let provenance = bcode_worktree_models::WorktreeCreationProvenance {
-        source_directory,
-        base_commit: current_head_ref(&path)?,
-        source_has_local_changes,
-    };
-    let setup_applied = if config.worktree.setup.enabled && !request.no_setup {
-        apply_setup(config, &repo_root, &path)?;
-        true
-    } else {
-        false
-    };
     let mut warnings = Vec::new();
+    let provenance = current_head_ref(&path).ok().map(|base_commit| {
+        bcode_worktree_models::WorktreeCreationProvenance {
+            source_directory,
+            base_commit,
+            source_has_local_changes,
+        }
+    });
+    if provenance.is_none() {
+        warnings.push("the commit of the new worktree could not be read".to_owned());
+    }
+    let mut setup_failed = false;
+    let mut setup_applied = false;
+    if config.worktree.setup.enabled && !request.no_setup {
+        match apply_setup(config, &repo_root, &path) {
+            Ok(()) => setup_applied = true,
+            Err(reason) => {
+                setup_failed = true;
+                warnings.push(format!(
+                    "worktree setup is incomplete: {reason}. Later setup steps did not run. Finish \
+                     the setup in the worktree before you rely on it."
+                ));
+            }
+        }
+    }
     if config.worktree.setup.direnv_allow && !request.no_setup {
         match direnv_file_in(&path, &repo_root) {
             DirenvFile::Missing => {}
-            DirenvFile::Trusted(envrc) => allow_direnv(&path, &envrc)?,
+            DirenvFile::Trusted(envrc) => {
+                if let Err(warning) = allow_direnv(direnv, &path, &envrc) {
+                    setup_failed = true;
+                    warnings.push(warning);
+                }
+            }
             DirenvFile::Elsewhere => warnings.push(DIRENV_NOT_ALLOWED.to_owned()),
         }
     }
@@ -274,7 +302,8 @@ pub fn create_worktree(
         branch,
         created_branch,
         setup_applied,
-        provenance: Some(provenance),
+        setup_failed,
+        provenance,
         session: None,
         warnings,
     })
@@ -786,32 +815,42 @@ fn direnv_file_in(worktree: &Path, main_worktree: &Path) -> DirenvFile {
     }
 }
 
-fn allow_direnv(worktree: &Path, envrc: &Path) -> Result<(), WorktreeError> {
-    let output = Command::new("direnv")
+/// Run `direnv allow`. The error is the warning to show; like every warning it holds no program
+/// output and no path, because it can cross public boundaries.
+fn allow_direnv(direnv: &str, worktree: &Path, envrc: &Path) -> Result<(), String> {
+    let status = Command::new(direnv)
         .arg("allow")
         .arg(envrc)
         .current_dir(worktree)
         .output()
-        .map_err(|error| {
-            WorktreeError::Setup(format!(
-                "direnv_allow is enabled, but `direnv allow {}` could not run: {error}",
-                display_from_current_dir(envrc)
-            ))
-        })?;
-    if output.status.success() {
-        return Ok(());
-    }
-    Err(WorktreeError::Setup(format!(
-        "direnv_allow is enabled, but `direnv allow {}` failed with status {}: {}",
-        display_from_current_dir(envrc),
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
-    )))
+        .map(|output| output.status);
+    let (reason, remedy) = match status {
+        Ok(status) if status.success() => return Ok(()),
+        Ok(status) => (
+            format!("`direnv allow` failed with {status}"),
+            "Run `direnv allow` in the worktree to see why.",
+        ),
+        Err(error) if error.kind() == ErrorKind::NotFound => (
+            "direnv is not installed".to_owned(),
+            "Install direnv, then run `direnv allow` in the worktree.",
+        ),
+        Err(error) => (
+            format!("direnv could not be started: {}", error.kind()),
+            "Run `direnv allow` in the worktree once it works.",
+        ),
+    };
+    Err(format!(
+        "direnv_allow is enabled, but the .envrc of the new worktree was not allowed: {reason}. \
+         {remedy}"
+    ))
 }
 
-fn apply_setup(config: &BcodeConfig, repo_root: &Path, path: &Path) -> Result<(), WorktreeError> {
-    let config_paths =
-        discover_configs(repo_root).map_err(|error| WorktreeError::Setup(error.to_string()))?;
+/// Apply the repository's setup to the worktree at `path`, up to the first step that fails.
+///
+/// The error says which step failed and why, without program output and absolute paths.
+fn apply_setup(config: &BcodeConfig, repo_root: &Path, path: &Path) -> Result<(), String> {
+    let config_paths = discover_configs(repo_root)
+        .map_err(|_| "the setup configuration files could not be searched for".to_owned())?;
     if config_paths.is_empty() {
         return Ok(());
     }
@@ -825,7 +864,7 @@ fn apply_setup(config: &BcodeConfig, repo_root: &Path, path: &Path) -> Result<()
     let selected = if let Some(profile) = config.worktree.setup.profile.as_deref() {
         let profile_names = vec![profile.to_string()];
         let resolved = resolve_profiles(&profile_names, &loaded, repo_root)
-            .map_err(|error| WorktreeError::Setup(error.to_string()))?;
+            .map_err(|_| format!("the setup profile `{profile}` could not be resolved"))?;
         resolved
             .config_indices
             .into_iter()
@@ -840,8 +879,15 @@ fn apply_setup(config: &BcodeConfig, repo_root: &Path, path: &Path) -> Result<()
             overwrite_existing: false,
             allow_path_escape: loaded_config.config.allow_path_escape.unwrap_or(false),
         };
-        worktree_setup_operations::apply_config(loaded_config, repo_root, path, &options)
-            .map_err(|error| WorktreeError::Setup(error.to_string()))?;
+        worktree_setup_operations::apply_config(loaded_config, repo_root, path, &options).map_err(
+            |error| {
+                format!(
+                    "the files that `{}` names could not all be copied or linked: {}",
+                    loaded_config.relative_path,
+                    file_operation_failure(&error, repo_root, path)
+                )
+            },
+        )?;
         for command in &loaded_config.config.post_setup {
             run_setup_command(path, command)?;
         }
@@ -849,26 +895,92 @@ fn apply_setup(config: &BcodeConfig, repo_root: &Path, path: &Path) -> Result<()
     Ok(())
 }
 
-fn run_setup_command(cwd: &Path, command: &str) -> Result<(), WorktreeError> {
-    let output = if cfg!(windows) {
-        Command::new("cmd")
-            .args(["/C", command])
-            .current_dir(cwd)
-            .output()?
-    } else {
-        Command::new("sh")
-            .args(["-c", command])
-            .current_dir(cwd)
-            .output()?
+/// Why copying or linking files failed. Names the file only by its path in a worktree.
+fn file_operation_failure(error: &OperationError, repo_root: &Path, worktree: &Path) -> String {
+    let (file, cause) = match error {
+        OperationError::IoError { path, source } => (Some(path), source.kind().to_string()),
+        OperationError::SymlinkError { target, error, .. }
+        | OperationError::CopyError { target, error, .. } => {
+            (Some(target), error.kind().to_string())
+        }
+        OperationError::CopyStrategyConflict { target, .. } => {
+            (Some(target), "conflicting copy strategies".to_owned())
+        }
+        OperationError::GitError(_) => (None, "a Git operation failed".to_owned()),
+        OperationError::CopyModuleError(_) => (None, "copying failed".to_owned()),
     };
-    if output.status.success() {
-        return Ok(());
+    // The worktree usually lies inside the repository, so its own prefix comes first.
+    file.and_then(|file| {
+        file.strip_prefix(worktree)
+            .or_else(|_| file.strip_prefix(repo_root))
+            .ok()
+    })
+    .map_or_else(
+        || cause.clone(),
+        |file| format!("{cause} (`{}`)", file.display()),
+    )
+}
+
+/// Run one `postSetup` command. The error names the command, but holds none of its output, which
+/// could contain secrets.
+fn run_setup_command(cwd: &Path, command: &str) -> Result<(), String> {
+    let (shell, flag) = if cfg!(windows) {
+        ("cmd", "/C")
+    } else {
+        ("sh", "-c")
+    };
+    let output = Command::new(shell)
+        .args([flag, command])
+        .current_dir(cwd)
+        .output();
+    let reason = match output {
+        Ok(output) if output.status.success() => return Ok(()),
+        Ok(output) if output.status.code() == Some(127) => {
+            missing_program(&String::from_utf8_lossy(&output.stderr)).map_or_else(
+                || "failed because a program that it runs was not found".to_owned(),
+                |program| format!("failed because `{program}` is not installed"),
+            )
+        }
+        Ok(output) => format!(
+            "failed with {}; run it in the worktree to see why",
+            output.status
+        ),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            format!("could not run because `{shell}` is not installed")
+        }
+        Err(error) => format!("could not be started: {}", error.kind()),
+    };
+    Err(format!(
+        "the setup command `{}` {reason}",
+        command_summary(command)
+    ))
+}
+
+/// The program that a POSIX shell reports as not found on the last line of its `stderr`. Only a
+/// plain program name is taken from there, nothing else that a command may have printed.
+fn missing_program(stderr: &str) -> Option<&str> {
+    let line = stderr.trim_end().lines().next_back()?;
+    let line = line
+        .strip_suffix(": command not found")
+        .or_else(|| line.strip_suffix(": not found"))?;
+    let program = line.rsplit(": ").next()?;
+    let is_name = !program.is_empty()
+        && program
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'));
+    is_name.then_some(program)
+}
+
+/// The start of `command` that identifies it on one line.
+fn command_summary(command: &str) -> String {
+    const MAX_CHARS: usize = 80;
+    let command = command.trim();
+    let line = command.lines().next().unwrap_or_default();
+    let mut summary = line.chars().take(MAX_CHARS).collect::<String>();
+    if summary.len() < command.len() {
+        summary.push('…');
     }
-    Err(WorktreeError::Setup(format!(
-        "setup command failed with status {}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    )))
+    summary
 }
 
 const fn base_ref_from_config(config: WorktreeBaseRefConfig) -> WorktreeBaseRef {
@@ -1501,6 +1613,143 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(response.path.join(".env")).expect("env should be copied"),
             "TOKEN=test\n"
+        );
+    }
+
+    /// Create a worktree with setup in a repository with `setup` as its setup config, a tracked
+    /// `.envrc` and `direnv` as the direnv program. Whatever fails, the worktree is there.
+    #[cfg(unix)]
+    fn create_with_setup(
+        setup: &str,
+        direnv: Option<&str>,
+    ) -> (TempRepo, bcode_worktree_models::WorktreeCreateResponse) {
+        let repo = TempRepo::init();
+        std::fs::write(repo.root.join(".envrc"), "use flake\n").expect("envrc");
+        run(&repo.root, &["add", ".envrc"]);
+        run(&repo.root, &["commit", "-m", "envrc"]);
+        std::fs::write(repo.root.join("worktree.config.toml"), setup).expect("setup config");
+        let mut config = bcode_config::BcodeConfig::default();
+        config.worktree.setup.direnv_allow = direnv.is_some();
+        let mut request = create_request("Half Done");
+        request.no_setup = false;
+
+        let response = super::create_worktree_with_direnv(
+            &config,
+            &request,
+            &repo.root,
+            direnv.unwrap_or("bcode-test-unused"),
+        )
+        .expect("the worktree exists, so it is returned");
+
+        assert!(response.path.join("README.md").is_file());
+        assert_eq!(response.branch.as_deref(), Some("bcode/half-done"));
+        for warning in &response.warnings {
+            assert!(
+                !warning.contains(&*repo.root.to_string_lossy()),
+                "{warning}"
+            );
+        }
+        (repo, response)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_direnv_leaves_a_worktree_with_a_warning() {
+        let (_repo, response) = create_with_setup("", Some("bcode-test-no-such-direnv"));
+        assert!(response.setup_failed);
+        assert!(response.setup_applied, "the other setup went well");
+        let [warning] = response.warnings.as_slice() else {
+            panic!("one warning: {:?}", response.warnings);
+        };
+        assert!(warning.contains("direnv is not installed"), "{warning}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_direnv_leaves_a_worktree_with_a_warning() {
+        let (_repo, response) = create_with_setup("", Some("false"));
+        assert!(response.setup_failed);
+        let [warning] = response.warnings.as_slice() else {
+            panic!("one warning: {:?}", response.warnings);
+        };
+        assert!(
+            warning.contains("`direnv allow` failed with exit status: 1"),
+            "{warning}"
+        );
+
+        let (_repo, response) = create_with_setup("", Some("true"));
+        assert!(!response.setup_failed);
+        assert_eq!(response.warnings, Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_setup_command_leaves_a_worktree_with_a_warning() {
+        let setup = r#"postSetup = ["echo no >&2; exit 3", "touch later"]"#;
+        // Direnv does not depend on the setup and is still asked.
+        let (_repo, response) = create_with_setup(setup, Some("false"));
+        assert!(response.setup_failed);
+        assert!(!response.setup_applied);
+        assert!(!response.path.join("later").exists());
+        let [warning, direnv] = response.warnings.as_slice() else {
+            panic!("two warnings: {:?}", response.warnings);
+        };
+        assert!(warning.contains("`echo no >&2; exit 3`"), "{warning}");
+        assert!(warning.contains("failed with exit status: 3"), "{warning}");
+        assert!(warning.contains("Later setup steps did not run"));
+        assert!(direnv.contains("direnv allow"), "{direnv}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_setup_command_whose_program_is_missing_names_the_program() {
+        let setup = r#"postSetup = ["true && bcode-test-no-such-tool --install"]"#;
+        let (_repo, response) = create_with_setup(setup, None);
+        assert!(response.setup_failed);
+        assert!(
+            response.warnings[0].contains("`bcode-test-no-such-tool` is not installed"),
+            "{:?}",
+            response.warnings
+        );
+        // Anything else that a command printed stays out of the warning.
+        assert_eq!(super::missing_program("key: a secret: not found\n"), None);
+        assert_eq!(super::missing_program("credential-output\n"), None);
+        let output =
+            super::run_setup_command(&response.path, "printf 'credential-%s' output >&2; exit 3")
+                .expect_err("it fails");
+        assert!(!output.contains("credential-output"), "{output}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_setup_cannot_link_leaves_a_worktree_with_a_warning() {
+        let setup = "symlinks = [\"shared/file\"]\n";
+        let repo = TempRepo::init();
+        std::fs::create_dir(repo.root.join("shared")).expect("shared directory");
+        std::fs::write(repo.root.join("shared/file"), "mine\n").expect("shared file");
+        std::fs::write(repo.root.join("worktree.config.toml"), setup).expect("setup config");
+        // In the checkout, `shared` is a file, so nothing can be linked below it.
+        run(&repo.root, &["checkout", "-q", "-b", "other"]);
+        std::fs::rename(repo.root.join("shared"), repo.root.join("kept")).expect("move away");
+        std::fs::write(repo.root.join("shared"), "a file\n").expect("file");
+        run(&repo.root, &["add", "shared"]);
+        run(&repo.root, &["commit", "-m", "shared is a file"]);
+        run(&repo.root, &["checkout", "-q", "main"]);
+        std::fs::rename(repo.root.join("kept"), repo.root.join("shared")).expect("move back");
+        let mut request = create_request("linked");
+        request.no_setup = false;
+        request.revision = Some("other".to_owned());
+
+        let response = create_worktree(&bcode_config::BcodeConfig::default(), &request, &repo.root)
+            .expect("the worktree exists, so it is returned");
+
+        assert!(response.setup_failed);
+        let warning = &response.warnings[0];
+        assert!(warning.contains("`worktree.config.toml`"), "{warning}");
+        assert!(warning.contains("shared"), "{warning}");
+        assert!(
+            !warning.contains(&*repo.root.to_string_lossy()),
+            "{warning}"
         );
     }
 

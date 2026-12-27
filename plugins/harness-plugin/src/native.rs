@@ -320,7 +320,7 @@ pub fn native_failure(session_id: Option<&str>, stage: &str, failure: &CallFailu
                     "No worktree was created and no child was started because the filesystem for new worktrees is low on space; detail says how much is free. Free space there (remove worktrees whose work is integrated, or build outputs you no longer need) and retry, or delegate without worktree_name. Tell the user if you cannot free space safely."
                 }
                 "native_delegation_worktree_failed" => {
-                    "No worktree was created for the child, so no child was started; detail says why. Retry without worktree_name to run the child in this workspace, or fix the repository state."
+                    "No worktree was ready for the child, so no child was started; detail says why, and names a worktree that was created but whose setup failed. Fix the cause, finish that setup and delegate with cwd, or retry without worktree_name to run the child in this workspace."
                 }
                 "native_delegation_queue_full" => {
                     "The work queue is full; wait for queued tasks to start, or cancel some with harness.dequeue."

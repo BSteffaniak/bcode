@@ -89,7 +89,8 @@ maximum parallel throughput; integrate each child's branch afterwards (merge or 
   never creates a second worktree. A retry after the worktree was created but the child was not
   creates the next free name.
 * Delegation never removes worktrees or branches. When the child cannot be started after its
-  worktree was created, the failure detail names the kept worktree. Remove a worktree with
+  worktree was created, the failure detail names the kept worktree. That includes a worktree whose
+  setup failed: a child works unattended, so none starts there. Remove a worktree with
   `worktree.remove` (or `bcode worktree remove`) once its work is integrated; removal refuses
   uncommitted or unretained work unless forced, and keeps the branch. A finished child does not
   block it; one that still works or waits does, also when forced (see
@@ -223,7 +224,7 @@ bytes built from fixed text, typed codes and caller-supplied identities, such as
 spawn stage and code of `native_delegation_spawn_failed`, why the parent's account cannot be
 passed to a child for `native_delegation_account_unavailable`, what keeps the account busy for
 `native_delegation_account_busy`, or why a worktree could not be
-created for `native_delegation_worktree_failed`. Details never contain provider, child or
+created or set up for `native_delegation_worktree_failed`. Details never contain provider, child or
 external-agent output, and the plugin forwards them only from the native delegation interface;
 managed external-session failures stay code-only.
 

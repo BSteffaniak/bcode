@@ -200,6 +200,13 @@ pub async fn create_work_worktree(
                 repository.display()
             ))
         })?;
+    if created.setup_failed {
+        return Err(FeedbackClientError::Work(format!(
+            "the worktree {} was created, but its setup failed: {}",
+            created.path.display(),
+            created.warnings.join(" ")
+        )));
+    }
     Ok(WorkWorktree {
         repository: repository.to_owned(),
         path: created.path,

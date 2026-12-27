@@ -1188,7 +1188,6 @@ fn worktree_failure(error: &bcode_worktree::WorktreeError) -> Failure {
     let detail = match error {
         E::InvalidRequest(message) => format!("invalid worktree request: {message}"),
         E::Git(_) => "git could not create the worktree; the parent's workspace must be inside a Git repository whose worktree root is writable".to_owned(),
-        E::Setup(_) => "the worktree's configured setup failed; a partially set up worktree may remain under the configured worktree root (see worktree.list)".to_owned(),
         E::RemoveRefused(_) | E::Io(_) => "the worktree could not be created".to_owned(),
     };
     Failure::new(WORKTREE_FAILED, detail)
@@ -1207,6 +1206,8 @@ enum Creation {
 /// Uses the repository's `[worktree]` configuration (root, branch prefix, setup) like
 /// `worktree.create`, serialized with other daemon worktree creations. The worktree is never
 /// removed by delegation. No removal can take it while the caller holds the returned guard.
+///
+/// A child works unattended, so a worktree whose setup failed is refused. The failure names it.
 async fn create_child_worktree(
     state: &ServerState,
     parent: &SessionSummary,
@@ -1256,6 +1257,16 @@ async fn create_child_worktree(
         Ok(Ok(response)) => {
             for warning in &response.warnings {
                 tracing::warn!(parent = %parent.id, worktree = %response.path.display(), "{warning}");
+            }
+            if response.setup_failed {
+                return Err(Failure::new(
+                    WORKTREE_FAILED,
+                    format!(
+                        "the worktree at {} was created, but its setup failed: {}",
+                        response.path.display(),
+                        response.warnings.join(" ")
+                    ),
+                ));
             }
             let worktree = NativeDelegationWorktree {
                 path: response

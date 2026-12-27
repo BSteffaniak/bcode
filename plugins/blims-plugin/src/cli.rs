@@ -3907,6 +3907,15 @@ async fn start_blims_task_work(output: &mut CliOutput, task_id: String) -> Resul
     let session = worktree.session.as_ref().ok_or_else(|| {
         CliError::Blims("task worktree creation did not return a session".to_string())
     })?;
+    if worktree.setup_failed {
+        return Err(CliError::Blims(format!(
+            "the work was not started: the setup of the task worktree {} failed. {} Its session {} \
+             has no task yet.",
+            display_from_current_dir(&worktree.path),
+            worktree.warnings.join(" "),
+            session.id
+        )));
+    }
     send_prepared_prompt(
         &BcodeClient::default_endpoint(),
         session.id,

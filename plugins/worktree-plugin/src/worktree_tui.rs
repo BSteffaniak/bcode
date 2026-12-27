@@ -1476,6 +1476,34 @@ mod tests {
         assert!(directory.join("README.md").is_file());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_setup_is_told_with_the_new_worktree() {
+        let repo = crate::tests::committed_repository();
+        std::fs::write(
+            repo.path().join("worktree.config.toml"),
+            "postSetup = [\"exit 3\"]\n",
+        )
+        .unwrap();
+        let host = inline_host();
+        let mut surface = create_surface(
+            repo.path(),
+            "half",
+            Some(SessionId::new()),
+            Arc::new(|_, _| panic!("no session is created")),
+        );
+        surface.handle_event(&key("enter"), &host);
+        let (note, _) = outcome(surface.poll(&host))
+            .append_text
+            .unwrap()
+            .into_parts();
+        assert!(note.starts_with("Created worktree: "), "{note}");
+        assert!(
+            note.contains("Warning: worktree setup is incomplete"),
+            "{note}"
+        );
+    }
+
     #[test]
     fn failures_are_told_and_leave_a_failed_name_to_edit() {
         let repo = crate::tests::committed_repository();

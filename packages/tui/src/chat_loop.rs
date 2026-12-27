@@ -8454,6 +8454,7 @@ mod scheduler_tests {
                     branch: None,
                     created_branch: false,
                     setup_applied: false,
+                    setup_failed: false,
                     provenance: None,
                     session: Some(session),
                     warnings: vec!["check this".to_owned()],
