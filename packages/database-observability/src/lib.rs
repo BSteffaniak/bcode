@@ -15,7 +15,7 @@ use switchy_database::query::{
 };
 use switchy_database::schema;
 use switchy_database::{
-    Database, DatabaseError, DatabaseTransaction, Row, Savepoint, TransactionMode,
+    Database, DatabaseError, DatabaseTransaction, DatabaseValue, Row, Savepoint, TransactionMode,
 };
 
 fn elapsed_ms(started: Option<Instant>) -> u64 {
@@ -87,6 +87,39 @@ fn record_select_timing(
         format!("database.physical.select_shape.{table}.{shape}.duration_ms"),
         elapsed_ms(started),
     );
+}
+
+/// Record how many rows a select returned, and the bytes of the values in them.
+fn record_rows<'a>(
+    timings: &bcode_metrics::MetricsRegistry,
+    rows: Option<impl IntoIterator<Item = &'a Row>>,
+) {
+    let Some(rows) = rows.filter(|_| timings.is_enabled()) else {
+        return;
+    };
+    let (count, bytes) = rows
+        .into_iter()
+        .fold((0_u64, 0_u64), |(count, bytes), row| {
+            let row_bytes: usize = row
+                .columns
+                .iter()
+                .map(|(_, value)| match value {
+                    DatabaseValue::String(text) | DatabaseValue::StringOpt(Some(text)) => {
+                        text.len()
+                    }
+                    DatabaseValue::Bytes(bytes) | DatabaseValue::BytesOpt(Some(bytes)) => {
+                        bytes.len()
+                    }
+                    _ => size_of::<u64>(),
+                })
+                .sum();
+            (
+                count.saturating_add(1),
+                bytes.saturating_add(u64::try_from(row_bytes).unwrap_or(u64::MAX)),
+            )
+        });
+    timings.record_histogram_aggregate("database.physical.select.returned_rows", count);
+    timings.record_histogram_aggregate("database.physical.select.returned_bytes", bytes);
 }
 
 /// A database decorator that records stable operation metadata without SQL or values.
@@ -265,6 +298,7 @@ impl Database for ObservedDatabase {
     async fn query(&self, query: &SelectQuery<'_>) -> Result<Vec<Row>, DatabaseError> {
         let started = self.metrics.started_at();
         let result = self.inner.query(query).await;
+        record_rows(&self.timings, result.as_ref().ok());
         record_select_timing(&self.timings, query, started);
         self.record(
             DatabaseOperation::Select,
@@ -278,6 +312,7 @@ impl Database for ObservedDatabase {
     async fn query_first(&self, query: &SelectQuery<'_>) -> Result<Option<Row>, DatabaseError> {
         let started = self.metrics.started_at();
         let result = self.inner.query_first(query).await;
+        record_rows(&self.timings, result.as_ref().ok());
         record_select_timing(&self.timings, query, started);
         self.record(
             DatabaseOperation::Select,
@@ -668,6 +703,7 @@ impl Database for ObservedTransaction {
     async fn query(&self, query: &SelectQuery<'_>) -> Result<Vec<Row>, DatabaseError> {
         let started = self.metrics.started_at();
         let result = self.inner.query(query).await;
+        record_rows(&self.timings, result.as_ref().ok());
         record_select_timing(&self.timings, query, started);
         self.record(
             DatabaseOperation::Select,
@@ -681,6 +717,7 @@ impl Database for ObservedTransaction {
     async fn query_first(&self, query: &SelectQuery<'_>) -> Result<Option<Row>, DatabaseError> {
         let started = self.metrics.started_at();
         let result = self.inner.query_first(query).await;
+        record_rows(&self.timings, result.as_ref().ok());
         record_select_timing(&self.timings, query, started);
         self.record(
             DatabaseOperation::Select,
