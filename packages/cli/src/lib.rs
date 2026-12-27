@@ -19651,7 +19651,21 @@ async fn cancel_session_turn(
             .cancel_session_turn_with_options(session_id, clear_queue)
             .await?
     };
+    // The daemon answers for the turn and the waiting messages together.
+    if cancelled && clear_queue && !json {
+        return write_cleared_queue_result(&mut std::io::stdout().lock());
+    }
     print_cancellation_result("turn", cancelled, json)
+}
+
+/// Tell that a cancellation which also clears the queue stopped something.
+fn write_cleared_queue_result(output: &mut impl std::io::Write) -> Result<(), CliError> {
+    writeln!(
+        output,
+        "turn cancellation requested; if no turn ran, only waiting messages were cancelled"
+    )?;
+    output.flush()?;
+    Ok(())
 }
 
 fn print_cancellation_result(kind: &str, cancelled: bool, json: bool) -> Result<(), CliError> {
@@ -29200,6 +29214,22 @@ mod json_stream_output_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_cancellation_that_clears_the_queue_does_not_claim_that_a_turn_ran() {
+        let mut output = Output::default();
+        super::write_cleared_queue_result(&mut output).unwrap();
+        assert_eq!(output.flushes, 1);
+        assert_eq!(
+            output.bytes,
+            b"turn cancellation requested; if no turn ran, only waiting messages were cancelled\n"
+        );
+        let mut output = Output {
+            fail_write: true,
+            ..Output::default()
+        };
+        assert!(super::write_cleared_queue_result(&mut output).is_err());
     }
 
     #[test]
