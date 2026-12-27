@@ -2004,6 +2004,29 @@ impl SessionDb {
         Ok(queued)
     }
 
+    /// Give a queued input new identities and keep its place, because the native agent refused it
+    /// under the present ones. An input that is not held any more stays away.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the write fails or the new identity is already queued.
+    pub async fn renew_queued_native_input(
+        &self,
+        submission_id: &str,
+        new_submission_id: &str,
+        new_attempt_id: &str,
+    ) -> SessionDbResult<()> {
+        validate_storage_writer_contract(&**self.db).await?;
+        self.db
+            .update("native_input_queue")
+            .value("submission_id", new_submission_id.to_owned())
+            .value("attempt_id", new_attempt_id.to_owned())
+            .where_eq("submission_id", submission_id.to_owned())
+            .execute(&**self.db)
+            .await?;
+        Ok(())
+    }
+
     /// Stop holding one queued input: it was sent, or the user withdrew it.
     ///
     /// # Errors
@@ -12307,6 +12330,29 @@ mod tests {
         assert_eq!(
             reopened.queued_native_input().await.expect("list"),
             vec![input("later", 2)]
+        );
+        // Fresh identities keep the message and its place.
+        reopened
+            .queue_native_input(&input("last", 3))
+            .await
+            .expect("queue");
+        for new in ["later.retry1", "somebody else"] {
+            reopened
+                .renew_queued_native_input("later", new, "fresh-attempt")
+                .await
+                .expect("renew");
+        }
+        assert_eq!(
+            reopened.queued_native_input().await.expect("list"),
+            vec![
+                bcode_session_models::external_harness::QueuedNativeInput {
+                    submission_id: "later.retry1".into(),
+                    attempt_id: "fresh-attempt".into(),
+                    ..input("later", 2)
+                },
+                input("last", 3)
+            ],
+            "an input that is not held any more does not come back"
         );
     }
 

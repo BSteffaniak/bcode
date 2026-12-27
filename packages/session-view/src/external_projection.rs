@@ -458,13 +458,33 @@ fn observation_activity(kind: &HarnessObservationKind) -> Option<ExternalActivit
     }
 }
 
+/// What marks the submission identity of a native resend, before the number of the resend.
+const RESEND_SUFFIX: &str = ".retry";
+
 /// A native resend's submission identity without its resend suffixes.
 #[must_use]
 pub fn original_submission_id(mut id: &str) -> &str {
-    while let Some(original) = id.strip_suffix(".retry") {
+    while let Some(original) = id
+        .trim_end_matches(|digit: char| digit.is_ascii_digit())
+        .strip_suffix(RESEND_SUFFIX)
+    {
         id = original;
     }
     id
+}
+
+/// The submission identity of the resend after `id`. However often an input is sent again, its
+/// identity stays short, and [`original_submission_id`] finds the first one.
+#[must_use]
+pub fn next_resend_submission_id(id: &str) -> String {
+    let original = original_submission_id(id);
+    let resends = id[original.len()..]
+        .rsplit(RESEND_SUFFIX)
+        .next()
+        .and_then(|number| number.parse::<u64>().ok())
+        // Earlier versions repeated the suffix instead of counting.
+        .unwrap_or_else(|| id[original.len()..].matches(RESEND_SUFFIX).count() as u64);
+    format!("{original}{RESEND_SUFFIX}{}", resends.saturating_add(1))
 }
 
 /// Whether `item_id` is the canonical user message of composer submission `submission_id`.
@@ -687,6 +707,11 @@ fn project_completion(
             {
                 builder.projection.model = Some((model_id.clone(), ManagedModelSource::Switched));
             }
+        }
+        Response::Receipt(receipt)
+            if receipt.state == bcode_harness_models::HarnessDeliveryState::Rejected =>
+        {
+            builder.notice(format!("{label} refused your message."));
         }
         Response::Receipt(_) => {}
     }

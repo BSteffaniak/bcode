@@ -656,6 +656,46 @@ impl crate::harness::ManagedHarnessTransport for DaemonTransport {
     }
 }
 
+/// Marks one queued input as being sent, until this is dropped.
+struct Releasing<'a> {
+    all: &'a std::sync::Mutex<std::collections::BTreeSet<String>>,
+    submission_id: String,
+}
+
+impl<'a> Releasing<'a> {
+    /// `None` when another release sends it already.
+    fn begin(
+        all: &'a std::sync::Mutex<std::collections::BTreeSet<String>>,
+        submission_id: &str,
+    ) -> Option<Self> {
+        let begun = all.lock().ok()?.insert(submission_id.to_owned());
+        begun.then(|| Self {
+            all,
+            submission_id: submission_id.to_owned(),
+        })
+    }
+}
+
+impl Drop for Releasing<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut all) = self.all.lock() {
+            all.remove(&self.submission_id);
+        }
+    }
+}
+
+/// What became of a queued input that was released.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Released {
+    /// History tells what became of its delivery, and the queue follows that. The next look at
+    /// the queue need not wait.
+    Settled,
+    /// The native agent refused it as busy. It waits under fresh identities.
+    Refused,
+    /// It was not sent. It waits as it was.
+    Waiting,
+}
+
 struct CanonicalBackend<S, A> {
     state: std::sync::Weak<crate::ServerState>,
     runtime: ManagedHarnessRuntime<S, DaemonTransport>,
@@ -668,6 +708,9 @@ struct CanonicalBackend<S, A> {
     /// Sessions whose stored queue was last seen empty; any hold clears the mark. Absent
     /// sessions (including every session after a restart) are read from storage.
     empty_queues: std::sync::Mutex<std::collections::BTreeSet<SessionId>>,
+    /// Sessions whose queued input did not go out, with the turn evidence of that attempt. It is
+    /// not tried again before there is other evidence. Forgotten with the daemon.
+    refused_at: std::sync::Mutex<std::collections::BTreeMap<SessionId, u64>>,
     /// Orders the choice between releasing and withdrawing one held input.
     queue_decisions: tokio::sync::Mutex<()>,
     /// Generations whose native transport this daemon released while it kept running. They
@@ -1417,9 +1460,6 @@ fn log_admitted_failure(
                     revoke_submit_scope, "managed admitted operation failed");
 }
 
-/// Times one queued input may be refused as busy before it is given up.
-const MAX_QUEUED_INPUT_ATTEMPTS: usize = 3;
-
 impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> {
     /// Close `owner`'s native transport and record its release, as daemon shutdown does, so
     /// the conversation can be resumed later; this daemon then no longer owns the transport.
@@ -1503,9 +1543,6 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             if held.is_empty() && !self.runtime.holds_input(owner.session_id) {
                 return Ok(None);
             }
-            if let Ok(mut empty) = self.empty_queues.lock() {
-                empty.remove(&owner.session_id);
-            }
             let queued_at_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| {
@@ -1526,6 +1563,10 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                 )
                 .await
                 .map_err(|_| ManagedHarnessError::Storage)?;
+            // After the write, so that a look at the queue before it cannot set the mark for good.
+            if let Ok(mut empty) = self.empty_queues.lock() {
+                empty.remove(&owner.session_id);
+            }
         }
         Ok(Some(HarnessServiceResponse {
             schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
@@ -1544,45 +1585,20 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         }))
     }
 
-    /// Retire a released input, re-queuing it under fresh identities if it was refused as busy.
-    async fn settle_released(
+    /// Apply `change` to the queue of `session_id`; what is held after it.
+    async fn change_queue(
         &self,
         session_id: SessionId,
-        next: bcode_session_models::external_harness::QueuedNativeInput,
-        retry: bool,
-    ) -> Result<(), ManagedHarnessError> {
+        change: bcode_session::NativeInputQueueChange,
+    ) -> Result<Vec<bcode_session_models::external_harness::QueuedNativeInput>, ManagedHarnessError>
+    {
         let state = self
             .state
             .upgrade()
             .ok_or(ManagedHarnessError::Unavailable)?;
-        state
-            .sessions
-            .native_input_queue(
-                session_id,
-                bcode_session::NativeInputQueueChange::Remove(next.submission_id.clone()),
-            )
-            .await
-            .map_err(|_| ManagedHarnessError::Storage)?;
-        let attempts = next.submission_id.matches(".retry").count() + 1;
-        if retry && attempts < MAX_QUEUED_INPUT_ATTEMPTS {
-            state
-                .sessions
-                .native_input_queue(
-                    session_id,
-                    bcode_session::NativeInputQueueChange::Queue(
-                        bcode_session_models::external_harness::QueuedNativeInput {
-                            submission_id: format!("{}.retry", next.submission_id),
-                            attempt_id: uuid::Uuid::new_v4().to_string(),
-                            text: next.text,
-                            queued_at_ms: next.queued_at_ms,
-                        },
-                    ),
-                )
-                .await
-                .map_err(|_| ManagedHarnessError::Storage)?;
-        }
+        let held = state.sessions.native_input_queue(session_id, change).await;
         drop(state);
-        Ok(())
+        held.map_err(|_| ManagedHarnessError::Storage)
     }
 
     /// The submit call that delivers `next` to the session's current native target.
@@ -1779,19 +1795,29 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
     }
 
     /// Send the oldest queued input once the native agent is idle, through the same admission
-    /// and canonical claim as any submit. A refusal as busy re-queues it under fresh
-    /// identities (the refused ones are already recorded); an uncertain outcome is never
-    /// re-sent.
+    /// and canonical claim as any submit.
+    ///
+    /// An input that did not go out stays queued, however often that happens, and is tried again
+    /// after new evidence about native turns: until then the answer would be the same. One that
+    /// was refused as busy waits under fresh identities. Only a recorded delivery, refusal for
+    /// another reason, or uncertain outcome ends the wait; history tells each of them, and an
+    /// uncertain one is never sent again. What Bcode itself refuses for good is such a refusal.
     async fn release_queued(
         &self,
         caller: &ManagedCaller,
         session_id: SessionId,
     ) -> Result<bool, ManagedHarnessError> {
+        // Read before the attempt, so that evidence which arrives meanwhile counts as new.
+        let evidence = self.runtime.turn_evidence(session_id);
         if self.runtime.holds_input(session_id)
             || self
                 .empty_queues
                 .lock()
                 .is_ok_and(|empty| empty.contains(&session_id))
+            || self
+                .refused_at
+                .lock()
+                .is_ok_and(|refused| refused.get(&session_id) == Some(&evidence))
         {
             return Ok(false);
         }
@@ -1799,19 +1825,28 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             .state
             .upgrade()
             .ok_or(ManagedHarnessError::Unavailable)?;
+        // Marked before the look: an input that is queued after it clears the mark again.
+        if let Ok(mut empty) = self.empty_queues.lock() {
+            empty.insert(session_id);
+        }
         let held = state
             .sessions
             .native_input_queue(session_id, bcode_session::NativeInputQueueChange::List)
-            .await
-            .map_err(|_| ManagedHarnessError::Storage)?;
-        let Some(next) = held.into_iter().next() else {
-            if let Ok(mut empty) = self.empty_queues.lock() {
-                empty.insert(session_id);
-            }
+            .await;
+        if !matches!(&held, Ok(held) if held.is_empty())
+            && let Ok(mut empty) = self.empty_queues.lock()
+        {
+            empty.remove(&session_id);
+        }
+        let Some(next) = held
+            .map_err(|_| ManagedHarnessError::Storage)?
+            .into_iter()
+            .next()
+        else {
             return Ok(false);
         };
         let call = Self::queued_submit_call(&state, session_id, &next).await?;
-        {
+        let _releasing = {
             // Claim it for sending only if it was not withdrawn meanwhile.
             let _decision = self.queue_decisions.lock().await;
             let still_held = state
@@ -1824,34 +1859,122 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             if !still_held {
                 return Ok(true);
             }
-            if let Ok(mut releasing) = self.releasing.lock() {
-                releasing.insert(next.submission_id.clone());
+            // Another release that sends it now also puts into the queue what became of it.
+            let Some(releasing) = Releasing::begin(&self.releasing, &next.submission_id) else {
+                return Ok(false);
+            };
+            releasing
+        };
+        drop(state);
+        let request = call.harness.clone();
+        let outcome = self.execute(caller, call).await;
+        let settled = self
+            .settle_released(session_id, &next, &request, &outcome)
+            .await?;
+        if settled == Released::Refused
+            && let Ok(mut refused) = self.refused_at.lock()
+        {
+            refused.insert(session_id, evidence);
+        }
+        Ok(settled == Released::Settled)
+    }
+
+    /// Put into the queue what became of its released input `next`.
+    async fn settle_released(
+        &self,
+        session_id: SessionId,
+        next: &bcode_session_models::external_harness::QueuedNativeInput,
+        request: &bcode_harness_models::HarnessRequest,
+        outcome: &Result<HarnessServiceResponse, ManagedHarnessError>,
+    ) -> Result<Released, ManagedHarnessError> {
+        use bcode_harness_models::{HarnessFailure, HarnessServiceResponseKind as Kind};
+        use bcode_session::NativeInputQueueChange as Change;
+        let submission_id = next.submission_id.clone();
+        // Refused identities are recorded, so another delivery needs fresh ones.
+        let new_submission_id =
+            bcode_session_view::external_projection::next_resend_submission_id(&submission_id);
+        let new_attempt_id = uuid::Uuid::new_v4().to_string();
+        match outcome {
+            Ok(HarnessServiceResponse {
+                kind:
+                    Kind::Failure {
+                        response: HarnessFailure::Conflict,
+                    },
+                ..
+            }) => {
+                let change = Change::Renew {
+                    submission_id,
+                    new_submission_id,
+                    new_attempt_id,
+                };
+                self.change_queue(session_id, change).await?;
+                Ok(Released::Refused)
+            }
+            Ok(_) | Err(ManagedHarnessError::Uncertain) => {
+                self.change_queue(session_id, Change::Remove(submission_id))
+                    .await?;
+                Ok(Released::Settled)
+            }
+            // Refused before any claim. What was in the way, such as storage that did not answer,
+            // need not show in the native evidence, so the next page tries again.
+            Err(error) => {
+                tracing::debug!(target: "bcode_server::harness", category = %error, "queued input was not admitted and stays queued");
+                // Or an earlier daemon ended while it delivered this input. The conversation has a
+                // new generation since, so its recorded request is another one than this. History
+                // tells what is known of it: only one refused as busy may be sent again.
+                let change = Change::SettleRecorded {
+                    submission_id: submission_id.clone(),
+                    new_submission_id: new_submission_id.clone(),
+                    new_attempt_id: new_attempt_id.clone(),
+                };
+                if !self.change_queue(session_id, change).await?.contains(next) {
+                    return Ok(Released::Settled);
+                }
+                // These do not heal, and nothing behind this input would ever be sent. Whether a
+                // caller is authorized depends on who attaches, so that one waits.
+                let refusal = match error {
+                    ManagedHarnessError::Invalid => HarnessFailure::InvalidRequest,
+                    ManagedHarnessError::Unsupported => HarnessFailure::Unsupported,
+                    _ => return Ok(Released::Waiting),
+                };
+                // Under its present identities a refusal that is recorded only in part would look like
+                // a lost delivery. The input leaves the queue once history tells of the refusal.
+                let change = Change::Renew {
+                    submission_id,
+                    new_submission_id: new_submission_id.clone(),
+                    new_attempt_id,
+                };
+                self.change_queue(session_id, change).await?;
+                let recorded = self.record_refusal(session_id, request, refusal).await;
+                if recorded.is_err() {
+                    return Ok(Released::Waiting);
+                }
+                self.change_queue(session_id, Change::Remove(new_submission_id))
+                    .await?;
+                Ok(Released::Settled)
             }
         }
-        drop(state);
-        let outcome = self.execute(caller, call).await;
-        if let Ok(mut releasing) = self.releasing.lock() {
-            releasing.remove(&next.submission_id);
-        }
-        let retry = match &outcome {
-            // Admission failed before any claim: keep it queued and try again later.
-            Err(
-                ManagedHarnessError::StaleOwner
-                | ManagedHarnessError::Unavailable
-                | ManagedHarnessError::Storage
-                | ManagedHarnessError::Deadline,
-            ) => return Ok(false),
-            Ok(response) => matches!(
-                response.kind,
-                bcode_harness_models::HarnessServiceResponseKind::Failure {
-                    response: bcode_harness_models::HarnessFailure::Conflict
-                }
-            ),
-            Err(_) => false,
-        };
-        self.settle_released(session_id, next, retry).await?;
-        Ok(true)
     }
+
+    /// Record that `request` was refused for good without giving it to the native agent, so that
+    /// the conversation tells it.
+    async fn record_refusal(
+        &self,
+        session_id: SessionId,
+        request: &bcode_harness_models::HarnessRequest,
+        refusal: bcode_harness_models::HarnessFailure,
+    ) -> Result<(), ManagedHarnessError> {
+        let state = self
+            .state
+            .upgrade()
+            .ok_or(ManagedHarnessError::Unavailable)?;
+        let owner = crate::harness::CanonicalHarnessStore::new(&state)
+            .current_owner(session_id)
+            .await?;
+        drop(state);
+        self.runtime.refuse(&owner, request, refusal).await
+    }
+
     /// Admit the delegated child's current owner exactly as an Observe call, then drain one
     /// bounded native page through the observer guard under credential admission.
     async fn drain_delegated(
@@ -2176,6 +2299,7 @@ impl crate::ServerState {
             watches: crate::harness::ObservationWatches::default(),
             releasing: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             empty_queues: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            refused_at: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             queue_decisions: tokio::sync::Mutex::new(()),
             released: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         };

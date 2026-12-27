@@ -2158,6 +2158,69 @@ fn bounded_ledger_stays_exact_when_an_empty_page_follows_execution_evidence() {
 }
 
 #[test]
+fn an_input_keeps_a_short_identity_however_often_it_is_sent_again() {
+    use crate::external_projection::{next_resend_submission_id, original_submission_id};
+    let mut id = "submission-1".to_owned();
+    for resend in 1..=1000 {
+        id = next_resend_submission_id(&id);
+        assert_eq!(id, format!("submission-1.retry{resend}"));
+        assert_eq!(original_submission_id(&id), "submission-1");
+    }
+    // Earlier versions left such identities in queues and histories.
+    assert_eq!(
+        original_submission_id("submission-1.retry.retry"),
+        "submission-1"
+    );
+    assert_eq!(
+        next_resend_submission_id("submission-1.retry.retry"),
+        "submission-1.retry3"
+    );
+}
+
+#[test]
+fn a_message_that_the_agent_refused_is_told_in_the_conversation() {
+    let mut fixture = Fixture::new();
+    let mut pair = Pair::new();
+    pair.durable(&fixture.configured());
+    let request = fixture.submit_request("Please run the tests");
+    let ExternalHarnessRequestKind::Submit { submission, .. } = &request.kind else {
+        unreachable!()
+    };
+    let receipt = bcode_harness_models::HarnessReceipt {
+        submission_id: submission.submission_id.clone(),
+        attempt_id: submission.attempt_id.clone(),
+        session_id: submission.session_id.clone(),
+        generation: submission.generation,
+        state: bcode_harness_models::HarnessDeliveryState::Rejected,
+        native_request_id: None,
+    };
+    for record in [
+        ExternalHarnessOperationRecord::DeliveryClaimed {
+            request: request.clone(),
+        },
+        ExternalHarnessOperationRecord::DeliveryCompleted {
+            request: request.clone(),
+            response: bcode_session_models::external_harness::ExternalHarnessResponse {
+                schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
+                request_id: request.request_id.clone(),
+                operation: bcode_harness_models::HarnessOperation::Submit,
+                kind: bcode_session_models::external_harness::ExternalHarnessResponseKind::Receipt(
+                    receipt,
+                ),
+            },
+        },
+    ] {
+        let event = fixture.operation(GENERATION, record);
+        pair.durable(&event);
+    }
+    assert!(
+        format!("{:?}", pair.items()).contains("refused your message"),
+        "{:?}",
+        pair.items()
+    );
+}
+
+#[test]
 fn a_delivered_submission_names_the_composer_row_its_user_message_replaces() {
     use crate::external_projection::{is_submission_item, projected_submission_id};
     let mut fixture = Fixture::new();

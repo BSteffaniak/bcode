@@ -137,10 +137,19 @@ client receives an `accepted` receipt and shows the input as queued.
 
 The daemon sends the oldest held input once committed evidence shows the native turn ended,
 after any committed page from the attachment watch or an explicit observe, so input queued
-without an attached client is not stranded. A refusal as busy re-queues it under fresh
-identities a bounded number of times; an uncertain outcome is never re-sent. A client may list
-held input and withdraw one before it is sent; withdrawal and release are serialized, so an
-input is either withdrawn or sent, never both. A definite refusal never blocks later input.
+without an attached client is not stranded. A native agent can still refuse it as busy, for
+example because it began a turn by itself that the daemon has not seen yet. Then the input keeps
+its place in the queue under fresh identities (`ID.retry1`, `ID.retry2`, ...), however often that
+happens, and is tried again only after new evidence about the agent's turns: the text of a running
+turn is none, but the answer to a request that the agent waited for is, and so is its withdrawal.
+What the daemon could not even admit, for example because storage did not answer, waits as it was.
+Where that cannot heal, because the input is invalid or the harness does not support it, the daemon
+records the refusal, so that the conversation tells it. An input leaves the queue only when it was
+withdrawn or when canonical history tells what became of it: that it was sent, that it was refused
+for a reason other than being busy, or that the outcome is uncertain. An uncertain one is never
+re-sent, and a definite refusal never blocks later input. A client may list held input and withdraw
+one before it is sent; withdrawal and release are serialized, so an input is either withdrawn or
+sent, never both.
 
 ## Agents without a terminal
 

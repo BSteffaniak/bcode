@@ -1962,6 +1962,23 @@ fn an_agent_that_worked_by_itself_takes_the_next_message_of_every_client() {
 
 #[test]
 #[cfg(feature = "static-bundled-harness-plugin")]
+fn a_queued_message_outlasts_a_turn_that_the_agent_began_by_itself() {
+    let cli = Cli::registered("multi_turn");
+    std::fs::write(cli.native.join("works-on-by-itself"), "").unwrap();
+    let session = cli.start_unattended("turn-1");
+    cli.await_effect("turn-1");
+    let sent = cli.run(&cli.config, &["send", &session, "turn-2", "--json"]);
+    assert!(sent.ok, "{} {}", sent.output, cli.daemon_warnings());
+    assert_eq!(sent.value["queued"], true, "{}", sent.output);
+    std::fs::write(cli.native.join("end-turn"), "").unwrap();
+    cli.await_effect("worked-on-turn-1");
+    cli.await_effect("turn-2");
+    assert!(!cli.native.join("turn-2.duplicate").exists());
+    cli.stop();
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
 fn a_message_that_a_busy_agent_never_got_is_refused_and_not_uncertain() {
     let cli = Cli::registered("multi_turn");
     std::fs::write(cli.native.join("asks-before-first-message"), "").unwrap();

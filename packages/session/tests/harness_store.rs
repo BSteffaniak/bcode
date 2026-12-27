@@ -8,6 +8,14 @@ async fn foreign_daemon_reads_full_retained_submit_without_delivery_authority() 
     Box::pin(check_foreign_retained_submit(true)).await;
 }
 
+fn settled_by_history(submission_id: &str) -> bcode_session::NativeInputQueueChange {
+    bcode_session::NativeInputQueueChange::SettleRecorded {
+        submission_id: submission_id.into(),
+        new_submission_id: format!("{submission_id}-again"),
+        new_attempt_id: "new-attempt".into(),
+    }
+}
+
 async fn check_foreign_retained_submit(completed: bool) {
     let root = tempfile::tempdir().unwrap();
     let sessions = manager(root.path());
@@ -65,10 +73,31 @@ async fn check_foreign_retained_submit(completed: bool) {
             .unwrap()
             .is_none()
     );
+    let queued = bcode_session_models::external_harness::QueuedNativeInput {
+        submission_id: "retained-submit".into(),
+        attempt_id: "retained-attempt".into(),
+        text: "exact retained input".into(),
+        queued_at_ms: 1,
+    };
+    for change in [
+        bcode_session::NativeInputQueueChange::Queue(queued.clone()),
+        settled_by_history(&queued.submission_id),
+    ] {
+        let held = sessions.native_input_queue(session.id, change).await;
+        assert_eq!(
+            held.unwrap(),
+            std::slice::from_ref(&queued),
+            "nobody sent it yet"
+        );
+    }
     sessions
         .claim_external_harness_request(&owner, &request)
         .await
         .unwrap();
+    let held = sessions
+        .native_input_queue(session.id, settled_by_history(&queued.submission_id))
+        .await;
+    assert_eq!(held.unwrap(), []);
     if completed {
         sessions
             .complete_external_harness_request(

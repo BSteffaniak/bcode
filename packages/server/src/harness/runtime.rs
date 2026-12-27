@@ -155,6 +155,12 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         self.activity.holds_input(session)
     }
 
+    /// Counts the evidence about native turns of `session`: while it stays the same, an agent that
+    /// refused input as busy would refuse it again.
+    pub fn turn_evidence(&self, session: SessionId) -> u64 {
+        self.activity.turn_evidence(session)
+    }
+
     /// Verify an admitted full owner while retaining a real canonical lease for the check.
     /// Every operation reacquires and holds that lease through native I/O and commit.
     /// # Errors
@@ -286,7 +292,10 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             return Err(ManagedHarnessError::Uncertain);
         }
         match (&request.kind, &response.kind) {
-            (HarnessRequestKind::Submit { .. }, HarnessServiceResponseKind::Receipt { .. }) => {
+            (
+                HarnessRequestKind::Submit { .. },
+                HarnessServiceResponseKind::Receipt { response: receipt },
+            ) if receipt.state != bcode_harness_models::HarnessDeliveryState::Rejected => {
                 self.activity.submitted(owner.session_id);
             }
             (HarnessRequestKind::Close { .. }, HarnessServiceResponseKind::Acknowledged { .. }) => {
@@ -475,6 +484,29 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             )
             .await?;
         self.mutate(owner, &request).await
+    }
+
+    /// Record that the submission in `request` is refused, without giving it to the plugin.
+    /// # Errors
+    /// Rejects stale ownership, conflicting IDs and storage that cannot record the refusal.
+    pub(crate) async fn refuse(
+        &self,
+        owner: &HarnessOwner,
+        request: &HarnessRequest,
+        refusal: HarnessFailure,
+    ) -> Result<(), ManagedHarnessError> {
+        let _ownership = self.store.acquire(owner).await?;
+        // Any other claim says that history tells of this request already.
+        if !matches!(self.store.claim(owner, request).await?, DeliveryClaim::New) {
+            return Ok(());
+        }
+        let response = HarnessServiceResponse {
+            schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
+            request_id: request.request_id.clone(),
+            operation: request.kind.operation(),
+            kind: HarnessServiceResponseKind::Failure { response: refusal },
+        };
+        self.store.commit(owner, request, &response).await
     }
 
     /// Respond to the exact outstanding question, approval or assistance request.

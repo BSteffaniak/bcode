@@ -1740,8 +1740,22 @@ enum SubmissionMutation {
 pub enum NativeInputQueueChange {
     /// Hold this input.
     Queue(bcode_session_models::external_harness::QueuedNativeInput),
+    /// Hold the input with this submission identity under new identities, in its place.
+    Renew {
+        submission_id: String,
+        new_submission_id: String,
+        new_attempt_id: String,
+    },
     /// Stop holding the input with this submission identity.
     Remove(String),
+    /// Settle the input with this submission identity by the delivery that history has of it:
+    /// one that the native agent refused as busy stays in its place under the new identities, as
+    /// for [`Self::Renew`], and any other is not held any more. Without a delivery nothing changes.
+    SettleRecorded {
+        submission_id: String,
+        new_submission_id: String,
+        new_attempt_id: String,
+    },
     /// Change nothing; report what is held.
     List,
 }
@@ -4020,9 +4034,35 @@ impl SessionActor {
             let _write_guard = crate::lease::acquire_session_write_lock(&root_path, session_id)?;
             match &change {
                 NativeInputQueueChange::Queue(input) => db.queue_native_input(input).await?,
+                NativeInputQueueChange::Renew {
+                    submission_id,
+                    new_submission_id,
+                    new_attempt_id,
+                } => {
+                    db.renew_queued_native_input(submission_id, new_submission_id, new_attempt_id)
+                        .await?;
+                }
                 NativeInputQueueChange::Remove(submission_id) => {
                     db.remove_queued_native_input(submission_id).await?;
                 }
+                NativeInputQueueChange::SettleRecorded {
+                    submission_id,
+                    new_submission_id,
+                    new_attempt_id,
+                } => match db.external_harness_recorded_delivery(submission_id).await? {
+                    None => {}
+                    Some(delivery) if delivery.refused_as_busy() => {
+                        db.renew_queued_native_input(
+                            submission_id,
+                            new_submission_id,
+                            new_attempt_id,
+                        )
+                        .await?;
+                    }
+                    Some(_) => {
+                        db.remove_queued_native_input(submission_id).await?;
+                    }
+                },
                 NativeInputQueueChange::List => {}
             }
         }

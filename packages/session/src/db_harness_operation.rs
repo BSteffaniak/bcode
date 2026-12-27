@@ -4318,6 +4318,33 @@ impl SessionDb {
         }))
     }
 
+    /// The delivery of `request_id` that canonical history has, of whatever content and owner.
+    /// # Errors
+    /// Rejects stale locators and malformed evidence.
+    pub async fn external_harness_recorded_delivery(
+        &self,
+        request_id: &str,
+    ) -> SessionDbResult<Option<bcode_session_models::ExternalHarnessClaim>> {
+        use bcode_session_models::ExternalHarnessClaim;
+        super::external_backend::external_index_ready(&**self.db).await?;
+        if latest(&**self.db, self.session_id, "claim", request_id)
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let Some(completed) = latest(&**self.db, self.session_id, "completion", request_id).await?
+        else {
+            return Ok(Some(ExternalHarnessClaim::Uncertain));
+        };
+        let R::DeliveryCompleted { response, .. } = &operation(&completed)?.record else {
+            return Err(invalid());
+        };
+        Ok(Some(ExternalHarnessClaim::Recorded(Box::new(
+            response.clone(),
+        ))))
+    }
+
     /// Compare a complete retained request without adopting its historical execution owner.
     /// # Errors
     /// Rejects conflicting content, stale locators, malformed evidence and concurrent appends.

@@ -1175,6 +1175,23 @@ pub enum ExternalHarnessClaim {
     /// Claimed earlier with no recorded outcome; delivery may already have happened.
     Uncertain,
 }
+impl ExternalHarnessClaim {
+    /// Whether the recorded outcome says that the native agent could not take the request while it
+    /// was at work, so that it never got it.
+    #[must_use]
+    pub fn refused_as_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Recorded(response)
+                if matches!(
+                    response.kind,
+                    ExternalHarnessResponseKind::Failure(
+                        bcode_harness_models::HarnessFailure::Conflict
+                    )
+                )
+        )
+    }
+}
 
 struct Counter(usize);
 impl std::io::Write for Counter {

@@ -131,6 +131,29 @@ def wake_by_itself(root, session, content):
     effect(root, "woke-" + content)
 
 
+def work_on_by_itself(root, session, content):
+    """A background command ends together with the turn that started it, so the session goes on
+    with a turn of its own, which writes for a while. No marker tells that it runs: the host sees
+    the state between the two turns."""
+    emit({"type":"system", "subtype":"task_notification", "task_id":"fixture-task-" + content,
+          "status":"completed", "summary":"done", "session_id":session})
+    for step in range(40):
+        emit({"type":"assistant", "session_id":session, "uuid":str(uuid.uuid4()),
+              "message":{"role":"assistant",
+                         "content":[{"type":"text","text":"step " + str(step)}]}})
+        time.sleep(0.1)
+    while select.select([sys.stdin], [], [], 0)[0]:
+        early = receive()
+        if not answer_mcp_control(early):
+            (root / "message-during-own-turn").write_text(json.dumps(early)[:4000])
+            raise ValueError()
+    emit({"type":"result", "subtype":"success", "session_id":session, "is_error":False,
+          "result":"worked on after " + content, "uuid":str(uuid.uuid4()), "queued_turn_count":0})
+    emit({"type":"system", "subtype":"session_state_changed",
+          "session_id":session, "state":"idle"})
+    effect(root, "worked-on-" + content)
+
+
 def rich_turn(root, session, submission_uuid, content):
     """Partial-message streaming, thinking, one native tool and its result.
 
@@ -357,6 +380,13 @@ def main():
                                "usage":{"input_tokens":12, "output_tokens":34,
                                         "cache_read_input_tokens":5,
                                         "cache_creation_input_tokens":6}})
+            works_on = root / "works-on-by-itself"
+            if works_on.exists():
+                works_on.unlink()
+                wait_for(root, "end-turn")
+                emit(result)
+                work_on_by_itself(root, session, content)
+                continue
             emit(result)
             emit({"type":"system", "subtype":"session_state_changed",
                   "session_id":session, "state":"idle"})

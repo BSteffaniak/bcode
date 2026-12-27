@@ -296,8 +296,8 @@ async fn attachment_poll_commits_empty_cursor_before_next_native_observe() {
     };
     assert!(app.poll_observations(&wrong, 0).await.is_err());
     assert_eq!(calls.lock().await.len(), 3);
-    drop(app);
     runtime.verify_owner(&owner).await.unwrap();
+    drop(app);
     drop(runtime);
     drop(state);
 }
@@ -1057,4 +1057,359 @@ async fn a_refused_observation_is_skipped_with_a_notice_and_later_output_is_reco
     drop(app);
     drop(runtime);
     drop(state);
+}
+
+/// A daemon state that owns `durable`.
+fn owning_state(
+    sessions: &bcode_session::SessionManager,
+    durable: &ExternalHarnessOwner,
+) -> std::sync::Arc<crate::ServerState> {
+    let mut state = crate::tests::test_server_state(sessions.clone());
+    state
+        .daemon_status
+        .instance_id
+        .clone_from(&durable.daemon_id);
+    state
+        .daemon_status
+        .build_fingerprint
+        .clone_from(&durable.artifact_id);
+    state.daemon_status.artifact_id = Some(bcode_ipc::ArtifactId::current());
+    std::sync::Arc::new(state)
+}
+
+/// Records the refusal of every submission but `unrecorded`, of which it keeps only the claim.
+struct RefusalStore(super::CanonicalHarnessStore);
+
+impl super::ManagedHarnessStore for RefusalStore {
+    type OwnershipGuard =
+        <super::CanonicalHarnessStore as super::ManagedHarnessStore>::OwnershipGuard;
+
+    async fn acquire(
+        &self,
+        owner: &super::HarnessOwner,
+    ) -> Result<Self::OwnershipGuard, super::ManagedHarnessError> {
+        self.0.acquire(owner).await
+    }
+    async fn claim(
+        &self,
+        owner: &super::HarnessOwner,
+        request: &HarnessRequest,
+    ) -> Result<super::DeliveryClaim, super::ManagedHarnessError> {
+        self.0.claim(owner, request).await
+    }
+    async fn commit(
+        &self,
+        owner: &super::HarnessOwner,
+        request: &HarnessRequest,
+        response: &HarnessServiceResponse,
+    ) -> Result<(), super::ManagedHarnessError> {
+        if request.request_id == "unrecorded" {
+            return Err(super::ManagedHarnessError::Storage);
+        }
+        self.0.commit(owner, request, response).await
+    }
+    async fn load(
+        &self,
+        owner: &super::HarnessOwner,
+    ) -> Result<super::ManagedSession, super::ManagedHarnessError> {
+        self.0.load(owner).await
+    }
+    async fn uncertain(
+        &self,
+        owner: &super::HarnessOwner,
+        request: &HarnessRequest,
+    ) -> Result<(), super::ManagedHarnessError> {
+        self.0.uncertain(owner, request).await
+    }
+    async fn interaction(
+        &self,
+        owner: &super::HarnessOwner,
+        request_id: &str,
+    ) -> Result<HarnessInteraction, super::ManagedHarnessError> {
+        self.0.interaction(owner, request_id).await
+    }
+    async fn receipt(
+        &self,
+        owner: &super::HarnessOwner,
+        submission_id: &str,
+        attempt_id: &str,
+    ) -> Result<Option<HarnessReceipt>, super::ManagedHarnessError> {
+        self.0.receipt(owner, submission_id, attempt_id).await
+    }
+    async fn observations(
+        &self,
+        owner: &super::HarnessOwner,
+        page: &HarnessObservationPage,
+    ) -> Result<(), super::ManagedHarnessError> {
+        self.0.observations(owner, page).await
+    }
+    async fn history(
+        &self,
+        session_id: SessionId,
+        after: Option<String>,
+        limit: u16,
+    ) -> Result<HarnessObservationPage, super::ManagedHarnessError> {
+        self.0.history(session_id, after, limit).await
+    }
+}
+
+/// Admits nothing: a submission whose text names an error fails with it, and any other with
+/// storage that does not answer. `slow` gets its answer only when the test gives it.
+#[derive(Clone, Default)]
+struct RefusingAdmission(
+    std::sync::Arc<std::sync::Mutex<Vec<HarnessRequest>>>,
+    std::sync::Arc<tokio::sync::Notify>,
+);
+
+impl crate::harness_dispatch::ManagedSessionAdmission for RefusingAdmission {
+    fn retained_result<'a>(
+        &'a self,
+        _: &'a crate::harness_dispatch::ManagedCaller,
+        call: &'a bcode_plugin_sdk::managed_session::ManagedSessionCall,
+    ) -> crate::harness_dispatch::ManagedSessionTask<'a, Option<HarnessServiceResponse>> {
+        let HarnessRequestKind::Submit { submission, .. } = &call.harness.kind else {
+            panic!("only submissions are released")
+        };
+        self.0.lock().unwrap().push(call.harness.clone());
+        let error = match submission.text.as_str() {
+            "invalid" | "unrecorded" => super::ManagedHarnessError::Invalid,
+            "unsupported" => super::ManagedHarnessError::Unsupported,
+            "unauthorized" => super::ManagedHarnessError::Unauthorized,
+            _ => super::ManagedHarnessError::Storage,
+        };
+        let waits = submission.text == "slow";
+        Box::pin(async move {
+            if waits {
+                self.1.notified().await;
+            }
+            Err(error)
+        })
+    }
+    fn existing<'a>(
+        &'a self,
+        _: &'a crate::harness_dispatch::ManagedCaller,
+        _: &'a bcode_plugin_sdk::managed_session::ManagedSessionCall,
+    ) -> crate::harness_dispatch::ManagedSessionTask<'a, super::HarnessOwner> {
+        Box::pin(async { Err(super::ManagedHarnessError::Storage) })
+    }
+    fn create<'a>(
+        &'a self,
+        _: &'a crate::harness_dispatch::ManagedCaller,
+        _: &'a bcode_plugin_sdk::managed_session::ManagedSessionCall,
+    ) -> crate::harness_dispatch::ManagedSessionTask<'a, super::HarnessOwner> {
+        Box::pin(async { Err(super::ManagedHarnessError::Storage) })
+    }
+    fn auth_scope<'a>(
+        &'a self,
+        _: &'a crate::harness_dispatch::ManagedCaller,
+        _: SessionId,
+        _: &'a str,
+    ) -> crate::harness_dispatch::ManagedSessionTask<
+        'a,
+        crate::harness_dispatch::ManagedAuthAdmission,
+    > {
+        Box::pin(async { Err(super::ManagedHarnessError::Storage) })
+    }
+}
+
+struct HeldInput {
+    _root: tempfile::TempDir,
+    sessions: bcode_session::SessionManager,
+    owner: ExternalHarnessOwner,
+    state: std::sync::Arc<crate::ServerState>,
+    admission: RefusingAdmission,
+}
+
+impl HeldInput {
+    /// A confirmed conversation at rest that holds one message with each of `texts`, which is
+    /// its submission identity too.
+    async fn new(texts: &[&str]) -> Self {
+        let (root, sessions, owner, _, prepared) = Box::pin(prepared_observation_fixture()).await;
+        let binding = HarnessSessionBinding {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            session_id: owner.session_id.to_string(),
+            instance_id: prepared.instance_id.clone(),
+            generation: 1,
+            native_version: prepared.native_version.clone(),
+            native_session_id: "native".into(),
+        };
+        let confirmed = confirmation_question_page(&owner, &prepared, &binding);
+        sessions
+            .commit_external_harness_page(&owner, None, &confirmed, Vec::new())
+            .await
+            .unwrap();
+        for (at, text) in texts.iter().enumerate() {
+            let input = bcode_session_models::external_harness::QueuedNativeInput {
+                submission_id: (*text).into(),
+                attempt_id: format!("{text}-attempt"),
+                text: (*text).into(),
+                queued_at_ms: at.try_into().unwrap(),
+            };
+            sessions
+                .native_input_queue(
+                    owner.session_id,
+                    bcode_session::NativeInputQueueChange::Queue(input),
+                )
+                .await
+                .unwrap();
+        }
+        let state = owning_state(&sessions, &owner);
+        let admission = RefusingAdmission::default();
+        state
+            .install_managed_sessions(
+                RefusalStore(super::CanonicalHarnessStore::new(&state)),
+                admission.clone(),
+            )
+            .unwrap();
+        Self {
+            _root: root,
+            sessions,
+            owner,
+            state,
+            admission,
+        }
+    }
+
+    /// Try to send the oldest message; tells whether to look again at once.
+    async fn release(&self) -> bool {
+        let caller =
+            crate::harness_dispatch::ManagedCaller::Client(bcode_session_models::ClientId::new());
+        self.state
+            .managed_sessions
+            .get()
+            .unwrap()
+            .release_queued_input(&caller, self.owner.session_id)
+            .await
+            .unwrap()
+    }
+
+    /// Identity and text of what is held, oldest first.
+    async fn held(&self) -> Vec<(String, String)> {
+        self.sessions
+            .native_input_queue(
+                self.owner.session_id,
+                bcode_session::NativeInputQueueChange::List,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|input| (input.submission_id, input.text))
+            .collect()
+    }
+}
+
+fn held(id: &str, text: &str) -> (String, String) {
+    (id.into(), text.into())
+}
+
+#[tokio::test]
+async fn a_message_that_can_never_be_sent_leaves_the_queue_and_history_tells_it() {
+    let queue = Box::pin(HeldInput::new(&["invalid", "unsupported", "unauthorized"])).await;
+    for (text, refusal) in [
+        ("invalid", HarnessFailure::InvalidRequest),
+        ("unsupported", HarnessFailure::Unsupported),
+    ] {
+        assert!(queue.release().await, "the next message can go at once");
+        let request = queue.admission.0.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(request.request_id, text);
+        let recorded = queue
+            .sessions
+            .read_external_harness_retained_request(queue.owner.session_id, &request)
+            .await
+            .unwrap();
+        let Some(bcode_session_models::ExternalHarnessClaim::Recorded(response)) = recorded else {
+            panic!("a message must not vanish without a word: {recorded:?}")
+        };
+        assert_eq!(
+            response.kind,
+            bcode_session_models::ExternalHarnessResponseKind::Failure(refusal)
+        );
+    }
+    // Another caller may be authorized, so this one waits.
+    assert!(!queue.release().await);
+    assert_eq!(queue.held().await, [held("unauthorized", "unauthorized")]);
+}
+
+#[tokio::test]
+async fn a_message_whose_refusal_is_not_recorded_stays_until_it_is() {
+    let queue = Box::pin(HeldInput::new(&["unrecorded", "next"])).await;
+    let next = held("next", "next");
+    assert!(!queue.release().await);
+    let renewed = held("unrecorded.retry1", "unrecorded");
+    assert_eq!(queue.held().await, [renewed, next.clone()]);
+    assert!(queue.release().await);
+    assert_eq!(queue.held().await, [next]);
+    let request = queue.admission.0.lock().unwrap().last().cloned().unwrap();
+    let recorded = queue
+        .sessions
+        .read_external_harness_retained_request(queue.owner.session_id, &request)
+        .await
+        .unwrap();
+    drop(queue);
+    assert!(
+        matches!(
+            recorded,
+            Some(bcode_session_models::ExternalHarnessClaim::Recorded(_))
+        ),
+        "{recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_message_is_released_by_one_caller_at_a_time() {
+    let queue = Box::pin(HeldInput::new(&["slow"])).await;
+    let asked = || queue.admission.0.lock().unwrap().len();
+    {
+        let mut first = std::pin::pin!(queue.release());
+        while asked() == 0 {
+            tokio::select! {
+                _ = &mut first => panic!("it still waits for its answer"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+            }
+        }
+        let second = tokio::time::timeout(std::time::Duration::from_secs(10), queue.release());
+        assert!(!second.await.expect("it need not wait for the first"));
+        assert_eq!(asked(), 1);
+        // The first is dropped here, as when its client leaves.
+    }
+    queue.admission.1.notify_one();
+    assert!(!queue.release().await);
+    assert_eq!(asked(), 2, "nobody sends it now, so it is tried again");
+    assert_eq!(queue.held().await, [held("slow", "slow")]);
+}
+
+#[tokio::test]
+async fn a_message_refused_as_busy_before_a_restart_keeps_its_place() {
+    let queue = Box::pin(HeldInput::new(&["first", "second"])).await;
+    let untouched = [held("first", "first"), held("second", "second")];
+    assert!(!queue.release().await);
+    assert_eq!(queue.held().await, untouched, "storage may answer later");
+    // The earlier daemon recorded the refusal, but ended before the queue followed it.
+    let request = queue.admission.0.lock().unwrap()[0].clone();
+    queue
+        .sessions
+        .claim_external_harness_request(&queue.owner, &request)
+        .await
+        .unwrap();
+    queue
+        .sessions
+        .complete_external_harness_request(
+            &queue.owner,
+            &request,
+            &HarnessServiceResponse {
+                schema_version: HARNESS_SCHEMA_VERSION,
+                request_id: request.request_id.clone(),
+                operation: HarnessOperation::Submit,
+                kind: HarnessServiceResponseKind::Failure {
+                    response: HarnessFailure::Conflict,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(queue.release().await);
+    assert_eq!(
+        queue.held().await,
+        [held("first.retry1", "first"), held("second", "second")]
+    );
 }

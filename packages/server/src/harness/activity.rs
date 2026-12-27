@@ -186,10 +186,33 @@ impl SessionActivity {
     }
 }
 
+/// Whether `observation` tells that a native turn began, ended or went on, or that a request which
+/// can keep input out does not wait any more. What a running turn writes and does tells nothing
+/// about its end.
+const fn tells_of_a_turn(observation: &HarnessObservation) -> bool {
+    match &observation.kind {
+        HarnessObservationKind::Result { .. }
+        | HarnessObservationKind::SubmissionResultObserved { .. }
+        | HarnessObservationKind::NativeTurnTerminal { .. }
+        | HarnessObservationKind::Settlement { .. }
+        | HarnessObservationKind::Status { .. }
+        | HarnessObservationKind::InteractionWithdrawn { .. }
+        | HarnessObservationKind::Execution {
+            event: HarnessExecutionEvent::SubmissionTerminal { .. },
+        } => true,
+        HarnessObservationKind::Execution {
+            event: HarnessExecutionEvent::Continuation { state, .. },
+        } => state.is_terminal(),
+        _ => false,
+    }
+}
+
 /// Live native work per managed session, advanced only after canonical commits.
 #[derive(Debug, Default)]
 pub struct NativeActivity {
     sessions: Mutex<BTreeMap<SessionId, SessionActivity>>,
+    /// See [`Self::turn_evidence`]. One number per native session this daemon ran.
+    turn_evidence: Mutex<BTreeMap<SessionId, u64>>,
 }
 
 impl NativeActivity {
@@ -198,6 +221,21 @@ impl NativeActivity {
     pub const fn new() -> Self {
         Self {
             sessions: Mutex::new(BTreeMap::new()),
+            turn_evidence: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// How often there was new evidence about the turns of `session`, about its connection, or
+    /// that a request of it does not wait any more.
+    pub fn turn_evidence(&self, session: SessionId) -> u64 {
+        self.turn_evidence
+            .lock()
+            .map_or(0, |evidence| evidence.get(&session).copied().unwrap_or(0))
+    }
+
+    fn new_turn_evidence(&self, session: SessionId) {
+        if let Ok(mut evidence) = self.turn_evidence.lock() {
+            *evidence.entry(session).or_default() += 1;
         }
     }
 
@@ -229,7 +267,9 @@ impl NativeActivity {
     ) {
         let settlement_supported =
             capabilities.authoritative_settlement.support == HarnessSupportLevel::Supported;
+        let mut new_evidence = page.observations.iter().any(tells_of_a_turn);
         self.update(session, |activity| {
+            let was_disconnected = activity.disconnected;
             for observation in page.observations {
                 activity.observe(observation, settlement_supported);
             }
@@ -265,13 +305,19 @@ impl NativeActivity {
                 HarnessConnectivity::Connected => activity.disconnected = false,
                 HarnessConnectivity::Unknown => {}
             }
+            new_evidence |= activity.disconnected != was_disconnected;
         });
+        // After the update, so that whoever sees the new number also sees what it stands for.
+        if new_evidence {
+            self.new_turn_evidence(session);
+        }
     }
 
     /// Somebody answered `request_id`.
     pub fn answered(&self, session: SessionId, request_id: &str) {
         self.update(session, |activity| {
             activity.requests.remove(request_id);
+            self.new_turn_evidence(session);
         });
     }
 
@@ -402,6 +448,7 @@ impl NativeActivity {
     /// An acknowledged close released the native transport; no live work remains attached.
     pub fn closed(&self, session: SessionId) {
         self.update(session, |activity| *activity = SessionActivity::default());
+        self.new_turn_evidence(session);
     }
 
     /// Whether new input for `session` must wait: a native foreground turn is running, or the
@@ -835,6 +882,51 @@ mod tests {
             .filter(|(_, request)| request.input_preview.is_some())
             .count();
         assert_eq!(whole, MAX_WHOLE_INPUTS);
+    }
+
+    #[test]
+    fn only_the_end_or_beginning_of_a_turn_is_evidence_about_turns() {
+        let activity = NativeActivity::default();
+        let session = SessionId::new();
+        let caps = capabilities(HarnessSupportLevel::Constrained);
+        let observe = |kinds: Vec<HarnessObservationKind>, connectivity| {
+            let before = activity.turn_evidence(session);
+            let observations: Vec<_> = kinds.into_iter().map(observation).collect();
+            activity.observed(session, &caps, page(&observations), &status(connectivity));
+            activity.turn_evidence(session) > before
+        };
+        let connected = HarnessConnectivity::Connected;
+        let text = || HarnessObservationKind::Text {
+            text: "still at it".into(),
+            segment_id: None,
+        };
+        assert!(!observe(vec![text(), text()], connected));
+        assert!(observe(
+            vec![HarnessObservationKind::Result {
+                text: "done".into()
+            }],
+            connected
+        ));
+        assert!(!observe(Vec::new(), connected));
+        assert!(observe(Vec::new(), HarnessConnectivity::Disconnected));
+        assert!(!observe(Vec::new(), HarnessConnectivity::Disconnected));
+        // The connection is back.
+        assert!(observe(Vec::new(), connected));
+        // A request can be what kept input out.
+        let asked = |id: &str| asks(id, HarnessInteractionKind::Approval).kind;
+        assert!(!observe(vec![asked("one"), asked("two")], connected));
+        assert!(observe(
+            vec![HarnessObservationKind::InteractionWithdrawn {
+                request_id: "one".into()
+            }],
+            connected
+        ));
+        let before = activity.turn_evidence(session);
+        activity.answered(session, "two");
+        assert!(activity.turn_evidence(session) > before);
+        let before = activity.turn_evidence(session);
+        activity.closed(session);
+        assert!(activity.turn_evidence(session) > before);
     }
 
     #[test]
