@@ -51,6 +51,8 @@ A daemon is idle when it has no work. Work is:
   daemon released because following it kept failing is not work until it is taken up again;
 * delegation work queues with queued tasks whose dispatch is not paused, in sessions this daemon
   evaluated; blocked tasks and paused queues wait for someone to act and are not work;
+* native sessions that wait to go on by themselves when a [usage
+  limit](managed-external-sessions.md#usage-limits) is reset;
 * active X-ray observation.
 
 Pending input whose queue reports a blocker (missing or incompatible execution context, workflow
