@@ -22,7 +22,6 @@ use std::collections::BTreeSet;
 
 const PLUGIN_ID: &str = "bcode.metrics";
 const COMMAND_OPEN_DASHBOARD: &str = "metrics.open_dashboard";
-const DEFAULT_METRICS_ROOT: &str = ".local/state/bcode/metrics/events.jsonl";
 
 /// Metrics plugin.
 #[derive(Default)]
@@ -90,9 +89,8 @@ fn open_dashboard_command() -> CommandContribution {
 fn invoke_command(request: &InvokeCommandRequest) -> author::Result<InvokeCommandResponse> {
     match request.command_id.as_str() {
         COMMAND_OPEN_DASHBOARD => {
-            let mut options = serde_json::json!({
-                "metrics_path": DEFAULT_METRICS_ROOT,
-            });
+            // Without `metrics_path`, the surface reads the log in the state directory.
+            let mut options = serde_json::json!({});
             let mut filters = Vec::new();
             for (key, value) in &request.args {
                 if let Some(label_key) = key
