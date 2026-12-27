@@ -40,7 +40,7 @@ Profiles can be selected with `model = "profile:<name>"`, `x-brouter-profile`, o
 - `refresh_interval_ms` integer, default `300000`; periodically refresh live/cache introspection while the server is running. Set `0` to disable background refresh.
 - `refresh_before_expensive_route` boolean, default `true`; refresh stale runtime metadata before routing when data is older than `max_age_ms`.
 - `allow_stale_on_provider_error` boolean, default `true`; reuse cached snapshots when a live refresh fails
-- `allow_fallback_catalog` boolean, default `true`
+- `allow_fallback_catalog` boolean, default `true`; add the models of the [built-in catalog](#built-in-fallback-catalog) that belong to configured providers. `false` stops only that: configured models still get missing metadata from the catalog.
 - `cache_path` optional path; defaults to `~/.local/state/bcode/router/introspection.json` when introspection is enabled
 
 ## `[router.dynamic_policy]`
@@ -76,7 +76,7 @@ An LLM that decides between the best candidates; see the [README](../README.md#l
 ## `[router.context]`
 
 - `safety_margin_ratio` float, default `0.15`; added to the estimated input plus output context requirement
-- `preserve_session_context_floor` boolean, default `true`; keeps later requests in a session from falling back below the highest context requirement seen in that server process
+- `preserve_session_context_floor` boolean, default `true`; keeps later requests in a session from falling back below the highest context requirement seen. After a restart, that is restored from the telemetry database, unless telemetry is disabled
 - `allow_context_downgrade` boolean, default `false`; when true, session high-water context does not block smaller models if the current request fits
 
 ## `[router.context_reporting]`
@@ -316,7 +316,7 @@ A model with `attributes.latency_class = "priority"` will add `service_tier = "p
 
 ## `[models.<id>.metadata_overrides]`
 
-Use metadata overrides when the user intentionally knows more than provider APIs or brouter's fallback catalog. `mode` controls precedence:
+Use metadata overrides when the user intentionally knows more than provider APIs or brouter's fallback catalog. `mode`, default `fallback`, controls precedence:
 
 - `force`: override all other metadata sources.
 - `fallback`: use only when provider/cache/user model fields do not provide a value.
