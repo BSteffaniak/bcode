@@ -251,7 +251,8 @@ Related contracts: [session persistence](session-persistence-architecture.md),
     daemons by signalling their process never signal the application. Clients find the daemon
     through its endpoint; an IPC stop request ends the daemon, not the application.
   * The application's executable is not pinned as the canonical Bcode. Agents are told the daemon
-    is hosted and which installed Bcode CLI to use (`InProcessServerOptions::bcode_cli`), if any.
+    is hosted and which installed Bcode CLI to use (`InProcessServerOptions::bcode_cli`), or that
+    the application provided none.
   * Idle shutdown follows `InProcessServerOptions::idle_shutdown`; a host whose lifetime bounds
     the daemon usually turns it off. A daemon that stops anyway is started again in-process by
     the next client that needs it.
@@ -411,7 +412,9 @@ Related contracts: [session persistence](session-persistence-architecture.md),
   workspace context.
 * **Embedded servers.** `bcode_server::run_embedded_with_*` runs a full server in-process on a
   caller-owned endpoint without publishing a daemon record. The HyperChad browser host and tests
-  use it.
+  use it. Agents are told that an application hosts the daemon and that it provided no Bcode CLI;
+  their shell commands get `BCODE_STATE_DIR`, `BCODE_SESSION_STORE_DIR` and `BCODE_SESSION_ID`, but no
+  `BCODE_EXECUTABLE`, and `PATH` stays as it is.
 
 Gaps this design closes:
 

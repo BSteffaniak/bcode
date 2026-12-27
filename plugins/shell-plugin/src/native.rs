@@ -35,6 +35,8 @@ const DAEMON_PRIVATE_ENV_VARS: &[&str] = &[
     "BCODE_IPC_ENDPOINT_NAMESPACE",
     "BCODE_DAEMON_LOG",
     "BCODE_EXECUTABLE_DIGEST",
+    // Set again for the commands of a daemon that has one; an inherited one is another daemon's.
+    "BCODE_EXECUTABLE",
     // GitHub's request token grants OIDC minting authority, not model access.
     // Never pass that authority to repository or model-generated commands.
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
@@ -199,7 +201,7 @@ impl ShellPreparationDescriptor {
         self.timeout_ms > MAX_FOREGROUND_TIMEOUT_MS
             && self.session_id.is_some()
             && self.artifact_root.is_some()
-            && self.bcode_runtime.is_some()
+            && matches!(&self.bcode_runtime, Some(runtime) if runtime.executable.is_some())
     }
 }
 
@@ -299,9 +301,10 @@ fn shell_bcode_runtime_context(
         serde_json::from_value(entry.payload.clone())
             .map_err(|error| format!("invalid Shell host context {schema}: {error}"))?;
     let paths = [
-        Some(context.executable.as_path()),
+        context.executable.as_deref(),
         context.cli_directory.as_deref(),
         Some(context.state_root.as_path()),
+        context.session_store.as_deref(),
         context.config_file.as_deref(),
     ];
     if paths.into_iter().flatten().any(|path| !path.is_absolute()) {
@@ -315,23 +318,30 @@ fn shell_bcode_runtime_context(
 /// Environment that makes `bcode` in a command reach the runtime serving the invocation.
 ///
 /// The CLI directory is placed first on `PATH` so a bare `bcode` resolves to the exact
-/// executable; the state root, configuration file and session are exported for commands
-/// that build their own invocation.
+/// executable; the state root, session store, configuration file and session are exported
+/// for commands that build their own invocation. A daemon without an executable of its own
+/// exports only those, so that a `bcode` found on `PATH` uses the state of the daemon.
 fn bcode_runtime_environment(
     runtime: &bcode_tool::ToolBcodeRuntimeContext,
     inherited_path: Option<std::ffi::OsString>,
 ) -> Vec<(&'static str, std::ffi::OsString)> {
     let mut environment = vec![
         (
-            "BCODE_EXECUTABLE",
-            runtime.executable.clone().into_os_string(),
-        ),
-        (
             "BCODE_STATE_DIR",
             runtime.state_root.clone().into_os_string(),
         ),
         ("BCODE_SESSION_ID", runtime.session_id.clone().into()),
     ];
+    // It outranks the state root, so an inherited one would lead to the sessions of another daemon.
+    if let Some(session_store) = &runtime.session_store {
+        environment.push((
+            "BCODE_SESSION_STORE_DIR",
+            session_store.clone().into_os_string(),
+        ));
+    }
+    if let Some(executable) = &runtime.executable {
+        environment.push(("BCODE_EXECUTABLE", executable.clone().into_os_string()));
+    }
     if let Some(config_file) = &runtime.config_file {
         environment.push(("BCODE_CONFIG", config_file.clone().into_os_string()));
     }
@@ -683,7 +693,7 @@ fn run_background_shell_tool(
     let Some(supervisor) = descriptor
         .bcode_runtime
         .as_ref()
-        .map(|runtime| runtime.executable.clone())
+        .and_then(|runtime| runtime.executable.clone())
     else {
         return error(
             "background commands are supervised by the Bcode executable serving the session, which this host did not provide; run the command in the foreground"
@@ -4089,9 +4099,10 @@ mod tests {
         std::fs::create_dir_all(&cli_directory).unwrap();
         std::os::unix::fs::symlink(&executable, cli_directory.join("bcode")).unwrap();
         let runtime = bcode_tool::ToolBcodeRuntimeContext {
-            executable: executable.clone(),
+            executable: Some(executable.clone()),
             cli_directory: Some(cli_directory),
             state_root: root.path().join("state"),
+            session_store: None,
             config_file: Some(root.path().join("bcode.toml")),
             session_id: "session-under-test".into(),
         };
@@ -4144,9 +4155,10 @@ mod tests {
     #[test]
     fn runtime_environment_prefixes_the_search_path_without_dropping_it() {
         let runtime = bcode_tool::ToolBcodeRuntimeContext {
-            executable: PathBuf::from("/images/bcode-x"),
+            executable: Some(PathBuf::from("/images/bcode-x")),
             cli_directory: Some(PathBuf::from("/state/runtime/cli/abc")),
             state_root: PathBuf::from("/state"),
+            session_store: None,
             config_file: None,
             session_id: "s".into(),
         };
@@ -4175,6 +4187,28 @@ mod tests {
     }
 
     #[test]
+    fn a_daemon_without_an_executable_still_exports_its_state_and_session() {
+        let runtime = bcode_tool::ToolBcodeRuntimeContext {
+            executable: None,
+            cli_directory: None,
+            state_root: PathBuf::from("/state"),
+            session_store: Some(PathBuf::from("/store")),
+            config_file: None,
+            session_id: "s".into(),
+        };
+        assert_eq!(
+            bcode_runtime_environment(&runtime, Some("/usr/bin".into())),
+            [
+                ("BCODE_STATE_DIR", "/state".into()),
+                ("BCODE_SESSION_ID", "s".into()),
+                ("BCODE_SESSION_STORE_DIR", "/store".into()),
+            ]
+        );
+        // One inherited from the shell of another daemon must not pass for this daemon's.
+        assert!(private_shell_environment(&[]).contains(&"BCODE_EXECUTABLE".to_owned()));
+    }
+
+    #[test]
     fn relative_runtime_context_paths_are_rejected() {
         let mut request = bcode_tool::ToolPreparationRequest {
             invocation: bcode_tool::ToolInvocationDescriptor {
@@ -4197,7 +4231,7 @@ mod tests {
         assert_eq!(
             shell_bcode_runtime_context(&request)
                 .unwrap()
-                .map(|context| context.executable),
+                .and_then(|context| context.executable),
             Some(PathBuf::from("/images/bcode"))
         );
     }
@@ -4288,9 +4322,10 @@ mod tests {
             session_id: Some("session".to_owned()),
             artifact_root: Some(PathBuf::from("/artifacts")),
             bcode_runtime: Some(bcode_tool::ToolBcodeRuntimeContext {
-                executable: PathBuf::from("/images/bcode"),
+                executable: Some(PathBuf::from("/images/bcode")),
                 cli_directory: None,
                 state_root: PathBuf::from("/state"),
+                session_store: None,
                 config_file: None,
                 session_id: "session".to_owned(),
             }),
@@ -4301,6 +4336,18 @@ mod tests {
         assert!(
             !ShellPreparationDescriptor {
                 timeout_ms: MAX_FOREGROUND_TIMEOUT_MS,
+                ..able.clone()
+            }
+            .too_long_for_foreground()
+        );
+        // Without an executable of Bcode nothing supervises a job.
+        let hosted = bcode_tool::ToolBcodeRuntimeContext {
+            executable: None,
+            ..able.bcode_runtime.clone().expect("runtime")
+        };
+        assert!(
+            !ShellPreparationDescriptor {
+                bcode_runtime: Some(hosted),
                 ..able.clone()
             }
             .too_long_for_foreground()

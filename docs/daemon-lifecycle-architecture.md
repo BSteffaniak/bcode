@@ -25,11 +25,20 @@ never a PATH-resolved substitute.
 
 A daemon hosted inside another application's process (see
 [In-process hosts](#in-process-hosts)) never pins or describes the application's executable;
-its context names the hosting application and the installed Bcode CLI, if any.
+its context names the hosting application, the state root, and the installed Bcode CLI that the
+application provided. The server itself does not look for one, but an application may, as the session
+bridge and the review app do. Without one, the context says that the application provided none.
 
-Default coding guidance directs agents to use this executable for Bcode CLI operations,
-including sub-session control, while preserving state/configuration selection. This is
-execution identity plumbing, not a collaboration strategy or a permission grant. Snapshot
+Default coding guidance directs agents to use the pinned executable for Bcode CLI operations,
+including sub-session control, while preserving state/configuration selection. A hosted daemon has
+no such executable, so its agents do not get that guidance. When the executable of any other daemon
+failed verification, the guidance is to report that and to use no substitute.
+
+Shell commands learn the state root, the session store and the session either way
+(`BCODE_STATE_DIR`, `BCODE_SESSION_STORE_DIR`, `BCODE_SESSION_ID`), so a `bcode` that commands of a
+hosted daemon find on `PATH` uses the state of that daemon.
+
+This is execution identity plumbing, not a collaboration strategy or a permission grant. Snapshot
 retention follows the existing turn-context rules; replacing prompt text remains supported.
 
 ## Agent configuration selection context

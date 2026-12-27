@@ -450,9 +450,10 @@ shorter ones first; a shortened result keeps its beginning and end and sets
 Commands started by the shell tool reach the same Bcode even when they run `bcode` directly. The
 daemon publishes `<state root>/runtime/cli/<artifact>/bcode`, linking to its pinned executable,
 and the shell tool places that directory first on `PATH`. It also exports `BCODE_EXECUTABLE`,
-`BCODE_STATE_DIR`, `BCODE_SESSION_ID` and, when a single explicit configuration file reproduces
-the session's configuration, `BCODE_CONFIG`. In-process hosts without a verified Bcode executable
-publish no directory.
+`BCODE_STATE_DIR`, `BCODE_SESSION_STORE_DIR`, `BCODE_SESSION_ID` and, when a single explicit
+configuration file reproduces the session's configuration, `BCODE_CONFIG`. In-process hosts have no
+verified Bcode executable: they publish no directory and export no `BCODE_EXECUTABLE`, but the other
+variables.
 
 ## Persistence
 

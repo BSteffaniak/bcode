@@ -48,27 +48,49 @@ impl ServerBcodeCli {
     pub fn cli_directory(&self) -> Option<&Path> {
         self.cli_directory.as_deref()
     }
+}
 
-    /// Typed host context entry for one invocation of `session_id`.
-    #[must_use]
-    pub fn host_context_entry(
-        &self,
-        state_root: &Path,
-        config_file: Option<&Path>,
-        session_id: SessionId,
-    ) -> bcode_tool::ToolHostContextEntry {
-        let context = bcode_tool::ToolBcodeRuntimeContext {
-            executable: self.executable.clone(),
-            cli_directory: self.cli_directory.clone(),
-            state_root: state_root.to_path_buf(),
-            config_file: config_file.map(Path::to_path_buf),
-            session_id: session_id.to_string(),
-        };
-        bcode_tool::ToolHostContextEntry {
-            schema: bcode_tool::TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA.to_owned(),
-            schema_version: bcode_tool::TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA_VERSION,
-            payload: serde_json::to_value(context).unwrap_or(serde_json::Value::Null),
-        }
+/// The line of the default system prompt about running `bcode`, for a daemon that Bcode's own
+/// executable serves. `cli` is `None` when that executable failed verification.
+#[must_use]
+pub fn prompt_guidance(cli: Option<&ServerBcodeCli>) -> String {
+    let Some(cli) = cli else {
+        return "* The canonical Bcode executable of this daemon is unavailable or failed verification, so do not run other operational Bcode CLI actions. Do not silently substitute PATH, install, or mutable build paths; report the problem rather than falling back.\n".to_owned();
+    };
+    let resolution = if cli.cli_directory.is_some() {
+        "in shell commands a bare `bcode` already resolves to it, with"
+    } else {
+        "in shell commands its path is BCODE_EXECUTABLE, with"
+    };
+    format!(
+        "* For other operational Bcode CLI actions, use the canonical executable from the latest Bcode runtime snapshot; {resolution} BCODE_STATE_DIR, BCODE_SESSION_ID and (when reproducible) BCODE_CONFIG exported. Preserve the intended state root and configuration context. Do not silently substitute PATH, install, or mutable build paths; if the canonical executable is unavailable or fails verification, report the problem rather than falling back.\n"
+    )
+}
+
+/// Typed host context entry for one invocation of `session_id`.
+///
+/// Without `cli`, commands still learn the state root and the session, so that a `bcode` they find
+/// on `PATH` uses the state of this daemon.
+#[must_use]
+pub fn host_context_entry(
+    cli: Option<&ServerBcodeCli>,
+    state_root: &Path,
+    session_store: Option<PathBuf>,
+    config_file: Option<&Path>,
+    session_id: SessionId,
+) -> bcode_tool::ToolHostContextEntry {
+    let context = bcode_tool::ToolBcodeRuntimeContext {
+        executable: cli.map(|cli| cli.executable.clone()),
+        cli_directory: cli.and_then(|cli| cli.cli_directory.clone()),
+        state_root: state_root.to_path_buf(),
+        session_store,
+        config_file: config_file.map(Path::to_path_buf),
+        session_id: session_id.to_string(),
+    };
+    bcode_tool::ToolHostContextEntry {
+        schema: bcode_tool::TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA.to_owned(),
+        schema_version: bcode_tool::TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA_VERSION,
+        payload: serde_json::to_value(context).unwrap_or(serde_json::Value::Null),
     }
 }
 
@@ -164,6 +186,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let cli = ServerBcodeCli::publish(Path::new("bcode"), "abc", root.path());
         assert!(cli.cli_directory().is_none());
+        // Without the published directory, a bare `bcode` is whatever PATH holds.
+        assert!(!prompt_guidance(Some(&cli)).contains("a bare `bcode`"));
+        assert!(prompt_guidance(Some(&cli)).contains("BCODE_EXECUTABLE"));
     }
 
     #[test]
@@ -174,13 +199,35 @@ mod tests {
         let cli = ServerBcodeCli::publish(&executable, "abc123", root.path());
         let session_id = SessionId::new();
         let config = root.path().join("bcode.toml");
-        let entry = cli.host_context_entry(root.path(), Some(&config), session_id);
+        let entry = host_context_entry(
+            Some(&cli),
+            root.path(),
+            Some(root.path().join("store")),
+            Some(&config),
+            session_id,
+        );
         assert_eq!(entry.schema, bcode_tool::TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA);
         let decoded: bcode_tool::ToolBcodeRuntimeContext =
             serde_json::from_value(entry.payload).unwrap();
-        assert_eq!(decoded.executable, executable);
+        assert_eq!(decoded.executable, Some(executable));
+        assert_eq!(decoded.session_store, Some(root.path().join("store")));
         assert_eq!(decoded.config_file, Some(config));
         assert_eq!(decoded.session_id, session_id.to_string());
+
+        let entry = host_context_entry(None, root.path(), None, None, session_id);
+        let decoded: bcode_tool::ToolBcodeRuntimeContext =
+            serde_json::from_value(entry.payload).unwrap();
+        assert_eq!(
+            decoded,
+            bcode_tool::ToolBcodeRuntimeContext {
+                executable: None,
+                cli_directory: None,
+                state_root: root.path().to_path_buf(),
+                session_store: None,
+                config_file: None,
+                session_id: session_id.to_string(),
+            }
+        );
     }
 
     #[test]

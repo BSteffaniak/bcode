@@ -133,9 +133,10 @@ impl Session {
                 schema: bcode_tool::TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA.to_owned(),
                 schema_version: bcode_tool::TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA_VERSION,
                 payload: serde_json::to_value(bcode_tool::ToolBcodeRuntimeContext {
-                    executable: self.supervisor(),
+                    executable: Some(self.supervisor()),
                     cli_directory: None,
                     state_root: self.dir.path().join("state"),
+                    session_store: None,
                     config_file: None,
                     session_id: self.id.to_owned(),
                 })

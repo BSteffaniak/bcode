@@ -456,6 +456,8 @@ pub struct ServerState {
     /// Exact CLI offered to commands tools start; `None` when no verified Bcode executable
     /// serves this daemon (in-process hosts and isolated tests).
     bcode_cli: Option<bcode_cli::ServerBcodeCli>,
+    /// What the default system prompt says about running `bcode`; see [`ServerHost::cli_guidance`].
+    bcode_cli_guidance: Option<String>,
     pub sessions: SessionManager,
     storage_worker: storage_maintenance_worker::StorageMaintenanceWorker,
     storage_tracking_failed: std::sync::atomic::AtomicBool,
@@ -1896,6 +1898,7 @@ impl std::fmt::Debug for PendingToolExchange {
 struct ServerStateInit {
     bcode_runtime_context: String,
     bcode_cli: Option<bcode_cli::ServerBcodeCli>,
+    bcode_cli_guidance: Option<String>,
     model_catalog: Option<bcode_model_catalog::ModelCatalogResolver>,
     startup_plugin_selection: bcode_plugin::PluginSelection,
     default_plugin_ids: Vec<String>,
@@ -2059,6 +2062,7 @@ impl ServerState {
             state_root,
             bcode_runtime_context: bcode_runtime_context.into_boxed_str(),
             bcode_cli: init.bcode_cli,
+            bcode_cli_guidance: init.bcode_cli_guidance,
             managed_sessions: std::sync::OnceLock::new(),
             managed_auth: tokio::sync::OnceCell::new(),
             harness_configuration_views: harness::configuration_views::ConfigurationViews::default(
@@ -4663,6 +4667,15 @@ impl ServerHost {
         }
     }
 
+    /// What agents are told about running `bcode`: nothing in an application that hosts the
+    /// daemon, which has no canonical executable. In Bcode's own process a missing `cli` is a
+    /// failure, which agents must not work around.
+    fn cli_guidance(&self, cli: Option<&bcode_cli::ServerBcodeCli>) -> Option<String> {
+        self.runtime_context
+            .is_none()
+            .then(|| bcode_cli::prompt_guidance(cli))
+    }
+
     /// A server another application embeds (the `run_embedded_*` functions).
     ///
     /// That application's executable is not Bcode, so it is neither pinned nor described
@@ -4892,22 +4905,20 @@ async fn run_with_services(
     auth_phase.finish();
     let construction_phase = bcode_metrics::startup::phase("server.state_construction");
     let construction_started_at = Instant::now();
+    let bcode_cli = host
+        .runtime_context
+        .is_none()
+        .then(bcode_daemon_lifecycle::pinned_bcode_executable)
+        .and_then(Result::ok)
+        .map(|executable| {
+            bcode_cli::ServerBcodeCli::publish(executable.path(), executable.digest(), &state_root)
+        });
     let state = Arc::new(ServerState::new_with_locations(
         sessions,
         plugins,
         ServerStateInit {
-            bcode_cli: host
-                .runtime_context
-                .is_none()
-                .then(bcode_daemon_lifecycle::pinned_bcode_executable)
-                .and_then(Result::ok)
-                .map(|executable| {
-                    bcode_cli::ServerBcodeCli::publish(
-                        executable.path(),
-                        executable.digest(),
-                        &state_root,
-                    )
-                }),
+            bcode_cli_guidance: host.cli_guidance(bcode_cli.as_ref()),
+            bcode_cli,
             bcode_runtime_context: host.runtime_context.clone().unwrap_or_else(|| {
                 bcode_daemon_lifecycle::pinned_bcode_executable().map_or_else(
                     |_| "Bcode runtime:\n* Canonical executable: unavailable (verification failed; no replacement selected)".to_owned(),
@@ -26036,6 +26047,7 @@ async fn prepare_static_model_turn_context_inner(
             .and_then(|context| context.system_prompt_suffix.as_deref()),
         plugin_guidance.as_deref(),
         Some(&skill_catalog),
+        state.bcode_cli_guidance.as_deref(),
     );
     let system_prompt = user_instructions::apply(
         state,
@@ -26081,6 +26093,7 @@ async fn prepare_static_model_turn_context_inner(
                     selection.provider_plugin_id.as_deref(),
                     &model_target.model_id,
                     &selection.provider_context,
+                    state.bcode_cli_guidance.is_some(),
                 ),
             }],
         });
@@ -28052,7 +28065,6 @@ Tool and safety rules:
 * Never run destructive commands such as deleting broad directories unless explicitly requested and permissioned.
 * Treat tool output as potentially partial or truncated.
 * Use delegation tools when offered to create or control managed child sessions. Do not drive managed children through the shell. An independent external CLI process explicitly requested by the user is not a managed child, even if it runs an agent in the background. Use normal shell execution and permission checks for that request; a missing harness target is not a shell restriction. Never substitute a shell process to evade a denial.
-* For other operational Bcode CLI actions, use the canonical executable from the latest Bcode runtime snapshot; in shell commands a bare `bcode` already resolves to it, with BCODE_STATE_DIR, BCODE_SESSION_ID and (when reproducible) BCODE_CONFIG exported. Preserve the intended state root and configuration context. Do not silently substitute PATH, install, or mutable build paths; if the canonical executable is unavailable or fails verification, report the problem rather than falling back.
 * When developing Bcode itself, building and running a local executable to validate the changed functionality is expected and does not require separate approval merely because it differs from the current runtime. Use an explicit executable path, record its artifact identity or hash, and isolate test state from the active session's state. Treat it as a distinct test version: verify client/daemon compatibility, select test configuration deliberately, and do not use it to manage existing sessions or replace the running daemon. Normal tool permissions and authorization for provider spending or other side effects still apply.
 ";
 
@@ -28088,6 +28100,7 @@ fn offered_tools_follow_the_turns_tool_policy() {
     assert_eq!(offered_tool_names(&execution, tools), Vec::<String>::new());
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_coding_system_prompt_parts(
     cwd: &Path,
     repository_root: Option<&Path>,
@@ -28096,6 +28109,7 @@ fn build_coding_system_prompt_parts(
     agent_prompt_suffix: Option<&str>,
     plugin_guidance: Option<&str>,
     skill_catalog: Option<&str>,
+    bcode_cli_guidance: Option<&str>,
 ) -> (String, String) {
     let (stable_context, dynamic_context) = build_repository_context_parts(
         cwd,
@@ -28106,7 +28120,10 @@ fn build_coding_system_prompt_parts(
         config.git_status_max_chars.get(),
     );
     let mut stable = match config.mode {
-        bcode_config::SystemPromptMode::Default => DEFAULT_CODING_SYSTEM_PROMPT.to_string(),
+        bcode_config::SystemPromptMode::Default => format!(
+            "{DEFAULT_CODING_SYSTEM_PROMPT}{}",
+            bcode_cli_guidance.unwrap_or_default()
+        ),
         bcode_config::SystemPromptMode::Replace => config.text.clone().unwrap_or_default(),
     };
     if include_full_invariants
@@ -28247,6 +28264,7 @@ fn config_selection_context(
     provider: Option<&str>,
     model: &str,
     request: &bcode_model::ProviderRequestContext,
+    has_canonical_executable: bool,
 ) -> String {
     let launch = launch.map(|launch| {
         serde_json::json!({
@@ -28266,8 +28284,13 @@ fn config_selection_context(
         "auth_profile": request.auth_profile,
         "auth_pool": request.auth_pool,
     });
+    let executable = if has_canonical_executable {
+        "Use the canonical executable from the latest runtime snapshot. "
+    } else {
+        ""
+    };
     format!(
-        "Bcode configuration and execution selection (request-only):\n{facts}\nUse the canonical executable from the latest runtime snapshot. Provider config files are ordinary configuration inputs, not inferred model identities. Discover alternatives with bounded directory listing and Bcode model/profile APIs under the chosen config; never dump config contents or credentials into prompts. For a single explicit config file, supply BCODE_CONFIG=<absolute-file> to every Bcode invocation, preserve --context and --profile when selected, and preserve the serving --state-root. Default workers to this turn's selection and verify effective provider/model/profile before admitting work. Multiple file layers, inline overrides, unavailable provenance, or changed config files do not establish exact reproduction; resolve them explicitly rather than substituting daemon defaults. Profile names are references, not authentication material. Discovery does not authorize changing provider or spending."
+        "Bcode configuration and execution selection (request-only):\n{facts}\n{executable}Provider config files are ordinary configuration inputs, not inferred model identities. Discover alternatives with bounded directory listing and Bcode model/profile APIs under the chosen config; never dump config contents or credentials into prompts. For a single explicit config file, supply BCODE_CONFIG=<absolute-file> to every Bcode invocation, preserve --context and --profile when selected, and preserve the serving --state-root. Default workers to this turn's selection and verify effective provider/model/profile before admitting work. Multiple file layers, inline overrides, unavailable provenance, or changed config files do not establish exact reproduction; resolve them explicitly rather than substituting daemon defaults. Profile names are references, not authentication material. Discovery does not authorize changing provider or spending."
     )
 }
 
@@ -28282,17 +28305,19 @@ fn append_bcode_runtime_context(mut context: String, enabled: bool, runtime: &st
 }
 
 /// What agents are told about the Bcode runtime when `host_name` hosts the daemon in its own
-/// process: never the host's executable as Bcode, and the installed Bcode CLI if there is one.
+/// process: never the host's executable as Bcode, and the installed Bcode CLI that the host
+/// provided, if any.
 fn format_in_process_runtime_context(
     host_name: &str,
     bcode_cli: Option<&Path>,
     state_root: &Path,
 ) -> String {
     let host = serde_json::json!(host_name);
-    let cli = bcode_cli.and_then(Path::to_str).map_or_else(
-        || "unavailable (no installed Bcode CLI was found)".to_owned(),
-        |path| format!("(JSON string): {}", serde_json::json!(path)),
-    );
+    let cli = match bcode_cli.map(Path::to_str) {
+        Some(Some(path)) => format!("(JSON string): {}", serde_json::json!(path)),
+        Some(None) => "unavailable (path is not Unicode)".to_owned(),
+        None => "unavailable (the embedding application provided none)".to_owned(),
+    };
     let state_root = state_root.to_str().map_or_else(
         || "unavailable (path is not Unicode)".to_owned(),
         |root| format!("(JSON string): {}", serde_json::json!(root)),
@@ -29649,22 +29674,27 @@ async fn invocation_service_host_context_with(
         workspace_host_context_entry(working_directory, Some(&session_id.to_string()))?,
         session_runtime,
     ];
-    if let Some(cli) = &state.bcode_cli {
+    // Tools refuse a relative path, which would name another place in their working directory.
+    if state.bcode_cli.is_some() || state.state_root.is_absolute() {
         let launch = state
             .session_config_launches
             .lock()
             .await
             .get(&session_id)
             .cloned();
-        context.push(
-            cli.host_context_entry(
-                &state.state_root,
-                launch
-                    .as_ref()
-                    .and_then(bcode_cli::reproducible_config_file),
-                session_id,
-            ),
-        );
+        context.push(bcode_cli::host_context_entry(
+            state.bcode_cli.as_ref(),
+            &state.state_root,
+            // A relative store is the one below this process's working directory.
+            state
+                .sessions
+                .session_store_root()
+                .and_then(|root| std::path::absolute(root).ok()),
+            launch
+                .as_ref()
+                .and_then(bcode_cli::reproducible_config_file),
+            session_id,
+        ));
     }
     // An in-memory session has no durable artifact capability. Do not prevent unrelated
     // tools from preparing, or silently give them a process-global persistence location.
@@ -52861,6 +52891,7 @@ library = "test"
             Some("agent suffix"),
             Some("Reporting problems:\nReport friction with feedback.report."),
             Some("<skills />"),
+            None,
         );
         let suffix_at = stable.find("agent suffix").expect("agent suffix");
         let guidance_at = stable
@@ -52879,6 +52910,7 @@ library = "test"
             false,
             None,
             Some("Reporting problems:\nReport friction with feedback.report."),
+            None,
             None,
         );
         assert!(!stable_without.contains("Plugin guidance"));
@@ -52980,9 +53012,18 @@ library = "test"
             Some("provider-a"),
             "model-a",
             &request,
+            true,
         );
-        let b =
-            config_selection_context(Some(&second), None, Some("provider-b"), "model-b", &request);
+        let b = config_selection_context(
+            Some(&second),
+            None,
+            Some("provider-b"),
+            "model-b",
+            &request,
+            false,
+        );
+        assert!(a.contains("Use the canonical executable"));
+        assert!(!b.contains("canonical executable"));
         let a_facts: serde_json::Value = serde_json::from_str(a.lines().nth(1).unwrap()).unwrap();
         let b_facts: serde_json::Value = serde_json::from_str(b.lines().nth(1).unwrap()).unwrap();
         assert_eq!(a_facts["launch"]["config_files"][0], "/configs/sol.toml");
@@ -52993,7 +53034,7 @@ library = "test"
         assert_eq!(b_facts["launch"]["file_only_reproduction"], false);
         assert!(!a.contains("secret-value"));
         assert!(!a.contains("secret-setting"));
-        let unknown = config_selection_context(None, None, None, "model", &request);
+        let unknown = config_selection_context(None, None, None, "model", &request, true);
         let unknown: serde_json::Value =
             serde_json::from_str(unknown.lines().nth(1).unwrap()).unwrap();
         assert!(unknown["launch"].is_null());
@@ -53014,6 +53055,94 @@ library = "test"
             assert_eq!(facts["parent_id"], serde_json::to_value(parent).unwrap());
             assert!(!text.starts_with(bcode_session_models::TURN_ENVIRONMENT_SNAPSHOT_PREFIX));
         }
+    }
+
+    #[test]
+    fn agents_learn_about_the_bcode_command_from_what_serves_the_daemon() {
+        let root = tempfile::tempdir().unwrap();
+        let prompt = |host: &ServerHost, cli: Option<&bcode_cli::ServerBcodeCli>| {
+            build_coding_system_prompt_parts(
+                root.path(),
+                None,
+                &bcode_config::SystemPromptConfig::default(),
+                false,
+                None,
+                None,
+                None,
+                host.cli_guidance(cli).as_deref(),
+            )
+            .0
+        };
+        let embedded = prompt(&ServerHost::embedded(root.path()), None);
+        assert!(!embedded.contains("canonical executable"));
+        assert!(!embedded.contains("a bare `bcode`"));
+        assert!(!embedded.contains("report the problem"));
+        let executable = root.path().join("bcode-image");
+        let cli = bcode_cli::ServerBcodeCli::publish(&executable, "abc123", root.path());
+        let native = ServerHost::native();
+        assert!(prompt(&native, Some(&cli)).contains("a bare `bcode` already resolves to it"));
+        // Its own executable failed verification: agents must not fall back to another one.
+        let unverified = prompt(&native, None);
+        assert!(!unverified.contains("a bare `bcode`"));
+        assert!(unverified.contains("Do not silently substitute PATH"));
+        assert!(unverified.contains("report the problem"));
+
+        let facts =
+            |cli| format_in_process_runtime_context("an application", cli, Path::new("/state"));
+        assert!(
+            facts(None).contains(
+                "Installed Bcode CLI unavailable (the embedding application provided none)"
+            )
+        );
+        assert!(
+            facts(Some(Path::new("/usr/bin/bcode")))
+                .contains(r#"Installed Bcode CLI (JSON string): "/usr/bin/bcode""#)
+        );
+    }
+
+    #[tokio::test]
+    async fn tools_learn_the_state_of_a_server_without_a_bcode_command() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("elsewhere");
+        let sessions = SessionManager::persistent(&store).unwrap();
+        let session_id = sessions
+            .create_session(None, root.path().to_path_buf())
+            .await
+            .unwrap()
+            .id;
+        let mut state = test_server_state(sessions);
+        assert!(state.bcode_cli.is_none());
+        state.state_root = root.path().join("state");
+        let runtime = async |state: &ServerState| {
+            invocation_service_host_context(state, session_id, root.path())
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.schema == bcode_tool::TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA)
+                .map(|entry| {
+                    serde_json::from_value::<bcode_tool::ToolBcodeRuntimeContext>(entry.payload)
+                        .unwrap()
+                })
+        };
+        assert_eq!(
+            runtime(&state).await,
+            Some(bcode_tool::ToolBcodeRuntimeContext {
+                executable: None,
+                cli_directory: None,
+                state_root: root.path().join("state"),
+                session_store: state.sessions.session_store_root(),
+                config_file: None,
+                session_id: session_id.to_string(),
+            })
+        );
+        assert_ne!(
+            state.sessions.session_store_root(),
+            Some(root.path().join("state/sessions"))
+        );
+        // Tools would refuse the context, and with it every command.
+        state.state_root = PathBuf::from("state");
+        assert_eq!(runtime(&state).await, None);
+        drop(state);
     }
 
     #[test]
@@ -53132,6 +53261,7 @@ library = "test"
                 None,
                 None,
                 Some("skill catalog"),
+                None,
             );
             for replacement in [None, Some("replacement".to_owned()), Some(String::new())] {
                 let profile = bcode_prompt_profile::PromptProfileResponse {
@@ -53171,7 +53301,7 @@ library = "test"
         };
 
         let (stable, _) =
-            build_coding_system_prompt_parts(&cwd, None, &config, false, None, None, None);
+            build_coding_system_prompt_parts(&cwd, None, &config, false, None, None, None, None);
         let datetime = format_datetime_context("2026-01-02T03:04:05+00:00", "UTC", "+00:00");
 
         assert!(stable.starts_with("custom base"));
@@ -53204,6 +53334,7 @@ library = "test"
             None,
             None,
             None,
+            None,
         );
 
         assert!(stable.contains(agents.trim()));
@@ -53222,7 +53353,7 @@ library = "test"
         };
 
         let (stable, _) =
-            build_coding_system_prompt_parts(&cwd, None, &config, true, None, None, None);
+            build_coding_system_prompt_parts(&cwd, None, &config, true, None, None, None, None);
 
         assert!(stable.contains("[truncated]"));
         assert!(stable.contains("Repository invariants truncated"));
@@ -53243,7 +53374,7 @@ library = "test"
         config.sections.skill_catalog = false;
 
         let (stable, dynamic) =
-            build_coding_system_prompt_parts(&cwd, None, &config, true, None, None, None);
+            build_coding_system_prompt_parts(&cwd, None, &config, true, None, None, None, None);
 
         assert!(stable.starts_with("custom base"));
         assert!(stable.contains("Repository invariants:"));
@@ -53258,7 +53389,7 @@ library = "test"
         config.sections.repository_invariants = false;
 
         let (stable, _) =
-            build_coding_system_prompt_parts(&cwd, None, &config, true, None, None, None);
+            build_coding_system_prompt_parts(&cwd, None, &config, true, None, None, None, None);
 
         assert!(!stable.contains("Repository invariants:"));
         assert!(stable.contains("Stable repository context:"));
@@ -53292,7 +53423,7 @@ library = "test"
         let config = bcode_config::SystemPromptConfig::default();
 
         let (stable, _) =
-            build_coding_system_prompt_parts(&cwd, None, &config, false, None, None, None);
+            build_coding_system_prompt_parts(&cwd, None, &config, false, None, None, None, None);
 
         assert!(!stable.contains("Repository invariants:"));
         assert!(!stable.contains("Shared rendering remains renderer-neutral"));
@@ -69005,6 +69136,7 @@ library = "libbcode_shell_plugin.dylib"
             plugins,
             ServerStateInit {
                 bcode_cli: None,
+                bcode_cli_guidance: None,
                 bcode_runtime_context:
                     "Bcode runtime: isolated test; no operational executable selected".into(),
                 model_catalog: Some(bcode_model_catalog::ModelCatalogResolver::embedded()),
@@ -75843,6 +75975,7 @@ library = "libbcode_shell_plugin.dylib"
             bcode_plugin::PluginHost::default().into(),
             ServerStateInit {
                 bcode_cli: None,
+                bcode_cli_guidance: None,
                 bcode_runtime_context:
                     "Bcode runtime: isolated test; no operational executable selected".into(),
                 model_catalog: Some(bcode_model_catalog::ModelCatalogResolver::embedded()),
@@ -76728,6 +76861,7 @@ library = "libbcode_shell_plugin.dylib"
             bcode_plugin::PluginHost::default().into(),
             ServerStateInit {
                 bcode_cli: None,
+                bcode_cli_guidance: None,
                 bcode_runtime_context:
                     "Bcode runtime: isolated test; no operational executable selected".into(),
                 model_catalog: Some(bcode_model_catalog::ModelCatalogResolver::embedded()),

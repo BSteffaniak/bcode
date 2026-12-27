@@ -59,13 +59,19 @@ pub const TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA_VERSION: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolBcodeRuntimeContext {
-    /// Absolute path of the exact Bcode executable serving this daemon.
-    pub executable: std::path::PathBuf,
+    /// Absolute path of the exact Bcode executable serving this daemon. `None` when another
+    /// application hosts the daemon, whose executable is not Bcode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<std::path::PathBuf>,
     /// Absolute directory whose `bcode` entry resolves to `executable`, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_directory: Option<std::path::PathBuf>,
     /// Absolute state root served by the daemon.
     pub state_root: std::path::PathBuf,
+    /// Absolute directory of the daemon's session store, which can lie outside `state_root`.
+    /// `None` when its sessions are not stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_store: Option<std::path::PathBuf>,
     /// Single explicit configuration file that faithfully reproduces the session's
     /// configuration, when one exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
