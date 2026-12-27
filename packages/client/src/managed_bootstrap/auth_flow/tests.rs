@@ -180,6 +180,7 @@ async fn reply(
 fn connection(stream: bcode_ipc::LocalIpcStream) -> ClientConnection {
     ClientConnection {
         stream,
+        incoming: bcode_ipc::EnvelopeReceiver::default(),
         next_request_id: 1,
         client_id: Some(bcode_session_models::ClientId::new()),
         pending_events: std::collections::VecDeque::default(),

@@ -267,8 +267,7 @@ impl ManagedSessionConnection {
     }
 
     /// Receive only this session's existing event stream, without implicit reconnection/replay.
-    /// Cancellation rules are those of `ClientConnection::recv_event_without_reconnect`: retain
-    /// the in-flight receive or discard this connection after cancellation of a partial read.
+    /// Cancellation safe, as `ClientConnection::recv_event_without_reconnect` is.
     /// # Errors
     /// Returns transport/decoding failures; reattach explicitly to recover a bounded snapshot.
     pub async fn recv_event_without_reconnect(&mut self) -> Result<Event, ClientError> {

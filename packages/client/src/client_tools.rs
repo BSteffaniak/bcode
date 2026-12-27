@@ -188,8 +188,7 @@ impl ClientToolProvider {
 
     /// Wait for the daemon's next request to this provider.
     ///
-    /// Discard the provider after cancelling this wait, which can leave a request partly read;
-    /// [`ClientToolRequests::recv`] can be cancelled.
+    /// This wait can be cancelled: the next one loses no request.
     ///
     /// # Errors
     ///
@@ -332,6 +331,7 @@ impl ClientToolProvider {
     pub fn into_concurrent(self) -> (ClientToolHandle, ClientToolRequests) {
         let ClientConnection {
             stream,
+            incoming,
             next_request_id,
             pending_events,
             request_timeout,
@@ -341,7 +341,13 @@ impl ClientToolProvider {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let pending = PendingResponses::default();
         let routes = pending.clone();
-        let reader = tokio::spawn(read_provider_frames(read, pending_events, sender, routes));
+        let reader = tokio::spawn(read_provider_frames(
+            read,
+            incoming,
+            pending_events,
+            sender,
+            routes,
+        ));
         (
             ClientToolHandle {
                 provider_id: self.provider_id,
@@ -362,6 +368,7 @@ impl ClientToolProvider {
 /// the connection closes.
 async fn read_provider_frames(
     mut read: switchy_async::io::ReadHalf<bcode_ipc::LocalIpcStream>,
+    mut incoming: bcode_ipc::EnvelopeReceiver,
     pending_events: std::collections::VecDeque<Event>,
     sender: tokio::sync::mpsc::UnboundedSender<ClientToolRequest>,
     routes: PendingResponses,
@@ -373,7 +380,7 @@ async fn read_provider_frames(
             return;
         }
     }
-    while let Ok(envelope) = bcode_ipc::recv_envelope(&mut read).await {
+    while let Ok(envelope) = incoming.recv(&mut read).await {
         match envelope.kind {
             bcode_ipc::EnvelopeKind::Event => {
                 if let Ok(event) = bcode_ipc::decode_event(&envelope.payload)

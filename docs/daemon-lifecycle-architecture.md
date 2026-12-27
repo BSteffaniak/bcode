@@ -113,9 +113,10 @@ an independently compatible public contract rather than fabricated terminal even
 
 ## Session stream continuity and diagnostics
 
-The TUI retains an in-flight IPC receive across progress-flush timers. Framed reads
-are not cancellation-safe: abandoning one requires discarding the connection, not
-starting a fresh read on the remaining payload bytes. The TUI uses explicit receive
+A client connection keeps what it has read of the next envelope, so a receive that a time
+limit or `select!` abandons loses nothing: the next one continues with the remaining bytes.
+Only `bcode_ipc::recv_envelope`, which reads a bare stream, is not cancellation-safe. The TUI
+retains an in-flight receive across progress-flush timers all the same. It uses explicit receive
 errors to display resynchronization before reconnecting and loading bounded state.
 
 Failed event writes invalidate the connection, including writes interrupted by the

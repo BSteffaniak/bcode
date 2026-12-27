@@ -1168,6 +1168,7 @@ mod tests {
         let client_id = bcode_session_models::ClientId::new();
         let mut connection = crate::ClientConnection {
             stream,
+            incoming: bcode_ipc::EnvelopeReceiver::default(),
             next_request_id: 1,
             client_id: Some(client_id),
             verified_daemon: None,

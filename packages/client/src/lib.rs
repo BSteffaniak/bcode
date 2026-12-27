@@ -26,8 +26,8 @@ use bcode_daemon_lifecycle::{
 };
 mod contextual;
 use bcode_ipc::{
-    ClientRuntimeContext, CodecError, EnvelopeKind, ErrorResponse, Event, IpcEndpoint,
-    LocalIpcStream, PluginServiceResponse, PluginServiceSummary, Request, Response,
+    ClientRuntimeContext, CodecError, EnvelopeKind, EnvelopeReceiver, ErrorResponse, Event,
+    IpcEndpoint, LocalIpcStream, PluginServiceResponse, PluginServiceSummary, Request, Response,
     ResponsePayload, ServerStopMode, SessionBulkMigrationOperationStatus,
     SessionBulkMigrationStartRequest, SessionCompatibilityInventoryRequest,
     SessionCompatibilityInventoryResponse, WorktreeCreateOperationStatus, WorktreeCreateRequest,
@@ -2770,7 +2770,7 @@ fn encode_bounded_argument<T: serde::Serialize>(
 
 /// Event-driven session catalog watcher.
 ///
-/// Discard the watcher after cancelling one of its waits, which can leave an event partly read.
+/// Its waits can be cancelled: the next one loses no event.
 #[derive(Debug)]
 pub struct SessionCatalogWatcher {
     connection: ClientConnection,
@@ -2919,8 +2919,7 @@ pub enum SessionWatchEvent {
 
 /// Event-driven session watcher initialized with bounded recent history.
 ///
-/// Discard the watcher after cancelling one of its waits or after a wait timed out, which can
-/// leave an event partly read.
+/// Its waits can be cancelled or time out: the next one loses no event.
 #[derive(Debug)]
 pub struct SessionWatcher {
     connection: ClientConnection,
@@ -3079,7 +3078,7 @@ fn matching_turn_outcome(
 
 /// Event-driven runtime-work watcher.
 ///
-/// Discard the watcher after cancelling one of its waits, which can leave an event partly read.
+/// Its waits can be cancelled: the next one loses no event.
 #[derive(Debug)]
 pub struct RuntimeWorkWatcher {
     connection: ClientConnection,
@@ -7665,6 +7664,7 @@ impl BcodeClient {
         let handshake_started = std::time::Instant::now();
         let mut connection = ClientConnection {
             stream,
+            incoming: EnvelopeReceiver::default(),
             next_request_id: 1,
             client_id: None,
             verified_daemon: None,
@@ -7784,6 +7784,8 @@ const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 #[derive(Debug)]
 pub struct ClientConnection {
     stream: LocalIpcStream,
+    /// What has been read of the next envelope, so that a wait on this connection can end early.
+    incoming: EnvelopeReceiver,
     next_request_id: u64,
     client_id: Option<ClientId>,
     verified_daemon: Option<bcode_ipc::DaemonStatus>,
@@ -8598,14 +8600,15 @@ impl ClientConnection {
     ///
     /// # Errors
     /// Returns transport or decoding errors, and [`ClientError::DaemonStopped`] when the daemon
-    /// announces that it stopped. Keep the future alive until completion;
-    /// cancelling a partial envelope read requires discarding this connection.
+    /// announces that it stopped.
+    ///
+    /// Cancellation safe: after a wait that ended early, the next one loses no event.
     pub async fn recv_event_without_reconnect(&mut self) -> Result<Event, ClientError> {
         loop {
             let event = if let Some(event) = self.pending_events.pop_front() {
                 event
             } else {
-                let envelope = recv_envelope(&mut self.stream).await?;
+                let envelope = self.incoming.recv(&mut self.stream).await?;
                 if envelope.kind != EnvelopeKind::Event {
                     continue;
                 }
@@ -8634,8 +8637,8 @@ impl ClientConnection {
     /// the connection's subscriptions and attachment, and delivers a resync. A daemon lost
     /// without saying so is replaced, as a crash during work needs.
     ///
-    /// Keep the future alive until completion; cancelling a partial envelope read requires
-    /// discarding this connection.
+    /// Cancellation safe: after a wait that ended early, the next one loses no event. A
+    /// reconnection that was under way starts again.
     ///
     /// # Errors
     ///
@@ -8644,7 +8647,7 @@ impl ClientConnection {
         loop {
             let received = match self.pending_events.pop_front() {
                 Some(event) => Ok(event),
-                None => match recv_envelope(&mut self.stream).await {
+                None => match self.incoming.recv(&mut self.stream).await {
                     Ok(envelope) if envelope.kind != EnvelopeKind::Event => continue,
                     Ok(envelope) => decode_event(&envelope.payload).map_err(ClientError::from),
                     Err(error) => Err(ClientError::from(error)),
@@ -8690,9 +8693,9 @@ impl ClientConnection {
             // The deadline covers admission, not queued/provider execution. Transport loss
             // still terminates the wait; never retry potentially accepted work here.
             let envelope = if compaction_accepted {
-                recv_envelope(&mut self.stream).await?
+                self.incoming.recv(&mut self.stream).await?
             } else {
-                tokio::time::timeout(self.request_timeout, recv_envelope(&mut self.stream))
+                tokio::time::timeout(self.request_timeout, self.incoming.recv(&mut self.stream))
                     .await
                     .map_err(|_| ClientError::RequestTimeout {
                         timeout: self.request_timeout,
@@ -9662,6 +9665,7 @@ mod client_timeout_tests {
             .expect("connect");
         let mut connection = super::ClientConnection {
             stream,
+            incoming: bcode_ipc::EnvelopeReceiver::default(),
             next_request_id: 1,
             client_id: None,
             verified_daemon: None,
@@ -9723,6 +9727,7 @@ mod client_timeout_tests {
             .expect("connect");
         let mut connection = super::ClientConnection {
             stream,
+            incoming: bcode_ipc::EnvelopeReceiver::default(),
             next_request_id: 1,
             client_id: None,
             verified_daemon: None,
@@ -9928,6 +9933,7 @@ mod client_timeout_tests {
         let stream = bcode_ipc::LocalIpcStream::connect(&endpoint).await.unwrap();
         let mut connection = super::ClientConnection {
             stream,
+            incoming: bcode_ipc::EnvelopeReceiver::default(),
             next_request_id: 1,
             client_id: None,
             verified_daemon: None,
@@ -10262,6 +10268,7 @@ mod client_timeout_tests {
             .expect("connect");
         let mut connection = super::ClientConnection {
             stream,
+            incoming: bcode_ipc::EnvelopeReceiver::default(),
             next_request_id: 1,
             client_id: None,
             verified_daemon: None,

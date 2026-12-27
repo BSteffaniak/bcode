@@ -3410,7 +3410,8 @@ fn encode_envelope_frame(envelope: &Envelope) -> Result<Vec<u8>, CodecError> {
 /// If the sender fragmented a large logical envelope into continuation frames,
 /// this function reassembles those frames before returning.
 ///
-/// Not cancellation safe: dropping the future can lose a partly read envelope.
+/// Not cancellation safe: dropping the future can lose a partly read envelope. Use an
+/// [`EnvelopeReceiver`] where a wait can end early.
 ///
 /// # Errors
 ///
@@ -3420,67 +3421,144 @@ pub async fn recv_envelope<R>(reader: &mut R) -> Result<Envelope, CodecError>
 where
     R: AsyncRead + Unpin,
 {
-    let envelope = read_envelope_frame(reader).await?;
-    if envelope.kind == EnvelopeKind::Chunk {
-        recv_chunked_envelope(reader, envelope).await
-    } else {
-        unwrap_compressed_envelope(envelope)
+    EnvelopeReceiver::default().recv(reader).await
+}
+
+/// Receives the envelopes of one stream and keeps what it has read of the next one.
+///
+/// A wait that ends early, through a time limit or `select!`, therefore loses nothing: the next
+/// [`Self::recv`] on the same stream continues where it stopped.
+#[derive(Debug, Default)]
+pub struct EnvelopeReceiver {
+    /// The current physical frame, its length prefix included, with room for what is missing.
+    frame: Vec<u8>,
+    /// How many bytes of `frame` have been read.
+    filled: usize,
+    /// The fragments read so far of the current logical envelope.
+    chunks: Option<ChunkAssembly>,
+}
+
+/// A fragmented logical envelope of which some fragments have arrived.
+#[derive(Debug)]
+struct ChunkAssembly {
+    next_index: u32,
+    chunk_count: u32,
+    total_len: u64,
+    data: Vec<u8>,
+}
+
+impl EnvelopeReceiver {
+    /// Receive one logical envelope, reassembling a fragmented one, as [`recv_envelope`] does.
+    ///
+    /// Cancellation safe, as long as every read of the stream goes through this receiver.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when reading, reassembly, decompression, or deserialization fails,
+    /// or when a frame is oversized or has an unsupported protocol version.
+    pub async fn recv<R>(&mut self, reader: &mut R) -> Result<Envelope, CodecError>
+    where
+        R: AsyncRead + Unpin,
+    {
+        loop {
+            let envelope = self.read_frame(reader).await?;
+            // Nothing below waits, so a cancelled receive never drops a frame it has taken.
+            let assembly = match self.chunks.take() {
+                Some(mut assembly) => {
+                    assembly.push(&envelope)?;
+                    assembly
+                }
+                None if envelope.kind == EnvelopeKind::Chunk => ChunkAssembly::start(&envelope)?,
+                None => return unwrap_compressed_envelope(envelope),
+            };
+            if assembly.next_index == assembly.chunk_count {
+                return assembly.finish();
+            }
+            self.chunks = Some(assembly);
+        }
+    }
+
+    async fn read_frame<R>(&mut self, reader: &mut R) -> Result<Envelope, CodecError>
+    where
+        R: AsyncRead + Unpin,
+    {
+        self.fill(reader, FRAME_LEN_BYTES).await?;
+        let mut len_bytes = [0_u8; FRAME_LEN_BYTES];
+        len_bytes.copy_from_slice(&self.frame[..FRAME_LEN_BYTES]);
+        let payload_len = u32::from_le_bytes(len_bytes) as usize;
+        if payload_len > MAX_FRAME_PAYLOAD_SIZE {
+            return Err(CodecError::PayloadTooLarge {
+                actual: payload_len,
+                max: MAX_FRAME_PAYLOAD_SIZE,
+            });
+        }
+        self.fill(reader, FRAME_LEN_BYTES + payload_len).await?;
+        let frame = std::mem::take(&mut self.frame);
+        self.filled = 0;
+        let envelope: Envelope = decode(&frame[FRAME_LEN_BYTES..])?;
+        if envelope.version != ProtocolVersion::current() {
+            return Err(CodecError::UnsupportedVersion {
+                actual: envelope.version.0,
+                expected: ProtocolVersion::current().0,
+            });
+        }
+        Ok(envelope)
+    }
+
+    /// Read until the first `len` bytes of `frame` are there, and never past them.
+    async fn fill<R>(&mut self, reader: &mut R, len: usize) -> Result<(), CodecError>
+    where
+        R: AsyncRead + Unpin,
+    {
+        if self.frame.len() < len {
+            self.frame.reserve_exact(len - self.frame.len());
+            self.frame.resize(len, 0);
+        }
+        while self.filled < len {
+            // One `read` either is counted here or, when cancelled, has read nothing.
+            let read = reader.read(&mut self.frame[self.filled..len]).await?;
+            if read == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
+            self.filled += read;
+        }
+        Ok(())
     }
 }
 
-async fn read_envelope_frame<R>(reader: &mut R) -> Result<Envelope, CodecError>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut len_bytes = [0_u8; FRAME_LEN_BYTES];
-    reader.read_exact(&mut len_bytes).await?;
-    let payload_len = u32::from_le_bytes(len_bytes) as usize;
-    if payload_len > MAX_FRAME_PAYLOAD_SIZE {
-        return Err(CodecError::PayloadTooLarge {
-            actual: payload_len,
-            max: MAX_FRAME_PAYLOAD_SIZE,
-        });
+impl ChunkAssembly {
+    fn start(envelope: &Envelope) -> Result<Self, CodecError> {
+        let first = decode_chunk_payload(envelope)?;
+        validate_first_chunk(&first)?;
+        Ok(Self {
+            next_index: 1,
+            chunk_count: first.chunk_count,
+            total_len: first.total_len,
+            data: first.data,
+        })
     }
-    let mut payload = vec![0_u8; payload_len];
-    reader.read_exact(&mut payload).await?;
-    let envelope: Envelope = decode(&payload)?;
-    if envelope.version != ProtocolVersion::current() {
-        return Err(CodecError::UnsupportedVersion {
-            actual: envelope.version.0,
-            expected: ProtocolVersion::current().0,
-        });
-    }
-    Ok(envelope)
-}
 
-async fn recv_chunked_envelope<R>(
-    reader: &mut R,
-    first_envelope: Envelope,
-) -> Result<Envelope, CodecError>
-where
-    R: AsyncRead + Unpin,
-{
-    let first = decode_chunk_payload(&first_envelope)?;
-    validate_first_chunk(&first)?;
-
-    let mut assembled = Vec::new();
-    let chunk_count = first.chunk_count;
-    let total_len = first.total_len;
-    assembled.extend_from_slice(&first.data);
-
-    for expected_index in 1..chunk_count {
-        let envelope = read_envelope_frame(reader).await?;
+    fn push(&mut self, envelope: &Envelope) -> Result<(), CodecError> {
+        let expected_index = self.next_index;
         if envelope.kind != EnvelopeKind::Chunk {
             return Err(CodecError::InvalidChunk(format!(
                 "expected chunk {expected_index}, got {:?}",
                 envelope.kind
             )));
         }
-        let chunk = decode_chunk_payload(&envelope)?;
-        validate_next_chunk(&chunk, expected_index, chunk_count, total_len)?;
-        assembled.extend_from_slice(&chunk.data);
+        let chunk = decode_chunk_payload(envelope)?;
+        validate_next_chunk(&chunk, expected_index, self.chunk_count, self.total_len)?;
+        self.data.extend_from_slice(&chunk.data);
+        self.next_index += 1;
+        Ok(())
     }
 
+    fn finish(self) -> Result<Envelope, CodecError> {
+        decode_assembled_envelope(&self.data, self.total_len)
+    }
+}
+
+fn decode_assembled_envelope(assembled: &[u8], total_len: u64) -> Result<Envelope, CodecError> {
     let actual_len = u64::try_from(assembled.len()).map_err(|_| {
         CodecError::InvalidChunk("assembled payload length does not fit in u64".to_string())
     })?;
@@ -3490,7 +3568,7 @@ where
         )));
     }
 
-    let envelope: Envelope = decode(&assembled)?;
+    let envelope: Envelope = decode(assembled)?;
     if envelope.kind == EnvelopeKind::Chunk {
         return Err(CodecError::InvalidChunk(
             "nested chunk envelope is not allowed".to_string(),
@@ -5110,7 +5188,8 @@ mod tests {
                 .to_le_bytes()
                 .to_vec();
             frame.extend_from_slice(&encoded);
-            let error = read_envelope_frame(&mut std::io::Cursor::new(frame))
+            let error = EnvelopeReceiver::default()
+                .read_frame(&mut std::io::Cursor::new(frame))
                 .await
                 .expect_err("historical protocol rejected");
             assert!(matches!(
@@ -5912,7 +5991,8 @@ mod tests {
         frame.extend_from_slice(&encoded);
         let mut cursor = std::io::Cursor::new(frame);
 
-        let error = read_envelope_frame(&mut cursor)
+        let error = EnvelopeReceiver::default()
+            .read_frame(&mut cursor)
             .await
             .expect_err("old protocol version should fail");
 
@@ -5945,7 +6025,8 @@ mod tests {
         frame.extend_from_slice(&encoded);
         let mut cursor = std::io::Cursor::new(frame);
 
-        let error = read_envelope_frame(&mut cursor)
+        let error = EnvelopeReceiver::default()
+            .read_frame(&mut cursor)
             .await
             .expect_err("future protocol version should fail");
 

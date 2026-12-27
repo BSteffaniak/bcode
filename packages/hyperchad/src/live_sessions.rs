@@ -428,7 +428,7 @@ impl From<ClientError> for Interruption {
 
 /// Events of one attached connection.
 ///
-/// A task of its own reads them, because a read that is given up loses the event it was reading.
+/// A task of its own reads them, so that they are read while a page update is prepared.
 struct SessionEvents {
     received: mpsc::Receiver<Result<Event, ClientError>>,
     _reader: tokio::task::JoinSet<()>,

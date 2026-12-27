@@ -94,7 +94,7 @@ pub async fn run(args: &XrayArgs) -> Result<(), CliError> {
                 "--reconnect transport requires automatic bootstrap and cannot currently hand off browser credentials",
             ));
         }
-        return reconnect::run(args, origin_grant).await;
+        return Box::pin(reconnect::run(args, origin_grant)).await;
     }
     match (&args.endpoint, &args.token_file) {
         (Some(endpoint), Some(token_file)) => run_endpoint(args, endpoint, token_file).await,

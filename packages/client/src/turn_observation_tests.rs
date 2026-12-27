@@ -12,6 +12,7 @@ async fn watcher() -> (SessionWatcher, LocalIpcStream, std::path::PathBuf) {
     let peer = listener.accept().await.expect("accept");
     let connection = ClientConnection {
         stream,
+        incoming: bcode_ipc::EnvelopeReceiver::default(),
         next_request_id: 1,
         client_id: None,
         verified_daemon: None,
@@ -414,4 +415,62 @@ async fn resync_fails_closed_only_for_the_observed_session() {
         Err(ClientError::Protocol(_))
     ));
     std::fs::remove_dir_all(directory).expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_wait_that_ends_inside_a_large_event_loses_nothing() {
+    use std::fmt::Write as _;
+    use tokio::io::AsyncWriteExt as _;
+
+    let (mut watcher, mut peer, directory) = watcher().await;
+    let session_id = watcher.session_id;
+    // Mixed digits do not compress to less than half, so the event takes several frames.
+    let text = (0..150_000).fold(String::new(), |mut text, index| {
+        write!(text, "{:032x}", mixed(index)).expect("write");
+        text
+    });
+    let mut large = finished(session_id, "large", ModelTurnOutcome::Completed);
+    large.kind = SessionEventKind::SystemMessage { text };
+    let after = finished(session_id, "after", ModelTurnOutcome::Completed);
+    let expected = [large.clone(), after.clone()];
+    let server = tokio::spawn(async move {
+        for event in [large, after] {
+            let envelope = bcode_ipc::event_envelope(&Event::Session(event)).expect("encode");
+            let bytes = bcode_ipc::encode_envelope_frames(&envelope)
+                .expect("frames")
+                .concat();
+            for piece in bytes.chunks(bytes.len().div_ceil(40)) {
+                peer.write_all(piece).await.expect("write");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        peer
+    });
+    let mut received = Vec::new();
+    let mut abandoned = 0;
+    while received.len() < expected.len() {
+        match tokio::time::timeout(Duration::from_millis(7), watcher.next_event()).await {
+            Ok(event) => match event.expect("the stream stays whole") {
+                SessionWatchEvent::Durable(event) => received.push(*event),
+                other => panic!("unexpected event {other:?}"),
+            },
+            Err(_) => abandoned += 1,
+        }
+    }
+    // Not `assert_eq`, which would print several megabytes.
+    let unchanged = received == expected;
+    assert!(unchanged, "the events must arrive as they were sent");
+    assert!(
+        abandoned > 3,
+        "the waits must end inside the event: {abandoned}"
+    );
+    drop(server.await.expect("server"));
+    std::fs::remove_dir_all(directory).expect("cleanup");
+}
+
+/// A well-mixed number for each `index`.
+const fn mixed(index: u64) -> u128 {
+    let mut value = (index as u128 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835);
+    value ^= value >> 67;
+    value.wrapping_mul(0xD6E8_FEB8_6659_FD93_A5A3_5642_0F8B_1E4D)
 }

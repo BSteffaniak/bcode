@@ -246,6 +246,47 @@ async fn drain(
     }
 }
 
+/// A daemon without plugins that serves `endpoint` with its state in `directory` until `shutdown`.
+#[cfg(all(test, unix))]
+pub fn embedded_test_daemon(
+    directory: &std::path::Path,
+    endpoint: bcode_ipc::IpcEndpoint,
+    shutdown: bcode_agent_runtime::CancellationToken,
+) -> (bcode_config::StateLocationSet, impl Future<Output = ()>) {
+    let locations = bcode_config::resolve_state_location_set_with_environment(
+        &bcode_config::StateConfig::default(),
+        &bcode_config::StateLocationSelection {
+            root: Some(directory.join("state")),
+            profile: None,
+        },
+        &bcode_config::ConfigEnvironmentSnapshot::new(BTreeMap::new(), directory.to_path_buf()),
+    )
+    .unwrap();
+    let state_locations = locations.clone();
+    let server = async move {
+        bcode_server::run_embedded_with_locations_and_shutdown(
+            endpoint,
+            bcode_config::BcodeConfig::default(),
+            bcode_server::load_embedded_plugins(
+                &bcode_plugin::PluginSelection {
+                    mode: bcode_plugin::PluginSelectionMode::Explicit,
+                    enabled: std::collections::BTreeSet::new(),
+                    disabled: std::collections::BTreeSet::new(),
+                },
+                &[],
+            )
+            .unwrap(),
+            bcode_model_catalog::ModelCatalogResolver::embedded(),
+            Vec::new(),
+            shutdown,
+            Some(state_locations),
+        )
+        .await
+        .expect("embedded fixture server must start and shut down cleanly");
+    };
+    (locations, server)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,43 +398,12 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let locations = bcode_config::resolve_state_location_set_with_environment(
-            &bcode_config::StateConfig::default(),
-            &bcode_config::StateLocationSelection {
-                root: Some(directory.path().join("state")),
-                profile: None,
-            },
-            &bcode_config::ConfigEnvironmentSnapshot::new(
-                BTreeMap::new(),
-                directory.path().to_path_buf(),
-            ),
-        )
-        .unwrap();
         let endpoint = bcode_ipc::IpcEndpoint::unix_socket(directory.path().join("consumer.sock"));
-        let client = BcodeClient::for_state_location(endpoint.clone(), locations.primary());
-        let observer = BcodeClient::for_state_location(endpoint.clone(), locations.primary());
         let shutdown = bcode_agent_runtime::CancellationToken::new();
-        let server = async {
-            bcode_server::run_embedded_with_locations_and_shutdown(
-                endpoint,
-                bcode_config::BcodeConfig::default(),
-                bcode_server::load_embedded_plugins(
-                    &bcode_plugin::PluginSelection {
-                        mode: bcode_plugin::PluginSelectionMode::Explicit,
-                        enabled: std::collections::BTreeSet::new(),
-                        disabled: std::collections::BTreeSet::new(),
-                    },
-                    &[],
-                )
-                .unwrap(),
-                bcode_model_catalog::ModelCatalogResolver::embedded(),
-                Vec::new(),
-                shutdown.clone(),
-                Some(locations),
-            )
-            .await
-            .expect("embedded consumer fixture server must start and shut down cleanly");
-        };
+        let (locations, server) =
+            embedded_test_daemon(directory.path(), endpoint.clone(), shutdown.clone());
+        let client = BcodeClient::for_state_location(endpoint.clone(), locations.primary());
+        let observer = BcodeClient::for_state_location(endpoint, locations.primary());
         let exercise = exercise_browser_consumer(client, &observer, &directory, &shutdown);
         tokio::join!(server, exercise);
     }

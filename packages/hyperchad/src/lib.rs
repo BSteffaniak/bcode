@@ -3760,6 +3760,9 @@ where
     });
 }
 
+#[cfg(all(test, unix))]
+mod slow_event_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
