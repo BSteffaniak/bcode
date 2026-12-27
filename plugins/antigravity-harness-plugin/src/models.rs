@@ -101,16 +101,8 @@ impl AntigravityHarness {
                     &request.instance,
                     configuration.auth_working_directory(&request.instance),
                 )?;
-                let native_version =
-                    match configuration.instances.get(&request.instance.instance_id) {
-                        Some(selected) => selected.exact_version.clone(),
-                        None => self
-                            .state
-                            .lock()
-                            .ok()
-                            .and_then(|state| state.cached_inspect_version(&request.instance))
-                            .map_or_else(|| probe_version(&launch), Ok)?,
-                    };
+                // Asked each time: the setting and a running session may name an older `agy`.
+                let native_version = probe_version(&launch)?;
                 let output = run_models(&launch)?;
                 let models = parse_agy_models_output(&output);
                 if let Ok(mut state) = self.state.lock() {
@@ -139,6 +131,73 @@ impl AntigravityHarness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn models_are_listed_with_the_installed_version_after_an_upgrade() {
+        use bcode_harness_models::{HarnessAuthBinding, HarnessAuthCustody, HarnessInstance};
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name).to_str().unwrap().to_owned();
+        let executable = path("native");
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\n[ \"$1\" = --version ] && echo 1.9.0 || printf 'model\\tModel\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let home = path("home");
+        std::fs::create_dir(&home).unwrap();
+        let instance = HarnessInstance {
+            instance_id: "antigravity".into(),
+            plugin_id: crate::PLUGIN_ID.into(),
+            executable: executable.clone(),
+            config_namespace: home.clone(),
+            auth: HarnessAuthBinding {
+                provider_id: crate::AUTH_PROVIDER_ID.into(),
+                profile: "native".into(),
+                credential_namespace: home.clone(),
+                custody: HarnessAuthCustody::NativeManaged,
+            },
+        };
+        let context = NativeServiceContext {
+            plugin_id: crate::PLUGIN_ID.into(),
+            request: bcode_plugin_sdk::ServiceRequest {
+                interface_id: String::new(),
+                operation: String::new(),
+                payload: Vec::new(),
+            },
+            config: bcode_plugin_sdk::PluginConfigContext {
+                config: serde_json::json!({"instances": {"antigravity": {
+                    "executable": executable, "gemini_dir": home, "exact_version": "1.5.15"
+                }}}),
+                ..Default::default()
+            },
+            events: bcode_plugin_sdk::ServiceEventEmitter::default(),
+            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
+            bridge: bcode_plugin_sdk::ServiceBridge::default(),
+            host: bcode_plugin_sdk::InvocationHostPort::default(),
+            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+        };
+        let request = HarnessModelsRequest {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: "models".into(),
+            instance,
+            kind: HarnessModelsRequestKind::DiscoverModels { also: None },
+        };
+        let response = AntigravityHarness::default()
+            .serve_models(&request, &context)
+            .unwrap();
+        let HarnessModelsResponseKind::Models {
+            native_version,
+            models,
+        } = response.kind
+        else {
+            panic!("expected Models, got {:?}", response.kind);
+        };
+        assert_eq!(native_version, "1.9.0");
+        assert_eq!(models.len(), 1);
+    }
 
     #[test]
     fn parses_agy_models_table_and_skips_status_lines() {
