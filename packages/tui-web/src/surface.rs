@@ -1499,6 +1499,26 @@ fn is_transcript_scope(scope: &SelectionScopeId) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// Whether `hit` is a Mermaid block. This surface draws no diagrams, so the block is its source
+/// already and there is nothing to toggle.
+fn shows_its_source(
+    engine: &bcode_tui_transcript::engine::TranscriptEngine,
+    hit: &ItemHit,
+) -> bool {
+    let ItemAction::Activate(key) = &hit.action else {
+        return false;
+    };
+    engine
+        .markdown_target_for_action(&hit.unit, key)
+        .and_then(|id| engine.markdown_target(&id))
+        .is_some_and(|target| {
+            matches!(
+                target.kind,
+                bcode_markdown_render::MarkdownContributionKind::Mermaid { .. }
+            )
+        })
+}
+
 /// `rect` (viewport cells) in terminal cells of `viewport`.
 fn terminal_rect(viewport: Rect, x: u64, y: u64, width: u64, height: u64) -> Rect {
     let cells = |value: u64| u16::try_from(value).unwrap_or(u16::MAX);
@@ -1607,9 +1627,15 @@ impl SurfaceState {
                 changed |= self.transcript.absorb(update);
             }
             MarkdownActivation::Link(_) => self.unavailable_destination(),
-            MarkdownActivation::Mermaid { .. }
-            | MarkdownActivation::FootnoteDefinition { .. }
+            MarkdownActivation::FootnoteDefinition { focused: false }
+            | MarkdownActivation::FootnoteReference { returned: false } => {
+                self.push_intent(serde_json::json!({"type":"unavailable", "message":"The other end of this footnote is not loaded."}));
+            }
+            // The engine has scrolled to the other end already. Mermaid blocks take no clicks
+            // here ([`shows_its_source`]).
+            MarkdownActivation::FootnoteDefinition { .. }
             | MarkdownActivation::FootnoteReference { .. }
+            | MarkdownActivation::Mermaid { .. }
             | MarkdownActivation::Unavailable => {}
         }
         changed
@@ -2053,7 +2079,7 @@ impl SurfaceState {
                         hit.rect.width,
                         hit.rect.height,
                     );
-                    if !rect.is_empty() {
+                    if !rect.is_empty() && !shows_its_source(engine, &hit.hit) {
                         let id = format!("{ITEM_HIT_PREFIX}{index}");
                         child.push_semantic(bmux_tui::semantic::SemanticRegion::new(
                             id.clone(),

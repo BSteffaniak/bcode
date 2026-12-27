@@ -1691,6 +1691,45 @@ fn an_omitted_policy_is_accepted_only_for_the_installed_revision() {
 }
 
 #[test]
+fn footnotes_jump_both_ways_and_a_mermaid_block_takes_no_clicks() {
+    let mut log = Log::new(vec![
+        user(1, "x"),
+        assistant(
+            2,
+            &format!(
+                "```mermaid\ngraph TD\n  NODEA --> NODEB\n```\n\nclaim[^1]\n\n{}[^1]: the definition\n",
+                "filler\n\n".repeat(40)
+            ),
+        ),
+    ]);
+    let mut surface = mounted(80, 20, &mut log, None);
+    settle(&mut surface, &log);
+    for _ in 0..20 {
+        if present(&mut surface).find("NODEA").is_some() {
+            break;
+        }
+        key(&mut surface, "PageUp", false);
+        settle(&mut surface, &log);
+    }
+    let frame = present(&mut surface);
+    let (x, y) = frame.find("NODEA").expect("the source is shown");
+    assert_eq!(frame.item_hit_at(x, y), None, "{}", frame.text());
+    let (x, y) = frame.find("claim").expect("the reference is shown");
+    let reference = frame.item_hit_at(x + 6, y).expect("a footnote reference");
+    assert!(frame.find("the definition").is_none());
+    click(&mut surface, reference);
+    settle(&mut surface, &log);
+    let frame = present(&mut surface);
+    let (x, y) = frame.find("the definition").expect("the definition");
+    // Its number is the way back.
+    let definition = frame.item_hit_at(x - 4, y).expect("a footnote definition");
+    click(&mut surface, definition);
+    settle(&mut surface, &log);
+    assert!(present(&mut surface).find("claim").is_some());
+    assert_eq!(surface.take_intents().unwrap(), "[]");
+}
+
+#[test]
 fn large_shell_output_keeps_its_rich_view_and_copy() {
     let mut artifact = shell_artifact();
     let output = (0..400).fold(String::new(), |text, line| {
