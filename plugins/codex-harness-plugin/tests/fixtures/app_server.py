@@ -52,6 +52,8 @@ for line in sys.stdin:
                               "dynamicTools": params.get("dynamicTools"),
                               "developerInstructions": params.get("developerInstructions")}) + "\n")
     if method == "initialize":
+        if os.path.exists("slow-start"):
+            time.sleep(1.5)
         result(request, {"codexHome": "/wrong-home" if os.path.exists("wrong-home") else os.environ["CODEX_HOME"],
                          "userAgent": "bcode/0.0.0 (Linux; fixture) mutable-user-agent", "platformFamily": "unix", "platformOs": "linux"})
     elif method == "initialized":

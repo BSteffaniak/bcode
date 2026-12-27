@@ -1095,6 +1095,45 @@ fn a_lost_login_ends_and_the_next_attempt_starts_fresh() {
     }
 }
 
+/// The start of the app-server and the login share one deadline, also when the app-server is
+/// started again.
+#[test]
+fn a_sign_in_step_ends_by_its_deadline_however_long_its_calls_may_take() {
+    let (temp, mut launch) = fixture();
+    launch.timeout = Duration::from_secs(60);
+    for marker in ["slow-start", "silent-login"] {
+        std::fs::write(temp.path().join(marker), "").unwrap();
+    }
+    let binding = HarnessAuthBinding {
+        provider_id: "codex".into(),
+        profile: "native".into(),
+        credential_namespace: launch.codex_home.to_string_lossy().into_owned(),
+        custody: AuthCustodyMode::NativeManaged,
+    };
+    let step_time = Duration::from_secs(4);
+    let mut deadline = Instant::now() + step_time;
+    let mut auth = CodexAuth::open_until(&launch, binding, Some(deadline)).unwrap();
+    for flow in ["first", "replaced app-server"] {
+        auth.end_by(deadline);
+        let step = auth.begin(flow, "browser").unwrap();
+        assert!(step.complete, "{flow}");
+        assert_eq!(
+            step.status.readiness,
+            AuthReadiness::Blocked {
+                failure: ManagedAuthFailure::Uncertain
+            },
+            "{flow}"
+        );
+        // The start alone takes 1.5 seconds; a deadline of the login's own would end later.
+        assert!(
+            deadline.elapsed() < Duration::from_secs(1),
+            "{flow}: {:?} late",
+            deadline.elapsed()
+        );
+        deadline = Instant::now() + step_time;
+    }
+}
+
 #[test]
 fn next_turn_is_admitted_only_after_the_previous_completion_is_observed() {
     let (temp, launch) = fixture();

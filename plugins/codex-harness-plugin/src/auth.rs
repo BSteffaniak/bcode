@@ -23,6 +23,8 @@ pub struct CodexAuth {
     binding: HarnessAuthBinding,
     flows: BTreeMap<String, AuthFlow>,
     ephemeral_verified: bool,
+    /// When the calls of the current step must have ended; see [`Self::end_by`].
+    deadline: Option<Instant>,
 }
 impl CodexAuth {
     /// Flag set once the login's native process has been physically reaped.
@@ -35,25 +37,48 @@ impl CodexAuth {
     /// # Errors
     /// Rejects namespace mismatch, incompatible config or transport errors.
     pub fn open(launch: &Launch, binding: HarnessAuthBinding) -> Result<Self, CodexError> {
+        Self::open_until(launch, binding, None)
+    }
+
+    /// Like [`Self::open`], as part of a step whose native calls together end by `deadline`.
+    ///
+    /// # Errors
+    /// As [`Self::open`]; also fails if the app-server is not ready by `deadline`.
+    pub fn open_until(
+        launch: &Launch,
+        binding: HarnessAuthBinding,
+        deadline: Option<Instant>,
+    ) -> Result<Self, CodexError> {
         binding.validate().map_err(|_| CodexError::Configuration)?;
         if binding.credential_namespace != launch.codex_home.to_string_lossy()
             || (binding.custody == AuthCustodyMode::VaultManaged && !launch.ephemeral_credentials)
         {
             return Err(CodexError::Configuration);
         }
-        let (server, ephemeral_verified) = Self::connect(launch)?;
+        let (server, ephemeral_verified) = Self::connect(launch, deadline)?;
         Ok(Self {
             launch: launch.clone(),
             server,
             binding,
             flows: BTreeMap::new(),
             ephemeral_verified,
+            deadline,
         })
     }
 
+    /// Let the native calls of the next step, including the start of another app-server, together
+    /// end by `deadline`. Without it, each call may take the launch's whole timeout.
+    pub const fn end_by(&mut self, deadline: Instant) {
+        self.deadline = Some(deadline);
+        self.server.set_deadline(deadline);
+    }
+
     /// Start an app-server and report whether its credential storage is verified as ephemeral.
-    fn connect(launch: &Launch) -> Result<(AppServer, bool), CodexError> {
-        let mut server = AppServer::spawn(launch)?;
+    fn connect(
+        launch: &Launch,
+        deadline: Option<Instant>,
+    ) -> Result<(AppServer, bool), CodexError> {
+        let mut server = AppServer::spawn_until(launch, deadline)?;
         server.initialize(launch)?;
         let ephemeral_verified = if launch.ephemeral_credentials {
             let config = server.call(
@@ -104,7 +129,7 @@ impl CodexAuth {
     /// Replace an app-server that is gone, so that its end does not block what follows.
     fn ensure_server(&mut self) -> Result<(), CodexError> {
         if self.settle_lost_server()? {
-            (self.server, self.ephemeral_verified) = Self::connect(&self.launch)?;
+            (self.server, self.ephemeral_verified) = Self::connect(&self.launch, self.deadline)?;
         }
         Ok(())
     }

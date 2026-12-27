@@ -62,9 +62,10 @@ const LIVE_COALESCE: Duration = Duration::from_millis(10);
 const FIRST_TOKEN_IDLE_WINDOW: Duration = Duration::from_millis(80);
 /// Short in-memory TTL for read-only native version inspection per `(executable, namespace)`.
 const INSPECT_CACHE_TTL: Duration = Duration::from_secs(30);
-/// Time allowed for each call of a sign-in. Shorter than the 30 seconds the host allows for a
-/// whole step, so that the host still learns how a sign-in that Codex does not answer ended.
-const AUTH_CALL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Time allowed for all native calls of one sign-in step together, including the start of its
+/// app-server. With the wait for a lost app-server to end ([`recovery::REAP_WAIT`]) it stays below
+/// the 30 seconds the host allows, so that the host still learns how the step ended.
+const AUTH_STEP_TIMEOUT: Duration = Duration::from_secs(25);
 /// Retained configure replies per owner (identical retries return the recorded outcome).
 const MAX_RETAINED_CONFIGURES: usize = 64;
 
@@ -899,6 +900,7 @@ impl PluginState {
                 if owner.instance != *instance || auth.input.is_some() {
                     return Err(CodexError::Unsupported);
                 }
+                owner.auth.end_by(Instant::now() + AUTH_STEP_TIMEOUT);
                 Ok(HarnessServiceResponseKind::AuthStep {
                     response: owner.auth.poll(&auth.flow_id)?,
                 })
@@ -911,6 +913,7 @@ impl PluginState {
                 if owner.instance != *instance {
                     return Err(CodexError::Stale);
                 }
+                owner.auth.end_by(Instant::now() + AUTH_STEP_TIMEOUT);
                 Ok(HarnessServiceResponseKind::AuthStep {
                     response: owner.auth.cancel(&auth.flow_id)?,
                 })
@@ -1371,17 +1374,18 @@ impl PluginState {
         instance: &HarnessInstance,
         configuration: &config::Config,
     ) -> Result<&mut CodexAuth, CodexError> {
+        let deadline = Instant::now() + AUTH_STEP_TIMEOUT;
         if !self.auth.contains_key(&instance.instance_id) {
             if self.auth.len() >= 16 {
                 return Err(CodexError::Bounds);
             }
             // Never inherit the plugin process cwd.
             let cwd = configuration.auth_working_directory(instance);
-            let launch = Launch {
-                timeout: AUTH_CALL_TIMEOUT,
-                ..launch(instance, cwd)?
-            };
-            let auth = CodexAuth::open(&launch, instance.auth.clone())?;
+            let auth = CodexAuth::open_until(
+                &launch(instance, cwd)?,
+                instance.auth.clone(),
+                Some(deadline),
+            )?;
             self.auth.insert(
                 instance.instance_id.clone(),
                 AuthOwner {
@@ -1397,6 +1401,7 @@ impl PluginState {
         if owner.instance != *instance {
             return Err(CodexError::Stale);
         }
+        owner.auth.end_by(deadline);
         Ok(&mut owner.auth)
     }
 }

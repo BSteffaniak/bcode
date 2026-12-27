@@ -187,14 +187,24 @@ pub(crate) struct AppServer {
     state: Arc<Mutex<State>>,
     next_id: u64,
     timeout: Duration,
+    /// When every call must have ended, however much of its own `timeout` is left.
+    deadline: Option<Instant>,
     version: String,
     wake: Wake,
     reaped: Arc<AtomicBool>,
 }
 impl AppServer {
     pub(crate) fn spawn(launch: &Launch) -> Result<Self, CodexError> {
+        Self::spawn_until(launch, None)
+    }
+
+    /// Start an app-server whose start and calls together end by `deadline`.
+    pub(crate) fn spawn_until(
+        launch: &Launch,
+        deadline: Option<Instant>,
+    ) -> Result<Self, CodexError> {
         launch.validate()?;
-        let version = probe_version(launch)?;
+        let version = probe_version_within(time_left(launch.timeout, deadline), launch)?;
         let mut command = launch.command();
         command
             .arg("app-server")
@@ -266,10 +276,16 @@ impl AppServer {
             state,
             next_id: 1,
             timeout: launch.timeout,
+            deadline,
             version,
             wake,
             reaped,
         })
+    }
+
+    /// Let the following calls together end by `deadline`.
+    pub(crate) const fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = Some(deadline);
     }
 
     pub(crate) fn initialize(&mut self, launch: &Launch) -> Result<String, CodexError> {
@@ -362,12 +378,13 @@ impl AppServer {
             disconnect(&self.state);
             return Err(error);
         }
-        let result = if let Ok(value) = receiver.recv_timeout(self.timeout) {
-            value
-        } else {
-            disconnect(&self.state);
-            Err(CodexError::Uncertain)
-        };
+        let result =
+            if let Ok(value) = receiver.recv_timeout(time_left(self.timeout, self.deadline)) {
+                value
+            } else {
+                disconnect(&self.state);
+                Err(CodexError::Uncertain)
+            };
         if let Ok(mut state) = self.state.lock() {
             state.pending.remove(&id);
         }
@@ -384,7 +401,7 @@ impl AppServer {
         let bytes = encoded.map_err(|_| CodexError::Protocol)?;
         let mut frame = Frame {
             bytes,
-            deadline: Instant::now() + self.timeout,
+            deadline: Instant::now() + time_left(self.timeout, self.deadline),
         };
         if frame.bytes.len() > MAX_FRAME {
             return Err(CodexError::Bounds);
@@ -517,9 +534,20 @@ fn drain_stdout(stdout: std::process::ChildStdout, read_state: Arc<Mutex<State>>
     });
 }
 
+/// `timeout`, or less if `deadline` comes first.
+fn time_left(timeout: Duration, deadline: Option<Instant>) -> Duration {
+    deadline.map_or(timeout, |deadline| {
+        timeout.min(deadline.saturating_duration_since(Instant::now()))
+    })
+}
+
 // Pinned CLI declares version at the TOP LEVEL; app-server does not propagate it.
 // Probe has no provider request, login, or session creation. Output and waiting are bounded.
 pub(crate) fn probe_version(launch: &Launch) -> Result<String, CodexError> {
+    probe_version_within(launch.timeout, launch)
+}
+
+fn probe_version_within(limit: Duration, launch: &Launch) -> Result<String, CodexError> {
     let mut child = launch
         .command()
         .arg("--version")
@@ -541,7 +569,7 @@ pub(crate) fn probe_version(launch: &Launch) -> Result<String, CodexError> {
     thread::spawn(move || {
         let _ = std::io::copy(&mut BufReader::new(stderr), &mut std::io::sink());
     });
-    let deadline = Instant::now() + launch.timeout.min(Duration::from_secs(5));
+    let deadline = Instant::now() + limit.min(Duration::from_secs(5));
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
