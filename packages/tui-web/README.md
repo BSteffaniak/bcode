@@ -37,7 +37,7 @@ For a checkout-built executable with the web-renderer feature
 ```
 
 The browser TUI has no session picker, so `--session` is required, with embedded
-assets too. `bcode session list` prints the session UUIDs.
+assets too, unless `--launch-token-file` serves a page of your own. `bcode session list` prints the session UUIDs.
 
 A web-enabled build embeds those same files in the executable when
 `BCODE_TUI_WEB_BUNDLE` names the built directory; release builds require it. Its

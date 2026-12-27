@@ -1876,6 +1876,18 @@ impl<'a> WebLaunch<'a> {
             token_file,
         }
     }
+
+    /// Refuse to open the browser TUI, which cannot pick a session, without one. A page hosted
+    /// elsewhere, which gets the token from a file, names its session itself.
+    fn check_session_named(self, launch_tui: bool) -> Result<(), CliError> {
+        if launch_tui && self.session.is_none() && self.token_file.is_none() {
+            return Err(CliError::HyperChadRender(
+                "the browser TUI has no session picker; name a session with --session (`bcode session list` shows them)"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(feature = "web-renderer")]
@@ -1898,6 +1910,7 @@ async fn handle_web_command(
         return Ok(());
     }
     let launch_tui = tui_assets.is_some();
+    launch.check_session_named(launch_tui)?;
     let bind = bcode_hyperchad::validate_bind_address(bind, allow_non_loopback)
         .map_err(|error| CliError::HyperChadRender(error.to_owned()))?;
     let port = requested_port.unwrap_or(0);
@@ -3203,7 +3216,8 @@ enum Commands {
         /// Validate the selected browser TUI distribution, print its artifact digest, and exit.
         #[arg(long, hide = true)]
         verify_tui_assets: bool,
-        /// Open a specific session instead of the session picker.
+        /// Session to open. Without it, the most recently updated one opens, except in the browser
+        /// TUI, which needs a session here or from the page that `--launch-token-file` is for.
         #[arg(long)]
         session: Option<bcode_session_models::SessionId>,
         /// Explicit cross-origin browser read grants (repeatable exact HTTP(S) origins).
@@ -25306,6 +25320,28 @@ mod web_command_tests {
             panic!("expected web command");
         };
         assert_eq!(tui_assets, Some(std::path::PathBuf::from("/tmp/tui-dist")));
+    }
+
+    #[cfg(feature = "web-renderer")]
+    #[test]
+    fn only_the_browser_tui_needs_a_named_session() {
+        let session = Some(bcode_session_models::SessionId::new());
+        let file = Some(std::path::Path::new("/tmp/token"));
+        let error = WebLaunch::new(None, None)
+            .check_session_named(true)
+            .expect_err("no session");
+        assert!(error.to_string().contains("--session"), "{error}");
+        for (session, file, launch_tui) in [
+            (None, None, false),
+            (session, None, true),
+            (None, file, true),
+        ] {
+            assert!(
+                WebLaunch::new(session, file)
+                    .check_session_named(launch_tui)
+                    .is_ok()
+            );
+        }
     }
 
     #[cfg(feature = "web-renderer")]
