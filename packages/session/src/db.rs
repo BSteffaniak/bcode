@@ -617,9 +617,10 @@ impl GlobalSessionDb {
         let path = global_catalog_db_path(root);
         bcode_confined_fs::create_private_dir_all(root)?;
         let catalog_lock = crate::lease::acquire_catalog_lock(root)?;
-        let catalog = Self::open_observed_connection(&path, metrics, Some(catalog_lock)).await?;
+        let catalog =
+            Self::open_observed_connection(&path, metrics.clone(), Some(catalog_lock)).await?;
         run_global_migrations(&**catalog.db).await?;
-        Ok(catalog)
+        catalog.with_small_log(root, metrics).await
     }
 
     /// Open an already initialized global catalog for bounded reading without schema mutation.
@@ -655,6 +656,29 @@ impl GlobalSessionDb {
         .await?;
         catalog.verify_schema().await?;
         Ok(catalog)
+    }
+
+    /// Empty the log of the catalog under `root` before writing, if it has grown large. That takes
+    /// a new connection, and the catalog stays locked.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the log cannot be inspected or emptied, or if opening again fails.
+    pub(crate) async fn with_small_log(
+        self,
+        root: &Path,
+        metrics: MetricsRegistry,
+    ) -> SessionDbResult<Self> {
+        let path = global_catalog_db_path(root);
+        let Self { db, catalog_lock } = self;
+        if let Some(db) = crate::db_close::empty_large_log(db, &path).await? {
+            return Ok(Self { db, catalog_lock });
+        }
+        let reopened = Self::open_observed_connection(&path, metrics, None).await?;
+        Ok(Self {
+            db: reopened.db,
+            catalog_lock,
+        })
     }
 
     async fn verify_schema(&self) -> SessionDbResult<()> {
@@ -1417,11 +1441,31 @@ impl SessionDb {
         root: &Path,
         metrics: MetricsRegistry,
     ) -> SessionDbResult<Self> {
-        let db = Self::open_existing_turso_in_root_observed(session_id, root, metrics).await?;
+        let db =
+            Self::open_existing_turso_in_root_observed(session_id, root, metrics.clone()).await?;
         // A write open catches up the extension projections an older build left behind.
         db.upgrade_storage_on_load().await?;
         db.validate_write_readiness().await?;
-        Ok(db)
+        db.with_small_log(root, metrics).await
+    }
+
+    /// Empty the log of this session under `root` before writing, if it has grown large. That takes
+    /// a new connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the log cannot be inspected or emptied, or if opening again fails.
+    pub(crate) async fn with_small_log(
+        self,
+        root: &Path,
+        metrics: MetricsRegistry,
+    ) -> SessionDbResult<Self> {
+        let Self { session_id, db } = self;
+        let path = session_db_path(root, session_id);
+        match crate::db_close::empty_large_log(db, &path).await? {
+            Some(db) => Ok(Self { session_id, db }),
+            None => Self::open_existing_turso_in_root_observed(session_id, root, metrics).await,
+        }
     }
 
     pub(crate) async fn initialize_turso_in_root_observed(

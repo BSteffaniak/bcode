@@ -1079,7 +1079,10 @@ impl SessionManager {
         validate_session_path(&root, parent_id)?;
         let maintenance = lease::acquire_session_maintenance_guard(&root, parent_id)?;
         let _write = lease::acquire_maintenance_session_write_lock(&maintenance, &root, parent_id)?;
-        let database = db::SessionDb::open_existing_turso_in_root(parent_id, &root).await?;
+        let database = db::SessionDb::open_existing_turso_in_root(parent_id, &root)
+            .await?
+            .with_small_log(&root, store.metrics())
+            .await?;
         let result: Result<bcode_session_models::SessionChildReconciliation, SessionError> = async {
             database.rebuild_child_projection_for_maintenance().await?;
             let mut verified = std::collections::BTreeMap::new();

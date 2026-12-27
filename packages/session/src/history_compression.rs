@@ -177,7 +177,10 @@ pub async fn compress_history_page_through(
                 crate::storage_usage::MIN_MAINTENANCE_HEADROOM_BYTES,
             )?;
         }
-        let db = SessionDb::open_existing_turso_in_root(id, &root).await?;
+        let db = SessionDb::open_existing_turso_in_root(id, &root)
+            .await?
+            .with_small_log(&root, bcode_metrics::MetricsRegistry::disabled())
+            .await?;
         let result = db
             .compress_history_payload_page_through(
                 start_sequence,

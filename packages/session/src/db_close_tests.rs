@@ -16,8 +16,13 @@ use switchy::database::{
     schema::{self, Column, DataType, create_table},
 };
 
-use super::{DatabaseClose, close, close_with_empty_log, require_empty_log};
+use super::{
+    DatabaseClose, LARGE_LOG_BYTES, close, close_with_empty_log, empty_large_log, require_empty_log,
+};
 use crate::{SessionState, actor::SessionOwnershipRelease, db::SessionDbError};
+
+const ROUNDS: i64 = 40;
+const ROUND_BYTES: usize = 512 * 1024;
 
 fn column(name: &str, data_type: DataType) -> Column {
     Column {
@@ -186,6 +191,121 @@ async fn a_commit_survives_a_busy_close_and_a_killed_process() {
     drop(next);
     assert_eq!(log_bytes(&path), 0);
     assert_eq!(ids(&*open(&path).await).await, [1]);
+}
+
+/// Write `ROUNDS` times, each with its own open and a busy close, and return the largest log.
+async fn largest_log_of_busy_closes(path: &Path) -> u64 {
+    let mut largest = 0;
+    for round in 0..ROUNDS {
+        let writer = match empty_large_log(open_shared(path).await, path)
+            .await
+            .unwrap()
+        {
+            Some(writer) => writer,
+            None => open_shared(path).await,
+        };
+        write(&**writer, round, ROUND_BYTES).await;
+        let other = open(path).await;
+        let reader = hold_reader(&*other).await;
+        assert_eq!(
+            close(&**writer).await.unwrap(),
+            DatabaseClose::CheckpointIncomplete
+        );
+        drop(writer);
+        drop(reader);
+        drop(other);
+        largest = largest.max(log_bytes(path));
+    }
+    largest
+}
+
+#[tokio::test]
+async fn busy_closes_do_not_let_the_log_grow_without_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("notes.db");
+    drop(create(&path).await);
+
+    let largest = largest_log_of_busy_closes(&path).await;
+
+    // Large, and one more round on top of it.
+    let limit = LARGE_LOG_BYTES + 2 * u64::try_from(ROUND_BYTES).unwrap();
+    assert!(largest <= limit, "the log grew to {largest} bytes");
+    let last = open(&path).await;
+    assert_eq!(ids(&*last).await.len(), usize::try_from(ROUNDS).unwrap());
+    assert_eq!(close(&*last).await.unwrap(), DatabaseClose::Checkpointed);
+    drop(last);
+    assert_eq!(log_bytes(&path), 0);
+}
+
+const SMALL_ROUNDS: usize = 16;
+const LOG_LIMIT: u64 = LARGE_LOG_BYTES + 2 * 1024 * 1024;
+
+#[tokio::test]
+async fn busy_releases_of_a_session_do_not_let_its_log_grow_without_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = crate::SessionManager::persistent(root.path()).unwrap();
+    let session = manager
+        .create_session(None, root.path().to_path_buf())
+        .await
+        .unwrap();
+    let path = crate::db::session_db_path(root.path(), session.id);
+    for _ in 0..SMALL_ROUNDS {
+        let client = bcode_session_models::ClientId::new();
+        manager
+            .attach_session_recent(session.id, client, 1)
+            .await
+            .unwrap();
+        manager
+            .append_event(
+                session.id,
+                bcode_session_models::SessionEventKind::SystemMessage {
+                    text: "x".repeat(ROUND_BYTES),
+                },
+            )
+            .await
+            .unwrap();
+        let other = open(&path).await;
+        let reader = other.begin_transaction().await.unwrap();
+        reader.select("events").execute(&*reader).await.unwrap();
+        manager.detach_session(session.id, client).await.unwrap();
+        assert!(
+            !manager.session_is_owned(session.id).await,
+            "a busy checkpoint does not keep the ownership"
+        );
+        assert!(log_bytes(&path) > 0);
+        drop(reader);
+        drop(other);
+        assert!(log_bytes(&path) <= LOG_LIMIT, "{}", log_bytes(&path));
+    }
+}
+
+#[tokio::test]
+async fn busy_closes_of_the_catalog_do_not_let_its_log_grow_without_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let path = crate::db::global_catalog_db_path(root.path());
+    for round in 0..SMALL_ROUNDS {
+        let catalog = crate::db::GlobalSessionDb::initialize_turso_in_root(root.path())
+            .await
+            .unwrap();
+        catalog
+            .set_draft_session_composer_draft(
+                root.path(),
+                &"x".repeat(ROUND_BYTES),
+                u64::try_from(round).unwrap(),
+            )
+            .await
+            .unwrap();
+        let other = open(&path).await;
+        let reader = other.begin_transaction().await.unwrap();
+        reader.select("sessions").execute(&*reader).await.unwrap();
+        assert_eq!(
+            catalog.close().await.unwrap(),
+            DatabaseClose::CheckpointIncomplete
+        );
+        drop(reader);
+        drop(other);
+        assert!(log_bytes(&path) <= LOG_LIMIT, "{}", log_bytes(&path));
+    }
 }
 
 #[tokio::test]
@@ -428,4 +548,30 @@ async fn a_session_whose_connection_stays_shared_is_closed_only_once() {
         SessionOwnershipRelease::Released
     );
     assert_eq!(truncations.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_large_log_is_emptied_by_a_connection_that_ends() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("notes.db");
+    let writer = create(&path).await;
+    let small = empty_large_log(Arc::new(writer), &path).await.unwrap();
+    let writer = small.expect("a small log leaves the connection alone");
+
+    let other = open(&path).await;
+    let reader = hold_reader(&*other).await;
+    let bytes = usize::try_from(LARGE_LOG_BYTES).unwrap() + ROUND_BYTES;
+    write(&**writer, 1, bytes).await;
+    assert!(log_bytes(&path) > LARGE_LOG_BYTES);
+    assert!(
+        empty_large_log(writer, &path).await.unwrap().is_none(),
+        "a busy checkpoint also ends the connection"
+    );
+    drop(reader);
+    drop(other);
+    let writer = open_shared(&path).await;
+    assert_eq!(ids(&**writer).await, [1]);
+    assert!(empty_large_log(writer, &path).await.unwrap().is_none());
+    assert_eq!(log_bytes(&path), 0);
+    assert_eq!(ids(&*open(&path).await).await, [1]);
 }

@@ -434,6 +434,10 @@ impl CatalogUpdateShared {
             }
         };
         let summaries = summaries.values().cloned().collect::<Vec<_>>();
+        let catalog = catalog
+            .with_small_log(&self.root, self.metrics.clone())
+            .await
+            .map_err(CatalogFlushError::BeforeCommit)?;
         let write_result = catalog
             .apply_catalog_batch(&self.root, &summaries, deleted.keys().copied())
             .await;

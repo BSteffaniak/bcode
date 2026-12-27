@@ -1461,7 +1461,13 @@ It would then truncate the only durable copy. For the same reason nothing retrie
 connection: it shares that state in memory with every other handle of the process to the file. Only
 once all of them are gone does the next open read the log from disk again.
 
-The next close without other readers empties the log.
+The next close without other readers empties the log. Two more things keep it from growing without
+limit when checkpoints stay incomplete. Turso moves the log into the database file when a commit
+finds more than 1000 new pages in it, but it reuses the log only on a later write of the same open
+database. So opening a session or the catalog for writing first tries to empty a log of more than
+4 MiB, and then opens the database again. Maintenance that writes, the compression of history pages
+and the reconciliation of children, does the same. Read-only opens leave it alone. Only a reader
+that never ends, or a disk that fails, could keep the log growing.
 
 The log is part of the database, so a database file is never copied, moved or removed on its own
 while the log may hold commits:

@@ -4149,6 +4149,16 @@ impl SessionActor {
             // An owned read cached this handle without the write open's upgrade.
             db.upgrade_storage_on_load().await?;
             db.validate_write_readiness().await?;
+            // Emptying the log closes the connection, so one that was closed before keeps its log.
+            if !self.db_close_failed
+                && let Some(store) = &self.store
+                && let Some(db) = self.db.take()
+            {
+                let small = db
+                    .with_small_log(&store.root_path(), store.metrics())
+                    .await?;
+                self.db = Some(small);
+            }
             self.db_write_ready = true;
         }
         if self.db.is_none() {

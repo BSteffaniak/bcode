@@ -15,6 +15,10 @@ use switchy::database::{Database, DatabaseError};
 
 use crate::db::{SessionDbError, SessionDbResult};
 
+/// How large a log may be before an open for writing empties it: about the 1000 pages after which
+/// the engine moves the log by itself.
+const LARGE_LOG_BYTES: u64 = 4 * 1024 * 1024;
+
 /// How a database connection ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DatabaseClose {
@@ -58,6 +62,36 @@ pub async fn close_with_empty_log(db: Arc<Box<dyn Database>>) -> SessionDbResult
         DatabaseClose::Checkpointed => Ok(()),
         DatabaseClose::CheckpointIncomplete => Err(SessionDbError::LogNotEmptied),
     }
+}
+
+/// Try to empty a large log before more is written to it.
+///
+/// The engine moves a long log into the database file by itself, but it only reuses the log on a
+/// later write of the same open database. Without this, opens that write once and whose checkpoint
+/// at close does not complete would let the log grow without limit.
+///
+/// `db` must not have been closed before. This returns it if its log is small. Otherwise this closed
+/// and dropped it, for the reason given at [`close`], and the caller opens the database again.
+///
+/// # Errors
+///
+/// Returns an error if the log cannot be inspected or the close fails.
+pub async fn empty_large_log(
+    db: Arc<Box<dyn Database>>,
+    path: &Path,
+) -> SessionDbResult<Option<Arc<Box<dyn Database>>>> {
+    let bytes = log_bytes(path)?;
+    if bytes <= LARGE_LOG_BYTES {
+        return Ok(Some(db));
+    }
+    if close(&**db).await? == DatabaseClose::CheckpointIncomplete {
+        tracing::warn!(
+            bytes,
+            "the large log of a database could not be emptied, for an unknown reason; usually \
+             another reader uses the database"
+        );
+    }
+    Ok(None)
 }
 
 /// Refuse a database file whose log is not empty, just before the file is moved.
