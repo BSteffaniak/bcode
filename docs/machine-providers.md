@@ -148,42 +148,45 @@ answer, and once with one that never gets the request.
 "No" means that `bcode machine` says why, in the words of the provider. The names are those of the
 abilities, or of the commands of `bcode machine`.
 
-| What a user needs | Before | boat | github | ssh |
-| --- | --- | --- | --- | --- |
-| Sign in: `login` | with the service's tool | added | added | No: `ssh` uses your keys |
-| Sign out: `logout` | with the service's tool | added | No: other work uses the sign-in of `gh` too | No: there is none |
-| Whether it works: `providers --check` | – | added | added, with each repository's workflow | added, asks every computer |
-| Create, with a size | present | present, sizes now listed | present, sizes now listed | `add` instead |
-| Create in a place: `--place` | as `--project` | No: the service has one | present, repositories now listed | – |
-| State, and why it stopped | the state | the reason added | present | present |
-| Name: `rename` | – | added | No: set when it is created | added |
-| Time left: `list`, `status` | present | present | present | no limit |
-| Hours or money left, and the rate: `status` | present | present | No: GitHub does not tell | no limit |
-| Used by one machine: `usage` | – | added | No: counted for the account | No: nobody counts |
-| Extend | present | present, 30 days at once | No: set when it is created, 6 hours at most | – |
-| Stop and start | present | present | No: a runner keeps nothing | No: it is yours |
-| Asleep, apart from off: `list`, `status` | – | No: a machine is on or off | No | No |
-| Bring back: `recover` | – | added | No: create another | No: it is yours |
-| How long a disk is kept: `list`, `status` | – | added, 14 days at least | No: a runner keeps nothing | for ever |
-| Keep it longer | – | `start` it, or `snapshot save` | `continue` its work | – |
-| Copy a machine: `create --copy-of` | present | present | No | No |
-| Snapshots: `snapshot`, `create --snapshot` | – | added | No | No |
-| Commands, a shell: `run`, `shell`, `open` | present | present | present | present |
-| Copy files: `copy` | – | added | added | added |
-| Logs: `logs` | – | added, commands of 24 hours | added, the run's steps and log | No: `run` shows its own |
-| Delete | present | present | present | takes it off the list |
+| What a user needs | Before | boat | github | ssh | sprites |
+| --- | --- | --- | --- | --- | --- |
+| Sign in: `login` | with the service's tool | added | added | No: `ssh` uses your keys | added, with a token that makes a narrower one |
+| Sign out: `logout` | with the service's tool | added | No: other work uses the sign-in of `gh` too | No: there is none | added |
+| Whether it works: `providers --check` | – | added | added, with each repository's workflow | added, asks every computer | added |
+| Create, with a size | present | present, sizes now listed | present, sizes now listed | `add` instead | present, sizes listed |
+| Create in a place: `--place` | as `--project` | No: the service has one | present, repositories now listed | – | No: the service has one |
+| State, and why it stopped | the state | the reason added | present | present | present, with lost memory |
+| Name: `rename` | – | added | No: set when it is created | added | No: the service takes a name once |
+| Time left: `list`, `status` | present | present | present | no limit | No: looking would wake it |
+| Hours or money left, and the rate: `status` | present | present | No: GitHub does not tell | no limit | No: Fly.io does not tell |
+| Used by one machine: `usage` | – | added | No: counted for the account | No: nobody counts | added, with an estimate of the money |
+| Extend | present | present, 30 days at once | No: set when it is created, 6 hours at most | – | present: for how long agents keep it awake |
+| Stop and start | present | present | No: a runner keeps nothing | No: it is yours | stops when asked, starts by itself |
+| Asleep, apart from off: `list`, `status` | – | No: a machine is on or off | No | No | added |
+| Bring back: `recover` | – | added | No: create another | No: it is yours | No: nothing to bring back |
+| How long a disk is kept: `list`, `status` | – | added, 14 days at least | No: a runner keeps nothing | for ever | for ever |
+| Keep it longer | – | `start` it, or `snapshot save` | `continue` its work | – | – |
+| Copy a machine: `create --copy-of` | present | present | No | No | added, in the size of its source |
+| Snapshots: `snapshot`, `create --snapshot` | – | added | No | No | No: a copy does it |
+| Commands, a shell: `run`, `shell`, `open` | present | present | present | present | present |
+| Copy files: `copy` | – | added | added | added | added |
+| Logs: `logs` | – | added, commands of 24 hours | added, the run's steps and log | No: `run` shows its own | No: `run` shows its own |
+| Delete | present | present | present | takes it off the list | present |
 
 For the choice of a place:
 
-| Interface | boat | github | ssh |
-| --- | --- | --- | --- |
-| `machine-sizes/v1` | Processors, memory, disk and price of the sizes that the plan has. The price is boat's own answer. A machine stops at its end. | The usual runners, which are larger in a public repository, and free there. Elsewhere the price is not known. A machine stops at its end. | No |
-| `machine-room/v1` | Running machines of the account and the most there can be, complete | Jobs of the owner in the repositories in use, and those on macOS apart. GitHub tells no limit and no jobs of other repositories. | No |
-| `machine-attempts/v1` | By a label. A copy that boat does not rename keeps its first name | By the name of the run, with a workflow that has the input `attempt` | No |
+| Interface | boat | github | ssh | sprites |
+| --- | --- | --- | --- | --- |
+| `machine-sizes/v1` | Processors, memory, disk and price of the sizes that the plan has. The price is boat's own answer. A machine stops at its end. | The usual runners, which are larger in a public repository, and free there. Elsewhere the price is not known. A machine stops at its end. | No | Processors, memory, disk, and the list prices of processors, memory and disk. The most for an hour has a guess for writing to the disk. A machine sleeps at its end. |
+| `machine-room/v1` | Running machines of the account and the most there can be, complete | Jobs of the owner in the repositories in use, and those on macOS apart. GitHub tells no limit and no jobs of other repositories. | No | No: Fly.io does not tell |
+| `machine-attempts/v1` | By a label. A copy that boat does not rename keeps its first name | By the name of the run, with a workflow that has the input `attempt` | No | No: the limited token may put no mark on a sprite |
 
 **Why `ssh` has none of them.** They are about a machine that is made: which size to take, whether there is a
 place, what it costs, and whether it was made. Here `create` only adds a computer that exists. It has no sizes,
 nobody charges for it, and adding it again finds it on the list.
+
+**What `sprites` lacks for it.** Without `machine-attempts/v1`, nobody can tell for certain that a failed `create` made
+no sprite. So Bcode stops there, and tries no other place.
 
 ### Commands of boat's tool
 
@@ -227,3 +230,18 @@ nobody charges for it, and adding it again finds it on the list.
 | Keys, host keys, jump hosts | Left out: `~/.ssh/config` and the agent do it, also for Bcode |
 | Port forwarding | Left out: `ssh -L` works with the same name |
 | Turning the computer on and off | Left out: no way fits every computer |
+
+### Fly.io Sprites
+
+| What the service offers | Here |
+| --- | --- |
+| Create, list, start, suspend, delete a sprite | `create`, `list`, `start`, `stop`, `delete` |
+| Stop a sprite | Left out: it ends all programs. `stop` suspends. |
+| SSH | `shell`, `run`, `open`, `copy`, with a key and a certificate of Bcode's own |
+| `fly sprites exec` | Left out: SSH does the same, and everybody has it |
+| Fork | `create --copy-of`, from a new checkpoint |
+| Usage | `usage` |
+| Tokens | `login` makes one that only reaches Bcode's machines, and that one makes those for SSH |
+| Restore a checkpoint | Left out: it replaces the disk of a machine in use. Copy the machine first instead. |
+| Services, keeping awake | Left out: the provider keeps a sprite awake while an agent works, until its time limit |
+| URLs, network policy, spend limits, billing | Left out: set them up at Fly.io. A reached limit is shown. |

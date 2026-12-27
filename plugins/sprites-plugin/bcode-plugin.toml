@@ -1,0 +1,54 @@
+id      = "bcode.sprites"
+name    = "Bcode Fly.io Sprites Machines"
+version = "0.0.1"
+
+[[services]]
+class        = "service"
+description  = "Remote machines on Fly.io Sprites"
+interface_id = "machine-provider/v1"
+name         = "Sprites Machines"
+
+[[services]]
+class        = "service"
+description  = "Which sprites sleep"
+interface_id = "machine-sleep/v1"
+name         = "Sprites Sleep"
+
+[[services]]
+class        = "service"
+description  = "What Fly.io Sprites can do"
+interface_id = "machine-offers/v1"
+name         = "Sprites Abilities"
+
+[[services]]
+class        = "service"
+description  = "The sign-in at Fly.io Sprites"
+interface_id = "machine-account/v1"
+name         = "Sprites Account"
+
+[[services]]
+class        = "service"
+description  = "Whether a sign-in at Fly.io Sprites is missing"
+interface_id = "machine-sign-in/v1"
+name         = "Sprites Sign-in"
+
+[[services]]
+class        = "service"
+description  = "What a sprite used up"
+interface_id = "machine-care/v1"
+name         = "Sprites Usage"
+
+[[services]]
+class        = "service"
+description  = "What Fly.io Sprites sizes have and cost"
+interface_id = "machine-sizes/v1"
+name         = "Sprites Sizes"
+
+[concurrency]
+max  = 8
+type = "limited"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_sprites_plugin.dylib"
+type        = "native"

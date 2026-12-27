@@ -225,6 +225,8 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(github_machines_plugin());
     #[cfg(feature = "static-bundled-s3-store-plugin")]
     plugins.push(s3_store_plugin());
+    #[cfg(feature = "static-bundled-sprites-plugin")]
+    plugins.push(sprites_plugin());
     #[cfg(feature = "static-bundled-ssh-plugin")]
     plugins.push(ssh_plugin());
     #[cfg(feature = "static-bundled-machines-plugin")]
@@ -349,6 +351,15 @@ fn s3_store_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_s3_store_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_s3_store_plugin::cli_registration)
+}
+
+#[cfg(feature = "static-bundled-sprites-plugin")]
+fn sprites_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
+        bcode_sprites_plugin::PLUGIN_MANIFEST,
+        bcode_sprites_plugin::plugin_definition,
+    )
+    .with_cli_registration(bcode_sprites_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-ssh-plugin")]

@@ -375,7 +375,8 @@ passes    when  counted + still + the most of the new start  <=  most - what is 
 
 In numbers, with 20 USD a month on Sprites of which 5 are for urgent work, on the 21st, with ten days (240 hours) left.
 A `default` sprite can fill a disk of 100 GB, whatever the work needs. So it costs at most 4 × 0.0385 + 8 × 0.021875 +
-100 × 0.000683 = 0.3973 USD an hour awake, and 100 × 0.0000274 = 0.00274 asleep:
+100 × 0.000683 = 0.3973 USD an hour awake, and 100 × 0.0000274 = 0.00274 asleep. The example leaves out what the plugin
+adds to `at_most` for writing to the disk, 0.10 USD an hour:
 
 | | USD |
 | --- | --- |
@@ -578,8 +579,8 @@ and the line says "at least 15 of 20". A wrong guess there costs waiting and no 
 | `ends` | `stops` | `stops` | `sleeps`; its watcher obeys `ends` | `stops`, by a timer that is set as it starts |
 | price | as boat tells it, fixed; the plan by the hour; sizes that the plan lacks are left out | free where the repository is public, else not known | processor, memory, disk; `asleep` disk; `not_included` write requests; `at_most` | `time`, `holds_until`, `step_seconds`; `at_most` is the highest price that is offered; `may_end_early` |
 | pools | machines, where boat tells the most | all jobs of the owner, before that the macOS ones for a macOS size; not complete, `most` not known | none told | processors of the account |
-| attempt found by | a label | the run's name | `external_group_id` | a tag |
-| a lost answer | certain 5 minutes after `create_before` | the same, as a run may appear late | the same: a unique name prevents two sprites, not a late one | the same |
+| attempt found by | a label | the run's name | not at all, so the interface is not served | a tag |
+| a lost answer | certain 5 minutes after `create_before` | the same, as a run may appear late | never certain: `create` looks for its sprite by name and age | the same |
 
 * **boat:** a money limit holds: the price is fixed and boat ends the machine. Machines of other computers lower
   `left`. Limits for a time count Bcode's own records, which do not have other computers.
@@ -589,9 +590,9 @@ and the line says "at least 15 of 20". A wrong guess there costs waiting and no 
   shows the new one, and Bcode uses `create`, where a failure is unclear.
 * **sprites:** 20 USD a month hold for eight hours that become thirty: at the end the watcher takes no lease, the
   sprite sleeps, and going on reserves again. Write requests (0.005 USD for a thousand) have no bound, so `at_most`
-  has a margin for them, and the lines name them. Bcode's own records count, which do not have other computers. The
-  attempt is in `external_group_id`, which the plugin sends today and
-  the limited token allows. A copy takes that of its source, so `create-once` answers `unsupported` for one.
+  has a margin for them, and the lines name them. Bcode's own records count, which do not have other computers. Neither
+  `external_group_id` nor a label of its own can name the attempt: the service refuses both from the limited token that
+  signing in saves. So `machine-attempts` is not served, a failed `create` is unclear, and no other place is tried then.
 * **spot:** the price of the next hour is unknown, and `at_most` makes a limit hold. The machine can go at any time,
   so a target there needs a store. What was saved last, up to ten minutes ago, is what moves on.
 * ssh: none of the three, as `create` makes no machine.
@@ -684,13 +685,13 @@ sleep in the rest. Here Sprites cost 8 × (1.6 × 0.0385 + 4 × 0.021875 + 20 ×
 ## Order of work
 
 1. This document. *Done.*
-2. The three interfaces in boat and github, why ssh has none, and the contract tests. Sprites follow on their branch.
-   *Done.*
+2. The three interfaces in boat and github, why ssh has none, and the contract tests. Sprites
+   tell their sizes only. *Done.*
 3. `task "PROMPT"`, `open` and `create` without a name, `--on`, and the order without any rules. Targets, need from
    flags and configuration, the size by that need, ends and hard rules, `order`, reservations, records, `place`, and
    their use in `extend`, `start` and when work moves on, with the choice before the pause. When all is full, `ask`
    and `fail`. *Done, except for: the use in `extend`, `start` and when work moves on; the file `ends` for machines that
-   sleep; finishing the setup of an interrupted start in the background, of which a message tells instead; and keeping
+   sleep, which the Sprites plugin writes itself when it creates, starts or extends one; finishing the setup of an interrupted start in the background, of which a message tells instead; and keeping
    the providers' last answers in `told.json`.*
 4. An idle or sleeping machine again, `cheapest`, `shares`, nested groups, and what earlier tasks used, also for the
    size.
