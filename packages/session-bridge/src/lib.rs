@@ -180,7 +180,8 @@ impl BridgeEvents {
 /// A connected, version-negotiated session bridge. Cloning shares the connection.
 ///
 /// A request newer than the negotiated version (see [`BridgeRequest::min_version`]) is rejected
-/// with `unsupported_request`.
+/// with `unsupported_request`, or with `invalid_request` when the installed Bcode is too old to
+/// know it. Compare the version in [`Self::hello`] to tell that from a malformed request.
 #[derive(Debug, Clone)]
 pub struct BridgeClient {
     shared: Arc<Shared>,
@@ -473,7 +474,8 @@ impl BridgeClient {
     }
 
     /// Observe a session; snapshots arrive as [`BridgeEvent::Observation`] with the returned id.
-    /// After a [`BridgeEvent::ObservationEnded`], observe again for a fresh snapshot.
+    /// After a [`BridgeEvent::ObservationEnded`], observe again for a fresh snapshot, unless
+    /// [`Self::summary`] fails with `session_not_found`: every new observation then ends too.
     /// `max_items` is clamped to between 1 and [`models::MAX_VIEW_ITEMS`].
     ///
     /// # Errors
@@ -610,8 +612,9 @@ impl BridgeClient {
     /// Answer a permission request.
     ///
     /// `remember` stores the answer for later calls only when an active skill's policy caused the
-    /// request; for other requests it has no effect and is not reported. A request recovered after
-    /// a daemon restart is refused with `permission_not_found` when it is set; answer without it.
+    /// request; for most other requests it has no effect and is not reported. When it is set, a
+    /// native agent's request is refused with `permission_not_rememberable`, and one recovered
+    /// after a daemon restart with `permission_not_found`; answer without it.
     ///
     /// # Errors
     ///
@@ -997,7 +1000,7 @@ impl BridgeClient {
     ///
     /// Returns `invalid_request` for a malformed report or a reporter claiming to be a person,
     /// `forbidden` when configuration turns reports off, `unsupported_request` before protocol
-    /// 5, or a transport error.
+    /// 5 (or `invalid_request`, see [`BridgeClient`]), or a transport error.
     pub async fn feedback_report(
         &self,
         report: models::bcode_feedback_models::ReportFeedbackRequest,
