@@ -253,6 +253,11 @@ pub async fn preserve_abandoned(
             .await;
         return Ok(true);
     }
+    // Attaching to a session and taking it over both recover it. A turn that waits already is the one
+    // that runs, so a cancellation has to find that one.
+    if turn_rounds::goes_on(state, session_id, turn_id) {
+        return Ok(true);
+    }
     let cancel_state = Arc::new(TurnCancelState::default());
     // The earlier daemon may have stopped between storing the cancellation and passing it on.
     if turn_rounds::is_cancelled(state, session_id, turn_id, std::slice::from_ref(work)).await? {
@@ -862,14 +867,17 @@ mod tests {
         drop(state);
     }
 
-    /// Between its dispatch and its start, nothing but the dispatched command shows the turn.
-    #[tokio::test]
-    async fn a_turn_that_waits_to_go_on_is_cancelled_by_an_untargeted_cancellation() {
-        let (state, id, mut work) = dispatch_fixture().await;
-        work.status = RuntimeWorkStatus::Running;
-        let (followup_commands, mut receiver) = mpsc::channel(2);
-        let (steering_commands, _steering_receiver) = mpsc::channel(1);
-        let (cancel_commands, mut cancels) = mpsc::channel(2);
+    /// Give the session a runtime whose commands nobody takes, and return where they arrive.
+    async fn runtime_without_actor(
+        state: &ServerState,
+        id: SessionId,
+    ) -> (
+        mpsc::Receiver<FollowupCommand>,
+        mpsc::Receiver<CancelCommand>,
+    ) {
+        let (followup_commands, followups) = mpsc::channel(2);
+        let (steering_commands, _) = mpsc::channel(1);
+        let (cancel_commands, cancels) = mpsc::channel(2);
         state.session_runtimes.lock().await.insert(
             id,
             SessionRuntimeHandle {
@@ -884,6 +892,28 @@ mod tests {
                 current_turn: Arc::new(Mutex::new(None)),
             },
         );
+        (followups, cancels)
+    }
+
+    async fn stored_cancellations(state: &ServerState, id: SessionId) -> usize {
+        let history = state.sessions.session_history(id).await.expect("history");
+        history
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.kind,
+                    SessionEventKind::ModelTurnCancelRequested { .. }
+                )
+            })
+            .count()
+    }
+
+    /// Between its dispatch and its start, nothing but the dispatched command shows the turn.
+    #[tokio::test]
+    async fn a_turn_that_waits_to_go_on_is_cancelled_by_an_untargeted_cancellation() {
+        let (state, id, mut work) = dispatch_fixture().await;
+        work.status = RuntimeWorkStatus::Running;
+        let (mut receiver, mut cancels) = runtime_without_actor(&state, id).await;
         assert!(
             preserve_abandoned(&state, id, &work)
                 .await
@@ -925,14 +955,7 @@ mod tests {
         assert!(cancel_state.is_cancelled());
         let again = Box::pin(cancel_running_turn(&state, id, false, None)).await;
         assert!(again.expect("cancel again").turn);
-        let history = state.sessions.session_history(id).await.expect("history");
-        let cancellations = history.iter().filter(|event| {
-            matches!(
-                event.kind,
-                SessionEventKind::ModelTurnCancelRequested { .. }
-            )
-        });
-        assert_eq!(cancellations.count(), 1);
+        assert_eq!(stored_cancellations(&state, id).await, 1);
         // The actor took the turn up: from here on it is found as the running one.
         state.recovering_turns.taken_up(id, "retry-turn");
         let stopped = Box::pin(cancel_running_turn(&state, id, false, None)).await;
@@ -957,6 +980,39 @@ mod tests {
             panic!("dispatched again");
         };
         assert!(cancel_state.is_cancelled());
+        actor.abort();
+        drop(state);
+    }
+
+    /// Attaching to a session and taking it over both recover it.
+    #[tokio::test]
+    async fn a_second_recovery_leaves_the_waiting_turn_within_reach_of_a_cancellation() {
+        let (state, id, mut work) = dispatch_fixture().await;
+        work.status = RuntimeWorkStatus::Running;
+        let (mut receiver, mut cancels) = runtime_without_actor(&state, id).await;
+        for _ in 0..2 {
+            assert!(
+                preserve_abandoned(&state, id, &work)
+                    .await
+                    .expect("recovery")
+            );
+        }
+        let actor = tokio::spawn(async move {
+            while let Some(command) = cancels.recv().await {
+                acknowledge_cancel_command(command, false);
+            }
+        });
+        let stopped = Box::pin(cancel_running_turn(&state, id, false, None)).await;
+        assert!(stopped.expect("cancel").turn);
+        let FollowupCommand::ExecuteTurn {
+            cancel_state: Some(cancel_state),
+            ..
+        } = receiver.try_recv().expect("dispatched turn")
+        else {
+            panic!("dispatched turn");
+        };
+        assert!(cancel_state.is_cancelled(), "the turn that will run");
+        assert!(receiver.try_recv().is_err(), "it was handed over once");
         actor.abort();
         drop(state);
     }
