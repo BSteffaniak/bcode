@@ -1784,6 +1784,16 @@ async fn a_recovered_turn_keeps_its_skill_without_naming_it_again() {
         prompt(&daemon, session, &config, "nothing to match").await,
         Matched::default()
     );
+    // The work of a turn is recorded as finished after the turn itself.
+    crate::delegation_queue_tests::wait_for("the work of both turns finished", || async {
+        let history = daemon.state.sessions.session_history(session).await;
+        let finished = history
+            .unwrap()
+            .into_iter()
+            .filter(|event| matches!(event.kind, SessionEventKind::RuntimeWorkFinished { .. }));
+        finished.count() == 2
+    })
+    .await;
     let history = daemon
         .state
         .sessions

@@ -654,7 +654,11 @@ async fn exhausted_delegation_limits_keep_tasks_queued_until_a_child_settles() {
         state_of(&fixture.queue(parent).await, "limited") == DelegationTaskState::Started
     })
     .await;
-    assert_eq!(fixture.state.delegation_queues.dispatchable_count(), 0);
+    // The pass stores the start before it counts the queue again.
+    wait_for("the started task no longer counts as queued", || async {
+        fixture.state.delegation_queues.dispatchable_count() == 0
+    })
+    .await;
     let limited = task_id(&queued, "limited");
     fixture.wait_all(parent, &[limited]).await;
     drop(fixture);
