@@ -3908,12 +3908,14 @@ async fn start_blims_task_work(output: &mut CliOutput, task_id: String) -> Resul
         CliError::Blims("task worktree creation did not return a session".to_string())
     })?;
     if worktree.setup_failed {
+        let path = display_from_current_dir(&worktree.path);
+        // Name and branch are fixed, so both must be free before the next try.
         return Err(CliError::Blims(format!(
-            "the work was not started: the setup of the task worktree {} failed. {} Its session {} \
-             has no task yet.",
-            display_from_current_dir(&worktree.path),
+            "the work was not started: the setup of the task worktree {path} failed. {}\n\
+             When the cause is gone, remove the worktree and its branch, then start the work \
+             again:\n  bcode worktree remove --force {path}\n  git branch -d {}",
             worktree.warnings.join(" "),
-            session.id
+            worktree.branch.as_deref().unwrap_or("<branch>"),
         )));
     }
     send_prepared_prompt(
