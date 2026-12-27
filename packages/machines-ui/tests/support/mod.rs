@@ -200,6 +200,11 @@ impl MachinesHost for FakeHost {
         Box::pin(async { Ok(None) })
     }
 
+    fn give_credential(&self, kind: String) -> HostFuture<Option<String>> {
+        self.opened.lock().unwrap().push(format!("give {kind}"));
+        Box::pin(async { Ok(None) })
+    }
+
     fn sign_in(&self, provider: String) -> HostFuture<Option<String>> {
         self.opened.lock().unwrap().push(provider);
         Box::pin(async { Ok(None) })

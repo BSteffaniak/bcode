@@ -33,6 +33,8 @@ struct Service {
     ends: Mutex<Ends>,
     /// What is thought of a secret. It takes the others.
     thinks: Mutex<BTreeMap<String, CredentialStanding>>,
+    /// The secrets that reached a limit, with its end.
+    used_up: Mutex<BTreeMap<String, Option<u64>>>,
     /// The secrets that it was asked to end.
     ended: Mutex<Vec<String>>,
     /// Requests that its plugin fails.
@@ -49,6 +51,7 @@ impl Service {
             kind,
             ends: Mutex::new(Ends::Now),
             thinks: Mutex::default(),
+            used_up: Mutex::default(),
             ended: Mutex::default(),
             broken: Mutex::default(),
         }
@@ -140,13 +143,14 @@ impl Service {
             "check" => {
                 let wanted: api::CheckRequest = decode_service_message(body).expect("check");
                 let secret = secret_in(&wanted.request.file);
+                let used_up = self.used_up.lock().expect("used up").get(&secret).copied();
                 encode_service_message(&CredentialCheck {
                     standing: self.standing(&secret),
                     reason: Some("so it is".to_owned()),
                     account: Some("me".to_owned()),
                     ends_at: None,
-                    used_up: false,
-                    usable_at: None,
+                    used_up: used_up.is_some(),
+                    usable_at: used_up.flatten(),
                 })
             }
             "revoke" => {
@@ -245,7 +249,7 @@ async fn go_on(service: &Service) -> Result<(), String> {
 }
 
 async fn listed(service: &Service) -> Vec<Listed> {
-    let (listed, _) = list(&service.providers(), true).await.expect("list");
+    let (listed, _) = list(&service.providers(), true, false).await.expect("list");
     let text = serde_json::to_string(&listed).expect("json");
     assert!(!text.contains("gho_"), "{text}");
     listed
@@ -313,6 +317,91 @@ async fn a_replacement_reaches_every_machine_before_the_old_one_ends() {
     assert_eq!(replace_with(&service, Ok(OLD)).await, Ok(()));
     let hosts = std::fs::read_to_string(fleet.home("web").join(".config/gh/hosts.yml"));
     assert_eq!(hosts.expect("hosts"), "own gho_");
+}
+
+async fn save_new(service: &Service, yes: bool) -> Result<(), String> {
+    save_made(&service.providers(), Slot::Github, yes, &making(Ok(NEW))).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_one_reaches_the_machines_with_an_older_one_when_the_user_wants_it() {
+    let _alone = ALONE.lock().await;
+    let fleet = Fleet::new(["web", "far", "off", "own"]);
+    let service = Service::new(&fleet, Slot::Github);
+    machines(&fleet, &service).await;
+    // It has a sign-in that did not come from here.
+    fleet.write("own", ".config/bcode/machine/credentials/github", "gho_own");
+    fleet.write("own", ".config/gh/hosts.yml", "gho_own");
+    let now = || ["web", "far", "off", "own"].map(|name| on(&fleet, name));
+    // Nobody can be asked here, so nobody gets it.
+    assert_eq!(save_new(&service, false).await, Ok(()));
+    assert_eq!(saved().as_deref(), Some(NEW));
+    assert_eq!(now(), [OLD, OLD, OLD, "gho_own"]);
+
+    fleet.write("far", "unreachable", "");
+    let error = save_new(&service, true).await.expect_err("not all");
+    assert!(error.contains("1 of 3 machines"), "{error}");
+    assert!(
+        error.contains("bcode machine credentials give github"),
+        "{error}"
+    );
+    assert_eq!(on(&fleet, "web"), NEW);
+    std::fs::remove_file(fleet.home("far").join("unreachable")).expect("removed");
+    let providers = service.providers();
+    assert_eq!(give(&providers, "github", false).await, Ok(()));
+    assert_eq!(now(), [NEW, NEW, OLD, "gho_own"]);
+    // The older one stays valid.
+    assert_eq!(service.asked_to_end(), Vec::<String>::new());
+
+    let kind = kind(&providers, "github").await.expect("kind");
+    let olds = [github(OLD).fingerprint()].into();
+    let holders = survey(&providers).await;
+    let off = holders.iter().find(|one| one.name == "off").expect("off");
+    let (got, told) = hand_to(&kind, &olds, &github(NEW), off).await;
+    assert!(got && told.contains("when it starts"), "{told}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_cannot_be_used_now_is_not_spread_by_itself() {
+    let _alone = ALONE.lock().await;
+    let fleet = Fleet::new(["web"]);
+    let service = Service::new(&fleet, Slot::Github);
+    machines(&fleet, &service).await;
+    let limit = |end| {
+        let mut used_up = service.used_up.lock().expect("used up");
+        used_up.insert(NEW.to_owned(), end);
+    };
+    limit(Some(1_798_376_400));
+    let providers = service.providers();
+    // The old one is not given up for it either.
+    let error = replace_with(&service, Ok(NEW)).await.expect_err("used up");
+    assert!(
+        error.contains("used up until 2026-12-27 13:00 UTC"),
+        "{error}"
+    );
+    assert_eq!(service.asked_to_end(), Vec::<String>::new());
+
+    assert_eq!(save_new(&service, true).await, Ok(()));
+    let error = give(&providers, "github", false).await;
+    assert!(error.expect_err("used up").contains("give github --yes"));
+    service.thinks(NEW, CredentialStanding::Refused);
+    let error = give(&providers, "github", true).await;
+    assert!(error.expect_err("refused").contains("does not work"));
+    assert_eq!(on(&fleet, "web"), OLD);
+
+    service.thinks(NEW, CredentialStanding::Works);
+    let (listed, _) = list(&providers, false, true).await.expect("list");
+    let states = listed.iter().map(|one| {
+        let check = one.check.as_ref().expect("checked");
+        (&*one.fingerprint, check.state)
+    });
+    let states: BTreeMap<_, _> = states.collect();
+    let (old, new) = (github(OLD).fingerprint(), github(NEW).fingerprint());
+    assert_eq!(states[&*new], Usable::UsedUp);
+    assert_eq!(states[&*old], Usable::Now);
+
+    assert_eq!(give(&providers, "github", true).await, Ok(()));
+    assert_eq!(on(&fleet, "web"), NEW);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -519,7 +608,7 @@ async fn after_a_revocation_no_machine_gets_the_sign_in_of_this_computer_by_itse
     }
     let host = Some(crate::config::GithubSignIn::Host);
     assert_eq!(sign_in_of_new_ones(host).await, own);
-    let made = save_made(&providers, Slot::Github, &making(Ok(NEW))).await;
+    let made = save_made(&providers, Slot::Github, false, &making(Ok(NEW))).await;
     assert_eq!(made, Ok(()));
     assert_eq!(sign_in_of_new_ones(None).await.as_deref(), Some(NEW));
 }
@@ -582,7 +671,7 @@ async fn a_damaged_file_or_a_broken_plugin_hides_no_other_credential() {
     assert_eq!(listed(&service).await[0].state, State::InUse);
 
     service.breaks(&["describe"]);
-    let (list, problems) = list(&providers, true).await.expect("list");
+    let (list, problems) = list(&providers, true, false).await.expect("list");
     assert!(problems.iter().any(|it| it.contains("is broken")));
     let loses = list[0].loses.join("\n");
     for part in ["Its program on web", "not known", "is broken"] {
@@ -605,7 +694,7 @@ async fn one_that_was_just_made_is_not_lost_when_it_cannot_be_checked() {
     let service = Service::new(&fleet, Slot::Github);
     let providers = service.providers();
     service.breaks(&["check"]);
-    let made = save_made(&providers, Slot::Github, &making(Ok(NEW))).await;
+    let made = save_made(&providers, Slot::Github, false, &making(Ok(NEW))).await;
     let new = Secret::new(NEW).fingerprint();
     let error = made.expect_err("broken");
     assert!(error.contains(&format!("revoke {new}")), "{error}");
@@ -716,12 +805,12 @@ async fn the_command_that_makes_one_keeps_what_ends_the_earlier_one() {
     let service = Service::new(&fleet, Slot::Github);
     let providers = service.providers();
     service.thinks(OLD, CredentialStanding::Refused);
-    let refused = save_made(&providers, Slot::Github, &making(Ok(OLD))).await;
+    let refused = save_made(&providers, Slot::Github, false, &making(Ok(OLD))).await;
     assert_eq!((refused, saved()), (Err("so it is".to_owned()), None));
     // Whoever has no network now can still save one.
     service.thinks(OLD, CredentialStanding::Unknown);
     for token in [OLD, NEW] {
-        let made = save_made(&providers, Slot::Github, &making(Ok(token))).await;
+        let made = save_made(&providers, Slot::Github, false, &making(Ok(token))).await;
         assert_eq!(made, Ok(()));
     }
     let github = Slot::Github.saved().expect("saved").expect("one");

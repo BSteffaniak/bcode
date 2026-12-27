@@ -750,6 +750,12 @@ fn a_credential_is_only_revoked_after_a_question_and_replaced_in_the_terminal() 
     // The field with the error has the keyboard.
     panel.keys("tab left enter");
     assert_eq!(*panel.host.opened.lock().unwrap(), ["replace claude"]);
+    // It is about the kind, so any of that kind will do.
+    panel.keys("shift+t");
+    panel.settle();
+    panel.keys("right tab right right right enter");
+    let opened = panel.host.opened.lock().unwrap().clone();
+    assert_eq!(opened, ["replace claude", "give claude"]);
     assert!(panel.commands().is_empty());
 }
 

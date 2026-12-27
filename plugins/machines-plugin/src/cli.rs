@@ -267,16 +267,20 @@ enum Operation {
     /// Shows each with its fingerprint, when it was made and ends, and the machines that have it.
     /// The secret itself is never shown.
     Credentials(credentials::Arguments),
-    /// Save a token for your Claude subscription, which new machines then sign in with.
+    /// Save a token for your Claude subscription, which machines then sign in with.
     ///
-    /// Runs `claude setup-token`, or reads a token from standard input when it is piped in.
+    /// Runs `claude setup-token`, or reads a token from standard input when it is piped in. Tells
+    /// whether it can be used now, and asks whether machines that have an older one get it. New
+    /// machines get it by themselves.
     ClaudeToken {
         #[command(flatten)]
         forget: Forgetting,
     },
     /// Sign in to GitHub once for all machines, apart from your own sign-in.
     ///
-    /// Signs in with your browser, or reads a token from standard input when it is piped in.
+    /// Signs in with your browser, or reads a token from standard input when it is piped in. Asks
+    /// whether machines that have an older sign-in get the new one. New machines get it by
+    /// themselves.
     GithubLogin {
         #[command(flatten)]
         forget: Forgetting,
@@ -321,8 +325,9 @@ struct Forgetting {
     /// machine credentials revoke` ends it.
     #[arg(long)]
     forget: bool,
-    /// Do not ask before it is deleted.
-    #[arg(long, short, requires = "forget")]
+    /// Do not ask: give it to machines that have an older one, if it can be used now. With
+    /// `--forget`, delete it.
+    #[arg(long, short)]
     yes: bool,
 }
 
@@ -667,8 +672,8 @@ async fn run_with(
             sync(providers, settings, &which, before).await
         }
         Operation::Credentials(arguments) => Box::pin(credentials::run(providers, arguments)).await,
-        Operation::ClaudeToken { .. } => Box::pin(credentials::save(providers, Slot::Claude)).await,
-        Operation::GithubLogin { .. } => Box::pin(credentials::save(providers, Slot::Github)).await,
+        Operation::ClaudeToken { forget } => save(providers, Slot::Claude, &forget).await,
+        Operation::GithubLogin { forget } => save(providers, Slot::Github, &forget).await,
         // Handled above.
         Operation::Watch | Operation::Wait(_) => Ok(()),
         Operation::HandOver { provider, machine } => {
@@ -677,6 +682,11 @@ async fn run_with(
         Operation::Delete { names, yes } => delete(client, providers, settings, &names, yes).await,
         Operation::Forget { name, yes } => forget(client, settings, &name, yes).await,
     }
+}
+
+/// Make a credential and save it.
+async fn save(providers: &Providers<'_>, slot: Slot, options: &Forgetting) -> Result<(), String> {
+    Box::pin(credentials::save(providers, slot, options.yes)).await
 }
 
 async fn extend(

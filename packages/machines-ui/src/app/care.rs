@@ -20,6 +20,7 @@ pub(super) const HERE: &str = "here";
 const REPLACE: &str = "replace";
 const REVOKE: &str = "revoke";
 const ENDED: &str = "ended";
+const GIVE: &str = "give";
 
 /// Say what can be done with the credential that is chosen now, which its kind decides.
 pub(super) fn suit_deeds(form: &mut Form<Purpose>) {
@@ -211,6 +212,11 @@ impl MachinesUi {
                 "I ended it",
                 "You ended it on the page of its service. It is checked, and deleted here and on machines",
             ),
+            (
+                GIVE,
+                "give it out",
+                "Machines with an older one get the one in use, which is tested first. The older one stays valid. This goes on in the terminal",
+            ),
         ];
         let deeds = deeds.map(|(value, label, about)| Choice {
             value: value.to_owned(),
@@ -248,6 +254,10 @@ impl MachinesUi {
         if deed == REPLACE {
             self.modal = None;
             return self.leave_for(self.host.replace_credential(one.kind));
+        }
+        if deed == GIVE {
+            self.modal = None;
+            return self.leave_for(self.host.give_credential(one.kind));
         }
         if one.ended {
             return form.refuse("credential", "it has ended already".to_owned());

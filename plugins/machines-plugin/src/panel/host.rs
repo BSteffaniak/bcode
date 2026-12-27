@@ -367,12 +367,17 @@ impl MachinesHost for Host {
     }
 
     fn replace_credential(&self, kind: String) -> HostFuture<Option<String>> {
-        let called = Called {
-            name: kind,
-            is_name: true,
-            only: String::new(),
-        };
-        self.show(&called, &["credentials", "replace", credentials::THEN_WAIT])
+        self.show(
+            &of_kind(kind),
+            &["credentials", "replace", credentials::THEN_WAIT],
+        )
+    }
+
+    fn give_credential(&self, kind: String) -> HostFuture<Option<String>> {
+        self.show(
+            &of_kind(kind),
+            &["credentials", "give", credentials::THEN_WAIT],
+        )
     }
 
     fn notes(&self, machine: MachineKey) -> HostFuture<Notes> {
@@ -539,10 +544,19 @@ async fn snapshots(watch: &Watch) -> Vec<Snapshot> {
     told.unwrap_or_default()
 }
 
+/// A command names a kind of credential in the place of a machine.
+const fn of_kind(kind: String) -> Called {
+    Called {
+        name: kind,
+        is_name: true,
+        only: String::new(),
+    }
+}
+
 /// The credentials of machines, with what stops when one is revoked.
 async fn credentials(watch: &Watch) -> Result<Vec<Credential>, String> {
     let providers = watch.providers().await?;
-    let (listed, problems) = credentials::list(&providers, true).await?;
+    let (listed, problems) = credentials::list(&providers, true, false).await?;
     if listed.is_empty() && !problems.is_empty() {
         return Err(brief(&problems.join("; "), 1000));
     }

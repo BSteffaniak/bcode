@@ -204,8 +204,8 @@ pub async fn swap(
                 share::swap_github(provider, machine, new.map(github).as_ref()).await?;
             }
         }
-        // What runs there keeps what it started with.
-        setup::use_new_settings(provider, machine).await?;
+        // Agents read it again by themselves. Only what an idle Bcode keeps is begun anew.
+        setup::restart_idle(provider, machine).await?;
         there = look(provider, machine).await?;
         if has(&there) {
             return Err("it still has the old one".to_owned());

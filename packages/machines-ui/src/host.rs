@@ -197,6 +197,10 @@ pub trait MachinesHost: Send + Sync {
     /// before the old one is ended.
     fn replace_credential(&self, kind: String) -> HostFuture<Option<String>>;
 
+    /// Give the credential of this kind that is in use to the machines that have an older one, on the
+    /// terminal, until the user comes back.
+    fn give_credential(&self, kind: String) -> HostFuture<Option<String>>;
+
     /// Do something. Returns what came of it. When something is lost by it that
     /// the panel did not know of, nobody agreed to that, and it must fail. It also fails once it is
     /// cancelled, unless it was done before.

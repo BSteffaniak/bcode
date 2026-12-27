@@ -54,12 +54,29 @@ const SOON: u64 = 14 * 86_400;
 pub struct Arguments {
     #[arg(long)]
     json: bool,
+    /// Also ask the services whether each can be used now. That may use a little of a plan.
+    #[arg(long)]
+    check: bool,
     #[command(subcommand)]
     action: Option<Action>,
 }
 
 #[derive(Debug, Subcommand)]
 enum Action {
+    /// Give the credential that is in use to the machines that have an older one.
+    ///
+    /// It is tested first. One that cannot be used now is only given after a question. The older
+    /// ones stay valid. Stopped machines get it when they start.
+    Give {
+        /// Its kind, as `bcode machine credentials` shows it.
+        kind: String,
+        /// Do not ask, also when it cannot be used now.
+        #[arg(long, short)]
+        yes: bool,
+        /// Wait until somebody has read the result. For programs whose terminal closes then.
+        #[arg(long, hide = true)]
+        then_wait: bool,
+    },
     /// Make a new credential, give it to the machines that have the old one, and end the old one.
     ///
     /// The old one is only ended when the new one works on every running machine that had it. When
@@ -93,24 +110,34 @@ enum Action {
 
 pub async fn run(providers: &Providers<'_>, arguments: Arguments) -> Result<(), String> {
     match arguments.action {
-        None => show(providers, arguments.json).await,
+        None => show(providers, arguments.json, arguments.check).await,
+        Some(Action::Give {
+            kind,
+            yes,
+            then_wait,
+        }) => read_by_user(give(providers, &kind, yes).await, then_wait),
         Some(Action::Replace {
             kind,
             yes,
             then_wait,
         }) => {
             let done = replace(providers, &kind, yes, &|kind| Box::pin(obtain(kind))).await;
-            if then_wait {
-                if let Err(error) = &done {
-                    eprintln!("{}", printable_lines(error));
-                }
-                eprint!("Press Enter to go back. ");
-                let _ = std::io::stdin().read_line(&mut String::new());
-            }
-            done
+            read_by_user(done, then_wait)
         }
         Some(Action::Revoke { which, yes, done }) => revoke(providers, &which, yes, done).await,
     }
+}
+
+/// With `then_wait`, return only once somebody has read what was said.
+fn read_by_user(done: Result<(), String>, then_wait: bool) -> Result<(), String> {
+    if then_wait {
+        if let Err(error) = &done {
+            eprintln!("{}", printable_lines(error));
+        }
+        eprint!("Press Enter to go back. ");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+    done
 }
 
 /// Text of a service or a machine must not control this terminal.
@@ -410,9 +437,69 @@ pub struct Listed {
     /// Whether only the user can end it, on a page.
     #[serde(skip)]
     pub by_hand: bool,
+    /// What its service says of it now, where that was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<Checked>,
     /// Why not everything about it is known.
     #[serde(skip)]
     pub problem: Option<String>,
+}
+
+/// What a service says of a credential now.
+#[derive(Clone, Debug, Serialize)]
+pub struct Checked {
+    pub state: Usable,
+    /// UNIX seconds from which on one that is used up can be used again, where that is known.
+    pub usable_at: Option<u64>,
+    /// Why it cannot be used, or why this is not known.
+    pub reason: Option<String>,
+}
+
+/// Whether something can be done with a credential now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Usable {
+    Now,
+    /// It works, but has reached a limit of its use.
+    UsedUp,
+    Refused,
+    Unknown,
+}
+
+impl Checked {
+    fn of(check: &CredentialCheck) -> Self {
+        Self {
+            state: match check.standing {
+                CredentialStanding::Works if check.used_up => Usable::UsedUp,
+                CredentialStanding::Works => Usable::Now,
+                CredentialStanding::Refused => Usable::Refused,
+                CredentialStanding::Unknown => Usable::Unknown,
+            },
+            usable_at: check.usable_at,
+            reason: check.reason.clone(),
+        }
+    }
+
+    const fn unknown(reason: String) -> Self {
+        Self {
+            state: Usable::Unknown,
+            usable_at: None,
+            reason: Some(reason),
+        }
+    }
+
+    fn words(&self) -> String {
+        let reason = self.reason.as_deref().unwrap_or("no reason was told");
+        match (self.state, self.usable_at) {
+            (Usable::Now, _) => "can be used now".to_owned(),
+            (Usable::UsedUp, Some(at)) => format!("used up until {}", minute(at)),
+            (Usable::UsedUp, None) => {
+                "used up, and its service does not tell until when".to_owned()
+            }
+            (Usable::Refused, _) => format!("does not work: {reason}"),
+            (Usable::Unknown, _) => format!("not known whether it can be used now: {reason}"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -430,10 +517,12 @@ pub struct ListedMachine {
 }
 
 /// Every credential that was made for machines, and who has it, with the problems that left something
-/// out. `with_losses` also looks what stops working without it.
+/// out. `with_losses` also looks what stops working without it, and `with_check` asks the services
+/// whether each can be used now.
 pub async fn list(
     providers: &Providers<'_>,
     with_losses: bool,
+    with_check: bool,
 ) -> Result<(Vec<Listed>, Vec<String>), String> {
     let (kinds, mut problems) = ask_kinds(providers).await;
     let unanswered = if problems.is_empty() {
@@ -457,10 +546,11 @@ pub async fn list(
     for entry in entries {
         let saved = Slot::of(&entry.kind).map(Slot::saved).transpose();
         let (saved, damaged) = match saved {
-            Ok(saved) => (saved.flatten().map(|secret| secret.fingerprint()), None),
+            Ok(saved) => (saved.flatten(), None),
             Err(problem) => (None, Some(problem)),
         };
-        let state = match State::of(&entry, saved.as_deref()) {
+        let in_use = saved.as_ref().map(Secret::fingerprint);
+        let state = match State::of(&entry, in_use.as_deref()) {
             State::Replaced if damaged.is_some() => State::Unsure,
             state => state,
         };
@@ -482,8 +572,17 @@ pub async fn list(
         if let Some(problem) = problem.as_ref().filter(|_| !loses.is_empty()) {
             loses.push(format!("maybe more, which is not known: {problem}"));
         }
+        let check = match kind.filter(|_| with_check && !entry.has_ended()) {
+            Some(kind) => Some(match secret_of(&entry, saved.as_ref(), &holders) {
+                Some(secret) => (kind.check(&secret).await)
+                    .map_or_else(Checked::unknown, |check| Checked::of(&check)),
+                None => Checked::unknown("nothing here has it any more".to_owned()),
+            }),
+            None => None,
+        };
         listed.push(Listed {
             state,
+            check,
             machines,
             loses,
             problem,
@@ -520,9 +619,18 @@ fn listed_machine(holder: &Holder<'_, '_>, entry: &Entry, has: Has) -> ListedMac
 
 /// The day in UTC.
 fn day(time: u64) -> String {
+    formatted(time, "%Y-%m-%d")
+}
+
+/// The same with the time of the day.
+fn minute(time: u64) -> String {
+    formatted(time, "%Y-%m-%d %H:%M UTC")
+}
+
+fn formatted(time: u64, format: &str) -> String {
     let time = i64::try_from(time).ok();
     let time = time.and_then(|time| chrono::DateTime::from_timestamp(time, 0));
-    time.map_or_else(String::new, |time| time.format("%Y-%m-%d").to_string())
+    time.map_or_else(String::new, |time| time.format(format).to_string())
 }
 
 impl Listed {
@@ -552,8 +660,8 @@ impl Listed {
     }
 }
 
-async fn show(providers: &Providers<'_>, json: bool) -> Result<(), String> {
-    let (listed, problems) = list(providers, false).await?;
+async fn show(providers: &Providers<'_>, json: bool, check: bool) -> Result<(), String> {
+    let (listed, problems) = list(providers, false, check).await?;
     for problem in &problems {
         eprintln!("{}", printable_lines(problem));
     }
@@ -570,12 +678,16 @@ async fn show(providers: &Providers<'_>, json: bool) -> Result<(), String> {
         );
     }
     for one in listed {
+        let mut state = one.state.words().to_owned();
+        if let Some(check) = &one.check {
+            state = format!("{state}, {}", check.words());
+        }
         let parts = [
             &*one.kind,
             &one.fingerprint,
             &one.title,
             &one.dates(),
-            one.state.words(),
+            &state,
             &one.on(),
         ];
         println!("{}", parts.map(printable).join("\t"));
@@ -790,6 +902,14 @@ async fn take_up(
     };
     let fingerprint = new.fingerprint();
     let check = kind.check(&new).await?;
+    if check.used_up {
+        // It could not be tried on machines, and agents would only stop.
+        return Err(format!(
+            "the new one is {}. The old one is still in use. The same command goes on with the new \
+             one",
+            Checked::of(&check).words()
+        ));
+    }
     let reason = check
         .reason
         .unwrap_or_else(|| "no reason was told".to_owned());
@@ -1003,6 +1123,15 @@ async fn ended_before(
     }
 }
 
+/// Ask in the terminal, which has to be there.
+fn says_yes(question: &str) -> Result<bool, String> {
+    eprint!("{} [y/N] ", printable_lines(question));
+    let mut line = String::new();
+    let read = std::io::stdin().read_line(&mut line);
+    read.map_err(|error| error.to_string())?;
+    Ok(matches!(&*line.trim().to_lowercase(), "y" | "yes"))
+}
+
 /// Have the user end one on its page, and look whether they did.
 async fn by_hand(
     kind: &Kind<'_>,
@@ -1034,12 +1163,7 @@ async fn by_hand(
         if !std::io::stdin().is_terminal() {
             return Err(format!("{page}\nThen run `{command}`"));
         }
-        eprint!("{}\nDid you end it there? [y/N] ", printable_lines(&page));
-        let mut line = String::new();
-        std::io::stdin()
-            .read_line(&mut line)
-            .map_err(|error| error.to_string())?;
-        if !matches!(&*line.trim().to_lowercase(), "y" | "yes") {
+        if !says_yes(&format!("{page}\nDid you end it there?"))? {
             return Err(format!(
                 "{name} is still valid. Once you ended it, run `{command}`"
             ));
@@ -1308,12 +1432,187 @@ async fn clean(
     (left, cleaned)
 }
 
-/// Make a credential for new machines, or save one that is piped in.
-pub async fn save(providers: &Providers<'_>, slot: Slot) -> Result<(), String> {
-    save_made(providers, slot, &|kind| Box::pin(obtain(kind))).await
+/// The others of a kind, one of which a machine may have instead of the `current` one.
+fn older<'e>(entries: &'e [Entry], current: &Secret) -> Vec<&'e Entry> {
+    let current = current.fingerprint();
+    (entries.iter())
+        .filter(|entry| !entry.pending && entry.fingerprint != current)
+        .collect()
 }
 
-async fn save_made(providers: &Providers<'_>, slot: Slot, make: Make<'_>) -> Result<(), String> {
+/// The command that gives machines the one in use. `yes` is for one that cannot be used now.
+fn give_command(kind: &Kind<'_>, yes: bool) -> String {
+    let yes = if yes { " --yes" } else { "" };
+    format!("bcode machine credentials give {}{yes}", kind.told.kind)
+}
+
+/// Give the one that is in use to every machine that has an older one.
+async fn give(providers: &Providers<'_>, name: &str, yes: bool) -> Result<(), String> {
+    let kind = kind(providers, name).await?;
+    let _alone = ledger::alone()?;
+    let (entries, saved) = kind.known()?;
+    let new = saved.ok_or_else(|| {
+        format!(
+            "there is no {} to give; `{}` makes one",
+            kind.told.title,
+            kind.slot.command()
+        )
+    })?;
+    let old = older(&entries, &new);
+    let holders = survey(providers).await;
+    if holding(&holders, &old, |_| true).is_empty() {
+        say(&format!(
+            "No machine has an older one than {}.",
+            new.fingerprint()
+        ));
+        return Ok(());
+    }
+    let check = kind.check(&new).await;
+    let check = check.map_or_else(Checked::unknown, |check| Checked::of(&check));
+    let told = format!(
+        "{} {}: {}.",
+        kind.told.title,
+        new.fingerprint(),
+        check.words()
+    );
+    if check.state == Usable::Refused {
+        return Err(format!(
+            "{told} No machine got it. `{}` makes another one",
+            kind.slot.command()
+        ));
+    }
+    say(&told);
+    if check.state != Usable::Now && !yes {
+        if !std::io::stdin().is_terminal() {
+            return Err(format!(
+                "No machine got it. `{}` gives it to them all the same",
+                give_command(&kind, true)
+            ));
+        }
+        if !says_yes("Give it to the machines all the same?")? {
+            return Err("no machine got it".to_owned());
+        }
+    }
+    hand_out(&kind, &old, &new, &holders).await
+}
+
+/// Say which machines have an older one than the `new` one that was just saved, and give it to them
+/// if the user wants that.
+async fn offer(
+    providers: &Providers<'_>,
+    kind: &Kind<'_>,
+    new: &Secret,
+    usable: Usable,
+    yes: bool,
+) -> Result<(), String> {
+    let (entries, _) = kind.known()?;
+    let old = older(&entries, new);
+    let holders = survey(providers).await;
+    let machines = holding(&holders, &old, |_| true);
+    if machines.is_empty() {
+        return Ok(());
+    }
+    say(&format!(
+        "These machines have an older one: {}.",
+        machines.join(", ")
+    ));
+    let is_usable = usable == Usable::Now;
+    let wanted = if yes {
+        // Nobody who said so before could know that it is of no use now.
+        is_usable
+    } else {
+        std::io::stdin().is_terminal() && says_yes("Give them the new one now?")?
+    };
+    if wanted {
+        return hand_out(kind, &old, new, &holders).await;
+    }
+    say(&format!(
+        "They have not got the new one. `{}` gives it to them.",
+        give_command(kind, !is_usable)
+    ));
+    Ok(())
+}
+
+/// Give the `new` one to the machines that have an `old` one, and say of each whether it has it.
+///
+/// # Errors
+/// When a machine did not get it that will not get it by itself either.
+async fn hand_out(
+    kind: &Kind<'_>,
+    old: &[&Entry],
+    new: &Secret,
+    holders: &[Holder<'_, '_>],
+) -> Result<(), String> {
+    let olds: BTreeSet<_> = old.iter().map(|entry| entry.fingerprint.clone()).collect();
+    let olds = &olds;
+    let mut gifts: Vec<BoxFuture<'_, bool>> = Vec::new();
+    let mut reached = false;
+    for holder in holders {
+        if old.iter().all(|entry| holder.has(entry) == Has::No) {
+            continue;
+        }
+        reached |= holder.standing == Standing::Reached;
+        gifts.push(Box::pin(async move {
+            let (got, told) = hand_to(kind, olds, new, holder).await;
+            say(&format!("{}: {told}", holder.name));
+            got
+        }));
+    }
+    let given = at_once(AT_ONCE, gifts).await;
+    if reached {
+        say("Agents that run there use it from their next message on.");
+    }
+    let missing = given.iter().filter(|got| !**got).count();
+    if missing == 0 {
+        return Ok(());
+    }
+    Err(format!(
+        "{missing} of {} machines did not get it. `{}` tries them again",
+        given.len(),
+        give_command(kind, false)
+    ))
+}
+
+/// Give it to one machine. Returns whether that has it or will get it by itself, and what to say.
+async fn hand_to(
+    kind: &Kind<'_>,
+    olds: &BTreeSet<String>,
+    new: &Secret,
+    holder: &Holder<'_, '_>,
+) -> (bool, String) {
+    match (&holder.standing, &holder.one) {
+        (Standing::Stopped, _) => (true, "stopped, gets it when it starts".to_owned()),
+        (Standing::Asleep, _) => (true, "asleep, gets it when it is opened".to_owned()),
+        (Standing::Unreachable(why), _) => (false, format!("could not be reached: {why}")),
+        (Standing::Reached, None) => (false, "could not be reached".to_owned()),
+        (
+            Standing::Reached,
+            Some(One {
+                provider, machine, ..
+            }),
+        ) => {
+            let given = swap(provider, machine, kind.slot, olds, Some(new)).await;
+            provider.leave(&machine.id);
+            match given {
+                Ok(_) => (true, "has it".to_owned()),
+                Err(why) => (false, format!("did not get it: {why}")),
+            }
+        }
+    }
+}
+
+/// Make a credential for machines, or save one that is piped in, and offer it to those that have an
+/// older one. `yes` gives it to them without a question.
+pub async fn save(providers: &Providers<'_>, slot: Slot, yes: bool) -> Result<(), String> {
+    save_made(providers, slot, yes, &|kind| Box::pin(obtain(kind))).await
+}
+
+async fn save_made(
+    providers: &Providers<'_>,
+    slot: Slot,
+    yes: bool,
+    make: Make<'_>,
+) -> Result<(), String> {
     let kind = kind(providers, slot.kind()).await?;
     let _alone = ledger::alone()?;
     // One that is damaged is replaced by this.
@@ -1344,6 +1643,7 @@ async fn save_made(providers: &Providers<'_>, slot: Slot, make: Make<'_>) -> Res
         }
     };
     let check = kind.check(&secret).await.map_err(unsaved)?;
+    let checked = Checked::of(&check);
     let reason = check
         .reason
         .unwrap_or_else(|| "no reason was told".to_owned());
@@ -1385,11 +1685,17 @@ async fn save_made(providers: &Providers<'_>, slot: Slot, make: Make<'_>) -> Res
     })?;
     ledger::drop_kept(&fingerprint)?;
     let account = secret.account.as_deref();
-    let account = account.map_or_else(String::new, |account| format!(" as {account}"));
+    let account = account.map_or_else(
+        || ". Its service does not tell whose it is".to_owned(),
+        |account| format!(" as {account}"),
+    );
     say(&format!(
         "New machines sign in with {} {fingerprint}{account}.",
         kind.told.title
     ));
+    if checked.state != Usable::Unknown {
+        say(&format!("Now: {}.", checked.words()));
+    }
     if let Some(ends) = check.ends_at {
         say(&format!(
             "It ends on {}, also on machines that have it.",
@@ -1399,11 +1705,10 @@ async fn save_made(providers: &Providers<'_>, slot: Slot, make: Make<'_>) -> Res
     if let Some(before) = before {
         let before = before.fingerprint();
         say(&format!(
-            "The earlier one is still valid, and machines may have it until your settings are sent \
-             to them. `bcode machine credentials revoke {before}` ends it."
+            "The earlier one is still valid. `bcode machine credentials revoke {before}` ends it."
         ));
     }
-    Ok(())
+    offer(providers, &kind, &secret, checked.state, yes).await
 }
 
 /// Delete the saved copy. This asks no service and no machine.
