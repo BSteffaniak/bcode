@@ -8,7 +8,7 @@ use bcode_plugin_models::tui_visual::TuiVisualAnchor;
 use bmux_tui::image::ImagePlacement;
 use bmux_tui::prelude::Line;
 
-use super::action::{VisualAction, VisualActionRegion};
+use super::action::{MAX_VISUAL_ACTIONS, VisualAction, VisualActionRegion};
 
 /// Most rows one plugin visual may retain.
 pub const MAX_VISUAL_ROWS: usize = 8192;
@@ -177,34 +177,205 @@ impl PortableVisualOutput {
             && super::action::supported(&self.actions, width, self.rows.len())
     }
 
-    /// Attach bounded copy intents from the exact retained source-cell geometry.
-    /// Raster text is never used as copy authority. Unmapped decoration is inert.
+    /// Attach copy intents from the exact retained source-cell geometry: each copies the source
+    /// its rows show. Raster text is never used as copy authority. Rows without mapped cells are
+    /// inert.
     ///
-    /// Adding stops at 1024 actions in all. That is more than [`Self::supported`] accepts
-    /// ([`MAX_VISUAL_ACTIONS`](super::action::MAX_VISUAL_ACTIONS)).
+    /// An action covers one row. A visual with more rows than [`MAX_VISUAL_ACTIONS`] leaves room
+    /// for has actions of several rows, so that it stays supported and all of it can be copied.
     #[must_use]
     pub fn with_source_copy_actions(mut self) -> Self {
-        for (row, source) in &self.rows.selection {
-            let Ok(y) = u16::try_from(*row) else { continue };
-            if !source.is_valid() {
+        let rows = self
+            .rows
+            .selection
+            .iter()
+            .filter_map(|(row, source)| CopiedRow::new(*row, source))
+            .collect::<Vec<_>>();
+        let room = MAX_VISUAL_ACTIONS.saturating_sub(self.actions.len());
+        if room == 0 {
+            return self;
+        }
+        for group in rows.chunks(rows.len().div_ceil(room).max(1)) {
+            let [first, .., last] = group else {
+                self.actions.extend(
+                    group
+                        .first()
+                        .map(|row| row.action(row, row.text.to_owned())),
+                );
                 continue;
-            }
-            for (index, cell) in source.cells.iter().enumerate() {
-                if self.actions.len() >= 1024 {
-                    return self;
+            };
+            let mut text = first.text.to_owned();
+            for pair in group.windows(2) {
+                let [above, below] = pair else { continue };
+                // A wrapped line goes on without a break; rows between the two are blank lines.
+                if !above.continues_in(below) {
+                    text.extend(std::iter::repeat_n('\n', usize::from(below.y - above.y)));
                 }
-                let start = cell.bytes.start - source.byte_start;
-                let end = cell.bytes.end - source.byte_start;
-                let Some(text) = source.text.get(start..end).filter(|text| !text.is_empty()) else {
-                    continue;
-                };
-                self.actions.push(VisualActionRegion {
-                    id: format!("copy:{row}:{index}"),
-                    area: bmux_tui::geometry::Rect::new(cell.column, y, cell.width, 1),
-                    action: VisualAction::Copy(text.to_owned()),
-                });
+                text.push_str(below.text);
             }
+            let left = group.iter().map(|row| row.left).min();
+            let right = group.iter().map(|row| row.right).max();
+            let bounds = CopiedRow {
+                left: left.unwrap_or(first.left),
+                right: right.unwrap_or(first.right),
+                ..*first
+            };
+            self.actions.push(bounds.action(last, text));
         }
         self
+    }
+}
+
+/// The mapped cells of one row and the source they show.
+#[derive(Clone, Copy)]
+struct CopiedRow<'a> {
+    y: u16,
+    left: u16,
+    right: u16,
+    identity: &'a str,
+    start: usize,
+    end: usize,
+    text: &'a str,
+}
+
+impl<'a> CopiedRow<'a> {
+    fn new(row: usize, source: &'a PluginTuiSelectionRow) -> Option<Self> {
+        if !source.is_valid() {
+            return None;
+        }
+        let cells = || source.cells.iter().filter(|cell| !cell.bytes.is_empty());
+        let start = cells().map(|cell| cell.bytes.start).min()?;
+        let end = cells().map(|cell| cell.bytes.end).max()?;
+        Some(Self {
+            y: u16::try_from(row).ok()?,
+            left: cells().map(|cell| cell.column).min()?,
+            right: cells().map(|cell| cell.column + cell.width).max()?,
+            identity: &source.identity,
+            start,
+            end,
+            text: source
+                .text
+                .get(start - source.byte_start..end - source.byte_start)?,
+        })
+    }
+
+    fn continues_in(&self, below: &Self) -> bool {
+        (self.identity, self.end) == (below.identity, below.start)
+    }
+
+    /// The action that copies `text` from this row to `last`.
+    fn action(&self, last: &Self, text: String) -> VisualActionRegion {
+        VisualActionRegion {
+            id: format!("copy:{}", self.y),
+            area: bmux_tui::geometry::Rect::new(
+                self.left,
+                self.y,
+                self.right - self.left,
+                last.y - self.y + 1,
+            ),
+            action: VisualAction::Copy(text),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bcode_plugin_models::tui_selection::PluginTuiSelectionCell;
+
+    /// `rows` rows that show `text` after a two-cell prefix.
+    fn copied(rows: usize, text: &str) -> PortableVisualOutput {
+        let selection = (0..rows)
+            .map(|row| {
+                let byte_start = row * text.len();
+                let cells = text
+                    .char_indices()
+                    .enumerate()
+                    .map(|(column, (byte, character))| PluginTuiSelectionCell {
+                        column: u16::try_from(column + 2).unwrap(),
+                        width: 1,
+                        bytes: byte_start + byte..byte_start + byte + character.len_utf8(),
+                    })
+                    .collect();
+                (
+                    row,
+                    PluginTuiSelectionRow {
+                        identity: "output".into(),
+                        byte_start,
+                        text: text.into(),
+                        cells,
+                        revision: 1,
+                    },
+                )
+            })
+            .collect();
+        PortableVisualOutput {
+            rows: VisualRows {
+                rows: vec![Line::from(format!("> {text}")); rows],
+                anchors: Vec::new(),
+                selection,
+            },
+            ..PortableVisualOutput::default()
+        }
+        .with_source_copy_actions()
+    }
+
+    #[test]
+    fn a_row_is_one_action_that_copies_the_source_it_shows() {
+        let output = copied(2, "é = 1");
+        assert_eq!(output.actions.len(), 2);
+        for (row, action) in (0..).zip(&output.actions) {
+            assert_eq!(action.area, bmux_tui::geometry::Rect::new(2, row, 5, 1));
+            assert_eq!(action.action, VisualAction::Copy("é = 1".into()));
+        }
+    }
+
+    #[test]
+    fn large_output_stays_supported_and_all_of_it_can_be_copied() {
+        for rows in [MAX_VISUAL_ACTIONS, MAX_VISUAL_ACTIONS + 1, 2000] {
+            let output = copied(rows, "output");
+            assert!(output.supported(80), "{rows}");
+            let mut next = 0;
+            for action in &output.actions {
+                assert_eq!(action.area.y, next, "{rows}");
+                next = action.area.bottom();
+                // The rows of this source continue one another.
+                assert_eq!(
+                    action.action,
+                    VisualAction::Copy("output".repeat(usize::from(action.area.height)))
+                );
+            }
+            assert_eq!(usize::from(next), rows);
+        }
+    }
+
+    #[test]
+    fn grouped_rows_keep_line_breaks_and_blank_lines() {
+        let row = |y, start, end, text| CopiedRow {
+            y,
+            left: 0,
+            right: 1,
+            identity: "output",
+            start,
+            end,
+            text,
+        };
+        assert!(row(0, 0, 1, "a").continues_in(&row(1, 1, 2, "b")));
+        assert!(!row(0, 0, 1, "a").continues_in(&row(1, 2, 3, "b")));
+        let mut output = copied(MAX_VISUAL_ACTIONS * 3, "x");
+        // Lines of one character and a newline each; the second one is blank.
+        output.actions.clear();
+        output.rows.selection.remove(&1);
+        for (row, source) in &mut output.rows.selection {
+            source.byte_start = row * 2;
+            source.cells[0].bytes = row * 2..row * 2 + 1;
+        }
+        let output = output.with_source_copy_actions();
+        assert!(output.supported(80));
+        assert_eq!(
+            output.actions[0].action,
+            VisualAction::Copy("x\n\nx\nx".into())
+        );
+        assert_eq!(output.actions[0].area.height, 4);
     }
 }

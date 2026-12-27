@@ -1689,3 +1689,27 @@ fn an_omitted_policy_is_accepted_only_for_the_installed_revision() {
         "a policy in effect cannot silently disappear"
     );
 }
+
+#[test]
+fn large_shell_output_keeps_its_rich_view_and_copy() {
+    let mut artifact = shell_artifact();
+    let output = (0..400).fold(String::new(), |text, line| {
+        text + &format!("a line of output {line}\n")
+    });
+    let preview = &mut artifact["artifact"]["refs"][0]["metadata"]["semantic_preview"];
+    preview["bytes"] = serde_json::json!(output.len());
+    preview["text"] = serde_json::json!(output);
+    let mut events = vec![user(1, "run")];
+    events.extend(tool(2, "shell-call", "bcode.shell", artifact));
+    let mut log = Log::new(events);
+    let policy = visual_policy("shell-large", "bcode.shell");
+    let mut surface = mounted(80, 30, &mut log, Some(&policy));
+    let frame = present(&mut surface);
+    let (x, y) = frame.find("a line of output 399").expect("the last row");
+    let area = frame.item_hit_at(x, y).expect("a copy action");
+    click(&mut surface, area);
+    let sent = intents(&mut surface);
+    assert_eq!(sent[0]["type"], "clipboard");
+    let copied = sent[0]["text"].as_str().unwrap();
+    assert!(copied.ends_with("a line of output 399"), "{copied:?}");
+}
