@@ -5,7 +5,7 @@ use crate::edit::ConfigDocument;
 use crate::preferences::StartupSource;
 use crate::{
     BcodeConfig, ConfigEnvironment, ConfigEnvironmentSnapshot, ConfigError, ModelSelectionSource,
-    RuntimeAuthProfile,
+    ProcessConfigEnvironment, RuntimeAuthProfile,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -83,7 +83,14 @@ impl SelectionOrigin {
             |what: &str| format!("It is not in effect: {what} wins and selects {in_effect}.");
         match self {
             Self::Remembered => "New sessions use it.".to_owned(),
-            Self::Configuration => instead("your configuration"),
+            Self::Configuration => {
+                let (table, path) = deciding_table();
+                format!(
+                    "{} Change `[{table}]` in {}.",
+                    instead("your configuration"),
+                    path.display()
+                )
+            }
             Self::Environment {
                 variable: Some(variable),
             } => instead(&format!("the environment variable {variable}")),
@@ -94,10 +101,10 @@ impl SelectionOrigin {
                 "It is not in effect. {}",
                 super::unusable(path, "it is damaged or from another version of Bcode")
             ),
-            Self::Preference | Self::Nothing => {
-                "It is not in effect: your startup preference decides. Change it with /model-defaults."
-                    .to_owned()
-            }
+            Self::Preference | Self::Nothing => format!(
+                "It is not in effect: your startup preference in {} decides. Change it there, or with /model-defaults in a conversation.",
+                crate::preferences::path_with_environment(&ProcessConfigEnvironment).display()
+            ),
         }
     }
 
@@ -124,6 +131,54 @@ impl SelectionOrigin {
         };
         format!("Selected: {} ({place}).", selected(config))
     }
+}
+
+/// The table and the file of this process's configuration that select the model.
+fn deciding_table() -> (String, PathBuf) {
+    let fallback = || ("model".to_owned(), crate::writable_config_path());
+    let Ok((config, launch)) = crate::recovery::load_current_config_with_recovery_context() else {
+        return fallback();
+    };
+    let mut tables = vec![vec!["execution", "default_selection"]];
+    if let Some(context) = &config.active_context {
+        tables.push(vec!["contexts", "entries", context, "model"]);
+    }
+    tables.push(vec!["model"]);
+    let selects = |table: &toml::Value| {
+        [
+            "profile",
+            "provider_plugin_id",
+            "model_id",
+            "auth_profile",
+            "auth_pool",
+            "external_auth_binding",
+            "settings",
+            "route",
+        ]
+        .iter()
+        .any(|key| table.get(key).is_some())
+    };
+    // The last file wins.
+    let files = launch
+        .config_files
+        .into_iter()
+        .rev()
+        .filter_map(|path| {
+            let text = std::fs::read_to_string(&path).ok()?;
+            Some((toml::from_str::<toml::Value>(&text).ok()?, path))
+        })
+        .collect::<Vec<_>>();
+    tables
+        .iter()
+        .find_map(|keys| {
+            files.iter().find_map(|(root, path)| {
+                keys.iter()
+                    .try_fold(root, |value, key| value.get(key))
+                    .is_some_and(selects)
+                    .then(|| (keys.join("."), path.clone()))
+            })
+        })
+        .unwrap_or_else(fallback)
 }
 
 /// Tell where the selection in effect comes from, for the setup screen and `bcode auth status`.

@@ -186,7 +186,8 @@ fn save_model(choice: &Choice) -> Result<(), TuiError> {
     bcode_config::startup::save(&selection).map_err(|error| failed(error.to_string()))?;
     let forgotten = forget_tool.map_or(Ok(()), |edit| edit.apply().map(drop));
     if forgotten.is_err() {
-        remember_tool = None;
+        // The edit can fail after it replaced the file.
+        remember_tool = remember_tool.filter(bcode_config::edit::ConfigEdit::is_current);
     }
     let used = forgotten
         .map_err(TuiError::from)
@@ -811,11 +812,30 @@ mod tests {
             let error = save_model(&choice("second", Some("home"))).unwrap_err();
             let error = error.to_string();
             assert!(error.contains("your configuration wins"), "{error}");
+            let place = format!("Change `[model]` in {}", config_path().display());
+            assert!(error.contains(&place), "{error}");
             let config = bcode_config::load_config().unwrap();
             assert_eq!(config.execution.default_selection, Some(tool));
             assert_eq!(std::fs::read_to_string(config_path()).unwrap(), text);
             assert_eq!(bcode_config::startup::load().unwrap(), Some(previous));
         });
+    }
+
+    #[test]
+    fn profiles_of_which_none_is_selected_leave_the_choice_of_another_model() {
+        isolated(
+            "profiles_of_which_none_is_selected_leave_the_choice_of_another_model",
+            || {
+                let profile = "[model.profiles.work]\nprovider_plugin_id = 'example.other'\nmodel_id = 'declared'\n";
+                std::fs::write(config_path(), profile).unwrap();
+                save_model(&choice("second", None)).unwrap();
+                let selection = bcode_config::load_config()
+                    .unwrap()
+                    .resolved_model_selection();
+                assert_eq!(selection.model_id.as_deref(), Some("second"));
+                assert_eq!(selection.provider_plugin_id.as_deref(), Some(PROVIDER));
+            },
+        );
     }
 
     #[test]
@@ -829,6 +849,7 @@ mod tests {
             .unwrap();
             let error = save_model(&choice("second", None)).unwrap_err().to_string();
             assert!(error.contains("/model-defaults"), "{error}");
+            assert!(error.contains("selection/preferences.json"), "{error}");
             assert!(!error.contains("your configuration"), "{error}");
             assert_eq!(bcode_config::startup::load().unwrap(), None);
         });
