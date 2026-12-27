@@ -523,7 +523,9 @@ pub enum ToolExchangeResponsePolicy {
     Optional,
 }
 
-/// Correlated renderer-neutral request for external input while an invocation remains active.
+/// Correlated renderer-neutral request for external input on behalf of an invocation.
+///
+/// It can stay pending after the invocation ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolExchangeRequest {
     /// Invocation that owns the exchange.
