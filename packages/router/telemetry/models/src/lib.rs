@@ -49,7 +49,7 @@ pub struct UsageEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_used: Option<bool>,
     /// Router's cost estimate in US dollars for the attempted model, not the
-    /// billed cost.
+    /// billed cost. An unknown price counts as zero.
     pub estimated_cost: f64,
     /// Time taken by the provider call. For streaming requests, this does not
     /// include consuming the stream.
@@ -57,8 +57,9 @@ pub struct UsageEvent {
     /// HTTP status of the provider response; `None` if the provider call
     /// returned an error instead.
     pub status_code: Option<u16>,
-    /// Error from a failed provider call. It is `None` when a response was
-    /// received, even one with an unsuccessful status.
+    /// Error from a failed provider call, which for non-streaming requests
+    /// includes an unreadable answer. An unsuccessful status alone leaves it
+    /// `None`.
     pub provider_error: Option<String>,
     /// Provider-reported input tokens. The server leaves this `None` for
     /// streaming attempts and failed provider calls.
@@ -80,7 +81,8 @@ pub struct UsageEvent {
     /// figure came from, ignoring any larger size tracked for the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_source: Option<String>,
-    /// Whether the provider returned a successful HTTP status.
+    /// Whether the provider call returned a response with a successful HTTP
+    /// status, not an error.
     pub success: bool,
 }
 
