@@ -138,7 +138,9 @@ reinterpreted as supported older state.
   exact retry instead.
 * A message that returns stands in front of what was typed meanwhile. Only then can a draft exceed
   64 KiB. Nothing more can be inserted until it is shorter, and until then it is not kept for a
-  reconnect, which a message says.
+  reconnect or a switch to another session, which a message says. What was kept last comes back
+  then: the message as an unresolved submission, whose retry returns it again, and the next draft
+  without later edits.
 * A key that is held down never submits a message or answers a dialog, whatever the keymap binds.
   Nor does a key confirm a denial before that step was shown.
 * The browser's copy and cut commands take what was selected in the last frame: in the editor that

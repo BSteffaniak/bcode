@@ -35,6 +35,7 @@ try {
     // As the native defaults: a command that only a terminal has, and one that works here too.
     { scope: 'chat', chord: stroke('v'), binding: { type: 'host', action: 'clipboard.pasteImage' } },
     { scope: 'chat', chord: stroke('a'), binding: { type: 'editor', command: { Move: 'LineStart' } } },
+    { scope: 'chat', chord: [{ ...stroke('Enter')[0], ctrl: false }], binding: { type: 'host', action: 'tui.input.submitSteering' } },
     { scope: 'chat', chord: [{ ...stroke('ArrowRight')[0], ctrl: false, shift: true }], binding: { type: 'selection', motion: 'Right' } },
   ] };
   const envelope = (revision, version) => ({ schema_version: 1, epoch, revision, policy, snapshot: {
@@ -53,6 +54,8 @@ try {
   }
   assert(version, `no snapshot accepted: ${refused}`);
 
+  // Set while the backend answers the preparation of a message, which it refuses for good.
+  let refuse;
   let revision = 0, batches = 0, sequence = 0, streaming = false, snapshots = 0, waiting = 0;
   async function fetch(url, { body }) {
     const reply = value => new Response(JSON.stringify(value));
@@ -67,6 +70,10 @@ try {
         cursor: { epoch, offset: sequence } });
     }
     if (url.pathname.endsWith('/history-page')) return reply({ schema_version: 1, page: { session_id: session, events: [], has_more: false } });
+    if (url.pathname.endsWith('/prepare-submission')) {
+      await new Promise(resolve => { refuse = resolve; });
+      return reply({ schema_version: 1, error: 'native_backend_unavailable' });
+    }
     assert(body === undefined, `unexpected request ${url.pathname}`);
     snapshots++;
     if (snapshots > 1) { waiting++; await sleep(1500); waiting--; }
@@ -80,10 +87,13 @@ try {
     left.push(event.key);
     if (!['v', 'c', 'x'].includes(event.key)) event.preventDefault();
   });
-  host = await mountBrowserSession({
+  let state = {};
+  const mount = () => mountBrowserSession({
     wasm, mountInteractiveSurface, container: document.getElementById('host'), canvas: document.getElementById('canvas'),
     sessionId: session, token: 'fixture', fetch, pollMs: 250, recoveryState, onError: message => errors.push(message),
+    onState: value => { state = value; },
   });
+  host = await mount();
   const draft = () => JSON.parse(recoveryState.value).editor.text;
   async function drafted(expected, message) {
     for (let wait = 0; draft() !== expected && wait < 100; wait++) await sleep(20);
@@ -156,7 +166,60 @@ try {
   const refreshed = snapshots;
   for (let wait = 0; snapshots < refreshed + 2 && wait < 500; wait++) await sleep(10);
   assert(snapshots >= refreshed + 2, 'the session stopped refreshing');
-  result.textContent = 'PASS typing, paste, copy and cut during slow refreshes and a stream; only bound keys captured';
+
+  // A message that returns to the composer survives that the session is left and opened again.
+  await host.dispose();
+  const until = async (predicate, label) => {
+    for (let wait = 0; !predicate(); wait++) { assert(wait < 500, `timeout: ${label}; ${JSON.stringify(errors)}`); await sleep(10); }
+  };
+  const reopen = async () => { await host.settle(5000); await host.dispose(); host = await mount(); host.focus(); };
+  const message = '/native steer turn go on';
+  const send = async (text, next) => {
+    await host.dispose();
+    recoveryState.value = undefined;
+    errors.length = 0;
+    host = await mount();
+    host.focus();
+    await insert(text);
+    refuse = undefined;
+    await press([{ key: 'Enter' }]);
+    await until(() => refuse, 'preparation');
+    await insert(next);
+    await drafted(next, 'the next draft');
+    refuse();
+    await until(() => errors.some(error => error.includes('no native backend')), 'refusal');
+  };
+  async function insert(text) {
+    clipboard.value = text;
+    clipboard.focus();
+    clipboard.select();
+    await press(copy);
+    host.focus();
+    await press(paste);
+  }
+  await send(message, 'next');
+  await type('!');
+  await drafted(`${message}\n\nnext!`, 'after the message returned');
+  await reopen();
+  assert(!state.unresolvedSubmission, 'a returned message is still unresolved');
+  await type('?');
+  await drafted(`${message}\n\nnext!?`, 'after the session was left');
+
+  // Together too long to keep: what was kept last has both parts, and a retry joins them again.
+  const long = `${message}${'x'.repeat(30000)}`, next = 'y'.repeat(40000);
+  await send(long, next);
+  await until(() => errors.some(error => error.includes('cannot be kept')), 'notice');
+  await reopen();
+  assert(state.unresolvedSubmission && draft() === next, 'the long draft is not what was kept last');
+  errors.length = 0;
+  refuse = undefined;
+  const retried = host.retrySubmission();
+  await until(() => refuse, 'retry');
+  refuse();
+  await retried;
+  await until(() => errors.some(error => error.includes('cannot be kept')), 'long draft after the retry');
+  assert(!state.unresolvedSubmission, 'the message is still unresolved after the retry');
+  result.textContent = 'PASS typing, paste, copy and cut during slow refreshes and a stream; only bound keys captured; returned drafts survive a switch';
 } catch (error) {
   result.textContent = `FAIL ${error?.message ?? String(error)}`;
 } finally { await host?.dispose(); }

@@ -2246,6 +2246,25 @@ fn a_returned_draft_is_told_from_the_next_one() {
 }
 
 #[test]
+fn a_returned_draft_too_long_to_keep_comes_back_whole_after_a_switch() {
+    let (sent, next) = ("x".repeat(40_000), "y".repeat(40_000));
+    let mut surface = preparing(&sent);
+    surface.input(&typed(&next)).unwrap();
+    let kept = surface.export_recovery().unwrap();
+    let whole = format!("{sent}\n\n{next}");
+    assert!(surface.refuse_preparation("invalid_request").unwrap());
+    assert_eq!(surface.draft(), whole);
+    surface.export_recovery().expect_err("too long to keep");
+
+    // The session starts again from what was kept last: the message is unresolved once more.
+    let mut surface = SessionSurface::new(SESSION.into(), 80, 20).unwrap();
+    surface.restore_recovery(&kept).unwrap();
+    assert_eq!(surface.draft(), next);
+    assert!(surface.refuse_preparation("invalid_request").unwrap());
+    assert_eq!(surface.draft(), whole);
+}
+
+#[test]
 fn a_message_that_can_never_be_prepared_is_a_draft_again() {
     let draft = "/native steer turn-1 go on";
     let model = r#"{"schema_version":1,"outcome":{"type":"submission_prepared","managed":null}}"#;
