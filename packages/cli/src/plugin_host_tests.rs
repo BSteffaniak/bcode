@@ -233,6 +233,24 @@ async fn plugin_check_lists_an_installed_frontend_that_fits() {
     assert!(plugin_checks_result(&[], &checks).is_ok());
 }
 
+#[test]
+fn plugin_check_reads_the_other_roots_beside_one_that_cannot_be_listed() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let installed = bcode_plugin::diagnose_plugins_in_roots(&[file, hello_frontend_root()]);
+    // Nothing tells which plugin it is about.
+    assert!(
+        matches!(installed.failures.as_slice(), [(None, _)]),
+        "{:?}",
+        installed.failures
+    );
+    let [frontend] = installed.frontends.as_slice() else {
+        panic!("the frontend of the other root: {installed:?}")
+    };
+    assert_eq!(frontend.manifest.id, "example.hello");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn plugin_check_goes_on_after_a_frontend_that_does_not_load() {
     use bcode_plugin_sdk::definition::FrontendLeftOutReason;
