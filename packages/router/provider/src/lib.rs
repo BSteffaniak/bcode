@@ -862,10 +862,7 @@ fn openai_compatible_request_body(
     }
     // OpenAI calls its standard tier `default` and does not document `standard`.
     if object.get("service_tier").and_then(Value::as_str) == Some("standard")
-        && provider
-            .base_url
-            .as_deref()
-            .is_some_and(|url| url.contains("api.openai.com"))
+        && is_openai_api(provider)
     {
         object.insert("service_tier".to_string(), json!("default"));
     }
@@ -882,8 +879,24 @@ fn openai_compatible_request_body(
     for field_name in provider.effective_omit_request_fields() {
         object.remove(&field_name);
     }
+    // OpenAI's reasoning models reject the older name, and its other models take both.
+    if is_openai_api(provider)
+        && let Some(limit) = object.remove("max_tokens")
+    {
+        object
+            .entry("max_completion_tokens".to_string())
+            .or_insert(limit);
+    }
     apply_attribute_mappings(provider, model, &mut body);
     body
+}
+
+/// Returns whether the provider is `OpenAI` itself, not only compatible with it.
+fn is_openai_api(provider: &ProviderConfig) -> bool {
+    provider
+        .base_url
+        .as_deref()
+        .is_some_and(|url| url.contains("api.openai.com"))
 }
 
 fn provider_stream_options_supported(provider: &ProviderConfig) -> bool {
@@ -1876,6 +1889,38 @@ mod tests {
                 .insert("service_tier".to_string(), json!(tier));
             let body = openai_compatible_request_body(&provider, &model, &request);
             assert_eq!(body["service_tier"], expected, "{url} {tier}");
+        }
+    }
+
+    #[test]
+    fn openai_gets_the_output_limit_by_its_current_name() {
+        let model = conversation_tests::model();
+        let openai = json!({"base_url": "https://api.openai.com/v1"});
+        let other = json!({"base_url": "https://box.example/v1"});
+        let omits = json!({
+            "base_url": "https://api.openai.com/v1",
+            "controls": {"omit_request_fields": ["max_tokens"]},
+        });
+        for (provider, newer, sent) in [
+            (&openai, None, (None, Some(100))),
+            (&openai, Some(200), (None, Some(200))),
+            (&other, None, (Some(100), None)),
+            (&omits, None, (None, None)),
+        ] {
+            let config = serde_json::from_value(provider.clone()).expect("provider is valid");
+            let mut request = chat_request(false);
+            request.max_tokens = Some(100);
+            if let Some(limit) = newer {
+                request
+                    .extra
+                    .insert("max_completion_tokens".to_string(), json!(limit));
+            }
+            let body = openai_compatible_request_body(&config, &model, &request);
+            let limits = (
+                body["max_tokens"].as_u64(),
+                body["max_completion_tokens"].as_u64(),
+            );
+            assert_eq!(limits, sent, "{provider} {newer:?}");
         }
     }
 
