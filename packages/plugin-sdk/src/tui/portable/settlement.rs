@@ -321,7 +321,7 @@ pub enum LedgerError {
     UnknownResponse,
     /// No verified result or consumer commitment permits the requested transition.
     Unsettled,
-    /// Encoding failed before admission.
+    /// Request is invalid or cannot be encoded; rejected before admission.
     InvalidRequest,
 }
 

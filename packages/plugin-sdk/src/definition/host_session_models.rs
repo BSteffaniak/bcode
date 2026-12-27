@@ -132,7 +132,7 @@ pub enum SessionCode {
     RequestLimitExceeded,
     /// Producer response exceeded its declared retention bound; do not replay.
     ResponseLimitExceeded,
-    /// Producer explicitly rejected cancellation before effects.
+    /// Producer explicitly rejected the cancelled operation before effects.
     CancelledBeforeEffects,
     /// Producer failed; this code alone says nothing about effects.
     ProducerFailed,
