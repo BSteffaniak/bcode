@@ -813,6 +813,7 @@ fn auth_provider_contributions() -> [AuthProviderContribution; 5] {
     [
         chatgpt_app::contribution(),
         AuthProviderContribution {
+            purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
             external_sources: Vec::new(),
             schema_version: AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
             provider_id: "opencode-go".to_owned(),
@@ -823,6 +824,7 @@ fn auth_provider_contributions() -> [AuthProviderContribution; 5] {
             )],
         },
         AuthProviderContribution {
+            purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
             external_sources: external_auth::external_sources("openai"),
             schema_version: AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
             provider_id: "openai".to_owned(),
@@ -834,6 +836,7 @@ fn auth_provider_contributions() -> [AuthProviderContribution; 5] {
             ],
         },
         AuthProviderContribution {
+            purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
             external_sources: external_auth::external_sources("openrouter"),
             schema_version: AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
             provider_id: "openrouter".to_owned(),
@@ -844,6 +847,7 @@ fn auth_provider_contributions() -> [AuthProviderContribution; 5] {
             )],
         },
         AuthProviderContribution {
+            purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
             external_sources: external_auth::external_sources("xai"),
             schema_version: AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
             provider_id: "xai".to_owned(),
@@ -12654,6 +12658,14 @@ mod tests {
     fn auth_providers_register_openai_and_xai_api_key_methods() {
         let contributions = auth_provider_contributions();
         assert_eq!(contributions.len(), 5);
+        let for_the_broker = contributions
+            .iter()
+            .filter(|provider| {
+                provider.purpose == bcode_provider_auth_models::AuthProviderPurpose::AuthBroker
+            })
+            .map(|provider| provider.provider_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(for_the_broker, [chatgpt_app::PROVIDER]);
         let go = contributions
             .iter()
             .find(|provider| provider.provider_id == "opencode-go")

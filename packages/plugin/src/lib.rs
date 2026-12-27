@@ -7376,6 +7376,7 @@ invocation_operations = ["invoke"]
     fn plugin_host_registers_auth_providers_with_canonical_ownership() {
         fn register_auth_providers(contributions: &mut Vec<AuthProviderContribution>) -> i32 {
             let contribution = AuthProviderContribution {
+                purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
                 external_sources: Vec::new(),
                 schema_version:
                     bcode_provider_auth_models::AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
@@ -7439,6 +7440,7 @@ library = "libweb_search.dylib"
     #[test]
     fn auth_provider_registry_rejects_duplicates_and_invalid_contributions() {
         let contribution = AuthProviderContribution {
+            purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
             external_sources: Vec::new(),
             schema_version: bcode_provider_auth_models::AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
             provider_id: "exa".to_owned(),
@@ -7466,6 +7468,7 @@ library = "libweb_search.dylib"
         ));
 
         let mut invalid = AuthProviderContribution {
+            purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
             external_sources: Vec::new(),
             schema_version: bcode_provider_auth_models::AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
             provider_id: "valid".to_owned(),
@@ -12431,6 +12434,7 @@ library = "libexample_plugin.dylib"
 
     fn test_register_auth_malformed(contributions: &mut Vec<AuthProviderContribution>) -> i32 {
         contributions.push(AuthProviderContribution {
+            purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
             external_sources: Vec::new(),
             schema_version: bcode_provider_auth_models::AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION
                 + 1,

@@ -62,6 +62,7 @@ pub fn is_method(provider_id: &str, method_id: &str) -> bool {
 /// The registered provider.
 pub fn contribution() -> AuthProviderContribution {
     AuthProviderContribution {
+        purpose: bcode_provider_auth_models::AuthProviderPurpose::AuthBroker,
         external_sources: Vec::new(),
         schema_version: AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
         provider_id: PROVIDER.to_owned(),

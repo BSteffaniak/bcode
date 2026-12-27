@@ -161,6 +161,7 @@ mod tests {
 
     fn contribution() -> AuthProviderContribution {
         AuthProviderContribution {
+            purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
             schema_version: AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
             provider_id: "cli-fixture".into(),
             display_name: "Synthetic CLI provider".into(),

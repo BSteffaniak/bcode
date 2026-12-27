@@ -475,6 +475,7 @@ fn hello_bridge_definition() -> bcode_tool::ToolDefinition {
 
 fn hello_auth_provider() -> bcode_provider_auth_models::AuthProviderContribution {
     bcode_provider_auth_models::AuthProviderContribution {
+        purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
         external_sources: Vec::new(),
         schema_version: bcode_provider_auth_models::AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
         provider_id: "example-hello".to_owned(),

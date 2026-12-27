@@ -49,6 +49,7 @@ fn source() -> AuthExternalSource {
 
 fn provider(display_name: &str) -> AuthProviderContribution {
     AuthProviderContribution {
+        purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
         schema_version: AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
         provider_id: "fixture".into(),
         display_name: display_name.into(),
@@ -404,6 +405,7 @@ fn status_reports_each_connection_without_failing_the_list() {
         ExternalConnectionStatus::SourceUnavailable
     );
     let without_source = AuthProviderContribution {
+        purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
         external_sources: Vec::new(),
         ..fixture.provider.clone()
     };

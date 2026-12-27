@@ -828,6 +828,7 @@ mod tests {
         bcode_plugin::RegisteredAuthProvider {
             plugin_id: "test.plugin".into(),
             contribution: AuthProviderContribution {
+                purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
                 external_sources: Vec::new(),
                 schema_version: 1,
                 provider_id: "test".into(),

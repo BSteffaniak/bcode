@@ -22058,6 +22058,7 @@ mod auth_cli_tests {
         bcode_plugin::RegisteredAuthProvider {
             plugin_id: plugin_id.to_owned(),
             contribution: bcode_provider_auth_models::AuthProviderContribution {
+                purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
                 external_sources: Vec::new(),
                 schema_version:
                     bcode_provider_auth_models::AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
@@ -23362,6 +23363,7 @@ auth_profile = "openai"
     #[test]
     fn duplicate_provider_registration_is_rejected_before_cli_dispatch() {
         let contribution = bcode_provider_auth_models::AuthProviderContribution {
+            purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
             external_sources: Vec::new(),
             schema_version: bcode_provider_auth_models::AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
             provider_id: "test".to_owned(),

@@ -281,6 +281,18 @@ impl AuthSecurityInspectionRequest {
     }
 }
 
+/// What the sign-in of an authentication provider is for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthProviderPurpose {
+    /// Bcode's own requests, such as model turns or web searches.
+    #[default]
+    Bcode,
+    /// Only the auth broker, which lends the credential to other programs. Bcode's own requests
+    /// cannot use it, so a place that connects Bcode to a provider must not offer it.
+    AuthBroker,
+}
+
 /// Stable provider registration contributed by one plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthProviderContribution {
@@ -290,6 +302,9 @@ pub struct AuthProviderContribution {
     pub provider_id: String,
     /// Human-readable provider name.
     pub display_name: String,
+    /// What this provider's sign-in is for.
+    #[serde(default)]
+    pub purpose: AuthProviderPurpose,
     /// Provider-owned authentication methods.
     pub methods: Vec<AuthMethodContribution>,
     /// Credential documents owned by other local applications that a method can use in place.
@@ -1129,6 +1144,7 @@ mod tests {
 
     fn exa_contribution() -> AuthProviderContribution {
         AuthProviderContribution {
+            purpose: AuthProviderPurpose::Bcode,
             external_sources: Vec::new(),
             schema_version: AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
             provider_id: "exa".to_owned(),
@@ -1268,6 +1284,25 @@ mod tests {
         };
         fields[0].invocation_env = vec!["EXA_API_KEY".into(), "EXA_API_KEY".into()];
         assert!(contribution.validate().is_err());
+    }
+
+    #[test]
+    fn a_contribution_without_a_purpose_is_for_bcode_itself() {
+        let mut contribution = exa_contribution();
+        contribution.purpose = AuthProviderPurpose::AuthBroker;
+        let mut encoded = serde_json::to_value(&contribution).expect("serialize contribution");
+        assert_eq!(encoded["purpose"], "auth_broker");
+        let decoded: AuthProviderContribution =
+            serde_json::from_value(encoded.clone()).expect("deserialize contribution");
+        assert_eq!(decoded, contribution);
+
+        encoded
+            .as_object_mut()
+            .expect("contribution object")
+            .remove("purpose");
+        let decoded: AuthProviderContribution =
+            serde_json::from_value(encoded).expect("deserialize earlier contribution");
+        assert_eq!(decoded, exa_contribution());
     }
 
     #[test]

@@ -985,16 +985,30 @@ fn load_connection_choices()
         bcode_config::plugin_selection_with_default_plugin_ids(&config, std::iter::empty::<&str>());
     let mut host = crate::load_local_plugin_host(&selection, &crate::static_bundled_plugins())
         .map_err(|_| "Provider registration unavailable".to_owned())?;
-    let mut providers = host
-        .auth_provider_registry()
-        .providers()
-        .into_iter()
-        .map(|provider| provider.contribution.clone())
-        .collect::<Vec<_>>();
-    providers.sort_by(|left, right| left.display_name.cmp(&right.display_name));
+    let providers = connection_choices(
+        host.auth_provider_registry()
+            .providers()
+            .into_iter()
+            .map(|provider| &provider.contribution),
+    );
     host.deactivate_all()
         .map_err(|_| "Provider cleanup failed".to_owned())?;
     Ok(providers)
+}
+
+/// The providers that connect Bcode itself, by name. A sign-in that only serves something else is
+/// set up where that is set up.
+fn connection_choices<'a>(
+    registered: impl Iterator<Item = &'a bcode_provider_auth_models::AuthProviderContribution>,
+) -> Vec<bcode_provider_auth_models::AuthProviderContribution> {
+    let mut providers = registered
+        .filter(|contribution| {
+            contribution.purpose == bcode_provider_auth_models::AuthProviderPurpose::Bcode
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    providers.sort_by(|left, right| left.display_name.cmp(&right.display_name));
+    providers
 }
 
 fn write(frame: &mut PaintCx<'_, '_>, area: Rect, row: u16, text: &str, style: Style) {
@@ -1053,9 +1067,30 @@ mod tests {
     }
 
     #[test]
+    fn a_sign_in_that_only_serves_the_auth_broker_is_not_offered() {
+        use bcode_provider_auth_models::{AuthProviderContribution, AuthProviderPurpose};
+        let provider = |name: &str, purpose| AuthProviderContribution {
+            purpose,
+            schema_version: 1,
+            provider_id: name.to_lowercase(),
+            display_name: name.to_owned(),
+            methods: Vec::new(),
+            external_sources: Vec::new(),
+        };
+        let registered = [
+            provider("Second", AuthProviderPurpose::Bcode),
+            provider("Broker", AuthProviderPurpose::AuthBroker),
+            provider("First", AuthProviderPurpose::Bcode),
+        ];
+        let offered = connection_choices(registered.iter());
+        assert_eq!(offered, [registered[2].clone(), registered[0].clone()]);
+    }
+
+    #[test]
     fn a_named_provider_is_chosen_and_an_unknown_one_is_reported() {
         let provider =
             |id: &str, name: &str| bcode_provider_auth_models::AuthProviderContribution {
+                purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
                 schema_version: 1,
                 provider_id: id.to_owned(),
                 display_name: name.to_owned(),

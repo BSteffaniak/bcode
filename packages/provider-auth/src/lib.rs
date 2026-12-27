@@ -2025,6 +2025,7 @@ mod tests {
             AuthProviderContribution, AuthSecretField, AuthSecretValidation,
         };
         let contribution = AuthProviderContribution {
+            purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
             external_sources: Vec::new(),
             schema_version: AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
             provider_id: "test-provider".into(),

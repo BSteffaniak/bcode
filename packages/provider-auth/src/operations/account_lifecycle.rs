@@ -633,6 +633,7 @@ mod tests {
             },
         );
         let provider = AuthProviderContribution {
+            purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
             external_sources: Vec::new(),
             schema_version: 1,
             provider_id: "test-provider".into(),

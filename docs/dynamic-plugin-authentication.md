@@ -49,7 +49,7 @@ Generic host code routes by registered provider and method identity. It must not
 
 ## Registration and method contracts
 
-A plugin contributes its auth providers when it activates: it extends `activation::point::Point` and returns them from `activation::contributions`. A contribution has a schema version, provider ID, display name, and one or more methods.
+A plugin contributes its auth providers when it activates: it extends `activation::point::Point` and returns them from `activation::contributions`. A contribution has a schema version, provider ID, display name, and one or more methods. Its `purpose` says what the sign-in is for: `bcode`, the default, for Bcode's own requests, or `auth_broker` for a credential that only the auth broker lends to other programs. The setup and the connect screen offer only the former; `bcode auth login` and `bcode auth providers` know both.
 
 `SecretFields` declares canonical credential IDs, backend storage keys, hidden prompts, optionality, and bounded local validation. The host validates and stores submitted values; plugins never receive vault custody merely to enroll a key.
 

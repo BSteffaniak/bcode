@@ -129,6 +129,7 @@ mod tests {
 
     fn contribution(provider: &str) -> AuthProviderContribution {
         let contribution = AuthProviderContribution {
+            purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
             schema_version: bcode_provider_auth_models::AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
             provider_id: provider.to_owned(),
             display_name: provider.to_owned(),

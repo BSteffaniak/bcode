@@ -833,6 +833,7 @@ mod tests {
                 .register(
                     owner,
                     bcode_plugin::AuthProviderContribution {
+                        purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
                         external_sources: Vec::new(),
                         schema_version:
                             bcode_provider_auth_models::AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,

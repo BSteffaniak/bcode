@@ -49,6 +49,7 @@ struct Provider<const MAPPED: bool>;
 fn declarations() -> [AuthProviderContribution; 2] {
     [("openai", "Sol/OpenAI"), ("opencode-go", "OpenCode Go")].map(|(id, name)| {
         AuthProviderContribution {
+            purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
             schema_version: bcode_provider_auth_models::AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
             provider_id: id.into(),
             display_name: name.into(),

@@ -120,6 +120,7 @@ fn jev_auth_contribution() -> bcode_provider_auth_models::AuthProviderContributi
         AuthSecretField, AuthSecretValidation,
     };
     let mut contribution = bcode_provider_auth_models::AuthProviderContribution {
+        purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
         external_sources: Vec::new(),
         schema_version: AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
         provider_id: "jev".into(),

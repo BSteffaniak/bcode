@@ -34,6 +34,7 @@ library = "test"
 
 fn declaration() -> AuthProviderContribution {
     AuthProviderContribution {
+        purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
         schema_version: AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
         provider_id: "synthetic".into(),
         display_name: "Synthetic".into(),
