@@ -3,14 +3,18 @@
 //! [`follow_session_view`] attaches to a session's bounded projection window, applies session,
 //! live, and runtime-work events to a [`SessionView`], and delivers each changed snapshot to a
 //! [`SessionViewSink`]. When the daemon asks for a resynchronization or the event stream fails, it
-//! reports `Reconnecting`, reattaches with backoff, and continues from the fresh attachment. It
-//! returns when the sink closes, the first attachment fails, or the session no longer exists.
+//! reports `Reconnecting`, reattaches with backoff, and continues from the fresh attachment. When
+//! the daemon said that it stopped, it reports `Disconnected` and waits for the next one without
+//! starting it. It returns when the sink closes, the first attachment fails, or the session no
+//! longer exists.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bcode_client::{BcodeClient, ClientConnection, ClientError, SessionSubscriptions};
+use bcode_client::{
+    BcodeClient, ClientConnection, ClientError, DaemonPresence, SessionSubscriptions,
+};
 use bcode_ipc::{Event as BcodeEvent, PermissionSummary};
 use bcode_session_models::{
     PendingToolExchangeSummary, ProjectionWindowRequest, SessionId, SessionObservationEvent,
@@ -376,7 +380,9 @@ async fn follow_attached(
         {
             return Ok(());
         }
-        let event = match tokio::time::timeout(EVENT_POLL, connection.recv_event()).await {
+        // Reconnecting is left to the loop below: it shows it, and no poll cuts it short.
+        let received = connection.recv_event_without_reconnect();
+        let event = match tokio::time::timeout(EVENT_POLL, received).await {
             Ok(event) => event,
             Err(_) if sink.is_closed() => return Ok(()),
             Err(_) => continue,
@@ -419,15 +425,26 @@ async fn follow_attached(
             continue;
         }
 
-        view.set_connection_status(SessionConnectionViewStatus::Reconnecting);
-        if !deliver_snapshot(sink, &view, &native).await {
-            return Ok(());
-        }
         drop(connection);
         let mut delay = INITIAL_RECONNECT_DELAY;
         loop {
             if sink.is_closed() {
                 return Ok(());
+            }
+            // The daemon can say that it stops at any time, also during an attempt.
+            let status = lost_status(client);
+            if view.snapshot().connection_status != status {
+                view.set_connection_status(status);
+                if !deliver_snapshot(sink, &view, &native).await {
+                    return Ok(());
+                }
+            }
+            // Connecting would start a daemon that said it stopped, so this waits for the next.
+            let mut live = std::pin::pin!(client.daemon_live());
+            while tokio::time::timeout(EVENT_POLL, &mut live).await.is_err() {
+                if sink.is_closed() {
+                    return Ok(());
+                }
             }
             if let Ok(mut next_connection) = client.connect(&follow.client_name).await {
                 match attach(client, &mut next_connection, follow).await {
@@ -448,6 +465,15 @@ async fn follow_attached(
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(MAX_RECONNECT_DELAY);
         }
+    }
+}
+
+/// The status of a view whose connection is lost.
+fn lost_status(client: &BcodeClient) -> SessionConnectionViewStatus {
+    if client.daemon_presence() == DaemonPresence::Live {
+        SessionConnectionViewStatus::Reconnecting
+    } else {
+        SessionConnectionViewStatus::Disconnected
     }
 }
 

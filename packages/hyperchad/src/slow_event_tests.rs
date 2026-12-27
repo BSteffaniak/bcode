@@ -1,7 +1,7 @@
 //! Every follower of a session keeps its stream while a large event arrives in small, slow pieces.
 //!
-//! The web page, the shared follower (session bridge, review and the plugin surfaces of the TUI)
-//! and the atlas each stop waiting for an event now and then to do something else. They run here
+//! The shared follower (session bridge, review and the plugin surfaces of the TUI) and the atlas
+//! stop waiting for an event now and then to do something else. They run here, with the web page,
 //! against a real daemon, behind a relay that adds events to the daemon's own.
 
 use std::os::unix::fs::PermissionsExt as _;
@@ -359,6 +359,192 @@ async fn followers_keep_their_stream_while_a_large_event_arrives_slowly() {
     let followed = BcodeClient::for_state_location(relayed.clone(), locations.primary());
     let exercised = async {
         exercise(client, followed, directory.path(), endpoint, relayed).await;
+        shutdown.cancel();
+    };
+    tokio::join!(server, exercised);
+}
+
+/// How the relay of [`relay_until`] treats its connections.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Link {
+    Fast,
+    /// Connections that were open are cut. New ones take a while for each request.
+    Slow,
+    /// The daemon says that it stops, and nothing listens any more.
+    Stopped,
+}
+
+/// Longer than the follower waits for an event at once.
+const SLOW_REQUEST: Duration = Duration::from_millis(400);
+
+/// Relay one connection until `link` changes.
+async fn relay_until(
+    client: LocalIpcStream,
+    daemon: IpcEndpoint,
+    mut link: tokio::sync::watch::Receiver<Link>,
+) {
+    let pause = if *link.borrow_and_update() == Link::Slow {
+        SLOW_REQUEST
+    } else {
+        Duration::ZERO
+    };
+    let daemon = LocalIpcStream::connect(&daemon).await.expect("daemon");
+    let (mut from_client, mut to_client) = tokio::io::split(client);
+    let (mut from_daemon, mut to_daemon) = tokio::io::split(daemon);
+    let requests = async {
+        while let Ok(envelope) = bcode_ipc::recv_envelope(&mut from_client).await {
+            tokio::time::sleep(pause).await;
+            if bcode_ipc::send_envelope(&mut to_daemon, &envelope)
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    };
+    let answers = async {
+        let mut incoming = EnvelopeReceiver::default();
+        loop {
+            let envelope = tokio::select! {
+                envelope = incoming.recv(&mut from_daemon) => envelope,
+                _ = link.changed() => {
+                    if *link.borrow() == Link::Stopped {
+                        let event = Event::DaemonShutdown {
+                            reason: bcode_ipc::DaemonShutdownReason::Idle,
+                        };
+                        let envelope = bcode_ipc::event_envelope(&event).expect("encode event");
+                        let _ = bcode_ipc::send_envelope(&mut to_client, &envelope).await;
+                    }
+                    return;
+                }
+            };
+            let Ok(envelope) = envelope else { return };
+            if bcode_ipc::send_envelope(&mut to_client, &envelope)
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = requests => {}
+        () = answers => {}
+    }
+}
+
+/// Listen at `relayed` until the daemon is said to stop.
+async fn relay_all(
+    relayed: IpcEndpoint,
+    daemon: IpcEndpoint,
+    mut link: tokio::sync::watch::Receiver<Link>,
+) {
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        let _ = link.wait_for(|link| *link != Link::Stopped).await;
+        let listener = bcode_ipc::LocalIpcListener::bind(&relayed).expect("relay");
+        let mut stopping = link.clone();
+        loop {
+            tokio::select! {
+                stream = listener.accept() => {
+                    let stream = stream.expect("accept");
+                    connections.spawn(relay_until(stream, daemon.clone(), link.clone()));
+                }
+                _ = stopping.wait_for(|link| *link == Link::Stopped) => break,
+            }
+        }
+        drop(listener);
+        if let Some(path) = relayed.as_unix_socket() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Wait until the follower shows `status`.
+async fn status_shown(
+    updates: &mut mpsc::Receiver<SessionViewFollowUpdate>,
+    status: SessionConnectionViewStatus,
+) {
+    let shown = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match updates.recv().await.expect("following goes on") {
+                SessionViewFollowUpdate::Snapshot(snapshot)
+                    if snapshot.connection_status == status =>
+                {
+                    return;
+                }
+                SessionViewFollowUpdate::Snapshot(_) => {}
+                SessionViewFollowUpdate::Disconnected { message, .. } => {
+                    panic!("following stopped: {message}")
+                }
+            }
+        }
+    })
+    .await;
+    assert!(shown.is_ok(), "the follower never shows {status:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_shared_follower_shows_a_lost_daemon_and_returns_however_slow_that_is() {
+    let directory = tempfile::tempdir().expect("directory");
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    let endpoint = IpcEndpoint::unix_socket(directory.path().join("daemon.sock"));
+    let relayed = IpcEndpoint::unix_socket(directory.path().join("relay.sock"));
+    let shutdown = bcode_agent_runtime::CancellationToken::new();
+    let (locations, server) = browser_api::browser_consumers::embedded_test_daemon(
+        directory.path(),
+        endpoint.clone(),
+        shutdown.clone(),
+    );
+    let client = BcodeClient::for_state_location(endpoint.clone(), locations.primary());
+    let followed = BcodeClient::for_state_location(relayed.clone(), locations.primary());
+    let exercised = async {
+        while client.verified_server_status().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let session_id = client
+            .create_session_in_working_directory(None, directory.path().to_path_buf())
+            .await
+            .expect("session")
+            .id;
+        let (link, links) = tokio::sync::watch::channel(Link::Fast);
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(relay_all(relayed.clone(), endpoint, links));
+        while !relayed.as_unix_socket().is_some_and(Path::exists) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (mut sender, mut updates) = mpsc::channel(8);
+        let follow = SessionViewFollow {
+            session_id,
+            projection: hyperchad_projection_window_request(),
+            reasoning_policy: ReasoningPresentationPolicy::All,
+            client_name: "slow-reconnect-test".to_owned(),
+            interaction_kind: None,
+        };
+        tasks.spawn(async move { follow_session_view(followed, follow, &mut sender).await });
+        status_shown(&mut updates, SessionConnectionViewStatus::Attached).await;
+
+        link.send_replace(Link::Slow);
+        status_shown(&mut updates, SessionConnectionViewStatus::Reconnecting).await;
+        status_shown(&mut updates, SessionConnectionViewStatus::Attached).await;
+
+        link.send_replace(Link::Stopped);
+        status_shown(&mut updates, SessionConnectionViewStatus::Disconnected).await;
+        // Several polls of the follower. It waits, and does not take a stop for a lost connection.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(updates.try_recv().is_err(), "nothing changes meanwhile");
+        link.send_replace(Link::Fast);
+        status_shown(&mut updates, SessionConnectionViewStatus::Attached).await;
+
+        // The daemon says that it stops only while the follower already reconnects.
+        link.send_replace(Link::Slow);
+        status_shown(&mut updates, SessionConnectionViewStatus::Reconnecting).await;
+        tokio::time::sleep(SLOW_REQUEST / 2).await;
+        link.send_replace(Link::Stopped);
+        status_shown(&mut updates, SessionConnectionViewStatus::Disconnected).await;
+        link.send_replace(Link::Fast);
+        status_shown(&mut updates, SessionConnectionViewStatus::Attached).await;
         shutdown.cancel();
     };
     tokio::join!(server, exercised);
