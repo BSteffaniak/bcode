@@ -176,7 +176,7 @@ tool_name = "WebFetch"
 
 [[native_tools]]
 fields    = []
-operation = "read_only"
+operation = "web_search"
 tool_name = "WebSearch"
 
 [[native_tools]]

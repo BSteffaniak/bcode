@@ -587,13 +587,14 @@ fn expose_claimed_tools(
 /// The tools of Bcode that a native agent's own tools have as an alias, and whether a native tool
 /// needs that one to be selected.
 ///
-/// Commands and reads do not: whoever selects no tools of Bcode may want just the agent's own.
-const NATIVE_COUNTERPARTS: [(&str, bool); 5] = [
+/// Commands, reads and searches do not: whoever selects no tools of Bcode may want just the agent's own.
+const NATIVE_COUNTERPARTS: [(&str, bool); 6] = [
     ("shell.run", false),
     ("filesystem.read", false),
     ("filesystem.write", true),
     ("filesystem.edit", true),
     ("web.fetch", true),
+    ("web.search", false),
 ];
 
 /// Whether `request` is for a native agent's own tool, which names a tool of Bcode as an alias.

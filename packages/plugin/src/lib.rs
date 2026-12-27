@@ -456,6 +456,8 @@ pub enum NativeToolOperation {
     Edit,
     /// Fetches the URL in its first field.
     Web,
+    /// Searches the web. Judged as `read_only`, and off where `web.search` is.
+    WebSearch,
     /// Reads nothing outside the conversation and changes nothing.
     ReadOnly,
 }

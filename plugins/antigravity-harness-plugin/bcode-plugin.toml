@@ -178,7 +178,7 @@ tool_name = "read_url_content"
 
 [[native_tools]]
 fields    = []
-operation = "read_only"
+operation = "web_search"
 tool_name = "search_web"
 
 # Standard ACP tool calls carry only a coarse `kind` when the agent supplies no explicit tool

@@ -77,7 +77,7 @@ tool_name = "apply_patch"
 
 [[native_tools]]
 fields    = []
-operation = "read_only"
+operation = "web_search"
 tool_name = "web_search"
 
 [[native_tools]]

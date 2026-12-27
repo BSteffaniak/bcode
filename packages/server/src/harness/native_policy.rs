@@ -73,12 +73,14 @@ pub fn policy_operation(
         NativeToolOperation::Web => ToolPolicyOperation::Web {
             url: Some(values.into_iter().next()?),
         },
-        NativeToolOperation::ReadOnly => ToolPolicyOperation::ReadOnly,
+        NativeToolOperation::WebSearch | NativeToolOperation::ReadOnly => {
+            ToolPolicyOperation::ReadOnly
+        }
     })
 }
 
 /// The names under which the user may turn off a native tool declared as `operation`: Bcode's own
-/// tool for it and the permission category.
+/// tool for it and the permission category, if that tool has one.
 const fn tool_aliases(operation: NativeToolOperation) -> &'static [&'static str] {
     match operation {
         NativeToolOperation::Command => &["shell.run", "command"],
@@ -86,6 +88,7 @@ const fn tool_aliases(operation: NativeToolOperation) -> &'static [&'static str]
         NativeToolOperation::Write => &["filesystem.write", "write"],
         NativeToolOperation::Edit => &["filesystem.edit", "edit"],
         NativeToolOperation::Web => &["web.fetch", "web"],
+        NativeToolOperation::WebSearch => &["web.search"],
         NativeToolOperation::ReadOnly => &[],
     }
 }
