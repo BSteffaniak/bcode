@@ -377,6 +377,32 @@ writes them between two frames. A reporter runs on the UI thread, so it must not
 The [BMUX integration](../plugins/bmux-plugin/README.md) is such a plugin. Dynamically loaded
 frontends cannot register a reporter yet.
 
+## One structured answer from a model
+
+A plugin's terminal frontend can ask the host for one answer that follows a JSON schema, without
+tools and without a turn of its own: `PluginTuiHost::generate_structured_output`. Such a request may
+name its model with `PluginStructuredGenerationRequest::model`, written as anywhere else: a model
+profile, an alias, `provider/model`, or a model of the configured provider. It may also set
+`max_output_tokens`, and `timeout_ms` as before. Without a model it takes the configured one.
+
+* **The host decides.** Policy, permissions and sign-ins are those of any other use of that model.
+  The plugin never sees a credential.
+* **Nothing falls back.** When the named model cannot answer, the request fails with
+  `PluginTuiHostError::Generation`, whose `kind` says why: for example `model_unavailable`,
+  `not_signed_in`, `out_of_usage` or `timed_out`. No other model is asked.
+* **The answer tells its use**: the model that answered, its tokens, and, for a request that names a
+  model or sets an output limit, the cost when the model's price is known. A request without either
+  never tells a cost.
+* **A failed request may have cost something too**, for example when the answer does not fit the
+  schema or the time ran out. The failure does not tell it; only the session that the request leaves
+  behind records the use, as it does for every request.
+* **An output limit** is refused with `invalid_request` where the provider takes none, as with a
+  ChatGPT sign-in. In an auth pool that has both API keys and ChatGPT sign-ins, this goes by the
+  account that is chosen first: when that one fails and a ChatGPT sign-in takes over, the limit does
+  not apply to its answer.
+* **An older host** cannot do it, and says so with `PluginTuiHostError::Unsupported` before
+  anything is started. Requests without a model or an output limit work with every host.
+
 ## Presentation
 
 Plugins can publish structured presentation payloads with renderer-specific adapters and a generic fallback.

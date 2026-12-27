@@ -429,7 +429,7 @@ Equals keep the order of the configuration.
 **the start of the task goes to that model**, which costs a little and leaves a session with it. `judge.on = false`
 prevents it. Without the texts it is never asked, and neither is it when you named a target, a provider or a machine.
 
-It is one tool-free structured generation. Such a request cannot name a model today, so step 6 adds that to the host.
+It is one tool-free structured generation that [names its model](plugins.md#one-structured-answer-from-a-model).
 
 * **It gets** the need, the start of the task (8 KB, marked as data), and each remaining target with `fits`, its rank,
   what is left, the expected wait, and the sizes that are possible: what each has, its price and estimated cost, and
