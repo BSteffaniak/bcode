@@ -396,12 +396,20 @@ impl Provider<'_> {
         let now = crate::cli::now();
         let known = Starts::here().listed(&self.info.provider_id, now);
         let mut list = self.call::<api::ListMachinesEndpoint>(&()).await?;
-        // One that is missing in a whole list was deleted elsewhere.
-        if list.problems.is_empty() {
-            for id in known {
-                if !list.machines.iter().any(|machine| machine.id == id) {
-                    self.note(&id, |starts, own| starts.is_gone(own, &id, now));
-                }
+        // One that is missing in a whole list was deleted elsewhere, or is of another account.
+        let is_whole = list.problems.is_empty();
+        for one in known {
+            let is_there = list.machines.iter().any(|machine| machine.id == one.id);
+            let changed = if is_there {
+                one.is_missing
+            } else {
+                is_whole && !one.is_missing
+            };
+            if changed {
+                let since = (!is_there).then_some(now);
+                self.note(&one.id, |starts, own| {
+                    starts.is_missing(own, &one.id, since)
+                });
             }
         }
         list.machines = list.machines.into_iter().map(told).collect();

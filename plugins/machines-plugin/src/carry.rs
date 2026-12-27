@@ -295,7 +295,7 @@ async fn running(
 }
 
 /// What makes a machine like the one that was recorded, but for what is asked for.
-fn like(
+pub fn like(
     settings: &Settings,
     record: &Record,
     work: &Work,

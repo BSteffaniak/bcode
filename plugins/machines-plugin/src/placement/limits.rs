@@ -18,6 +18,8 @@ pub struct Commitment {
     pub awake: Vec<(u64, u64)>,
     /// When it was deleted.
     pub gone: Option<u64>,
+    /// When its provider's list lacked it, unless that showed it again since.
+    pub missing: Option<u64>,
     /// Its disk costs what `asleep` says until it is deleted.
     pub keeps_disk: bool,
     /// What the amounts are in.
@@ -43,9 +45,14 @@ pub fn hours(seconds: u64) -> f64 {
 }
 
 impl Commitment {
+    /// Since when it is no longer there, as far as anybody knows.
+    pub fn left(&self) -> Option<u64> {
+        self.gone.into_iter().chain(self.missing).min()
+    }
+
     /// Its times awake that count, which end when it is deleted.
     fn awake(&self) -> impl Iterator<Item = (u64, u64)> {
-        let gone = self.gone.unwrap_or(u64::MAX);
+        let gone = self.left().unwrap_or(u64::MAX);
         self.awake
             .iter()
             .map(move |&(from, until)| (from, until.min(gone)))
@@ -93,7 +100,7 @@ impl Commitment {
             awake += overlap((from, until), window);
         }
         let begun = self.awake.first().map_or(u64::MAX, |(from, _)| *from);
-        let there = overlap((begun, self.gone.unwrap_or(u64::MAX)), window);
+        let there = overlap((begun, self.left().unwrap_or(u64::MAX)), window);
         let asleep = if self.keeps_disk {
             there.saturating_sub(awake)
         } else {

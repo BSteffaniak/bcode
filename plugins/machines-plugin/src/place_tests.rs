@@ -255,6 +255,19 @@ fn started(provider: &str, name: &str, state: State) {
     drop(reserved.expect("reserved"));
 }
 
+/// Change the files of the starts of this name.
+fn change(name: &str, change: impl Fn(&mut serde_json::Value)) {
+    for start in Starts::here().read().starts {
+        if start.name == name {
+            let file = record::directory().join("placement");
+            let file = file.join(format!("{}.json", start.id));
+            let mut start = serde_json::to_value(&start).expect("start");
+            change(&mut start);
+            std::fs::write(file, start.to_string()).expect("written");
+        }
+    }
+}
+
 fn start_of(name: &str) -> Start {
     let mut starts = Starts::here().read().starts;
     starts.retain(|start| start.name == name && start.state != State::Refused);
@@ -284,12 +297,13 @@ async fn a_name_is_given_once_wherever_the_machine_is() {
     assert_eq!(made.map(|made| made.len()), Ok(1));
     // Another command is at it, or nobody knows what became of it.
     started("free", "twice2", State::Asked);
+    change("twice2", |start| start["since"] = now().into());
     for words in [&["twice2"][..], &["twice2", "--on", "paid"]] {
         let error = create("", &fakes, words).await.expect_err("asked for");
         assert!(error.contains("queue release twice2"), "{error}");
     }
     assert_eq!(fakes.changes(), Vec::<String>::new());
-    assert_eq!(release("twice2"), Ok(()));
+    assert_eq!(release("twice2"), Ok(true));
     let made = create("", &fakes, &["twice2"]).await;
     assert_eq!(made.map(|made| made.len()), Ok(1));
 }
@@ -309,17 +323,19 @@ async fn two_commands_at_once_make_one_machine_of_a_name() {
     assert_eq!(made, ["create race1 None"]);
 }
 
+/// Settings with a target at the provider `one`, which has this rule.
+fn near(rule: &str) -> String {
+    format!(
+        "target = \"near\"\n[placement]\nwhen_full = \"fail\"\n\
+         [placement.targets.near]\nprovider = \"one\"\n{rule}"
+    )
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_configured_target_is_not_used_for_other_work_or_beyond_its_plan() {
     let fakes = Fakes::new([("one", seller(vec![size("a", 4, 0.1)]))]);
-    let with = |rule: &str| {
-        format!(
-            "target = \"near\"\n[placement]\nwhen_full = \"fail\"\n\
-             [placement.targets.near]\nprovider = \"one\"\n{rule}"
-        )
-    };
-    let elsewhere = with("repositories = [\"github.com/nobody/*\"]");
-    let planned = with("within_plan = true");
+    let elsewhere = near("repositories = [\"github.com/nobody/*\"]");
+    let planned = near("within_plan = true");
     // The tests run in a checkout, which may have no remote.
     let elsewhere_says = if origin().await.is_some() {
         "it is not for"
@@ -365,6 +381,16 @@ async fn a_snapshot_names_its_provider_when_nothing_else_does() {
     // Another place that is typed is a mistake.
     let words = ["snap2", "--snapshot", "one/base", "--on", "two"];
     assert!(create("", &fakes, &words).await.is_err());
+    // Where the settings lead there, their rules hold.
+    let words = ["snap3", "--snapshot", "one/base"];
+    let error = create(
+        &near("limits = [{ most = 0, unit = \"machines\" }]"),
+        &fakes,
+        &words,
+    )
+    .await;
+    let error = error.expect_err("full");
+    assert!(error.contains("the limit is 0 machines"), "{error}");
     assert_eq!(fakes.changes(), Vec::<String>::new());
 }
 
@@ -374,13 +400,16 @@ async fn a_machine_to_copy_counts_for_limits() {
     let fakes = Fakes::new([("one", fake)]);
     let providers = fakes.providers();
     let owner = providers.named("one").await.expect("provider");
-    let placement = PlacementConfig::default();
+    // Its limit is passed over, and counts it from then on.
+    let limited = near("limits = [{ most = 0, unit = \"machines\" }]");
+    let settings = Settings::of(&limited);
     let config = MachinesConfig::default();
-    let made = make_to_prepare(&providers, &placement, owner, "base1", &config, 7200).await;
+    let made = make_to_prepare(&providers, &settings, None, owner, "base1", &config, 7200).await;
     assert_eq!(made.map(|machine| machine.name), Ok("base1".to_owned()));
     let start = start_of("base1");
     assert_eq!(start.state, State::Done);
     assert_eq!(start.commitment.hour, Some(0.5));
+    assert_eq!(start.commitment.target.as_deref(), Some("near"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -402,16 +431,60 @@ async fn a_machine_that_was_deleted_elsewhere_no_longer_counts() {
         create("", &whole, &["far4"]).await.map(|made| made.len()),
         Ok(1)
     );
+    // Choosing its place may have taken long.
+    change("far4", |start| start["at"] = (now() - 3600).into());
     let mut fake = seller(Vec::new());
     fake.machines = vec![machine("far2", "far2")];
-    let without = Fakes::new([("one", fake)]);
+    let without = Fakes::new([("one", fake.clone())]);
     all_machines(&without.providers()).await;
     assert!(!counts("far1"));
     assert!(counts("far2") && counts("far3") && counts("far4"));
-    // Where nobody can tell, the user can.
-    assert_eq!(release("far3"), Ok(()));
-    assert!(!counts("far3") && counts("far2"));
-    assert!(release("far3").is_err());
+    // It was of another account, to which the user signed in again.
+    fake.machines.push(machine("far1", "far1"));
+    let again = Fakes::new([("one", fake)]);
+    all_machines(&again.providers()).await;
+    assert!(counts("far1"));
+    // One that was deleted here stays so, whatever a list shows a moment later.
+    let gone = Starts::here().is_gone("one", "far1", now());
+    assert_eq!(gone, Ok(()));
+    all_machines(&again.providers()).await;
+    assert!(!counts("far1"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_is_there_is_not_released() {
+    let counts = |name: &str| start_of(name).may_exist(now());
+    for (provider, name) in [
+        ("one", "rel1"),
+        ("two", "rel2"),
+        ("one", "rel3"),
+        ("two", "rel3"),
+    ] {
+        started(provider, name, State::Done);
+    }
+    let mut fake = seller(Vec::new());
+    fake.machines = vec![machine("rel1", "rel1"), machine("rel3", "rel3")];
+    // The other one cannot tell.
+    let failing = Fake {
+        fails: Some("no answer"),
+        ..Fake::default()
+    };
+    let fakes = Fakes::new([("one", fake), ("two", failing)]);
+    let providers = fakes.providers();
+    let stop = async |name: &str| {
+        assert_eq!(release(name), Ok(false));
+        stop_counting(&providers, name).await
+    };
+    let error = stop("rel1").await.expect_err("there");
+    assert!(error.contains("still there on one"), "{error}");
+    assert!(counts("rel1"));
+    assert_eq!(stop("rel2").await, Ok(()));
+    assert!(!counts("rel2"));
+    assert!(stop("rel2").await.is_err());
+    let error = stop("rel3").await.expect_err("several");
+    assert!(error.ends_with("name one of one/rel3, two/rel3"), "{error}");
+    assert_eq!(stop("two/rel3").await, Ok(()));
+    assert!(stop("rel3").await.is_err(), "the other one is there");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -434,4 +507,59 @@ async fn a_machine_that_cannot_be_deleted_is_told_of() {
         "nothing else is made"
     );
     assert_eq!(start_of("stuck1").state, State::Done, "it counts");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_moves_on_after_a_failure_that_nobody_can_look_into() {
+    let mut fake = Fake::default().offering(&[Ability::Create]);
+    fake.create_fails = 1;
+    let mut partly = fake.clone();
+    partly.problems = vec!["there are more".to_owned()];
+    let mut has_one = fake.clone();
+    has_one.machines = vec![machine("late", "moved1")];
+    let settings = Settings::default();
+    let client = BcodeClient::default_endpoint_without_runtime_context();
+    // As the background does it for work whose machine ended.
+    let moves = async |fakes: &Fakes| {
+        let work = Work {
+            provider: "one".to_owned(),
+            ..Work::default()
+        };
+        let asked = Continue {
+            yes: true,
+            ..Continue::default()
+        };
+        let record = Record::default();
+        let mut new = carry::like(&settings, &record, &work, asked, "moved1".to_owned());
+        new.no_setup = true;
+        Box::pin(super::create(&client, &fakes.providers(), &settings, new)).await
+    };
+    let fakes = Fakes::new([("one", fake)]);
+    let error = moves(&fakes).await.expect_err("it fails once");
+    assert!(
+        error.contains("Nobody knows whether moved1 was made"),
+        "{error}"
+    );
+    let error = moves(&fakes).await.expect_err("too early");
+    assert!(error.contains("queue release moved1"), "{error}");
+    change("moved1", |start| {
+        for time in ["at", "since"] {
+            start[time] = (now() - 660).into();
+        }
+    });
+    // It may be among those that are not listed, or it is there.
+    for other in [partly, has_one] {
+        let error = moves(&Fakes::new([("one", other)])).await;
+        assert!(
+            error
+                .expect_err("not certain")
+                .contains("queue release moved1")
+        );
+    }
+    assert_eq!(moves(&fakes).await, Ok(()));
+    assert_eq!(fakes.changes(), ["create moved1"]);
+    // Limits still count the first one.
+    let starts = Starts::here().read().starts;
+    let counted = starts.iter().filter(|start| start.may_exist(now()));
+    assert_eq!(counted.count(), 2);
 }

@@ -16,11 +16,11 @@ use crate::{
     packs::Packs,
     placement::{
         self, Meaning, Places, Search, Wish,
-        config::{NeedConfig, PlacementConfig, WhenFull},
+        config::{NeedConfig, WhenFull},
         decide::{Candidate, Decision, Kind, Question, Target},
         show,
         size::Need,
-        starts::{Failure, Held, Starts},
+        starts::{Failure, Held, Start, Starts},
     },
     providers::{self, Provider, Providers},
     record::{self, Named, Record},
@@ -562,9 +562,9 @@ enum Queue {
     /// Give up a start of which nobody knows whether a machine was made.
     ///
     /// Limits no longer count what was reserved for it. Look at its provider whether there is a
-    /// machine.
+    /// machine. For one that was made and is gone, limits no longer count that.
     Release {
-        /// The machine's name, or the identifier that a message named.
+        /// The machine's name, as in `web` or `boat/web`, or the identifier that a message named.
         name: String,
     },
 }
@@ -683,7 +683,10 @@ async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> 
             Some(credentials::forget(Slot::Github, forget.yes))
         }
         Operation::Watch => Some(carry::watch().await),
-        Operation::Queue(Queue::Release { ref name }) => Some(release(name)),
+        // Only for a machine that was made its provider has to be asked.
+        Operation::Queue(Queue::Release { ref name }) => {
+            release(name).map(|did| did.then_some(())).transpose()
+        }
         _ => None,
     };
     if let Some(done) = done {
@@ -698,6 +701,9 @@ async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> 
     let client = client.with_request_timeout(patience);
     let providers = providers::enabled(&client).await?;
     providers.mean_only(machine);
+    if let Operation::Queue(Queue::Release { name }) = &command {
+        return stop_counting(&providers, name).await.map(|()| 0);
+    }
     if matches!(command, Operation::Settle) {
         Starts::here().settle(&providers, true).await;
         return Ok(0);
@@ -1707,26 +1713,15 @@ fn preparing(
 
 /// The machine to prepare, once it runs for so long.
 async fn turned_on(
-    providers: &Providers<'_>,
-    placement: &PlacementConfig,
     owner: &Provider<'_>,
-    known: Option<Machine>,
-    name: &str,
-    config: &MachinesConfig,
+    machine: Machine,
     lifetime_seconds: u64,
 ) -> Result<Machine, String> {
-    let machine = match known {
-        Some(machine) if machine.state == MachineState::Running => {
-            owner.extend(&machine.id, lifetime_seconds).await?
-        }
-        Some(machine) => {
-            let machine = stopped(owner, machine).await?;
-            owner.start(&machine.id, lifetime_seconds).await?
-        }
-        None => {
-            return make_to_prepare(providers, placement, owner, name, config, lifetime_seconds)
-                .await;
-        }
+    let machine = if machine.state == MachineState::Running {
+        owner.extend(&machine.id, lifetime_seconds).await?
+    } else {
+        let machine = stopped(owner, machine).await?;
+        owner.start(&machine.id, lifetime_seconds).await?
     };
     wait(owner, machine).await
 }
@@ -1734,7 +1729,8 @@ async fn turned_on(
 /// Make a machine to prepare. Limits count it, but do not stop it.
 async fn make_to_prepare(
     providers: &Providers<'_>,
-    placement: &PlacementConfig,
+    settings: &Settings,
+    profile: Option<&str>,
     owner: &Provider<'_>,
     name: &str,
     config: &MachinesConfig,
@@ -1743,15 +1739,25 @@ async fn make_to_prepare(
     look_back(providers).await;
     let id = &owner.info.provider_id;
     let hours = placement::limits::hours(lifetime_seconds);
+    let origin = origin().await;
+    let repository = origin.as_deref().and_then(placement::repository);
+    let (usual, _) = settings.usual_place(profile, repository.as_deref());
     let mut target = Target::of_provider(id);
+    // The limits of the target that new machines there are made at count it too.
+    let targets = usual.iter();
+    let mut targets = targets.flat_map(|name| settings.placement.targets_of(name));
+    if let Some((name, its)) = targets.find(|(_, target)| target.provider == *id) {
+        name.clone_into(&mut target.name);
+        target.is_configured = true;
+        target.settings = its.clone();
+    }
     target.hours = Some(hours);
     target.settings.project.clone_from(&config.project);
-    if let Some(size) = &config.size {
-        target.settings.size = placement::config::Sizes::One(size.clone());
-    }
+    let size = config.size.clone().map(placement::config::Sizes::One);
+    target.settings.size = size.unwrap_or_default();
     let chosen = placement::decide::Chosen::Typed;
     let mut search = Search {
-        config: placement,
+        config: &settings.placement,
         places: Places {
             targets: vec![target],
             is_ordered: true,
@@ -1764,6 +1770,7 @@ async fn make_to_prepare(
                 hours,
                 ..Need::default()
             },
+            repository,
             now: now(),
             chosen,
             ..Question::default()
@@ -1771,7 +1778,6 @@ async fn make_to_prepare(
         told: BTreeMap::new(),
         starts: Starts::here(),
     };
-    let origin = origin().await;
     search
         .ask(providers, &[Ability::Create], origin.as_deref())
         .await;
@@ -1829,8 +1835,8 @@ async fn look_back(providers: &Providers<'_>) {
     for start in starts.unclear(now()) {
         eprintln!(
             "{0}: a command that ended asked for it on {1}, and nobody knows yet whether it was \
-             made. Look for it with `bcode machine list`. Its name is taken and limits count it \
-             until `bcode machine queue release {0}`.",
+             made. Look for it with `bcode machine list`. Limits count it until `bcode machine \
+             queue release {0}`.",
             start.name, start.commitment.provider
         );
     }
@@ -1884,17 +1890,21 @@ async fn prepare(
     let does = preparing(owner, known.as_ref().map(|it| &it.1), lifetime_seconds)?;
     ending::agree_told(&does, ("Prepare", "prepared"), &[(owner, &name)], yes)?;
     let is_new = known.is_none();
-    let known = known.map(|(_, machine)| machine);
-    let machine = turned_on(
-        providers,
-        &settings.placement,
-        owner,
-        known,
-        &name,
-        &wares.config,
-        lifetime_seconds,
-    )
-    .await?;
+    let machine = if let Some((_, machine)) = known {
+        turned_on(owner, machine, lifetime_seconds).await?
+    } else {
+        let (profile, config) = (wares.record.profile.as_deref(), &wares.config);
+        make_to_prepare(
+            providers,
+            settings,
+            profile,
+            owner,
+            &name,
+            config,
+            lifetime_seconds,
+        )
+        .await?
+    };
     if !is_new {
         let agreed = wares.agree(owner, &machine, ("Prepare", "sent"), yes).await;
         agreed.map_err(|error| format!("{error}\n{name} is {}", status(&machine)))?;
@@ -2023,17 +2033,21 @@ async fn seek<'s>(
     let (snapshot, provider) =
         from_snapshot(providers, fresh.snapshot.clone(), fresh.provider.clone()).await?;
     let repository = origin.and_then(placement::repository);
+    let usual_place = settings.usual_place(profile, repository.as_deref());
+    let leads_to = settings.providers_of(&usual_place);
+    let is_there = (provider.as_deref()).is_some_and(|owner| leads_to.contains(owner));
     let wish = Wish {
         on: fresh.on.clone(),
         target: fresh.target.clone(),
-        // A snapshot is only at its own provider, which it names when nothing else does.
-        provider: if fresh.on.is_none() && fresh.target.is_none() && snapshot.is_some() {
+        // A snapshot is only at its own provider, which it names when nothing else does. What is
+        // configured there goes on to hold.
+        provider: if fresh.on.is_none() && fresh.target.is_none() && snapshot.is_some() && !is_there
+        {
             provider.clone()
         } else {
             fresh.provider.clone()
         },
     };
-    let usual_place = settings.usual_place(profile, repository.as_deref());
     let mut places = placement::places(providers, config, &wish, usual_place).await?;
     if let (Some(name), Some(owner)) = (&snapshot, &provider) {
         (places.keep_only(owner)).map_err(|error| format!("the snapshot {name}: {error}"))?;
@@ -2135,17 +2149,56 @@ async fn show_place(
     Ok(())
 }
 
-/// Give up starts that stay unclear.
-fn release(name: &str) -> Result<(), String> {
+/// Give up starts that stay unclear. Returns whether there were any.
+fn release(name: &str) -> Result<bool, String> {
     if Starts::here().release(name)? == 0 {
-        return Err(format!(
-            "no start called {name} is unclear or counts for limits"
-        ));
+        return Ok(false);
     }
     println!(
         "{name}: limits no longer count it. There may be a machine: look at `bcode machine list`, \
          and delete it there if so."
     );
+    Ok(true)
+}
+
+/// Have limits no longer count a machine that was made, unless its provider still lists it.
+async fn stop_counting(providers: &Providers<'_>, name: &str) -> Result<(), String> {
+    let starts = Starts::here();
+    let made = starts.made(name, now());
+    let on: BTreeSet<_> = (made.iter())
+        .map(|start| (&*start.commitment.provider, &*start.name))
+        .collect();
+    if on.len() > 1 {
+        let each: Vec<_> = on.iter().map(|(id, name)| format!("{id}/{name}")).collect();
+        return Err(format!(
+            "limits count machines called {name} on several providers; name one of {}",
+            each.join(", ")
+        ));
+    }
+    let Some((id, called)) = on.first() else {
+        return Err(format!(
+            "no start called {name} is unclear or counts for limits"
+        ));
+    };
+    // One that cannot tell is why there is this command.
+    let list = async { providers.named(id).await.ok()?.machines().await.ok() };
+    let list = tokio::time::timeout(providers::LIST_LIMIT, list).await;
+    let machines = list.ok().flatten().map_or_default(|list| list.machines);
+    let is_there = |start: &&Start| {
+        let mut ids = machines.iter().map(|machine| &*machine.id);
+        ids.any(|id| start.machine.as_deref() == Some(id))
+    };
+    let (there, gone): (Vec<_>, Vec<_>) = made.iter().partition(is_there);
+    if gone.is_empty() && !there.is_empty() {
+        return Err(format!(
+            "{called} is still there on {id}, so limits count it. `bcode machine delete \
+             {id}/{called}` deletes it."
+        ));
+    }
+    for start in gone {
+        starts.give_up(start, now())?;
+    }
+    println!("{called} on {id}: limits no longer count it.");
     Ok(())
 }
 

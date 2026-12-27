@@ -570,12 +570,16 @@ need = { processors = 4, memory_gb = 8 }
   With a group, the limits hold. They also hold for a `provider` or `target` in the settings, and for what an agent
   of Bcode types, as do `repositories` and `within_plan`. A plan of which nothing is known pays for nothing.
 * **Not yet:** `extend`, `start`, `prepare` and work that moves on count for limits but are never refused by them.
-  Machines that are there already are not used again for a new task.
+  `prepare` counts for the configured target too, when that is at the same provider. Machines that are there already
+  are not used again for a new task.
 * **When a command is interrupted**, what it reserved is given back once it is certain that no machine was made. Until
-  then its name is taken, and the next start names it. `bcode machine queue release NAME` gives it up where nobody can
-  tell.
-* **A machine that is deleted elsewhere** no longer counts once its provider lists all its machines without it. Where
-  a provider cannot, `queue release NAME` stops counting it.
+  then its name is taken, and the next start names it. Where nobody can tell, the name is free again after ten minutes,
+  when the provider lists no such machine, and `bcode machine queue release NAME` gives up what is reserved.
+* **A machine that is deleted elsewhere** no longer counts once its provider lists all its machines without it, and
+  counts again when it is listed again. Where a provider cannot list all, `queue release NAME` stops counting it.
+* **Machines of another account** of a provider do not count while you are signed in to this one.
+* **The control panel** leaves the place to these settings, so that their rules hold, unless you choose another
+  provider there or they lead to several.
 
 ## Tasks
 

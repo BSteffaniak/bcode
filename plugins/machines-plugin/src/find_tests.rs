@@ -57,6 +57,8 @@ pub struct Fake {
     pub sizes: Option<SizeList>,
     /// So many first questions about its sizes fail.
     pub sizes_fail: usize,
+    /// So many first machines are not made.
+    pub create_fails: usize,
     /// Why it deletes nothing.
     pub keeps_all: Option<&'static str>,
     pub room: Option<Room>,
@@ -315,6 +317,9 @@ impl Fakes {
                     program: "sh".to_owned(),
                     args: args.collect(),
                 })
+            }
+            "create" if self.fails_now(&format!("machines of {id}"), fake.create_fails) => {
+                return ServiceResponse::error("failed", "the connection ended".to_owned());
             }
             "create" => {
                 let wanted: api::CreateRequest = decode_service_message(body).expect("create");

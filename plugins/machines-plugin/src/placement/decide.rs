@@ -360,6 +360,7 @@ fn candidate(facts: &Facts<'_>, target: &Target, told: &Told, size: Size) -> Can
         provider: target.settings.provider.clone(),
         awake: vec![(now, ends)],
         gone: None,
+        missing: None,
         keeps_disk: !told.disposable,
         unit: price.map_or_default(|price| price.unit.clone()),
         // Steps and the least time are in the hours.
@@ -531,12 +532,13 @@ fn counted(facts: &Facts<'_>, target: &Target, told: &Told, candidate: &Candidat
             text: full,
         });
     }
-    if target.settings.within_plan && candidate.planned_hours < question.need.hours {
-        let known = candidate.commitment.plan_per_hour > 0.0 && told.allowance.is_some();
-        let renews = told
-            .allowance
-            .as_ref()
-            .is_some_and(|allowance| allowance.renews_at.is_some());
+    // What others take of it may be all that seems to be left.
+    let allowance = told.allowance.as_ref();
+    let known = allowance.is_some_and(|allowance| allowance.used_per_hour.is_some())
+        && candidate.commitment.plan_per_hour > 0.0;
+    let is_planned = known && candidate.planned_hours >= question.need.hours;
+    if target.settings.within_plan && !is_planned {
+        let renews = allowance.is_some_and(|allowance| allowance.renews_at.is_some());
         reasons.push(if known {
             Reason {
                 kind: Kind::Limit { later: renews },
@@ -904,7 +906,10 @@ mod tests {
         };
         let mut unknown = market().remove(3).1;
         unknown.allowance = None;
-        for silent in [Told::default(), unknown] {
+        // Others may take all that is left.
+        let mut partly = market().remove(3).1;
+        partly.allowance.as_mut().expect("plan").used_per_hour = None;
+        for silent in [Told::default(), unknown, partly] {
             refuses(&within, &silent, Kind::Limit { later: false });
         }
         // What a provider says of itself only warns.

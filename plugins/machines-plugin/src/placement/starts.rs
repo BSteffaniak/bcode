@@ -3,7 +3,10 @@
 //! One file is the reservation and the record, so these cannot disagree. No service is asked while
 //! the lock for all of them is held.
 use super::{limits::Commitment, size::Need};
-use crate::providers::{LIST_LIMIT, Provider, Providers, Tried};
+use crate::{
+    providers::{LIST_LIMIT, Provider, Providers, Tried},
+    record::Named,
+};
 use bcode_machine_models::{LATE_SECONDS, Machine, MachineCreateRequest, Refused};
 use serde::{Deserialize, Serialize};
 use std::{fs::File, path::PathBuf, time::Duration};
@@ -11,6 +14,8 @@ use std::{fs::File, path::PathBuf, time::Duration};
 const VERSION: u32 = 1;
 /// How long nobody may create a machine after it was asked for, in seconds.
 const CREATE_WITHIN: u64 = 300;
+/// How long a service may take to show a machine in its list, in seconds since it was asked for.
+const SHOWN_AFTER: u64 = CREATE_WITHIN + LATE_SECONDS;
 /// How long clients go on looking for a machine that a failing service may show late, in seconds.
 const LOOK_FOR: u64 = 24 * 60 * 60;
 /// How long a start is remembered once it costs nothing more, in seconds. Longer than any period.
@@ -88,6 +93,10 @@ pub struct Start {
     pub name: String,
     pub at: u64,
     pub state: State,
+    /// When the provider was asked, and then when the machine was made. Zero in earlier files.
+    pub since: u64,
+    /// Another machine may have its name, as the provider lists none. What it reserved stays.
+    pub name_is_free: bool,
     /// Why it is where it is.
     pub why: String,
     pub need: Need,
@@ -117,6 +126,7 @@ impl Start {
     /// can find out later what became of it.
     pub fn ask(&mut self, clock: Clock, project: Option<String>, is_attempt: bool) {
         self.state = State::Asked;
+        self.since = clock.wall;
         self.attempt = is_attempt.then(|| Attempt {
             name: self.id.clone(),
             create_before: clock.wall + CREATE_WITHIN,
@@ -135,6 +145,7 @@ impl Start {
         match tried {
             Tried::Made(machine) => {
                 self.state = State::Made;
+                self.since = clock.wall;
                 self.machine = Some(machine.id.clone());
                 true
             }
@@ -167,7 +178,22 @@ impl Start {
     /// Whether its machine may be there, or will be.
     pub fn may_exist(&self, now: u64) -> bool {
         let is_there = self.commitment.keeps_disk || self.commitment.is_awake(now);
-        self.state != State::Refused && self.commitment.gone.is_none() && is_there
+        self.state != State::Refused && self.commitment.left().is_none() && is_there
+    }
+
+    /// Whether its provider's list must show the machine by now, if there is one.
+    const fn is_shown(&self, now: u64) -> bool {
+        let since = if self.since > self.at {
+            self.since
+        } else {
+            self.at
+        };
+        since + SHOWN_AFTER < now
+    }
+
+    /// Whether the user means it.
+    fn is_called(&self, name: &str) -> bool {
+        self.id == name || Named::new(name).is(&self.commitment.provider, &self.name)
     }
 
     /// Whether nothing has to be remembered of it any more.
@@ -176,13 +202,21 @@ impl Start {
             State::Refused => self.at,
             // Nobody will ever know. By then even a disk that is kept would have been noticed.
             State::Asked if self.attempt.is_none() => self.commitment.ends(),
-            State::Done if self.commitment.gone.is_some() || !self.commitment.keeps_disk => {
+            State::Done if self.commitment.left().is_some() || !self.commitment.keeps_disk => {
                 self.commitment.ends()
             }
             _ => return false,
         };
         costs.saturating_add(REMEMBER) < now
     }
+}
+
+/// A machine that its provider's list should have.
+#[derive(Debug)]
+pub struct Listed {
+    pub id: String,
+    /// It was missing the last time.
+    pub is_missing: bool,
 }
 
 /// All starts of this computer.
@@ -217,6 +251,7 @@ impl Ledger {
         let is_open = |start: &&Start| {
             matches!(start.state, State::Chosen | State::Asked | State::Made)
                 && start.name == name
+                && !start.name_is_free
                 && start.may_exist(now)
         };
         self.starts.iter().find(is_open).map_or(Ok(()), |start| {
@@ -254,8 +289,9 @@ impl Failure {
             Self::Refused(text) | Self::Other(text) => text,
             Self::Unclear(text) => format!(
                 "{text}\nNobody knows whether {name} was made: look for it with `bcode machine \
-                 list`. Its name is taken and limits count it until `bcode machine queue release \
-                 {name}`."
+                 list`. Limits count it until `bcode machine queue release {name}`. Without that, \
+                 its name can be used again after ten minutes, when its provider lists no such \
+                 machine."
             ),
         }
     }
@@ -579,19 +615,35 @@ impl Starts {
             .collect()
     }
 
-    /// The machines that a provider made for this computer, which its list must have by now.
-    pub fn listed(&self, provider: &str, now: u64) -> Vec<String> {
+    /// The machines that a provider made for this computer and nobody deleted here, which its list
+    /// must have by now.
+    pub fn listed(&self, provider: &str, now: u64) -> Vec<Listed> {
         let starts = self.read().starts.into_iter();
         starts
             .filter(|start| {
                 matches!(start.state, State::Made | State::Done)
                     && start.commitment.provider == provider
-                    && start.may_exist(now)
-                    // A service may show a new one late.
-                    && start.at + CREATE_WITHIN + LATE_SECONDS < now
+                    && start.commitment.gone.is_none()
+                    && start.is_shown(now)
             })
-            .filter_map(|start| start.machine)
+            .filter_map(|start| {
+                Some(Listed {
+                    is_missing: start.commitment.missing.is_some(),
+                    id: start.machine?,
+                })
+            })
             .collect()
+    }
+
+    /// The machines of a name that count.
+    pub fn made(&self, name: &str, now: u64) -> Vec<Start> {
+        let mut starts = self.read().starts;
+        starts.retain(|start| {
+            matches!(start.state, State::Made | State::Done)
+                && start.is_called(name)
+                && start.may_exist(now)
+        });
+        starts
     }
 
     /// Have every start that made this machine follow a change of it.
@@ -613,7 +665,10 @@ impl Starts {
 
     /// A machine runs until then, from now on.
     pub fn runs(&self, provider: &str, id: &str, now: u64, until: u64) -> Result<(), String> {
-        self.follow(provider, id, |start| start.commitment.run(now, until))
+        self.follow(provider, id, |start| {
+            start.commitment.missing = None;
+            start.commitment.run(now, until);
+        })
     }
 
     /// It is off, and only its disk may still cost something.
@@ -627,6 +682,11 @@ impl Starts {
         })
     }
 
+    /// Its provider's list lacks it since then, or shows it again.
+    pub fn is_missing(&self, provider: &str, id: &str, since: Option<u64>) -> Result<(), String> {
+        self.follow(provider, id, |start| start.commitment.missing = since)
+    }
+
     pub fn is_now(&self, provider: &str, old: &str, new: &str, name: &str) -> Result<(), String> {
         self.follow(provider, old, |start| {
             start.machine = Some(new.to_owned());
@@ -634,8 +694,7 @@ impl Starts {
         })
     }
 
-    /// Give up starts of which nobody knows whether they made a machine. When there are none of the
-    /// name, limits no longer count its machine, which may be gone. Returns how many.
+    /// Give up starts of which nobody knows whether they made a machine. Returns how many.
     pub fn release(&self, name: &str) -> Result<usize, String> {
         let ledger = self.read();
         let mut released = 0;
@@ -645,12 +704,11 @@ impl Starts {
                 .map_err(|error| failed(&self.file(name), &error))?;
             released += 1;
         }
-        let now = crate::cli::now();
-        let named = ledger.starts.into_iter();
-        let named = named.filter(|start| start.name == name || start.id == name);
-        let (open, made): (Vec<_>, Vec<_>) =
-            named.partition(|start| matches!(start.state, State::Chosen | State::Asked));
-        for start in open {
+        for start in ledger.starts {
+            let is_open = matches!(start.state, State::Chosen | State::Asked);
+            if !(is_open && start.is_called(name)) {
+                continue;
+            }
             let mut held = self
                 .take(&start.id)
                 .ok_or_else(|| format!("{name} is being made just now"))?;
@@ -658,21 +716,35 @@ impl Starts {
             held.save()?;
             released += 1;
         }
-        if released > 0 {
-            return Ok(released);
-        }
-        for start in made.iter().filter(|start| start.may_exist(now)) {
-            let mut held = self
-                .take(&start.id)
-                .ok_or_else(|| format!("{name} is being made just now"))?;
-            held.finish()?;
-            if let Some(id) = &held.start.machine {
-                self.is_gone(&held.start.commitment.provider, id, now)?;
-                released += 1;
-            }
-        }
         Ok(released)
     }
+
+    /// Limits no longer count this machine, which the user says is gone.
+    pub fn give_up(&self, start: &Start, now: u64) -> Result<(), String> {
+        let mut held = self
+            .take(&start.id)
+            .ok_or_else(|| format!("{} is being made just now", start.name))?;
+        held.finish()?;
+        let id = held.start.machine.as_deref().unwrap_or_default();
+        self.is_gone(&held.start.commitment.provider, id, now)
+    }
+}
+
+/// Let another machine have the name of a start that nobody can look for, once its provider lists
+/// none of that name. It may still have made one, so that what is reserved stays.
+async fn free_name(providers: &Providers<'_>, mut held: Held) -> Result<(), String> {
+    let start = &held.start;
+    if start.name_is_free || !start.is_shown(crate::cli::now()) {
+        return Ok(());
+    }
+    let provider = providers.named(&start.commitment.provider).await?;
+    let list = tokio::time::timeout(LIST_LIMIT, provider.machines()).await;
+    let list = list.map_err(|_| provider.says("did not list its machines in time"))??;
+    if list.problems.is_empty() && list.machines.iter().all(|one| one.name != start.name) {
+        held.start.name_is_free = true;
+        held.save()?;
+    }
+    Ok(())
 }
 
 async fn settle_one(
@@ -689,7 +761,7 @@ async fn settle_one(
     }
     if was != State::Made {
         let Some(attempt) = held.start.attempt.clone() else {
-            return Ok(());
+            return free_name(providers, held).await;
         };
         let provider = providers.named(&held.start.commitment.provider).await?;
         let tried = look(provider, &attempt, &held.start.name).await;
