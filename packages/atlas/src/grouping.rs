@@ -1,7 +1,8 @@
 //! Zone grouping strategies and view filters.
 //!
 //! Grouping is pure: a session summary and the view's strategies determine its zone path,
-//! so zone identities are stable across reloads.
+//! so zone identities are stable across reloads. Those of plugin strategies are only as
+//! stable as the [`PluginGrouper`]'s answers.
 
 use std::path::{Component, Path};
 
@@ -32,8 +33,10 @@ impl PluginGrouper for NoPluginGroupers {
     }
 }
 
-/// Split a working directory into its project root and worktree name (`None` for the
-/// primary checkout).
+/// Split a working directory into its project root and worktree name (`None` outside a
+/// Bcode-managed worktree).
+///
+/// Outside one, the directory itself is the root, even when it is inside a repository.
 #[must_use]
 pub fn project_and_worktree(directory: &Path) -> (String, Option<String>) {
     let components: Vec<Component<'_>> = directory.components().collect();
