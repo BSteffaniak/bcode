@@ -11,7 +11,9 @@ use crate::{
     claude::write_private,
     cli::{DEFAULT_HOURS, replaced_by_sync},
     config::Settings,
-    copy, credentials, record,
+    copy, credentials,
+    placement::repository,
+    record,
 };
 use bcode_machine_models::{Ability, SnapshotState};
 use bcode_machines_ui::{
@@ -261,13 +263,15 @@ impl MachinesHost for Host {
             };
             match Settings::load() {
                 Ok(settings) => {
-                    let project = (crate::cli::origin().await).as_deref().and_then(project);
+                    let origin = crate::cli::origin().await;
+                    let project = origin.as_deref().and_then(project);
+                    let repository = origin.as_deref().and_then(repository);
                     let known = watch.read(|seen| makers(&seen.providers));
                     let mut choices = Choices {
                         project,
                         last_provider: last_provider(),
                         snapshots: kept.lock().unwrap_or_else(PoisonError::into_inner).clone(),
-                        ..choices(&settings, &known)
+                        ..choices(&settings, repository.as_deref(), &known)
                     };
                     // Providers may take long to tell their snapshots, and nobody waits for that.
                     if !tell(FeedEvent::Snapshot(choices.clone())).await {
@@ -425,27 +429,46 @@ fn makers(providers: &[Known]) -> Vec<Maker> {
     makers.collect()
 }
 
-/// What the settings say about new machines of each kind at each provider.
-fn configured(settings: &Settings, makers: &[Maker]) -> Vec<Configured> {
+/// What the settings say about new machines of each kind at each provider, for work on this
+/// repository.
+fn configured(settings: &Settings, repository: Option<&str>, makers: &[Maker]) -> Vec<Configured> {
     let profiles = settings.profiles().map(|(name, _)| Some(name));
     let only = makers.iter().filter(|one| one.ready).count() == 1;
-    let names_a_target = settings.names_a_target();
     let mut configured = Vec::new();
     for profile in profiles.chain([None]) {
-        let Ok(usual) = settings.unplaced(profile) else {
-            continue;
-        };
+        let place = settings.usual_place(profile, repository);
+        let leads_to = settings.providers_of(&place);
+        let targets = place.0.iter();
+        let targets: Vec<_> = targets
+            .flat_map(|name| settings.placement.targets_of(name))
+            .collect();
         for maker in makers {
-            // Without a name the only one is taken, with the size that is set for no provider. A
-            // target may lead elsewhere than the form shows.
-            let named = usual.provider.is_some() || names_a_target || !(only && maker.ready);
-            let Ok(placed) = settings.placed(profile, &maker.id, false, named) else {
+            // Whoever names a provider passes over limits, so that is done only where the settings
+            // may lead to another one. Without any, the only one is taken.
+            let named = if leads_to.is_empty() {
+                !(only && maker.ready)
+            } else {
+                leads_to.iter().any(|id| *id != maker.id)
+            };
+            // The general size is not for a target.
+            let is_elsewhere = named || place.0.is_some();
+            let Ok(placed) = settings.placed(profile, &maker.id, false, is_elsewhere) else {
                 continue;
+            };
+            let size = match &targets[..] {
+                // Among several, what the work needs decides.
+                [(_, target)] if !named => match target.size.list() {
+                    [] => placed.size,
+                    [only] => Some(only.clone()),
+                    _ => None,
+                },
+                [_, _, ..] if !named => None,
+                _ => placed.size,
             };
             configured.push(Configured {
                 profile: profile.map(str::to_owned),
                 provider: maker.id.clone(),
-                size: placed.size,
+                size,
                 hours: placed.hours.unwrap_or(DEFAULT_HOURS),
                 named,
             });
@@ -471,7 +494,7 @@ fn note_provider(provider: &str) {
     }
 }
 
-fn choices(settings: &Settings, makers: &[Maker]) -> Choices {
+fn choices(settings: &Settings, repository: Option<&str>, makers: &[Maker]) -> Choices {
     let mut harnesses = BTreeSet::new();
     let usual = settings.unplaced(None).ok();
     harnesses.extend(usual.and_then(|usual| usual.agent.harness().map(str::to_owned)));
@@ -481,14 +504,13 @@ fn choices(settings: &Settings, makers: &[Maker]) -> Choices {
         about: None,
     };
     let profile = settings.profile(None).ok().flatten();
-    let placed = settings.unplaced(profile.as_deref()).ok();
-    let (target, _) = settings.usual_place(profile.as_deref(), None);
-    let of_target = target.and_then(|name| settings.placement.targets.get(&name));
-    let of_target = of_target.map(|target| target.provider.clone());
+    let place = settings.usual_place(profile.as_deref(), repository);
+    let mut leads_to = settings.providers_of(&place).into_iter();
+    let usual_provider = leads_to.next().filter(|_| leads_to.next().is_none());
     Choices {
-        usual_provider: placed.and_then(|placed| placed.provider).or(of_target),
+        usual_provider: usual_provider.map(str::to_owned),
         last_provider: None,
-        configured: configured(settings, makers),
+        configured: configured(settings, repository, makers),
         project: None,
         profiles: settings
             .profiles()
@@ -715,7 +737,8 @@ mod tests {
 
     fn chosen(text: &str, makers: &[Maker]) -> Choices {
         let table = text.parse::<toml::Table>().expect("toml");
-        choices(&Settings::parse(table.into()).expect("settings"), makers)
+        let settings = Settings::parse(table.into()).expect("settings");
+        choices(&settings, Some("github.com/me/web"), makers)
     }
 
     #[test]
@@ -733,24 +756,61 @@ mod tests {
     }
 
     #[test]
-    fn a_target_in_the_settings_leads_nowhere_else_than_the_form_shows() {
+    fn a_configured_place_is_left_to_the_settings_unless_it_may_lead_elsewhere() {
         let targets = "
             [placement.targets.near]
+            provider = \"one\"
+            size = \"small\"
+            [placement.targets.wide]
+            provider = \"one\"
+            size = [\"small\", \"large\"]
+            [placement.targets.far]
             provider = \"two\"
+            [placement.groups.same]
+            of = [\"near\", \"wide\"]
+            [placement.groups.both]
+            of = [\"near\", \"far\"]
         ";
-        let alone = [maker("one", true), maker("two", false)];
-        let named = |text: &str| {
-            let choices = chosen(&format!("{text}\n{targets}"), &alone);
-            let all: Vec<_> = choices.configured.iter().map(|one| one.named).collect();
-            (choices.usual_provider, all)
+        let both = [maker("one", true), maker("two", true)];
+        let told = |text: &str| {
+            let choices = chosen(&format!("{text}\n{targets}"), &both);
+            let last = choices.configured.len() - 2;
+            let [one, two] = &choices.configured[last..] else {
+                panic!("one of each provider");
+            };
+            (
+                choices.usual_provider,
+                [one.named, two.named],
+                one.size.clone(),
+            )
         };
-        let two = Some("two".to_owned());
-        assert_eq!(named(""), (None, vec![false, true]));
-        assert_eq!(named("target = \"near\""), (two, vec![true; 2]));
-        let profile = "[profiles.heavy]\ntarget = \"near\"";
-        assert_eq!(named(profile), (None, vec![true; 4]));
-        let project = "[placement.projects.\"github.com/me/web\"]\ntarget = \"near\"";
-        assert_eq!(named(project), (None, vec![true; 2]));
+        let (one, two) = (Some("one".to_owned()), Some("two".to_owned()));
+        let small = Some("small".to_owned());
+        assert_eq!(told(""), (None, [true, true], None));
+        let near = told("target = \"near\"");
+        assert_eq!(near, (one.clone(), [false, true], small));
+        // The work decides which of the sizes it is.
+        for name in ["wide", "same"] {
+            let several = told(&format!("target = \"{name}\""));
+            assert_eq!(several, (one.clone(), [false, true], None));
+        }
+        assert_eq!(told("target = \"both\"").1, [true, true]);
+        let provider = told("provider = \"one\"");
+        assert_eq!(provider, (one, [false, true], None));
+        // The project that the form is opened in counts, and others do not.
+        let project = |name: &str| {
+            let text = "provider = \"one\"\n[placement.projects.\"github.com/me/";
+            told(&format!("{text}{name}\"]\ntarget = \"far\""))
+        };
+        assert_eq!(project("web").0, two);
+        assert_eq!(project("web").1, [true, false]);
+        assert_eq!(project("api").1, [false, true]);
+        // A profile comes before both.
+        let text = "[profiles.heavy]\ntarget = \"far\"\n\
+                    [placement.projects.\"github.com/me/web\"]\ntarget = \"near\"";
+        let all = chosen(&format!("{text}\n{targets}"), &both).configured;
+        let named: Vec<_> = all.iter().map(|one| one.named).collect();
+        assert_eq!(named, [true, false, false, true]);
     }
 
     #[test]
@@ -772,7 +832,9 @@ mod tests {
             let mut all = choices.configured.iter();
             let one = all.find(|one| one.profile == heavy && one.provider == provider);
             let one = one.expect("known");
-            assert!(one.named && (one.hours - 3.0).abs() < 0.01);
+            // Its own provider is where it goes without a name, so that limits hold.
+            assert_eq!(one.named, provider != "one");
+            assert!((one.hours - 3.0).abs() < 0.01);
             one.size.clone()
         };
         assert_eq!(size("one").as_deref(), Some("large"));

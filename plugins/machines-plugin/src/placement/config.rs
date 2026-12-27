@@ -247,6 +247,19 @@ impl PlacementConfig {
         ))
     }
 
+    /// The target of this name, or those of the group.
+    pub fn targets_of<'s>(&'s self, name: &'s str) -> Vec<(&'s str, &'s TargetConfig)> {
+        let group = self.groups.get(name);
+        let members = group.map_or_else(
+            || vec![name],
+            |group| group.of.iter().map(|member| &**member).collect(),
+        );
+        let targets = members.into_iter();
+        targets
+            .filter_map(|name| Some((name, self.targets.get(name)?)))
+            .collect()
+    }
+
     /// The groups that a target is in.
     pub fn groups_of<'s>(
         &'s self,

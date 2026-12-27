@@ -9,7 +9,10 @@ use crate::{
 use bcode_config::{BcodeConfig, ConfigLoadOverrides};
 use clap::Args;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 use toml::{Table, Value};
 
 const PLUGIN_ID: &str = "bcode.machines";
@@ -387,15 +390,16 @@ impl Settings {
             .unwrap_or_default()
     }
 
-    /// Whether a target is configured for any new machine, so that what the settings say of
-    /// providers does not tell where one goes.
-    #[cfg(feature = "tui")]
-    pub fn names_a_target(&self) -> bool {
-        let profiles = self.profiles.values().map(|profile| &profile.settings);
-        let mut levels = std::iter::once(&self.general).chain(profiles);
-        let mut projects = self.placement.projects.values();
-        levels.any(|level| level.contains_key("target"))
-            || projects.any(|project| project.target.is_some())
+    /// The providers that such a place can lead to, or none when nothing is configured.
+    pub fn providers_of<'s>(
+        &'s self,
+        (target, provider): &'s (Option<String>, Option<String>),
+    ) -> BTreeSet<&'s str> {
+        let targets = target
+            .iter()
+            .flat_map(|name| self.placement.targets_of(name));
+        let targets = targets.map(|(_, target)| &*target.provider);
+        targets.chain(provider.as_deref()).collect()
     }
 
     /// What a profile's work needs, and what all work needs.
