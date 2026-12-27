@@ -34,6 +34,10 @@ impl Begun {
                 Command::Create(new) => Some(new.name.clone()),
                 _ => None,
             },
+            on: match &operation.command {
+                Command::Task { machine, .. } => Some(machine.clone()),
+                _ => None,
+            },
             why: why.and_then(|why| Some(why.lines().next()?.to_owned())),
             operation: Some(operation.id),
         }
@@ -54,6 +58,8 @@ pub struct Begun {
     text: String,
     /// The name of the machine that was to be made for it, which may be there by now.
     machine: Option<String>,
+    /// The machine that was there already and was to do it.
+    on: Option<MachineKey>,
     /// Why it was not started there.
     why: Option<String>,
     /// The operation that failed.
@@ -94,6 +100,9 @@ fn terms(form: &Form<Purpose>) -> Option<String> {
 pub(super) fn suit_work(form: &mut Form<Purpose>) {
     if form.purpose != Purpose::Work {
         return;
+    }
+    for field in &mut form.fields {
+        field.forget_other_place();
     }
     let spot = form.field("where").and_then(Field::spot);
     let place = spot.map(|spot| spot.place.clone());
@@ -253,13 +262,16 @@ impl MachinesUi {
             let made = machines.find(|one| one.name == *name && Self::can_use(one))?;
             Some(made.key.clone())
         });
+        // Why it failed there says nothing about another place.
+        let failed_on = made.clone().or_else(|| begun.on.clone());
         let on = on.cloned().or(made);
         let place = on.map(Place::On).or_else(|| self.usual_place(choices));
         let mut form = self.work_form(choices, place.as_ref(), &[]);
         for field in &mut form.fields {
             match &*field.id {
                 "task" => *field = Field::text("task", "What is to be done?", &begun.text, 6),
-                "where" if matches!(field.place(), Some(Place::On(_))) => {
+                "where" if matches!(field.place(), Some(Place::On(key)) if Some(key) == failed_on.as_ref()) =>
+                {
                     field.error =
                         (begun.why.as_ref()).map(|why| format!("It failed before: {why}"));
                 }
@@ -597,9 +609,14 @@ impl MachinesUi {
         } else {
             ("it is ready", Action::Task, "starts work")
         };
-        let Some(machine) = key.filter(|_| waits) else {
-            let next = self.keys.get(&next);
+        let Some(machine) = key.clone().filter(|_| waits) else {
+            // Where the user is at this machine, another agent of it may be shown, and stays.
+            let here = has_task && self.selected_machine().map(|one| &one.key) == key.as_ref();
+            let next = self.keys.get(&next).filter(|_| !here);
             let next = next.map_or_else(String::new, |key| format!(". There, {key} {then}"));
+            if let (false, Some(machine), Some(session)) = (here, key, &outcome.session) {
+                self.tasked.insert(machine, session.clone());
+            }
             return self.say(format!("{name}: {ready}{next}"), Tone::Done, now);
         };
         self.say(format!("{name}: {ready}"), Tone::Done, now);

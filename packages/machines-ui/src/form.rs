@@ -79,6 +79,8 @@ pub enum Control {
     Places {
         spots: Vec<Spot>,
         chosen: Cell<Option<usize>>,
+        /// Another one was chosen since this was asked last.
+        changed: Cell<bool>,
     },
     /// Shows the fields after it, or not.
     Fold(Cell<bool>),
@@ -111,8 +113,12 @@ impl Field {
 
     /// One of these places.
     pub fn places(id: &str, label: &str, spots: Vec<Spot>, chosen: Option<usize>) -> Self {
-        let chosen = Cell::new(chosen);
-        Self::new(id, label, Control::Places { spots, chosen })
+        let control = Control::Places {
+            spots,
+            chosen: Cell::new(chosen),
+            changed: Cell::new(false),
+        };
+        Self::new(id, label, control)
     }
 
     /// What shows the fields after it.
@@ -123,7 +129,7 @@ impl Field {
     /// The place that is chosen, with what is known of it.
     pub fn spot(&self) -> Option<&Spot> {
         match &self.control {
-            Control::Places { spots, chosen } => spots.get(chosen.get()?),
+            Control::Places { spots, chosen, .. } => spots.get(chosen.get()?),
             _ => None,
         }
     }
@@ -165,16 +171,30 @@ impl Field {
 
     /// Choose this place, if it can be.
     pub fn choose(&self, at: usize) {
-        if let Control::Places { spots, chosen } = &self.control
+        if let Control::Places {
+            spots,
+            chosen,
+            changed,
+        } = &self.control
             && spots.get(at).is_some_and(|spot| spot.refusal.is_none())
+            && chosen.replace(Some(at)) != Some(at)
         {
-            chosen.set(Some(at));
+            changed.set(true);
+        }
+    }
+
+    /// Forget what was wrong with the place that was chosen, once another one is.
+    pub fn forget_other_place(&mut self) {
+        if let Control::Places { changed, .. } = &self.control
+            && changed.take()
+        {
+            self.error = None;
         }
     }
 
     /// Choose the next place that can be, or the one before, if there is any.
     fn step_place(&self, forward: bool) {
-        let Control::Places { spots, chosen } = &self.control else {
+        let Control::Places { spots, chosen, .. } = &self.control else {
             return;
         };
         let can = |at: &usize| spots[*at].refusal.is_none();
@@ -183,8 +203,8 @@ impl Field {
             (Some(at), true) => (at + 1..spots.len()).find(can),
             (Some(at), false) => (0..at).rev().find(can),
         };
-        if next.is_some() {
-            chosen.set(next);
+        if let Some(next) = next {
+            self.choose(next);
         }
     }
 

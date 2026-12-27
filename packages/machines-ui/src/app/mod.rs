@@ -238,6 +238,9 @@ pub struct MachinesUi {
     /// The agent that is shown for a selected machine. It stays the same while others there get
     /// more urgent.
     lead: Option<(MachineKey, String)>,
+    /// Agents that got a task while the user was elsewhere. Each is shown when its machine is
+    /// selected next.
+    tasked: BTreeMap<MachineKey, String>,
     /// Since when something else is selected or aimed at than the user chose, as that is gone.
     moved: Option<Instant>,
     /// Where the search for those that need somebody began, and where it is now.
@@ -379,6 +382,7 @@ impl MachinesUi {
             selected: None,
             row: 0,
             lead: None,
+            tasked: BTreeMap::new(),
             moved: None,
             search: None,
             marked: BTreeSet::new(),
@@ -864,8 +868,10 @@ impl MachinesUi {
         {
             return;
         }
-        let leading = machine.and_then(MachineStatus::leading_agent);
-        self.lead = leading.map(|agent| (key.clone(), agent.id.clone()));
+        let tasked = self.tasked.remove(key);
+        let tasked = tasked.and_then(|session| machine?.agent(&session));
+        let shown = tasked.or_else(|| machine.and_then(MachineStatus::leading_agent));
+        self.lead = shown.map(|agent| (key.clone(), agent.id.clone()));
     }
 
     /// Show the newest of the conversation and the beginning of everything else.

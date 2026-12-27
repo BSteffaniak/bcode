@@ -581,11 +581,11 @@ impl MachinesUi {
     }
 
     /// Whether the list shows what this made, so that the user can be led there: its machine, and
-    /// its session where the panel shows that itself.
+    /// its session, unless that opens at once and outside the panel.
     fn is_listed(&self, operation: &Operation, outcome: &Outcome) -> bool {
+        let opens = self.host.can_open() && self.looks_at(operation);
         let shows = |made: &MachineStatus| {
-            (outcome.session.as_ref())
-                .is_none_or(|session| self.host.can_open() || made.agent(session).is_some())
+            (outcome.session.as_ref()).is_none_or(|session| opens || made.agent(session).is_some())
         };
         let mut machines = self.fleet.machines.iter();
         machines.any(|made| operation.is_about(made) && shows(made))

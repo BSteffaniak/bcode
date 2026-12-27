@@ -626,6 +626,77 @@ fn a_start_that_failed_halfway_goes_on_with_its_machine() {
 }
 
 #[test]
+fn why_a_start_failed_is_told_at_its_own_machine_only() {
+    let mut panel = Panel::with(two(), WIDE);
+    let given = started(&mut panel);
+    panel.show(with_new());
+    let failed = |given: Given, why| given.done.send(Err(HostError::failed(why)));
+    failed(given, "no harness").expect("waited for");
+    panel.settle();
+    panel.pause();
+    // The text is offered at another machine too, but it did not fail there.
+    panel.click("two");
+    panel.keys("t");
+    let text = panel.text();
+    assert!(text.contains("Start work on two"), "{text}");
+    assert!(text.contains("Fix the cart"), "{text}");
+    assert!(!text.contains("It failed before"), "{text}");
+    panel.keys("enter");
+    let given = panel.given().pop().expect("a task");
+    failed(given, "no space").expect("waited for");
+    panel.settle();
+    panel.pause();
+    panel.keys("t");
+    let text = panel.text();
+    assert!(text.contains("Start work on two"), "{text}");
+    assert!(text.contains("It failed before: no space"), "{text}");
+}
+
+#[test]
+fn what_is_wrong_with_a_place_goes_away_with_the_choice() {
+    let mut panel = Panel::with(two(), WIDE);
+    let given = started(&mut panel);
+    panel.show(with_new());
+    let failed = Err(HostError::failed("no harness"));
+    given.done.send(failed).expect("waited for");
+    panel.settle();
+    panel.pause();
+    panel.keys("c tab");
+    assert!(panel.text().contains("It failed before"));
+    panel.keys("up");
+    let text = panel.text();
+    assert!(!text.contains("Start work on shop-1"), "{text}");
+    assert!(!text.contains("It failed before"), "{text}");
+}
+
+#[test]
+fn the_message_leads_to_the_agent_that_got_the_task() {
+    let mut panel = Panel::with(two(), WIDE);
+    let given = started(&mut panel);
+    panel.pause();
+    panel.keys("down");
+    let mut made = with_new();
+    let older = agent("old", "Old work", Doing::NeedsAnswer);
+    let new = std::mem::replace(&mut made.machines[2].agents, vec![older]);
+    panel.show(made.clone());
+    done(&mut panel, given, Some("s1"));
+    let told = "shop-1: the agent has the task";
+    assert!(!panel.text().contains(told), "its agent is not listed yet");
+    made.machines[2].agents.extend(new);
+    panel.show(made);
+    let text = panel.text();
+    assert!(
+        text.contains(told) && text.contains("There, o opens it"),
+        "{text}"
+    );
+    panel.pause();
+    panel.click("shop-1");
+    panel.pause();
+    panel.keys("o");
+    assert_eq!(opened(&panel), ["s1"]);
+}
+
+#[test]
 fn texts_of_two_starts_are_both_kept() {
     let mut panel = Panel::with(two(), WIDE);
     let first = started(&mut panel);

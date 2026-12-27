@@ -362,7 +362,7 @@ fn options<'a>(
             let mark = if open.get() { "▾" } else { "▸" };
             Options::Fold(id(0), format!("{mark} {}", field.label))
         }
-        Control::Places { spots, chosen } => {
+        Control::Places { spots, chosen, .. } => {
             let mut views = Vec::new();
             for (at, spot) in spots.iter().enumerate() {
                 clicks.push((id(at), Click::Toggle(index, at)));
