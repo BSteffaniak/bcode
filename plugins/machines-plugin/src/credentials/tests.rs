@@ -145,6 +145,8 @@ impl Service {
                     reason: Some("so it is".to_owned()),
                     account: Some("me".to_owned()),
                     ends_at: None,
+                    used_up: false,
+                    usable_at: None,
                 })
             }
             "revoke" => {

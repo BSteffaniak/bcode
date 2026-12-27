@@ -7,6 +7,7 @@ use bcode_machine_models::credential::{
     CredentialStanding, CredentialSteps,
 };
 use bmux_plugin_sdk::author::{self, Call};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     future::{Future, ready},
@@ -100,8 +101,11 @@ async fn check(file: &str, claude: &std::ffi::OsStr) -> author::Result<Credentia
     let told = |standing, reason: Option<String>| CredentialCheck {
         standing,
         reason,
+        // A token of `claude setup-token` tells nobody whose it is.
         account: None,
         ends_at: None,
+        used_up: false,
+        usable_at: None,
     };
     let text = std::fs::read_to_string(file).map_err(failed)?;
     let token = match parse_setup_token(&text) {
@@ -113,7 +117,9 @@ async fn check(file: &str, claude: &std::ffi::OsStr) -> author::Result<Credentia
     let mut command = Command::new(claude);
     command
         .args(["-p", "--model", "haiku", "--max-turns", "1"])
-        .args(["--output-format", "json", "Answer with OK."])
+        // Only this format tells when a usage limit ends.
+        .args(["--output-format", "stream-json", "--verbose"])
+        .arg("Answer with OK.")
         .env("CLAUDE_CONFIG_DIR", directory.path())
         .env("CLAUDE_CODE_OAUTH_TOKEN", token)
         .current_dir(directory.path())
@@ -122,36 +128,72 @@ async fn check(file: &str, claude: &std::ffi::OsStr) -> author::Result<Credentia
         command.env_remove(name);
     }
     let unknown = |reason: &str| told(CredentialStanding::Unknown, Some(reason.to_owned()));
-    Ok(match bounded_output(command, LIMIT, MOST).await {
-        Ok((status, _)) if status.success() => told(CredentialStanding::Works, None),
-        Ok((_, answer)) if is_refusal(&answer) => told(
+    let Ok((status, answer)) = bounded_output(command, LIMIT, MOST).await else {
+        return Ok(unknown(
+            "Claude Code did not run here or did not answer; is it installed?",
+        ));
+    };
+    if status.success() {
+        return Ok(told(CredentialStanding::Works, None));
+    }
+    let answer = messages(&answer);
+    Ok(if is_refusal(&answer) {
+        told(
             CredentialStanding::Refused,
             Some("Claude refuses it".to_owned()),
-        ),
-        Ok(_) => unknown("Claude Code answered nothing; it may be at a usage limit"),
-        Err(_) => unknown("Claude Code did not run here or did not answer; is it installed?"),
+        )
+    } else if let Some(usable_at) = used_up(&answer) {
+        CredentialCheck {
+            used_up: true,
+            usable_at,
+            ..told(CredentialStanding::Works, None)
+        }
+    } else {
+        unknown("Claude Code did not answer the question")
     })
 }
 
-/// Whether Claude Code says that the token itself is the problem.
-fn is_refusal(answer: &[u8]) -> bool {
-    let Ok(answer) = serde_json::from_slice::<serde_json::Value>(answer) else {
-        return false;
-    };
-    if answer["api_error_status"] == 401 {
-        return true;
+/// What Claude Code printed, one message on each line.
+fn messages(output: &[u8]) -> Vec<Value> {
+    let lines = output.split(|byte| *byte == b'\n');
+    lines
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .collect()
+}
+
+/// How it ended, in small letters.
+fn result(messages: &[Value]) -> String {
+    let mut results = messages.iter().filter_map(|one| one["result"].as_str());
+    results.next_back().unwrap_or_default().to_lowercase()
+}
+
+/// Whether the token has reached a usage limit, with when that ends, where this is told.
+#[allow(clippy::option_option)] // Whether there is a limit, and whether its end is known.
+fn used_up(messages: &[Value]) -> Option<Option<u64>> {
+    let mut limits = messages.iter().map(|one| &one["rate_limit_info"]);
+    let reached = limits.rfind(|limit| limit["status"] == "rejected");
+    if let Some(limit) = reached {
+        return Some(limit["resetsAt"].as_u64());
     }
-    let text = answer["result"].as_str().unwrap_or_default().to_lowercase();
-    [
-        "401",
-        "authentication_error",
-        "invalid bearer token",
-        "token has expired",
-        "token has been revoked",
-        "token revoked",
-    ]
-    .iter()
-    .any(|part| text.contains(part))
+    let text = result(messages);
+    let says = text.contains("hit your") && text.contains("limit");
+    (says || text.contains("usage limit reached")).then_some(None)
+}
+
+/// Whether Claude Code says that the token itself is the problem.
+fn is_refusal(messages: &[Value]) -> bool {
+    let text = result(messages);
+    messages.iter().any(|one| one["api_error_status"] == 401)
+        || [
+            "401",
+            "authentication_error",
+            "invalid bearer token",
+            "token has expired",
+            "token has been revoked",
+            "token revoked",
+        ]
+        .iter()
+        .any(|part| text.contains(part))
 }
 
 #[cfg(all(test, unix))]
@@ -195,7 +237,7 @@ mod tests {
                 CredentialStanding::Refused,
             ),
             (
-                r#"echo '{"result":"You have hit your limit"}'; exit 1"#,
+                r#"echo '{"result":"API Error: 500 try later"}'; exit 1"#,
                 CredentialStanding::Unknown,
             ),
             ("exit 1", CredentialStanding::Unknown),
@@ -203,6 +245,22 @@ mod tests {
             let told = ask(script).await;
             assert_eq!(told.standing, standing, "{script}");
             assert!(!format!("{told:?}").contains("sk-ant"));
+            assert!(!told.used_up);
+        }
+        // A limit that was reached does not make the token a wrong one.
+        let limit = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1790000000}}"#;
+        let hit =
+            r#"{"type":"result","is_error":true,"result":"You\u0027ve hit your weekly limit"}"#;
+        for (lines, status, used_up, usable_at) in [
+            (vec![limit, hit], 1, true, Some(1_790_000_000)),
+            (vec![hit], 1, true, None),
+            // It goes on beyond the limit, for money.
+            (vec![limit], 0, false, None),
+        ] {
+            let script = format!("echo '{}'; exit {status}", lines.join("\n"));
+            let told = ask(&script).await;
+            assert_eq!(told.standing, CredentialStanding::Works, "{script}");
+            assert_eq!((told.used_up, told.usable_at), (used_up, usable_at));
         }
         std::fs::remove_file(&claude).expect("removed");
         let file = path("token").display().to_string();

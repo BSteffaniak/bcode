@@ -113,6 +113,8 @@ const fn standing(standing: CredentialStanding, reason: Option<String>) -> Crede
         reason,
         account: None,
         ends_at: None,
+        used_up: false,
+        usable_at: None,
     }
 }
 
