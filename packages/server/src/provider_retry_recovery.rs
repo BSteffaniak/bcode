@@ -102,30 +102,38 @@ pub async fn load(
             let Some(detail) = detail else {
                 return Ok(None);
             };
-            let checkpoint: RetryCheckpoint = serde_json::from_str(detail).map_err(|_| {
-                bcode_session::SessionError::EventSerialization(
-                    "retry recovery checkpoint is invalid".into(),
-                )
-            })?;
-            if !matches!(checkpoint.version, 1 | 2)
-                || (checkpoint.version == 1
-                    && (checkpoint.compaction.is_some() || checkpoint.compaction_plan.is_some()))
-                || (checkpoint.version == 2 && checkpoint.compaction.is_none())
-                || checkpoint
-                    .overflow_trigger
-                    .as_ref()
-                    .is_some_and(|trigger| !trigger.valid())
-                || (checkpoint.version == 1 && checkpoint.overflow_trigger.is_some())
-                || checkpoint.attempts.len() > 64
-            {
-                return Err(bcode_session::SessionError::EventSerialization(
-                    "retry recovery checkpoint is unsupported".into(),
-                ));
-            }
-            return Ok(Some(checkpoint));
+            return parse(detail).map(Some);
         }
     }
     Ok(None)
+}
+
+/// Read a checkpoint and refuse one this build does not support.
+///
+/// # Errors
+/// Invalid, unsupported or oversized checkpoints.
+pub fn parse(detail: &str) -> Result<RetryCheckpoint, bcode_session::SessionError> {
+    let checkpoint: RetryCheckpoint = serde_json::from_str(detail).map_err(|_| {
+        bcode_session::SessionError::EventSerialization(
+            "retry recovery checkpoint is invalid".into(),
+        )
+    })?;
+    if !matches!(checkpoint.version, 1 | 2)
+        || (checkpoint.version == 1
+            && (checkpoint.compaction.is_some() || checkpoint.compaction_plan.is_some()))
+        || (checkpoint.version == 2 && checkpoint.compaction.is_none())
+        || checkpoint
+            .overflow_trigger
+            .as_ref()
+            .is_some_and(|trigger| !trigger.valid())
+        || (checkpoint.version == 1 && checkpoint.overflow_trigger.is_some())
+        || checkpoint.attempts.len() > 64
+    {
+        return Err(bcode_session::SessionError::EventSerialization(
+            "retry recovery checkpoint is unsupported".into(),
+        ));
+    }
+    Ok(checkpoint)
 }
 
 pub async fn persist(
@@ -190,24 +198,47 @@ pub async fn preserve_abandoned(
             .await;
         return Ok(true);
     }
-    dispatch_checkpoint(state, session_id, work, turn_id, checkpoint).await
+    // Work whose original execution context is unavailable is preserved.
+    let dispatched = dispatch(
+        state,
+        session_id,
+        work.status,
+        turn_id,
+        checkpoint.activation_sequence,
+    )
+    .await?;
+    Ok(dispatched != Dispatched::NoSubmission)
 }
 
-async fn dispatch_checkpoint(
+/// What became of a turn that was offered to its session's runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dispatched {
+    /// The runtime runs it.
+    Accepted,
+    /// The runtime does something else. The turn is offered again when the session is next
+    /// recovered.
+    Busy,
+    /// The turn cannot run with the execution context its submission recorded.
+    Refused,
+    /// The turn has no submission, so nothing recorded how to run it.
+    NoSubmission,
+}
+
+/// Hand the turn an earlier daemon left behind to the session's runtime, with the execution context
+/// its submission recorded. `status` is that of its recorded runtime work.
+///
+/// # Errors
+/// Storage failures and an activation that is missing or belongs to another turn.
+pub async fn dispatch(
     state: &Arc<ServerState>,
     session_id: SessionId,
-    work: &bcode_session::db::RuntimeWorkProjection,
+    status: RuntimeWorkStatus,
     turn_id: &str,
-    checkpoint: RetryCheckpoint,
-) -> Result<bool, ServerError> {
+    activation_sequence: u64,
+) -> Result<Dispatched, ServerError> {
     let activation = state
         .sessions
-        .session_events_range(
-            session_id,
-            checkpoint.activation_sequence,
-            checkpoint.activation_sequence,
-            1,
-        )
+        .session_events_range(session_id, activation_sequence, activation_sequence, 1)
         .await?
         .pop();
     let Some(activation) = activation else {
@@ -232,20 +263,20 @@ async fn dispatch_checkpoint(
     else {
         // A turn that began with a message of its own, as a skill's does and those of older
         // sessions, has no immutable execution identity to continue with. It ends as failed.
-        return Ok(false);
+        return Ok(Dispatched::NoSubmission);
     };
     let Some(record) = state
         .sessions
         .submission(session_id, submission_id.clone())
         .await?
     else {
-        return Ok(true);
+        return Ok(Dispatched::Refused);
     };
     if !matches!(
         record.status,
         bcode_session_models::SubmissionStatus::Activated { .. }
     ) {
-        return Ok(true);
+        return Ok(Dispatched::Refused);
     }
     // Reuse exact execution descriptor verification, never the replacement daemon's defaults.
     // Checkpoint recovery may restore an activated submission, but ordinary queue recovery
@@ -256,10 +287,10 @@ async fn dispatch_checkpoint(
         ..
     }) = recover_submission_execution_hint_with_authority(state, session_id, &record, true).await?
     else {
-        return Ok(true);
+        return Ok(Dispatched::Refused);
     };
     let cancel_state = Arc::new(TurnCancelState::default());
-    if work.status == RuntimeWorkStatus::Cancelling {
+    if status == RuntimeWorkStatus::Cancelling {
         cancel_state.cancel().await;
     }
     let mut command = FollowupCommand::ExecuteTurn {
@@ -288,7 +319,7 @@ async fn dispatch_checkpoint(
             command = match handle.followup_commands.try_send(command) {
                 Ok(()) => {
                     reservation.sent();
-                    return Ok(true);
+                    return Ok(Dispatched::Accepted);
                 }
                 Err(
                     mpsc::error::TrySendError::Full(command)
@@ -301,7 +332,7 @@ async fn dispatch_checkpoint(
         }
         tokio::time::sleep(DISPATCH_RETRY_INTERVAL).await;
     }
-    Ok(true)
+    Ok(Dispatched::Busy)
 }
 
 pub async fn is_recovering(
@@ -342,6 +373,35 @@ pub async fn restore(
             ),
         )));
     }
+    let resume_at_ms = checkpoint.resume_at_ms;
+    apply(
+        checkpoint,
+        (recovery, rounds, segment_order, output_position),
+    )?;
+    Ok(wait_for_provider_retry(
+        state,
+        session_id,
+        (turn_id, "waiting to ask the model again"),
+        Duration::from_millis(resume_at_ms.saturating_sub(current_unix_millis())),
+        cancel,
+        commands,
+    )
+    .await)
+}
+
+/// Give the model loop the state it had at `checkpoint`.
+///
+/// # Errors
+/// A retry instruction this build does not know.
+pub fn apply(
+    checkpoint: RetryCheckpoint,
+    (recovery, rounds, segment_order, output_position): (
+        &mut ModelTurnRecoveryState,
+        &mut ModelTurnRoundState,
+        &mut u32,
+        &mut u64,
+    ),
+) -> Result<(), bcode_session::SessionError> {
     recovery.retried_after_context_pressure = checkpoint.recovery_flags.context_pressure;
     recovery.retried_after_malformed_tool_arguments = checkpoint.recovery_flags.malformed_arguments;
     recovery.repetitive_tool_argument_retries =
@@ -368,19 +428,20 @@ pub async fn restore(
     rounds.completed_tool_rounds = checkpoint.completed_tool_rounds;
     *segment_order = checkpoint.segment_order;
     *output_position = checkpoint.output_position;
-    Ok(wait_for_provider_retry(
-        state,
-        session_id,
-        (turn_id, "waiting to ask the model again"),
-        Duration::from_millis(
-            checkpoint
-                .resume_at_ms
-                .saturating_sub(current_unix_millis()),
-        ),
-        cancel,
-        commands,
-    )
-    .await)
+    Ok(())
+}
+
+fn recovery_flags(recovery: &ModelTurnRecoveryState) -> RetryRecoveryFlags {
+    RetryRecoveryFlags {
+        context_pressure: recovery.retried_after_context_pressure,
+        malformed_arguments: recovery.retried_after_malformed_tool_arguments,
+        repetitive_argument_retries: recovery.repetitive_tool_argument_retries,
+        max_tokens_continuations: recovery.max_tokens_continuations,
+        finalization: recovery.structured_output_finalization,
+        corrections: recovery.structured_result_corrections,
+        correction_error: recovery.structured_result_correction_error.clone(),
+        instruction: instruction_code(recovery),
+    }
 }
 
 pub async fn schedule(
@@ -419,16 +480,7 @@ pub async fn schedule(
             completed_tool_rounds: context.completed_tool_rounds,
             segment_order: context.segment_order,
             output_position: context.output_position,
-            recovery_flags: RetryRecoveryFlags {
-                context_pressure: recovery.retried_after_context_pressure,
-                malformed_arguments: recovery.retried_after_malformed_tool_arguments,
-                repetitive_argument_retries: recovery.repetitive_tool_argument_retries,
-                max_tokens_continuations: recovery.max_tokens_continuations,
-                finalization: recovery.structured_output_finalization,
-                corrections: recovery.structured_result_corrections,
-                correction_error: recovery.structured_result_correction_error.clone(),
-                instruction: instruction_code(recovery),
-            },
+            recovery_flags: recovery_flags(recovery),
         }),
     )
     .await
@@ -455,7 +507,6 @@ pub fn compaction_checkpoint(
         u64,
     ),
 ) -> Result<RetryCheckpoint, bcode_session::SessionError> {
-    let instruction = instruction_code(recovery);
     if recovery.retry_attempts.len() > 64 {
         return Err(bcode_session::SessionError::EventSerialization(
             "compaction recovery retry accounting exceeds checkpoint bounds".into(),
@@ -471,16 +522,7 @@ pub fn compaction_checkpoint(
         completed_tool_rounds: rounds.completed_tool_rounds,
         segment_order,
         output_position,
-        recovery_flags: RetryRecoveryFlags {
-            context_pressure: recovery.retried_after_context_pressure,
-            malformed_arguments: recovery.retried_after_malformed_tool_arguments,
-            repetitive_argument_retries: recovery.repetitive_tool_argument_retries,
-            max_tokens_continuations: recovery.max_tokens_continuations,
-            finalization: recovery.structured_output_finalization,
-            corrections: recovery.structured_result_corrections,
-            correction_error: recovery.structured_result_correction_error.clone(),
-            instruction,
-        },
+        recovery_flags: recovery_flags(recovery),
         compaction: Some(compaction_recovery::Phase::Safe),
         compaction_plan: None,
         overflow_trigger: None,
