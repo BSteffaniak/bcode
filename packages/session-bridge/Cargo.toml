@@ -14,7 +14,7 @@ version     = { workspace = true }
 bcode_session_bridge_models = { workspace = true }
 serde_json                  = { workspace = true, features = ["std"] }
 thiserror                   = { workspace = true }
-tokio                       = { workspace = true, features = ["io-util", "process", "rt", "sync", "time"] }
+tokio                       = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 
 [dev-dependencies]
 serde_json = { workspace = true, features = ["std"] }
