@@ -9,11 +9,13 @@ mod environment;
 mod execution_views;
 mod file_writes;
 mod legacy_symbolic;
+mod places;
 mod refusal;
 mod shell_subject;
 mod word_patterns;
 
 use compiled_commands::CompiledCommandLayer;
+use places::Places;
 
 pub use bcode_agent_policy_models::{
     Action, AgentConfig, AgentPermissionConfig, BUILD_AGENT, CommandPolicy, CommandPolicyLayer,
@@ -25,10 +27,10 @@ use bcode_agent_profile::{
     ShellPolicySubjectKind, ToolPolicyOperation,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Version of shell matching semantics included in pinned policy identities.
-pub const SHELL_POLICY_SEMANTICS_VERSION: u32 = 9;
+pub const SHELL_POLICY_SEMANTICS_VERSION: u32 = 10;
 
 /// The rule of a command that no rule matches.
 const MISSING_RULE: &str = "<missing-rule>";
@@ -222,6 +224,9 @@ fn evaluate_attended(
     cwd: &Path,
 ) -> PolicyEvaluation {
     let mut result = evaluate_operation(config, own_tools, request, cwd);
+    if result.response.decision != AgentDecision::Allow {
+        name_targets(&mut result, request, cwd);
+    }
     if result.response.decision == AgentDecision::Ask
         && let Some(urls) = web_operation_urls(&request.operation)
     {
@@ -370,16 +375,12 @@ fn evaluate_operation(
 
     if let Some(path) = external_path(config, request, cwd) {
         return match config.permission.external_directory {
-            Action::Allow => evaluate_after_path(config, own_tools, request),
+            Action::Allow => evaluate_after_path(config, own_tools, request, cwd),
             Action::Ask => {
-                // Preserve single-path precedence, but never let an external-path prompt
-                // mask a denial on another resource in a batch.
-                let paths = candidate_paths(request);
-                if paths.len() > 1 {
-                    let path_decision = evaluate_after_path(config, own_tools, request);
-                    if path_decision.response.decision == AgentDecision::Deny {
-                        return path_decision;
-                    }
+                // The question must not mask a denial.
+                let path_decision = evaluate_after_path(config, own_tools, request, cwd);
+                if path_decision.response.decision == AgentDecision::Deny {
+                    return path_decision;
                 }
                 evaluation(
                     AgentDecision::Ask,
@@ -403,7 +404,7 @@ fn evaluate_operation(
         };
     }
 
-    evaluate_after_path(config, own_tools, request)
+    evaluate_after_path(config, own_tools, request, cwd)
 }
 
 fn evaluate_process(
@@ -482,6 +483,7 @@ fn evaluate_after_path(
     config: &AgentConfig,
     own_tools: &BTreeMap<String, bool>,
     request: &EvaluateToolCallRequest,
+    cwd: &Path,
 ) -> PolicyEvaluation {
     match &request.operation {
         ToolPolicyOperation::Process { .. } => evaluation(
@@ -496,13 +498,13 @@ fn evaluate_after_path(
             None,
             None,
         ),
-        ToolPolicyOperation::Command { .. } => evaluate_shell(config, own_tools, request),
+        ToolPolicyOperation::Command { .. } => evaluate_shell(config, own_tools, request, cwd),
         ToolPolicyOperation::Web { .. } => evaluate_web_url(config, request),
         ToolPolicyOperation::Write { category, .. } => {
-            evaluate_filesystem_path(config, request, write_path_rules(config, category))
+            evaluate_filesystem_path(config, request, write_path_rules(config, category), cwd)
         }
         ToolPolicyOperation::Read { .. } => {
-            evaluate_filesystem_path(config, request, &config.permission.read)
+            evaluate_filesystem_path(config, request, &config.permission.read, cwd)
         }
         ToolPolicyOperation::ReadOnly | ToolPolicyOperation::Mutating => {
             let mut result = if matches!(request.operation, ToolPolicyOperation::ReadOnly) {
@@ -644,59 +646,77 @@ fn evaluate_filesystem_path(
     config: &AgentConfig,
     request: &EvaluateToolCallRequest,
     rules: &BTreeMap<String, Action>,
+    cwd: &Path,
 ) -> PolicyEvaluation {
-    let candidates = candidate_paths(request);
-    let compiled = compile_path_rules(rules);
-    let evaluate_path = |path: Option<&str>| {
-        let rule_match = path.and_then(|path| matching_path_rule(&compiled, path));
-
-        if let Some(rule) = rule_match {
-            let rule_pattern = Some(rule.pattern.clone());
-            let subject = path.unwrap_or_default().to_owned();
-            return match rule.action {
-                Action::Allow => {
-                    evaluation(AgentDecision::Allow, String::new(), rule_pattern, None)
-                }
-                Action::Ask => evaluation(
-                    AgentDecision::Ask,
-                    format!(
-                        "{} agent asks before {} on {}",
-                        request.agent_id, request.tool_name, subject
-                    ),
-                    rule_pattern,
-                    Some(subject),
-                ),
-                Action::Deny => evaluation(
-                    AgentDecision::Deny,
-                    format!(
-                        "{} agent denied {} on '{}' by rule '{}'",
-                        request.agent_id, request.tool_name, subject, rule.pattern
-                    ),
-                    rule_pattern,
-                    Some(subject),
-                ),
-            };
-        }
-
-        match request.operation {
-            ToolPolicyOperation::Read { .. } => {
-                evaluation(AgentDecision::Allow, String::new(), None, None)
-            }
-            ToolPolicyOperation::Write { .. } => evaluate_mutating_fallback(config, request),
-            _ => evaluation(AgentDecision::Allow, String::new(), None, None),
-        }
+    let without_rule = || match request.operation {
+        ToolPolicyOperation::Write { .. } => evaluate_mutating_fallback(config, request),
+        _ => evaluation(AgentDecision::Allow, String::new(), None, None),
     };
-    let mut paths = candidates.iter();
-    let mut result = evaluate_path(paths.next().map(String::as_str));
-    for path in paths {
-        let candidate = evaluate_path(Some(path));
-        if decision_priority(candidate.response.decision)
-            > decision_priority(result.response.decision)
-        {
-            result = candidate;
+    let by_rule = |(pattern, action): (&str, Action), path: &str| {
+        let (decision, reason) = match action {
+            Action::Allow => (AgentDecision::Allow, String::new()),
+            Action::Ask => (
+                AgentDecision::Ask,
+                format!(
+                    "{} agent asks before {} on {path}",
+                    request.agent_id, request.tool_name
+                ),
+            ),
+            Action::Deny => (
+                AgentDecision::Deny,
+                format!(
+                    "{} agent denied {} on '{path}' by rule '{pattern}'",
+                    request.agent_id, request.tool_name
+                ),
+            ),
+        };
+        let part = (action != Action::Allow).then(|| path.to_owned());
+        evaluation(decision, reason, Some(pattern.to_owned()), part)
+    };
+    let mut places = Places::new(cwd);
+    let rules = places.compile(rules);
+    candidate_paths(request)
+        .iter()
+        .flat_map(|path| {
+            let place = places.find(path);
+            rules
+                .judge(&mut places, &place)
+                .into_iter()
+                .filter_map(|judgement| {
+                    judgement.rule.map_or_else(
+                        || (!judgement.view.is_target()).then(without_rule),
+                        |rule| Some(by_rule(rule, path)),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        // The first of the strictest decisions counts.
+        .reduce(|result, candidate| {
+            if decision_priority(candidate.response.decision)
+                > decision_priority(result.response.decision)
+            {
+                candidate
+            } else {
+                result
+            }
+        })
+        .unwrap_or_else(without_rule)
+}
+
+/// Add to a question or refusal where the paths of the call lead, when their text does not say.
+fn name_targets(result: &mut PolicyEvaluation, request: &EvaluateToolCallRequest, cwd: &Path) {
+    let mut places = Places::new(cwd);
+    for path in candidate_paths(request) {
+        if let Some(target) = places.find(&path).elsewhere() {
+            let reason = result.response.reason.get_or_insert_default();
+            if !reason.is_empty() {
+                reason.push_str("; ");
+            }
+            reason.push_str(&path);
+            reason.push_str(" leads to ");
+            reason.push_str(&target.to_string_lossy());
         }
     }
-    result
 }
 
 /// What makes a policy ask before a path is read.
@@ -714,8 +734,9 @@ enum AskCause<'a> {
 /// * A denied path is not readable, nor is any path when the tool is disabled.
 /// * A path that asks is not readable, unless the call named a directory above it for which the
 ///   same rule asked. The call runs only because that question was answered with yes.
-/// * A path is judged both as written and with `.` and `..` folded, so `/a/./b` is no way
-///   around a rule for `/a/b`.
+/// * A path is judged as the paths of a call are: by its text, by the place it names, and by the
+///   place its symbolic links lead to. Approving a directory does not approve where links in it
+///   lead.
 #[must_use]
 pub fn readable_paths(
     config: &AgentConfig,
@@ -726,50 +747,68 @@ pub fn readable_paths(
     if tool_enabled(config, request) == Some(false) {
         return vec![false; paths.len()];
     }
-    let rules = compile_path_rules(&config.permission.read);
-    // The reasons to ask before a path is read, or `None` when it is denied.
-    let asks = |path: &str, folded: &Path| {
-        let mut causes = BTreeSet::new();
-        if config.permission.external_directory != Action::Allow && is_external_path(path, cwd) {
-            if config.permission.external_directory == Action::Deny {
-                return None;
-            }
-            causes.insert(AskCause::ExternalDirectory);
-        }
-        for path in [path, &folded.to_string_lossy()] {
-            if let Some(rule) = matching_path_rule(&rules, path) {
-                match rule.action {
-                    Action::Allow => {}
-                    Action::Ask => {
-                        causes.insert(AskCause::Rule(&rule.pattern));
-                    }
-                    Action::Deny => return None,
-                }
-            }
-        }
-        Some(causes)
-    };
+    let mut places = Places::new(cwd);
+    let rules = places.compile(&config.permission.read);
     let named = candidate_paths(request)
         .iter()
         .map(|path| {
-            let folded = absolutize(cwd, Path::new(path));
-            let causes = asks(path, &folded).unwrap_or_default();
-            (folded, causes)
+            let place = places.find(path);
+            let causes = ask_causes(config, &rules, &mut places, &place).unwrap_or_default();
+            (place, causes)
         })
         .collect::<Vec<_>>();
     paths
         .iter()
         .map(|path| {
-            let folded = absolutize(cwd, Path::new(path));
-            asks(path, &folded).is_some_and(|causes| {
+            let place = places.find(path);
+            ask_causes(config, &rules, &mut places, &place).is_some_and(|causes| {
                 causes.iter().all(|cause| {
+                    let (view, _) = cause;
                     named.iter().any(|(above, answered)| {
-                        folded.starts_with(above) && answered.contains(cause)
+                        place.path(*view).starts_with(above.path(*view)) && answered.contains(cause)
                     })
                 })
             })
         })
         .collect()
+}
+
+/// The reasons to ask before a place is read, each with the view that has it, or `None` when
+/// reading it is denied.
+fn ask_causes<'r>(
+    config: &AgentConfig,
+    rules: &'r places::Rules,
+    places: &mut Places,
+    place: &places::Place,
+) -> Option<BTreeSet<(places::View, AskCause<'r>)>> {
+    let mut causes = BTreeSet::new();
+    if place.is_outside() {
+        match config.permission.external_directory {
+            Action::Allow => {}
+            Action::Ask => causes.extend(
+                place
+                    .views()
+                    .filter(|view| place.is_outside_in(*view))
+                    .map(|view| (view, AskCause::ExternalDirectory)),
+            ),
+            Action::Deny => return None,
+        }
+    }
+    let text = place.path(places::View::Text).to_string_lossy();
+    let judgements = rules
+        .judge(places, place)
+        .into_iter()
+        .chain([rules.judge_text(&text)]);
+    for judgement in judgements {
+        match judgement.rule {
+            None | Some((_, Action::Allow)) => {}
+            Some((pattern, Action::Ask)) => {
+                causes.insert((judgement.view, AskCause::Rule(pattern)));
+            }
+            Some((_, Action::Deny)) => return None,
+        }
+    }
+    Some(causes)
 }
 
 const fn decision_priority(decision: AgentDecision) -> u8 {
@@ -1164,6 +1203,7 @@ fn evaluate_shell(
     config: &AgentConfig,
     own_tools: &BTreeMap<String, bool>,
     request: &EvaluateToolCallRequest,
+    cwd: &Path,
 ) -> PolicyEvaluation {
     let ToolPolicyOperation::Command {
         command,
@@ -1309,6 +1349,7 @@ fn evaluate_shell(
         results.push(result);
     }
 
+    let mut places = Places::new(cwd);
     for redirect in &analysis.redirections {
         let Some(path) = redirect.static_path.as_deref() else {
             if !matches!(
@@ -1340,8 +1381,14 @@ fn evaluate_shell(
             | bcode_shell_command_analysis_models::ShellRedirectionKind::HereString => continue,
             _ => return shell_fact_denied(request, "unknown shell redirection kind"),
         };
-        let compiled = compile_path_rules(rules);
-        let action = matching_path_rule(&compiled, path).map_or(fallback, |rule| rule.action);
+        let place = places.find(path);
+        let action = places
+            .compile(rules)
+            .judge(&mut places, &place)
+            .iter()
+            .filter_map(|judgement| judgement.action(fallback))
+            .max_by_key(|action| action_precedence(*action))
+            .unwrap_or(fallback);
         // A static redirection target is exact: its denial is definite.
         definite_deny |= action == Action::Deny;
         results.push(ShellSubjectDecision {
@@ -1352,7 +1399,7 @@ fn evaluate_shell(
                 specificity: usize::MAX,
             },
             candidate: path.to_owned(),
-            subject: path.to_owned(),
+            subject: place.describe(),
             span: Some(redirect.span),
             kind: ShellPolicySubjectKind::Redirection,
             locator: None,
@@ -1647,9 +1694,10 @@ fn external_path(
     if config.permission.external_directory == Action::Allow {
         return None;
     }
+    let mut places = Places::new(cwd);
     candidate_paths(request)
         .into_iter()
-        .find(|path| is_external_path(path, cwd))
+        .find(|path| places.find(path).is_outside())
 }
 
 /// Return candidate path resources produced by the tool owner.
@@ -1665,40 +1713,14 @@ pub fn candidate_paths(request: &EvaluateToolCallRequest) -> Vec<String> {
     }
 }
 
-/// Return true when a path resolves outside `cwd`.
+/// Return true when a path leads outside `cwd`, by its text or through symbolic links.
 ///
-/// Resolution is lexical: `.` and `..` are folded without consulting the filesystem, so
-/// symlinks are not followed.
+/// A path that is written with another name of `cwd` is outside, wherever it leads.
 ///
-/// `cwd` must be absolute, or the result can be wrong: with `.`, every path counts as inside.
+/// `cwd` must be absolute, or every path counts as inside.
 #[must_use]
 pub fn is_external_path(path: &str, cwd: &Path) -> bool {
-    let resolved_cwd = absolutize(cwd, Path::new("."));
-    let input = Path::new(path);
-    let resolved_path = if input.is_absolute() {
-        normalize_path(input)
-    } else {
-        absolutize(cwd, input)
-    };
-    resolved_path != resolved_cwd && !resolved_path.starts_with(&resolved_cwd)
-}
-
-fn absolutize(cwd: &Path, path: &Path) -> PathBuf {
-    normalize_path(&cwd.join(path))
-}
-
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
+    Places::new(cwd).find(path).is_outside()
 }
 
 fn tool_enabled(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Option<bool> {
@@ -2006,6 +2028,877 @@ mod tests {
             readable_paths(&config, &request, Path::new("/work"), &paths),
             [false]
         );
+    }
+
+    /// Every way in which a path rule meets a path: the tools that read, write and edit, and the
+    /// redirections of a shell command. `rules` apply to all of them.
+    fn path_decisions(
+        cwd: &Path,
+        rules: &[(&str, Action)],
+        external_directory: Action,
+        path: &str,
+    ) -> [AgentDecision; 5] {
+        let rules = rules
+            .iter()
+            .map(|(pattern, action)| ((*pattern).to_owned(), *action))
+            .collect::<BTreeMap<_, _>>();
+        let config = AgentConfig {
+            permission: PermissionConfig {
+                command: BTreeMap::from([("*".to_owned(), Action::Allow)]),
+                read: rules.clone(),
+                write: rules.clone(),
+                edit: rules,
+                external_directory,
+                ..PermissionConfig::default()
+            },
+            ..AgentConfig::default()
+        };
+        [
+            path_request("filesystem.read", path),
+            path_request("filesystem.write", path),
+            path_request("filesystem.edit", path),
+            request("build", &format!("cat < '{path}'")),
+            request("build", &format!("echo > '{path}'")),
+        ]
+        .map(|request| evaluate_tool_call(&config, &request, cwd).response.decision)
+    }
+
+    #[test]
+    fn a_path_rule_holds_for_every_spelling_of_a_place() {
+        let rules = [
+            ("**", Action::Allow),
+            ("/work/secret/**", Action::Deny),
+            ("/work/open/**", Action::Allow),
+        ];
+        let decide = |path: &str| path_decisions(Path::new("/work"), &rules, Action::Allow, path);
+        for path in [
+            "/work/secret/keys",
+            "/work/./secret/keys",
+            "/work//secret///keys",
+            "/work/src/../secret/keys",
+            "/work/open/../secret/keys",
+            "/../work/secret/./keys",
+            "secret/keys",
+            "./secret/keys",
+            "../work/secret/keys",
+        ] {
+            assert_eq!(decide(path), [AgentDecision::Deny; 5], "{path}");
+        }
+        for path in [
+            "/work/./secretary/keys",
+            "/work/a..b/secret",
+            "secret/../a",
+            "./a",
+            "../a",
+        ] {
+            assert_eq!(decide(path), [AgentDecision::Allow; 5], "{path}");
+        }
+        // The text matches the rule, though the place does not.
+        assert_eq!(decide("/work/secret/../a"), [AgentDecision::Deny; 5]);
+        // A rule may itself be spelled another way.
+        for pattern in [
+            "/work/./x/../secret/*",
+            "/work/./secret/**",
+            "/work//secret/*",
+        ] {
+            let rules = [("**", Action::Allow), (pattern, Action::Deny)];
+            for (path, expected) in [
+                ("/work/secret/keys", AgentDecision::Deny),
+                ("/work/x/secret/keys", AgentDecision::Allow),
+            ] {
+                assert_eq!(
+                    path_decisions(Path::new("/work"), &rules, Action::Allow, path),
+                    [expected; 5],
+                    "{pattern} {path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_alternative_covers_a_directory_with_what_is_below_it() {
+        let rules = [("**", Action::Allow), ("/work/secret{,/**}", Action::Deny)];
+        for (path, expected) in [
+            ("/work/secret", AgentDecision::Deny),
+            ("/work/secret/a", AgentDecision::Deny),
+            ("/work/secretary", AgentDecision::Allow),
+        ] {
+            assert_eq!(
+                path_decisions(Path::new("/work"), &rules, Action::Allow, path),
+                [expected; 5],
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_relative_rule_matches_relative_paths_only() {
+        let decide = |pattern: &str, path: &str| {
+            let rules = [("**", Action::Deny), (pattern, Action::Allow)];
+            path_decisions(Path::new("/work"), &rules, Action::Allow, path)
+        };
+        for (pattern, path) in [
+            ("target/**", "target/a"),
+            ("./target/**", "./target/a"),
+            ("../out/**", "../out/a"),
+        ] {
+            assert_eq!(decide(pattern, path), [AgentDecision::Allow; 5], "{path}");
+        }
+        for (pattern, path) in [
+            ("target/**", "target/../a"),
+            ("target/**", "/work/target/a"),
+            // What the text of a path does not allow, the place does not either.
+            ("target/**", "./target//a"),
+            ("target/**", "x/../target/a"),
+            ("../out/**", "../out/../a"),
+        ] {
+            assert_eq!(decide(pattern, path), [AgentDecision::Deny; 5], "{path}");
+        }
+    }
+
+    /// A workspace `work` next to `other`, and the text of paths in the directory of both.
+    #[cfg(unix)]
+    struct Linked {
+        _directory: tempfile::TempDir,
+        root: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl Linked {
+        fn new(links: &[(&str, &str)]) -> Self {
+            let directory = tempfile::tempdir().expect("directory");
+            let root = directory.path().canonicalize().expect("path");
+            for path in ["work/secret", "work/src", "other/deep"] {
+                std::fs::create_dir_all(root.join(path)).expect("directory");
+            }
+            for (link, target) in links {
+                std::os::unix::fs::symlink(target, root.join(link)).expect("link");
+            }
+            Self {
+                _directory: directory,
+                root,
+            }
+        }
+
+        fn at(&self, path: &str) -> String {
+            self.root.join(path).display().to_string()
+        }
+
+        fn decide(
+            &self,
+            cwd: &str,
+            rules: &[(&str, Action)],
+            external_directory: Action,
+            path: &str,
+        ) -> [AgentDecision; 5] {
+            path_decisions(&self.root.join(cwd), rules, external_directory, path)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rule_holds_for_a_place_that_a_link_leads_to() {
+        let linked = Linked::new(&[
+            ("work/link", "secret"),
+            ("work/src/key", "../secret/key"),
+            ("work/chain", "link"),
+            ("work/open", "src"),
+            ("work/away", "../other/deep"),
+        ]);
+        let secret = linked.at("work/secret/**");
+        // The exact name of the link is more specific, but says nothing about its target.
+        let (key, link) = (linked.at("work/src/key"), linked.at("work/link/**"));
+        for action in [Action::Deny, Action::Ask] {
+            let rules = [
+                ("**", Action::Allow),
+                (secret.as_str(), action),
+                (key.as_str(), Action::Allow),
+                (link.as_str(), Action::Allow),
+            ];
+            let decide = |path: &str| linked.decide("work", &rules, Action::Allow, path);
+            let expected = agent_decision(action);
+            for path in ["link/key", "src/key", "chain/new/file", "open/key"] {
+                assert_eq!(decide(path), [expected; 5], "{path}");
+                assert_eq!(
+                    decide(&linked.at(&format!("work/{path}"))),
+                    [expected; 5],
+                    "{path}"
+                );
+            }
+            // `..` after a link starts from its target.
+            assert_eq!(decide("away/../../work/secret/key"), [expected; 5]);
+            for path in ["open/a", "away/a", "away/../a", "link/../a", "link"] {
+                assert_eq!(decide(path), [AgentDecision::Allow; 5], "{path}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_target_without_a_rule_is_judged_by_the_name_of_the_link() {
+        let linked = Linked::new(&[("work/away", "../other")]);
+        let work = linked.at("work/**");
+        let allowed = [(work.as_str(), Action::Allow)];
+        let away = linked.at("work/away/a");
+        assert_eq!(
+            linked.decide("work", &allowed, Action::Allow, &away),
+            [AgentDecision::Allow; 5]
+        );
+        // The rules for everything else apply to what is elsewhere.
+        for action in [Action::Ask, Action::Deny] {
+            let rules = [("**", action), (work.as_str(), Action::Allow)];
+            assert_eq!(
+                linked.decide("work", &rules, Action::Allow, &away),
+                [agent_decision(action); 5]
+            );
+            assert_eq!(
+                linked.decide("work", &rules, Action::Allow, &linked.at("work/src/a")),
+                [AgentDecision::Allow; 5]
+            );
+            let [read, write, edit, ..] = linked.decide("work", &allowed, action, &away);
+            assert_eq!([read, write, edit], [agent_decision(action); 3]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rule_may_name_a_place_through_a_link() {
+        let linked = Linked::new(&[
+            ("home", "other"),
+            ("alias", "work"),
+            ("work/vault", "../other/deep"),
+        ]);
+        let expect = |cwd: &str, rules: &[(&str, Action)], path: &str, expected| {
+            let decisions = linked.decide(cwd, rules, Action::Allow, &linked.at(path));
+            assert_eq!(decisions, [expected; 5], "{cwd} {rules:?} {path}");
+        };
+        let secret = linked.at("alias/secret{,/**}");
+        let denied = [("**", Action::Allow), (secret.as_str(), Action::Deny)];
+        let real = linked.at("work/secret/**");
+        let denied_real = [("**", Action::Allow), (real.as_str(), Action::Deny)];
+        let alias = linked.at("alias/**");
+        let allowed = [("**", Action::Deny), (alias.as_str(), Action::Allow)];
+        for cwd in ["work", "alias"] {
+            for root in ["work", "alias"] {
+                let path = |name: &str| format!("{root}/{name}");
+                expect(cwd, &denied, &path("secret/a"), AgentDecision::Deny);
+                expect(cwd, &denied, &path("secret"), AgentDecision::Deny);
+                expect(cwd, &denied, &path("src/a"), AgentDecision::Allow);
+                expect(cwd, &denied_real, &path("secret/a"), AgentDecision::Deny);
+            }
+            expect(cwd, &allowed, "alias/src/a", AgentDecision::Allow);
+            // The rule allows the name that it has.
+            expect(cwd, &allowed, "work/src/a", AgentDecision::Deny);
+        }
+        let home = linked.at("home/**");
+        let rules = [("**", Action::Ask), (home.as_str(), Action::Allow)];
+        expect("work", &rules, "home/a", AgentDecision::Allow);
+        expect("work", &rules, "other/a", AgentDecision::Ask);
+        // What a rule allows in the workspace does not extend to where a link there leads,
+        // whichever way the rule and the working directory name it.
+        for root in ["work", "alias"] {
+            let vault = linked.at(&format!("{root}/vault/**"));
+            let rules = [("**", Action::Ask), (vault.as_str(), Action::Allow)];
+            for cwd in ["work", "alias"] {
+                for path in ["work/vault/a", "alias/vault/a", "other/deep/a"] {
+                    expect(cwd, &rules, path, AgentDecision::Ask);
+                }
+            }
+        }
+        for pattern in ["vault/**", "./src/../vault/**"] {
+            let rules = [("**", Action::Ask), (pattern, Action::Allow)];
+            for cwd in ["work", "alias"] {
+                let decisions = linked.decide(cwd, &rules, Action::Allow, "vault/a");
+                assert_eq!(decisions, [AgentDecision::Ask; 5], "{pattern}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_question_about_an_outside_place_does_not_mask_a_denial() {
+        let linked = Linked::new(&[("work/secret/away", "../../other")]);
+        let by_name = linked.at("work/secret/**");
+        let by_place = linked.at("other/deep/**");
+        let rules = [
+            (by_name.as_str(), Action::Deny),
+            (by_place.as_str(), Action::Deny),
+        ];
+        for (path, expected) in [
+            ("work/secret/away/a", AgentDecision::Deny),
+            ("other/deep/a", AgentDecision::Deny),
+            ("other/a", AgentDecision::Ask),
+        ] {
+            let request = path_request("filesystem.read", &linked.at(path));
+            let config = AgentConfig {
+                permission: PermissionConfig {
+                    read: rules
+                        .iter()
+                        .map(|(pattern, action)| ((*pattern).to_owned(), *action))
+                        .collect(),
+                    external_directory: Action::Ask,
+                    ..PermissionConfig::default()
+                },
+                ..AgentConfig::default()
+            };
+            let result = evaluate_tool_call(&config, &request, &linked.root.join("work"));
+            assert_eq!(result.response.decision, expected, "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_names_where_a_link_leads() {
+        let linked = Linked::new(&[("work/link", "secret"), ("work/away", "../other")]);
+        let secret = linked.at("work/secret/**");
+        let config = AgentConfig {
+            permission: PermissionConfig {
+                read: BTreeMap::from([(secret, Action::Deny)]),
+                external_directory: Action::Deny,
+                ..PermissionConfig::default()
+            },
+            ..AgentConfig::default()
+        };
+        for (path, place) in [("link/key", "work/secret/key"), ("away/a", "other/a")] {
+            let request = path_request("filesystem.read", path);
+            let result = evaluate_tool_call(&config, &request, &linked.root.join("work"));
+            let reason = result.response.reason.expect("reason");
+            assert!(reason.contains(path), "{reason}");
+            assert!(reason.contains(&linked.at(place)), "{reason}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rules_rank_by_the_place_that_they_name() {
+        let linked = Linked::new(&[("projects-of-mine", "other")]);
+        let by_link = |rest: &str| linked.at(&format!("projects-of-mine/{rest}"));
+        let by_place = |rest: &str| linked.at(&format!("other/{rest}"));
+        let decide = |general: &str, special: &str, special_action, path: &str| {
+            let general_action = match special_action {
+                Action::Allow => Action::Deny,
+                _ => Action::Allow,
+            };
+            let rules = [
+                ("**", general_action),
+                (general, general_action),
+                (special, special_action),
+            ];
+            linked.decide("work", &rules, Action::Allow, path)
+        };
+        // However long the name of the link is, `deep` is the more specific place.
+        for action in [Action::Ask, Action::Deny] {
+            for (general, special) in [
+                (by_link("**"), by_place("deep/**")),
+                (by_place("**"), by_link("deep/**")),
+            ] {
+                for path in [by_link("deep/a"), by_place("deep/a")] {
+                    assert_eq!(
+                        decide(&general, &special, action, &path),
+                        [agent_decision(action); 5],
+                        "{general} {special} {path}"
+                    );
+                }
+            }
+        }
+        // An exception within what is denied holds for the name that it uses.
+        let (general, special) = (by_place("**"), by_link("deep/**"));
+        assert_eq!(
+            decide(&general, &special, Action::Allow, &by_link("deep/a")),
+            [AgentDecision::Allow; 5]
+        );
+        assert_eq!(
+            decide(&general, &special, Action::Allow, &by_link("a")),
+            [AgentDecision::Deny; 5]
+        );
+    }
+
+    #[test]
+    fn a_relative_rule_ranks_as_the_place_that_it_names() {
+        let cwd = Path::new("/home/user/a/long/name/of/a/workspace");
+        let all = format!("{}/**", cwd.display());
+        for action in [Action::Ask, Action::Deny] {
+            for (pattern, path) in [
+                (".env*", ".env.local"),
+                (".env*", "./.env.local"),
+                ("secret/**", "src/../secret/a"),
+                ("*.key", "src/a.key"),
+                ("**/secret/*", "src/secret/a"),
+            ] {
+                let rules = [
+                    ("**", Action::Allow),
+                    (all.as_str(), Action::Allow),
+                    (pattern, action),
+                ];
+                assert_eq!(
+                    path_decisions(cwd, &rules, Action::Allow, path),
+                    [agent_decision(action); 5],
+                    "{pattern} {path}"
+                );
+            }
+            // Below a rule for everything, a more specific one still allows.
+            let rules = [("**", action), ("target/**", Action::Allow)];
+            assert_eq!(
+                path_decisions(cwd, &rules, Action::Allow, "target/a"),
+                [AgentDecision::Allow; 5]
+            );
+        }
+    }
+
+    #[test]
+    fn of_equally_specific_rules_the_longer_decides_about_plain_paths() {
+        let actions = [Action::Allow, Action::Ask, Action::Deny];
+        for (shorter, longer, paths) in [
+            ("*", "**", &["a", "src/a.rs", "/work/src/a.rs"][..]),
+            ("/work/*", "/work/**", &["/work/a", "/work/src/a.rs"]),
+            ("src/*", "src/**", &["src/a.rs", "src/deep/a.rs"]),
+            ("*.rs", "**.rs", &["a.rs", "src/a.rs", "/work/src/a.rs"]),
+        ] {
+            for (first, second) in actions
+                .iter()
+                .flat_map(|first| actions.map(|second| (*first, second)))
+            {
+                let rules = [(shorter, first), (longer, second)];
+                for path in paths {
+                    assert_eq!(
+                        path_decisions(Path::new("/work"), &rules, Action::Allow, path),
+                        [agent_decision(second); 5],
+                        "{rules:?} {path}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_question_names_where_a_link_leads_whatever_asks() {
+        let linked = Linked::new(&[("work/link", "secret"), ("work/away", "../other")]);
+        let cwd = linked.root.join("work");
+        let secret = linked.at("work/secret/**");
+        let away = linked.at("work/away/**");
+        for (rules, external) in [
+            // The name and the target ask.
+            (&[("**", Action::Ask)][..], Action::Allow),
+            (
+                &[("away/**", Action::Ask), (&away, Action::Ask)],
+                Action::Allow,
+            ),
+            // Nothing but the fallback for writes asks.
+            (&[], Action::Allow),
+            (&[], Action::Ask),
+            (
+                &[("**", Action::Ask), (&secret, Action::Allow)],
+                Action::Allow,
+            ),
+        ] {
+            let rules = rules
+                .iter()
+                .map(|(pattern, action)| ((*pattern).to_owned(), *action))
+                .collect::<BTreeMap<_, _>>();
+            let config = AgentConfig {
+                permission: PermissionConfig {
+                    command: BTreeMap::from([("*".to_owned(), Action::Allow)]),
+                    write: rules,
+                    external_directory: external,
+                    ..PermissionConfig::default()
+                },
+                ..AgentConfig::default()
+            };
+            for (path, target) in [("away/a", "other/a"), ("link/a", "work/secret/a")] {
+                for request in [
+                    path_request("filesystem.write", path),
+                    request("build", &format!("echo x > {path}")),
+                ] {
+                    let response = evaluate_tool_call(&config, &request, &cwd).response;
+                    if response.decision == AgentDecision::Allow {
+                        continue;
+                    }
+                    let reason = response.reason.expect("reason");
+                    assert!(reason.contains(&linked.at(target)), "{external:?} {reason}");
+                }
+            }
+            let request = path_request("filesystem.write", "src/a");
+            let reason = evaluate_tool_call(&config, &request, &cwd).response.reason;
+            assert!(!reason.unwrap_or_default().contains("leads to"));
+        }
+    }
+
+    #[test]
+    fn a_place_is_known_without_a_working_directory() {
+        let process = std::env::current_dir().expect("directory");
+        let here = format!("{}/**", process.display());
+        for cwd in ["", "."] {
+            let decide = |rules: &[(&str, Action)], path: &str| {
+                path_decisions(Path::new(cwd), rules, Action::Deny, path)
+            };
+            // No relative rule covers every absolute path.
+            let rules = [("**", Action::Deny), ("/tmp/**", Action::Allow)];
+            assert_eq!(decide(&rules, "/tmp/a"), [AgentDecision::Allow; 5]);
+            assert_eq!(decide(&rules, "/etc/a"), [AgentDecision::Deny; 5]);
+            let rules = [("**", Action::Allow), (".", Action::Deny)];
+            assert_eq!(decide(&rules, "/tmp/a"), [AgentDecision::Allow; 5]);
+            let rules = [("**", Action::Allow), (here.as_str(), Action::Deny)];
+            assert_eq!(decide(&rules, "a"), [AgentDecision::Deny; 5]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rule_that_restricts_holds_for_other_names_of_the_same_file() {
+        let linked = Linked::new(&[]);
+        std::fs::write(linked.root.join("work/secret/key"), "").expect("file");
+        std::fs::hard_link(
+            linked.root.join("work/secret/key"),
+            linked.root.join("work/src/copy"),
+        )
+        .expect("link");
+        let key = linked.at("work/secret/key");
+        for action in [Action::Ask, Action::Deny] {
+            let rules = [("**", Action::Allow), (key.as_str(), action)];
+            let decide = |path: &str| linked.decide("work", &rules, Action::Allow, path);
+            assert_eq!(decide("src/copy"), [agent_decision(action); 5]);
+            assert_eq!(decide("src/other"), [AgentDecision::Allow; 5]);
+        }
+        // An allow holds only for the names that it gives.
+        let rules = [("**", Action::Deny), (key.as_str(), Action::Allow)];
+        assert_eq!(
+            linked.decide("work", &rules, Action::Allow, &linked.at("work/src/copy")),
+            [AgentDecision::Deny; 5]
+        );
+        // Other names of a directory exist where the file system ignores case.
+        if linked.root.join("work/SECRET").exists() {
+            let secret = linked.at("work/secret/**");
+            let rules = [("**", Action::Allow), (secret.as_str(), Action::Deny)];
+            for path in ["SECRET/key", "SECRET/new/file"] {
+                assert_eq!(
+                    linked.decide("work", &rules, Action::Allow, path),
+                    [AgentDecision::Deny; 5]
+                );
+            }
+        }
+    }
+
+    /// The meaning of path rules before they knew places: the text of the path alone, matched by
+    /// the most specific pattern. Written apart from the code that it is compared with.
+    #[cfg(unix)]
+    struct TextRule {
+        action: Action,
+        rank: (bool, usize, usize, std::cmp::Reverse<String>),
+        matcher: globset::GlobMatcher,
+    }
+
+    #[cfg(unix)]
+    impl TextRule {
+        fn new((pattern, action): (&str, Action)) -> Self {
+            let special = "*?[]{}";
+            let written = pattern
+                .chars()
+                .filter(|character| !special.contains(*character))
+                .count();
+            Self {
+                action,
+                rank: (
+                    written == pattern.chars().count(),
+                    written,
+                    pattern.len(),
+                    std::cmp::Reverse(pattern.to_owned()),
+                ),
+                matcher: globset::Glob::new(pattern).expect("glob").compile_matcher(),
+            }
+        }
+
+        fn decide(rules: &[&Self], fallback: Action, path: &str) -> AgentDecision {
+            let rule = rules
+                .iter()
+                .filter(|rule| rule.matcher.is_match(path))
+                .max_by_key(|rule| &rule.rank);
+            agent_decision(rule.map_or(fallback, |rule| rule.action))
+        }
+    }
+
+    /// A name, rules, and the paths to judge by them.
+    #[cfg(unix)]
+    type Case<'a> = (&'a str, &'a [(&'a str, Action)], &'a [&'a str]);
+
+    #[cfg(unix)]
+    #[test]
+    fn places_change_what_the_text_of_a_path_decides_only_as_listed() {
+        use Action::{Allow, Ask, Deny};
+        let linked = Linked::new(&[
+            ("current", "other"),
+            ("alias", "work"),
+            ("work/out", "../other"),
+            ("work/link", "secret"),
+        ]);
+        let cases: &[Case<'_>] = &[
+            (
+                "another spelling",
+                &[("**", Allow), ("@/work/secret/**", Deny)],
+                &[
+                    "@/work/secret/a",
+                    "@/work/./secret/a",
+                    "@/work//secret/a",
+                    "@/work/src/../secret/a",
+                    "@/work/secret/../a",
+                    "secret/a",
+                    "link/a",
+                    "@/alias/secret/a",
+                    "src/a",
+                ],
+            ),
+            (
+                "a rule through a link",
+                &[("@/current/**", Allow), ("@/other/deep/**", Deny)],
+                &[
+                    "@/current/deep/a",
+                    "@/current/a",
+                    "@/other/deep/a",
+                    "out/deep/a",
+                ],
+            ),
+            (
+                "an exception through a link",
+                &[("@/other/**", Deny), ("@/current/deep/**", Allow)],
+                &["@/current/deep/a", "@/current/a", "@/other/deep/a"],
+            ),
+            (
+                "a relative denial",
+                &[("@/work/**", Allow), (".env*", Deny), ("*.key", Ask)],
+                &[
+                    ".env.local",
+                    "./.env.local",
+                    "@/work/.env.local",
+                    "a.key",
+                    "src/a",
+                ],
+            ),
+            (
+                "a relative exception",
+                &[("**", Deny), ("target/**", Allow)],
+                &[
+                    "target/a",
+                    "./target/a",
+                    "x/../target/a",
+                    "@/work/target/a",
+                    "a",
+                ],
+            ),
+            (
+                "a link out of the workspace",
+                &[
+                    ("**", Ask),
+                    ("@/work/out/**", Allow),
+                    ("@/alias/out/**", Allow),
+                ],
+                &["@/work/out/a", "@/alias/out/a", "@/other/a", "out/a"],
+            ),
+            (
+                "a parent after a link",
+                &[("**", Allow), ("@/other/**", Deny), ("@/a", Ask)],
+                &["out/a", "out/../a", "out/deep/../a", "link/../a"],
+            ),
+            (
+                "an empty alternative",
+                &[("**", Allow), ("@/work/secret{,/**}", Deny)],
+                &[
+                    "@/work/secret",
+                    "secret",
+                    "@/work/secret/a",
+                    "@/work/secretary",
+                ],
+            ),
+        ];
+        let mut differences = Vec::new();
+        for (name, rules, paths) in cases {
+            let at = |text: &str| text.replacen('@', &linked.root.display().to_string(), 1);
+            let rules = rules
+                .iter()
+                .map(|(pattern, action)| (at(pattern), *action))
+                .collect::<Vec<_>>();
+            let rules = rules
+                .iter()
+                .map(|(pattern, action)| (pattern.as_str(), *action))
+                .collect::<Vec<_>>();
+            let by_text = rules.iter().copied().map(TextRule::new).collect::<Vec<_>>();
+            for path in *paths {
+                let before =
+                    TextRule::decide(&by_text.iter().collect::<Vec<_>>(), Allow, &at(path));
+                let [now, ..] = linked.decide("work", &rules, Allow, &at(path));
+                if now != before {
+                    differences.push(format!("{name}: {path}: {before:?} -> {now:?}"));
+                }
+            }
+        }
+        assert_eq!(
+            differences,
+            [
+                // Other names of what a rule denies.
+                "another spelling: @/work/./secret/a: Allow -> Deny",
+                "another spelling: @/work//secret/a: Allow -> Deny",
+                "another spelling: @/work/src/../secret/a: Allow -> Deny",
+                "another spelling: secret/a: Allow -> Deny",
+                "another spelling: link/a: Allow -> Deny",
+                "another spelling: @/alias/secret/a: Allow -> Deny",
+                "a rule through a link: @/current/deep/a: Allow -> Deny",
+                "a rule through a link: out/deep/a: Allow -> Deny",
+                "an exception through a link: @/current/a: Allow -> Deny",
+                "a relative denial: ./.env.local: Allow -> Deny",
+                // An allowed name in the workspace says nothing about where its link leads.
+                "a link out of the workspace: @/work/out/a: Allow -> Ask",
+                "a link out of the workspace: @/alias/out/a: Allow -> Ask",
+                // `out/..` is the parent of `other`.
+                "a parent after a link: out/a: Allow -> Deny",
+                "a parent after a link: out/../a: Allow -> Ask",
+                "a parent after a link: out/deep/../a: Allow -> Deny",
+                // `{,/**}` names the directory as well.
+                "an empty alternative: @/work/secret: Allow -> Deny",
+                "an empty alternative: secret: Allow -> Deny",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_place_never_allows_what_the_text_of_a_path_does_not() {
+        let linked = Linked::new(&[
+            ("current", "other"),
+            ("alias", "work"),
+            ("work/out", "../other"),
+            ("work/link", "secret"),
+        ]);
+        let at = |text: &str| text.replacen('@', &linked.root.display().to_string(), 1);
+        let patterns = [
+            "*",
+            "**",
+            "@/work/*",
+            "@/work/**",
+            "@/alias/**",
+            "@/work/secret{,/**}",
+            "@/work/./out/../secret/*",
+            "@/current/**",
+            "@/other/deep/a",
+            "@/work/out/**",
+            "secret/**",
+            "./link/*",
+            "*.key",
+            "../other/**",
+        ]
+        .map(at);
+        let paths = [
+            "a",
+            "",
+            ".",
+            "secret",
+            "secret/a.key",
+            "./secret//a",
+            "link/a",
+            "link/../a.key",
+            "out/deep/a",
+            "out/../work/secret/a",
+            "@/work/secret",
+            "@/work/secret/../a",
+            "@/alias/link/a",
+            "@/alias/out/deep/a",
+            "@/current/deep/a",
+            "@/other/deep/a",
+            "@/other/deep/",
+        ]
+        .map(at);
+        let actions = [Action::Allow, Action::Ask, Action::Deny];
+        let rules = patterns
+            .iter()
+            .flat_map(|pattern| actions.map(|action| (pattern.as_str(), action)))
+            .collect::<Vec<_>>();
+        let by_text = rules.iter().copied().map(TextRule::new).collect::<Vec<_>>();
+        for (first, second) in (0..rules.len())
+            .flat_map(|first| (first..rules.len()).map(move |second| (first, second)))
+        {
+            // A pattern has one action.
+            if rules[first].0 != rules[second].0 {
+                let pair = [rules[first], rules[second]];
+                let pair_by_text = [&by_text[first], &by_text[second]];
+                let map = pair
+                    .iter()
+                    .map(|(pattern, action)| ((*pattern).to_owned(), *action))
+                    .collect::<BTreeMap<_, _>>();
+                for cwd in ["work", "alias"] {
+                    let mut places = Places::new(&linked.root.join(cwd));
+                    let compiled = places.compile(&map);
+                    for path in &paths {
+                        let place = places.find(path);
+                        for fallback in [Action::Allow, Action::Ask] {
+                            let now = compiled
+                                .judge(&mut places, &place)
+                                .iter()
+                                .filter_map(|judgement| judgement.action(fallback))
+                                .map(|action| decision_priority(agent_decision(action)))
+                                .max()
+                                .expect("decision");
+                            let before =
+                                decision_priority(TextRule::decide(&pair_by_text, fallback, path));
+                            assert!(now >= before, "{cwd} {pair:?} {path}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_found_link_is_readable_only_when_its_target_is() {
+        let linked = Linked::new(&[
+            ("work/secret/up", "../src"),
+            ("work/src/link", "../secret"),
+            ("work/src/away", "../../other"),
+            ("work/src/inside", "."),
+            ("work/named", "../other"),
+        ]);
+        let secret = linked.at("work/secret/**");
+        let select = |rules: &[(&str, Action)], external, named: &str, paths: &[&str]| {
+            let config = AgentConfig {
+                permission: PermissionConfig {
+                    read: rules
+                        .iter()
+                        .map(|(pattern, action)| ((*pattern).to_owned(), *action))
+                        .collect(),
+                    external_directory: external,
+                    ..PermissionConfig::default()
+                },
+                ..AgentConfig::default()
+            };
+            let request = path_request("example.search", &linked.at(named));
+            let paths = paths.iter().map(|path| linked.at(path)).collect::<Vec<_>>();
+            readable_paths(&config, &request, &linked.root.join("work"), &paths)
+        };
+        let found = [
+            "work/src/a",
+            "work/src/link/key",
+            "work/src/away",
+            "work/src/inside/a",
+            "work/secret/up/a",
+        ];
+        assert_eq!(
+            select(&[(&secret, Action::Deny)], Action::Allow, "work", &found),
+            [true, false, true, true, false]
+        );
+        // Approving a directory does not approve where its links lead.
+        for (rules, external, elsewhere_in_workspace) in [
+            (&[("**", Action::Ask)][..], Action::Allow, false),
+            (&[], Action::Ask, true),
+        ] {
+            assert_eq!(
+                select(rules, external, "work/src", &found[..4]),
+                [true, elsewhere_in_workspace, false, true],
+                "{external:?}"
+            );
+            // Here the link itself was approved.
+            assert_eq!(
+                select(rules, external, "work/named", &["work/named/a"]),
+                [true]
+            );
+        }
     }
 
     fn ordered_config(layers: Vec<CommandPolicyLayer>) -> AgentConfig {

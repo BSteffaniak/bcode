@@ -65,8 +65,10 @@ pub struct AgentConfig {
 ///
 /// The keys of `read`, `write`, `edit` and `web` are globs in which `*` also matches `/`.
 /// Invalid globs are ignored, and of several matching rules the most specific wins. A path
-/// glob must match the whole path as reported, without normalization. The bundled filesystem
-/// tools report absolute paths, so `src/**` does not match their files.
+/// glob must match the whole path as reported. A rule that asks or denies also holds for other
+/// spellings of a path and for where its symbolic links lead; `allow` holds only for paths whose
+/// text matches. The bundled filesystem tools report absolute paths, so `src/**` does not match
+/// their files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
 #[config_doc(section = "permission")]
 pub struct PermissionConfig {
@@ -115,8 +117,9 @@ pub struct PermissionConfig {
     #[serde(default)]
     pub web: BTreeMap<String, Action>,
     /// Action governing file read and write paths resolving outside the session working
-    /// directory. The check does not cover shell commands or follow symlinks. `allow` leaves
-    /// the decision to other rules. `ask` prompts even for a single path that a path rule denies.
+    /// directory, by their text or through symbolic links. The check does not cover shell
+    /// commands. `allow` leaves the decision to other rules. With `ask`, a path that a path rule
+    /// denies is still denied.
     #[serde(default = "default_external_directory_action")]
     pub external_directory: Action,
     /// Set this for an agent that nobody attends: whatever would ask for a permission is refused

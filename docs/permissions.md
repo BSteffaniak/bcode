@@ -176,7 +176,7 @@ For example, add this under `[agent.plan.permission.command_patterns]` to allow 
 * `read` — path globs for read-only filesystem tools (`filesystem.read`, `filesystem.list`, `filesystem.find`, `filesystem.grep`, `filesystem.stat`, `filesystem.exists`).
 * `write` — path globs for `filesystem.write`.
 * `edit` — path globs for `filesystem.edit`.
-* `external_directory` — a single action governing any tool argument that resolves outside the session working directory. This short-circuits before path-category matching: if a write path resolves outside `cwd` and `external_directory = "deny"`, the call is denied even when a more permissive `write` rule would match.
+* `external_directory` — a single action governing any tool argument that names a place outside the session working directory, by its text or [through a symbolic link](#the-place-that-a-path-names). This short-circuits before path-category matching: if a write path resolves outside `cwd` and `external_directory = "deny"`, the call is denied even when a more permissive `write` rule would match. With `"ask"`, a call that a path rule denies is still denied.
 
 ## Generic tool overrides
 
@@ -302,9 +302,29 @@ If no rule matches, the operation decides:
 * A shell command → `deny`. The built-in `plan` and `build` agents have a `"*"` rule that matches every command; a custom agent needs one of its own, such as `"*" = "ask"`, or it runs only the commands that its rules allow.
 * A shell redirection that writes to a file → `deny`, unless a `write` rule matches its path. One that reads a file → `allow`.
 
-Path globs use the same syntax as ripgrep (`globset`): `*` and `**` match any number of characters, including `/`; `?` matches a single character, `[...]` character classes, `{a,b}` alternation. A glob must match the whole path as the tool reports it. The bundled filesystem tools report absolute paths, so `src/**` does not match their files; write `**/src/**` or `/path/to/repository/src/**`.
+Path globs use the same syntax as ripgrep (`globset`): `*` and `**` match any number of characters, including `/`; `?` matches a single character, `[...]` character classes, `{a,b}` alternation. A glob must match the whole path as the tool reports it; a rule that asks or denies also holds for [other names of the same place](#the-place-that-a-path-names). The bundled filesystem tools report absolute paths, so `src/**` does not match their files; write `**/src/**` or `/path/to/repository/src/**`.
 
-A glob ending in `/**` matches what is below a directory, not the directory itself: `/work/secret/**` does not match `/work/secret`. Write `/work/secret{,/**}` to cover both, for example so that `filesystem.list` cannot list it.
+A glob ending in `/**` matches what is below a directory, not the directory itself: `/work/secret/**` does not match `/work/secret`. Write `/work/secret{,/**}` to cover both, for example so that `filesystem.list` cannot list it. In an `allow` rule, the empty alternative does not match.
+
+### The place that a path names
+
+Path rules first judge the text of a path, as the tool reports it. Then they judge the place that the path names, and the stricter answer counts. So the place can add a question or a denial, but never allows what the text that the tool reports does not. Between equally specific rules for a place, the longer one wins, counted with the name of the place, then the stricter. This holds for every path rule: for the paths that tools declare, for shell redirections and for [files found below a directory](#files-found-below-a-named-directory).
+
+* `.`, `..` and repeated separators are folded: a rule that denies `/work/secret/**` applies to `/work/./secret/a`, `/work//secret/a` and `/work/src/../secret/a`. After a symbolic link, `..` is the parent of the link's target on Unix, and the name before the link on Windows; both are judged. The beginning of a glob, up to its first special character, is read in the same way.
+* A relative path is judged as an absolute one too, seen from the session working directory. Relative globs match relative paths only, and rank as if they were written with the working directory: `.env* = "deny"` wins over `/work/** = "allow"`.
+* Symbolic links are followed. A rule that asks about or denies a place holds when a link leads there, also for a file that does not exist yet and through a dangling link. If no rule matches the target, the name decides. Questions and refusals say where a link leads.
+* A glob may itself name a place through a link, such as `/tmp/**` on macOS. Which of several rules is the most specific depends on the place that each names, not on the length of the link's name.
+* A rule that allows the name of a link allows its target too, unless the link is inside the workspace: the work that the rule allows could replace it. This holds for links on the way to the place, not for links that the glob's special characters match. A rule above such a link does not allow its target if another rule asks about that: with `"**" = "ask"` and `"/home/me/**" = "allow"`, reading `/home/me/.config/app.toml` asks when it links into `/nix/store`. Allow the target too, here with `"/nix/store/**" = "allow"`. **A link outside the workspace can be replaced as well**, by whoever may write there. An `allow` rule such as `/tmp/build/**` reaches wherever `/tmp/build` leads at the time, so give one only for directories that you trust to stay what they are.
+* On Unix, a rule that asks about or denies a file or directory that exists holds for its other names too: hard links, bind mounts, and names that differ only in case or Unicode form where the system ignores that. The part of the glob before its first special character counts, so `/work/secret/**` works this way and `**/.env` does not.
+* `external_directory` applies to a path that leads out of the working directory, by its text or through links. Another name of the working directory is outside.
+
+This is known before a call as far as it can be, with these limits:
+
+* A link that changes between the decision and the access is not seen. A program that is allowed to run can create one.
+* A redirection after a `cd` in the same command is judged from where the command starts. The arguments of commands are text: command rules see `cat secret/a`, path rules do not.
+* Other names are compared for what exists, and only for the beginning of a glob. A hard link to a file below `/work/secret` is not known to be one, and names that the special characters match are compared as text, also in case.
+* `/dev/fd/N`, `/dev/stdin`, `/dev/stdout` and `/dev/stderr` are judged by these names, not by the file that is open there. Links below `/proc/self` are followed as the policy's process sees them.
+* A link that cannot be read counts as a plain name.
 
 ### Files found below a named directory
 
