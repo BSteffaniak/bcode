@@ -345,6 +345,10 @@ pub struct PluginManifest {
     pub services: Vec<PluginService>,
     #[serde(default)]
     pub tui_surfaces: Vec<PluginTuiSurfaceDeclaration>,
+    /// Whether the plugin has a terminal frontend that no surface, visual adapter or composer
+    /// contribution declares, such as one that only reports the session's status.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tui_frontend: bool,
     /// Generic composer routes. Missing collections preserve legacy manifests.
     #[serde(default)]
     pub composer_contributions: Vec<bcode_plugin_models::composer::ComposerContribution>,
@@ -7463,6 +7467,7 @@ library = "libauth_test.dylib"
             services: Vec::new(),
             composer_contributions: Vec::new(),
             tui_surfaces: Vec::new(),
+            tui_frontend: false,
             visual_adapters: Vec::new(),
             tool_presentations: Vec::new(),
             presentation: PluginPresentationDeclaration::default(),
@@ -7511,6 +7516,7 @@ library = "libauth_test.dylib"
             services: Vec::new(),
             composer_contributions: Vec::new(),
             tui_surfaces: Vec::new(),
+            tui_frontend: false,
             visual_adapters: Vec::new(),
             tool_presentations: Vec::new(),
             presentation: PluginPresentationDeclaration::default(),
@@ -11997,6 +12003,7 @@ library = "libexample_plugin.dylib"
                     invocation_operations: Vec::new(),
                 }],
                 tui_surfaces: Vec::new(),
+                tui_frontend: false,
                 composer_contributions: Vec::new(),
                 visual_adapters: Vec::new(),
                 tool_presentations: Vec::new(),
@@ -12638,6 +12645,7 @@ library = "libexample_plugin.dylib"
                 invocation_operations: Vec::new(),
             }],
             tui_surfaces: Vec::new(),
+            tui_frontend: false,
             composer_contributions: Vec::new(),
             visual_adapters: Vec::new(),
             tool_presentations: Vec::new(),

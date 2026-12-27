@@ -3715,9 +3715,49 @@ pub trait PluginFrontendCommand: Send + Sync {
     fn shutdown(&self) {}
 }
 
+/// What the session shown in a terminal is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginTuiSessionState {
+    /// Ready for the next prompt: nothing ran yet, or the last turn is done.
+    Idle,
+    /// A turn or other work runs.
+    Working,
+    /// The work waits for the user's answer.
+    Waiting {
+        /// What is asked, without the arguments of the request.
+        reason: String,
+    },
+    /// Ready for the next prompt, but the last turn failed.
+    Failed {
+        /// Why it failed.
+        reason: String,
+    },
+}
+
+/// The session shown in a terminal, for whoever shows that terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginTuiSessionStatus {
+    /// The session's title, once it has one.
+    pub title: Option<String>,
+    /// What it is doing.
+    pub state: PluginTuiSessionState,
+}
+
+/// Tells the program that shows this terminal, such as a multiplexer, what its session is doing.
+///
+/// The host calls it only when the status changed, never for each frame, and on its frame loop:
+/// it must neither block nor do I/O. The host writes the returned bytes to the terminal between
+/// two frames and expects no answer to them. Text of the status is untrusted; escape it.
+pub trait PluginTuiStatusReporter: Send + Sync {
+    /// Terminal control sequences that report `status`, or that the session leaves the terminal
+    /// if it is `None`. They must be complete and must not move the cursor or draw.
+    fn report(&self, status: Option<&PluginTuiSessionStatus>) -> Vec<u8>;
+}
+
 /// Registry of native TUI surfaces contributed by one plugin.
 #[derive(Default)]
 pub struct PluginTuiRegistry {
+    status_reporter: Option<std::sync::Arc<dyn PluginTuiStatusReporter>>,
     frontend_commands: BTreeMap<String, std::sync::Arc<dyn PluginFrontendCommand>>,
     composer_registry: crate::composer::PluginComposerRegistry,
     keymap_actions: Vec<keymap::KeymapAction>,
@@ -3728,6 +3768,7 @@ pub struct PluginTuiRegistry {
 impl std::fmt::Debug for PluginTuiRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PluginTuiRegistry")
+            .field("status_reporter", &self.status_reporter.is_some())
             .field(
                 "frontend_commands",
                 &self.frontend_commands.keys().collect::<Vec<_>>(),
@@ -3744,6 +3785,21 @@ impl std::fmt::Debug for PluginTuiRegistry {
 }
 
 impl PluginTuiRegistry {
+    /// Register what reports the shown session's status to the terminal.
+    ///
+    /// Register none where nobody listens; the host then does no work for it. Frontends served
+    /// over [`portable::TUI_FRONTEND_CONTRACT`] cannot report a status.
+    pub fn register_status_reporter(
+        &mut self,
+        reporter: std::sync::Arc<dyn PluginTuiStatusReporter>,
+    ) {
+        self.status_reporter = Some(reporter);
+    }
+    /// The registered status reporter.
+    #[must_use]
+    pub fn status_reporter(&self) -> Option<std::sync::Arc<dyn PluginTuiStatusReporter>> {
+        self.status_reporter.clone()
+    }
     /// Register an explicitly user-operated frontend-local command.
     pub fn register_frontend_command(
         &mut self,

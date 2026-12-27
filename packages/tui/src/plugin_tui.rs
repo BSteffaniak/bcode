@@ -1315,6 +1315,16 @@ impl PluginTuiPresentation {
         Ok(registry.actions().cloned().collect())
     }
 
+    /// What enabled plugins registered to report the shown session's status to the terminal.
+    #[must_use]
+    pub fn status_reporters(&self) -> Vec<Arc<dyn bcode_plugin_sdk::tui::PluginTuiStatusReporter>> {
+        self.frontend_plugin_ids()
+            .into_iter()
+            .filter(|plugin| self.backend.has_plugin(plugin))
+            .filter_map(|plugin| self.registry(&plugin)?.status_reporter())
+            .collect()
+    }
+
     /// The enabled plugin that declares keymap action `id` in `scope`.
     #[must_use]
     pub fn keymap_action_owner(&self, scope: &str, id: &str) -> Option<String> {
@@ -2574,9 +2584,9 @@ fn load_presentation_fallback(
 /// Load persistent presentation state for TUI client-side visual adapters.
 ///
 /// Every selected statically bundled plugin that contributes TUI surfaces, visual adapters or
-/// composer contributions is deployed as its own frontend component from its shared definition,
-/// beside the backend instance that serves its tools. Discovered dynamic plugins keep reaching
-/// their adapters through the backend's TUI visual service.
+/// composer contributions, or declares `tui_frontend`, is deployed as its own frontend component
+/// from its shared definition, beside the backend instance that serves its tools. Discovered
+/// dynamic plugins keep reaching their adapters through the backend's TUI visual service.
 ///
 /// # Errors
 ///
@@ -2605,6 +2615,7 @@ pub fn load_default_presentation_with_static_bundled(
             if manifest.tui_surfaces.is_empty()
                 && manifest.visual_adapters.is_empty()
                 && manifest.composer_contributions.is_empty()
+                && !manifest.tui_frontend
             {
                 return None;
             }

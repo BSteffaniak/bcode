@@ -117,7 +117,9 @@ A plugin manifest declares stable identity, runtime ABI information, concurrency
 * event subscriptions;
 * structured visual adapters;
 * renderer-native TUI surfaces, which may mount an HTML page the host renders in their region
-  (see [Pages](pages.md#pages-in-plugin-surfaces)).
+  (see [Pages](pages.md#pages-in-plugin-surfaces));
+* `tui_frontend = true`, for a terminal frontend that contributes nothing a manifest lists, such as
+  a [status reporter](#reporting-the-session-status).
 
 Cross-boundary requests and responses use Bcode-owned serializable contracts. Product hosts own discovery, loading, routing, lifecycle, and contract enforcement; the plugin retains its domain rules.
 
@@ -363,6 +365,16 @@ the generated `PluginNotificationProvider`.
   restarted stream, a skipped delivery, or unscoped changes). After a lost
   connection, subscribe again and resynchronize once from the first snapshot;
   snapshots are state transfer, not a durable resume protocol.
+
+## Reporting the session status
+
+A plugin can tell the terminal that Bcode runs in what the session on screen is doing. Its terminal
+frontend registers a `bcode_plugin_sdk::tui::PluginTuiStatusReporter`, which turns the title and the
+state (idle, working, waiting for an answer, failed) into bytes for the terminal. The TUI asks for
+them when the status changes, not for each frame, and once more when it leaves the terminal, and
+writes them between two frames. A reporter runs on the UI thread, so it must not block.
+
+Dynamically loaded frontends cannot register a reporter yet.
 
 ## Presentation
 

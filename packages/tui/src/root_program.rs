@@ -331,6 +331,7 @@ pub struct BcodeRuntimeModel {
     /// Whether the root program should terminate after its dirty state is committed.
     pub exit_requested: bool,
     pub(crate) resurrection: Option<super::resurrection::Publisher>,
+    status_report: super::status_report::StatusReport,
     theme_input_signature: u64,
     theme_reload_at: Instant,
     child_watch_scope: Option<bcode_session_models::SessionActivityWatchScope>,
@@ -1348,6 +1349,7 @@ impl BcodeRuntimeModel {
             plugin_surface_result: None,
             exit_requested: false,
             resurrection: None,
+            status_report: super::status_report::StatusReport::default(),
             theme_input_signature,
             theme_reload_at,
             child_watch_scope: None,
@@ -4514,6 +4516,11 @@ fn present_root_frame<W: std::io::Write>(
         // they never interleave with cell output; a terminal that ignores them shows nothing.
         let _ = terminal.write_control(&desktop_output);
     }
+    let status_output = program.status_report.take_output();
+    if !status_output.is_empty() {
+        // Nothing answers these, and a terminal that ignores them shows nothing.
+        let _ = terminal.write_control(&status_output);
+    }
     // Async effects temporarily own the plugin, not its visible scene. Do not
     // prepare or commit a replacement frame until it can render again. This also
     // leaves resize damage pending; BMUX will repaint at the new size on return.
@@ -6089,6 +6096,13 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
             || self.loop_state.execution_picker.is_some()
         {
             update = update.merge(bmux_tui_runtime::Update::exit());
+            self.status_report.leave();
+        } else {
+            self.status_report.observe(&self.chat, &self.loop_state);
+        }
+        if self.status_report.has_output() {
+            // Written with the next frame, also with the last one before an exit.
+            update = update.merge(bmux_tui_runtime::Update::redraw());
         }
         self.schedule_deadlines();
         if let Some(handle) = self.runtime_handle.clone() {

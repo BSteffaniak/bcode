@@ -117,6 +117,7 @@ pub(crate) mod slash_commands;
 pub(crate) mod slash_palette;
 pub(crate) mod slash_palette_render;
 pub(crate) mod slash_registry;
+mod status_report;
 pub(crate) mod streaming_configurator;
 pub(crate) mod streaming_configurator_render;
 pub(crate) mod streaming_source_scenario;
