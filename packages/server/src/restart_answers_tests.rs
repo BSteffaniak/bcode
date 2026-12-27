@@ -661,6 +661,42 @@ async fn a_request_outlives_the_end_of_a_newer_turn() {
 }
 
 #[tokio::test]
+async fn a_turn_that_cannot_go_on_says_so_once_although_its_end_is_tried_again() {
+    use crate::restart_answers::storage_faults::{Step, arm, left};
+    let interrupted = Interrupted::of_skill(1).await;
+    interrupted.ask(0).await;
+    interrupted.recover().await;
+    arm(Step::End, interrupted.session, 4);
+    assert!(interrupted.answer(0, true).await);
+    assert_eq!(left(Step::End, interrupted.session), 0);
+    let history = interrupted
+        .state
+        .sessions
+        .session_history(interrupted.session)
+        .await
+        .unwrap();
+    let ended = history
+        .iter()
+        .position(|event| {
+            matches!(&event.kind, SessionEventKind::ModelTurnFinished { turn_id, .. }
+                if *turn_id == interrupted.turn)
+        })
+        .expect("the turn ended");
+    let told = history
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| {
+            matches!(&event.kind, SessionEventKind::SystemMessage { text, .. }
+                if text.starts_with("Your answer was saved, but"))
+        })
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    assert_eq!(told.len(), 1, "{history:?}");
+    assert!(told[0] > ended, "{history:?}");
+    interrupted.finish();
+}
+
+#[tokio::test]
 async fn an_answer_beside_a_running_turn_ends_only_the_turn_that_asked() {
     for busy in [false, true] {
         let interrupted = Interrupted::of_skill(1).await;
@@ -934,13 +970,16 @@ async fn an_answered_turn_goes_on_after_a_passing_storage_error() {
             interrupted
         };
         interrupted.recover().await;
-        storage_faults::arm(interrupted.session, 4);
+        storage_faults::arm(storage_faults::Step::Prepare, interrupted.session, 4);
         if question {
             interrupted.answer_question("question-0").await;
         } else {
             assert!(interrupted.answer(0, true).await);
         }
-        assert_eq!(storage_faults::left(interrupted.session), 0);
+        assert_eq!(
+            storage_faults::left(storage_faults::Step::Prepare, interrupted.session),
+            0
+        );
         interrupted
             .ends(&interrupted.turn, ModelTurnOutcome::Completed)
             .await;

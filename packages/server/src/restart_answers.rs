@@ -245,6 +245,8 @@ async fn end_turn(
     outcome: ModelTurnOutcome,
     message: Option<String>,
 ) -> Result<(), bcode_session::SessionError> {
+    #[cfg(test)]
+    storage_faults::take(storage_faults::Step::End, session_id)?;
     let work_id = WorkId::new(format!("model_{turn_id}"));
     let active = state.sessions.active_runtime_work(session_id).await?;
     if !active.iter().any(|work| work.work_id == work_id) {
@@ -487,7 +489,7 @@ async fn try_prepare_continuation(
     turn_id: &str,
 ) -> Result<(), bcode_session::SessionError> {
     #[cfg(test)]
-    storage_faults::take(session_id)?;
+    storage_faults::take(storage_faults::Step::Prepare, session_id)?;
     if !unfinished_calls(state, session_id, turn_id)
         .await?
         .is_empty()
@@ -503,19 +505,21 @@ async fn try_prepare_continuation(
             let message = format!(
                 "Your answer was saved, but the turn could not go on after the daemon restart: {reason}. The turn has ended. Send a message to continue."
             );
-            // Another turn that runs has its own place in the conversation: only the outcome of
-            // this one tells why it ended.
-            if state.session_current_turn(session_id).await.is_none() {
-                super::append_system_event(state, session_id, message.clone()).await;
-            }
+            // Ended first: a failure is tried again, and the message must not be told each time.
             end_turn(
                 state,
                 session_id,
                 turn_id,
                 ModelTurnOutcome::Error,
-                Some(message),
+                Some(message.clone()),
             )
-            .await
+            .await?;
+            // Another turn that runs has its own place in the conversation: only the outcome of
+            // this one tells why it ended.
+            if state.session_current_turn(session_id).await.is_none() {
+                super::append_system_event(state, session_id, message).await;
+            }
+            Ok(())
         }
     }
 }
@@ -718,24 +722,35 @@ pub mod storage_faults {
     use std::collections::BTreeMap;
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    static FAULTS: Mutex<BTreeMap<SessionId, usize>> = Mutex::new(BTreeMap::new());
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Step {
+        /// The turn is prepared to go on.
+        Prepare,
+        /// The turn that cannot go on is ended.
+        End,
+    }
 
-    fn faults() -> MutexGuard<'static, BTreeMap<SessionId, usize>> {
+    static FAULTS: Mutex<BTreeMap<(Step, SessionId), usize>> = Mutex::new(BTreeMap::new());
+
+    fn faults() -> MutexGuard<'static, BTreeMap<(Step, SessionId), usize>> {
         FAULTS.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Fail the next `count` attempts for `session_id`.
-    pub fn arm(session_id: SessionId, count: usize) {
-        faults().insert(session_id, count);
+    /// Fail the next `count` attempts at `step` for `session_id`.
+    pub fn arm(step: Step, session_id: SessionId, count: usize) {
+        faults().insert((step, session_id), count);
     }
 
     /// How many armed faults were not met yet.
-    pub fn left(session_id: SessionId) -> usize {
-        faults().get(&session_id).copied().unwrap_or_default()
+    pub fn left(step: Step, session_id: SessionId) -> usize {
+        faults()
+            .get(&(step, session_id))
+            .copied()
+            .unwrap_or_default()
     }
 
-    pub fn take(session_id: SessionId) -> Result<(), SessionError> {
-        match faults().get_mut(&session_id) {
+    pub fn take(step: Step, session_id: SessionId) -> Result<(), SessionError> {
+        match faults().get_mut(&(step, session_id)) {
             Some(count) if *count > 0 => {
                 *count -= 1;
                 Err(SessionError::EventSerialization("armed fault".into()))
