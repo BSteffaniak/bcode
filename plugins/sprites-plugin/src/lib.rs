@@ -5,6 +5,7 @@
 //! them. They are controlled over HTTPS and reached over SSH.
 
 mod cli;
+mod flyctl;
 mod offers;
 mod reach;
 mod service;

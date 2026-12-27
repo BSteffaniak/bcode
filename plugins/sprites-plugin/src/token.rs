@@ -99,6 +99,16 @@ pub fn forget(saved: &Path) -> Result<(), Failure> {
     }
 }
 
+/// What the service calls the token that is used.
+pub async fn id(service: &Service) -> Result<String, Failure> {
+    #[derive(Deserialize)]
+    struct Told {
+        id: String,
+    }
+    let told: Told = service.read("/tokens/self", &[]).await?;
+    Ok(told.id)
+}
+
 /// Have the service make a token that only reaches the sprites of this plugin, and save that. It may
 /// end with the given one, about which Fly.io's documentation contradicts itself.
 pub async fn narrow(service: &Service, saved: &Path) -> Result<(), Failure> {

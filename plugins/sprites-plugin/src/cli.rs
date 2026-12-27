@@ -1,5 +1,6 @@
 //! `bcode sprites`: what signs in for `bcode machine login sprites`, in the user's terminal.
 use crate::{
+    flyctl::{self, Flyctl, Instead},
     reach::Ssh,
     service::{Failure, Service},
     sprites::ADDRESS,
@@ -24,9 +25,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Operation {
-    /// Save a token that only reaches Bcode's machines, made with one that you create.
+    /// Save a token that only reaches Bcode's machines, made with `flyctl` or with one that you create.
     Login {
-        /// Read your token from standard input.
+        /// Read your token from standard input. Without one there, `flyctl` makes it.
         #[arg(long)]
         token_stdin: bool,
     },
@@ -113,6 +114,7 @@ async fn sign_in(token_stdin: bool) -> Result<(), String> {
         address: ADDRESS.to_owned(),
         saved: token::file(),
         ssh: Ssh::default(),
+        flyctl: Flyctl::default(),
         user: Box::new(Terminal),
     };
     sign_in.run(&given).await
@@ -123,58 +125,140 @@ pub struct SignIn {
     pub address: String,
     pub saved: PathBuf,
     pub ssh: Ssh,
+    pub flyctl: Flyctl,
     pub user: Box<dyn User>,
 }
 
-/// Where every organization's tokens can be reached from.
+/// Where every organization's page can be reached from.
 const DASHBOARD: &str = "https://fly.io/dashboard";
 
+/// The page for the tokens of an organization, or where to find it. `flyctl` calls the user's own
+/// organization `personal`, which is not known to be its name there.
+fn page(organization: Option<&str>) -> String {
+    let fits = |name: &&str| {
+        *name != "personal" && (name.bytes()).all(|it| it.is_ascii_alphanumeric() || it == b'-')
+    };
+    organization.filter(fits).map_or_else(
+        || DASHBOARD.to_owned(),
+        |name| format!("{DASHBOARD}/{name}/sprites/tokens"),
+    )
+}
+
+/// Why a token led to no sign-in.
+enum Refused {
+    /// It is of no use. Another one may be.
+    Token(String),
+    /// Nothing is to be changed.
+    Decided(String),
+}
+
+impl From<Failure> for Refused {
+    fn from(failure: Failure) -> Self {
+        Self::Token(failure.message)
+    }
+}
+
+impl From<Refused> for String {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::Token(why) | Refused::Decided(why) => why,
+        }
+    }
+}
+
 impl SignIn {
-    /// Sign in with the `given` token, or without one with what the user creates at Fly.io.
+    /// Sign in with the `given` token, or without one with what `flyctl` makes, or with one that the
+    /// user creates.
     pub async fn run(&mut self, given: &str) -> Result<(), String> {
         let given = given.trim();
         if !given.is_empty() {
-            return self.with(given).await;
+            return Ok(self.with(given).await?);
         }
+        let instead = match self.flyctl.token(&mut *self.user)? {
+            Ok((token, organization)) => {
+                // What Bcode makes with it may end with it, so it stays after a sign-in.
+                let Err(refused) = self.with(&token).await else {
+                    return Ok(());
+                };
+                self.end(&token, &organization).await;
+                match refused {
+                    Refused::Decided(why) => return Err(why),
+                    Refused::Token(why) => Instead {
+                        why: format!("The token that flyctl made is of no use: {why}"),
+                        organization: Some(organization),
+                    },
+                }
+            }
+            Err(instead) => instead,
+        };
         if !self.user.is_there() {
-            return Err(
-                "use `bcode machine login sprites` in a terminal, or with a token as its standard \
-                 input"
-                    .to_owned(),
-            );
+            return Err(format!(
+                "{}. Or use `bcode machine login sprites` in a terminal, or with a token as its \
+                 standard input",
+                instead.why
+            ));
         }
+        self.user.tell(&format!("{}.", instead.why));
+        self.pasted(instead.organization.as_deref()).await
+    }
+
+    /// End the token of `flyctl` after a sign-in that failed, for which nobody needs it.
+    async fn end(&mut self, token: &str, organization: &str) {
+        let ended = async {
+            let service = Service::new(&self.address, token.to_owned())?;
+            let id = token::id(&service).await?;
+            token::revoke(&service, &id).await
+        };
+        if let Err(failure) = ended.await {
+            self.user.tell(&format!(
+                "The token “{}” is still at Fly.io: {}. Revoke it at {}.",
+                flyctl::CALLED,
+                failure.message,
+                page(Some(organization))
+            ));
+        }
+    }
+
+    /// Sign in with a token that the user creates at Fly.io.
+    async fn pasted(&mut self, organization: Option<&str>) -> Result<(), String> {
+        let page = page(organization);
+        let whose = if page == DASHBOARD {
+            ", choose your organization and the tokens of its Sprites,"
+        } else {
+            ""
+        };
         self.user.tell(&format!(
-            "1. Open {DASHBOARD}, choose your organization and the tokens of its Sprites, and create \
-             a token without an expiry or other limits. Keep it there afterwards, as what Bcode \
-             makes with it may end with it.\n2. Paste it here."
+            "To sign in without flyctl:\n1. Open {page}{whose} and create a token without an expiry or \
+             other limits. Keep it there afterwards, as what Bcode makes with it may end with it.\n\
+             2. Paste it here."
         ));
-        self.user.show(DASHBOARD);
+        self.user.show(&page);
         let given = self.user.ask_secret("Token (input hidden): ")?;
-        self.with(given.trim()).await
+        let given = given.trim();
+        Ok(self.with(given).await?)
     }
 
     /// Have Bcode's own tokens made with this one, and save those.
-    async fn with(&mut self, given: &str) -> Result<(), String> {
-        let told = |failure: Failure| failure.message;
+    async fn with(&mut self, given: &str) -> Result<(), Refused> {
         if !token::is_token(given) {
-            return Err("that is no token".to_owned());
+            return Err(Refused::Token("that is no token".to_owned()));
         }
-        let service = Service::new(&self.address, given.to_owned()).map_err(told)?;
-        let organization = token::organization(&service).await.map_err(told)?;
+        let service = Service::new(&self.address, given.to_owned())?;
+        let organization = token::organization(&service).await?;
         let name = organization.as_deref().unwrap_or("without a name");
-        if let Some(before) = token::read(&self.saved).map_err(told)? {
+        if let Some(before) = token::read(&self.saved)? {
             let other =
                 token::other_organization(&self.address, &before, organization.as_deref()).await;
             match other {
                 Ok(None) => {}
-                Ok(Some(other)) => self.replaces(&other, name)?,
+                Ok(Some(other)) => self.replaces(&other, name).map_err(Refused::Decided)?,
                 Err(failure) => self.user.tell(&format!(
                     "It is not known which organization you were signed in to: {}",
                     failure.message
                 )),
             }
         }
-        token::narrow(&service, &self.saved).await.map_err(told)?;
+        token::narrow(&service, &self.saved).await?;
         // The sign-in is done, so nothing may fail from here on.
         let usage = async {
             // One from before may be of another organization.

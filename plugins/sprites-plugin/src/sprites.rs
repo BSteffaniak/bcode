@@ -1,5 +1,6 @@
 //! The operations on sprites.
 use crate::{
+    flyctl,
     reach::{Ssh, Target},
     service::{Failure, NOT_FOUND, Repeat, SPENT, Service, UNSUPPORTED},
     token::{self, Token},
@@ -540,9 +541,10 @@ impl Sprites {
         let left = token::find(&self.token)?.map_or("", |_| "; SPRITE_TOKEN is still set");
         Ok(format!(
             "the tokens “{}” and “{}” are valid until you revoke them at Fly.io, and so is the one \
-             that made them, with which they may end{left}",
+             that made them, “{}” or your own, with which they may end{left}",
             token::CALLED,
             token::CALLED_FOR_USAGE,
+            flyctl::CALLED
         ))
     }
 

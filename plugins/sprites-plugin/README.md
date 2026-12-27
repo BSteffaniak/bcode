@@ -9,15 +9,20 @@ bcode machine create web --provider sprites      # signs in first
 bcode machine create web --provider sprites --size large --hours 8
 ```
 
-You need OpenSSH's `ssh`, and no key of your own at Fly.io.
+You need OpenSSH's `ssh`, and no key of your own at Fly.io. With
+[`flyctl`](https://fly.io/docs/flyctl/install/), signing in needs nothing from you.
 
 ## Signing in
 
 The first command that names this provider signs in, and so does `bcode machine login sprites`:
 
-* `login` opens the page where you create a token, which you paste. It must have no expiry and no other limits, because
-  Fly.io lets only such a token make another.
-* Without a terminal, only an explicit `login` signs in, with a token from standard input.
+* `flyctl` makes a token, “Bcode sign-in”. When nobody is signed in to `flyctl`, that comes first, in your
+  browser.
+* You choose the organization when you have several. `FLY_ORG=NAME` says it before.
+* Without `flyctl`, or when it makes no token, `login` says why, and where you create one to paste. It must have
+  no expiry and no other limits, because Fly.io lets only such a token make another.
+* Without a terminal, only an explicit `login` signs in: with a token from standard input, or with `flyctl` when
+  nothing comes from there: `bcode machine login sprites </dev/null`.
 
 With that token, Bcode has Fly.io make two of its own. Only these are saved, in `~/.config/bcode`, where only you can
 read them:
@@ -27,14 +32,15 @@ read them:
 * **“Bcode usage”** (`sprites-usage-token`) is for `bcode machine usage`, because Fly.io lets no token that is limited to
   some sprites read what they used. It reads the usage of the whole organization, and nothing else.
 
-**Keep the token that made them**: Fly.io's documentation does not say clearly whether they end with it. It has rights to
-the whole organization and no end, and Bcode does not save it.
+**Keep the token that made them**, “Bcode sign-in” or your own: Fly.io's documentation does not say clearly whether they
+end with it. It has rights to the whole organization and no end, and Bcode does not save it. Only after a sign-in that
+failed, Bcode ends “Bcode sign-in” itself. When you interrupt `login`, one may stay that nobody needs.
 
 `login` names the organization that the token is for. Bcode shows and reaches the machines of one organization
 at a time, so it asks before a sign-in to another one replaces the first; without a terminal it refuses, and
 you use `logout` before.
 
-To end Bcode's access, revoke “Bcode machines”, “Bcode usage” and the one that you made
+To end Bcode's access, revoke “Bcode machines”, “Bcode usage” and “Bcode sign-in”, or the one that you made instead,
 among the tokens of the organization's Sprites at [Fly.io](https://fly.io/dashboard). `logout` only forgets the first two
 here. Each `login` makes others, and those before are valid until you revoke them.
 

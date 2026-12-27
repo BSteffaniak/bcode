@@ -653,7 +653,7 @@ async fn without_a_valid_token_the_user_is_told_to_sign_in() {
     let checked = it.sprites.check().await.expect("told");
     assert_eq!(checked.problems, [&*ended]);
     let left = it.sprites.sign_out().expect("signed out");
-    for name in ["Bcode machines", "Bcode usage"] {
+    for name in ["Bcode machines", "Bcode usage", "Bcode sign-in"] {
         assert!(left.contains(name), "{left}");
     }
     assert!(!it.directory.path().join("sprites-usage-token").exists());
