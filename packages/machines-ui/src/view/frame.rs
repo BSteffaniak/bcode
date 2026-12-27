@@ -587,7 +587,9 @@ fn aim(ui: &MachinesUi) -> Option<Line> {
 fn hints(ui: &MachinesUi, size: Size) -> Vec<KeyHint<'_>> {
     use crate::modal::Modal;
     let wanted: &[(Action, &'static str)] = match (&ui.modal, ui.focus) {
-        (Some(Modal::Help(_) | Modal::Notes(_)), _) => &[(Action::Cancel, "close")],
+        (Some(Modal::Help(_) | Modal::Notes(_) | Modal::Told(_)), _) => {
+            &[(Action::Cancel, "close")]
+        }
         (Some(Modal::Form(..)), _) => &[
             (Action::Submit, "confirm"),
             (Action::NextField, "next field"),

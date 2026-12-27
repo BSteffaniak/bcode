@@ -11,9 +11,9 @@ use bcode_machines_ui::{
     MachinesHost, MachinesUi, Progress, Response,
     models::{
         Abilities, Ability, AgentStatus, Allowance, Ask, AskKind, Checkout, Choice, Choices,
-        Command, Conversation, Doing, Ending, Entry, Fleet, Life, MachineKey, MachineStatus, Notes,
-        ProviderState, ProviderStatus, Question, Reach, Replaced, Sample, SessionKey, Snapshot,
-        Speaker, Usage,
+        Command, Conversation, Credential, Doing, Ending, Entry, Fleet, Life, MachineKey,
+        MachineStatus, Notes, ProviderState, ProviderStatus, Question, Reach, Replaced, Sample,
+        SessionKey, Snapshot, Speaker, Usage,
     },
 };
 use bmux_keyboard::parse_key_stroke;
@@ -51,6 +51,7 @@ pub struct FakeHost {
     /// What exists where something is copied or sent to.
     pub replaced: Mutex<Result<Replaced, HostError>>,
     pub notes: Mutex<Result<Notes, HostError>>,
+    pub credentials: Mutex<Result<Vec<Credential>, HostError>>,
     pub offline: bool,
     pub theme: Mutex<(ComponentTheme, u64)>,
     runtime: tokio::runtime::Runtime,
@@ -76,6 +77,7 @@ impl FakeHost {
                 ],
                 problems: Vec::new(),
             })),
+            credentials: Mutex::new(Ok(credentials())),
             offline: false,
             theme: Mutex::new((ComponentTheme::default(), 0)),
             runtime: tokio::runtime::Builder::new_multi_thread()
@@ -168,6 +170,16 @@ impl MachinesHost for FakeHost {
     fn notes(&self, _machine: MachineKey) -> HostFuture<Notes> {
         let notes = self.notes.lock().unwrap().clone();
         Box::pin(async move { notes })
+    }
+
+    fn credentials(&self) -> HostFuture<Vec<Credential>> {
+        let credentials = self.credentials.lock().unwrap().clone();
+        Box::pin(async move { credentials })
+    }
+
+    fn replace_credential(&self, kind: String) -> HostFuture<Option<String>> {
+        self.opened.lock().unwrap().push(format!("replace {kind}"));
+        Box::pin(async { Ok(None) })
     }
 
     fn sign_in(&self, provider: String) -> HostFuture<Option<String>> {
@@ -384,6 +396,35 @@ pub fn choices() -> Choices {
             about: "saved, 3 days ago, 4200 MB".to_owned(),
         }],
     }
+}
+
+fn credentials() -> Vec<Credential> {
+    vec![
+        Credential {
+            kind: "github".to_owned(),
+            fingerprint: "a1b2c3d4".to_owned(),
+            name: "GitHub sign-in a1b2c3d4".to_owned(),
+            state: "in use".to_owned(),
+            about: "of me, made 2026-12-27; on cart, archive (stopped), far (cannot be reached)"
+                .to_owned(),
+            ended: false,
+            by_hand: false,
+            loses: vec![
+                "what it gives access to, at once and for good".to_owned(),
+                "Git and gh on cart, archive (stopped)".to_owned(),
+            ],
+        },
+        Credential {
+            kind: "claude".to_owned(),
+            fingerprint: "0f0f0f0f".to_owned(),
+            name: "Claude subscription token 0f0f0f0f".to_owned(),
+            state: "revoked".to_owned(),
+            about: "made 2026-01-02, ended 2026-12-27; on no machine".to_owned(),
+            ended: true,
+            by_hand: true,
+            loses: Vec::new(),
+        },
+    ]
 }
 
 pub fn key(provider: &str, id: &str) -> MachineKey {

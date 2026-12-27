@@ -129,6 +129,18 @@ impl Field {
         (!value.is_empty()).then_some(value)
     }
 
+    /// What the option that is chosen means, or else the field.
+    pub fn about(&self) -> Option<&str> {
+        let chosen = match &self.control {
+            Control::Pick { options, state } => {
+                let at = state.borrow().selected();
+                at.and_then(|at| options.get(at)?.about.as_deref())
+            }
+            _ => None,
+        };
+        chosen.or_else(|| (!self.help.is_empty()).then_some(&*self.help))
+    }
+
     /// Everything that is chosen.
     pub fn values(&self) -> Vec<String> {
         match &self.control {

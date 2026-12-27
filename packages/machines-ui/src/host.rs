@@ -9,7 +9,8 @@
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 
 use bcode_machines_ui_models::{
-    Choices, Command, Conversation, Ending, Fleet, MachineKey, Notes, Replaced, SessionKey,
+    Choices, Command, Conversation, Credential, Ending, Fleet, MachineKey, Notes, Replaced,
+    SessionKey,
 };
 use bmux_tui_components::theme::ComponentTheme;
 use tokio::sync::{mpsc, oneshot};
@@ -174,6 +175,13 @@ pub trait MachinesHost: Send + Sync {
 
     /// What its provider knows about the past of a machine.
     fn notes(&self, machine: MachineKey) -> HostFuture<Notes>;
+
+    /// The credentials that were made for machines. This asks the running machines what they have.
+    fn credentials(&self) -> HostFuture<Vec<Credential>>;
+
+    /// Replace the credential of this kind, on the terminal, until the user comes back. It asks there
+    /// before the old one is ended.
+    fn replace_credential(&self, kind: String) -> HostFuture<Option<String>>;
 
     /// Do something. Returns what there is to say about the result. When something is lost by it that
     /// the panel did not know of, nobody agreed to that, and it must fail. It also fails once it is

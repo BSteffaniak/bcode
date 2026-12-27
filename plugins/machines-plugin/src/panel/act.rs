@@ -28,6 +28,7 @@ pub fn title(watch: &Watch, command: &Command) -> String {
     let with = match (command.machine(), command.clone().plain().0) {
         (Some(key), _) => watch.name(key).ok(),
         (None, Command::Create(new)) => Some(new.name),
+        (None, Command::Revoke { name, .. }) => Some(name),
         (None, command) => command.provider().map(str::to_owned),
     };
     let with = with.map_or_else(String::new, |with| format!(" {with}"));
@@ -87,8 +88,12 @@ async fn lasting(
     words.splice(0..0, called.map(|one| one.only));
     // The others have only done what was asked for.
     let (command, _) = command.clone().plain();
-    let tells = matches!(command, Command::Own { .. });
+    let tells = matches!(command, Command::Own { .. } | Command::Revoke { .. });
     let told = work::run(program(&words)?, &input, tells, work, progress, cancel).await?;
+    if matches!(command, Command::Revoke { .. }) {
+        // It names the machines that still have a copy, and is shown whole.
+        return Ok(Some(talk::plain(&told).trim().to_owned()).filter(|told| !told.is_empty()));
+    }
     Ok(said(&own_words(watch, &command, &told)))
 }
 
@@ -303,6 +308,15 @@ fn arguments(command: &Command, name: &str) -> Result<(Vec<String>, String), Str
             let words = ["snapshot", "delete", "--yes"].map(str::to_owned).to_vec();
             return Ok((named(words, &format!("{provider}/{kept}")), input));
         }
+        // The panel always asks before.
+        Command::Revoke {
+            fingerprint, done, ..
+        } => {
+            let words = ["credentials", "revoke", "--yes"];
+            let mut words = words.map(str::to_owned).to_vec();
+            words.extend(done.then(|| "--done".to_owned()));
+            return Ok((named(words, fingerprint), input));
+        }
         Command::Copy {
             direction,
             from,
@@ -406,6 +420,21 @@ mod tests {
             provider: "some".to_owned(),
             id: "1".to_owned(),
         }
+    }
+
+    #[test]
+    fn a_credential_is_revoked_after_the_panel_asked() {
+        let command = Command::Revoke {
+            fingerprint: "a1b2".to_owned(),
+            name: "Token".to_owned(),
+            done: true,
+        };
+        let (words, _) = arguments(&command, "").expect("words");
+        assert_eq!(words.join(" "), "credentials revoke --yes --done -- a1b2");
+        assert!(crate::cli::is_understood(&words));
+        let replace = ["credentials", "replace", crate::credentials::THEN_WAIT];
+        let words = named(replace.map(str::to_owned).to_vec(), "claude");
+        assert!(crate::cli::is_understood(&words));
     }
 
     #[test]

@@ -38,7 +38,7 @@ impl credential::v1::MachineCredential for ClaudeCodePlugin {
             used_by: "Claude Code".to_owned(),
             lasts_seconds: Some(LASTS),
             ending: Some(
-                "No program can end it: you do that on a page of claude.ai, which is told then"
+                "No program can end it: you do that on https://claude.ai/settings/claude-code"
                     .to_owned(),
             ),
             by_hand: true,

@@ -142,6 +142,7 @@ actions! {
     Notes => Machine, "notes", "What it used, and what was written down about it", ["shift+l"];
     SaveSnapshot => Machine, "save-snapshot", "Keep a snapshot of its disk…", ["shift+c"];
     DeleteSnapshot => Machine, "delete-snapshot", "Delete a snapshot…", ["shift+x"];
+    Credentials => Machine, "credentials", "See, replace or revoke the credentials of machines…", ["shift+t"];
     Delete => Machine, "delete", "Delete…", ["shift+d", "delete"];
     CancelOperation => Machine, "cancel-operation", "Cancel what is being done, or dismiss its failure", ["shift+k"];
 

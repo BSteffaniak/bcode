@@ -2,17 +2,46 @@
 //! snapshots, being brought back, and signing in.
 use std::{cell::Cell, sync::Arc, time::Instant};
 
-use bcode_machines_ui_models::{Ability, Choice, Choices, Command, ProviderState, Snapshot};
+use bcode_machines_ui_models::{
+    Ability, Choice, Choices, Command, Credential, ProviderState, Snapshot,
+};
 
-use super::{Completion, MachinesUi, Response};
+use super::{Completion, MachinesUi, Response, Tone};
 use crate::{
-    form::{Field, Form},
+    form::{Control, Field, Form},
     keymap::Action,
     modal::{ConfirmItem, Deed, Losses, Modal, NotesView, Offer, Purpose},
 };
 
 /// The value of the choice to copy files from a machine to this computer.
 pub(super) const HERE: &str = "here";
+
+/// What can be done with a credential.
+const REPLACE: &str = "replace";
+const REVOKE: &str = "revoke";
+const ENDED: &str = "ended";
+
+/// Say what can be done with the credential that is chosen now, which its kind decides.
+pub(super) fn suit_deeds(form: &mut Form<Purpose>) {
+    let Purpose::Credentials(credentials) = &form.purpose else {
+        return;
+    };
+    let chosen = form.value("credential");
+    let by_hand = (credentials.iter())
+        .find(|one| Some(&one.fingerprint) == chosen.as_ref())
+        .is_some_and(|one| one.by_hand);
+    let about = if by_hand {
+        "Only you can end it, on a page of its service. This tells which one. Choose “I ended it” afterwards"
+    } else {
+        "Ends it at its service at once, as when somebody else may have seen it"
+    };
+    let deed = form.fields.iter_mut().find(|field| field.id == "deed");
+    if let Some(Control::Pick { options, .. }) = deed.map(|field| &mut field.control)
+        && let Some(revoke) = options.iter_mut().find(|option| option.value == REVOKE)
+    {
+        revoke.about = Some(about.to_owned());
+    }
+}
 
 impl MachinesUi {
     /// The copies of disks that are known.
@@ -129,6 +158,116 @@ impl MachinesUi {
             let _ = sender.send(Completion::Notes(key, notes.await));
             host.request_redraw();
         }));
+    }
+
+    /// Ask the machines which credentials they have, to show all of them then.
+    pub(super) fn look_up_credentials(&mut self, now: Instant) {
+        let credentials = self.host.credentials();
+        let sender = self.completions.0.clone();
+        let host = Arc::clone(&self.host);
+        self.say(
+            "Looking which machines have which credentials…".to_owned(),
+            Tone::Note,
+            now,
+        );
+        self.host.spawn(Box::pin(async move {
+            let _ = sender.send(Completion::Credentials(credentials.await));
+            host.request_redraw();
+        }));
+    }
+
+    pub(super) fn show_credentials(
+        &mut self,
+        told: Result<Vec<Credential>, crate::HostError>,
+        now: Instant,
+    ) {
+        let credentials = match told {
+            Ok(credentials) if credentials.is_empty() => {
+                return self.refuse("no credential was made for machines", now);
+            }
+            Ok(credentials) => credentials,
+            Err(error) => return self.say(error.message, Tone::Failed, now),
+        };
+        // Whoever does something else by now does not want it any more.
+        if self.modal.is_some() {
+            return;
+        }
+        let each = credentials.iter().map(|one| Choice {
+            value: one.fingerprint.clone(),
+            label: format!("{}, {}", one.name, one.state),
+            about: Some(one.about.clone()),
+        });
+        let deeds = [
+            (
+                REPLACE,
+                "replace it",
+                "Makes a new one, gives it to the machines, tries it there, and then ends this one. This goes on in the terminal",
+            ),
+            // It depends on the credential.
+            (REVOKE, "revoke it now", ""),
+            (
+                ENDED,
+                "I ended it",
+                "You ended it on the page of its service. It is checked, and deleted here and on machines",
+            ),
+        ];
+        let deeds = deeds.map(|(value, label, about)| Choice {
+            value: value.to_owned(),
+            label: label.to_owned(),
+            about: Some(about.to_owned()),
+        });
+        let mut form = Form {
+            title: "Credentials of machines".to_owned(),
+            fields: vec![
+                Field::pick("credential", "Credential", each.collect(), None),
+                Field::pick("deed", "What to do", deeds.to_vec(), None),
+            ],
+            purpose: Purpose::Credentials(credentials),
+            focus: 0,
+            button: "Go on…".to_owned(),
+        };
+        suit_deeds(&mut form);
+        self.show(Modal::Form(Box::new(form), Cell::default()));
+    }
+
+    /// Do what was chosen for a credential, after a question where it ends.
+    pub(super) fn act_credential(&mut self, now: Instant) {
+        let Some(Modal::Form(form, _)) = &mut self.modal else {
+            return;
+        };
+        let Purpose::Credentials(credentials) = &form.purpose else {
+            return;
+        };
+        let chosen = form.value("credential");
+        let chosen = (credentials.iter()).find(|one| Some(&one.fingerprint) == chosen.as_ref());
+        let Some(one) = chosen.cloned() else {
+            return;
+        };
+        let deed = form.value("deed").unwrap_or_default();
+        if deed == REPLACE {
+            self.modal = None;
+            return self.leave_for(self.host.replace_credential(one.kind));
+        }
+        if one.ended {
+            return form.refuse("credential", "it has ended already".to_owned());
+        }
+        self.ask_first(
+            format!("Revoke {}?", one.name),
+            "This cannot be undone.",
+            vec![ConfirmItem {
+                machine: None,
+                name: one.name.clone(),
+                losses: Losses::Known(one.loses),
+                paths: Vec::new(),
+            }],
+            "Revoke",
+            vec![Command::Revoke {
+                fingerprint: one.fingerprint,
+                name: one.name,
+                done: deed == ENDED,
+            }],
+            now,
+        );
     }
 
     /// What can be done with the account at each provider.

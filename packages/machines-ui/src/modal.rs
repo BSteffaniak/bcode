@@ -2,7 +2,7 @@
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
-use bcode_machines_ui_models::{Ability, Command, MachineKey, Notes, OwnAction};
+use bcode_machines_ui_models::{Ability, Command, Credential, MachineKey, Notes, OwnAction};
 use bmux_tui_components::{
     scroll_view::ScrollViewState, selectable_list::SelectableListState, text_input::TextInputState,
 };
@@ -19,6 +19,16 @@ pub enum Modal {
     Form(Box<Form<Purpose>>, Cell<ScrollViewState>),
     Confirm(Confirm),
     Notes(NotesView),
+    Told(Told),
+}
+
+/// A result that is too long for one line.
+#[derive(Debug)]
+pub struct Told {
+    pub title: String,
+    pub text: String,
+    pub failed: bool,
+    pub scroll: Cell<ScrollViewState>,
 }
 
 /// What is known about the past of a machine.
@@ -43,6 +53,7 @@ pub enum Purpose {
     Files(Vec<MachineKey>),
     SaveSnapshot(MachineKey),
     DeleteSnapshot,
+    Credentials(Vec<Credential>),
     Own(Box<Own>),
 }
 

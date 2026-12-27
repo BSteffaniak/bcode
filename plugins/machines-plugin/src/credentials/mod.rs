@@ -43,6 +43,9 @@ use tokio::process::Command;
 const TRY_LIMIT: Duration = Duration::from_mins(3);
 /// Precedes the exit status of that.
 const TRIED: &str = "--- tried: ";
+/// The option for the panel, which covers what was said once the command has ended.
+#[cfg(feature = "tui")]
+pub const THEN_WAIT: &str = "--then-wait";
 /// From when on a machine's user is told that a credential ends.
 const SOON: u64 = 14 * 86_400;
 
@@ -68,6 +71,9 @@ enum Action {
         /// Do not ask before the old one is ended.
         #[arg(long, short)]
         yes: bool,
+        /// Wait until somebody has read the result. For programs whose terminal closes then.
+        #[arg(long, hide = true)]
+        then_wait: bool,
     },
     /// End a credential at its service at once, as when somebody else may have seen it.
     ///
@@ -88,8 +94,20 @@ enum Action {
 pub async fn run(providers: &Providers<'_>, arguments: Arguments) -> Result<(), String> {
     match arguments.action {
         None => show(providers, arguments.json).await,
-        Some(Action::Replace { kind, yes }) => {
-            replace(providers, &kind, yes, &|kind| Box::pin(obtain(kind))).await
+        Some(Action::Replace {
+            kind,
+            yes,
+            then_wait,
+        }) => {
+            let done = replace(providers, &kind, yes, &|kind| Box::pin(obtain(kind))).await;
+            if then_wait {
+                if let Err(error) = &done {
+                    eprintln!("{}", printable_lines(error));
+                }
+                eprint!("Press Enter to go back. ");
+                let _ = std::io::stdin().read_line(&mut String::new());
+            }
+            done
         }
         Some(Action::Revoke { which, yes, done }) => revoke(providers, &which, yes, done).await,
     }
@@ -108,20 +126,30 @@ struct Kind<'a> {
     slot: Slot,
 }
 
-/// Those that machines can get, each once.
+/// Those that machines can get, with why others may be missing told.
 async fn kinds<'a>(providers: &Providers<'a>) -> Vec<Kind<'a>> {
+    let (kinds, problems) = ask_kinds(providers).await;
+    for problem in problems {
+        eprintln!("{}", printable_lines(&problem));
+    }
+    kinds
+}
+
+/// The same, each once, with the problems left to the caller.
+async fn ask_kinds<'a>(providers: &Providers<'a>) -> (Vec<Kind<'a>>, Vec<String>) {
     let (host, plugins) = providers.credentials();
     let mut kinds: Vec<Kind<'a>> = Vec::new();
+    let mut problems = Vec::new();
     for plugin in plugins {
         let answer = call::<api::DescribeEndpoint>(host, plugin, &());
         let told = match tokio::time::timeout(DESCRIBE_LIMIT, answer).await {
             Ok(Ok(told)) => told,
             Ok(Err(error)) => {
-                eprintln!("{plugin}: {}", printable_lines(&error.message));
+                problems.push(format!("{plugin}: {}", error.message));
                 continue;
             }
             Err(_) => {
-                eprintln!("{plugin} did not answer");
+                problems.push(format!("{plugin} did not answer"));
                 continue;
             }
         };
@@ -135,7 +163,7 @@ async fn kinds<'a>(providers: &Providers<'a>) -> Vec<Kind<'a>> {
             });
         }
     }
-    kinds
+    (kinds, problems)
 }
 
 async fn kind<'a>(providers: &Providers<'a>, name: &str) -> Result<Kind<'a>, String> {
@@ -312,6 +340,8 @@ pub enum State {
     InUse,
     Unfinished,
     Replaced,
+    /// The saved one cannot be read, so that this may be it.
+    Unsure,
     Forgotten,
     Expired,
     Revoked,
@@ -340,11 +370,18 @@ impl State {
         }
     }
 
-    const fn words(self) -> &'static str {
+    /// Whether it has ended, and nothing is left to do about that.
+    #[cfg(feature = "tui")]
+    pub const fn is_over(self) -> bool {
+        matches!(self, Self::Revoked | Self::EndedByUser)
+    }
+
+    pub const fn words(self) -> &'static str {
         match self {
             Self::InUse => "in use",
             Self::Unfinished => "new, not in use yet",
             Self::Replaced => "replaced, still valid",
+            Self::Unsure => "still valid, not known whether in use",
             Self::Forgotten => "forgotten here, still valid",
             Self::Expired => "expired",
             Self::Revoked => "revoked",
@@ -367,6 +404,15 @@ pub struct Listed {
     /// When it was ended at its service.
     pub ended: Option<u64>,
     pub machines: Vec<ListedMachine>,
+    /// What stops working when it is revoked, one line each, where that was asked for.
+    #[serde(skip)]
+    pub loses: Vec<String>,
+    /// Whether only the user can end it, on a page.
+    #[serde(skip)]
+    pub by_hand: bool,
+    /// Why not everything about it is known.
+    #[serde(skip)]
+    pub problem: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -383,43 +429,75 @@ pub struct ListedMachine {
     told: String,
 }
 
-/// Every credential that was made for machines, and who has it.
-pub async fn list(providers: &Providers<'_>) -> Result<Vec<Listed>, String> {
-    for kind in kinds(providers).await {
-        kind.known()?;
+/// Every credential that was made for machines, and who has it, with the problems that left something
+/// out. `with_losses` also looks what stops working without it.
+pub async fn list(
+    providers: &Providers<'_>,
+    with_losses: bool,
+) -> Result<(Vec<Listed>, Vec<String>), String> {
+    let (kinds, mut problems) = ask_kinds(providers).await;
+    let unanswered = if problems.is_empty() {
+        "no enabled plugin can end it".to_owned()
+    } else {
+        problems.join("; ")
+    };
+    for kind in &kinds {
+        // One that is damaged leaves the others as they are.
+        if let Err(problem) = kind.known() {
+            problems.push(problem);
+        }
     }
     let mut entries = ledger::read()?;
     if entries.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), problems));
     }
     entries.sort_by_key(|entry| (entry.kind.clone(), std::cmp::Reverse(entry.created)));
     let holders = survey(providers).await;
-    let listed = entries.iter().map(|entry| {
-        let saved = Slot::of(&entry.kind)
-            .map(Slot::saved)
-            .transpose()?
-            .flatten();
-        let saved = saved.map(|secret| secret.fingerprint());
-        let state = State::of(entry, saved.as_deref());
+    let mut listed = Vec::new();
+    for entry in entries {
+        let saved = Slot::of(&entry.kind).map(Slot::saved).transpose();
+        let (saved, damaged) = match saved {
+            Ok(saved) => (saved.flatten().map(|secret| secret.fingerprint()), None),
+            Err(problem) => (None, Some(problem)),
+        };
+        let state = match State::of(&entry, saved.as_deref()) {
+            State::Replaced if damaged.is_some() => State::Unsure,
+            state => state,
+        };
         let machines = holders.iter().filter_map(|holder| {
-            let has = holder.has(entry);
+            let has = holder.has(&entry);
             // One that is over is of no use to look for.
             let counts = has == Has::Yes || (has == Has::Maybe && !entry.has_ended());
-            counts.then(|| listed_machine(holder, entry, has))
+            counts.then(|| listed_machine(holder, &entry, has))
         });
-        Ok(Listed {
-            kind: entry.kind.clone(),
-            title: entry.title.clone(),
-            fingerprint: entry.fingerprint.clone(),
-            account: entry.account.clone(),
+        let machines = machines.collect();
+        let kind = kinds.iter().find(|kind| kind.told.kind == entry.kind);
+        let problem = damaged.or_else(|| kind.is_none().then(|| unanswered.clone()));
+        let mut loses = if with_losses && !entry.is_done() {
+            let may_be_saved = matches!(state, State::InUse | State::Unsure);
+            loses(kind, &entry, &holders, may_be_saved).await
+        } else {
+            Vec::new()
+        };
+        if let Some(problem) = problem.as_ref().filter(|_| !loses.is_empty()) {
+            loses.push(format!("maybe more, which is not known: {problem}"));
+        }
+        listed.push(Listed {
+            state,
+            machines,
+            loses,
+            problem,
+            by_hand: kind.is_some_and(|kind| kind.told.by_hand),
+            ended: entry.ended.map(|ended| ended.at),
+            kind: entry.kind,
+            title: entry.title,
+            fingerprint: entry.fingerprint,
+            account: entry.account,
             created: entry.created,
             ends: entry.ends,
-            state,
-            ended: entry.ended.map(|ended| ended.at),
-            machines: machines.collect(),
-        })
-    });
-    listed.collect()
+        });
+    }
+    Ok((listed, problems))
 }
 
 fn listed_machine(holder: &Holder<'_, '_>, entry: &Entry, has: Has) -> ListedMachine {
@@ -475,13 +553,16 @@ impl Listed {
 }
 
 async fn show(providers: &Providers<'_>, json: bool) -> Result<(), String> {
-    let listed = list(providers).await?;
+    let (listed, problems) = list(providers, false).await?;
+    for problem in &problems {
+        eprintln!("{}", printable_lines(problem));
+    }
     if json {
         let text = serde_json::to_string_pretty(&listed).map_err(|error| error.to_string())?;
         println!("{text}");
         return Ok(());
     }
-    if listed.is_empty() {
+    if listed.is_empty() && problems.is_empty() {
         let commands = Slot::ALL.map(|slot| format!("`{}`", slot.command()));
         eprintln!(
             "No credential was made for machines. {} makes one.",
@@ -993,7 +1074,9 @@ async fn revoke(
     if !yes || secret.is_none() {
         let holders = survey(providers).await;
         if !yes {
-            ask_to_revoke(&kind, &entry, &holders, is_saved).await?;
+            let lines = loses(Some(&kind), &entry, &holders, is_saved).await;
+            let lost = Lost::of(called(&entry), &lines);
+            ending::agree_to(("Revoke", "revoked"), &[lost], false)?;
         }
         secret = secret_of(&entry, saved.as_ref(), &holders);
     }
@@ -1112,14 +1195,15 @@ fn chosen(entries: &[Entry], which: &str, left: &BTreeSet<String>) -> Result<Vec
     }
 }
 
-async fn ask_to_revoke(
-    kind: &Kind<'_>,
+/// What stops when one is revoked, one line each.
+async fn loses(
+    kind: Option<&Kind<'_>>,
     entry: &Entry,
     holders: &[Holder<'_, '_>],
     is_saved: bool,
-) -> Result<(), String> {
+) -> Vec<String> {
     let mut lines = vec!["what it gives access to, at once and for good".to_owned()];
-    lines.extend(kind.told.ending.clone());
+    lines.extend(kind.and_then(|kind| kind.told.ending.clone()));
     let machines = holding(holders, &[entry], |_| true);
     if !machines.is_empty() {
         lines.push(format!("{} on {}", entry.used_by, machines.join(", ")));
@@ -1128,11 +1212,7 @@ async fn ask_to_revoke(
     if is_saved {
         lines.push("the sign-in of new machines, until you make another one".to_owned());
     }
-    ending::agree_to(
-        ("Revoke", "revoked"),
-        &[Lost::of(called(entry), &lines)],
-        false,
-    )
+    lines
 }
 
 /// Take one that has ended off every machine that can be reached, for the one that is in use now, if

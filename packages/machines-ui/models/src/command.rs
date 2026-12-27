@@ -119,6 +119,16 @@ pub enum Command {
         /// The provider.
         provider: String,
     },
+    /// End a credential of machines at its service, for good. Whoever asks for it knows what stops
+    /// working.
+    Revoke {
+        /// Its fingerprint.
+        fingerprint: String,
+        /// What it is called.
+        name: String,
+        /// Whether the user says that they ended it on the page of its service.
+        done: bool,
+    },
     /// End the sign-in to a provider.
     SignOut {
         /// The provider.
@@ -197,6 +207,7 @@ impl Command {
             Self::Create(_)
             | Self::DeleteSnapshot { .. }
             | Self::Check { .. }
+            | Self::Revoke { .. }
             | Self::SignOut { .. } => None,
         }
     }
@@ -240,6 +251,7 @@ impl Command {
             Self::SaveSnapshot { .. } => "Saving a snapshot",
             Self::DeleteSnapshot { .. } => "Deleting the snapshot",
             Self::Check { .. } => "Checking",
+            Self::Revoke { .. } => "Revoking",
             Self::SignOut { .. } => "Signing out",
             Self::Own { .. } => "Working",
         }
@@ -267,6 +279,7 @@ impl Command {
             Self::SaveSnapshot { .. } => "snapshot saved",
             Self::DeleteSnapshot { .. } => "snapshot deleted",
             Self::Check { .. } => "everything works",
+            Self::Revoke { .. } => "revoked",
             Self::SignOut { .. } => "signed out",
             Self::Own { .. } => "done",
         }

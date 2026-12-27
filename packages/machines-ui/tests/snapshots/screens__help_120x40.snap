@@ -29,15 +29,15 @@ expression: screen(&mut panel)
 │  ◐ fresh            │    L          What it used, and what was written down about it         │ │unding.              │
 │    its disk arrives │    C          Keep a snapshot of its disk…                             │ │                     │
 │  ○ tower            │    X          Delete a snapshot…                                       │ │                     │
-│    ready for a task │    D          Delete…                                                  │ │                     │
-│  ■ archive          │    K          Cancel what is being done, or dismiss its failure        │ │                     │
-│    off, its disk is │                                                                        │ │                     │
+│    ready for a task │    T          See, replace or revoke the credentials of machines…      │ │                     │
+│  ■ archive          │    D          Delete…                                                  │ │                     │
+│    off, its disk is │    K          Cancel what is being done, or dismiss its failure        │ │                     │
+│                     │                                                                        │ │                     │
 │                     │  The list                                                              │ │                     │
 │                     │    k          Previous                                                 │ │                     │
 │                     │    j          Next                                                     │ │                     │
 │                     │    pageup     Ten up                                                   │ │                     │
-│                     │    pagedown   Ten down                                                 │ │                     │
-│                     │    home       First                                                    │ │────────────────────┐│
+│                     │    pagedown   Ten down                                                 │ │────────────────────┐│
 │                     │                                                                          │                    ││
 │                     │   Close                                                                  │────────────────────┘│
 └─────────────────────╰──────────────────────────────────────────────────────────────────────────╯─────────────────────┘

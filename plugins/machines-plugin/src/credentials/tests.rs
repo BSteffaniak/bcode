@@ -243,7 +243,7 @@ async fn go_on(service: &Service) -> Result<(), String> {
 }
 
 async fn listed(service: &Service) -> Vec<Listed> {
-    let listed = list(&service.providers()).await.expect("list");
+    let (listed, _) = list(&service.providers(), true).await.expect("list");
     let text = serde_json::to_string(&listed).expect("json");
     assert!(!text.contains("gho_"), "{text}");
     listed
@@ -541,17 +541,28 @@ async fn one_that_only_a_machine_had_can_be_looked_at_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_damaged_file_keeps_nobody_from_ending_one() {
+async fn a_damaged_file_or_a_broken_plugin_hides_no_other_credential() {
     let _alone = ALONE.lock().await;
     let fleet = Fleet::new(["web"]);
     let service = Service::new(&fleet, Slot::Github);
     machines(&fleet, &service).await;
     listed(&service).await;
-    // Not even its own: a machine still has it.
-    for slot in Slot::ALL {
-        std::fs::write(slot.file(), "{").expect("damaged");
-    }
     let providers = service.providers();
+    std::fs::write(Slot::Claude.file(), "cut o").expect("damaged");
+    assert_eq!(listed(&service).await[0].state, State::InUse);
+
+    service.breaks(&["describe"]);
+    let (list, problems) = list(&providers, true).await.expect("list");
+    assert!(problems.iter().any(|it| it.contains("is broken")));
+    let loses = list[0].loses.join("\n");
+    for part in ["Its program on web", "not known", "is broken"] {
+        assert!(loses.contains(part), "{loses}");
+    }
+    service.breaks(&[]);
+
+    // Not even its own: a machine still has it.
+    std::fs::write(Slot::Github.file(), "{").expect("damaged");
+    assert_eq!(listed(&service).await[0].state, State::Unsure);
     assert_eq!(revoke(&providers, "github", true, false).await, Ok(()));
     assert_eq!(service.asked_to_end(), [OLD]);
     assert_eq!(on(&fleet, "web"), "");

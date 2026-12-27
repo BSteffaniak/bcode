@@ -26,7 +26,7 @@ use crate::{
     app::MachinesUi,
     form::{Control, Field, TEXT},
     keymap::{Action, Scope},
-    modal::{Confirm, Deed, Losses, Modal, NotesView, Offer},
+    modal::{Confirm, Deed, Losses, Modal, NotesView, Offer, Told},
     styles::{Styles, glyph},
 };
 
@@ -124,6 +124,19 @@ impl<'a> DialogView<'a> {
                 content: Content::Text(notes(styles, view.notes.as_ref(), spin)),
                 buttons: vec![button(Click::Close, "Close", 6, true)],
             },
+            Modal::Told(view) => {
+                let style = if view.failed {
+                    styles.error()
+                } else {
+                    styles.text()
+                };
+                let lines = view.text.lines().map(|line| told("", line, style));
+                Self {
+                    title: title(&view.title),
+                    content: Content::Text(lines.collect()),
+                    buttons: vec![button(Click::Close, "Close", 6, true)],
+                }
+            }
             Modal::Form(form, _) => {
                 let on_button = form.focus == form.fields.len();
                 let buttons = vec![
@@ -511,7 +524,9 @@ fn body<'a>(ui: &'a MachinesUi, view: &'a DialogView<'a>, modal: &'a Modal) -> E
         )),
         (
             Content::Text(lines),
-            Modal::Confirm(Confirm { scroll, .. }) | Modal::Notes(NotesView { scroll, .. }),
+            Modal::Confirm(Confirm { scroll, .. })
+            | Modal::Notes(NotesView { scroll, .. })
+            | Modal::Told(Told { scroll, .. }),
         ) => {
             let text = lines.iter().fold(Column::new(), |text, (before, line)| {
                 text.child_element(beside(before.clone(), vec![line.clone()]))
@@ -629,8 +644,8 @@ fn field_view<'a>(
         .child_element(content);
     if let Some(error) = &field.error {
         column = column.child_element(paragraph(&format!("✗ {error}"), styles.error()));
-    } else if !field.help.is_empty() {
-        column = column.child_element(paragraph(&field.help, styles.muted()));
+    } else if let Some(about) = field.about() {
+        column = column.child_element(paragraph(about, styles.muted()));
     }
     Element::new(Keyed::new(format!("field.{}", field.id), column))
 }

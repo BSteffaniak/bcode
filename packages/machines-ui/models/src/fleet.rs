@@ -462,6 +462,27 @@ pub struct Snapshot {
     pub about: String,
 }
 
+/// A credential that was made for machines. The secret itself is nowhere in here.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Credential {
+    /// The kind it is replaced by.
+    pub kind: String,
+    /// What tells it from every other one.
+    pub fingerprint: String,
+    /// What it is called, with its fingerprint.
+    pub name: String,
+    /// What became of it.
+    pub state: String,
+    /// Whose it is, when it was made and ends, and which machines have it.
+    pub about: String,
+    /// Whether it has ended for certain.
+    pub ended: bool,
+    /// Whether only the user can end it, on a page of its service.
+    pub by_hand: bool,
+    /// What stops working when it is revoked, one line each.
+    pub loses: Vec<String>,
+}
+
 /// What a provider knows about the past of a machine.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Notes {

@@ -5,13 +5,15 @@ use super::{
     watch::{Called, Watch},
     work::Works,
 };
-use crate::{care::amounts, choose::One, cli::replaced_by_sync, config::Settings, copy};
+use crate::{
+    care::amounts, choose::One, cli::replaced_by_sync, config::Settings, copy, credentials,
+};
 use bcode_machine_models::{Ability, SnapshotState};
 use bcode_machines_ui::{
     Cancel, ComponentTheme, Feed, HostError, HostFuture, HostTask, MachinesHost, Progress, Redraw,
     models::{
-        Choice, Choices, Command, Conversation, Direction, Ending, Fleet, MachineKey, Notes,
-        Replaced, SessionKey, Snapshot,
+        Choice, Choices, Command, Conversation, Credential, Direction, Ending, Fleet, MachineKey,
+        Notes, Replaced, SessionKey, Snapshot,
     },
     run::{ExternalCommand, Handoff},
 };
@@ -153,7 +155,9 @@ impl Host {
                 // Whoever types it knows the machine by its name.
                 let typed = words
                     .iter()
-                    .filter(|word| !called.is_name || **word != called.only);
+                    .filter(|word| !called.is_name || **word != called.only)
+                    // Only for a terminal that closes then.
+                    .filter(|word| **word != credentials::THEN_WAIT);
                 let typed: Vec<_> = typed.map(|word| crate::setup::quote(word)).collect();
                 let typed = format!("bcode {}", typed.join(" "));
                 Box::pin(async move { beside(&name, &words, &typed).await })
@@ -297,6 +301,20 @@ impl MachinesHost for Host {
         self.show(&called, &["login"])
     }
 
+    fn credentials(&self) -> HostFuture<Vec<Credential>> {
+        let watch = Arc::clone(&self.watch);
+        Box::pin(async move { credentials(&watch).await.map_err(HostError::failed) })
+    }
+
+    fn replace_credential(&self, kind: String) -> HostFuture<Option<String>> {
+        let called = Called {
+            name: kind,
+            is_name: true,
+            only: String::new(),
+        };
+        self.show(&called, &["credentials", "replace", credentials::THEN_WAIT])
+    }
+
     fn notes(&self, machine: MachineKey) -> HostFuture<Notes> {
         let watch = Arc::clone(&self.watch);
         Box::pin(async move { notes(&watch, &machine).await.map_err(HostError::failed) })
@@ -378,6 +396,30 @@ async fn snapshots(watch: &Watch) -> Vec<Snapshot> {
     };
     let told = tokio::time::timeout(SNAPSHOTS_LIMIT, ask).await;
     told.unwrap_or_default()
+}
+
+/// The credentials of machines, with what stops when one is revoked.
+async fn credentials(watch: &Watch) -> Result<Vec<Credential>, String> {
+    let providers = watch.providers().await?;
+    let (listed, problems) = credentials::list(&providers, true).await?;
+    if listed.is_empty() && !problems.is_empty() {
+        return Err(brief(&problems.join("; "), 1000));
+    }
+    let each = listed.into_iter().map(|one| Credential {
+        name: brief(&format!("{} {}", one.title, one.fingerprint), 200),
+        state: one.state.words().to_owned(),
+        about: {
+            let problem = one.problem.as_ref();
+            let problem = problem.map_or_else(String::new, |problem| format!("{problem}; "));
+            brief(&format!("{problem}{}; {}", one.dates(), one.on()), 1000)
+        },
+        by_hand: one.by_hand,
+        ended: one.state.is_over(),
+        loses: one.loses.iter().map(|line| brief(line, 1000)).collect(),
+        kind: one.kind,
+        fingerprint: one.fingerprint,
+    });
+    Ok(each.collect())
 }
 
 /// What a provider knows about the past of a machine, as far as it offers that.

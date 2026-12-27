@@ -157,6 +157,7 @@ fn dialogs() {
         ("stop", "x"),
         ("notes", "shift+l"),
         ("files", "f"),
+        ("credentials", "shift+t"),
     ] {
         for (width, height) in [(120, 40), (50, 20)] {
             let mut panel = cart((width, height));

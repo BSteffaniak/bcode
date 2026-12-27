@@ -22,8 +22,8 @@ pub use command::{
 };
 pub use conversation::{Conversation, Entry, Speaker};
 pub use fleet::{
-    AgentStatus, Allowance, Ask, AskKind, Checkout, Choice, Choices, Doing, Fleet, Life,
-    MachineKey, MachineStatus, Notes, ProviderState, ProviderStatus, Question, Reach, Sample,
+    AgentStatus, Allowance, Ask, AskKind, Checkout, Choice, Choices, Credential, Doing, Fleet,
+    Life, MachineKey, MachineStatus, Notes, ProviderState, ProviderStatus, Question, Reach, Sample,
     SessionKey, Snapshot, Usage,
 };
 pub use standing::Standing;

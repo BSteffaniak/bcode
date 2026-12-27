@@ -760,6 +760,88 @@ fn a_new_machine_begins_with_a_snapshot_or_the_disk_of_another() {
 }
 
 #[test]
+fn a_credential_is_only_revoked_after_a_question_and_replaced_in_the_terminal() {
+    let mut panel = Panel::with(three(), WIDE);
+    let revoke = |done| Command::Revoke {
+        fingerprint: "a1b2c3d4".to_owned(),
+        name: "GitHub sign-in a1b2c3d4".to_owned(),
+        done,
+    };
+    for (steps, done) in [("right", false), ("right right", true)] {
+        panel.keys("shift+t");
+        panel.settle();
+        assert!(panel.text().contains("a1b2c3d4, in use"));
+        panel.keys("tab");
+        panel.keys(steps);
+        panel.keys("enter");
+        assert!(panel.commands().is_empty());
+        let text = panel.text();
+        assert!(text.contains("Revoke GitHub sign-in a1b2c3d4?"), "{text}");
+        assert!(text.contains("Git and gh on cart"), "{text}");
+        // The safe answer has the keyboard.
+        panel.pause();
+        panel.keys("enter");
+        assert!(panel.commands().is_empty());
+        panel.keys("shift+t");
+        panel.settle();
+        panel.keys("tab");
+        panel.keys(steps);
+        panel.keys("enter");
+        panel.pause();
+        panel.keys("tab enter");
+        assert_eq!(panel.commands(), [revoke(done)]);
+    }
+    panel.keys("shift+t");
+    panel.settle();
+    // One that has ended cannot be ended again.
+    panel.keys("right tab right enter");
+    assert!(panel.text().contains("it has ended already"));
+    // The field with the error has the keyboard.
+    panel.keys("tab left enter");
+    assert_eq!(*panel.host.opened.lock().unwrap(), ["replace claude"]);
+    assert!(panel.commands().is_empty());
+}
+
+#[test]
+fn what_can_be_done_with_a_credential_depends_on_its_kind() {
+    let mut panel = Panel::with(three(), WIDE);
+    panel.keys("shift+t");
+    panel.settle();
+    panel.keys("tab right");
+    assert!(panel.text().contains("Ends it at its service at once"));
+    // The other credential is one that only the user can end.
+    panel.keys("shift+tab right");
+    let text = panel.text();
+    assert!(text.contains("Only you can end it"), "{text}");
+    assert!(!text.contains("Ends it at its service at once"), "{text}");
+}
+
+#[test]
+fn the_result_of_a_revocation_is_shown_whole() {
+    let mut panel = Panel::with(three(), WIDE);
+    let machines: Vec<_> = (0..60).map(|number| format!("machine{number}")).collect();
+    let left = format!("A copy is left on {}.", machines.join(", "));
+    for (result, says) in [
+        (Ok(Some(format!("It is revoked.\n{left}"))), "revoked"),
+        (Err(HostError::failed(left.clone())), "A copy"),
+    ] {
+        panel.keys("shift+t");
+        panel.settle();
+        panel.keys("tab right enter");
+        panel.pause();
+        panel.keys("tab enter");
+        let given = panel.given().pop().expect("a command");
+        given.done.send(result).expect("somebody waits");
+        panel.settle();
+        let text = panel.text();
+        assert!(text.contains(says) && text.contains("machine59."), "{text}");
+        panel.pause();
+        panel.keys("enter");
+        assert!(!panel.text().contains("machine59."));
+    }
+}
+
+#[test]
 fn a_snapshot_is_kept_and_deleted_after_a_question() {
     let mut panel = Panel::with(three(), WIDE);
     let machine = panel.ui.selected_machine().unwrap().key.clone();

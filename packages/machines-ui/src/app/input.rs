@@ -13,11 +13,11 @@ use bmux_tui_components::{
     text_input::{TextInputControl, TextInputOutcome},
 };
 
-use super::{Focus, MachinesUi, Pane, Response, Tab, Tone};
+use super::{Focus, MachinesUi, Pane, Response, Tab, Tone, care::suit_deeds};
 use crate::{
     form::{Control, TEXT, text_state, typed},
     keymap::{Action, Resolution, Scope},
-    modal::{Deed, Modal, NotesView, Offer},
+    modal::{Deed, Modal, NotesView, Offer, Told},
     rows::{Row, Target},
     section::Section,
     view::{self, Arrangement, Click, Frame},
@@ -236,7 +236,11 @@ impl MachinesUi {
                 };
                 self.step_palette(step);
             }
-            Some(Modal::Help(scroll) | Modal::Notes(NotesView { scroll, .. })) => {
+            Some(
+                Modal::Help(scroll)
+                | Modal::Notes(NotesView { scroll, .. })
+                | Modal::Told(Told { scroll, .. }),
+            ) => {
                 if action == Some(Action::Submit) || matches!(stroke.key, KeyCode::Char('?' | 'q'))
                 {
                     self.modal = None;
@@ -314,6 +318,9 @@ impl MachinesUi {
                 }
             }
             None => {}
+        }
+        if let Some(Modal::Form(form, _)) = &mut self.modal {
+            suit_deeds(form);
         }
         Response::REDRAW
     }
@@ -800,6 +807,7 @@ impl MachinesUi {
                         }
                         field.toggle();
                     }
+                    suit_deeds(form);
                 }
             }
             Click::Submit => self.submit(now),

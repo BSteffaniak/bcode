@@ -6,7 +6,7 @@ use crate::{
     form::typed,
     host::{Cancel, HostFuture},
     keymap::{Action, Scope},
-    modal::{Confirm, Deed, Modal, Offer, Own, PAUSE, Palette},
+    modal::{Confirm, Deed, Modal, Offer, Own, PAUSE, Palette, Told},
     operation::Operation,
     rows::Target,
     section::Section,
@@ -264,7 +264,10 @@ impl MachinesUi {
     /// Whether an action is for what is selected or marked.
     pub(super) const fn is_aimed(action: Action) -> bool {
         match action {
-            Action::Create | Action::DeleteSnapshot | Action::WholeRequest => false,
+            Action::Create
+            | Action::DeleteSnapshot
+            | Action::Credentials
+            | Action::WholeRequest => false,
             Action::Write => true,
             _ => matches!(action.scope(), Scope::Machine | Scope::Answer),
         }
@@ -338,6 +341,7 @@ impl MachinesUi {
             | Action::DeleteSnapshot => self.open_form(action),
             Action::Recover => self.end(Ending::Recover, &self.able(Ability::Recover), now),
             Action::Notes => self.look_up_notes(),
+            Action::Credentials => self.look_up_credentials(now),
             Action::Stop => self.end(Ending::Stop, &self.able(Ability::Stop), now),
             Action::Delete => self.end(Ending::Delete, &self.those(|_| true), now),
             Action::CancelOperation => {
@@ -408,6 +412,9 @@ impl MachinesUi {
     pub(super) fn name_of(&self, command: &Command) -> String {
         if let Command::Create(new) = command {
             return new.name.clone();
+        }
+        if let Command::Revoke { name, .. } = command {
+            return name.clone();
         }
         if let Some(provider) = command.provider() {
             let name = self.fleet.provider(provider).map(|one| one.name.clone());
@@ -534,9 +541,26 @@ impl MachinesUi {
                     view.notes = Some(result.map_err(|error| error.message));
                 }
             }
+            Completion::Credentials(result) => self.show_credentials(result, now),
             Completion::Losses(question, key, result) => {
                 self.take_losses(question, &key, result, now);
             }
+        }
+    }
+
+    /// Show the result of ending a credential, which names machines and pages, and does not fit in
+    /// one line. Whoever does something else by now keeps that.
+    fn show_ended(&mut self, command: &Command, text: &str, failed: bool) {
+        let Command::Revoke { name, .. } = command else {
+            return;
+        };
+        if self.modal.is_none() && !matches!(self.focus, Focus::Composer | Focus::Filter) {
+            self.show(Modal::Told(Told {
+                title: name.clone(),
+                text: text.to_owned(),
+                failed,
+                scroll: Cell::default(),
+            }));
         }
     }
 
@@ -565,6 +589,7 @@ impl MachinesUi {
                     Command::Answer { session, .. } => self.next_request(session),
                     _ => "",
                 };
+                self.show_ended(&operation.command, &done, false);
                 self.say(format!("{}: {done}{next}", operation.name), Tone::Done, now);
             }
             // Whoever does it may have done it before it was told.
@@ -587,11 +612,12 @@ impl MachinesUi {
             }
             Err(error) => {
                 let operation = &mut self.operations[at];
-                operation.failure = Some(error.message);
+                operation.failure = Some(error.message.clone());
                 operation.cancel = None;
                 let text = format!("{}: {}", operation.name, operation.text());
                 let command = operation.command.clone();
                 self.take_back(&command);
+                self.show_ended(&command, &error.message, true);
                 self.say(text, Tone::Failed, now);
             }
         }

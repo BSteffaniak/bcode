@@ -90,7 +90,9 @@ fn commands(form: &Form<Purpose>, hours: Option<f64>, task: &NewTask) -> Vec<Com
             machine: machine.clone(),
             name: value("name"),
         }],
-        Purpose::Create | Purpose::Own(_) | Purpose::DeleteSnapshot => Vec::new(),
+        Purpose::Create | Purpose::Own(_) | Purpose::DeleteSnapshot | Purpose::Credentials(_) => {
+            Vec::new()
+        }
     }
 }
 
@@ -376,6 +378,9 @@ impl MachinesUi {
                 .collect();
             self.modal = None;
             return self.confirm_own(&own, &arguments, now);
+        }
+        if matches!(form.purpose, Purpose::Credentials(_)) {
+            return self.act_credential(now);
         }
         if form.purpose == Purpose::DeleteSnapshot {
             let chosen = form.value("snapshot").unwrap_or_default();

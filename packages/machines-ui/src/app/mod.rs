@@ -13,8 +13,8 @@ use std::{
 };
 
 use bcode_machines_ui_models::{
-    AgentStatus, Ask, Choices, Conversation, Doing, Fleet, Life, MachineKey, MachineStatus, Notes,
-    ProviderState, Reach, Replaced, SessionKey, Standing,
+    AgentStatus, Ask, Choices, Conversation, Credential, Doing, Fleet, Life, MachineKey,
+    MachineStatus, Notes, ProviderState, Reach, Replaced, SessionKey, Standing,
 };
 use bmux_keyboard::KeyStroke;
 use bmux_tui::{
@@ -177,6 +177,7 @@ pub enum Completion {
     /// For the question of this number.
     Losses(u64, MachineKey, Result<Replaced, HostError>),
     Notes(MachineKey, Result<Notes, HostError>),
+    Credentials(Result<Vec<Credential>, HostError>),
 }
 
 /// One question of a request, by the identifier of the request and its place there.
