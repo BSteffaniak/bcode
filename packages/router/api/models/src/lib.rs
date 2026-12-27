@@ -145,9 +145,9 @@ pub enum MessageContent {
     Text(String),
     /// Array of raw content-part objects, such as text or image parts.
     ///
-    /// The Anthropic and Codex adapters support text and images, and reject
-    /// other parts. The Anthropic one also takes that API's own `image` and
-    /// `document` blocks and `cache_control` markers.
+    /// The Anthropic and Codex adapters support parts such as text and images,
+    /// and reject those they cannot translate. The Anthropic one also takes that
+    /// API's own `image` and `document` blocks and `cache_control` markers.
     Parts(Vec<Value>),
     /// `null` or left out, as on assistant turns that only call tools.
     #[default]
