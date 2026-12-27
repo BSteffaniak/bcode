@@ -45,6 +45,7 @@ pub use bpdl::machine_provider::{
     Machine, MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineDeleted,
     MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, MachineState,
 };
+pub use bpdl::machine_sign_in::SignInState;
 pub use bpdl::machine_sleep::SleepingMachines;
 pub use bpdl::machine_snapshots::{
     Snapshot, SnapshotCreateRequest, SnapshotList, SnapshotRequest, SnapshotSaveRequest,
@@ -52,8 +53,8 @@ pub use bpdl::machine_snapshots::{
 };
 pub use bpdl::{
     machine_account as account, machine_actions as actions, machine_allowances as allowances,
-    machine_care as care, machine_offers as offers, machine_sleep as sleep,
-    machine_snapshots as snapshots,
+    machine_care as care, machine_offers as offers, machine_sign_in as sign_in,
+    machine_sleep as sleep, machine_snapshots as snapshots,
 };
 
 /// The contract of services that keep files for machines, generated from `bpdl/file-store.bpdl`.

@@ -10,9 +10,9 @@ use bcode_machine_models::{
     AccountCheck, ActionRequest, ActionResult, KeptMachines, LogRequest, Machine, MachineAllowance,
     MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineDeleted,
     MachineExtendRequest, MachineList, MachineLog, MachineProviderInfo, MachineRequest,
-    MachineUsage, Offers, RenameRequest, SignInRequest, SignedOut, Snapshot, SnapshotCreateRequest,
-    SnapshotList, SnapshotRequest, SnapshotSaveRequest, account, actions, allowances, care,
-    contract, offers, snapshots,
+    MachineUsage, Offers, RenameRequest, SignInRequest, SignInState, SignedOut, Snapshot,
+    SnapshotCreateRequest, SnapshotList, SnapshotRequest, SnapshotSaveRequest, account, actions,
+    allowances, care, contract, offers, sign_in, snapshots,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::future::{Future, ready};
@@ -32,6 +32,7 @@ impl Plugin for BoatPlugin {
         d.provide::<dyn care::v1::MachineCare>();
         d.provide::<dyn snapshots::v1::MachineSnapshots>();
         d.provide::<dyn actions::v1::MachineActions>();
+        d.provide::<dyn sign_in::v1::MachineSignIn>();
     }
 }
 
@@ -150,6 +151,13 @@ impl account::v1::MachineAccount for BoatPlugin {
         ready(answer(
             self.boat.sign_out().map(|()| SignedOut { note: None }),
         ))
+    }
+}
+
+impl sign_in::v1::MachineSignIn for BoatPlugin {
+    fn state(&self, _cx: &Call) -> impl Future<Output = author::Result<SignInState>> + Send {
+        let missing = self.boat.lacks_sign_in();
+        ready(Ok(SignInState { missing }))
     }
 }
 
@@ -277,6 +285,10 @@ bcode_plugin_sdk::declared_plugin!(
         ),
         (
             actions::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            sign_in::SERVICE_DESCRIPTOR,
             bcode_machine_models::bpdl::SERVICE_PACKAGES
         ),
     ],

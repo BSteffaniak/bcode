@@ -23,6 +23,8 @@ use crate::{
 const READING: &str = "the settings are still being read. Try again in a moment";
 /// No provider declares prices.
 const NO_PRICE: &str = "price not known";
+/// Of a provider that can be used after a sign-in.
+const SIGN_IN: &str = "sign in first";
 
 impl Begun {
     /// What this was to start.
@@ -190,14 +192,21 @@ fn at_work(machine: &MachineStatus) -> (u8, &'static str) {
 /// New machines of one provider: as configured, and in each of its sizes.
 fn new_spots(provider: &ProviderStatus, choices: &Choices) -> Vec<Spot> {
     let refusal = match &provider.state {
-        ProviderState::NotSetUp(why) | ProviderState::Failing(why) => Some(why.clone()),
-        ProviderState::Ready => (provider.abilities.refusal(Ability::Create)).map(str::to_owned),
+        ProviderState::NotSetUp(why) | ProviderState::Failing(why) if !provider.lacks_sign_in => {
+            Some(why.clone())
+        }
+        _ => (provider.abilities.refusal(Ability::Create)).map(str::to_owned),
     };
     let configured = choices.configured.iter();
     let configured: Vec<_> = configured
         .filter(|one| one.provider == provider.id)
         .cloned()
         .collect();
+    let terms = if provider.lacks_sign_in {
+        SIGN_IN
+    } else {
+        NO_PRICE
+    };
     let spot = |size: Option<&Choice>, name: String, label: String| Spot {
         place: Place::New {
             provider: provider.id.clone(),
@@ -209,10 +218,10 @@ fn new_spots(provider: &ProviderStatus, choices: &Choices) -> Vec<Spot> {
         // It is the same for all of its sizes.
         room: size.is_none().then(|| {
             let left = provider.allowance.as_ref().map(text::left);
-            left.unwrap_or_else(|| NO_PRICE.to_owned())
+            left.unwrap_or_else(|| terms.to_owned())
         }),
         refusal: refusal.clone(),
-        terms: NO_PRICE.to_owned(),
+        terms: terms.to_owned(),
         configured: configured.clone(),
     };
     let sizes = match &refusal {
@@ -552,6 +561,10 @@ impl MachinesUi {
             Place::New { provider, size } => {
                 if let Some(why) = unread {
                     return form.refuse("where", why);
+                }
+                // The form stays as it is, for when the user comes back.
+                if (self.fleet.provider(&provider)).is_some_and(|one| one.lacks_sign_in) {
+                    return self.leave_for(self.host.sign_in(provider));
                 }
                 match new_machine(&self.fleet, form, provider, size, free, task) {
                     Ok(new) => Command::Create(new),

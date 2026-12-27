@@ -19,6 +19,8 @@ const WORKFLOW_PATH: &str = ".github/workflows/machine.yml";
 const NOT_FOUND: &str = "machine_not_found";
 const NOT_CHOSEN: &str = "github_repository_not_chosen";
 const MISSING: &str = "gh_missing";
+/// The code of a failure that a sign-in solves.
+const NOT_SIGNED_IN: &str = "gh_signed_out";
 const UNSUPPORTED: &str = "machine_unsupported";
 /// GitHub ends every job on its own runners after this.
 const MOST_MINUTES: u64 = 360;
@@ -198,6 +200,12 @@ impl Github {
             no_copies: true,
             disposable: true,
         }
+    }
+
+    /// Whether a repository is chosen, and only a sign-in of `gh` is missing.
+    pub fn lacks_sign_in(&self) -> bool {
+        let failure = self.ready().err();
+        failure.is_some_and(|failure| failure.code == NOT_SIGNED_IN)
     }
 
     /// Whether a repository is chosen and `gh` is signed in for one.
@@ -876,10 +884,13 @@ impl Github {
         self.gh_as(None, &args, None)
             .map_err(|failure| match (failure.code, account) {
                 (MISSING, _) => failure,
-                (_, Some(account)) => Failure::failed(format!(
+                (_, Some(account)) => Failure::new(NOT_SIGNED_IN, format!(
                     "gh is not signed in as {account}, which is used for {repository}; use `bcode machine login github`"
                 )),
-                (_, None) => Failure::failed("gh is not signed in; use `bcode machine login github`"),
+                (_, None) => Failure::new(
+                    NOT_SIGNED_IN,
+                    "gh is not signed in; use `bcode machine login github`",
+                ),
             })
     }
 

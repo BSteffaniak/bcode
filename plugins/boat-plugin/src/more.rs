@@ -560,7 +560,8 @@ esac"#;
             .with_care(&plugin)
             .with_snapshots(&plugin)
             .with_actions(&plugin)
-            .with_allowances(&plugin);
+            .with_allowances(&plugin)
+            .with_sign_in(&plugin);
         let given = Given {
             running: "bx_runs",
             stopped: Some("bx_off"),

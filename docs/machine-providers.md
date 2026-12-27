@@ -15,6 +15,7 @@ bundled ones do.
 | `machine-provider/v1` | Required. Describe, list, get, create, extend, start, stop, delete, and how to run a command there. |
 | `machine-offers/v1` | What can be done, with limits and reasons; sizes and places to choose from; actions of its own. |
 | `machine-account/v1` | Check that everything works, sign in and out. |
+| `machine-sign-in/v1` | Whether a sign-in is all that is missing. |
 | `machine-allowances/v1` | What is left to use, and how fast it goes. |
 | `machine-sleep/v1` | Which machines sleep: they are kept, cost little, and wake when they are used. |
 | `machine-care/v1` | Rename, bring back, usage, logs, and how long stopped machines are kept. |
@@ -49,8 +50,12 @@ When `declare` fails, it is asked again. Until it answers, no ability is used, b
 would be lost. Listing and reaching machines goes on. So does ending them, as they cost money: deleting
 always asks, and stopping then asks too and says that the losses are not known.
 
-Two things are told by serving their interface alone and have no ability: `machine-allowances/v1` and
-`machine-sleep/v1`.
+Three things are told by serving their interface alone and have no ability: `machine-allowances/v1`,
+`machine-sign-in/v1` and `machine-sleep/v1`.
+
+A provider that can `sign-in` should serve `machine-sign-in/v1`. When `describe` has a problem and `state`
+then says `missing`, a command that needs the provider signs in first, where there is a terminal, and goes
+on. Say it only for a problem that `sign-in` solves, not for a missing program or an unreachable service.
 
 What only this service has is an **action**: an identifier, a title, its parameters, whether it is done to
 one machine, and what it `loses` if anything. Clients show it, check the parameters, ask where something is

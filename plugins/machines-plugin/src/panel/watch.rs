@@ -134,6 +134,7 @@ pub struct Known {
     pub offers: Offers,
     /// Why it could not say what it offers.
     pub undeclared: Option<String>,
+    pub lacks_sign_in: bool,
     /// Why its machines may be missing.
     pub problem: Option<String>,
     pub allowance: Option<MachineAllowance>,
@@ -479,6 +480,7 @@ impl Watch {
                 info: provider.info.clone(),
                 offers: provider.offers.clone(),
                 undeclared: provider.undeclared.clone(),
+                lacks_sign_in: provider.lacks_sign_in,
                 problem: problem.map(|(_, problem)| problem.clone()),
                 allowance,
             }

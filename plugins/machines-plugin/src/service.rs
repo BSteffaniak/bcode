@@ -16,7 +16,7 @@ use bcode_machine_models::{
 use clap::Args;
 use futures_util::future::{BoxFuture, join_all};
 use serde::Serialize;
-use std::{collections::BTreeMap, fmt::Write as _, io::IsTerminal as _};
+use std::{collections::BTreeMap, fmt::Write as _, io::IsTerminal as _, process::Stdio};
 
 #[derive(Debug, Args)]
 pub struct Shown {
@@ -218,12 +218,44 @@ fn usage(action: &MachineAction) -> String {
 /// Sign in with the provider's own program, in this terminal or with a token from standard input.
 pub async fn sign_in(providers: &Providers<'_>, name: &str, yes: bool) -> Result<(), String> {
     let provider = providers.named(name).await?;
-    let whose = [(provider, &*provider.info.display_name)];
+    let (done, problems) = signed_in(provider, yes, Stdio::inherit()).await?;
+    println!("{done}");
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
+    }
+}
+
+/// Sign in to a provider that something else needs, in this terminal. What the command prints is
+/// left to that.
+pub async fn sign_in_first(provider: &Provider<'_>) -> Result<(), String> {
+    eprintln!(
+        "{}",
+        provider.says("nobody is signed in, so that comes first")
+    );
+    let (done, problems) = signed_in(provider, false, Stdio::from(std::io::stderr())).await?;
+    eprintln!("{done}");
+    for problem in problems {
+        eprintln!("{}", provider.says(&problem));
+    }
+    Ok(())
+}
+
+/// Run a provider's own sign-in. Returns what to say then, and what else does not work there.
+async fn signed_in(
+    provider: &Provider<'_>,
+    yes: bool,
+    output: Stdio,
+) -> Result<(String, Vec<String>), String> {
+    let name = &provider.info.display_name;
+    let whose = [(provider, &**name)];
     ending::agree_told(&[Ability::SignIn], ("Sign in to", "changed"), &whose, yes)?;
     let token = !std::io::stdin().is_terminal();
     let command = provider.sign_in(token).await?;
     let status = tokio::process::Command::new(&command.program)
         .args(&command.args)
+        .stdout(output)
         .status()
         .await
         .map_err(|error| match error.kind() {
@@ -237,17 +269,12 @@ pub async fn sign_in(providers: &Providers<'_>, name: &str, yes: bool) -> Result
         return Err(provider.says("nobody was signed in"));
     }
     if !provider.offered().can(Ability::Check) {
-        println!("{}", provider.says("signed in"));
-        return Ok(());
+        return Ok((format!("Signed in to {name}"), Vec::new()));
     }
     let check = provider.check().await?;
-    let account = check.account.as_deref().unwrap_or("signed in");
-    println!("{}", provider.says(account));
-    if check.problems.is_empty() {
-        Ok(())
-    } else {
-        Err(check.problems.join("\n"))
-    }
+    let account = check.account.as_deref().map(printable);
+    let account = account.map_or_else(String::new, |account| format!(" ({account})"));
+    Ok((format!("Signed in to {name}{account}"), check.problems))
 }
 
 pub async fn sign_out(providers: &Providers<'_>, name: &str, yes: bool) -> Result<(), String> {
@@ -276,7 +303,7 @@ pub async fn act(
     options: Act,
 ) -> Result<(), String> {
     let all = match &options.provider {
-        Some(name) => vec![providers.named(name).await?],
+        Some(name) => vec![providers.wanted(name).await?],
         None => providers.all().await,
     };
     let Some(wanted) = &options.action else {

@@ -454,6 +454,7 @@ fn a_missing_sign_in_is_told_without_asking_github() {
     std::fs::write(directory.path().join("gh.out"), "").expect("signed out");
     let info = github.describe();
     assert!(!info.not_set_up);
+    assert!(github.lacks_sign_in());
     assert!(
         info.problem
             .expect("problem")
@@ -474,6 +475,7 @@ fn a_missing_sign_in_is_told_without_asking_github() {
     )
     .expect("list");
     assert_eq!(github.describe().problem, None);
+    assert!(!github.lacks_sign_in());
     let calls = calls(&directory);
     assert!(calls.iter().all(|call| !call.starts_with("api ")));
 }
@@ -632,7 +634,8 @@ async fn it_does_what_every_provider_has_to() {
         .with_offers(&plugin)
         .with_account(&plugin)
         .with_care(&plugin)
-        .with_actions(&plugin);
+        .with_actions(&plugin)
+        .with_sign_in(&plugin);
     let given = Given {
         running: "gh-2",
         stopped: None,

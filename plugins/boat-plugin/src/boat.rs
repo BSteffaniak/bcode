@@ -179,6 +179,12 @@ impl Boat {
         }
     }
 
+    /// Whether only a sign-in is missing.
+    pub fn lacks_sign_in(&self) -> bool {
+        let failure = self.list().err();
+        failure.is_some_and(|failure| failure.code == NOT_SIGNED_IN)
+    }
+
     /// The hours that the plan still pays for, in hours of the usual size.
     pub fn allowance(&self) -> Result<MachineAllowance, Failure> {
         #[derive(Deserialize)]
@@ -434,8 +440,10 @@ impl Refusal {
             Some("not_found") => {
                 return Failure::new(NOT_FOUND, "that machine no longer exists");
             }
-            Some("unauthorized") => SIGNED_OUT,
-            _ if self.error.contains("boat login") => SIGNED_OUT,
+            Some("unauthorized") => return Failure::new(NOT_SIGNED_IN, SIGNED_OUT),
+            _ if self.error.contains("boat login") => {
+                return Failure::new(NOT_SIGNED_IN, SIGNED_OUT);
+            }
             Some("sandbox_is_reachable") => "it answers, so there is nothing to bring back",
             Some("too_soon") => "it is being brought back already; wait ten minutes",
             Some("node_unreachable") => {
@@ -453,6 +461,8 @@ impl Refusal {
     }
 }
 
+/// The code of a failure that a sign-in solves.
+const NOT_SIGNED_IN: &str = "boat_signed_out";
 const SIGNED_OUT: &str = "not signed in; use `bcode machine login boat`";
 
 fn label() -> String {
@@ -722,6 +732,7 @@ esac"#;
         let (signed_out, _directory) =
             fake(r#"echo '{"error":"not signed in. run `boat login`","event":"error"}'; exit 1"#);
         assert_eq!(signed_out.describe().problem.as_deref(), Some(SIGNED_OUT));
+        assert!(signed_out.lacks_sign_in());
         let (ready, _directory) = fake(r#"echo '{"sandboxes":[]}'"#);
         assert_eq!(ready.describe().problem, None);
     }

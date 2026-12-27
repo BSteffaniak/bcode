@@ -33,6 +33,7 @@ use futures_util::future::BoxFuture;
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
+    io::IsTerminal as _,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -517,7 +518,6 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
 /// Show the control panel, which needs a terminal.
 #[cfg(feature = "tui")]
 async fn panel() -> Result<(), String> {
-    use std::io::IsTerminal as _;
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         return Err(
             "the control panel needs a terminal; `bcode machine list` and the other commands do \
@@ -564,8 +564,9 @@ async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> 
     // A provider may take its time to start a machine, and would go on after we gave up.
     let patience = client.request_timeout().max(PROVIDER_LIMIT);
     let client = client.with_request_timeout(patience);
-    let providers = providers::enabled(&client).await?;
+    let mut providers = providers::enabled(&client).await?;
     providers.mean_only(machine);
+    providers.lets_sign_in = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     if let Operation::Wait(arguments) = command {
         return overview::wait(&providers, arguments).await;
     }

@@ -12,12 +12,12 @@ use bcode_machine_models::{
     AccountCheck, ActionRequest, ActionResult, KeptMachines, LogRequest, Machine, MachineCommand,
     MachineCommandRequest, MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList,
     MachineLog, MachineProviderInfo, MachineRequest, MachineUsage, Offers, RenameRequest,
-    SignInRequest, SignedOut, account, actions, care, contract,
+    SignInRequest, SignInState, SignedOut, account, actions, care, contract,
     credential::{
         self, CredentialCheck, CredentialCheckRequest, CredentialCreateRequest, CredentialKind,
         CredentialRevokeRequest, CredentialRevoked, CredentialSteps,
     },
-    offers,
+    offers, sign_in,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::future::{Future, ready};
@@ -36,6 +36,7 @@ impl Plugin for GithubMachinesPlugin {
         d.provide::<dyn account::v1::MachineAccount>();
         d.provide::<dyn care::v1::MachineCare>();
         d.provide::<dyn actions::v1::MachineActions>();
+        d.provide::<dyn sign_in::v1::MachineSignIn>();
         d.provide::<dyn credential::v1::MachineCredential>();
     }
 }
@@ -140,6 +141,13 @@ impl account::v1::MachineAccount for GithubMachinesPlugin {
 
     fn sign_out(&self, _cx: &Call) -> impl Future<Output = author::Result<SignedOut>> + Send {
         ready(Err(never_offered()))
+    }
+}
+
+impl sign_in::v1::MachineSignIn for GithubMachinesPlugin {
+    fn state(&self, _cx: &Call) -> impl Future<Output = author::Result<SignInState>> + Send {
+        let missing = self.github.lacks_sign_in();
+        ready(Ok(SignInState { missing }))
     }
 }
 
@@ -261,6 +269,10 @@ bcode_plugin_sdk::declared_plugin!(
         ),
         (
             actions::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            sign_in::SERVICE_DESCRIPTOR,
             bcode_machine_models::bpdl::SERVICE_PACKAGES
         ),
         (

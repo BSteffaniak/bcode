@@ -38,6 +38,12 @@ description  = "Make, check and end the GitHub sign-in of machines"
 interface_id = "machine-credential/v1"
 name         = "GitHub Sign-in of Machines"
 
+[[services]]
+class        = "service"
+description  = "Whether a sign-in at GitHub is missing"
+interface_id = "machine-sign-in/v1"
+name         = "GitHub Sign-in"
+
 [concurrency]
 max  = 8
 type = "limited"

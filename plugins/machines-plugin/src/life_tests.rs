@@ -602,3 +602,116 @@ async fn the_account_is_checked_and_left_only_after_a_question() {
     assert!(does(&fakes, &["providers", "--check"]).await.is_err());
     assert!(does(&fakes, &["login", "one"]).await.is_err());
 }
+
+/// Two providers: `one` works, and `two` only lacks a sign-in, which succeeds or not.
+fn signed_out(directory: &tempfile::TempDir, somebody: bool, works: bool) -> Fakes {
+    let file = directory.path().join("signed-in");
+    let two = Fake {
+        machines: vec![machine("theirs", "theirs")],
+        signed_out: Some((file, works)),
+        reach: vec!["-c".to_owned(), "exit 1".to_owned()],
+        ..Fake::default().offering(&Ability::ALL)
+    };
+    let one = Fake::default().offering(&Ability::ALL);
+    let mut fakes = Fakes::new([("one", one), ("two", two)]);
+    fakes.somebody = somebody;
+    fakes
+}
+
+const EXTEND: [&str; 4] = ["extend", "life-ours", "--hours", "1"];
+const CREATE: [&str; 5] = ["create", "new", "--no-setup", "--provider", "two"];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_that_is_named_gets_its_sign_in_first() {
+    let directory = tempfile::tempdir().expect("directory");
+    let fakes = signed_out(&directory, true, true);
+    assert_eq!(does(&fakes, &CREATE).await, Ok(()));
+    assert_eq!(fakes.changes(), ["sign in", "create new"]);
+    // Only once.
+    assert_eq!(does(&fakes, &CREATE).await, Ok(()));
+    assert_eq!(fakes.changes(), ["create new"]);
+    // One that the configuration names, and one that was never set up.
+    let directory = tempfile::tempdir().expect("directory");
+    let mut fakes = signed_out(&directory, true, true);
+    fakes.plugins.get_mut("two").expect("two").not_set_up = true;
+    let settings = Settings::of("provider = \"two\"\n");
+    let done = does_with(&settings, &fakes, &["create", "new", "--no-setup"]).await;
+    assert_eq!(done, Ok(()));
+    assert_eq!(fakes.changes(), ["sign in", "create new"]);
+    // The provider of a machine, whose name is given twice.
+    let directory = tempfile::tempdir().expect("directory");
+    let fakes = signed_out(&directory, true, true);
+    let done = does(
+        &fakes,
+        &["extend", "two/theirs", "two/theirs", "--hours", "1"],
+    )
+    .await;
+    assert_eq!(done, Ok(()));
+    assert_eq!(fakes.changes(), ["sign in", "extend theirs 3600"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_is_remembered_gets_the_sign_in_of_its_provider() {
+    let directory = tempfile::tempdir().expect("directory");
+    let mut fakes = signed_out(&directory, true, true);
+    let ours = machine("life-ours", "life-ours");
+    fakes.plugins.get_mut("two").expect("two").machines = vec![ours.clone()];
+    let providers = fakes.providers();
+    let two = providers.named("two").await.expect("two");
+    record::save(two, &ours, &Record::default()).expect("saved");
+    drop(providers);
+    assert_eq!(does(&fakes, &EXTEND).await, Ok(()));
+    assert_eq!(fakes.changes(), ["sign in", "extend life-ours 3600"]);
+    // One that is no longer set up stands in nobody's way while another has a machine of that name.
+    let directory = tempfile::tempdir().expect("directory");
+    let two = fakes.plugins.get_mut("two").expect("two");
+    two.signed_out = Some((directory.path().join("signed-in"), true));
+    two.not_set_up = true;
+    assert_eq!(does(&fakes, &EXTEND).await, Ok(()));
+    assert_eq!(fakes.changes(), ["sign in", "extend life-ours 3600"]);
+    std::fs::remove_file(directory.path().join("signed-in")).expect("signed out");
+    let one = fakes.plugins.get_mut("one").expect("one");
+    one.machines = vec![machine("other", "life-ours")];
+    assert_eq!(does(&fakes, &EXTEND).await, Ok(()));
+    assert_eq!(fakes.changes(), ["extend other 3600"]);
+    record::forget("two", "life-ours").expect("forgotten");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_sign_in_nothing_is_created() {
+    let directory = tempfile::tempdir().expect("directory");
+    let fakes = signed_out(&directory, true, false);
+    let refused = does(&fakes, &CREATE).await.expect_err("cancelled");
+    assert!(refused.contains("nobody was signed in"), "{refused}");
+    // It is tried once, however many need it.
+    assert_eq!(fakes.changes(), ["sign in"]);
+    let words = ["extend", "two/theirs", "two/others", "--hours", "1"];
+    assert!(does(&fakes, &words).await.is_err());
+    assert_eq!(fakes.changes(), ["sign in"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_is_waited_for_and_nobody_is_asked_without_a_need() {
+    let directory = tempfile::tempdir().expect("directory");
+    // A script is told the one command.
+    let fakes = signed_out(&directory, false, true);
+    for words in [
+        &CREATE[..],
+        &["stop", "two/theirs"],
+        &["run", "two/theirs", "true"],
+    ] {
+        let refused = error(&fakes, words).await;
+        assert!(refused.contains("`bcode machine login two`"), "{refused}");
+    }
+    // A provider that is only one of several to choose from stays quiet.
+    let mut fakes = signed_out(&directory, true, true);
+    assert_eq!(does(&fakes, &["create", "new", "--no-setup"]).await, Ok(()));
+    assert_eq!(does(&fakes, &["providers"]).await, Ok(()));
+    let _ = does(&fakes, &["extend", "--all", "--hours", "1"]).await;
+    assert_eq!(fakes.changes(), ["create new"]);
+    // Another problem is none that a sign-in solves.
+    fakes.plugins.get_mut("two").expect("two").signed_out = None;
+    fakes.plugins.get_mut("two").expect("two").not_set_up = true;
+    let refused = error(&fakes, &CREATE).await;
+    assert!(refused.contains("install it"), "{refused}");
+}

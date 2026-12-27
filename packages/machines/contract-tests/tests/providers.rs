@@ -5,10 +5,10 @@ use bcode_machine_models::{
     Machine, MachineAbility, MachineAction, MachineAllowance, MachineAmount, MachineChoice,
     MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineDeleted,
     MachineExtendRequest, MachineList, MachineLog, MachineParameter, MachineProviderInfo,
-    MachineRequest, MachineState, MachineUsage, Offers, RenameRequest, SignInRequest, SignedOut,
-    SleepingMachines, Snapshot, SnapshotCreateRequest, SnapshotList, SnapshotRequest,
+    MachineRequest, MachineState, MachineUsage, Offers, RenameRequest, SignInRequest, SignInState,
+    SignedOut, SleepingMachines, Snapshot, SnapshotCreateRequest, SnapshotList, SnapshotRequest,
     SnapshotSaveRequest, SnapshotState, account, actions, allowances, care, contract, offers,
-    sleep, snapshots,
+    sign_in, sleep, snapshots,
 };
 use bmux_plugin_sdk::author::{Call, Error, Result};
 use std::{
@@ -304,6 +304,12 @@ impl allowances::v1::MachineAllowances for Service {
     }
 }
 
+impl sign_in::v1::MachineSignIn for Service {
+    async fn state(&self, _cx: &Call) -> Result<SignInState> {
+        Ok(SignInState { missing: false })
+    }
+}
+
 impl sleep::v1::MachineSleep for Service {
     async fn asleep(&self, _cx: &Call) -> Result<SleepingMachines> {
         Ok(SleepingMachines {
@@ -336,6 +342,7 @@ fn with_everything(service: Service) -> Provider {
         "snapshots",
         "actions",
         "allowances",
+        "sign-in",
         "sleep",
     ];
     Provider::new(&service, &manifest(&kinds))
@@ -345,6 +352,7 @@ fn with_everything(service: Service) -> Provider {
         .with_snapshots(&service)
         .with_actions(&service)
         .with_allowances(&service)
+        .with_sign_in(&service)
         .with_sleep(&service)
 }
 
