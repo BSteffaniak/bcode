@@ -128,25 +128,25 @@ impl Here<'_> {
 
     /// Whether so many runs before this one began within a day, only counting those with a number
     /// below `before`. Each leaves an artifact of this name, and other workflows cannot leave one that
-    /// counts.
+    /// counts. Far more artifacts than that are taken for a used-up day too: somebody else leaves them,
+    /// and to look at each would use up what GitHub answers within an hour.
     pub fn is_used_up(&self, artifact: &str, limit: usize, before: u64) -> Result<bool, Refusal> {
-        // They are kept for two days.
-        let pages = 3 + limit / 50;
+        const OTHERS: usize = 100;
+        let most = limit.saturating_add(OTHERS);
         let own = self.workflow(self.run)?;
         let path = self.path(&format!("actions/artifacts?name={artifact}"));
-        let artifacts = self.runs.list(&path, Some("artifacts"), pages)?;
-        // The job does not leave so many, so somebody hides its own behind them.
-        if artifacts.len() >= pages.saturating_mul(100) {
-            return Ok(true);
-        }
+        let artifacts = self.runs.list(&path, Some("artifacts"), most / 100 + 1)?;
+        // GitHub lists the newest first, so what is not on these pages is older still.
+        let of_today = artifacts
+            .iter()
+            .filter(|artifact| self.is_of_today(text(artifact, "created_at")));
         let mut count = 0;
-        for artifact in &artifacts {
+        for (seen, artifact) in of_today.enumerate() {
+            if seen >= most {
+                return Ok(true);
+            }
             let run = id(&artifact["workflow_run"]);
-            if run != self.run
-                && run < before
-                && self.is_of_today(text(artifact, "created_at"))
-                && self.workflow(run)? == own
-            {
+            if run != self.run && run < before && self.workflow(run)? == own {
                 count += 1;
             }
             if count >= limit {

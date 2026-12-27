@@ -550,6 +550,33 @@ fn runs_of_a_fork_do_not_use_up_the_day() {
 }
 
 #[test]
+fn runs_of_a_fork_are_left_out_unless_there_are_too_many_to_look_at() {
+    let world = world();
+    let here = world.here(9);
+    let forge = |run: u64, time: &str| {
+        world.run(run, "completed", 7);
+        world.github.runs.borrow_mut().get_mut(&run).expect("run")["event"] = json!("pull_request");
+        world.began(RUN, run, time);
+    };
+    for run in 100..600 {
+        forge(run, "2026-12-25T00:00:00Z");
+    }
+    world.began(RUN, 1, "2026-12-27T11:00:00Z");
+    for run in 600..690 {
+        forge(run, "2026-12-27T11:30:00Z");
+    }
+    assert_eq!(here.is_used_up(RUN, 2, u64::MAX), Ok(false));
+    assert_eq!(here.is_used_up(RUN, 1, u64::MAX), Ok(true));
+    for run in 1000..2000 {
+        forge(run, "2026-12-27T11:59:00Z");
+    }
+    let before = world.github.asked.get();
+    assert_eq!(here.is_used_up(RUN, 20, u64::MAX), Ok(true));
+    let asked = world.github.asked.get() - before;
+    assert!(asked < 130, "{asked} requests");
+}
+
+#[test]
 fn an_older_run_that_writes_last_does_not_silence_a_newer_one() {
     let world = world();
     world.commit("work", &[("a.rs", "fn a() {}\nfn c() {}\n")]);

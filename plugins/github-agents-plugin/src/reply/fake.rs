@@ -41,6 +41,8 @@ pub struct Fake {
     /// Where the branches are.
     pub origin: PathBuf,
     next: Cell<u64>,
+    /// How often it was asked.
+    pub asked: Cell<usize>,
 }
 
 fn number(text: &str) -> u64 {
@@ -232,6 +234,7 @@ fn bodies(list: &[(u64, Value)], number: u64) -> Vec<String> {
 
 impl GitHub for Fake {
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, Refusal> {
+        self.asked.set(self.asked.get() + 1);
         if method != "GET" && self.is_down.get() {
             return refuse(503, "Unavailable");
         }
@@ -287,9 +290,15 @@ impl GitHub for Fake {
             }
             ("GET", ["actions", "runs", run]) => one(&self.runs, run),
             ("GET", ["actions", "artifacts"]) => {
-                let name = query.split('&').find_map(|it| it.strip_prefix("name="));
+                let field = |name| query.split('&').find_map(|it| it.strip_prefix(name));
+                let page = number(field("page=").expect("page"));
                 let list = self.artifacts.borrow();
-                let found = list.iter().filter(|it| it["name"] == name.expect("name"));
+                let found = list
+                    .iter()
+                    .rev()
+                    .filter(|it| it["name"] == field("name=").expect("name"))
+                    .skip((usize::try_from(page).expect("page") - 1) * 100)
+                    .take(100);
                 Ok(json!({ "artifacts": found.cloned().collect::<Vec<_>>() }))
             }
             (_, ["pulls", ..]) => self.about_pulls(method, &parts[3..], query, body),
