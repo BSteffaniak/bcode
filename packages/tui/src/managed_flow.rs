@@ -841,6 +841,8 @@ mod tests {
             (chat.app.invalidation_requests(now).iter())
                 .any(|request| request.key.as_str() == "usage-limit-countdown")
         };
+        chat.app
+            .set_daemon_connection(crate::app::DaemonConnectionState::Connected);
         assert!(!ticks(&chat));
         let at = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap() + 90_500;
         chat.app
