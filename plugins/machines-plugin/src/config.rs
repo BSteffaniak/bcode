@@ -272,7 +272,7 @@ impl Settings {
     fn read(config: &BcodeConfig) -> Result<Self, String> {
         let settings = config.plugins.config.get(PLUGIN_ID).cloned();
         Self::parse(settings.unwrap_or_else(|| Value::Table(Table::new())))
-            .map_err(|error| format!("invalid [plugins.config.\"{PLUGIN_ID}\"]: {error}"))
+            .map_err(|error| refused(&error))
     }
 
     /// Settings for a test, as the user would write them.
@@ -441,6 +441,20 @@ fn clear(settings: &mut Table) {
         settings.remove(name);
     }
     settings.insert("inherit".to_owned(), Value::Boolean(false));
+}
+
+/// Why the settings are not used, with what helps. A setting that is unknown here may be a mistake or
+/// one of a newer Bcode, which nobody can tell apart here.
+fn refused(error: &str) -> String {
+    let told = format!("invalid [plugins.config.\"{PLUGIN_ID}\"]: {error}");
+    if !error.contains("unknown field") {
+        return told;
+    }
+    format!(
+        "{told}\nThis Bcode, {}, does not have that setting. If a newer one does, update this one. \
+         Otherwise correct it in your settings or remove it",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 fn typed(settings: &Table) -> Result<MachinesConfig, String> {
@@ -685,6 +699,26 @@ mod tests {
             let parsed = Settings::parse(text.parse::<Table>().expect("toml").into());
             assert!(parsed.is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn an_unknown_setting_is_refused_with_what_helps() {
+        let read = |text: &str| {
+            let settings = toml::from_str::<Table>(text).expect("toml");
+            let mut config = BcodeConfig::default();
+            (config.plugins.config).insert(PLUGIN_ID.to_owned(), Value::Table(settings));
+            Settings::read(&config).expect_err("a mistake")
+        };
+        let unknown = read("[profiles.web]\nnot_yet = 1");
+        for part in [
+            "the profile web",
+            "`not_yet`",
+            env!("CARGO_PKG_VERSION"),
+            "newer",
+        ] {
+            assert!(unknown.contains(part), "{unknown}");
+        }
+        assert!(!read("hours = \"two\"").contains("newer"));
     }
 
     #[test]

@@ -566,7 +566,7 @@ async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> 
         return done.map(|()| 0);
     }
     carry::wake();
-    let settings = Settings::load()?;
+    let settings = settings_for(&command, Settings::load())?;
     // Nothing here submits model work, so the caller's account selection is irrelevant.
     let client = BcodeClient::default_endpoint_without_runtime_context();
     // A provider may take its time to start a machine, and would go on after we gave up.
@@ -580,6 +580,67 @@ async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> 
     run_with(&client, &providers, &settings, command)
         .await
         .map(|()| 0)
+}
+
+/// The settings for a command. One that uses none also goes on when they cannot be used, and says so:
+/// they may be those of a newer Bcode, and machines still have to be seen and stopped.
+fn settings_for(
+    command: &Operation,
+    settings: Result<Settings, String>,
+) -> Result<Settings, String> {
+    settings.or_else(|error| {
+        if uses_settings(command) {
+            return Err(error);
+        }
+        eprintln!(
+            "{}\nThis command does not use them and goes on.",
+            printable_lines(&error)
+        );
+        Ok(Settings::default())
+    })
+}
+
+/// Whether [`run_with`] gives the settings to this command.
+const fn uses_settings(command: &Operation) -> bool {
+    match command {
+        Operation::List { .. }
+        | Operation::Sessions { .. }
+        | Operation::Status(_)
+        | Operation::Wait(_)
+        | Operation::Send(_)
+        | Operation::Answer(_)
+        | Operation::Shell { .. }
+        | Operation::Run { .. }
+        | Operation::Stop { .. }
+        | Operation::Recover { .. }
+        | Operation::Snapshot(_)
+        | Operation::Usage { .. }
+        | Operation::Logs { .. }
+        | Operation::Copy(_)
+        | Operation::Providers(_)
+        | Operation::Login { .. }
+        | Operation::Logout { .. }
+        | Operation::Credentials(_)
+        | Operation::ClaudeToken { .. }
+        | Operation::GithubLogin { .. } => false,
+        Operation::Create(_)
+        | Operation::Add(_)
+        | Operation::Task(_)
+        | Operation::Open { .. }
+        | Operation::Start { .. }
+        | Operation::Extend { .. }
+        | Operation::Rename { .. }
+        | Operation::Action(_)
+        | Operation::Setup { .. }
+        | Operation::Sync { .. }
+        | Operation::Apply(_)
+        | Operation::Prepare(_)
+        | Operation::Continue(_)
+        | Operation::Watch
+        | Operation::HandOver { .. }
+        | Operation::Forget { .. }
+        | Operation::Delete { .. } => true,
+    }
 }
 
 async fn run_with(

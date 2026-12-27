@@ -68,3 +68,19 @@ async fn an_agent_at_a_usage_limit_is_not_listed_as_working() {
         "{label}"
     );
 }
+
+#[test]
+fn settings_that_cannot_be_used_stop_only_commands_that_use_them() {
+    let run = |words: &[&str]| {
+        let words = std::iter::once(&"machine").chain(words);
+        let command = Cli::try_parse_from(words).expect("command").command;
+        let refused = Err("unknown field `not_yet`".to_owned());
+        settings_for(&command.expect("one"), refused).is_ok()
+    };
+    for words in [&["claude-token"][..], &["list"], &["stop", "web"]] {
+        assert!(run(words), "{words:?}");
+    }
+    for words in [&["sync", "web"][..], &["create", "web"], &["open", "web"]] {
+        assert!(!run(words), "{words:?}");
+    }
+}
