@@ -45,13 +45,18 @@ pub trait ImportApplication: Sync {
         &self,
     ) -> impl Future<Output = Result<crate::ListImportSourcesResponse, ImportApplicationFailure>> + Send;
     /// Discover importable sessions from the requested source, or from every enabled source
-    /// when the request names none. The result is size-limited and not paginated.
+    /// when the request names none.
+    ///
+    /// The result is size-limited and not paginated: if not all sessions fit, the oldest are left
+    /// out, which is reported only when the request includes diagnostics. When the request names
+    /// no source, one whose discovery fails is reported by a row with the status `Unavailable`,
+    /// even without diagnostics.
     ///
     /// # Errors
     ///
     /// Fails in the cases listed for [`Self::import_sources`], and when the requested source ID
-    /// is malformed, unknown or disabled, a provider's discovery fails or returns a source it
-    /// does not own, or the combined result exceeds its limit.
+    /// is malformed, unknown or disabled, its discovery fails, or a provider returns a source it
+    /// does not own.
     fn discover_importable_sessions(
         &self,
         request: crate::DiscoverImportableSessionsRequest,
@@ -70,8 +75,9 @@ pub trait ImportApplication: Sync {
     ) -> impl Future<Output = Result<crate::ImportableSession, ImportApplicationFailure>> + Send;
     /// Explicitly import through canonical identity, collision and ownership checks.
     ///
-    /// Only a session that discovery lists as available can be imported. An already imported
-    /// one is returned without reloading its source.
+    /// Only a session that its source lists as available can be imported. That includes one that
+    /// the size limit left out of [`Self::discover_importable_sessions`]. An already imported one
+    /// is returned without reloading its source.
     ///
     /// # Errors
     ///
