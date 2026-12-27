@@ -1,6 +1,10 @@
 //! Bounded, canonical checkpoints for safe provider-only retry recovery.
 use super::*;
 
+/// How often a continuation is offered to a session runtime that cannot take it yet.
+const DISPATCH_ATTEMPTS: u32 = 20;
+const DISPATCH_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+
 const CHECKPOINT_EVENT: &str = bcode_session_models::PROVIDER_RETRY_CHECKPOINT_EVENT;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -210,40 +214,48 @@ async fn dispatch_checkpoint(
     else {
         return Ok(true);
     };
-    let handle = Box::pin(session_runtime_handle(state, session_id)).await;
-    if handle.phase.lock().await.has_active_work()
-        || handle.queued_followups.load(Ordering::Acquire) > 0
-    {
-        return Ok(true);
-    }
     let cancel_state = Arc::new(TurnCancelState::default());
     if work.status == RuntimeWorkStatus::Cancelling {
         cancel_state.cancel().await;
     }
-    let (handle, reserved) = Box::pin(session_runtime_handle_with(state, session_id, |handle| {
-        handle
-            .queued_followups
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-    }))
-    .await;
-    if reserved.is_err() {
-        return Ok(true);
-    }
-    if handle
-        .followup_commands
-        .try_send(FollowupCommand::ExecuteTurn {
-            client_id: *client_id,
-            runtime_context,
-            user_event: Box::new(activation),
-            queued_steering: None,
-            cancel_state: Some(cancel_state),
-            completion: None,
-            recovering: true,
-            ownership,
-        })
-        .is_err()
-    {
-        handle.queued_followups.fetch_sub(1, Ordering::AcqRel);
+    let mut command = FollowupCommand::ExecuteTurn {
+        client_id: *client_id,
+        runtime_context,
+        user_event: Box::new(activation),
+        queued_steering: None,
+        cancel_state: Some(cancel_state),
+        completion: None,
+        recovering: true,
+        ownership,
+    };
+    // The runtime may just be taking other input from its channel, or retiring because it was
+    // idle. Both pass at once; a runtime that stays busy runs the turn already.
+    for _ in 0..DISPATCH_ATTEMPTS {
+        // Reserved before the runtime can retire, and given back unless the command is sent.
+        let (handle, reservation) = Box::pin(session_runtime_handle_with(
+            state,
+            session_id,
+            FollowupReservation::of_empty_queue,
+        ))
+        .await;
+        if let Some(reservation) = reservation
+            && !handle.phase.lock().await.has_active_work()
+        {
+            command = match handle.followup_commands.try_send(command) {
+                Ok(()) => {
+                    reservation.sent();
+                    return Ok(true);
+                }
+                Err(
+                    mpsc::error::TrySendError::Full(command)
+                    | mpsc::error::TrySendError::Closed(command),
+                ) => command,
+            };
+        }
+        if state.session_current_turn(session_id).await.is_some() {
+            break;
+        }
+        tokio::time::sleep(DISPATCH_RETRY_INTERVAL).await;
     }
     Ok(true)
 }
