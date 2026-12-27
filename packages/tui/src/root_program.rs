@@ -11279,13 +11279,38 @@ X"
 
     impl QuestionScreen {
         fn new() -> Self {
-            let mut model = root_test_model();
+            Self::with_model(root_test_model())
+        }
+
+        fn with_model(mut model: super::BcodeRuntimeModel) -> Self {
             let mut config = model.chat.app.tui_config().clone();
             config.interactions.placement = bcode_config::TuiInteractionPlacement::Pinned;
             model.chat.app.apply_tui_config(config);
             let now = std::time::Instant::now();
             model.transcript_host_mut_for_test().set_scripted_now(now);
             Self { model, now }
+        }
+
+        /// Let the managed session's agent ask. Returns the identity of the queued surface.
+        fn queue_native_question(&mut self) -> String {
+            let question = crate::managed_flow::tests::interaction(
+                bcode_session_view_models::external::ExternalInteractionKind::Question,
+                "q",
+            );
+            self.model
+                .chat
+                .app
+                .set_pending_external_interactions_for_test(vec![question]);
+            assert!(crate::managed_flow::reconcile_interactions(
+                &mut self.model.chat,
+                &mut self.model.loop_state
+            ));
+            self.model
+                .loop_state
+                .next_surface_open_request()
+                .expect("the question is queued")
+                .interaction_id()
+                .to_owned()
         }
 
         /// Open a native agent's question that nobody has read, as a click or key answers at once.
@@ -11401,6 +11426,60 @@ X"
         assert_eq!(screen.draft(), " fix 1 bug");
         assert!(screen.answer().is_some(), "read, so it can be answered");
         drop(screen);
+    }
+
+    #[tokio::test]
+    async fn enter_in_the_composer_does_not_answer_a_native_question_that_was_not_read() {
+        use crate::effects::TuiEffect;
+        for painted in [false, true] {
+            for message in ["wait", "/stop"] {
+                let owner = bcode_session_models::SessionId::new();
+                let mut screen = QuestionScreen::with_model(managed_root_test_model(owner));
+                let id = screen.queue_native_question();
+                if painted {
+                    screen
+                        .model
+                        .loop_state
+                        .interactive_surface_queue
+                        .remove(&id);
+                    screen.open(&id, false).await;
+                    screen.paint();
+                }
+                assert!(
+                    screen
+                        .model
+                        .loop_state
+                        .managed_interactions
+                        .presented()
+                        .is_some()
+                );
+                for character in message.chars() {
+                    screen.wait(READ_TIME / 3);
+                    screen.key(&character.to_string());
+                }
+                screen.wait(READ_TIME / 3);
+                screen.key("enter");
+
+                let effects = screen.model.chat.pending_effects.drain_runtime().0;
+                assert!(
+                    !effects.iter().any(|scheduled| matches!(
+                        scheduled.effect,
+                        TuiEffect::RespondManagedInteraction { .. }
+                    )),
+                    "{message} answered a question; painted: {painted}"
+                );
+                let sent = effects.iter().any(|scheduled| match &scheduled.effect {
+                    TuiEffect::SubmitMessage { request } => request.message == message,
+                    TuiEffect::ExecuteSlashCommand { message: sent, .. } => sent == message,
+                    _ => false,
+                });
+                assert!(sent, "{message} goes where it was meant to go");
+                assert_eq!(screen.draft(), "");
+                assert_eq!(screen.answer(), None);
+                drop(effects);
+                drop(screen);
+            }
+        }
     }
 
     #[tokio::test]

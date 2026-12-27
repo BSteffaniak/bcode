@@ -791,6 +791,12 @@ impl InteractiveSurfaceState {
         self.holds_keys() && self.key_guard.is_open()
     }
 
+    /// Whether the user could read what keys act on here.
+    #[must_use]
+    pub const fn was_read(&self) -> bool {
+        self.key_guard.is_open()
+    }
+
     /// Give the keys to a session-owned surface, or back to the composer.
     pub const fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
