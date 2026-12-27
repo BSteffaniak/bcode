@@ -129,10 +129,10 @@ impl Files {
 
     /// Remove the files that the permission rules do not let the call read, and count them.
     /// Nothing is asked about a search path that is a file.
-    pub(super) fn leave_out_denied(
+    pub(super) async fn leave_out_denied(
         &mut self,
         files: &mut Vec<File>,
-        readable: &Readable,
+        readable: &impl Readable,
     ) -> Result<(), Error> {
         if files.is_empty() || files[0].is_search_path {
             return Ok(());
@@ -141,7 +141,7 @@ impl Files {
             .iter()
             .map(|file| self.directory.join(&file.path))
             .collect::<Vec<_>>();
-        let mut answers = readable(&paths)?.into_iter();
+        let mut answers = readable.readable(&paths).await?.into_iter();
         let found = files.len();
         files.retain(|_| answers.next() == Some(true));
         self.skipped.denied += found - files.len();
@@ -150,10 +150,10 @@ impl Files {
 
     /// Forget the names of skipped entries that the rules do not let the call read. Returns
     /// `path` unless it is one of those.
-    pub(super) fn leave_out_denied_names(
+    pub(super) async fn leave_out_denied_names(
         &mut self,
         path: Option<PathBuf>,
-        readable: &Readable,
+        readable: &impl Readable,
     ) -> Option<PathBuf> {
         if self.named_itself {
             return path;
@@ -169,7 +169,11 @@ impl Files {
             return None;
         }
         // Without an answer, no name is shown.
-        let mut answers = readable(&paths).unwrap_or_default().into_iter();
+        let mut answers = readable
+            .readable(&paths)
+            .await
+            .unwrap_or_default()
+            .into_iter();
         for (_, name) in &mut names {
             if answers.next() != Some(true) {
                 *name = None;

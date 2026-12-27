@@ -92,9 +92,9 @@ impl Backend {
 /// * The pattern is not valid.
 /// * The search root is missing or is not a directory.
 /// * A backend could not be run.
-pub fn find_paths(
+pub async fn find_paths(
     request: &FindRequest,
-    readable: &Readable,
+    readable: &impl Readable,
     cancellation: &ServiceCancellation,
     mut progress: Option<&mut ProgressReporter>,
 ) -> Result<FindResponse, Error> {
@@ -105,7 +105,9 @@ pub fn find_paths(
             readable,
             cancellation,
             progress.as_deref_mut(),
-        )? {
+        )
+        .await?
+        {
             return Ok(response);
         }
     }
@@ -113,10 +115,10 @@ pub fn find_paths(
 }
 
 /// Find paths with one backend, or return `None` when it is not usable on this machine.
-fn find_paths_with(
+async fn find_paths_with(
     backend: Backend,
     request: &FindRequest,
-    readable: &Readable,
+    readable: &impl Readable,
     cancellation: &ServiceCancellation,
     progress: Option<&mut ProgressReporter>,
 ) -> Result<Option<FindResponse>, Error> {
@@ -137,7 +139,9 @@ fn find_paths_with(
         return Ok(None);
     }
     let search = Search::new(request, pattern);
-    search.run(backend, request, readable, cancellation, progress)
+    search
+        .run(backend, request, readable, cancellation, progress)
+        .await
 }
 
 /// A parsed pattern. See the module documentation for the rule.
@@ -329,11 +333,11 @@ impl Search {
     }
 
     /// Search level by level. Returns `None` when the backend turns out not to be usable.
-    fn run(
+    async fn run(
         mut self,
         backend: Backend,
         request: &FindRequest,
-        readable: &Readable,
+        readable: &impl Readable,
         cancellation: &ServiceCancellation,
         mut progress: Option<&mut ProgressReporter>,
     ) -> Result<Option<FindResponse>, Error> {
@@ -358,7 +362,7 @@ impl Search {
                     }
                     rest = later;
                 }
-                match self.admit(readable) {
+                match self.admit(readable).await {
                     Err(error) if error.kind() == ErrorKind::Interrupted => budget.timed_out = true,
                     admitted => admitted?,
                 }
@@ -385,12 +389,12 @@ impl Search {
         let interruption = budget.interruption("find").map(|reason| {
             format!("{reason}. Levels below the search path that were searched completely: {searched_levels}")
         });
-        self.leave_out_denied_names(&mut failures, readable);
+        self.leave_out_denied_names(&mut failures, readable).await;
         Ok(Some(self.finish(backend, request, interruption, &failures)))
     }
 
     /// Keep the matches found that the call may read, and count the others.
-    fn admit(&mut self, readable: &Readable) -> Result<(), Error> {
+    async fn admit(&mut self, readable: &impl Readable) -> Result<(), Error> {
         let mut found = std::mem::take(&mut self.found);
         found.sort_unstable();
         let matched = self.matched;
@@ -403,7 +407,7 @@ impl Search {
                 .iter()
                 .map(|path| self.root.join(path))
                 .collect::<Vec<_>>();
-            for (relative, readable) in batch.iter().zip(readable(&paths)?) {
+            for (relative, readable) in batch.iter().zip(readable.readable(&paths).await?) {
                 if readable {
                     self.matched = self.matched.saturating_add(1);
                     let depth = relative.components().count();
@@ -417,7 +421,7 @@ impl Search {
     }
 
     /// Forget the names of ignored entries and unreadable places that the call may not read.
-    fn leave_out_denied_names(&mut self, failures: &mut Failures, readable: &Readable) {
+    async fn leave_out_denied_names(&mut self, failures: &mut Failures, readable: &impl Readable) {
         let paths = failures
             .named
             .iter()
@@ -432,7 +436,11 @@ impl Search {
             return;
         }
         // Without an answer, no name is shown.
-        let mut answers = readable(&paths).unwrap_or_default().into_iter();
+        let mut answers = readable
+            .readable(&paths)
+            .await
+            .unwrap_or_default()
+            .into_iter();
         failures.named.retain(|_| answers.next() == Some(true));
         self.named_ignored.retain(|_| answers.next() == Some(true));
     }
@@ -758,6 +766,7 @@ fn relative_entry(record: &[u8], root: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{Answers, settled};
 
     struct Root(PathBuf);
 
@@ -806,16 +815,24 @@ mod tests {
 
     /// Run one backend. A missing program fails the test instead of skipping it.
     fn run(backend: Backend, request: &FindRequest) -> Result<FindResponse, Error> {
-        run_readable(backend, request, &|paths| Ok(vec![true; paths.len()]))
+        run_readable(backend, request, |paths| Ok(vec![true; paths.len()]))
     }
 
     fn run_readable(
         backend: Backend,
         request: &FindRequest,
-        readable: &Readable,
+        readable: impl Fn(&[PathBuf]) -> Result<Vec<bool>, Error> + Sync,
     ) -> Result<FindResponse, Error> {
         let cancellation = ServiceCancellation::default();
-        find_paths_with(backend, request, readable, &cancellation, None).map(|response| {
+        let readable = Answers(readable);
+        settled(find_paths_with(
+            backend,
+            request,
+            &readable,
+            &cancellation,
+            None,
+        ))
+        .map(|response| {
             let response = response.unwrap_or_else(|| {
                 panic!(
                     "`{0}` is not usable, so this backend is untested; install `{0}`",
@@ -1032,13 +1049,13 @@ mod tests {
 
         let cancellation = ServiceCancellation::default();
         cancellation.cancel();
-        let cancelled = find_paths_with(
+        let cancelled = settled(find_paths_with(
             backend,
             &request,
-            &|paths| Ok(vec![true; paths.len()]),
+            &Answers(|paths: &[PathBuf]| Ok(vec![true; paths.len()])),
             &cancellation,
             None,
-        )
+        ))
         .unwrap()
         .unwrap();
         assert!(cancelled.partial);
@@ -1069,7 +1086,7 @@ mod tests {
                 .collect())
         };
         let mut request = root.request("*.txt");
-        let response = run_readable(backend, &request, &readable).unwrap();
+        let response = run_readable(backend, &request, readable).unwrap();
         assert_eq!(
             root.relative(&response),
             ["a.txt", "b.txt", "secret/public.txt", "z/z.txt"]
@@ -1084,7 +1101,7 @@ mod tests {
         }
         // What is left out takes no place of the limit.
         request.max_results = Some(4);
-        let response = run_readable(backend, &request, &readable).unwrap();
+        let response = run_readable(backend, &request, readable).unwrap();
         assert_eq!(response.paths.len(), 4);
         assert!(!response.message.unwrap().contains("more than"));
         let response = run(backend, &root.request("a.txt")).unwrap();
@@ -1139,7 +1156,7 @@ mod tests {
         set_mode(0o000);
         let readable_anyway = std::fs::read_dir(&closed).is_ok();
         let response = run(backend, &root.request("*.txt"));
-        let hidden = run_readable(backend, &root.request("*.txt"), &|paths| {
+        let hidden = run_readable(backend, &root.request("*.txt"), |paths| {
             Ok(paths.iter().map(|path| *path != closed).collect())
         });
         set_mode(0o755);

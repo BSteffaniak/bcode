@@ -12,9 +12,10 @@ use crate::{
 use bcode_agent_runtime::{
     RuntimePermissionContext, ToolAuthorizationDecision, ToolAuthorizationRequest, ToolSource,
 };
+use bcode_plugin_sdk::{NestedCall, ServiceOutcome, read_admission};
 use bcode_session_models::{SessionId, TurnPermissionMode, TurnToolPolicy};
-use bcode_tool::admission::read_admission;
-use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
+use bcode_tool::admission::read_admission::ReadSelection;
+use bcode_tool::admission::read_admission::client::{SelectEndpoint, SelectRequest};
 use serde_json::{Value, json};
 
 const RULES: &str = r#"
@@ -228,15 +229,8 @@ async fn read_admission_answers_only_the_authorized_call_and_bounded_absolute_pa
         operation: bcode_agent_profile::ToolPolicyOperation::Read { paths: Vec::new() },
         summary: None,
     };
-    let ask = async |cancel_state: &TurnCancelState, invocation: &str, paths: Vec<String>| {
-        let request = ToolInvocationServiceRequest {
-            invocation_id: invocation.to_owned(),
-            request_id: "one".to_owned(),
-            route_id: None,
-            interface_id: read_admission::INTERFACE_ID_STR.to_owned(),
-            operation: read_admission::OP_SELECT.as_str().to_owned(),
-            payload: json!({ "paths": paths }),
-        };
+    let ask = async |cancel_state: &TurnCancelState, paths: Vec<String>| {
+        let request = NestedCall::new::<SelectEndpoint>(&SelectRequest { paths }).expect("a call");
         admit_plugin_reads(
             &fixture.state,
             session_id,
@@ -247,15 +241,15 @@ async fn read_admission_answers_only_the_authorized_call_and_bounded_absolute_pa
         )
         .await
     };
-    let failure = |resolution| match resolution {
-        ToolInvocationServiceResolution::Failed { code, .. } => code,
+    let failure = |outcome| match outcome {
+        ServiceOutcome::Failed { code, .. } => code,
         other => panic!("{other:?}"),
     };
     let path = || vec!["/work/secret/a".to_owned(), "/work/a".to_owned()];
     let cancel_state = TurnCancelState::default();
     // The call was never authorized, so no rules are known to apply to it.
     assert_eq!(
-        failure(ask(&cancel_state, "call", path()).await),
+        failure(ask(&cancel_state, path()).await),
         "read_scope_unavailable"
     );
     cancel_state
@@ -264,22 +258,17 @@ async fn read_admission_answers_only_the_authorized_call_and_bounded_absolute_pa
         .expect("agents")
         .insert("call".to_owned(), "build".to_owned());
     assert_eq!(
-        ask(&cancel_state, "call", path()).await,
-        ToolInvocationServiceResolution::Responded {
-            payload: json!({"readable": [false, true]})
-        }
+        ask(&cancel_state, path()).await,
+        ServiceOutcome::answer::<SelectEndpoint>(&ReadSelection {
+            readable: vec![false, true]
+        })
     );
     for paths in [
         vec!["relative".to_owned()],
-        vec!["/a".to_owned(); bcode_tool::READ_ADMISSION_MAX_PATHS + 1],
+        vec!["/a".to_owned(); read_admission::MAX_PATHS + 1],
     ] {
-        assert_eq!(
-            failure(ask(&cancel_state, "call", paths).await),
-            "invalid_request"
-        );
+        assert_eq!(failure(ask(&cancel_state, paths).await), "invalid_request");
     }
-    assert_eq!(
-        ask(&cancel_state, "another", path()).await,
-        ToolInvocationServiceResolution::Cancelled
-    );
+    cancel_state.cancel().await;
+    assert_eq!(ask(&cancel_state, path()).await, ServiceOutcome::Cancelled);
 }

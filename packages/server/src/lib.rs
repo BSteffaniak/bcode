@@ -33124,35 +33124,10 @@ async fn resolve_server_plugin_bridge_request(
     state: &Arc<ServerState>,
     session_id: SessionId,
     call: &bcode_model::ToolCall,
-    policy_metadata: &ToolPolicyAuthorizationMetadata,
     request: ServiceBridgeRequest,
     cancel_state: &TurnCancelState,
 ) -> Result<ServiceBridgeResponse, String> {
     Ok(match request {
-        ServiceBridgeRequest::InvokeService(request)
-            if request.interface_id
-                == bcode_plugin_sdk::worktree_host::contract::INTERFACE_ID_STR =>
-        {
-            let resolution = if request.invocation_id == call.id && !cancel_state.is_cancelled() {
-                worktree_removal::serve_host(state, &request).await
-            } else {
-                ToolInvocationServiceResolution::Cancelled
-            };
-            ServiceBridgeResponse::Service(resolution)
-        }
-        ServiceBridgeRequest::InvokeService(request)
-            if request.interface_id == bcode_tool::admission::read_admission::INTERFACE_ID_STR =>
-        {
-            let admission = admit_plugin_reads(
-                state,
-                session_id,
-                call,
-                policy_metadata,
-                &request,
-                cancel_state,
-            );
-            ServiceBridgeResponse::Service(admission.await)
-        }
         ServiceBridgeRequest::InvokeService(request) => {
             let router = ServerServiceRouter::new(state, session_id, call, cancel_state);
             ServiceBridgeResponse::Service(router.invoke(request).await)
@@ -33267,18 +33242,16 @@ async fn admit_plugin_reads(
     session_id: SessionId,
     call: &bcode_model::ToolCall,
     policy_metadata: &ToolPolicyAuthorizationMetadata,
-    request: &ToolInvocationServiceRequest,
+    admission: &NestedCall,
     cancel_state: &TurnCancelState,
-) -> ToolInvocationServiceResolution {
-    if request.invocation_id != call.id || request.route_id.is_some() || cancel_state.is_cancelled()
-    {
-        return ToolInvocationServiceResolution::Cancelled;
+) -> ServiceOutcome {
+    use bcode_plugin_sdk::read_admission;
+    if cancel_state.is_cancelled() {
+        return ServiceOutcome::Cancelled;
     }
-    let Some(paths) = bcode_tool::read_admission_paths(request) else {
-        return ToolInvocationServiceResolution::Failed {
-            code: "invalid_request".into(),
-            message: "read admission takes a bounded list of absolute paths".into(),
-        };
+    let paths = match read_admission::requested(admission) {
+        Ok(paths) => paths,
+        Err(refusal) => return refusal,
     };
     let asked = paths.len();
     let bypassed = cancel_state
@@ -33293,7 +33266,7 @@ async fn admit_plugin_reads(
         .providers_for(bcode_agent_profile::contract::INTERFACE_ID_STR)
         .is_none_or(BTreeSet::is_empty);
     if bypassed || no_rules {
-        return bcode_tool::read_admission_resolution(asked, Some(vec![true; asked]));
+        return read_admission::answer(asked, Some(vec![true; asked]));
     }
     let agent = cancel_state
         .process_admission_agents
@@ -33301,10 +33274,10 @@ async fn admit_plugin_reads(
         .ok()
         .and_then(|agents| agents.get(&call.id).cloned());
     let Some(agent) = agent else {
-        return ToolInvocationServiceResolution::Failed {
-            code: "read_scope_unavailable".into(),
-            message: "read admission requires the original authorized tool agent".into(),
-        };
+        return ServiceOutcome::failed(
+            "read_scope_unavailable",
+            "read admission requires the original authorized tool agent",
+        );
     };
     let cwd = state
         .sessions
@@ -33333,7 +33306,7 @@ async fn admit_plugin_reads(
         .map(|response| response.readable),
         Err(_) => Some(vec![false; asked]),
     };
-    bcode_tool::read_admission_resolution(asked, readable)
+    read_admission::answer(asked, readable)
 }
 
 /// Decide whether the tool of `call` may have the effect that `admission` asks for, by the
@@ -33603,6 +33576,7 @@ async fn invoke_plugin_tool_transport(
                 session_id,
                 plugin_id,
                 call,
+                policy_metadata,
                 inputs: &input_receiver,
                 cancel_state,
             },
@@ -33688,7 +33662,6 @@ async fn invoke_plugin_tool_transport(
                             state,
                             session_id,
                             call,
-                            policy_metadata,
                             bridge_call.request,
                             cancel_state,
                         ).await;

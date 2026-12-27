@@ -21,12 +21,11 @@ use bcode_command::{
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::{
-    ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse, activation, notifications,
-    tui_visual, worktree_host,
+    InvocationHostPort, NestedServiceError, activation, notifications, tui_visual, worktree_host,
 };
 use bcode_tool::{
     ToolArtifact, ToolDefinition, ToolInvocationRequest, ToolInvocationResponse,
-    ToolInvocationResult, ToolInvocationServiceRequest, ToolInvocationServiceResolution, ToolList,
+    ToolInvocationResult, ToolList,
 };
 use bcode_worktree_models::{WorktreeCreateRequest, WorktreeListRequest, WorktreeRemoveRequest};
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
@@ -107,21 +106,19 @@ impl bcode_tool::contract::v2::Tool for WorktreePlugin {
         )
     }
 
-    fn invoke_tool(
+    async fn invoke_tool(
         &self,
         cx: &Call,
         request: ToolInvocationRequest,
         events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
-    ) -> impl Future<Output = author::Result<ToolInvocationResponse>> + Send {
-        std::future::ready(
-            tool_service::invocation_context(
-                cx,
-                WORKTREE_PLUGIN_ID,
-                ServiceEventEmitter::from_tool_events(events),
-            )
-            .map(|context| invoke_tool(&context, &request)),
-        )
+    ) -> author::Result<ToolInvocationResponse> {
+        let context = tool_service::invocation_context(
+            cx,
+            WORKTREE_PLUGIN_ID,
+            ServiceEventEmitter::from_tool_events(events),
+        )?;
+        Ok(invoke_tool(&context, &request).await)
     }
 }
 
@@ -397,7 +394,7 @@ fn list_tools() -> ToolList {
     )
 }
 
-fn invoke_tool(
+async fn invoke_tool(
     context: &NativeServiceContext,
     invocation: &ToolInvocationRequest,
 ) -> ToolInvocationResponse {
@@ -429,7 +426,7 @@ fn invoke_tool(
     match invocation.name.as_str() {
         "worktree.list" => invoke_list(invocation, &descriptor),
         "worktree.create" => invoke_create(invocation, &descriptor),
-        "worktree.remove" => invoke_remove(&context.bridge, invocation, &descriptor),
+        "worktree.remove" => invoke_remove(&context.host, invocation, &descriptor).await,
         _ => ToolInvocationResponse {
             output: format!("unsupported worktree tool: {}", invocation.name),
             is_error: true,
@@ -495,8 +492,8 @@ fn invoke_create(
     }
 }
 
-fn invoke_remove(
-    bridge: &ServiceBridge,
+async fn invoke_remove(
+    host: &InvocationHostPort,
     invocation: &ToolInvocationRequest,
     descriptor: &WorktreePreparationDescriptor,
 ) -> ToolInvocationResponse {
@@ -510,7 +507,7 @@ fn invoke_remove(
     let Some(path) = descriptor.path.as_ref() else {
         return tool_error("worktree.remove preparation descriptor is missing path".to_string());
     };
-    match remove_through_host(bridge, &invocation.tool_call_id, cwd, path, request.force) {
+    match remove_through_host(host, cwd, path, request.force).await {
         Ok(response) => json_tool_response_with_artifact(
             &response,
             &invocation.tool_call_id,
@@ -524,9 +521,8 @@ fn invoke_remove(
 
 /// Ask the host to remove the worktree. Only the host knows whether a session uses it, so there
 /// is no way around it when it cannot be asked.
-fn remove_through_host(
-    bridge: &ServiceBridge,
-    invocation_id: &str,
+async fn remove_through_host(
+    host: &InvocationHostPort,
     cwd: &std::path::Path,
     path: &std::path::Path,
     force: bool,
@@ -536,41 +532,28 @@ fn remove_through_host(
             .map(ToOwned::to_owned)
             .ok_or_else(|| format!("{} is not valid Unicode", path.display()))
     };
-    let payload = serde_json::to_value(worktree_host::contract::client::RemoveRequest {
+    let request = worktree_host::contract::client::RemoveRequest {
         request: worktree_host::RemoveRequest {
             cwd: text(cwd)?,
             path: text(path)?,
             force,
         },
-    })
-    .map_err(|error| error.to_string())?;
-    let response = bridge
-        .request(&ServiceBridgeRequest::InvokeService(
-            ToolInvocationServiceRequest {
-                invocation_id: invocation_id.to_owned(),
-                request_id: format!("worktree-remove-{invocation_id}"),
-                route_id: None,
-                interface_id: worktree_host::contract::INTERFACE_ID_STR.to_owned(),
-                operation: worktree_host::contract::OP_REMOVE.as_str().to_owned(),
-                payload,
-            },
-        ))
-        .map_err(|error| {
-            format!("the host did not answer; check whether the worktree still exists: {error}")
-        })?;
-    match response {
-        ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded { payload }) => {
-            serde_json::from_value(payload)
-                .map_err(|error| format!("the host's answer could not be read: {error}"))
-        }
-        ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Failed {
-            message, ..
-        }) => Err(message),
-        ServiceBridgeResponse::Service(_) => Err(
-            "this host cannot tell which sessions use the worktree, so it was not removed"
-                .to_owned(),
-        ),
-    }
+    };
+    host.invoke::<worktree_host::contract::client::RemoveEndpoint>(&request)
+        .await
+        .map_err(|error| match error {
+            NestedServiceError::Failed { message, .. } => message,
+            NestedServiceError::Unsupported => {
+                "this host cannot tell which sessions use the worktree, so it was not removed"
+                    .to_owned()
+            }
+            NestedServiceError::Cancelled => {
+                "the call was cancelled; check whether the worktree still exists".to_owned()
+            }
+            NestedServiceError::Host(error) => {
+                format!("the host did not answer; check whether the worktree still exists: {error}")
+            }
+        })
 }
 
 fn worktree_request_payload(operation: &str, arguments: &serde_json::Value) -> serde_json::Value {
@@ -731,7 +714,11 @@ bcode_plugin_sdk::declared_plugin!(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
+    use bcode_plugin_sdk::{InvocationHost, NestedCall, ServiceOutcome};
+    use futures::executor::block_on;
     use std::path::Path;
+    use worktree_host::contract::client::{RemoveEndpoint, RemoveRequest};
 
     fn workspace_context(path: &Path) -> Vec<bcode_tool::ToolHostContextEntry> {
         vec![bcode_tool::ToolHostContextEntry {
@@ -964,55 +951,40 @@ pub(crate) mod tests {
         );
     }
 
-    type HostAnswer = Option<Result<worktree_host::RemoveResponse, String>>;
+    type Removal = Option<Result<worktree_host::RemoveResponse, String>>;
 
     /// A host that answers removals. Without an answer it does not know the service.
     struct RemovalHost<F>(F);
 
-    impl<F> std::fmt::Debug for RemovalHost<F> {
-        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("RemovalHost")
-        }
-    }
-
-    impl<F> bcode_plugin_sdk::ProductHostBridge for RemovalHost<F>
+    impl<F> InvocationHost for RemovalHost<F>
     where
-        F: Fn(worktree_host::RemoveRequest) -> HostAnswer + Send + Sync + 'static,
+        F: Fn(worktree_host::RemoveRequest) -> Removal + Send + Sync + 'static,
     {
-        fn request(
-            &self,
-            request: &ServiceBridgeRequest,
-        ) -> Result<ServiceBridgeResponse, bcode_plugin_sdk::ServiceBridgeError> {
-            let ServiceBridgeRequest::InvokeService(request) = request;
-            assert_eq!(
-                request.interface_id,
-                worktree_host::contract::INTERFACE_ID_STR
-            );
-            let worktree_host::contract::client::RemoveRequest { request } =
-                serde_json::from_value(request.payload.clone()).unwrap();
-            Ok(ServiceBridgeResponse::Service(match (self.0)(request) {
-                None => ToolInvocationServiceResolution::Cancelled,
-                Some(Ok(response)) => ToolInvocationServiceResolution::Responded {
-                    payload: serde_json::to_value(response).unwrap(),
-                },
-                Some(Err(message)) => ToolInvocationServiceResolution::Failed {
-                    code: "worktree_has_session".to_owned(),
-                    message,
-                },
-            }))
+        fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+            let RemoveRequest { request } = call.read::<RemoveEndpoint>().expect("a removal");
+            let answer = match (self.0)(request) {
+                None => ServiceOutcome::Unsupported,
+                Some(Ok(response)) => ServiceOutcome::answer::<RemoveEndpoint>(&response),
+                Some(Err(message)) => ServiceOutcome::failed("worktree_has_session", message),
+            };
+            Box::pin(std::future::ready(answer))
         }
     }
 
     fn remove_with_host(
         arguments: &serde_json::Value,
         descriptor: &WorktreePreparationDescriptor,
-        answer: impl Fn(worktree_host::RemoveRequest) -> HostAnswer + Send + Sync + 'static,
+        answer: impl Fn(worktree_host::RemoveRequest) -> Removal + Send + Sync + 'static,
     ) -> ToolInvocationResponse {
-        let bridge = ServiceBridge::from_owned(
+        let host = InvocationHostPort::serving(
             std::sync::Arc::new(RemovalHost(answer)),
             bcode_plugin_sdk::ServiceCancellation::default(),
         );
-        invoke_remove(&bridge, &create_invocation(arguments.clone()), descriptor)
+        block_on(invoke_remove(
+            &host,
+            &create_invocation(arguments.clone()),
+            descriptor,
+        ))
     }
 
     #[test]
@@ -1037,11 +1009,11 @@ pub(crate) mod tests {
 
         let unknown = remove_with_host(&arguments, &descriptor, |_| None);
         assert!(unknown.is_error, "{}", unknown.output);
-        let unavailable = invoke_remove(
-            &ServiceBridge::default(),
+        let unavailable = block_on(invoke_remove(
+            &InvocationHostPort::default(),
             &create_invocation(arguments),
             &descriptor,
-        );
+        ));
         assert!(unavailable.is_error, "{}", unavailable.output);
         assert!(worktree.join("README.md").is_file());
     }

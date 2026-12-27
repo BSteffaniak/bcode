@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::background_jobs::Registered;
-use bcode_plugin_sdk::worktree_host::contract as host_contract;
+use bcode_plugin_sdk::worktree_host::contract::{self as host_contract, client::RemoveEndpoint};
+use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
 use bcode_session_models::{SessionActivityState, SessionId, SessionSummary};
-use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 use bcode_worktree::{WorktreeError, WorktreeRemoval};
 use bcode_worktree_models::application::WorktreeApplicationFailure;
 use bcode_worktree_models::{
@@ -462,27 +462,13 @@ async fn other_owner(
         .map(|owner| owner.pid))
 }
 
-/// Answer a `worktree-host/v1` call of a live tool invocation, which the caller has verified.
-/// The tool's own permission covers the removal.
-pub async fn serve_host(
-    state: &ServerState,
-    request: &ToolInvocationServiceRequest,
-) -> ToolInvocationServiceResolution {
-    let failed = |failure: WorktreeApplicationFailure| ToolInvocationServiceResolution::Failed {
-        code: failure.code,
-        message: failure.message,
-    };
-    let invalid = |message: &str| ToolInvocationServiceResolution::Failed {
-        code: "invalid_request".to_owned(),
-        message: message.to_owned(),
-    };
-    if request.operation != host_contract::OP_REMOVE.as_str() {
-        return invalid("unsupported worktree host operation");
-    }
-    let Ok(host_contract::client::RemoveRequest { request: remove }) =
-        serde_json::from_value(request.payload.clone())
+/// Answer a `worktree-host/v1` call of a running tool. The tool's own permission covers the
+/// removal.
+pub async fn serve_host(state: &ServerState, call: &NestedCall) -> ServiceOutcome {
+    let Some(host_contract::client::RemoveRequest { request: remove }) =
+        call.read::<RemoveEndpoint>()
     else {
-        return invalid("invalid worktree removal request");
+        return ServiceOutcome::failed("invalid_request", "invalid worktree removal request");
     };
     let removed = self::remove(
         state,
@@ -505,16 +491,15 @@ pub async fn serve_host(
                     })
                     .collect()
             };
-            let response = host_contract::RemoveResponse {
+            ServiceOutcome::answer::<RemoveEndpoint>(&host_contract::RemoveResponse {
                 path: remove.path,
                 idle_sessions: named(response.idle_sessions),
                 unreadable_sessions: named(response.unreadable_sessions),
-            };
-            serde_json::to_value(response).map_or_else(
-                |_| invalid("the removal could not be reported"),
-                |payload| ToolInvocationServiceResolution::Responded { payload },
-            )
+            })
         }
-        Err(error) => failed(error.public()),
+        Err(error) => {
+            let failure = error.public();
+            ServiceOutcome::failed(failure.code, failure.message)
+        }
     }
 }

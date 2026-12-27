@@ -52,6 +52,16 @@ fn calls() -> Vec<(Service, NestedCall)> {
             web_admission::OP_AUTHORIZE,
         ),
         (
+            Service::ReadAdmission,
+            read_admission::INTERFACE_ID_STR,
+            read_admission::OP_SELECT,
+        ),
+        (
+            Service::WorktreeRemoval,
+            worktree_host::INTERFACE_ID_STR,
+            worktree_host::OP_REMOVE,
+        ),
+        (
             Service::WorkspaceAccess,
             workspace_access::INTERFACE_ID_STR,
             workspace_access::OP_AUTHORIZE,
@@ -100,6 +110,8 @@ fn each_kind_of_invocation_reaches_only_its_own_services() {
                 Service::Judgement,
                 Service::ModelHost,
                 Service::Admission,
+                Service::ReadAdmission,
+                Service::WorktreeRemoval,
                 Service::BackgroundInteraction,
                 Service::BackgroundJob,
                 Service::ManagedSession,

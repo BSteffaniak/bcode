@@ -22,9 +22,11 @@ use super::background_jobs;
 use super::harness_dispatch;
 use super::native_delegation;
 use super::nested_services::{self, Asked, Caller, Owner, Service, ServiceHost};
+use super::worktree_removal;
 use super::{
     InvocationExchangeBroker as _, InvocationInputRouter as _, ServerExchangeBroker,
-    ServerInputRouter, ServerState, SessionId, TurnCancelState, write_plugin_artifact,
+    ServerInputRouter, ServerState, SessionId, ToolPolicyAuthorizationMetadata, TurnCancelState,
+    write_plugin_artifact,
 };
 
 /// One host call and where its answer goes.
@@ -99,6 +101,8 @@ pub struct ToolInvocation<'a> {
     /// The plugin that owns the tool.
     pub plugin_id: &'a str,
     pub call: &'a bcode_model::ToolCall,
+    /// The facts the tool was authorized by.
+    pub policy_metadata: &'a ToolPolicyAuthorizationMetadata,
     pub inputs: &'a Mutex<mpsc::Receiver<ToolInvocationInput>>,
     pub cancel_state: &'a TurnCancelState,
 }
@@ -243,20 +247,13 @@ async fn answer_service(invocation: ToolInvocation<'_>, asked: Asked) {
                 })
                 .await;
         }
-        // The user may be asked, and is asked to the end like any question of the tool:
-        // the answer to a call nobody waits for ends at the latest with the tool.
-        Some(Service::Admission) => {
+        Some(Service::Admission) => admit_effect(invocation, asked).await,
+        Some(Service::ReadAdmission) => admit_reads(invocation, asked).await,
+        // Nothing is removed while sessions are looked for, and Git finishes what it started.
+        Some(Service::WorktreeRemoval) => {
             asked
-                .complete(|call, _| async move {
-                    Box::pin(super::admit_external_effect(
-                        state,
-                        session_id,
-                        tool,
-                        plugin_id,
-                        &call,
-                        cancel_state,
-                    ))
-                    .await
+                .serve(|call| async move {
+                    Box::pin(worktree_removal::serve_host(state, &call)).await
                 })
                 .await;
         }
@@ -267,6 +264,41 @@ async fn answer_service(invocation: ToolInvocation<'_>, asked: Asked) {
             .await;
         }
     }
+}
+
+/// The user may be asked, and is asked to the end like any question of the tool: the answer to a
+/// call nobody waits for ends at the latest with the tool.
+async fn admit_effect(invocation: ToolInvocation<'_>, asked: Asked) {
+    asked
+        .complete(|call, _| async move {
+            Box::pin(super::admit_external_effect(
+                invocation.state,
+                invocation.session_id,
+                invocation.call,
+                invocation.plugin_id,
+                &call,
+                invocation.cancel_state,
+            ))
+            .await
+        })
+        .await;
+}
+
+/// Never prompts, so it ends when nobody waits for it any more.
+async fn admit_reads(invocation: ToolInvocation<'_>, asked: Asked) {
+    asked
+        .serve(|call| async move {
+            Box::pin(super::admit_plugin_reads(
+                invocation.state,
+                invocation.session_id,
+                invocation.call,
+                invocation.policy_metadata,
+                &call,
+                invocation.cancel_state,
+            ))
+            .await
+        })
+        .await;
 }
 
 /// Judge within the scope the turn authenticated for its tools.

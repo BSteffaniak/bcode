@@ -886,14 +886,9 @@ async fn invoke_tool(
             Err(error) => tool_error(error),
         },
         "filesystem.exists" => tool_exists(arguments, None, &request.tool_call_id),
-        "filesystem.list" => tool_list(arguments, None, context, &request.tool_call_id),
-        "filesystem.find" => tool_find(arguments, None, context, &request.tool_call_id),
-        "filesystem.grep" => tool_grep(
-            arguments,
-            None,
-            context,
-            &request.tool_call_id,
-        ),
+        "filesystem.list" => tool_list(arguments, None, context, &request.tool_call_id).await,
+        "filesystem.find" => tool_find(arguments, None, context, &request.tool_call_id).await,
+        "filesystem.grep" => tool_grep(arguments, None, context, &request.tool_call_id).await,
         "filesystem.stat" => tool_stat(arguments, None, &request.tool_call_id),
         "artifact.metadata" => tool_artifact_metadata(arguments, None, &request.tool_call_id),
         "artifact.read" => tool_artifact_read(arguments, None, &request.tool_call_id),
@@ -1790,29 +1785,28 @@ fn tool_exists(
     }
 }
 
-fn tool_list(
+async fn tool_list(
     arguments: serde_json::Value,
     cwd: Option<&Path>,
     context: &NativeServiceContext,
     tool_call_id: &str,
 ) -> ToolInvocationResponse {
-    let readable = ask_readable(context, tool_call_id);
-    let result = serde_json::from_value::<ListRequest>(arguments)
-        .map(|mut request| {
+    let result = match serde_json::from_value::<ListRequest>(arguments) {
+        Ok(mut request) => {
             request.path = resolve_session_path(cwd, &request.path);
-            request
-        })
-        .and_then(|request| {
             let mut progress = ProgressReporter::new(context.events.clone(), tool_call_id.to_string());
             progress.emit("list: scanning entries");
             list_directory(
                 &request,
-                &readable,
+                &context.host,
                 context.cancellation.clone(),
                 Some(&mut progress),
             )
+                .await
                 .map_err(serde_json::Error::io)
-        });
+        }
+        Err(error) => Err(error),
+    };
     json_tool_response_with_artifact(
         result,
         tool_call_id,
@@ -1822,29 +1816,28 @@ fn tool_list(
     )
 }
 
-fn tool_find(
+async fn tool_find(
     arguments: serde_json::Value,
     cwd: Option<&Path>,
     context: &NativeServiceContext,
     tool_call_id: &str,
 ) -> ToolInvocationResponse {
-    let readable = ask_readable(context, tool_call_id);
-    let result = serde_json::from_value::<FindRequest>(arguments)
-        .map(|mut request| {
+    let result = match serde_json::from_value::<FindRequest>(arguments) {
+        Ok(mut request) => {
             request.path = resolve_session_path(cwd, &request.path);
-            request
-        })
-        .and_then(|request| {
             let mut progress = ProgressReporter::new(context.events.clone(), tool_call_id.to_string());
             progress.emit(format!("find: searching for {}", request.pattern));
             path_find::find_paths(
                 &request,
-                &readable,
+                &context.host,
                 &context.cancellation,
                 Some(&mut progress),
             )
+                .await
                 .map_err(serde_json::Error::io)
-        });
+        }
+        Err(error) => Err(error),
+    };
     json_tool_response_with_artifact(
         result,
         tool_call_id,
@@ -1852,19 +1845,6 @@ fn tool_find(
         "bcode.filesystem.find",
         "Path matches",
     )
-}
-
-/// Asks the host which of the paths that a call found it may read.
-fn ask_readable(
-    context: &NativeServiceContext,
-    tool_call_id: &str,
-) -> impl Fn(&[PathBuf]) -> std::io::Result<Vec<bool>> {
-    let asked = std::cell::Cell::new(0);
-    move |paths| {
-        asked.set(asked.get() + 1);
-        let request_id = format!("filesystem-read-{}", asked.get());
-        bcode_plugin_sdk::read_admission::readable(&context.bridge, tool_call_id, &request_id, paths)
-    }
 }
 
 /// What a result says about names that it leaves out by the permission rules.
@@ -1880,25 +1860,24 @@ fn skipped(denied: usize) -> BTreeMap<&'static str, usize> {
     (denied > 0).then_some(("denied", denied)).into_iter().collect()
 }
 
-fn tool_grep(
+async fn tool_grep(
     arguments: serde_json::Value,
     cwd: Option<&Path>,
     context: &NativeServiceContext,
     tool_call_id: &str,
 ) -> ToolInvocationResponse {
     let (events, cancellation) = (&context.events, &context.cancellation);
-    let readable = ask_readable(context, tool_call_id);
-    let result = serde_json::from_value::<GrepRequest>(arguments)
-        .map(|mut request| {
+    let result = match serde_json::from_value::<GrepRequest>(arguments) {
+        Ok(mut request) => {
             request.path = resolve_session_path(cwd, &request.path);
-            request
-        })
-        .and_then(|request| {
             let mut progress = ProgressReporter::new(events.clone(), tool_call_id.to_string());
             progress.emit(format!("grep: searching for {}", request.pattern));
-            text_search::search_text(&request, &readable, cancellation, Some(&mut progress))
+            text_search::search_text(&request, &context.host, cancellation, Some(&mut progress))
+                .await
                 .map_err(serde_json::Error::io)
-        });
+        }
+        Err(error) => Err(error),
+    };
     if let Ok(response) = &result
         && !cancellation.is_cancelled()
     {
@@ -2046,7 +2025,10 @@ mod judgement_context_producer_tests {
             let candidate: bcode_session_models::JudgementContextCandidate =
                 serde_json::from_value(contribution.payload).unwrap();
             assert!(candidate.is_valid());
-            assert_eq!(candidate.snippet, found.matches.as_ref().unwrap()[index].line);
+            assert_eq!(
+                candidate.snippet,
+                found.matches.as_ref().unwrap()[index].line
+            );
             assert_eq!(
                 candidate.provenance,
                 format!(
@@ -2180,9 +2162,9 @@ fn timeout_message(kind: &str, timeout_ms: u64) -> String {
 }
 
 /// List a directory, leaving out what `readable` does not let the call read.
-fn list_directory(
+async fn list_directory(
     request: &ListRequest,
-    readable: &text_search::Readable,
+    readable: &impl text_search::Readable,
     cancellation: bcode_plugin_sdk::ServiceCancellation,
     mut progress: Option<&mut ProgressReporter>,
 ) -> Result<ListResponse, std::io::Error> {
@@ -2201,7 +2183,7 @@ fn list_directory(
     };
     let directory = std::fs::read_dir(&request.path)?;
     if listing.budget.check() {
-        listing.collect(directory, progress.as_deref_mut())?;
+        listing.collect(directory, progress.as_deref_mut()).await?;
     }
     if let Some(progress) = progress {
         progress.emit(format!(
@@ -2221,11 +2203,11 @@ const LIST_ADMISSION_BATCH: std::ops::RangeInclusive<usize> = 256..=1024;
 ///
 /// A recursive listing goes level by level, so that the host is asked about many entries at once
 /// and a limit leaves out the deepest ones.
-struct Listing<'a> {
+struct Listing<'a, R> {
     recursive: bool,
     max_entries: usize,
     budget: SearchBudget,
-    readable: &'a text_search::Readable<'a>,
+    readable: &'a R,
     /// Entries the host was not asked about yet.
     found: Vec<std::fs::DirEntry>,
     /// Directories to read, with their entries in the result unless those are left out.
@@ -2237,30 +2219,30 @@ struct Listing<'a> {
     linked_directories: usize,
 }
 
-impl Listing<'_> {
-    fn collect(
+impl<R: text_search::Readable> Listing<'_, R> {
+    async fn collect(
         &mut self,
         root: std::fs::ReadDir,
         mut progress: Option<&mut ProgressReporter>,
     ) -> std::io::Result<()> {
-        self.read(root, None, progress.as_deref_mut())?;
+        self.read(root, None, progress.as_deref_mut()).await?;
         while !self.limit_reached && !self.budget.timed_out {
             if self.directories.is_empty() {
-                self.admit()?;
+                self.admit().await?;
             }
             let Some((path, index)) = self.directories.pop_front() else {
                 break;
             };
             match std::fs::read_dir(&path) {
-                Ok(directory) => self.read(directory, index, progress.as_deref_mut())?,
+                Ok(directory) => self.read(directory, index, progress.as_deref_mut()).await?,
                 Err(error) => self.fail(index, &error),
             }
         }
-        self.admit()
+        self.admit().await
     }
 
     /// Find the entries of an open directory.
-    fn read(
+    async fn read(
         &mut self,
         directory: std::fs::ReadDir,
         index: Option<usize>,
@@ -2286,7 +2268,7 @@ impl Listing<'_> {
             let wanted = self.max_entries.saturating_sub(self.entries.len()) + 1;
             let (least, most) = LIST_ADMISSION_BATCH.into_inner();
             if self.found.len() >= wanted.clamp(least, most) {
-                self.admit()?;
+                self.admit().await?;
             }
         }
         Ok(())
@@ -2301,7 +2283,7 @@ impl Listing<'_> {
 
     /// Add the entries found that the call may read, and count the others. Directories are
     /// entered either way: a rule may allow what is in one that it denies.
-    fn admit(&mut self) -> std::io::Result<()> {
+    async fn admit(&mut self) -> std::io::Result<()> {
         let found = std::mem::take(&mut self.found);
         if found.is_empty() || self.limit_reached {
             return Ok(());
@@ -2310,7 +2292,7 @@ impl Listing<'_> {
             .iter()
             .map(std::fs::DirEntry::path)
             .collect::<Vec<_>>();
-        let answers = match (self.readable)(&paths) {
+        let answers = match self.readable.readable(&paths).await {
             Ok(answers) => answers,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
                 self.budget.timed_out = true;
@@ -2908,6 +2890,18 @@ mod tests {
             .lock()
             .expect("update collector")
             .push(payload.to_vec());
+    }
+
+    /// Answers by a function which paths a call may read.
+    pub struct Answers<F>(pub F);
+
+    impl<F: Fn(&[PathBuf]) -> std::io::Result<Vec<bool>> + Sync> text_search::Readable for Answers<F> {
+        fn readable(
+            &self,
+            paths: &[PathBuf],
+        ) -> impl Future<Output = std::io::Result<Vec<bool>>> + Send {
+            std::future::ready((self.0)(paths))
+        }
     }
 
     /// The output of `work`, which waits for nothing: its host answers at once.
@@ -4041,26 +4035,26 @@ mod tests {
     }
 
     fn list(path: &Path, recursive: bool, max_entries: Option<usize>) -> ListResponse {
-        list_readable(path, recursive, max_entries, &|paths| Ok(vec![true; paths.len()]))
+        list_readable(path, recursive, max_entries, |paths| Ok(vec![true; paths.len()]))
     }
 
     fn list_readable(
         path: &Path,
         recursive: bool,
         max_entries: Option<usize>,
-        readable: &text_search::Readable,
+        readable: impl Fn(&[PathBuf]) -> std::io::Result<Vec<bool>> + Sync,
     ) -> ListResponse {
-        list_directory(
+        settled(list_directory(
             &ListRequest {
                 path: path.to_path_buf(),
                 recursive,
                 max_entries,
                 timeout_ms: None,
             },
-            readable,
+            &Answers(readable),
             bcode_plugin_sdk::ServiceCancellation::default(),
             None,
-        )
+        ))
         .expect("list")
     }
 
@@ -4106,7 +4100,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let all = list_readable(&root, true, None, &readable);
+        let all = list_readable(&root, true, None, readable);
         assert_eq!(names(&all), ["a", "secret/public", "src", "src/b"]);
         assert_eq!(all.skipped, BTreeMap::from([("denied", 3)]));
         assert!(all.partial);
@@ -4115,7 +4109,7 @@ mod tests {
         assert!(!message.contains("deep"), "{message}");
 
         // What is left out takes no place of the limit.
-        let flat = list_readable(&root, false, Some(2), &readable);
+        let flat = list_readable(&root, false, Some(2), readable);
         assert_eq!(names(&flat), ["a", "src"]);
         assert_eq!(flat.skipped, BTreeMap::from([("denied", 1)]));
         assert!(!flat.message.expect("message").contains("limit"));
@@ -4132,7 +4126,7 @@ mod tests {
     fn list_and_find_show_nothing_when_the_host_does_not_answer() {
         let root = temp_dir("list-unanswered");
         std::fs::write(root.join("a"), "").expect("file");
-        let unanswered = |_: &[PathBuf]| Err(std::io::Error::other("no answer"));
+        let unanswered = Answers(|_: &[PathBuf]| Err(std::io::Error::other("no answer")));
         let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
         let list = ListRequest {
             path: root.clone(),
@@ -4140,7 +4134,7 @@ mod tests {
             max_entries: None,
             timeout_ms: None,
         };
-        let error = list_directory(&list, &unanswered, cancellation.clone(), None).unwrap_err();
+        let error = settled(list_directory(&list, &unanswered, cancellation.clone(), None)).unwrap_err();
         assert_eq!(error.to_string(), "no answer");
         let find = FindRequest {
             path: root.clone(),
@@ -4149,7 +4143,7 @@ mod tests {
             max_results: None,
             timeout_ms: None,
         };
-        let error = path_find::find_paths(&find, &unanswered, &cancellation, None).unwrap_err();
+        let error = settled(path_find::find_paths(&find, &unanswered, &cancellation, None)).unwrap_err();
         assert_eq!(error.to_string(), "no answer");
         let _ = std::fs::remove_dir_all(root);
     }

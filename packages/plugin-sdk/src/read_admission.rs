@@ -5,30 +5,27 @@
 //! anything it found. The host answers by the rules that judged the call itself, and never
 //! prompts: a path that a rule asks about counts as not readable.
 
-use crate::{ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse};
-use bcode_tool::admission::read_admission;
-use bcode_tool::{
-    READ_ADMISSION_MAX_PATHS, ToolInvocationServiceRequest, ToolInvocationServiceResolution,
-};
+use crate::{InvocationHostPort, NestedCall, NestedServiceError, ServiceOutcome};
+use bcode_tool::admission::read_admission::ReadSelection;
+use bcode_tool::admission::read_admission::client::{SelectEndpoint, SelectRequest};
 use std::io::{Error, ErrorKind};
 use std::path::Path;
 
-/// Bytes of paths asked for at once. Quoted for the bridge, they stay below its limit.
+/// The most paths a host answers for in one request.
+pub const MAX_PATHS: usize = 4_096;
+
+/// Bytes of paths asked for at once. Encoded, they stay below the limit of a nested call.
 const MAX_PATH_BYTES: usize = crate::SERVICE_BRIDGE_MAX_REQUEST_BYTES / 8;
 
-/// Select the absolute `paths` that the tool call `invocation_id` may read, in their order.
-///
-/// `request_id` tells this question apart from others of the same call.
+/// Select the absolute `paths` that the running tool call may read, in their order.
 ///
 /// # Errors
 ///
 /// * The host does not answer, or does not know this question. The tool then has to read none of
 ///   the paths.
 /// * The call was cancelled ([`ErrorKind::Interrupted`]).
-pub fn readable<P: AsRef<Path>>(
-    bridge: &ServiceBridge,
-    invocation_id: &str,
-    request_id: &str,
+pub async fn readable<P: AsRef<Path> + Sync>(
+    host: &InvocationHostPort,
     paths: &[P],
 ) -> Result<Vec<bool>, Error> {
     let mut answers = Vec::with_capacity(paths.len());
@@ -36,7 +33,7 @@ pub fn readable<P: AsRef<Path>>(
     while paths.peek().is_some() {
         let mut asked = Vec::new();
         let mut bytes = 0;
-        while asked.len() < READ_ADMISSION_MAX_PATHS && bytes < MAX_PATH_BYTES {
+        while asked.len() < MAX_PATHS && bytes < MAX_PATH_BYTES {
             let Some(path) = paths.next() else {
                 break;
             };
@@ -44,76 +41,90 @@ pub fn readable<P: AsRef<Path>>(
             bytes += path.len();
             asked.push(path);
         }
-        let request_id = format!("{request_id}-{}", answers.len());
-        answers.extend(ask(bridge, invocation_id, request_id, asked)?);
+        answers.extend(ask(host, asked).await?);
     }
     Ok(answers)
 }
 
-fn ask(
-    bridge: &ServiceBridge,
-    invocation_id: &str,
-    request_id: String,
-    paths: Vec<String>,
-) -> Result<Vec<bool>, Error> {
+async fn ask(host: &InvocationHostPort, paths: Vec<String>) -> Result<Vec<bool>, Error> {
     let unanswered = |reason: &str| {
         Error::other(format!(
             "the host did not say which files the permission rules let this call read: {reason}"
         ))
     };
     let asked = paths.len();
-    let payload = serde_json::to_value(read_admission::client::SelectRequest { paths })
-        .map_err(|error| unanswered(&error.to_string()))?;
-    let request = ServiceBridgeRequest::InvokeService(ToolInvocationServiceRequest {
-        invocation_id: invocation_id.to_owned(),
-        request_id,
-        route_id: None,
-        interface_id: read_admission::INTERFACE_ID_STR.to_owned(),
-        operation: read_admission::OP_SELECT.as_str().to_owned(),
-        payload,
-    });
-    let ServiceBridgeResponse::Service(resolution) = bridge
-        .request(&request)
-        .map_err(|error| unanswered(&error.to_string()))?;
-    match resolution {
-        ToolInvocationServiceResolution::Responded { payload } => {
-            serde_json::from_value::<read_admission::ReadSelection>(payload)
-                .ok()
-                .map(|selection| selection.readable)
-                .filter(|readable| readable.len() == asked)
-                .ok_or_else(|| unanswered("its answer is not valid"))
-        }
-        ToolInvocationServiceResolution::Cancelled => {
+    match host
+        .invoke::<SelectEndpoint>(&SelectRequest { paths })
+        .await
+    {
+        Ok(selection) if selection.readable.len() == asked => Ok(selection.readable),
+        Ok(_) => Err(unanswered("its answer is not valid")),
+        Err(NestedServiceError::Cancelled) => {
             Err(Error::new(ErrorKind::Interrupted, "the call was cancelled"))
         }
-        ToolInvocationServiceResolution::Unsupported => {
+        Err(NestedServiceError::Unsupported) => {
             Err(unanswered("it does not know `read-admission/v1`"))
         }
-        ToolInvocationServiceResolution::Failed { message, .. } => Err(unanswered(&message)),
+        Err(NestedServiceError::Failed { message, .. } | NestedServiceError::Host(message)) => {
+            Err(unanswered(&message))
+        }
     }
+}
+
+/// For a host: the paths `call` asks for, or the answer that refuses it when it is not one that
+/// a host answers: another operation, too many paths, or a path that is not absolute.
+///
+/// # Errors
+///
+/// The refusal.
+pub fn requested(call: &NestedCall) -> Result<Vec<String>, ServiceOutcome> {
+    call.read::<SelectEndpoint>()
+        .map(|SelectRequest { paths }| paths)
+        .filter(|paths| {
+            paths.len() <= MAX_PATHS && paths.iter().all(|path| Path::new(path).is_absolute())
+        })
+        .ok_or_else(|| {
+            ServiceOutcome::failed(
+                "invalid_request",
+                "read admission takes a bounded list of absolute paths",
+            )
+        })
+}
+
+/// For a host: the answer to a request for `asked` paths. One that does not cover each of them
+/// is a failure.
+#[must_use]
+pub fn answer(asked: usize, readable: Option<Vec<bool>>) -> ServiceOutcome {
+    readable
+        .filter(|readable| readable.len() == asked)
+        .map_or_else(
+            || {
+                ServiceOutcome::failed(
+                    "read_admission_unavailable",
+                    "the permission policy did not say which paths may be read",
+                )
+            },
+            |readable| ServiceOutcome::answer::<SelectEndpoint>(&ReadSelection { readable }),
+        )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ServiceBridgeError, ServiceCancellation};
+    use crate::ServiceCancellation;
+    use crate::definition::invocation_services::{HostAnswer, InvocationHost};
     use std::sync::{Arc, Mutex};
 
     /// Lets everything be read but paths that end with `-secret`, and notes the size of requests.
-    #[derive(Debug, Default)]
+    #[derive(Default)]
     struct Host {
         asked: Mutex<Vec<usize>>,
         short_answer: bool,
     }
 
-    impl crate::ProductHostBridge for Host {
-        fn request(
-            &self,
-            request: &ServiceBridgeRequest,
-        ) -> Result<ServiceBridgeResponse, ServiceBridgeError> {
-            let ServiceBridgeRequest::InvokeService(request) = request;
-            assert_eq!(request.invocation_id, "call");
-            let paths = bcode_tool::read_admission_paths(request).expect("a valid request");
+    impl InvocationHost for Host {
+        fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+            let paths = requested(&call).expect("a valid request");
             self.asked.lock().unwrap().push(paths.len());
             let mut readable = paths
                 .iter()
@@ -122,12 +133,13 @@ mod tests {
             if self.short_answer {
                 readable.pop();
             }
-            Ok(ServiceBridgeResponse::Service(
-                ToolInvocationServiceResolution::Responded {
-                    payload: serde_json::json!({ "readable": readable }),
-                },
-            ))
+            let answer = ServiceOutcome::answer::<SelectEndpoint>(&ReadSelection { readable });
+            Box::pin(std::future::ready(answer))
         }
+    }
+
+    fn port(host: Arc<Host>) -> InvocationHostPort {
+        InvocationHostPort::serving(host, ServiceCancellation::default())
     }
 
     fn paths(count: usize) -> Vec<String> {
@@ -142,27 +154,31 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn many_paths_are_asked_in_bounded_requests_and_answered_in_order() {
+    #[tokio::test]
+    async fn many_paths_are_asked_in_bounded_requests_and_answered_in_order() {
         let host = Arc::new(Host::default());
-        let bridge = ServiceBridge::from_owned(host.clone(), ServiceCancellation::default());
-        let paths = paths(READ_ADMISSION_MAX_PATHS + 3);
-        let answers = readable(&bridge, "call", "one", &paths).unwrap();
+        let paths = paths(MAX_PATHS + 3);
+        let answers = readable(&port(host.clone()), &paths).await.unwrap();
         let expected = (0..paths.len()).map(|index| index % 2 == 0);
         assert_eq!(answers, expected.collect::<Vec<_>>());
-        assert_eq!(*host.asked.lock().unwrap(), [READ_ADMISSION_MAX_PATHS, 3]);
+        assert_eq!(*host.asked.lock().unwrap(), [MAX_PATHS, 3]);
     }
 
-    #[test]
-    fn a_missing_or_incomplete_answer_is_an_error() {
+    #[tokio::test]
+    async fn a_missing_or_incomplete_answer_is_an_error() {
         let paths = paths(2);
-        let error = readable(&ServiceBridge::default(), "call", "one", &paths).unwrap_err();
+        let error = readable(&InvocationHostPort::default(), &paths)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("permission rules"), "{error}");
         let host = Host {
             short_answer: true,
             ..Host::default()
         };
-        let bridge = ServiceBridge::from_owned(Arc::new(host), ServiceCancellation::default());
-        assert!(readable(&bridge, "call", "one", &paths).is_err());
+        assert!(readable(&port(Arc::new(host)), &paths).await.is_err());
+        assert!(matches!(
+            answer(2, Some(vec![true])),
+            ServiceOutcome::Failed { code, .. } if code == "read_admission_unavailable"
+        ));
     }
 }

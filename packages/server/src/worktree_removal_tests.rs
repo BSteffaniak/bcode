@@ -6,8 +6,11 @@
 
 use super::*;
 use crate::delegation_queue_tests::{HeldFakeTurns, wait_for};
-use bcode_session_models::delegation::{NativeAdmissionResponse, NativeChildStatus};
-use bcode_session_models::native_delegation_bpdl::native_delegation as native_delegation_contract;
+use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
+use bcode_session_models::delegation::NativeChildStatus;
+use bcode_session_models::native_delegation_bpdl::native_delegation::client::{
+    DelegateEndpoint, DelegateRequest,
+};
 use bcode_worktree_models::{
     WORKTREE_IDLE_SESSIONS_CODE, WorktreeRemoveRequest, WorktreeRemoveResponse,
 };
@@ -140,7 +143,9 @@ impl Fixture {
             "create_worktree": { "name": name },
             "permissions": "always_ask",
         });
-        let resolution = native_delegation::invocation(
+        let request = serde_json::from_value(request).unwrap();
+        let call = NestedCall::new::<DelegateEndpoint>(&DelegateRequest { request }).unwrap();
+        let outcome = native_delegation::invocation(
             &self.state,
             native_delegation::Caller {
                 session_id: self.main,
@@ -148,21 +153,16 @@ impl Fixture {
                 invocation_id: name,
                 cancel_state: &TurnCancelState::default(),
             },
-            bcode_tool::ToolInvocationServiceRequest {
-                request_id: name.to_owned(),
-                invocation_id: name.to_owned(),
-                route_id: Some(native_delegation_contract::INTERFACE_ID_STR.into()),
-                interface_id: native_delegation_contract::INTERFACE_ID_STR.into(),
-                operation: native_delegation_contract::OP_DELEGATE.as_str().into(),
-                payload: serde_json::json!({ "request": request }),
-            },
+            &call,
         )
         .await;
-        let ToolInvocationServiceResolution::Responded { payload } = resolution else {
-            panic!("delegation failed: {resolution:?}");
+        let ServiceOutcome::Responded { response } = outcome else {
+            panic!("delegation failed: {outcome:?}");
         };
-        let admitted: NativeAdmissionResponse = serde_json::from_value(payload).unwrap();
-        (child, admitted.worktree.unwrap().path)
+        let admitted =
+            bcode_plugin_sdk::decode_endpoint_response_payload::<DelegateEndpoint>(&response)
+                .unwrap();
+        (child, admitted.worktree.unwrap().path.into())
     }
 
     async fn status(&self, session: SessionId) -> NativeChildStatus {

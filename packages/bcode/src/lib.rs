@@ -5003,21 +5003,6 @@ impl bcode_agent_runtime::InvocationCancellation for PluginInvocationCancellatio
 #[cfg(feature = "embedded-plugins")]
 type JudgedCall = (Arc<dyn PermissionPolicy>, RuntimePermissionRequest);
 
-/// Answer `request` when it asks which of the paths that the call found it may read, by the
-/// policy that judged the call.
-#[cfg(feature = "embedded-plugins")]
-async fn admit_reads(
-    (policy, call): &JudgedCall,
-    request: &bcode_tool::ToolInvocationServiceRequest,
-) -> Option<bcode_tool::ToolInvocationServiceResolution> {
-    if request.invocation_id != call.call.id || request.route_id.is_some() {
-        return None;
-    }
-    let paths = bcode_tool::read_admission_paths(request)?;
-    let readable = policy.readable_paths(call, &paths).await.ok().flatten();
-    Some(bcode_tool::read_admission_resolution(paths.len(), readable))
-}
-
 /// The nested services and the host services of one plugin invocation within `scope`.
 #[cfg(feature = "embedded-plugins")]
 fn scope_bridge(
@@ -5025,16 +5010,11 @@ fn scope_bridge(
     runtime: tokio::runtime::Handle,
     reads: Option<JudgedCall>,
 ) -> bcode_plugin::PluginInvocationBridge {
-    let host = plugin_invocation_host::ScopeHost::new(scope.clone(), runtime.clone());
+    let host = plugin_invocation_host::ScopeHost::new(scope.clone(), runtime.clone(), reads);
     let scope = scope.clone();
     bcode_plugin::PluginInvocationBridge::new(move |request, _| {
         let ServiceBridgeRequest::InvokeService(request) = request;
         drive_plugin_bridge_callback(&runtime, async {
-            if let Some(reads) = &reads
-                && let Some(resolution) = admit_reads(reads, &request).await
-            {
-                return Ok(ServiceBridgeResponse::Service(resolution));
-            }
             let resolution = scope.invoke_service(request).await;
             Ok(ServiceBridgeResponse::Service(resolution))
         })

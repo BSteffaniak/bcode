@@ -184,8 +184,17 @@ pub struct GrepResponse {
     pub message: Option<String>,
 }
 
-/// Tells which files a call may read, in the order given. The paths are those of the results.
-pub type Readable<'a> = dyn Fn(&[PathBuf]) -> Result<Vec<bool>, Error> + 'a;
+/// Tells which files a call may read.
+pub trait Readable: Sync {
+    /// The answers in the order of `paths`, which are those of the results.
+    fn readable(&self, paths: &[PathBuf]) -> impl Future<Output = Result<Vec<bool>, Error>> + Send;
+}
+
+impl Readable for bcode_plugin_sdk::InvocationHostPort {
+    fn readable(&self, paths: &[PathBuf]) -> impl Future<Output = Result<Vec<bool>, Error>> + Send {
+        bcode_plugin_sdk::read_admission::readable(self, paths)
+    }
+}
 
 /// Search as `request` says.
 ///
@@ -195,9 +204,9 @@ pub type Readable<'a> = dyn Fn(&[PathBuf]) -> Result<Vec<bool>, Error> + 'a;
 /// * The search path is missing, or is neither a file nor a directory.
 /// * `readable` fails. It is not asked about a search path that is a file, because the call
 ///   itself was judged by that path.
-pub fn search_text(
+pub async fn search_text(
     request: &GrepRequest,
-    readable: &Readable,
+    readable: &impl Readable,
     cancellation: &ServiceCancellation,
     mut progress: Option<&mut ProgressReporter>,
 ) -> Result<GrepResponse, Error> {
@@ -220,7 +229,7 @@ pub fn search_text(
             break true;
         }
         let mut batch = files.next_batch(batch_files, &stop.for_batch());
-        if let Err(error) = files.leave_out_denied(&mut batch.files, readable) {
+        if let Err(error) = files.leave_out_denied(&mut batch.files, readable).await {
             if cancellation.is_cancelled() {
                 break true;
             }
@@ -247,7 +256,7 @@ pub fn search_text(
         ));
     }
     let walked = report.walked.take();
-    if let Some(path) = files.leave_out_denied_names(walked, readable) {
+    if let Some(path) = files.leave_out_denied_names(walked, readable).await {
         report.position = Some(Position { path, line: None });
     }
     Ok(report.finish(request, interrupted, &files, &stop))

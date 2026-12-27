@@ -66,6 +66,16 @@ impl Drop for Root {
     }
 }
 
+/// Search with a host that answers at once.
+fn search_text(
+    request: &GrepRequest,
+    readable: impl Fn(&[PathBuf]) -> Result<Vec<bool>, Error> + Sync,
+    cancellation: &ServiceCancellation,
+) -> Result<GrepResponse, Error> {
+    let readable = crate::tests::Answers(readable);
+    crate::tests::settled(super::search_text(request, &readable, cancellation, None))
+}
+
 /// Every file may be read.
 // The signature is that of `Readable`.
 #[allow(clippy::unnecessary_wraps)]
@@ -74,8 +84,7 @@ fn all(paths: &[PathBuf]) -> Result<Vec<bool>, Error> {
 }
 
 fn run(request: &GrepRequest) -> Result<GrepResponse, String> {
-    search_text(request, &all, &ServiceCancellation::default(), None)
-        .map_err(|error| error.to_string())
+    search_text(request, all, &ServiceCancellation::default()).map_err(|error| error.to_string())
 }
 
 /// The results as `path:line`, `path`, or `path=count`.
@@ -701,7 +710,7 @@ fn a_search_without_any_time_does_not_offer_to_go_on() {
             }
             let mut request = root.request(arguments);
             request.timeout_ms = timeout;
-            let response = search_text(&request, &all, cancellation, None).unwrap();
+            let response = search_text(&request, all, cancellation).unwrap();
             assert!(response.timed_out && response.partial);
             let said = response.message.unwrap();
             assert!(said.contains(message), "{said}");
@@ -727,7 +736,7 @@ fn a_search_that_runs_out_of_time_keeps_its_results_and_goes_on_behind_them() {
         }
         all(paths)
     };
-    let response = search_text(&request, &slow, &ServiceCancellation::default(), None).unwrap();
+    let response = search_text(&request, slow, &ServiceCancellation::default()).unwrap();
     assert!(response.timed_out && response.partial);
     let mut files = response.files.unwrap();
     assert_eq!(files.len(), FIRST_BATCH_FILES);
@@ -805,7 +814,7 @@ fn cancellation_ends_a_running_search() {
                 all(paths)
             }
         };
-        let response = search_text(&request, &cancelling, &cancellation, None).unwrap();
+        let response = search_text(&request, cancelling, &cancellation).unwrap();
         assert!(response.partial && response.matches.unwrap().is_empty());
         assert!(response.message.unwrap().contains("grep was cancelled"));
     }
@@ -831,7 +840,7 @@ fn files_that_may_not_be_read_are_counted_and_never_named() {
     let cancellation = ServiceCancellation::default();
     let search = |arguments: &Value| {
         let request = root.request(arguments.clone());
-        root.value(&search_text(&request, &readable, &cancellation, None).unwrap())
+        root.value(&search_text(&request, readable, &cancellation).unwrap())
     };
     for mode in ["matches", "files", "count"] {
         for path in ["", "secret"] {
@@ -872,10 +881,10 @@ fn without_an_answer_about_the_rules_a_directory_is_not_searched() {
     let cancellation = ServiceCancellation::default();
     let silent = |_: &[PathBuf]| Err(Error::other("no answer"));
     let request = root.request(json!({"pattern": "needle"}));
-    let error = search_text(&request, &silent, &cancellation, None).unwrap_err();
+    let error = search_text(&request, silent, &cancellation).unwrap_err();
     assert!(error.to_string().contains("no answer"));
     // The call itself was judged by a file that it names.
     let request = root.request(json!({"pattern": "needle", "path": "crlf.txt"}));
-    let response = search_text(&request, &silent, &cancellation, None).unwrap();
+    let response = search_text(&request, silent, &cancellation).unwrap();
     assert_eq!(response.matches.unwrap().len(), 1);
 }

@@ -1,6 +1,5 @@
 /// Worktree operations that need the host's knowledge of sessions. A tool calls
-/// them during its invocation; the host serves them over the tool-invocation
-/// bridge, where they cross as JSON.
+/// them during its invocation, and the host serves them to nothing else.
 plugin bcode.worktree_host version 1;
 
 capability WORKTREE_HOST = bcode.worktree.host;

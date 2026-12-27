@@ -20,11 +20,12 @@ use bcode_plugin_sdk::managed_session;
 use bcode_plugin_sdk::milestones;
 use bcode_plugin_sdk::session_derivation::contract as derivation;
 use bcode_plugin_sdk::workspace_access::contract as workspace_access;
+use bcode_plugin_sdk::worktree_host::contract as worktree_host;
 use bcode_plugin_sdk::{InvocationHost, NestedCall, ServiceCancellation, ServiceOutcome};
 use bcode_provider_auth_models::{grants_contract as grants, host_contract};
 use bcode_session_models::SessionId;
 use bcode_session_models::native_delegation_bpdl::native_delegation;
-use bcode_tool::admission::{process_admission, web_admission};
+use bcode_tool::admission::{process_admission, read_admission, web_admission};
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
@@ -71,6 +72,10 @@ pub enum Service {
     ProviderAuth,
     /// `process-admission/v1` and `web-admission/v1`, for effects of the tool's own call.
     Admission,
+    /// `read-admission/v1`, for paths the tool's own call found.
+    ReadAdmission,
+    /// `worktree-host/v1`, for removing a worktree that no session uses.
+    WorktreeRemoval,
     /// `workspace-access/v1`, for the workspace of a client's context.
     WorkspaceAccess,
     /// `background-interaction-host/v1`, for questions the session keeps open.
@@ -102,6 +107,8 @@ impl Service {
             process_admission::INTERFACE_ID_STR | web_admission::INTERFACE_ID_STR => {
                 Some(Self::Admission)
             }
+            read_admission::INTERFACE_ID_STR => Some(Self::ReadAdmission),
+            worktree_host::INTERFACE_ID_STR => Some(Self::WorktreeRemoval),
             workspace_access::INTERFACE_ID_STR => Some(Self::WorkspaceAccess),
             milestones::contract::INTERFACE_ID_STR => Some(Self::Milestones),
             managed_session::INTERFACE_ID_STR => Some(Self::ManagedSession),
@@ -121,6 +128,8 @@ impl Caller {
                 Service::Judgement,
                 Service::ModelHost,
                 Service::Admission,
+                Service::ReadAdmission,
+                Service::WorktreeRemoval,
                 Service::BackgroundInteraction,
                 Service::BackgroundJob,
                 Service::ManagedSession,
