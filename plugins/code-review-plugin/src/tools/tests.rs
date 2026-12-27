@@ -603,8 +603,9 @@ fn file_reads_declare_the_file_so_read_rules_apply() {
     }
 }
 
-/// The pull request threads the review app read, as the snapshot it keeps holds them: one
-/// outdated thread written on a file the review no longer changes, with replies.
+/// The pull request threads the review app read, as the snapshot it keeps holds them: an
+/// outdated thread written on a file the review no longer changes, a resolved one, and a
+/// resolved one shown in another file, each with `replies` replies.
 fn pull_snapshot(replies: usize) -> bcode_code_review_models::ReviewConversationSnapshot {
     use bcode_code_review_models::{
         DiffSide, Participant, ParticipantKind, PullThreadRecord, RemoteAnchor, RemoteComment,

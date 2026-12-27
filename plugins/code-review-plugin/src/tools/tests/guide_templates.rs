@@ -11,7 +11,7 @@ use bcode_code_review_models::{
 };
 use serde_json::{Value, json};
 
-/// Bind `session` to a transient review of `kinds`.
+/// Bind `SESSION` to a transient review of `kinds`.
 fn bind_kinds(harness: &Harness, kinds: Vec<ReviewSourceKind>) {
     let workspace =
         bcode_code_review::scope::transient_workspace(harness.fixture.root(), None, kinds);
