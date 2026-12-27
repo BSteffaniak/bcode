@@ -3022,7 +3022,7 @@ impl StreamingServiceInvocation {
     /// become an explicit error explaining that side effects are unknown; no retry is implied.
     /// This does not publish results or change the owning turn's terminal state.
     pub async fn settle_cancelled_tool(&mut self) -> bcode_tool::ToolInvocationResponse {
-        match self.cancel_and_settle(Duration::from_secs(2)).await {
+        match self.cancel_and_settle(CANCELLATION_BUDGET).await {
             PluginInvocationSettlement::Settled(response) => {
                 match bcode_plugin_sdk::decode_endpoint_response::<
                     bcode_tool::contract::client::InvokeToolEndpoint,
@@ -5915,6 +5915,9 @@ struct EventDeliveryPolicy {
     timeout: Duration,
 }
 
+/// How long the host waits for a cancelled call to settle. A cancellation that waits longer for
+/// its turn or for the plugin's answer is logged, but goes on waiting.
+const CANCELLATION_BUDGET: Duration = Duration::from_secs(2);
 const DEFAULT_EVENT_BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn manifest_event_delivery_policy(

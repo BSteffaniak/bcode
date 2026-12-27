@@ -456,18 +456,21 @@ impl SharedNative {
         let workers = Arc::clone(&self.workers);
         let control = Arc::clone(&self.control_workers);
         async move {
-            let outcome =
+            let (outcome, failed_cancellation) =
                 observe_outcome(&execution, &workers, &control, id, cancellation.as_ref()).await?;
-            if acknowledge {
-                execution
-                    .acknowledge(id)
-                    .await
-                    .map_err(|failure| SettleFailure {
-                        stage: "shared_native_ack",
-                        details: failure.to_string(),
-                        record: false,
-                    })?;
+            let acknowledged = if acknowledge {
+                execution.acknowledge(id).await
+            } else {
+                Ok(())
+            };
+            if let Some(failure) = failed_cancellation {
+                return Err(failure);
             }
+            acknowledged.map_err(|failure| SettleFailure {
+                stage: "shared_native_ack",
+                details: failure.to_string(),
+                record: false,
+            })?;
             Ok(outcome)
         }
     }
@@ -492,6 +495,19 @@ impl SharedNative {
             ledger.failed(stage, details);
         }
         error(plugin_id, stage)
+    }
+
+    /// How many of the next attempts to start the worker that forwards cancellations fail.
+    #[cfg(test)]
+    pub fn failing_control_starts(&self) -> &std::sync::atomic::AtomicUsize {
+        &self.control_workers.failing_starts
+    }
+
+    /// Hold the turn that cancellations wait for.
+    #[cfg(test)]
+    pub fn hold_control(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let turn = self.host.drive(self.control_workers.admit());
+        turn.expect("the workers are open")
     }
 
     pub fn failures(&self) -> Vec<String> {
@@ -1242,6 +1258,43 @@ impl SettleFailure {
             record: true,
         }
     }
+
+    /// A job without a result. Only one that ran tells something about the plugin.
+    fn worker(stage: &'static str, failure: blocking::WorkFailure) -> Self {
+        let (details, record) = match failure {
+            blocking::WorkFailure::Refused(details) => (details, false),
+            blocking::WorkFailure::Failed(details) => (details, true),
+        };
+        Self {
+            stage,
+            details,
+            record,
+        }
+    }
+}
+
+/// Observe an admitted operation to its final outcome, forwarding a cancellation.
+/// Returns the plugin's failure to cancel with the outcome.
+async fn observe_outcome(
+    execution: &Arc<bmux_plugin::LoadedExecution>,
+    workers: &blocking::NativeWorkers,
+    control: &blocking::NativeWorkers,
+    id: u64,
+    cancellation: Option<&bcode_plugin_sdk::ServiceCancellation>,
+) -> Result<(NativeOutcome, Option<SettleFailure>), SettleFailure> {
+    let observed = poll_to_outcome(execution, workers, id);
+    let Some(cancellation) = cancellation else {
+        return Ok((observed.await?, None));
+    };
+    let execution = Arc::clone(execution);
+    observe_cancellable(
+        observed,
+        cancellation.cancelled(),
+        control,
+        crate::CANCELLATION_BUDGET,
+        move || execution.cancel(id).map_err(|failure| failure.to_string()),
+    )
+    .await
 }
 
 /// Poll an admitted operation to its final outcome.
@@ -1250,52 +1303,29 @@ impl SettleFailure {
 /// operation itself, a host-wake guest, cancellation, or the ABI's legacy
 /// repoll), so the host suspends on that wake, never a timer. The permit
 /// survives a wake that lands before suspension.
-async fn observe_outcome(
+///
+/// A poll waits for its worker without a limit: there are as many as an execution
+/// admits operations, and giving up would abandon an operation the plugin still runs.
+async fn poll_to_outcome(
     execution: &Arc<bmux_plugin::LoadedExecution>,
     workers: &blocking::NativeWorkers,
-    control: &blocking::NativeWorkers,
     id: u64,
-    cancellation: Option<&bcode_plugin_sdk::ServiceCancellation>,
 ) -> Result<NativeOutcome, SettleFailure> {
     let wake = Arc::new(OperationWake::default());
     let waker = std::task::Waker::from(Arc::clone(&wake));
-    let mut cancellation = cancellation;
     loop {
         let polled_execution = Arc::clone(execution);
         let job_waker = waker.clone();
-        let job = workers.submit(move || {
-            let mut context = std::task::Context::from_waker(&job_waker);
-            polled_execution.poll(id, &mut context).map_err(Box::new)
-        });
-        tokio::pin!(job);
-        let polled = loop {
-            let Some(pending) = cancellation else {
-                break job.as_mut().await;
-            };
-            tokio::select! {
-                outcome = &mut job => break outcome,
-                () = pending.cancelled() => {
-                    forward_cancellation(execution, control, id).await?;
-                    cancellation = None;
-                }
-            }
-        }
-        .map_err(|details| SettleFailure::recorded("native_poll_worker", details))?;
+        let polled = workers
+            .submit(move || {
+                let mut context = std::task::Context::from_waker(&job_waker);
+                polled_execution.poll(id, &mut context).map_err(Box::new)
+            })
+            .await
+            .map_err(|failure| SettleFailure::worker("native_poll_worker", failure))?;
         match polled {
             Ok(std::task::Poll::Ready(outcome)) => return Ok(outcome),
-            Ok(std::task::Poll::Pending) => loop {
-                let Some(pending) = cancellation else {
-                    wake.0.notified().await;
-                    break;
-                };
-                tokio::select! {
-                    () = wake.0.notified() => break,
-                    () = pending.cancelled() => {
-                        forward_cancellation(execution, control, id).await?;
-                        cancellation = None;
-                    }
-                }
-            },
+            Ok(std::task::Poll::Pending) => wake.0.notified().await,
             Err(failure) => {
                 return Err(SettleFailure::recorded(
                     "shared_native_poll",
@@ -1306,19 +1336,64 @@ async fn observe_outcome(
     }
 }
 
-/// Forward caller cancellation once. Cancellation has independent bounded
-/// control capacity, even when every author worker awaits a host reply.
-async fn forward_cancellation(
-    execution: &Arc<bmux_plugin::LoadedExecution>,
+/// Await `work`, and log once if it takes longer than `limit`.
+async fn warn_if_late<T>(
+    limit: std::time::Duration,
+    waits_for: &'static str,
+    work: impl Future<Output = T>,
+) -> T {
+    tokio::pin!(work);
+    if let Ok(done) = tokio::time::timeout(limit, &mut work).await {
+        return done;
+    }
+    tracing::warn!(target: "bcode_plugin::settlement", waits_for, "a cancellation is late");
+    work.await
+}
+
+/// Observe an operation and, once `requested`, forward its cancellation with `cancel`.
+///
+/// Cancellation has independent bounded control capacity, even when every author
+/// worker awaits a host reply. It waits for its turn and for the plugin's answer
+/// without a limit; after `late` a warning is logged. The operation is polled all the
+/// while, since whoever holds the slot may depend on it, and its end ends the wait for
+/// a turn.
+///
+/// Nothing that happens to the cancellation abandons the operation, which the plugin
+/// still runs. Only the outcome shows that a failed cancellation is over, so the
+/// failure comes with it.
+async fn observe_cancellable<T>(
+    observed: impl Future<Output = Result<T, SettleFailure>>,
+    requested: impl Future<Output = ()>,
     control: &blocking::NativeWorkers,
-    id: u64,
-) -> Result<(), SettleFailure> {
-    let execution = Arc::clone(execution);
-    control
-        .submit(move || execution.cancel(id).map_err(Box::new))
-        .await
-        .map_err(|details| SettleFailure::recorded("native_cancel_worker", details))?
-        .map_err(|failure| SettleFailure::recorded("native_cancel_failed", failure.to_string()))
+    late: std::time::Duration,
+    cancel: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<(T, Option<SettleFailure>), SettleFailure> {
+    tokio::pin!(observed);
+    let admission = async {
+        requested.await;
+        warn_if_late(late, "its turn", control.admit()).await
+    };
+    let admitted = tokio::select! {
+        biased;
+        outcome = &mut observed => return Ok((outcome?, None)),
+        admitted = admission => admitted,
+    };
+    let answered = async {
+        let answer = match admitted {
+            Ok(slot) => warn_if_late(late, "the plugin's answer", control.run(slot, cancel)).await,
+            Err(refusal) => Err(refusal),
+        };
+        let failure = match answer {
+            Ok(Ok(())) => return Ok(None),
+            Ok(Err(details)) => SettleFailure::recorded("native_cancel_failed", details),
+            Err(failure) => SettleFailure::worker("native_cancel_worker", failure),
+        };
+        tracing::warn!(target: "bcode_plugin::settlement", stage = failure.stage, details = %failure.details, "a cancellation failed; the call is observed to its own end");
+        // The host's own refusal says nothing about the call, whose outcome stands.
+        Ok(failure.record.then_some(failure))
+    };
+    // A failure to poll the operation leaves nothing to wait for.
+    tokio::try_join!(observed, answered)
 }
 
 /// The generic service context of one product invocation, as the shared runtime serves it.
@@ -1419,6 +1494,118 @@ fn error(plugin_id: &str, hook: &'static str) -> PluginLoadError {
         plugin_id: plugin_id.to_string(),
         hook,
         code: -1,
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::blocking::NativeWorkers;
+    use super::*;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    /// Every wait is late at once, so that a limit on it would show.
+    const LATE: Duration = Duration::ZERO;
+
+    fn control() -> NativeWorkers {
+        NativeWorkers::new(std::num::NonZeroUsize::MIN)
+    }
+
+    /// Settles an operation whose cancellation is requested at once. Fails instead of
+    /// hanging if one waits for the other.
+    async fn settle<T>(
+        control: &NativeWorkers,
+        operation: impl Future<Output = T>,
+        cancel: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) -> (T, Option<(&'static str, bool)>) {
+        let settled = observe_cancellable(
+            async { Ok(operation.await) },
+            std::future::ready(()),
+            control,
+            LATE,
+            cancel,
+        );
+        let settled = tokio::time::timeout(Duration::from_secs(60), settled).await;
+        let Ok((outcome, failure)) = settled.expect("the operation settles") else {
+            panic!("the operation was abandoned");
+        };
+        (
+            outcome,
+            failure.map(|failure| (failure.stage, failure.record)),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_operation_progresses_while_its_cancellation_waits_for_its_turn() {
+        let control = control();
+        let slot = control.admit().await.expect("free slot");
+        let (cancelled, observed_cancellation) = oneshot::channel();
+        // The slot becomes free only through the operation, long after the wait is late.
+        let operation = async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(slot);
+            observed_cancellation.await.expect("cancelled");
+            "cancelled"
+        };
+        let settled = settle(&control, operation, move || {
+            cancelled.send(()).map_err(|()| "gone".to_owned())
+        });
+        assert_eq!(settled.await, ("cancelled", None));
+    }
+
+    #[tokio::test]
+    async fn an_operation_may_end_before_its_cancellation_has_its_turn() {
+        for closed in [false, true] {
+            let control = control();
+            let slot = control.admit().await.expect("free slot");
+            if closed {
+                control.shutdown().await.expect("closed");
+            }
+            let operation = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                "finished"
+            };
+            let settled = settle(&control, operation, || panic!("no slot was free"));
+            assert_eq!(settled.await, ("finished", None));
+            drop(slot);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_does_not_abandon_the_operation() {
+        let control = control();
+        // The answer comes only once the operation has ended.
+        let (answer, answered) = std::sync::mpsc::channel();
+        let operation = async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            answer.send(()).expect("the plugin still answers");
+            "finished"
+        };
+        let settled = settle(&control, operation, move || {
+            answered.recv().map_err(|failure| failure.to_string())
+        });
+        assert_eq!(settled.await, ("finished", None));
+    }
+
+    #[tokio::test]
+    async fn a_failed_cancellation_is_reported_with_the_outcome() {
+        for (panics, stage) in [
+            (false, "native_cancel_failed"),
+            (true, "native_cancel_worker"),
+        ] {
+            let control = control();
+            let operation = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                "finished"
+            };
+            let settled = settle(&control, operation, move || {
+                assert!(!panics, "the plugin's entry panics");
+                Err("refused by the plugin".to_owned())
+            });
+            assert_eq!(settled.await, ("finished", Some((stage, true))));
+        }
+        let refused = blocking::WorkFailure::Refused("closed".to_owned());
+        assert!(!SettleFailure::worker("native_poll_worker", refused).record);
     }
 }
 

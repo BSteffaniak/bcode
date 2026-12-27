@@ -8,11 +8,24 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, mpsc},
     thread::JoinHandle,
+    time::Duration,
 };
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 type ShutdownOutcome = Option<Result<(), String>>;
+
+/// How long a job without a worker waits before the host tries again to start one.
+const WORKER_RETRY: Duration = Duration::from_millis(100);
+
+/// Why the host has no result of a job.
+#[derive(Debug)]
+pub(super) enum WorkFailure {
+    /// The host did not run the job, which says nothing about the plugin.
+    Refused(String),
+    /// The job ran and gave no result.
+    Failed(String),
+}
 
 struct State {
     sender: Option<mpsc::SyncSender<Job>>,
@@ -26,6 +39,9 @@ pub(super) struct NativeWorkers {
     capacity: usize,
     receiver: Arc<Mutex<mpsc::Receiver<Job>>>,
     state: Mutex<State>,
+    /// How many of the next attempts to start a worker fail.
+    #[cfg(test)]
+    pub failing_starts: std::sync::atomic::AtomicUsize,
 }
 
 impl NativeWorkers {
@@ -42,25 +58,39 @@ impl NativeWorkers {
                 shutdown: None,
                 reaper: None,
             }),
+            #[cfg(test)]
+            failing_starts: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     /// At most `capacity` jobs, queued plus executing, retain captures at once.
     /// Workers grow with actual overlapping demand and are reused between polls.
+    /// A job waits for its slot in order of arrival.
     pub async fn submit<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
-    ) -> Result<T, String> {
-        let permit = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|failure| match failure {
-                tokio::sync::TryAcquireError::Closed => "native workers closed".to_string(),
-                tokio::sync::TryAcquireError::NoPermits => {
-                    "native worker capacity saturated before job admission".to_string()
-                }
-            })?;
+    ) -> Result<T, WorkFailure> {
+        let slot = self.admit().await?;
+        self.run(slot, work).await
+    }
+
+    /// Wait for a slot in order of arrival. Dropping the wait gives up its place.
+    pub async fn admit(&self) -> Result<OwnedSemaphorePermit, WorkFailure> {
+        Arc::clone(&self.slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| WorkFailure::Refused("native workers closed".to_string()))
+    }
+
+    /// Run a job in a slot of these workers.
+    ///
+    /// If the host cannot start a worker for it, the job stays queued for the first
+    /// worker that is free, and the host keeps trying to start one.
+    pub async fn run<T: Send + 'static>(
+        &self,
+        permit: OwnedSemaphorePermit,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, WorkFailure> {
         let (result, observation) = oneshot::channel();
         let job: Job = Box::new(move || {
             let outcome = catch_unwind(AssertUnwindSafe(work)).map_err(|_| {
@@ -73,41 +103,78 @@ impl NativeWorkers {
             // execution itself retains canonical operation outcomes for ack.
             let _ = result.send(outcome);
         });
-        self.enqueue(job)?;
-        observation.await.map_err(|_| {
-            "native worker result unavailable; execution outcome unknown".to_string()
-        })?
+        let mut started = self.enqueue(job).map_err(WorkFailure::Refused)?;
+        if let Err(reason) = &started {
+            tracing::warn!(target: "bcode_plugin::settlement", %reason, "a native job waits, as no worker could be started for it");
+        }
+        tokio::pin!(observation);
+        let result = loop {
+            if started.is_ok() {
+                break observation.await;
+            }
+            tokio::select! {
+                result = &mut observation => break result,
+                () = tokio::time::sleep(WORKER_RETRY) => started = self.start_worker(&mut self.state()),
+            }
+        };
+        result
+            .unwrap_or_else(|_| {
+                Err("native worker result unavailable; execution outcome unknown".to_string())
+            })
+            .map_err(WorkFailure::Failed)
     }
 
-    fn enqueue(&self, job: Job) -> Result<(), String> {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Queue a job. The inner result tells whether there are workers for all jobs.
+    fn enqueue(&self, job: Job) -> Result<std::io::Result<()>, String> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| "native worker state poisoned".to_string())?;
-        if state.sender.is_none() {
-            return Err("native workers closed".to_string());
-        }
-        let outstanding = self.capacity.saturating_sub(self.slots.available_permits());
-        if state.workers.len() < outstanding {
-            let receiver = self.receiver.clone();
-            let worker = std::thread::Builder::new()
-                .name("bcode-native-poll".to_string())
-                .spawn(move || worker_loop(&receiver))
-                .map_err(|_| "native worker creation failed".to_string())?;
-            state.workers.push(worker);
-        }
         let sender = state
             .sender
             .as_ref()
             .ok_or_else(|| "native workers closed".to_string())?;
-        let admission = sender.try_send(job);
-        drop(state);
-        admission.map_err(|failure| match failure {
+        sender.try_send(job).map_err(|failure| match failure {
             mpsc::TrySendError::Full(_) => {
                 "native worker queue saturated before job execution".to_string()
             }
             mpsc::TrySendError::Disconnected(_) => "native worker queue disconnected".to_string(),
-        })
+        })?;
+        let started = self.start_worker(&mut state);
+        drop(state);
+        Ok(started)
+    }
+
+    /// Start a worker if there are fewer than jobs. After shutdown there is nothing to start.
+    fn start_worker(&self, state: &mut State) -> std::io::Result<()> {
+        let outstanding = self.capacity.saturating_sub(self.slots.available_permits());
+        if state.sender.is_none() || state.workers.len() >= outstanding {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if self
+            .failing_starts
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |left| left.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        let receiver = self.receiver.clone();
+        let worker = std::thread::Builder::new()
+            .name("bcode-native-poll".to_string())
+            .spawn(move || worker_loop(&receiver))?;
+        state.workers.push(worker);
+        Ok(())
     }
 
     /// Close admission, then await worker joins on a separate retained reaper.
@@ -124,6 +191,7 @@ impl NativeWorkers {
                 drop(sender);
                 let (finished, observation) = watch::channel(None);
                 let workers = std::mem::take(&mut state.workers);
+                let receiver = self.receiver.clone();
                 // The reaper owns every worker handle until all joins settle.
                 // It never runs plugin work and never occupies the serving runtime.
                 state.reaper = Some(std::thread::spawn(move || {
@@ -135,6 +203,8 @@ impl NativeWorkers {
                                     .to_string());
                         }
                     }
+                    // Without any worker a job may be left. Dropping it ends the wait of its observer.
+                    drain(&receiver);
                     finished.send_replace(Some(outcome));
                 }));
                 state.shutdown = Some(observation);
@@ -156,6 +226,14 @@ impl NativeWorkers {
                 .map_err(|_| "native worker shutdown outcome unavailable".to_string())?;
         }
     }
+}
+
+/// Drop the jobs that no worker took.
+fn drain(receiver: &Mutex<mpsc::Receiver<Job>>) {
+    let receiver = receiver
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while receiver.try_recv().is_ok() {}
 }
 
 fn worker_loop(receiver: &Mutex<mpsc::Receiver<Job>>) {
@@ -203,7 +281,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn worker_is_reused_and_admission_is_bounded_without_blocking_future_poll() {
+    async fn worker_is_reused_and_jobs_wait_for_a_slot_without_blocking_future_poll() {
         let workers = NativeWorkers::new(NonZeroUsize::new(1).expect("capacity"));
         let first = workers
             .submit(|| std::thread::current().id())
@@ -229,31 +307,79 @@ mod tests {
         entry.await.expect("worker running");
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
-        let second = workers.submit(move || {
-            observed.fetch_add(1, Ordering::SeqCst);
-        });
+        let second = workers.submit(move || observed.fetch_add(1, Ordering::SeqCst));
+        tokio::pin!(second);
         assert!(
-            second
+            std::future::poll_fn(|context| std::task::Poll::Ready(second.as_mut().poll(context)))
                 .await
-                .expect_err("explicit saturation")
-                .contains("saturated")
+                .is_pending()
         );
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,
-            "rejected job performed no effects"
+            "a waiting job performed no effects"
         );
         release.send(()).expect("release");
         first.await.expect("first settled");
-        let observed = calls.clone();
-        workers
-            .submit(move || {
-                observed.fetch_add(1, Ordering::SeqCst);
-            })
-            .await
-            .expect("explicit new admission after capacity returns");
+        assert_eq!(second.await.expect("second settled"), 0);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         workers.shutdown().await.expect("shutdown");
+        assert!(matches!(
+            workers.submit(|| ()).await,
+            Err(WorkFailure::Refused(_))
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slots_are_given_in_order_of_arrival() {
+        let workers = NativeWorkers::new(NonZeroUsize::MIN);
+        let held = workers.admit().await.expect("free slot");
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut waiting: Vec<_> = (0..3).map(|_| Box::pin(workers.admit())).collect();
+        for wait in &mut waiting {
+            assert!(wait.as_mut().poll(&mut context).is_pending());
+        }
+        // One that gives up leaves its place to the next.
+        drop(waiting.remove(1));
+        let [first, last] = &mut waiting[..] else {
+            unreachable!()
+        };
+        drop(held);
+        assert!(last.as_mut().poll(&mut context).is_pending());
+        let std::task::Poll::Ready(Ok(slot)) = first.as_mut().poll(&mut context) else {
+            panic!("the first arrival has the slot");
+        };
+        assert!(last.as_mut().poll(&mut context).is_pending());
+        drop(slot);
+        assert!(last.as_mut().poll(&mut context).is_ready());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_job_waits_while_no_worker_can_be_started() {
+        let workers = NativeWorkers::new(NonZeroUsize::new(2).expect("capacity"));
+        workers.failing_starts.store(2, Ordering::SeqCst);
+        let first = workers.submit(|| std::thread::current().id());
+        let first = first.await.expect("a later attempt starts a worker");
+        assert_eq!(workers.failing_starts.load(Ordering::SeqCst), 0);
+
+        // The worker that exists serves a job that gets none of its own.
+        let held = workers.admit().await.expect("free slot");
+        workers.failing_starts.store(usize::MAX, Ordering::SeqCst);
+        let second = workers.submit(|| std::thread::current().id()).await;
+        assert_eq!(second.expect("the first worker is free"), first);
+        drop(held);
+        workers.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_ends_the_wait_of_a_job_without_a_worker() {
+        let workers = NativeWorkers::new(NonZeroUsize::MIN);
+        workers.failing_starts.store(usize::MAX, Ordering::SeqCst);
+        let mut job = Box::pin(workers.submit(|| panic!("there is no worker")));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(job.as_mut().poll(&mut context).is_pending());
+        workers.shutdown().await.expect("shutdown");
+        assert!(matches!(job.await, Err(WorkFailure::Failed(_))));
     }
 
     /// Records the free capacity at the moment a result wakes its observer.

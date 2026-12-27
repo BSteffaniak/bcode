@@ -243,7 +243,7 @@ fn assert_cancellation_before_dispatch_reaches_no_host(plugin: &LoadedPlugin) {
     assert_eq!(asked.load(Ordering::SeqCst), 0);
 }
 
-fn assert_cancellation_after_dispatch_ends_the_call(plugin: &LoadedPlugin) {
+fn assert_cancellation_after_dispatch_ends_the_call(plugin: &LoadedPlugin, within: Duration) {
     struct Dropped(Arc<AtomicBool>);
     impl Drop for Dropped {
         fn drop(&mut self) {
@@ -280,11 +280,83 @@ fn assert_cancellation_after_dispatch_ends_the_call(plugin: &LoadedPlugin) {
         read.join().expect("the call returns")
     });
     assert_eq!(delivered, [false]);
-    assert!(begun.elapsed() < PROMPT);
+    assert!(begun.elapsed() < within);
     assert!(
         dropped.load(Ordering::SeqCst),
         "the host's work ends with the call"
     );
+}
+
+/// Calls of one plugin that end at one cancellation leave the plugin usable.
+fn assert_calls_cancelled_together_leave_the_plugin_usable(plugin: &LoadedPlugin) {
+    const CALLS: usize = 16;
+    let (started, waiting) = std::sync::mpsc::channel();
+    let resolver: SensitiveCredentialResolver = Arc::new(move |_, _| {
+        let started = started.clone();
+        Box::pin(async move {
+            started.send(()).expect("the test waits");
+            std::future::pending().await
+        })
+    });
+    let cancellation = ServiceCancellation::default();
+    let request = client::ReadCredentialsRequest { count: 1 };
+    std::thread::scope(|scope| {
+        let reads: Vec<_> = (0..CALLS)
+            .map(|_| {
+                scope.spawn(|| {
+                    call::<client::ReadCredentialsEndpoint>(
+                        plugin,
+                        &request,
+                        &resolver,
+                        &cancellation,
+                    )
+                })
+            })
+            .collect();
+        for _ in 0..CALLS {
+            waiting.recv().expect("the host was asked by every call");
+        }
+        cancellation.cancel();
+        for read in reads {
+            assert_eq!(read.join().expect("the call returns"), [false]);
+        }
+    });
+    assert_eq!(plugin.shared_failure_details(), Vec::<String>::new());
+    let (resolver, _) = granting();
+    let live = ServiceCancellation::default();
+    let delivered = call::<client::ReadCredentialsEndpoint>(plugin, &request, &resolver, &live);
+    assert_eq!(delivered, [true]);
+    plugin
+        .deactivate()
+        .expect("no call is left that unloading waits for");
+}
+
+/// Hold back the cancellation of a call for longer than the host waits without a warning,
+/// first its answer and then its turn. The call is still cancelled and acknowledged.
+fn assert_a_late_cancellation_still_ends_the_call(plugin: &LoadedPlugin) {
+    // Far more than needed, so that a busy machine does not fail it.
+    const LATE: Duration = Duration::from_mins(1);
+    let LoadedPluginBackend::SharedNative(native) = &plugin.backend else {
+        panic!("the plugin is a dynamic library");
+    };
+    let failing_starts = native.failing_control_starts();
+    // No worker runs yet. None can be started for 2.5 s, so the plugin answers late.
+    failing_starts.store(25, Ordering::SeqCst);
+    assert_cancellation_after_dispatch_ends_the_call(plugin, LATE);
+    assert_eq!(failing_starts.load(Ordering::SeqCst), 0);
+
+    let turn = native.hold_control();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(CANCELLATION_BUDGET + Duration::from_millis(500));
+            drop(turn);
+        });
+        assert_cancellation_after_dispatch_ends_the_call(plugin, LATE);
+    });
+    assert_eq!(plugin.shared_failure_details(), Vec::<String>::new());
+    plugin
+        .deactivate()
+        .expect("no call is left that unloading waits for");
 }
 
 fn assert_an_ended_invocation_is_closed(plugin: &LoadedPlugin) {
@@ -460,7 +532,7 @@ fn assert_invocation_services(plugin: &LoadedPlugin) {
     assert_live_invocations_do_not_share_a_host(plugin);
     assert_reads_are_admitted_and_bounded(plugin);
     assert_cancellation_before_dispatch_reaches_no_host(plugin);
-    assert_cancellation_after_dispatch_ends_the_call(plugin);
+    assert_cancellation_after_dispatch_ends_the_call(plugin, PROMPT);
     assert_an_ended_invocation_is_closed(plugin);
 }
 
@@ -472,6 +544,21 @@ fn bundled_plugin_awaits_the_services_of_its_invocation() {
 #[test]
 fn dynamic_plugin_awaits_the_services_of_its_invocation() {
     assert_invocation_services(&tests::load_dynamic_hello_plugin().0);
+}
+
+#[test]
+fn bundled_plugin_survives_calls_cancelled_together() {
+    assert_calls_cancelled_together_leave_the_plugin_usable(&tests::load_static_hello_plugin().0);
+}
+
+#[test]
+fn dynamic_plugin_survives_calls_cancelled_together() {
+    assert_calls_cancelled_together_leave_the_plugin_usable(&tests::load_dynamic_hello_plugin().0);
+}
+
+#[test]
+fn dynamic_plugin_survives_a_late_cancellation() {
+    assert_a_late_cancellation_still_ends_the_call(&tests::load_dynamic_hello_plugin().0);
 }
 
 /// `plugin` as one that takes the credentials its configuration names.
