@@ -30,6 +30,8 @@ pub enum SessionStorageRelocation {
 /// Return whether a session at an explicitly supplied root currently has an owner that is live or
 /// cannot be classified.
 ///
+/// Records that cannot be read or decoded are not counted as owners.
+///
 /// # Errors
 ///
 /// Returns an error when reading an owner directory entry fails. A directory that cannot be

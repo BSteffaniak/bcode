@@ -1067,7 +1067,7 @@ impl SessionManager {
     /// Load a session through the strict current runtime.
     ///
     /// Loading a session this manager did not yet know applies pending additive storage upgrades
-    /// and keeps its runtime lease.
+    /// and keeps its runtime lease until the session is released as idle.
     ///
     /// # Errors
     ///

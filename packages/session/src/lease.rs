@@ -287,6 +287,8 @@ pub fn session_owner_observations(
 /// Return metadata of one session's owners that are live or cannot be classified, without
 /// mutating owner records.
 ///
+/// Records that cannot be read or decoded are skipped.
+///
 /// # Errors
 ///
 /// Returns an error when reading an owner directory entry fails. A directory that cannot be
