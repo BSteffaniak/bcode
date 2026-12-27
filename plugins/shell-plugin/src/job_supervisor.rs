@@ -30,6 +30,8 @@
 //! * `<id>.seen`: written by the plugin when the session saw the exit in a tool result;
 //! * `<id>.stop.json`: the [`UserStop`], written by the plugin when a person stops the job, and
 //!   again with the processes it found and those it could not end;
+//! * `<id>.left.json`: the [`Leftovers`], written by the plugin when it ends a job that no person
+//!   stopped;
 //! * `<id>.log`: the command's output.
 //!
 //! The JSON files are versioned; a reader treats an unreadable or unknown one as absent.
@@ -164,6 +166,12 @@ impl JobFiles {
         self.file(".stop.json")
     }
 
+    /// The [`Leftovers`].
+    #[must_use]
+    pub fn leftovers(&self) -> PathBuf {
+        self.file(".left.json")
+    }
+
     /// The command's output.
     #[must_use]
     pub fn log(&self) -> PathBuf {
@@ -179,6 +187,7 @@ impl JobFiles {
             self.exit(),
             self.seen(),
             self.user_stop(),
+            self.leftovers(),
             self.log(),
         ] {
             let _ = std::fs::remove_file(path);
@@ -322,17 +331,24 @@ pub struct UserStop {
     pub processes: Vec<ProcessIdentity>,
 }
 
-impl UserStop {
-    /// Those of its processes that still run.
-    #[must_use]
-    pub fn remaining(&self) -> Vec<ProcessIdentity> {
-        let mut processes = self.processes.clone();
-        processes.retain(ProcessIdentity::alive);
-        processes
+impl Versioned for UserStop {
+    fn version(&self) -> u32 {
+        self.version
     }
 }
 
-impl Versioned for UserStop {
+/// Processes of a job that no person stopped, noted while the job is being ended. Afterwards those
+/// that could not be ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Leftovers {
+    /// [`FORMAT_VERSION`].
+    pub version: u32,
+    /// The processes.
+    pub processes: Vec<ProcessIdentity>,
+}
+
+impl Versioned for Leftovers {
     fn version(&self) -> u32 {
         self.version
     }

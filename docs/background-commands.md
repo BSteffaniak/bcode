@@ -70,7 +70,8 @@ status (or that it timed out), run time, log path and the last kilobyte of outpu
 session's active turn at the next round boundary, or starts a follow-up turn when the session is
 idle. Each job is reported at most once, also across daemon restarts, and not at all when the
 session already saw the end in a tool result: the job exited while `shell.run` waited, or a
-`shell.job` call reported it.
+`shell.job` call reported it. While a `terminate` goes on, the end is not reported: its result tells
+what came of it.
 
 ## Restarts
 
@@ -93,9 +94,9 @@ count toward the limits below.
 | `status` (default) | `state` (`running`, `exited` or `lost`), `exit_code`, `signal`, `runtime_ms`, `log_path`, `log_bytes`, `log_truncated`; for a job with a timeout, `timeout_ms` and `timed_out` |
 | `output` | Status plus `output`: the last `tail_bytes` of the log (default 4 KiB), or `length` bytes from `offset`; at most 64 KiB |
 | `wait` | Waits up to `timeout_ms` (default 30 s, at most 1 h) for the exit, then reports status, `timed_out` (the wait) and the last 4 KiB of output; `job_timed_out` when the job's own timeout ended it. Cancelling the turn ends the wait, not the job |
-| `list` | The session's jobs without a `job_id`: running ones first, then the most recently ended, at most 20, each with the facts of `status`, and `more` when others were left out |
+| `list` | The session's jobs without a `job_id`: first those that run or of which processes still run, then the most recently ended, at most 20, each with the facts of `status`, and `more` when others were left out |
 | `leave_running` | Lets the turn end while the job runs |
-| `terminate` | Sends `SIGTERM` to the job's processes, then `SIGKILL` after 2 s to every one that is left (terminates the Job Object on Windows). When processes of an ended job still run, `status` names them in `still_running_pids` |
+| `terminate` | Sends `SIGTERM` to the job's processes, then `SIGKILL` after 2 s to every one that is left (terminates the Job Object on Windows). When processes of an ended job still run, `status` names them in `still_running_pids`, `terminated` is `false`, and another `terminate` ends them |
 
 Output is read from the log with escape sequences and control characters removed; it is
 untrusted command output. Reads need no permission; terminate is a mutating operation.
@@ -132,7 +133,8 @@ disconnects.
 A stop succeeds only when all processes of the job are gone, also those that ignore `SIGTERM` or
 outlive the command. Otherwise the job reads `running`, or `stopped by user, 2 processes still run`,
 to you and to the agent, and you can stop it again; `bcode jobs stop` then exits with a non-zero
-code, also with `--json`. On Unix one kind of process cannot be found: one that started a session of
+code, also with `--json`. You can also stop what is left of a job that the agent ended; its end stays
+the agent's. On Unix one kind of process cannot be found: one that started a session of
 its own (`setsid`, as daemons do) and whose parent had exited before the stop. It is neither ended
 nor counted.
 
@@ -166,6 +168,7 @@ with the session:
   atomically by the supervisor when the command ends;
 * `<job>.seen`: the session saw the end in a tool result;
 * `<job>.stop.json`: a person asked to stop the job, when, and which of its processes were left;
+* `<job>.left.json`: the processes left of a job that the agent ended;
 * `<job>.log`: the output.
 
 Every file is versioned; an unreadable file or one of an unknown version is treated as absent.
@@ -206,7 +209,8 @@ after a pause that doubles from one minute to at most 30. After six failed round
 it shows a message in the session and removes the registration. If even the message cannot be
 recorded, it keeps the registration and keeps trying at the longest pause.
 
-Deleting a session terminates its followed jobs. Followed jobs keep the daemon from stopping for
+Deleting a session terminates its followed jobs, and those that `background-job-view/v1` lists as
+running or with processes left: a job is no longer followed once its end was reported. Followed jobs keep the daemon from stopping for
 idleness ([daemon dormancy](daemon-dormancy.md)), so exits are delivered promptly.
 
 Registrations are durable: one small file per job in `<sessions>/background-jobs/`, naming the

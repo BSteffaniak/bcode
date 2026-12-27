@@ -485,4 +485,12 @@ fn stops_of_two_jobs_are_told_apart() {
     // What is left of an ended job can be stopped again.
     press(&mut dialog, KeyCode::Up);
     assert_eq!(stop(&mut dialog), JobsOutcome::Stop(named("one")));
+    let text = |stop_cause| {
+        let mut job = jobs[0].clone();
+        job.state = BackgroundJobState::Exited;
+        job.stop_cause = stop_cause;
+        stop_text(&named("one"), &Ok(BackgroundJobStop { job, stopped: true }))
+    };
+    assert!(text(Some(BackgroundJobStopCause::User)).contains("the agent is told"));
+    assert!(text(None).starts_with("Ended what still ran of it: make one"));
 }

@@ -4,7 +4,8 @@ use super::{CliError, print_json_line, write_json_result};
 use bcode_client::{BcodeClient, ClientError};
 use bcode_session_models::{
     BackgroundJob, BackgroundJobList, BackgroundJobOutput, BackgroundJobReadRequest,
-    BackgroundJobRef, BackgroundJobStop, MAX_BACKGROUND_JOB_READ_BYTES, SessionId,
+    BackgroundJobRef, BackgroundJobStop, BackgroundJobStopCause, MAX_BACKGROUND_JOB_READ_BYTES,
+    SessionId,
 };
 use clap::Subcommand;
 use std::io::Write;
@@ -285,18 +286,21 @@ fn write_stop(
     if json {
         return Ok(());
     }
-    if result.stopped {
-        writeln!(output, "{}", summary(&result.job))?;
+    let note = if !result.stopped {
+        " (it had already ended)"
+    } else if result.job.stop_cause == Some(BackgroundJobStopCause::User) {
+        ""
     } else {
-        writeln!(output, "{} (it had already ended)", summary(&result.job))?;
-    }
+        " (what still ran of it is ended)"
+    };
+    writeln!(output, "{}{note}", summary(&result.job))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bcode_session_models::{BackgroundJobState, BackgroundJobStopCause};
+    use bcode_session_models::BackgroundJobState;
 
     fn job(plugin_id: &str, job_id: &str, state: BackgroundJobState) -> BackgroundJob {
         BackgroundJob {
@@ -374,6 +378,11 @@ mod tests {
         result.stopped = true;
         result.job.stop_cause = Some(BackgroundJobStopCause::User);
         assert_eq!(text(&result), "job-1: stopped by user after 3m 07s\n");
+        result.job.stop_cause = None;
+        assert_eq!(
+            text(&result),
+            "job-1: exited 1 after 3m 07s (what still ran of it is ended)\n"
+        );
     }
 
     #[test]

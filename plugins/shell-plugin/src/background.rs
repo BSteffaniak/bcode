@@ -46,9 +46,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::job_supervisor::{
-    self as supervisor, ExitRecord, FORMAT_VERSION, JobFiles, JobRecord, ProcessIdentity,
-    ProcessRecord, Stop, TERMINATE_GRACE, UserStop, now_ms, read_range, read_versioned,
-    write_atomic,
+    self as supervisor, ExitRecord, FORMAT_VERSION, JobFiles, JobRecord, Leftovers,
+    ProcessIdentity, ProcessRecord, Stop, TERMINATE_GRACE, UserStop, now_ms, read_range,
+    read_versioned, write_atomic,
 };
 use crate::wait_clock::WaitClock;
 
@@ -88,7 +88,7 @@ const INPUT_CHECK: Duration = Duration::from_secs(1);
 const TOOL_LIST_LIMIT: usize = 20;
 /// Most jobs a person's list answers.
 const MAX_LIST_LIMIT: usize = 256;
-/// Jobs without a recorded exit examined for one list, newest first.
+/// Jobs without a recorded exit examined for one list, newest first, and as many that were stopped.
 const MAX_OPEN_EXAMINED: usize = 256;
 /// Longest escape sequence held back at the end of a read until the rest of it is there.
 const MAX_HELD_ESCAPE_BYTES: usize = 4096;
@@ -172,10 +172,11 @@ impl Job {
             started_at_ms: self.record.started_at_ms,
             timeout_ms: self.record.timeout_ms,
             max_log_bytes: self.record.max_log_bytes,
-            remaining: stop
-                .as_ref()
-                .filter(|_| self.outcome.is_some())
-                .map_or_default(UserStop::remaining),
+            remaining: if self.outcome.is_some() {
+                recorded_remaining(&self.files)
+            } else {
+                Vec::new()
+            },
             stop_asked_at_ms: stop.map(|stop| stop.asked_at_ms),
             outcome: self.outcome.clone(),
         }
@@ -279,6 +280,8 @@ pub struct BackgroundJobs {
 struct State {
     jobs: BTreeMap<String, Job>,
     finished: VecDeque<String>,
+    /// How many [`Ending`]s there are, by job.
+    ending: BTreeMap<String, usize>,
 }
 
 static JOBS: LazyLock<BackgroundJobs> = LazyLock::new(BackgroundJobs::default);
@@ -642,7 +645,7 @@ struct View {
     max_log_bytes: u64,
     /// When a person asked to stop the job, if that came before its end.
     stop_asked_at_ms: Option<u64>,
-    /// Processes that run although the job ended because a person stopped it.
+    /// Processes that run although the job was stopped and ended.
     remaining: Vec<ProcessIdentity>,
     outcome: Option<Outcome>,
 }
@@ -689,6 +692,11 @@ impl View {
             }
             Some(Outcome::Lost) => None,
         }
+    }
+
+    /// Whether the job ended and nothing recorded of it still runs.
+    const fn is_over(&self) -> bool {
+        self.outcome.is_some() && self.remaining.is_empty()
     }
 
     /// The job as a person sees it.
@@ -785,7 +793,7 @@ impl View {
                         still_running(&self.remaining)
                     )
                 } else {
-                    format!("{ended} after {runtime} s")
+                    format!("{ended} after {runtime} s{}", still_running(&self.remaining))
                 }
             }
         }
@@ -865,36 +873,96 @@ fn notification(view: &View) -> Notification {
 
 /// What killing a job came to.
 struct Killed {
-    /// The job afterwards.
+    /// The job afterwards, with its processes that still run.
     view: View,
     /// Whether the command was still there to be signalled.
     signalled: bool,
-    /// Its processes that still run.
-    remaining: Vec<ProcessIdentity>,
+    /// Whether something was there that another stop had left, or was still ending.
+    found_left: bool,
 }
 
-/// Record in the request of a person which processes of the job are still to be ended.
-fn record_remaining(files: &JobFiles, processes: Vec<ProcessIdentity>) {
-    if let Some(stop) = read_versioned::<UserStop>(&files.user_stop()) {
-        let _ = write_atomic(&files.user_stop(), &UserStop { processes, ..stop });
+/// While it exists, the end of a job is not reported to its session ([`BackgroundJobs::status`]).
+struct Ending<'a> {
+    jobs: &'a BackgroundJobs,
+    job_id: &'a str,
+}
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        let mut state = self.jobs.lock();
+        if let Some(under_way) = state.ending.get_mut(self.job_id) {
+            *under_way -= 1;
+            if *under_way == 0 {
+                state.ending.remove(self.job_id);
+            }
+        }
     }
 }
 
-/// The first `limit` of `jobs` (whether each ended, when it last changed, and its view): running
-/// jobs before ended ones, newest first in each group.
+/// Add `processes` to those recorded as still to be ended, and drop those that ended meanwhile: in
+/// the request of a person, if there is one. Returns what is recorded then.
+///
+/// Stops that overlap share the record, so each adds to it and none replaces it. Call it under the
+/// lock of the job table.
+fn merge_remaining(files: &JobFiles, processes: Vec<ProcessIdentity>) -> Vec<ProcessIdentity> {
+    let mut remaining = recorded_remaining(files);
+    for process in processes {
+        if !remaining.contains(&process) && process.alive() {
+            remaining.push(process);
+        }
+    }
+    // The files of a deleted session must not come back.
+    if !files.record().exists() {
+        return remaining;
+    }
+    let processes = remaining.clone();
+    if let Some(stop) = read_versioned::<UserStop>(&files.user_stop()) {
+        if write_atomic(&files.user_stop(), &UserStop { processes, ..stop }).is_ok() {
+            let _ = std::fs::remove_file(files.leftovers());
+        }
+    } else if processes.is_empty() {
+        let _ = std::fs::remove_file(files.leftovers());
+    } else {
+        let leftovers = Leftovers {
+            version: FORMAT_VERSION,
+            processes,
+        };
+        let _ = write_atomic(&files.leftovers(), &leftovers);
+    }
+    remaining
+}
+
+/// The recorded processes of the job that still run.
+fn recorded_remaining(files: &JobFiles) -> Vec<ProcessIdentity> {
+    let mut remaining =
+        read_versioned::<UserStop>(&files.user_stop()).map_or_default(|stop| stop.processes);
+    if let Some(leftovers) = read_versioned::<Leftovers>(&files.leftovers()) {
+        for process in leftovers.processes {
+            if !remaining.contains(&process) {
+                remaining.push(process);
+            }
+        }
+    }
+    remaining.retain(ProcessIdentity::alive);
+    remaining
+}
+
+/// The first `limit` of `jobs` (whether each is over, when it last changed, and its view): those of
+/// which anything runs before the others, newest first in each group.
 fn newest_first(jobs: &mut Vec<(bool, u64, View)>, limit: usize, more: bool) -> (Vec<View>, bool) {
-    jobs.sort_by_key(|(ended, changed, _)| (*ended, std::cmp::Reverse(*changed)));
+    jobs.sort_by_key(|(over, changed, _)| (*over, std::cmp::Reverse(*changed)));
     let more = more || jobs.len() > limit;
     jobs.truncate(limit);
     (jobs.drain(..).map(|(_, _, view)| view).collect(), more)
 }
 
 /// The job files in `dir` worth reading for a list of `limit` jobs: those without a recorded
-/// exit and those that ended most recently, and whether others were left out. Only names and file
-/// times are looked at.
+/// exit or with a stop that may have left processes, and those that ended most recently, and
+/// whether others were left out. Only names and file times are looked at.
 fn job_files(dir: &Path, limit: usize) -> (Vec<JobFiles>, Vec<JobFiles>, bool) {
     let mut open = BTreeMap::new();
     let mut ended = BTreeMap::new();
+    let mut stopped = BTreeMap::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
@@ -908,6 +976,11 @@ fn job_files(dir: &Path, limit: usize) -> (Vec<JobFiles>, Vec<JobFiles>, bool) {
         if let Some(id) = name.strip_suffix(".exit.json") {
             ended.insert(id.to_owned(), modified());
         } else if let Some(id) = name
+            .strip_suffix(".stop.json")
+            .or_else(|| name.strip_suffix(".left.json"))
+        {
+            stopped.insert(id.to_owned(), modified());
+        } else if let Some(id) = name
             .strip_suffix(".json")
             .filter(|id| supervisor::is_valid_job_id(id))
         {
@@ -915,6 +988,7 @@ fn job_files(dir: &Path, limit: usize) -> (Vec<JobFiles>, Vec<JobFiles>, bool) {
         }
     }
     open.retain(|id, _| !ended.contains_key(id));
+    stopped.retain(|id, _| ended.remove(id).is_some());
     let mut more = false;
     let mut newest = |jobs: BTreeMap<String, Option<std::time::SystemTime>>, most: usize| {
         let mut jobs = jobs.into_iter().collect::<Vec<_>>();
@@ -925,7 +999,8 @@ fn job_files(dir: &Path, limit: usize) -> (Vec<JobFiles>, Vec<JobFiles>, bool) {
             .filter_map(|(id, _)| JobFiles::new(dir, id))
             .collect::<Vec<_>>()
     };
-    let open = newest(open, MAX_OPEN_EXAMINED);
+    let mut open = newest(open, MAX_OPEN_EXAMINED);
+    open.extend(newest(stopped, MAX_OPEN_EXAMINED));
     let ended = newest(ended, limit);
     (open, ended, more)
 }
@@ -1254,6 +1329,8 @@ impl BackgroundJobs {
                 true,
             );
         };
+        // Until the session has seen the end in this answer, it is not reported as well.
+        let _ending = (arguments.action == JobAction::Terminate).then(|| self.ending(job_id));
         let (view, mut result) = match arguments.action {
             JobAction::Status | JobAction::List => {
                 let status = view.status_json();
@@ -1303,14 +1380,11 @@ impl BackgroundJobs {
                 (view, result)
             }
             JobAction::Terminate => {
-                let (view, remaining) = self
-                    .kill(job_id, cancelled, &|_| {})
-                    .map_or((view, Vec::new()), |killed| (killed.view, killed.remaining));
+                let view = self
+                    .kill(job_id, cancelled)
+                    .map_or(view, |killed| killed.view);
                 let mut result = view.status_json();
-                result["terminated"] = json!(view.outcome.is_some() && remaining.is_empty());
-                if !remaining.is_empty() {
-                    result["still_running_pids"] = pids_json(&remaining);
-                }
+                result["terminated"] = json!(view.is_over());
                 (view, result)
             }
         };
@@ -1325,32 +1399,31 @@ impl BackgroundJobs {
         json_output(&result, false)
     }
 
-    /// The job's process record, while it runs.
-    fn running_process(&self, job_id: &str) -> Option<ProcessRecord> {
-        let mut state = self.lock();
-        let process = Self::find(&mut state, job_id, None)
-            .and_then(|job| job.observe().is_none().then(|| job.process.clone()))
-            .flatten();
-        drop(state);
-        process
-    }
-
     /// Terminate a job's process group and all else it started: `SIGTERM`, then `SIGKILL` after a
     /// grace period for what still runs, also when the command itself is gone
-    /// (`TerminateJobObject` on Windows). `noted` is told the job's processes once they were asked
-    /// to end.
-    fn kill(
-        &self,
-        job_id: &str,
-        cancelled: &dyn Fn() -> bool,
-        noted: &dyn Fn(Vec<ProcessIdentity>),
-    ) -> Option<Killed> {
+    /// (`TerminateJobObject` on Windows). Of a job that ended, kill what an earlier stop left.
+    ///
+    /// The job's processes are recorded once they were asked to end, and afterwards those that
+    /// still run, so whoever looks at the job sees them. Until this returns, the end of the job is
+    /// not reported.
+    fn kill(&self, job_id: &str, cancelled: &dyn Fn() -> bool) -> Option<Killed> {
+        let _ending = self.ending(job_id);
+        let mut state = self.lock();
+        let job = Self::find(&mut state, job_id, None)?;
+        let running = job.observe().is_none();
+        let files = job.files.clone();
+        let process = job.process.clone().filter(|_| running);
+        // Also of a job that counts as running: its command can be gone, with its exit about to be
+        // recorded, while another stop ends the rest.
+        let left = recorded_remaining(&files);
+        drop(state);
         let mut signalled = false;
-        let remaining = self.running_process(job_id).map_or_default(|process| {
-            let mut strays = supervisor::Strays::default();
+        let mut remaining = Vec::new();
+        if let Some(process) = process {
+            let mut strays = supervisor::Strays::left_by_earlier_stop(&left);
             let deadline = Instant::now() + TERMINATE_GRACE;
             signalled = supervisor::stop_recorded(&process, Stop::Terminate, &mut strays);
-            noted(strays.remaining());
+            self.record_remaining(&files, strays.remaining());
             let ended = self
                 .wait(job_id, TERMINATE_GRACE, cancelled)
                 .is_some_and(|view| view.outcome.is_some());
@@ -1358,20 +1431,42 @@ impl BackgroundJobs {
                 signalled |= supervisor::stop_recorded(&process, Stop::Kill, &mut strays);
                 self.wait(job_id, TERMINATE_GRACE, &|| false);
             }
-            strays.finish(deadline)
-        });
-        let mut state = self.lock();
-        let view = Self::find(&mut state, job_id, None).map(|job| job.view())?;
+            remaining = self.record_remaining(&files, strays.finish(deadline));
+        } else if !left.is_empty() {
+            let left = supervisor::Strays::left_by_earlier_stop(&left).finish(Instant::now());
+            remaining = self.record_remaining(&files, left);
+        }
+        state = self.lock();
+        let mut view = Self::find(&mut state, job_id, None).map(|job| job.view())?;
         drop(state);
+        view.remaining = remaining;
         Some(Killed {
             view,
             signalled,
-            remaining,
+            found_left: !left.is_empty(),
         })
     }
 
-    /// The jobs of `session_id`, running ones first and then the most recently ended, at most
-    /// `limit`, and whether some were left out.
+    /// Hold back the report that the job ended for as long as the answer exists.
+    fn ending<'a>(&'a self, job_id: &'a str) -> Ending<'a> {
+        *self.lock().ending.entry(job_id.to_owned()).or_default() += 1;
+        Ending { jobs: self, job_id }
+    }
+
+    /// [`merge_remaining`] under the lock.
+    fn record_remaining(
+        &self,
+        files: &JobFiles,
+        processes: Vec<ProcessIdentity>,
+    ) -> Vec<ProcessIdentity> {
+        let state = self.lock();
+        let remaining = merge_remaining(files, processes);
+        drop(state);
+        remaining
+    }
+
+    /// The jobs of `session_id`, at most `limit`, and whether some were left out: first those of
+    /// which anything runs, then the most recently ended.
     ///
     /// Read from their files, so jobs of earlier daemons are listed too, and without taking them
     /// into the table. Without `artifact_dir`, only jobs still in memory are found.
@@ -1390,7 +1485,8 @@ impl BackgroundJobs {
                 .filter(|job| job.record.session_id == session_id)
                 .map(|job| {
                     job.observe();
-                    (job.outcome.is_some(), job.changed_at_ms(), job.view())
+                    let view = job.view();
+                    (view.is_over(), job.changed_at_ms(), view)
                 })
                 .collect::<Vec<_>>();
             drop(state);
@@ -1404,7 +1500,8 @@ impl BackgroundJobs {
                 continue;
             };
             job.observe();
-            jobs.push((job.outcome.is_some(), job.changed_at_ms(), job.view()));
+            let view = job.view();
+            jobs.push((view.is_over(), job.changed_at_ms(), view));
         }
         more |= jobs.len() > limit;
         newest_first(&mut jobs, limit, more)
@@ -1494,9 +1591,11 @@ impl BackgroundJobs {
         let job_id = request.job_id.as_str();
         let artifact_dir = request.artifact_root.as_deref().map(Path::new);
         let look = || self.view(&request.session_id, job_id, artifact_dir);
-        let answer = |view: &View| view_contract::StopResponse {
+        let answer = |view: &View, killed: Option<&Killed>| view_contract::StopResponse {
             job: Some(view.job_view()),
-            stopped: view.outcome.is_some() && view.stopped_by_user() && view.remaining.is_empty(),
+            stopped: view.outcome.is_some()
+                && view.remaining.is_empty()
+                && (view.stopped_by_user() || killed.is_some_and(|killed| killed.found_left)),
             refused: None,
         };
         let Some(view) = look() else {
@@ -1508,14 +1607,11 @@ impl BackgroundJobs {
         };
         let files = self.lock().jobs.get(job_id).map(|job| job.files.clone());
         let Some(files) = files else {
-            return answer(&view);
+            return answer(&view, None);
         };
         if view.outcome.is_some() {
-            if !view.remaining.is_empty() {
-                let mut strays = supervisor::Strays::left_by_earlier_stop(&view.remaining);
-                record_remaining(&files, strays.finish(Instant::now()));
-            }
-            return answer(&look().unwrap_or(view));
+            let killed = self.kill(job_id, &|| false);
+            return answer(&look().unwrap_or(view), killed.as_ref());
         }
         // The earliest request counts when two people stop a job at once.
         let first = !view.stopped_by_user();
@@ -1541,18 +1637,16 @@ impl BackgroundJobs {
             std::thread::sleep(Duration::from_millis(20));
         }
         // Until this ends, whoever looks at the job sees which of its processes still run.
-        let killed = self.kill(job_id, &|| false, &|processes| {
-            record_remaining(&files, processes);
-        });
-        if let Some(killed) = killed {
-            if first && !killed.signalled {
-                // Its end is, or will be, its own.
-                let _ = std::fs::remove_file(files.user_stop());
-            } else {
-                record_remaining(&files, killed.remaining);
-            }
+        let killed = self.kill(job_id, &|| false);
+        if first && killed.as_ref().is_some_and(|killed| !killed.signalled) {
+            // Its end is, or will be, its own. What still runs was recorded in the request.
+            let state = self.lock();
+            let remaining = recorded_remaining(&files);
+            let _ = std::fs::remove_file(files.user_stop());
+            merge_remaining(&files, remaining);
+            drop(state);
         }
-        answer(&look().unwrap_or(view))
+        answer(&look().unwrap_or(view), killed.as_ref())
     }
 
     /// Answer the host's `background-job/v1` status request.
@@ -1566,9 +1660,13 @@ impl BackgroundJobs {
         ) else {
             return StatusResponse::Unknown;
         };
-        if job.observe().is_none() {
+        // Whoever ends it still ends the rest, and may be about to tell the session.
+        if job.observe().is_none() || state.ending.contains_key(&request.job_id) {
             return StatusResponse::Running;
         }
+        let Some(job) = state.jobs.get_mut(&request.job_id) else {
+            return StatusResponse::Unknown;
+        };
         let view = job.view();
         let stopping = view
             .stop_asked_at_ms
@@ -1602,13 +1700,13 @@ impl BackgroundJobs {
         let Some(files) = files else {
             return TerminateResponse { known: false };
         };
-        self.kill(&request.job_id, &|| false, &|_| {});
-        {
-            let mut state = self.lock();
-            state.finished.retain(|id| id != &request.job_id);
-            state.jobs.remove(&request.job_id);
-        }
+        self.kill(&request.job_id, &|| false);
+        let mut state = self.lock();
+        state.finished.retain(|id| id != &request.job_id);
+        state.jobs.remove(&request.job_id);
+        // Under the lock, so that a stop that still goes on records nothing afterwards.
         files.remove_all();
+        drop(state);
         TerminateResponse { known: true }
     }
 

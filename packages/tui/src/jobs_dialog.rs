@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use bcode_client::ClientError;
 use bcode_session_models::{
     BackgroundJob, BackgroundJobList, BackgroundJobOutput, BackgroundJobRef, BackgroundJobStop,
-    SessionId,
+    BackgroundJobStopCause, SessionId,
 };
 use bmux_keyboard::KeyStroke;
 use bmux_tui::component::LayoutNode;
@@ -667,9 +667,11 @@ pub fn stop_text(job: &NamedJob, result: &Result<BackgroundJobStop, ClientError>
             "Not stopped completely ({}); try again: {command}",
             stop.job.state_text()
         ),
-        Ok(stop) if stop.stopped => {
+        Ok(stop) if stop.stopped && stop.job.stop_cause == Some(BackgroundJobStopCause::User) => {
             format!("Stopped; the agent is told that you did it: {command}")
         }
+        // Something else had ended the job itself.
+        Ok(stop) if stop.stopped => format!("Ended what still ran of it: {command}"),
         Ok(_) => format!("Had already ended: {command}"),
         Err(error) => format!("May still run: {command}: {error}"),
     }

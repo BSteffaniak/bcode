@@ -131,8 +131,8 @@ interface background-job-view {
         timed_out: bool,
         /// A person asked to stop it: while it runs it is stopping, afterwards that ended it.
         stopped_by_user: bool,
-        /// Processes of a job that a person stopped which run although the job ended: they are
-        /// being ended, or could not be. Stopping the job again tries once more.
+        /// Processes of a stopped job that run although the job ended: they are being ended, or
+        /// could not be. Stopping the job again tries once more.
         remaining_processes: u32,
         /// Why the job could not start, at most 1024 bytes.
         error: string?,
@@ -153,7 +153,8 @@ interface background-job-view {
         limit: u32,
     }
 
-    /// Running jobs first, then the most recently ended; newest first in each group.
+    /// First the jobs that run or of which processes still run, then the most recently ended;
+    /// newest first in each group.
     @strict
     record list-response {
         jobs: list<job-view>,
@@ -203,8 +204,8 @@ interface background-job-view {
     record stop-response {
         /// The job after the request; absent when the session has no such job.
         job: job-view?,
-        /// Whether this request, or an earlier one of a person, ended the job and all of its
-        /// processes that the plugin can find.
+        /// Whether this request, or an earlier one of a person, ended the job, or what was left
+        /// of a job that something else ended, and nothing that the plugin can find still runs.
         stopped: bool,
         /// Why nothing was tried, at most 1024 bytes; the job is as it was.
         refused: string?,

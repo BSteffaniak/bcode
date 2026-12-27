@@ -210,6 +210,7 @@ pub async fn list(state: &ServerState, session_id: SessionId) -> BackgroundJobLi
                 .map(|view| job(&plugin_id, view, &held)),
         );
     }
+    // Also what a job left behind comes first, so that it is not cut off.
     list.jobs.sort_by_key(|job| {
         let changed = if job.is_running() {
             job.started_at_ms
@@ -217,7 +218,7 @@ pub async fn list(state: &ServerState, session_id: SessionId) -> BackgroundJobLi
             job.started_at_ms
                 .saturating_add(job.runtime_ms.unwrap_or_default())
         };
-        (!job.is_running(), Reverse(changed))
+        (!job.can_stop(), Reverse(changed))
     });
     if list.jobs.len() > MAX_LISTED_BACKGROUND_JOBS {
         list.jobs.truncate(MAX_LISTED_BACKGROUND_JOBS);

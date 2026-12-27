@@ -251,6 +251,37 @@ async fn two_clients_see_read_and_release_the_same_job() {
     drop((daemon, fixture));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_session_ends_what_its_ended_jobs_left() {
+    let fixture = Box::pin(Fixture::new()).await;
+    // Their ends were reported, so nobody follows them any more.
+    for (job_id, left) in [("job-left", 1), ("job-over", 0)] {
+        show(fixture.session, job_id, "");
+        shown(&fixture.session.to_string(), job_id, |job| {
+            job.view.state = view_contract::JobState::Exited;
+            job.view.remaining_processes = left;
+        });
+    }
+    let other = SessionId::new();
+    show(other, "job-elsewhere", "");
+    crate::session_operations::delete(&fixture.state, fixture.session)
+        .await
+        .unwrap();
+    assert_eq!(*TERMINATED.lock().unwrap(), ["job-left"]);
+    assert!(ARTIFACT_ROOTS.lock().unwrap()["job-left"].is_some());
+
+    // The same for a session that was deleted while no daemon followed its jobs.
+    set_job("job-orphan", StatusResponse::Running);
+    fixture.left_registration("job-orphan", other);
+    recover(&fixture.state).await;
+    let terminated = TERMINATED.lock().unwrap().clone();
+    assert!(
+        terminated.contains(&"job-elsewhere".to_owned()),
+        "{terminated:?}"
+    );
+    drop(fixture);
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_goes_on_when_its_client_disconnects() {

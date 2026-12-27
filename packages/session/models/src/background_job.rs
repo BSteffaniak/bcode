@@ -89,8 +89,8 @@ pub struct BackgroundJob {
     /// What stopped it. While it runs, it is stopping; `None` afterwards means that it ended by
     /// itself or by something else, such as the agent.
     pub stop_cause: Option<BackgroundJobStopCause>,
-    /// Processes of it that run although the user stopped it and it ended: they are being ended,
-    /// or could not be.
+    /// Processes of it that run although it was stopped and ended: they are being ended, or could
+    /// not be.
     pub remaining_processes: u32,
     /// Why it could not start.
     pub error: Option<String>,
@@ -113,21 +113,26 @@ impl BackgroundJob {
         self.is_running() || self.remaining_processes > 0
     }
 
-    /// Its state in a few words, with the exit code or signal: `running`, `exited 0`,
-    /// `stopped by user`.
+    /// Its state in a few words, with the exit code or signal, and what still runs of it after its
+    /// end: `running`, `exited 0`, `stopped by user, 2 processes still run`.
     #[must_use]
     pub fn state_text(&self) -> String {
+        let state = self.own_state_text();
+        match self.remaining_processes {
+            0 => state,
+            1 => format!("{state}, 1 process still runs"),
+            left => format!("{state}, {left} processes still run"),
+        }
+    }
+
+    fn own_state_text(&self) -> String {
         let by_user = matches!(self.stop_cause, Some(BackgroundJobStopCause::User));
         match self.state {
             BackgroundJobState::Running if by_user => "stopping".to_owned(),
             BackgroundJobState::Running if self.holds_turn => "running".to_owned(),
             BackgroundJobState::Running => "running beside the turn".to_owned(),
             BackgroundJobState::Exited | BackgroundJobState::Lost if by_user => {
-                match self.remaining_processes {
-                    0 => "stopped by user".to_owned(),
-                    1 => "stopped by user, 1 process still runs".to_owned(),
-                    left => format!("stopped by user, {left} processes still run"),
-                }
+                "stopped by user".to_owned()
             }
             BackgroundJobState::Lost => "lost".to_owned(),
             BackgroundJobState::Exited if self.stop_cause.is_some() => "timed out".to_owned(),
@@ -155,8 +160,9 @@ impl BackgroundJob {
     }
 }
 
-/// The background jobs of a session: running ones first, then the most recently ended, newest
-/// first in each group.
+/// The background jobs of a session: first those that run or of which
+/// [something still runs](BackgroundJob::can_stop), then the most recently ended, newest first in
+/// each group.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundJobList {
     /// At most [`MAX_LISTED_BACKGROUND_JOBS`] jobs.
@@ -233,8 +239,9 @@ impl BackgroundJobOutput {
 pub struct BackgroundJobStop {
     /// The job afterwards.
     pub job: BackgroundJob,
-    /// Whether a person's request ended it and all its processes; `false` when it had already
-    /// ended by itself, or [something of it still runs](BackgroundJob::can_stop).
+    /// Whether a person's request ended it, or what was left of it, and all its processes; `false`
+    /// when it had already ended without leaving any, or
+    /// [something of it still runs](BackgroundJob::can_stop).
     pub stopped: bool,
 }
 
@@ -325,6 +332,12 @@ mod tests {
         ended.remaining_processes = 2;
         assert_eq!(ended.state_text(), "stopped by user, 2 processes still run");
         assert!(ended.can_stop());
+        ended.stop_cause = None;
+        ended.remaining_processes = 1;
+        assert_eq!(
+            ended.state_text(),
+            "killed by signal 15, 1 process still runs"
+        );
         let mut failed = job(BackgroundJobState::Exited);
         failed.exit_code = Some(101);
         assert_eq!(failed.state_text(), "exited 101");

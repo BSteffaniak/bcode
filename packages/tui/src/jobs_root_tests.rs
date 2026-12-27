@@ -6,7 +6,7 @@ use crate::jobs_dialog::{JobsRequest, JobsSnapshot, NamedJob, STATUS_HIT_ID};
 use crate::root_program::{BcodeRuntimeMessage, BcodeRuntimeModel, RootTimer};
 use bcode_session_models::{
     BackgroundJob, BackgroundJobList, BackgroundJobOutput, BackgroundJobRef, BackgroundJobState,
-    BackgroundJobStop, SessionId, background_jobs_text,
+    BackgroundJobStop, BackgroundJobStopCause, SessionId, background_jobs_text,
 };
 use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_tui::event::{Event, MouseButton, MouseEvent, MouseEventKind};
@@ -133,6 +133,7 @@ async fn a_job_is_followed_and_stopped_while_the_turn_goes_on() {
     assert!(poll(&mut model).is_none(), "a closed view reads nothing");
     let mut job = running_job();
     job.state = BackgroundJobState::Exited;
+    job.stop_cause = Some(BackgroundJobStopCause::User);
     complete(
         &mut model,
         TuiEffectResult::BackgroundJobStopped {

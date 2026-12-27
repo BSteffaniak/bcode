@@ -1419,6 +1419,203 @@ fn the_end_of_a_log_shows_a_long_last_line() {
     }
 }
 
+/// A finished job of which `sleep` still runs, noted as `record` says.
+fn job_with_leftover(
+    fixture: &Fixture,
+    job_id: &str,
+    record: impl Fn(&JobFiles, Vec<supervisor::ProcessIdentity>),
+) -> (u32, std::thread::JoinHandle<()>) {
+    fixture.finished_job(job_id, b"");
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    record(
+        &fixture.files(job_id),
+        vec![supervisor::ProcessIdentity::of(pid)],
+    );
+    let reaped = std::thread::spawn(move || {
+        child.wait().unwrap();
+    });
+    (pid, reaped)
+}
+
+fn stopped_by_user(files: &JobFiles, processes: Vec<supervisor::ProcessIdentity>) {
+    let stop = UserStop {
+        version: FORMAT_VERSION,
+        asked_at_ms: 1,
+        processes,
+    };
+    write_atomic(&files.user_stop(), &stop).unwrap();
+}
+
+fn left_by_the_agent(files: &JobFiles, processes: Vec<supervisor::ProcessIdentity>) {
+    assert_eq!(merge_remaining(files, processes).len(), 1);
+}
+
+#[test]
+fn terminate_ends_what_an_earlier_stop_left_behind() {
+    let mut fixture = Fixture::new();
+    // One was stopped by a person, the other by the agent.
+    for (job, record) in [
+        (
+            "job-person",
+            stopped_by_user as fn(&JobFiles, Vec<supervisor::ProcessIdentity>),
+        ),
+        ("job-agent", left_by_the_agent),
+    ] {
+        let (pid, reaped) = job_with_leftover(&fixture, job, record);
+        fixture.restart();
+        let status = fixture.job("session-a", json!({"job_id": job}));
+        assert_eq!(status["still_running_pids"], json!([pid]), "{status}");
+        let result = fixture.job("session-a", json!({"job_id": job, "action": "terminate"}));
+        assert!(!alive(i32::try_from(pid).unwrap()));
+        assert_eq!(result["terminated"], json!(true), "{result}");
+        assert!(result.get("still_running_pids").is_none(), "{result}");
+        reaped.join().unwrap();
+    }
+    assert!(!fixture.files("job-agent").leftovers().exists());
+}
+
+#[test]
+fn the_end_of_a_job_is_not_reported_while_the_agent_ends_it() {
+    let fixture = Fixture::new();
+    // The shell ends at once, and its child only when it is killed.
+    let job = job_id(&fixture.start(
+        "(trap '' TERM HUP; echo $BASHPID > stubborn.pid; while :; do sleep 0.05; done) & wait",
+    ));
+    let stubborn = fixture.pid_from("stubborn.pid");
+    let request = fixture.request(&job);
+    let exit = fixture.files(&job).exit();
+    std::thread::scope(|scope| {
+        let terminate =
+            scope.spawn(|| fixture.job("session-a", json!({"job_id": job, "action": "terminate"})));
+        until("the command's exit is recorded", || exit.exists());
+        assert!(alive(stubborn), "its child outlives it");
+        while !terminate.is_finished() {
+            let status = fixture.jobs.status(&request);
+            assert!(
+                matches!(
+                    status,
+                    StatusResponse::Running | StatusResponse::Exited { notification: None }
+                ),
+                "{status:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let result = terminate.join().unwrap();
+        assert_eq!(result["terminated"], json!(true), "{result}");
+    });
+    assert!(fixture.jobs.lock().ending.is_empty());
+    assert_eq!(
+        fixture.jobs.status(&request),
+        StatusResponse::Exited { notification: None },
+        "the session saw it in the result"
+    );
+}
+
+#[test]
+fn a_stop_keeps_and_ends_what_another_one_found() {
+    let fixture = Fixture::new();
+    // A person's stop goes on: the command is gone, and its exit is about to be recorded.
+    let mut command = job_without_exit_record(&fixture, "job-both");
+    command.kill().unwrap();
+    command.wait().unwrap();
+    let files = fixture.files("job-both");
+    let mut worker = std::process::Command::new("bash")
+        .args([
+            "-c",
+            "trap '' TERM; echo ready > worker; while :; do sleep 0.05; done",
+        ])
+        .current_dir(fixture.artifacts())
+        .spawn()
+        .unwrap();
+    until("the worker ignores requests to end", || {
+        fixture.artifacts().join("worker").exists()
+    });
+    let found = supervisor::ProcessIdentity::of(worker.id());
+    let pid = i32::try_from(worker.id()).unwrap();
+    stopped_by_user(&files, vec![found]);
+    let reaped = std::thread::spawn(move || {
+        worker.wait().unwrap();
+    });
+
+    std::thread::scope(|scope| {
+        let terminate = scope.spawn(|| {
+            fixture.job(
+                "session-a",
+                json!({"job_id": "job-both", "action": "terminate"}),
+            )
+        });
+        until("the agent's request goes on", || {
+            !fixture.jobs.lock().ending.is_empty()
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            recorded_remaining(&files),
+            [found],
+            "the worker is not forgotten"
+        );
+        let exit = ExitRecord {
+            version: FORMAT_VERSION,
+            code: None,
+            signal: Some(15),
+            error: None,
+            timed_out: false,
+            log_bytes: 0,
+            log_truncated: false,
+            ended_at_ms: now_ms(),
+        };
+        write_atomic(&files.exit(), &exit).unwrap();
+        let result = terminate.join().unwrap();
+        assert!(!alive(pid), "{result}");
+        assert_eq!(result["terminated"], json!(true), "{result}");
+    });
+    reaped.join().unwrap();
+}
+
+#[test]
+fn a_person_can_end_what_the_agent_left_of_a_job() {
+    let fixture = Fixture::new();
+    let (pid, reaped) = job_with_leftover(&fixture, "job-agent", left_by_the_agent);
+    let stop = fixture.stop_in("session-a", "job-agent");
+    reaped.join().unwrap();
+    assert!(!alive(i32::try_from(pid).unwrap()));
+    assert!(stop.stopped, "{stop:?}");
+    let view = stop.job.unwrap();
+    assert!(!view.stopped_by_user, "the agent ended the job itself");
+    assert_eq!(view.remaining_processes, 0);
+    let again = fixture.stop_in("session-a", "job-agent");
+    assert!(!again.stopped, "nothing was left to end");
+}
+
+#[test]
+fn a_short_list_still_shows_a_job_that_left_something_running() {
+    let fixture = Fixture::new();
+    let (_, reaped) = job_with_leftover(&fixture, "job-left", left_by_the_agent);
+    for job in ["job-later", "job-last"] {
+        fixture.finished_job(job, b"");
+    }
+    let list = fixture.listed("session-a", 1);
+    assert_eq!(list.jobs[0].job_id, "job-left");
+    assert!(list.more);
+    assert!(fixture.stop_in("session-a", "job-left").stopped);
+    reaped.join().unwrap();
+}
+
+#[test]
+fn ending_the_session_ends_what_an_earlier_stop_left_behind() {
+    let fixture = Fixture::new();
+    let (pid, reaped) = job_with_leftover(&fixture, "job-left", stopped_by_user);
+    let files = fixture.files("job-left");
+    let known = fixture.jobs.terminate(&fixture.request("job-left")).known;
+    assert!(known);
+    assert!(!alive(i32::try_from(pid).unwrap()));
+    reaped.join().unwrap();
+    assert!(!files.user_stop().exists() && !files.record().exists());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn one_read_of_the_process_table_finds_all_of_a_job() {

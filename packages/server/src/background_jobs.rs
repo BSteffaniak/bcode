@@ -6,7 +6,8 @@
 //! host binds the job to the invoking plugin and to the session that owns the invocation; the
 //! plugin never names a session. The host then asks the plugin about the job until it exits or
 //! is unknown, and delivers the plugin's wording to the bound session at most once per job
-//! (keyed `job:<job>:exit`). Deleting the session terminates its jobs.
+//! (keyed `job:<job>:exit`). Deleting the session terminates its jobs, and what still runs of
+//! those that ended.
 //!
 //! Registrations are durable, because jobs outlive daemons. Each is a small file in the session
 //! store's `background-jobs/` directory (beside the session directories, which discovery
@@ -774,6 +775,7 @@ async fn ended_while_down(state: &ServerState, registration: &Registration, clai
     {
         tracing::warn!(plugin_id = registration.plugin_id, job_id = registration.job_id, %session, "background job of a deleted session was not terminated by its plugin");
     }
+    end_unfollowed(state, session).await;
     // Without its artifacts the job's supervisor stops it even if the plugin could not.
     if let Ok(root) = super::session_artifact_dir(state, session)
         && let Err(error) = super::remove_session_artifact_dir(&root)
@@ -995,6 +997,21 @@ pub async fn end_session(state: &ServerState, session_id: SessionId) {
         }
         if let Some(claim) = claim {
             claim.remove();
+        }
+    }
+    end_unfollowed(state, session_id).await;
+}
+
+/// Ask the plugins to terminate the jobs of a session that ended which run, or left processes, and
+/// are not followed: a registration goes when the end of its job was reported, also when an earlier
+/// stop could not end all of it. Only plugins that show their jobs can name them. Call it before the
+/// session's artifacts go, which name the processes.
+async fn end_unfollowed(state: &ServerState, session_id: SessionId) {
+    let list = super::background_job_operations::list(state, session_id).await;
+    for job in list.jobs.iter().filter(|job| job.can_stop()) {
+        let (plugin_id, job_id) = (&job.job.plugin_id, &job.job.job_id);
+        if !terminate(state, plugin_id, job_id, session_id).await {
+            tracing::warn!(plugin_id, job_id, %session_id, "what an ended session's background job left was not terminated");
         }
     }
 }
