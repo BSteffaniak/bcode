@@ -1771,6 +1771,31 @@ pub fn is_external_path(path: &str, cwd: &Path) -> bool {
     Places::new(cwd).find(path).is_outside()
 }
 
+/// The tools of Bcode that a native agent's own tools have as an alias.
+const NATIVE_COUNTERPARTS: [&str; 6] = [
+    "shell.run",
+    "filesystem.read",
+    "filesystem.write",
+    "filesystem.edit",
+    "web.fetch",
+    "web.search",
+];
+
+/// Whether `request` is for a native agent's own tool, which names a tool of Bcode as an alias.
+/// A tool of Bcode has its own name among its aliases too.
+#[must_use]
+pub fn is_native_tool(request: &EvaluateToolCallRequest) -> bool {
+    let is_counterpart = |name: &String| NATIVE_COUNTERPARTS.contains(&name.as_str());
+    !is_counterpart(&request.tool_name) && request.aliases.iter().any(is_counterpart)
+}
+
+/// Whether `request` is for a native tool whose name Bcode uses too, such as `edit`. That name is
+/// only one of its aliases and does not decide before them.
+#[must_use]
+pub fn has_shared_name(request: &EvaluateToolCallRequest) -> bool {
+    is_native_tool(request) && request.aliases.contains(&request.tool_name)
+}
+
 /// Whether the agent's tool map turns the tool on or off. Its own name decides before its
 /// aliases, and among these `false` wins.
 fn tool_enabled(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Option<bool> {

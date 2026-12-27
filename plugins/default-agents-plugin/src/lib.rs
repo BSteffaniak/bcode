@@ -6,7 +6,7 @@
 
 use bcode_agent_policy::{
     Action, AgentConfig, AgentPermissionConfig, BUILD_AGENT, PLAN_AGENT, active_tools_for,
-    agent_config, default_config as policy_default_config,
+    agent_config, default_config as policy_default_config, has_shared_name, is_native_tool,
 };
 use bcode_agent_profile::contract;
 use bcode_agent_profile::{
@@ -584,31 +584,17 @@ fn expose_claimed_tools(
     }
 }
 
-/// The tools of Bcode that a native agent's own tools have as an alias, and whether a native tool
-/// needs that one to be selected.
+/// The tools of Bcode that must be selected for a native agent's own tool of that kind to be on.
 ///
-/// Commands, reads and searches do not: whoever selects no tools of Bcode may want just the agent's own.
-const NATIVE_COUNTERPARTS: [(&str, bool); 6] = [
-    ("shell.run", false),
-    ("filesystem.read", false),
-    ("filesystem.write", true),
-    ("filesystem.edit", true),
-    ("web.fetch", true),
-    ("web.search", false),
-];
-
-/// Whether `request` is for a native agent's own tool, which names a tool of Bcode as an alias.
-/// A tool of Bcode has its own name among its aliases too.
-fn is_native_tool(request: &EvaluateToolCallRequest) -> bool {
-    let is_counterpart = |name: &str| NATIVE_COUNTERPARTS.iter().any(|(tool, _)| *tool == name);
-    !is_counterpart(&request.tool_name) && request.aliases.iter().any(|alias| is_counterpart(alias))
-}
+/// The other ones need not be: whoever selects no tools of Bcode may want just the agent's own
+/// commands, reads and searches.
+const NEEDED_COUNTERPARTS: [&str; 3] = ["filesystem.write", "filesystem.edit", "web.fetch"];
 
 /// Apply the `[tools]` selection for the evaluation of `request`.
 ///
 /// A native tool follows what the user turns off by one of its aliases. That an alias is merely
-/// not selected counts only for the [counterparts](NATIVE_COUNTERPARTS) that it needs. An alias
-/// that is also the tool's own name, such as `edit`, keeps what was decided for that name.
+/// not selected counts only for the [counterparts](NEEDED_COUNTERPARTS) that it needs. A
+/// [shared name](has_shared_name) is one more alias, so `true` for it does not outweigh a `false`.
 fn apply_tool_selection_for_evaluation(
     agent: &mut AgentConfig,
     tools_config: &bcode_config::ToolsConfig,
@@ -630,11 +616,23 @@ fn apply_tool_selection_for_evaluation(
             if *alias == request.tool_name {
                 continue;
             }
-            let needed = NATIVE_COUNTERPARTS.contains(&(alias.as_str(), true));
+            let needed = NEEDED_COUNTERPARTS.contains(&alias.as_str());
             if !needed && !disabled.contains(alias) && agent.tools.get(alias) == Some(&false) {
                 agent.tools.remove(alias);
             }
         }
+    }
+    if has_shared_name(request)
+        && !native_is_off
+        && tools_config.default != bcode_config::ToolDefaultMode::All
+        && !disabled.contains(&request.tool_name)
+        && request
+            .aliases
+            .iter()
+            .any(|alias| agent.tools.get(alias) == Some(&false))
+    {
+        // The entry would decide as the tool's own. Without it the other aliases do.
+        agent.tools.remove(&request.tool_name);
     }
 }
 
@@ -1181,7 +1179,8 @@ struct PolicySource {
 
 impl PolicySource {
     /// Turn the requested tool off when the configuration does so by an alias and does not name
-    /// the tool itself. The built-in defaults name each tool, and would win over the alias.
+    /// the tool itself. The built-in defaults name each tool, and would win over the alias. A
+    /// [shared name](has_shared_name) does not name the native tool itself.
     ///
     /// `rules_of` is the agent whose rules `agent` has.
     fn turn_off_by_alias(
@@ -1193,7 +1192,7 @@ impl PolicySource {
         let Some(configured) = self.configured_tools.get(rules_of) else {
             return;
         };
-        if !configured.contains_key(&request.tool_name)
+        if (has_shared_name(request) || !configured.contains_key(&request.tool_name))
             && request
                 .aliases
                 .iter()
@@ -2765,7 +2764,6 @@ command_patterns = { "docker <options>* prune" = "deny" }
         assert_eq!(decide(taken_back, "rm x"), AgentDecision::Allow);
     }
 
-    /// The answer about `tool` in `/work` under `effective` and the runtime state `state`.
     /// The answer to `build` about a call of a tool of Bcode, with the aliases that the server
     /// sends: the tool's own name, its category and what its plugin declares.
     fn answer(
@@ -3124,6 +3122,58 @@ edit = { "/work/locked" = "deny" }
             read("/work/a"),
         );
         assert_eq!(response.decision, Allow);
+    }
+
+    #[test]
+    fn a_name_that_a_native_tool_shares_with_bcode_does_not_turn_it_on_again() {
+        use AgentDecision::{Allow, Deny};
+        const PLAN: &str = "[agent.plan.permission]\nedit = { \"**\" = \"allow\" }\n";
+        const DISABLED: &str = "[tools]\ndisabled = [\"filesystem.edit\"]\n";
+        const ALL: &str = "[tools]\ndefault = \"all\"\n";
+        const NONE: &str = "[tools]\ndefault = \"none\"\n";
+        const ONLY_EDIT: &str = "[tools]\ndefault = \"none\"\nenabled = [\"filesystem.edit\"]\n";
+        const EDIT_ON: &str = "edit = true\n\"filesystem.edit\" = false";
+        const EDIT_OFF: &str = "edit = false\n\"filesystem.edit\" = true";
+        for (agent, selection, tools, expected) in [
+            (BUILD_AGENT, "", EDIT_OFF, Deny),
+            (BUILD_AGENT, "", EDIT_ON, Deny),
+            (BUILD_AGENT, ALL, EDIT_ON, Deny),
+            (PLAN_AGENT, "", "edit = true", Deny),
+            (BUILD_AGENT, DISABLED, "edit = true", Deny),
+            (BUILD_AGENT, NONE, "edit = true", Deny),
+            (BUILD_AGENT, "", "edit = true", Allow),
+            (BUILD_AGENT, ALL, "edit = true", Allow),
+            (BUILD_AGENT, ONLY_EDIT, "edit = true", Allow),
+            (PLAN_AGENT, "", "\"filesystem.edit\" = true", Allow),
+            // This agent has no built-in map, so the category alone turns the tool on.
+            ("custom", "", "edit = true", Allow),
+        ] {
+            let effective = format!("{RULES}{PLAN}{selection}");
+            let state = format!(
+                "[agent.{agent}.tools]\n{tools}\n\
+                 [agent.custom.permission]\nedit = {{ \"**\" = \"allow\" }}\n"
+            );
+            // `Edit` belongs to the native tool alone, and has no entry here.
+            for tool in ["edit", "Edit"] {
+                let aliases = ["filesystem.edit", "edit"];
+                let operation = edit("/work/a");
+                let response =
+                    answer_as(agent, Some(&effective), &state, tool, &aliases, operation);
+                assert_eq!(
+                    response.decision, expected,
+                    "{tool} of {agent}: {selection}{tools}"
+                );
+            }
+        }
+        let own = answer_as(
+            BUILD_AGENT,
+            Some(RULES),
+            "[agent.build.tools]\nEdit = true\nedit = false\n",
+            "Edit",
+            &["filesystem.edit", "edit"],
+            edit("/work/a"),
+        );
+        assert_eq!(own.decision, Allow);
     }
 
     #[test]
