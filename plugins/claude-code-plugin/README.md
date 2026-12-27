@@ -151,8 +151,8 @@ interrupts and tool-queue drains are never queued behind it.
   create and resume end to end.
 * Public `native_login_handoff_data(instance, options)` returns a versioned,
   namespace-bound direct-execution plan (`HarnessLoginPlan`). The plugin serves it
-  through `harness-terminal-auth/v1`, operation `prepare_login`, without starting a
-  runtime or process. The client runs this plan on a user-authorized
+  through `harness-terminal-auth/v1`, operation `prepare_login`, which launches only the
+  version probe, never the login. The client runs this plan on a user-authorized
   terminal: it verifies the expected version, clears the ambient environment, uses the
   plan's complete allowlisted environment, then has native status reinspected.
   The shared `NativeHandoff` interaction still carries only a request ID; this
