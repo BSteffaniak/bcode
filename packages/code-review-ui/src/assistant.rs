@@ -113,7 +113,8 @@ pub enum LinkRequest {
         /// Context blocks (the section and its citations).
         context: Vec<crate::host::ContextBlock>,
         /// Reported back to the screen once the message's turn ended (see
-        /// [`next_guide_ticket`]).
+        /// [`next_guide_ticket`]). Messages the app sends on its own have one, and what the
+        /// reviewer asked has none.
         ticket: Option<u64>,
     },
     /// Open the guide: its panel where the screen has room for it, else the assistant's Guide

@@ -1444,6 +1444,41 @@ async fn words_that_no_person_wrote_do_not_start_a_skill() {
     daemon.server.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spawn_without_an_origin_does_not_start_a_skill() {
+    let root = tempfile::tempdir().unwrap();
+    let mode = bcode_config::SkillAutoActivateMode::On;
+    let (daemon, session, _) = daemon_with_deploy_skill(root.path(), mode).await;
+    let client = daemon.client();
+    let child = SessionId::new();
+    let request = bcode_session_models::SessionSpawnRequest {
+        version: 1,
+        creation: bcode_session_models::SessionChildCreateRequest {
+            child_id: child,
+            parent_id: session,
+            name: None,
+            working_directory: root.path().to_path_buf(),
+        },
+        worktree_directory: None,
+        input: "deploy it".to_owned(),
+        admission: bcode_session_models::TurnAdmissionMetadata::default(),
+        auth_profile: None,
+        managed: None,
+        delegation: None,
+    };
+    // Without a client's configuration the child uses the daemon's.
+    let spawned = Box::pin(crate::session_spawning::spawn(
+        &daemon.state,
+        ClientId::new(),
+        request,
+    ))
+    .await;
+    assert_eq!(spawned.failure, None);
+    assert_eq!(matched_since(&client, child, 0).await, only_suggested());
+    daemon.state.request_shutdown();
+    daemon.server.abort();
+}
+
 /// The skill that the turn of `message` gets when it goes on after a restart.
 async fn resumed_skill(
     state: &ServerState,

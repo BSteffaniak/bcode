@@ -174,6 +174,45 @@ pub struct TurnRequest {
     /// Exact tool names the turn may be offered (intersected with the profile by Bcode); every
     /// tool of the profile when `None`.
     pub tool_allowlist: Option<Vec<String>>,
+    /// Names the app's own work the message belongs to, such as a guide's fan-out. `None` for
+    /// what the reviewer asked: Bcode starts skills only for a person's words.
+    pub correlation_id: Option<String>,
+}
+
+impl TurnRequest {
+    /// The message's text and the metadata its turn is admitted with.
+    fn into_admission(self) -> (String, bcode_session_models::TurnAdmissionMetadata) {
+        let mut context = bcode_session_models::TurnContext::default();
+        for block in self.context {
+            let target = if block.request_only {
+                &mut context.request_only
+            } else {
+                &mut context.blocks
+            };
+            target.push(bcode_session_models::TurnContextBlock::new(
+                block.label,
+                block.text,
+            ));
+        }
+        let origin = self
+            .correlation_id
+            .map(|correlation_id| bcode_session_models::TurnOrigin {
+                producer: REVIEW_SESSION_APP_ID.to_owned(),
+                correlation_id: Some(correlation_id),
+                display_label: Some(REVIEW_SESSION_DISPLAY_NAME.to_owned()),
+            });
+        let admission = bcode_session_models::TurnAdmissionMetadata {
+            origin,
+            execution: bcode_session_models::TurnExecutionOptions {
+                agent_profile: self.agent,
+                tool_allowlist: self.tool_allowlist,
+                ..bcode_session_models::TurnExecutionOptions::default()
+            },
+            context,
+            ..bcode_session_models::TurnAdmissionMetadata::default()
+        };
+        (self.text, admission)
+    }
 }
 
 /// A model Bcode offers, as the review app lists it.
@@ -1095,31 +1134,11 @@ impl ReviewHost for StandaloneHost {
         let bcode = Arc::clone(&self.bcode);
         Box::pin(async move {
             let id = parse_session(&session_id)?;
-            let mut context = bcode_session_models::TurnContext::default();
-            for block in request.context {
-                let target = if block.request_only {
-                    &mut context.request_only
-                } else {
-                    &mut context.blocks
-                };
-                target.push(bcode_session_models::TurnContextBlock::new(
-                    block.label,
-                    block.text,
-                ));
-            }
-            let admission = bcode_session_models::TurnAdmissionMetadata {
-                execution: bcode_session_models::TurnExecutionOptions {
-                    agent_profile: request.agent,
-                    tool_allowlist: request.tool_allowlist,
-                    ..bcode_session_models::TurnExecutionOptions::default()
-                },
-                context,
-                ..bcode_session_models::TurnAdmissionMetadata::default()
-            };
+            let (text, admission) = request.into_admission();
             bcode
                 .client()
                 .await?
-                .submit_turn(id, request.text, admission)
+                .submit_turn(id, text, admission)
                 .await
                 .map(drop)
                 .map_err(|error| bcode.failure(&error))
@@ -2027,6 +2046,28 @@ fn user_texts(events: &[bcode_session_models::SessionEvent]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_apps_own_messages_name_an_origin() {
+        let origin = |correlation_id: Option<&str>| {
+            let request = TurnRequest {
+                text: "write your area".to_owned(),
+                correlation_id: correlation_id.map(str::to_owned),
+                ..TurnRequest::default()
+            };
+            let (text, admission) = request.into_admission();
+            assert_eq!(text, "write your area");
+            assert_eq!(admission.validate(), Ok(()));
+            admission
+                .origin
+                .map(|origin| (origin.producer, origin.correlation_id))
+        };
+        assert_eq!(origin(None), None);
+        assert_eq!(
+            origin(Some("child")),
+            Some((REVIEW_SESSION_APP_ID.to_owned(), Some("child".to_owned())))
+        );
+    }
 
     #[test]
     fn turns_count_activated_submissions_and_older_user_messages() {

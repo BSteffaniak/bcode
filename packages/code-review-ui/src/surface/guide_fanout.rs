@@ -680,7 +680,7 @@ impl ReviewSurface {
                     text: fanout::refresh_prompt(&sections),
                     grant: Some(grant),
                     context: Vec::new(),
-                    ticket: None,
+                    ticket: Some(crate::assistant::next_guide_ticket()),
                 });
                 self.set_status(
                     format!(
@@ -2493,6 +2493,7 @@ async fn spawn_child(
             text: prompt,
             context,
             agent: Some(profile.to_owned()),
+            correlation_id: Some(child.clone()),
             ..TurnRequest::default()
         },
     )

@@ -3840,19 +3840,43 @@ async fn create_blims_agent_conversation(
     })
 }
 
+/// Send a prompt that Blims wrote about `subject`, the ID of a task, a conversation or the like.
+/// It names its origin, so that Bcode does not take it for a person's words.
+async fn send_prepared_prompt(
+    client: &BcodeClient,
+    session: SessionId,
+    prompt: String,
+    subject: String,
+) -> Result<(), CliError> {
+    let admission = bcode_session_models::TurnAdmissionMetadata {
+        origin: Some(bcode_session_models::TurnOrigin {
+            producer: "bcode.blims".to_owned(),
+            correlation_id: Some(subject),
+            display_label: Some("Blims".to_owned()),
+        }),
+        ..bcode_session_models::TurnAdmissionMetadata::default()
+    };
+    match client.submit_turn(session, prompt, admission).await? {
+        bcode_session_models::TurnAdmission::Rejected(reason) => Err(CliError::Blims(format!(
+            "the session refused the prompt: {reason:?}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 async fn create_agent_talk_session(
     prompt: &AgentTalkPrompt,
 ) -> Result<bcode_session_models::SessionSummary, CliError> {
     let session = blims_client()
         .create_session(Some(format!("Blims talk: {}", prompt.agent_id)))
         .await?;
-    blims_client()
-        .send_user_message(
-            session.id,
-            prompt.prompt.clone(),
-            bcode_ipc::PromptPlacement::FollowUp,
-        )
-        .await?;
+    send_prepared_prompt(
+        &blims_client(),
+        session.id,
+        prompt.prompt.clone(),
+        prompt.conversation_id.clone(),
+    )
+    .await?;
     record_blims_conversation(prompt, &session.id).await?;
     Ok(session)
 }
@@ -3883,13 +3907,13 @@ async fn start_blims_task_work(output: &mut CliOutput, task_id: String) -> Resul
     let session = worktree.session.as_ref().ok_or_else(|| {
         CliError::Blims("task worktree creation did not return a session".to_string())
     })?;
-    BcodeClient::default_endpoint()
-        .send_user_message(
-            session.id,
-            prompt.prompt.clone(),
-            bcode_ipc::PromptPlacement::FollowUp,
-        )
-        .await?;
+    send_prepared_prompt(
+        &BcodeClient::default_endpoint(),
+        session.id,
+        prompt.prompt.clone(),
+        prompt.task_id.clone(),
+    )
+    .await?;
     output.line(format_args!(
         "task work session for {} as {}: {}",
         prompt.task_id, prompt.agent_id, session.id
@@ -4422,13 +4446,13 @@ async fn create_blims_prepared_ai_work_session(
     let session = blims_client()
         .create_session(Some(format!("Blims AI work: {}", work.id)))
         .await?;
-    blims_client()
-        .send_user_message(
-            session.id,
-            work.prompt.clone(),
-            bcode_ipc::PromptPlacement::FollowUp,
-        )
-        .await?;
+    send_prepared_prompt(
+        &blims_client(),
+        session.id,
+        work.prompt.clone(),
+        work.id.clone(),
+    )
+    .await?;
     Ok((work, session))
 }
 
@@ -5160,13 +5184,13 @@ async fn start_blims_initiative_plan(
     let session = BcodeClient::default_endpoint()
         .create_session(Some(format!("Blims plan: {}", prompt.initiative_id)))
         .await?;
-    BcodeClient::default_endpoint()
-        .send_user_message(
-            session.id,
-            prompt.prompt,
-            bcode_ipc::PromptPlacement::FollowUp,
-        )
-        .await?;
+    send_prepared_prompt(
+        &BcodeClient::default_endpoint(),
+        session.id,
+        prompt.prompt,
+        prompt.initiative_id.clone(),
+    )
+    .await?;
     output.line(format_args!("planning session: {}", session.id));
     output.line(format_args!(
         "When the AI returns JSON, import it with: bcode blims initiative import-plan {} '<json>'",
