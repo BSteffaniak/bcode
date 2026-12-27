@@ -229,4 +229,15 @@ fn a_limit_is_told_with_whether_the_agent_goes_on() {
     // What waits behind the limit does not run.
     assert_eq!(told(&[Queued], false), limited(false));
     assert_eq!(told(&[Running], false), AgentState::Working);
+    // One that a limit stopped stays that until the limit ends, whatever its Bcode still has open.
+    let until = |until_ms| {
+        let outcome = SessionGlanceOutcome::UsageLimit {
+            reason: None,
+            until_ms: Some(until_ms),
+            goes_on: false,
+        };
+        state(&[Running], Some(outcome), Vec::new(), 100, 100)
+    };
+    assert!(matches!(until(101), AgentState::UsageLimit { .. }));
+    assert_eq!(until(100), AgentState::Working);
 }

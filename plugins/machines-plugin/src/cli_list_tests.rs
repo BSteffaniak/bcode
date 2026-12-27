@@ -1,5 +1,9 @@
 use super::*;
-use crate::find::tests::{Fake, Fakes, machine};
+use crate::{
+    find::tests::{Fake, Fakes, machine},
+    fleet::{Fleet, limited, session, working},
+};
+use bcode_session_models::{SessionActivityState, SessionGlanceOutcome};
 
 #[tokio::test]
 async fn a_list_that_may_not_be_whole_fails() {
@@ -25,4 +29,42 @@ async fn a_list_that_may_not_be_whole_fails() {
             assert_eq!(sessions(&providers, None, json).await.is_ok(), is_whole);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_at_a_usage_limit_is_not_listed_as_working() {
+    let fleet = Fleet::new(["web"]);
+    let outcome = SessionGlanceOutcome::UsageLimit {
+        reason: None,
+        until_ms: Some(now() * 1000 + 125 * 60_000 + 30_000),
+        goes_on: false,
+    };
+    let running = [SessionActivityState::Running];
+    let open = session("Open", &running, Some(outcome), 1);
+    fleet.agents("web", &[working("Works"), open, limited("Waits", true)]);
+    let fakes = fleet.fakes();
+    let found = find_sessions(&fakes.providers(), Some("web")).await;
+    let (found, _) = found.expect("sessions");
+    let told = |title: &str| {
+        let one = found
+            .iter()
+            .find(|one| one.session.display_title() == title);
+        let one = one.expect("session");
+        (
+            one.label(),
+            one.json()["doing"].clone(),
+            one.json()["limit"]["goes_on"].clone(),
+        )
+    };
+    let null = serde_json::Value::Null;
+    // The `bcode` here does not tell what runs, so nothing is said of the first.
+    assert_eq!(told("Works"), (None, null.clone(), null));
+    let (label, doing, goes_on) = told("Open");
+    assert_eq!(label.as_deref(), Some("at a usage limit, ends in 2h05m"));
+    assert_eq!((doing, goes_on), ("limited".into(), false.into()));
+    let label = told("Waits").0.expect("label");
+    assert!(
+        label.starts_with("waits for a usage limit, ends in 1h"),
+        "{label}"
+    );
 }

@@ -468,6 +468,12 @@ pub const fn word(state: &AgentState) -> &'static str {
     }
 }
 
+/// When a usage limit ends, which is at this time.
+pub fn ends_in(until_ms: u64) -> String {
+    let left = until_ms.saturating_sub(current_unix_timestamp_ms());
+    format!("ends in {}", span(left))
+}
+
 /// A time span, such as `3m` or `2h05m`.
 pub fn span(milliseconds: u64) -> String {
     let minutes = milliseconds / MINUTE;
@@ -570,12 +576,7 @@ fn detail(agent: &AgentStatus) -> String {
         AgentState::UsageLimit {
             reason, until_ms, ..
         } => {
-            let ends = until_ms.map(|until| {
-                format!(
-                    "ends in {}",
-                    span(until.saturating_sub(current_unix_timestamp_ms()))
-                )
-            });
+            let ends = until_ms.map(ends_in);
             let parts: Vec<_> = ends
                 .into_iter()
                 .chain(reason.as_deref().map(clipped))

@@ -328,7 +328,11 @@ fn state(
             reason,
             until_ms,
             goes_on,
-        }) if goes_on || !has(Activity::Running) => {
+        }) if goes_on
+            || !has(Activity::Running)
+            // Its turn may stay open although the limit stopped it.
+            || until_ms.is_some_and(|until| until > observed_at_ms) =>
+        {
             return AgentState::UsageLimit {
                 reason,
                 until_ms,

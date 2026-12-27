@@ -11,7 +11,7 @@ use crate::{
     find::{Looked, Purpose, all_machines, find, look_up, missing},
     install,
     layers::{self, Layer},
-    overview,
+    look, overview,
     packs::Packs,
     providers::{self, Provider, Providers},
     record::{self, Named, Record},
@@ -24,7 +24,7 @@ use crate::{
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
-    Ability, Ending, Losses, Machine, MachineCreateRequest, MachineState, SnapshotState,
+    Ability, AgentState, Ending, Losses, Machine, MachineCreateRequest, MachineState, SnapshotState,
 };
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
 use bcode_session_models::{SessionId, SessionSummary};
@@ -2303,8 +2303,59 @@ async fn session_directory(
         .ok_or_else(|| format!("{name} has no session {session}; see `bcode machine sessions`"))
 }
 
-/// Ask every running machine at once. One that does not answer hides none of the others.
-async fn sessions(providers: &Providers<'_>, name: Option<&str>, json: bool) -> Result<(), String> {
+/// A session as `sessions` shows it.
+struct FoundSession {
+    machine: String,
+    session: SessionSummary,
+    doing: Option<Doing>,
+    /// The usage limit that its agent is at.
+    limit: Option<AgentState>,
+}
+
+impl FoundSession {
+    fn json(&self) -> serde_json::Value {
+        let mut found = serde_json::json!({
+            "machine": self.machine, "session": self.session, "doing": self.doing
+        });
+        if let Some(AgentState::UsageLimit {
+            until_ms, goes_on, ..
+        }) = &self.limit
+        {
+            found["doing"] = "limited".into();
+            found["limit"] = serde_json::json!({"until_ms": until_ms, "goes_on": goes_on});
+        }
+        found
+    }
+
+    /// What its agent does, unless it does nothing.
+    fn label(&self) -> Option<String> {
+        match &self.limit {
+            Some(limit @ AgentState::UsageLimit { until_ms, .. }) => {
+                let ends = until_ms.map(|until| format!(", {}", overview::ends_in(until)));
+                Some(overview::word(limit).to_owned() + &ends.unwrap_or_default())
+            }
+            _ => self.doing.map(|doing| doing.label().to_owned()),
+        }
+    }
+}
+
+/// The agents of a machine that are at a usage limit. Without an answer nothing is known of any.
+async fn limits(provider: &Provider<'_>, machine: &Machine) -> BTreeMap<SessionId, AgentState> {
+    let look = look::look(provider, machine, look::At::Agents, look::LIMIT).await;
+    let agents = look.map_or_default(|look| look.agents);
+    let limited = |state: &AgentState| matches!(state, AgentState::UsageLimit { .. });
+    (agents.into_iter())
+        .filter(|agent| limited(&agent.state))
+        .map(|agent| (agent.session_id, agent.state))
+        .collect()
+}
+
+/// Ask every running machine at once. One that does not answer hides none of the others. Returns also
+/// whether all were asked.
+async fn find_sessions(
+    providers: &Providers<'_>,
+    name: Option<&str>,
+) -> Result<(Vec<FoundSession>, Result<(), String>), String> {
     let (machines, whole) = if let Some(name) = name {
         let (provider, machine) = find(providers, name).await?;
         (vec![(provider, provider.usable(machine)?)], Ok(()))
@@ -2322,42 +2373,49 @@ async fn sessions(providers: &Providers<'_>, name: Option<&str>, json: bool) -> 
             let answer = tokio::time::timeout(SESSIONS_LIMIT, answer)
                 .await
                 .unwrap_or_else(|_| Err("did not answer".to_owned()));
-            (&*machine.name, answer)
+            let limits = match &answer {
+                Ok(_) => limits(provider, machine).await,
+                Err(_) => BTreeMap::new(),
+            };
+            (&machine.name, answer, limits)
         });
     let mut found = Vec::new();
-    for (machine, answer) in futures_util::future::join_all(asked).await {
+    for (machine, answer, mut limits) in futures_util::future::join_all(asked).await {
         match answer {
             Ok(output) => {
                 let doing = work::doing(&output);
-                found.extend(summaries(&output).map(|session| {
-                    let doing = doing.get(&session.id).copied();
-                    (machine, session, doing)
+                found.extend(summaries(&output).map(|session| FoundSession {
+                    machine: machine.clone(),
+                    doing: doing.get(&session.id).copied(),
+                    limit: limits.remove(&session.id),
+                    session,
                 }));
             }
             Err(error) if name.is_some() => return Err(error),
             Err(error) => eprintln!("{machine}: {error}"),
         }
     }
-    found.sort_by_key(|(_, session, _)| std::cmp::Reverse(session.updated_at_ms));
+    found.sort_by_key(|found| std::cmp::Reverse(found.session.updated_at_ms));
+    Ok((found, whole))
+}
+
+async fn sessions(providers: &Providers<'_>, name: Option<&str>, json: bool) -> Result<(), String> {
+    let (found, whole) = find_sessions(providers, name).await?;
     if json {
-        let found: Vec<_> = found
-            .iter()
-            .map(|(machine, session, doing)| {
-                serde_json::json!({"machine": machine, "session": session, "doing": doing})
-            })
-            .collect();
+        let found: Vec<_> = found.iter().map(FoundSession::json).collect();
         println!(
             "{}",
             serde_json::to_string_pretty(&found).map_err(|error| error.to_string())?
         );
     } else {
-        for (machine, session, doing) in found {
+        for found in found {
             println!(
-                "{machine}\t{}\t{}\t{}{}",
-                session.id,
-                printable(&session.working_directory.to_string_lossy()),
-                printable(session.display_title()),
-                doing.map_or_else(String::new, |doing: Doing| format!("\t{}", doing.label()))
+                "{}\t{}\t{}\t{}{}",
+                found.machine,
+                found.session.id,
+                printable(&found.session.working_directory.to_string_lossy()),
+                printable(found.session.display_title()),
+                (found.label()).map_or_else(String::new, |label| format!("\t{label}"))
             );
         }
     }
