@@ -810,6 +810,66 @@ async fn remove_session_runtime_if_current(
     }
 }
 
+/// A follow-up counted before it is sent, so that its runtime does not retire.
+///
+/// Dropped before the command is sent, also because the sender was cancelled, it takes the count
+/// back: with a count and no command the runtime would never retire.
+struct FollowupReservation {
+    queued_followups: Option<Arc<ActivityCounter>>,
+    /// Follow-ups counted before this one.
+    before: usize,
+}
+
+impl FollowupReservation {
+    fn new(handle: &SessionRuntimeHandle) -> Self {
+        Self {
+            before: handle.queued_followups.fetch_add(1, Ordering::AcqRel),
+            queued_followups: Some(Arc::clone(&handle.queued_followups)),
+        }
+    }
+
+    /// The command is in the channel: whoever takes it from there takes the count back.
+    fn sent(mut self) {
+        self.queued_followups = None;
+    }
+}
+
+impl Drop for FollowupReservation {
+    fn drop(&mut self) {
+        if let Some(queued_followups) = &self.queued_followups {
+            queued_followups.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// End an idle runtime, unless a follow-up was sent to it meanwhile. Closes its channels.
+///
+/// Follow-ups are counted while holding the same lock (see [`session_runtime_handle_with`]), so
+/// one either keeps this runtime alive or goes to the next. Otherwise a command sent while the
+/// runtime makes sure that it is idle is dropped with its channel, and whoever waits for its
+/// result is never told.
+async fn retire_session_runtime(
+    state: &ServerState,
+    session_id: SessionId,
+    current_turn: &Arc<Mutex<Option<RuntimeCurrentTurn>>>,
+    queued_followups: &ActivityCounter,
+    followup_commands: &mut mpsc::Receiver<FollowupCommand>,
+) -> bool {
+    let mut runtimes = state.session_runtimes.lock_for(session_id).await;
+    if queued_followups.load(Ordering::Acquire) > 0 || !followup_commands.is_empty() {
+        return false;
+    }
+    followup_commands.close();
+    if runtimes
+        .get(&session_id)
+        .is_some_and(|handle| Arc::ptr_eq(&handle.current_turn, current_turn))
+    {
+        runtimes.remove(&session_id);
+    }
+    drop(runtimes);
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SessionRuntimePhase {
     #[default]
@@ -12980,7 +13040,8 @@ async fn wake_pending_submission(
     runtime_context: Option<ClientRuntimeContext>,
     ownership: bcode_session::SessionOwnershipGuard,
 ) {
-    handle.queued_followups.fetch_add(1, Ordering::AcqRel);
+    let reservation = FollowupReservation::new(handle);
+    // If this fails, the actor also discovers durable pending work; channels only carry hints.
     if handle
         .followup_commands
         .send(FollowupCommand::ExecuteSubmission {
@@ -12989,10 +13050,9 @@ async fn wake_pending_submission(
             ownership,
         })
         .await
-        .is_err()
+        .is_ok()
     {
-        handle.queued_followups.fetch_sub(1, Ordering::AcqRel);
-        // The actor also discovers durable pending work; channels only carry dispatch hints.
+        reservation.sent();
     }
 }
 
@@ -13722,8 +13782,10 @@ async fn enqueue_followup_command(
     command: FollowupCommand,
 ) -> Result<MessageQueueStatus, ServerError> {
     state.sessions.session_summary(session_id).await?;
-    let handle = session_runtime_handle(state, session_id).await;
-    let pending_before = handle.queued_followups.fetch_add(1, Ordering::AcqRel);
+    // Counted before the runtime can retire, so the command is not dropped with its channel.
+    let (handle, reservation) =
+        session_runtime_handle_with(state, session_id, FollowupReservation::new).await;
+    let pending_before = reservation.before;
     let queued = pending_before > 0 || handle.phase.lock().await.has_active_work();
     let queue_position = queued.then(|| usize_to_u32_saturating(pending_before.saturating_add(1)));
     let disposition = if queued {
@@ -13732,13 +13794,14 @@ async fn enqueue_followup_command(
         bcode_ipc::MessageAcceptanceDisposition::StartedTurn
     };
     if handle.followup_commands.send(command).await.is_ok() {
+        reservation.sent();
         return Ok(MessageQueueStatus {
             queued,
             queue_position,
             disposition,
         });
     }
-    handle.queued_followups.fetch_sub(1, Ordering::AcqRel);
+    drop(reservation);
 
     remove_session_runtime_if_current(state, session_id, &handle.current_turn).await;
     Err(bcode_session::SessionError::NotFound(session_id).into())
@@ -13843,9 +13906,23 @@ async fn session_runtime_handle(
     state: &Arc<ServerState>,
     session_id: SessionId,
 ) -> SessionRuntimeHandle {
+    session_runtime_handle_with(state, session_id, |_| ())
+        .await
+        .0
+}
+
+/// The session's runtime, started if there is none, and what `reserve` made of it.
+///
+/// `reserve` runs before the runtime can retire: a follow-up counted there will be taken from the
+/// channel, however late it is sent.
+async fn session_runtime_handle_with<T>(
+    state: &Arc<ServerState>,
+    session_id: SessionId,
+    reserve: impl FnOnce(&SessionRuntimeHandle) -> T + Send,
+) -> (SessionRuntimeHandle, T) {
     let mut runtimes = state.session_runtimes.lock_for(session_id).await;
     if let Some(handle) = runtimes.get(&session_id) {
-        return handle.clone();
+        return (handle.clone(), reserve(handle));
     }
 
     let (followup_commands, followup_receiver) = mpsc::channel(128);
@@ -13877,6 +13954,7 @@ async fn session_runtime_handle(
         current_turn: Arc::clone(&current_turn),
     };
     runtimes.insert(session_id, handle.clone());
+    let reserved = reserve(&handle);
     drop(runtimes);
     let state_for_runtime = Arc::clone(state);
     tokio::spawn(async move {
@@ -13892,7 +13970,7 @@ async fn session_runtime_handle(
         ))
         .await;
     });
-    handle
+    (handle, reserved)
 }
 
 const MAX_RETAINED_DISPATCH_HINTS: usize = 128;
@@ -14582,7 +14660,9 @@ async fn run_session_runtime(
     phase: Arc<ActivityMutex<SessionRuntimePhase>>,
     current_turn: Arc<Mutex<Option<RuntimeCurrentTurn>>>,
 ) {
-    Box::pin(run_session_runtime_inner(
+    // The deepest future of the server. Erasing its type gives the compiler a fresh start to prove
+    // it `Send`, separately from the tasks that spawn it.
+    let running: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(run_session_runtime_inner(
         state,
         session_id,
         followup_commands,
@@ -14591,8 +14671,8 @@ async fn run_session_runtime(
         queued_followups,
         phase,
         current_turn,
-    ))
-    .await;
+    ));
+    running.await;
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -14673,22 +14753,38 @@ async fn run_session_runtime_inner(
             idle_since = Instant::now();
         } else if idle_since.elapsed() >= Duration::from_secs(2) {
             let lock = turn_admission_lock(&state, session_id).await;
-            let _guard = lock.lock().await;
-            if followup_commands.channel.is_empty()
-                && queued_followups.load(Ordering::Acquire) == 0
-                && current_turn.lock().await.is_none()
+            let guard = lock.lock().await;
+            // A statement of its own releases the turn before the runtimes are locked.
+            let idle = current_turn.lock().await.is_none()
                 && state
                     .sessions
                     .pending_submissions(session_id, None, 1)
                     .await
-                    .is_ok_and(|pending| pending.is_empty())
-            {
-                followup_commands.channel.close();
+                    .is_ok_and(|pending| pending.is_empty());
+            let retired = idle
+                && retire_session_runtime(
+                    &state,
+                    session_id,
+                    &current_turn,
+                    &queued_followups,
+                    &mut followup_commands.channel,
+                )
+                .await;
+            if retired {
+                state.stalled_submissions.clear_session(session_id);
                 steering_commands.close();
                 cancel_commands.close();
-                state.stalled_submissions.clear_session(session_id);
-                remove_session_runtime_if_current(&state, session_id, &current_turn).await;
-                break;
+                drop(guard);
+                // Answer cancellations sent before the channel closed: nothing runs here.
+                service_cancel_commands(
+                    &state,
+                    session_id,
+                    &mut cancel_commands,
+                    &mut followup_commands,
+                    queued_followups.as_ref(),
+                )
+                .await;
+                return;
             }
             idle_since = Instant::now();
         }
@@ -58166,6 +58262,96 @@ library = "libbcode_shell_plugin.dylib"
                 .await
                 .contains_key(&session_id)
         );
+    }
+
+    /// A runtime that finds itself idle still has to look at the session's turn and stored
+    /// prompts. What is sent meanwhile must run, not vanish with the runtime.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_sent_while_the_runtime_retires_is_answered() {
+        let workspace = tempfile::tempdir().expect("retiring runtime workspace");
+        let sessions =
+            SessionManager::persistent(workspace.path().join("sessions")).expect("sessions");
+        let session_id = sessions
+            .create_session(None, workspace.path().to_path_buf())
+            .await
+            .expect("session")
+            .id;
+        let state = Arc::new(test_server_state(sessions));
+        let handle = session_runtime_handle(&state, session_id).await;
+
+        // Holds the runtime in the middle of its decision, which it makes under this lock.
+        let current_turn = handle.current_turn.lock().await;
+        let admission = turn_admission_lock(&state, session_id).await;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while admission.try_lock().is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the idle runtime decides whether to retire");
+        let answer = enqueue_rebuild_summary_command(
+            &state,
+            ClientId::new(),
+            SessionModelSelection::default(),
+            bcode_session_models::SessionSummaryRebuildRequest {
+                session_id,
+                expected_marker: 0,
+                budget: bcode_session_models::SessionSummaryRebuildBudget::default(),
+            },
+        )
+        .await
+        .expect("command accepted");
+        drop(state);
+        drop(current_turn);
+
+        // The session is empty, so what the answer says does not matter here.
+        let _answer = tokio::time::timeout(Duration::from_secs(60), answer)
+            .await
+            .expect("command finishes")
+            .expect("an accepted command is answered");
+    }
+
+    /// A count that no command follows would keep the runtime for ever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_sender_takes_back_its_queued_command() {
+        let workspace = tempfile::tempdir().expect("cancelled sender workspace");
+        let sessions =
+            SessionManager::persistent(workspace.path().join("sessions")).expect("sessions");
+        let session_id = sessions
+            .create_session(None, workspace.path().to_path_buf())
+            .await
+            .expect("session")
+            .id;
+        let state = Arc::new(test_server_state(sessions));
+        let handle = session_runtime_handle(&state, session_id).await;
+
+        // The runtime cannot retire before the sender counts its command, and the sender then waits
+        // for the phase.
+        let current_turn = handle.current_turn.lock().await;
+        let phase = handle.phase.lock().await;
+        let sender = enqueue_rebuild_summary_command(
+            &state,
+            ClientId::new(),
+            SessionModelSelection::default(),
+            bcode_session_models::SessionSummaryRebuildRequest {
+                session_id,
+                expected_marker: 0,
+                budget: bcode_session_models::SessionSummaryRebuildBudget::default(),
+            },
+        );
+        let counted = tokio::time::timeout(Duration::from_secs(60), async {
+            while handle.queued_followups.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        // Whichever is not finished is dropped.
+        tokio::select! {
+            _ = sender => panic!("the sender waits for the phase"),
+            counted = counted => counted.expect("the sender counts its command"),
+        }
+        drop(state);
+        assert_eq!(handle.queued_followups.load(Ordering::Acquire), 0);
+        drop((phase, current_turn));
     }
 
     async fn assert_steering_terminal_arbitration(

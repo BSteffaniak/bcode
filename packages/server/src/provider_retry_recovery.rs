@@ -219,11 +219,13 @@ async fn dispatch_checkpoint(
     if work.status == RuntimeWorkStatus::Cancelling {
         cancel_state.cancel().await;
     }
-    if handle
-        .queued_followups
-        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    let (handle, reserved) = Box::pin(session_runtime_handle_with(state, session_id, |handle| {
+        handle
+            .queued_followups
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+    }))
+    .await;
+    if reserved.is_err() {
         return Ok(true);
     }
     if handle
