@@ -146,10 +146,11 @@ cargo run -p brouter_cli -- doctor --config brouter.toml
 
 `check-config` (or `validate`) reports what `serve` reports at the start. These
 are errors: unknown settings, unknown objectives, intents, presets and
-capabilities in rules and selectors, selectors without a condition, and numbers
+capabilities in rules and selectors, models of an unknown provider, selectors
+without a condition, and numbers
 that make no sense. An unknown setting is reported alone, the others are listed
 at once. These are warnings: settings
-without effect, references to unknown models and providers, missing environment
+without effect, other references to unknown models and providers, missing environment
 variables, models without a context window or with only one known price, and
 similar. `--strict` turns warnings into a non-zero exit. `doctor` also asks every
 provider for its models, or for the usage of a ChatGPT/Codex login, with the
@@ -307,6 +308,10 @@ timeout_ms = 60000
 # Optional provider-level per-request budget.
 # max_estimated_cost = 0.05
 ```
+
+Rules read only the latest user message. After a private prompt, a follow-up without
+these words can go to a cloud model, with the whole conversation. To keep a
+conversation local, send `metadata.brouter_preference = "local"` with each request.
 
 Embeddings model:
 
