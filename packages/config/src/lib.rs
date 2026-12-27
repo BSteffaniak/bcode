@@ -3675,6 +3675,19 @@ impl Default for ToolsConfig {
     }
 }
 
+impl ToolsConfig {
+    /// Tool ids no agent is offered: those in `disabled`, and the question tools when
+    /// `question.enabled` is off.
+    #[must_use]
+    pub fn disabled_tools(&self) -> BTreeSet<String> {
+        let mut disabled = self.disabled.clone();
+        if !self.question.enabled {
+            disabled.extend(["question", "question.manage"].map(str::to_owned));
+        }
+        disabled
+    }
+}
+
 const fn default_tool_execution_parallel() -> bool {
     true
 }
@@ -3774,12 +3787,12 @@ impl Default for ToolExecutionConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
 #[config_doc(section = "question")]
 pub struct QuestionToolConfig {
-    /// Currently has no effect; to disable the question tool, list `question` in
-    /// `tools.disabled`.
+    /// Whether agents may use the question tools, `question` and `question.manage`. `false`
+    /// disables both, like listing them in `tools.disabled`.
     #[serde(default = "default_question_enabled")]
     pub enabled: bool,
-    /// Intended prompt steering level, from 1 (rarely ask) to 10 (ask proactively). Currently
-    /// has no effect.
+    /// How readily agents ask, from 1 (rarely) to 10 (proactively). Values outside that range
+    /// count as the nearest end. The default, 5, adds no guidance to the prompt.
     #[serde(default = "default_question_ask_aggressiveness")]
     pub ask_aggressiveness: u8,
 }

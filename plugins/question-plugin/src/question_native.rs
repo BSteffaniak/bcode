@@ -143,8 +143,7 @@ fn question_tool_definition() -> ToolDefinition {
             "Use control=radio and selection_mode=single for exclusive choices, or ",
             "control=checkbox and selection_mode=multiple for checkboxes. ",
             "Use custom=false only when the answer must be one of the listed options. ",
-            "Keep question text concise; put long context in assistant text before calling this tool. ",
-            "Default ask aggressiveness is 5/10."
+            "Keep question text concise; put long context in assistant text before calling this tool."
         )
         .to_string(),
         input_schema: canonical_input_schema(),

@@ -28,6 +28,8 @@ const MANIFEST: &str = include_str!("../bcode-plugin.toml");
 /// are available.
 const DELEGATE_TOOL: &str = "harness.delegate";
 const DELEGATION_GUIDANCE: &str = "\n\nSub-sessions: to run a self-contained task in a child session, call `harness.delegate` with a complete standalone prompt (the child does not see this conversation). It returns a child session_id immediately while the child works in the background. Children are Bcode sessions served by this same Bcode unless you choose a configured external agent; never run `bcode` through the shell to create or drive sub-sessions. Use `harness.context` to see this session's depth, agents, models, existing children and free disk space (each new worktree needs room for a checkout and its builds). You are told when a child finishes, fails or needs attention, so go on with other work meanwhile; when nothing else is left to do, end your reply and you are woken with the outcome. Use `harness.wait` only when you need a result within the same step, and never poll. Read results with `harness.result`, send follow-ups with `harness.continue` and stop a child with `harness.interrupt`. When a child asks for permission or asks a question, answer it with `harness.respond`: approve what you could do yourself without asking the user, decline with a reason what does not serve its task, and answer questions you can settle from the user's instructions. Leave the rest to the user, who sees a Bcode child's requests in this session. To redirect a Bcode child that is still working, use `harness.continue` with `steer`. To keep several lanes busy without starting each child yourself, queue tasks with `harness.enqueue` (priorities and dependencies); Bcode starts them as lanes free up and tells you when each starts. For multi-part requests you coordinate, record each outcome the user asked for with `harness.ledger` and keep its state current (delivered with evidence, or blocked with the reason); link queued tasks to items through `ledger_refs`. The ledger belongs to the coordinating session: when you are a delegated worker, do not keep a ledger of your own; report your outcome, its evidence and anything unfinished in your final response, which is your handoff. Review each child's result before reporting it.";
+/// Tool that asks the user.
+const QUESTION_TOOL: &str = "question";
 /// OCR tool advertised when the OCR plugin is enabled and exposed to the active agent.
 const OCR_TOOL: &str = "ocr.extract";
 const OCR_GUIDANCE: &str = " When the user asks what text an image or screenshot says, use `ocr.extract` instead of `filesystem.read`.";
@@ -326,6 +328,11 @@ fn agent_context(request: &AgentContextRequest) -> AgentContextResponse {
     if request.agent_id == BUILD_AGENT && enabled_tools.iter().any(|tool| tool == DELEGATE_TOOL) {
         system_prompt_suffix.push_str(DELEGATION_GUIDANCE);
     }
+    if enabled_tools.iter().any(|tool| tool == QUESTION_TOOL)
+        && let Some(guidance) = question_guidance(tools_config.question.ask_aggressiveness)
+    {
+        system_prompt_suffix.push_str(&guidance);
+    }
     let system_prompt_suffix = Some(system_prompt_suffix);
     let enabled_tools = Some(enabled_tools);
     let operating_mode = Some(
@@ -341,6 +348,30 @@ fn agent_context(request: &AgentContextRequest) -> AgentContextResponse {
         operating_mode,
         enabled_tools,
     }
+}
+
+/// What `tools.question.ask_aggressiveness` tells the agent, or `None` at the default level, for
+/// which the description of the question tool is enough.
+fn question_guidance(aggressiveness: u8) -> Option<String> {
+    let level = aggressiveness.clamp(1, 10);
+    let when = match level {
+        1 | 2 => {
+            "Decide yourself and state your assumption. Ask only when you cannot go on at all without an answer."
+        }
+        3 | 4 => {
+            "Prefer to decide yourself. Ask only when a wrong guess would be costly or hard to undo."
+        }
+        5 => return None,
+        6 | 7 => {
+            "Ask when the request leaves room for more than one reasonable outcome, instead of picking one."
+        }
+        _ => {
+            "Ask proactively: settle requirements, preferences and trade-offs with the user before you act on a guess."
+        }
+    };
+    Some(format!(
+        "\n\nThe user set how readily you ask questions to {level} of 10. {when}"
+    ))
 }
 
 fn enabled_tools_from_available_metadata(
@@ -379,13 +410,12 @@ fn apply_tool_selection(
             .collect::<BTreeSet<_>>(),
     };
     selected.extend(tools_config.enabled.iter().cloned());
-    for tool_id in &tools_config.disabled {
-        selected.remove(tool_id);
-    }
+    let disabled = tools_config.disabled_tools();
+    selected.retain(|tool_id| !disabled.contains(tool_id));
 
     let mut known = agent.tools.keys().cloned().collect::<BTreeSet<_>>();
     known.extend(selected.iter().cloned());
-    known.extend(tools_config.disabled.iter().cloned());
+    known.extend(disabled);
     if tools_config.default == bcode_config::ToolDefaultMode::All {
         known.extend(available_tools.iter().map(|tool| tool.name.clone()));
     }
@@ -418,8 +448,9 @@ fn expose_claimed_tools(
     if tools_config.default == bcode_config::ToolDefaultMode::None {
         return;
     }
+    let disabled = tools_config.disabled_tools();
     for tool in claimed {
-        if tools_config.disabled.contains(tool) || agent.tools.get(tool) == Some(&false) {
+        if disabled.contains(tool) || agent.tools.get(tool) == Some(&false) {
             continue;
         }
         agent.tools.insert(tool.clone(), true);
@@ -433,7 +464,7 @@ fn apply_tool_selection_for_evaluation(
 ) {
     apply_tool_selection(agent, tools_config, &[]);
     if tools_config.default == bcode_config::ToolDefaultMode::All
-        && !tools_config.disabled.contains(requested_tool)
+        && !tools_config.disabled_tools().contains(requested_tool)
     {
         agent.tools.insert(requested_tool.to_string(), true);
     }
@@ -1717,6 +1748,57 @@ command = { "python3 *" = "allow" }
             &available,
         );
         assert!(explicit.iter().any(|tool| tool == "filesystem.multi_edit"));
+    }
+
+    #[test]
+    fn question_settings_decide_the_tools_and_how_readily_they_are_used() {
+        let _guard = ENV_LOCK.lock().expect("env lock should not be poisoned");
+        let root = unique_temp_dir();
+        let _state = StateGuard::set(&root.join("missing-permissions.toml"));
+        let context = |config: &str| {
+            let response = agent_context(&AgentContextRequest {
+                claimed_tools: Vec::new(),
+                claimed_mutating_tools: Vec::new(),
+                session_id: SessionId::new().into(),
+                agent_id: BUILD_AGENT.to_owned(),
+                available_tools: ["question", "question.manage", "filesystem.edit"]
+                    .map(|name| bcode_tool::ToolDefinition {
+                        name: name.to_owned(),
+                        description: String::new(),
+                        input_schema: json!({}),
+                    })
+                    .to_vec(),
+                available_tools_authoritative: false,
+                effective_config_toml: Some(config.to_owned()),
+            });
+            (
+                response.enabled_tools.unwrap(),
+                response.system_prompt_suffix.unwrap_or_default(),
+            )
+        };
+        let (tools, usual) = context("");
+        assert_eq!(tools, ["filesystem.edit", "question", "question.manage"]);
+        // 5 is the usual behavior, which needs no words.
+        assert_eq!(
+            context("[tools.question]\nask_aggressiveness = 5\n").1,
+            usual
+        );
+
+        let (_, seldom) = context("[tools.question]\nask_aggressiveness = 1\n");
+        let (_, often) = context("[tools.question]\nask_aggressiveness = 10\n");
+        assert!(
+            seldom.starts_with(&usual) && seldom.contains("1 of 10"),
+            "{seldom}"
+        );
+        assert!(
+            often.starts_with(&usual) && often.contains("10 of 10"),
+            "{often}"
+        );
+
+        let (tools, silent) =
+            context("[tools.question]\nenabled = false\nask_aggressiveness = 10\n");
+        assert_eq!(tools, ["filesystem.edit"]);
+        assert!(!silent.contains("10 of 10"), "{silent}");
     }
 
     #[test]
