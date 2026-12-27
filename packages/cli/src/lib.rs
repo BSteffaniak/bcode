@@ -4183,7 +4183,10 @@ enum SessionCommand {
         #[arg(long = "tool")]
         tools: Vec<String>,
         /// Restrict search to normalized tool statuses.
-        #[arg(long = "tool-status")]
+        #[arg(
+            long = "tool-status",
+            value_parser = bcode_session_search::projection::TOOL_STATUSES
+        )]
         tool_statuses: Vec<String>,
         /// Restrict search to model-provider IDs recorded in projected content.
         #[arg(long = "provider")]
@@ -4381,7 +4384,10 @@ enum SessionCommand {
         #[arg(long = "tool")]
         tools: Vec<String>,
         /// Restrict search to normalized tool statuses.
-        #[arg(long = "tool-status")]
+        #[arg(
+            long = "tool-status",
+            value_parser = bcode_session_search::projection::TOOL_STATUSES
+        )]
         tool_statuses: Vec<String>,
         /// Restrict search to model-provider IDs recorded in projected content.
         #[arg(long = "provider")]

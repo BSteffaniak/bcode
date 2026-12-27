@@ -305,6 +305,33 @@ pub enum SearchMessageRole {
     Reasoning,
 }
 
+impl SearchMessageRole {
+    /// Every message role.
+    pub const ALL: [Self; 4] = [Self::User, Self::Assistant, Self::System, Self::Reasoning];
+
+    /// The value of the `role` attribute of records.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::System => "system",
+            Self::Reasoning => "reasoning",
+        }
+    }
+
+    /// The content that messages of this role are.
+    #[must_use]
+    pub const fn content_kind(self) -> SearchContentKind {
+        match self {
+            Self::User => SearchContentKind::UserMessage,
+            Self::Assistant => SearchContentKind::AssistantMessage,
+            Self::System => SearchContentKind::SystemMessage,
+            Self::Reasoning => SearchContentKind::AssistantReasoning,
+        }
+    }
+}
+
 /// Structured filters interpreted using normalized session semantics.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSearchFilters {
@@ -344,6 +371,15 @@ impl SessionSearchFilters {
         validate_collection_limit("inspection_categories", self.inspection_categories.len())?;
         validate_filter_values("tool_names", &self.tool_names)?;
         validate_filter_values("tool_statuses", &self.tool_statuses)?;
+        if !self
+            .tool_statuses
+            .iter()
+            .all(|status| projection::TOOL_STATUSES.contains(&status.as_str()))
+        {
+            return Err(ContractValidationError::InvalidFilter(
+                "a tool status is completed, failed or cancelled",
+            ));
+        }
         validate_filter_values("providers", &self.providers)?;
         validate_filter_values("models", &self.models)?;
         validate_filter_values("agents", &self.agents)?;
@@ -969,6 +1005,9 @@ pub struct SessionSearchPlan {
 /// Providers with disjoint requested coverage may therefore execute together, while redundant
 /// overlap is excluded. Empty content filters select one exact-capability provider.
 ///
+/// A provider whose content cannot carry the facts that the filters compare is left out. When that
+/// leaves none, the plan has an `unsupported_query` failure that says what the filters need.
+///
 /// Applies the default [`SessionSearchPlanPolicy`], so a request deadline under 2,000 ms selects
 /// no providers.
 #[must_use]
@@ -1114,6 +1153,7 @@ fn plan_session_search_routed(
     let mut failures = discovery.failures;
     let requested = &request.filters.content_kinds;
     let mut routed_content = BTreeSet::new();
+    let mut searchable = BTreeSet::new();
 
     for route in routes {
         if let Err(error) = route.validate() {
@@ -1151,7 +1191,8 @@ fn plan_session_search_routed(
                 .intersection(&provider.capabilities.content_kinds)
                 .copied()
                 .collect::<BTreeSet<_>>();
-            if provider_content.is_empty()
+            searchable.extend(&provider_content);
+            if !can_answer_filters(request, &provider_content)
                 || !provider_is_eligible(request, provider, &provider_content)
             {
                 continue;
@@ -1191,12 +1232,39 @@ fn plan_session_search_routed(
             }
         }
     }
+    failures.extend(unanswerable_filters_failure(request, &searchable));
     failures.sort_by(|left, right| left.plugin_id.cmp(&right.plugin_id));
     SessionSearchPlan {
         providers: selected.into_values().collect(),
         failures,
         per_provider_deadline_ms: 0,
     }
+}
+
+/// Whether a search of `content` can find a record that passes the filters of the request.
+fn can_answer_filters(
+    request: &SessionSearchRequest,
+    content: &BTreeSet<SearchContentKind>,
+) -> bool {
+    content
+        .iter()
+        .any(|kind| projection::content_can_pass(*kind, &request.filters))
+}
+
+/// Refusal of filters that nothing among the `searchable` content of all providers can answer.
+fn unanswerable_filters_failure(
+    request: &SessionSearchRequest,
+    searchable: &BTreeSet<SearchContentKind>,
+) -> Option<SessionSearchProviderFailure> {
+    if searchable.is_empty() {
+        return None;
+    }
+    let message = projection::unanswerable_filters(&request.filters, searchable)?;
+    Some(planning_failure(
+        "policy".to_owned(),
+        SearchErrorCode::UnsupportedQuery,
+        &message,
+    ))
 }
 
 fn provider_is_eligible(
@@ -1231,7 +1299,7 @@ fn plan_session_search_default(
     let mut failures = discovery.failures;
     failures.sort_by(|left, right| left.plugin_id.cmp(&right.plugin_id));
     // Without a content filter, everything that any provider can search is asked for.
-    let mut uncovered = if request.filters.content_kinds.is_empty() {
+    let mut uncovered: BTreeSet<_> = if request.filters.content_kinds.is_empty() {
         providers
             .iter()
             .flat_map(|provider| provider.capabilities.content_kinds.iter().copied())
@@ -1239,8 +1307,18 @@ fn plan_session_search_default(
     } else {
         request.filters.content_kinds.clone()
     };
+    let mut searchable = BTreeSet::new();
+    uncovered.retain(|kind| projection::content_can_pass(*kind, &request.filters));
 
     for provider in providers {
+        let mut content = provider.capabilities.content_kinds.clone();
+        if !request.filters.content_kinds.is_empty() {
+            content.retain(|kind| request.filters.content_kinds.contains(kind));
+        }
+        searchable.extend(&content);
+        if !content.is_empty() && !can_answer_filters(request, &content) {
+            continue;
+        }
         if !matches!(
             provider.status.state,
             SearchProviderState::Ready
@@ -1256,15 +1334,10 @@ fn plan_session_search_default(
         }
         let mut provider_request = request.clone();
         if !request.filters.content_kinds.is_empty() {
-            provider_request.filters.content_kinds = request
-                .filters
-                .content_kinds
-                .intersection(&provider.capabilities.content_kinds)
-                .copied()
-                .collect();
-            if provider_request.filters.content_kinds.is_empty() {
+            if content.is_empty() {
                 continue;
             }
+            provider_request.filters.content_kinds = content;
         }
         if let Err(error) = provider.capabilities.supports_request(&provider_request) {
             failures.push(planning_failure(
@@ -1285,6 +1358,7 @@ fn plan_session_search_default(
             selected.push(provider);
         }
     }
+    failures.extend(unanswerable_filters_failure(request, &searchable));
     failures.sort_by(|left, right| left.plugin_id.cmp(&right.plugin_id));
     SessionSearchPlan {
         providers: selected,
@@ -3034,6 +3108,135 @@ mod tests {
                 .iter()
                 .any(|failure| failure.plugin_id == "missing")
         );
+    }
+
+    fn ready_provider(
+        id: &str,
+        execution: SearchExecutionKind,
+        content: &[SearchContentKind],
+    ) -> SessionSearchProviderInfo {
+        SessionSearchProviderInfo {
+            plugin_id: id.to_owned(),
+            capabilities: SessionSearchCapabilities {
+                provider_id: id.to_owned(),
+                execution,
+                content_kinds: content.iter().copied().collect(),
+                features: BTreeSet::from([
+                    SearchFeature::Terms,
+                    SearchFeature::StructuredFilters,
+                    SearchFeature::RelevanceSort,
+                ]),
+                max_hits: 20,
+                max_batch_records: 20,
+                max_batch_text_bytes: 1024,
+            },
+            status: SessionSearchStatus {
+                provider_id: id.to_owned(),
+                state: SearchProviderState::Ready,
+                record_schema_version: CURRENT_SEARCH_RECORD_VERSION,
+                normalization_version: CURRENT_NORMALIZATION_VERSION,
+                policy_version: CURRENT_SEARCH_POLICY_VERSION,
+                index_bytes: 0,
+                quota_bytes: 1024,
+                document_count: 0,
+                pending_sessions: 0,
+                coverage: Vec::new(),
+                degraded_reason: None,
+            },
+        }
+    }
+
+    #[test]
+    fn providers_that_cannot_carry_the_filtered_facts_are_left_out() {
+        let one = |value: &str| BTreeSet::from([value.to_owned()]);
+        let failed_shell_calls = SessionSearchFilters {
+            tool_names: one("shell.run"),
+            tool_statuses: one("failed"),
+            ..SessionSearchFilters::default()
+        };
+        let user_messages = SessionSearchFilters {
+            roles: BTreeSet::from([SearchMessageRole::User]),
+            ..SessionSearchFilters::default()
+        };
+        let models = SessionSearchFilters {
+            models: one("model"),
+            ..SessionSearchFilters::default()
+        };
+        let routes = ["index", "scan"].map(|id| SessionSearchContentRoute {
+            content_kinds: BTreeSet::from(SearchContentKind::ALL),
+            mode: SessionSearchRouteMode::Parallel,
+            provider_ids: vec![id.to_owned()],
+        });
+        for routes in [&[][..], &routes[..]] {
+            for (filters, deep, expected) in [
+                (SessionSearchFilters::default(), true, vec!["index", "scan"]),
+                (failed_shell_calls.clone(), true, vec!["scan"]),
+                (failed_shell_calls.clone(), false, vec![]),
+                (user_messages.clone(), true, vec!["index"]),
+                (models.clone(), true, vec![]),
+            ] {
+                let mut providers = vec![ready_provider(
+                    "index",
+                    SearchExecutionKind::Indexed,
+                    &[
+                        SearchContentKind::UserMessage,
+                        SearchContentKind::ShellCommand,
+                        SearchContentKind::ToolError,
+                    ],
+                )];
+                // An ordinary search has no use for it, which a route would report as unavailable.
+                if deep || routes.is_empty() {
+                    providers.push(ready_provider(
+                        "scan",
+                        SearchExecutionKind::Scan,
+                        &[
+                            SearchContentKind::ShellOutput,
+                            SearchContentKind::ToolOutput,
+                        ],
+                    ));
+                }
+                let plan = plan_session_search_with_policy_and_routes(
+                    &SessionSearchRequest {
+                        query: text_query("needle"),
+                        filters: filters.clone(),
+                        sort: SessionSearchSort::ProviderRelevance,
+                        limit: 10,
+                        cursor: None,
+                        deadline_ms: None,
+                    },
+                    ListSessionSearchProvidersResponse {
+                        providers,
+                        failures: Vec::new(),
+                    },
+                    &SessionSearchPlanPolicy {
+                        execution_class: if deep {
+                            SessionSearchExecutionClass::Deep
+                        } else {
+                            SessionSearchExecutionClass::Ordinary
+                        },
+                        ..SessionSearchPlanPolicy::default()
+                    },
+                    if deep {
+                        routes
+                    } else {
+                        &routes[..routes.len().min(1)]
+                    },
+                );
+                let selected = plan
+                    .providers
+                    .iter()
+                    .map(|provider| provider.plugin_id.as_str())
+                    .collect::<Vec<_>>();
+                assert_eq!(selected, expected, "{filters:?}");
+                let refusals = plan
+                    .failures
+                    .iter()
+                    .map(|failure| failure.error.code)
+                    .collect::<Vec<_>>();
+                let refused = [SearchErrorCode::UnsupportedQuery];
+                assert_eq!(refusals, refused[usize::from(!expected.is_empty())..]);
+            }
+        }
     }
 
     #[test]

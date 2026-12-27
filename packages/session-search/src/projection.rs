@@ -3,7 +3,7 @@
 use crate::{
     CURRENT_NORMALIZATION_VERSION, CURRENT_SEARCH_POLICY_VERSION, CURRENT_SEARCH_RECORD_VERSION,
     ContractValidationError, DEFAULT_MAX_TEXT_BYTES_PER_RECORD, SearchContentKind, SearchField,
-    SessionSearchLocator, SessionSearchRecord,
+    SearchMessageRole, SessionSearchFilters, SessionSearchLocator, SessionSearchRecord,
 };
 use bcode_harness_models::HarnessObservationKind;
 use bcode_session_models::{
@@ -70,7 +70,78 @@ pub struct SearchProjectionPolicy {
 /// * Revision 1 kept only the metadata of a tool result with an artifact, and marked events as
 ///   indexed although their text did not fit the batch. Any content can be missing from it.
 /// * Revision 2 projects the output next to the metadata, and ingestion indexes every event.
-pub const PROJECTION_REVISION: u16 = 2;
+/// * Revision 3 records the role of messages and the status of tool results.
+pub const PROJECTION_REVISION: u16 = 3;
+
+/// The values of the attribute `tool_status`.
+pub const TOOL_STATUSES: [&str; 3] = ["completed", "failed", "cancelled"];
+
+/// Whether one record of this content can have all the facts that `filters` compare.
+///
+/// The host adds the working directory and the import source to every record, so those filters, and
+/// the ones for sessions and time, can pass on any content.
+#[must_use]
+pub fn content_can_pass(kind: SearchContentKind, filters: &SessionSearchFilters) -> bool {
+    use SearchContentKind::{
+        Permission, ShellCommand, ShellOutput, ToolArguments, ToolError, ToolOutput, TraceMetadata,
+    };
+
+    let role = filters.roles.is_empty() || filters.roles.iter().any(|r| r.content_kind() == kind);
+    let named_tool = match kind {
+        _ if filters.tool_names.is_empty() => true,
+        ShellCommand | ShellOutput => filters.tool_names.contains(SHELL_RUN_TOOL_NAME),
+        ToolArguments => filters.tool_names.iter().any(|n| n != SHELL_RUN_TOOL_NAME),
+        Permission | TraceMetadata => true,
+        _ => false,
+    };
+    let has_status = |values: &[&str]| values.iter().any(|v| filters.tool_statuses.contains(*v));
+    let status = match kind {
+        _ if filters.tool_statuses.is_empty() => true,
+        ShellOutput => has_status(&TOOL_STATUSES),
+        ToolOutput => has_status(&["completed"]),
+        ToolError => has_status(&["failed", "cancelled"]),
+        _ => false,
+    };
+    // Trace summaries name either a tool, or a model with its provider and agent.
+    let model = [&filters.providers, &filters.models, &filters.agents]
+        .iter()
+        .all(|values| values.is_empty())
+        || (kind == TraceMetadata && filters.tool_names.is_empty());
+    filters.inspection_categories.is_empty() && role && named_tool && status && model
+}
+
+/// Why no record of the `searched` content can pass `filters`, or `None` when one can.
+#[must_use]
+pub fn unanswerable_filters(
+    filters: &SessionSearchFilters,
+    searched: &BTreeSet<SearchContentKind>,
+) -> Option<String> {
+    if searched.iter().any(|kind| content_can_pass(*kind, filters)) {
+        return None;
+    }
+    if !filters.inspection_categories.is_empty() {
+        return Some(
+            "search does not index inspection categories; inspect the session instead".to_owned(),
+        );
+    }
+    let passing = SearchContentKind::ALL
+        .into_iter()
+        .filter(|kind| content_can_pass(*kind, filters))
+        .collect::<Vec<_>>();
+    if passing.is_empty() {
+        return Some("no record has all the facts that these filters ask for".to_owned());
+    }
+    let names = passing.iter().map(|kind| kind.plain_name());
+    let hint = if passing.iter().all(|kind| kind.is_large_output()) {
+        "; use a deep search"
+    } else {
+        ""
+    };
+    Some(format!(
+        "only {} can pass these filters, which this search does not cover{hint}",
+        names.collect::<Vec<_>>().join(", ")
+    ))
+}
 
 impl SearchProjectionPolicy {
     /// Build the host projection policy for one provider's advertised content coverage.
@@ -455,6 +526,10 @@ const fn reasoning_activity(kind: &SessionEventKind) -> Option<&ReasoningActivit
 }
 
 /// Project one decoded canonical event according to an explicit bounded policy.
+///
+/// Records of messages carry the attribute `role` with [`SearchMessageRole::name`], and records of
+/// tool results carry `tool_status` with one of [`TOOL_STATUSES`]. A tool request carries no status,
+/// because its event comes before the result. [`content_can_pass`] knows which content carries what.
 ///
 /// # Errors
 ///
@@ -1349,11 +1424,32 @@ fn project_tool_event(
                 SearchContentKind::ToolError,
                 SearchField::ErrorMessage,
                 lifecycle.message.as_deref().unwrap_or_default(),
-                BTreeMap::from([("invocation_id".to_owned(), lifecycle.invocation_id.clone())]),
+                BTreeMap::from([
+                    ("invocation_id".to_owned(), lifecycle.invocation_id.clone()),
+                    (
+                        "tool_status".to_owned(),
+                        tool_status(
+                            true,
+                            matches!(lifecycle.stage, ToolInvocationLifecycleStage::Cancelled),
+                        )
+                        .to_owned(),
+                    ),
+                ]),
                 policy.max_text_bytes_per_record,
             ))
         }
         _ => None,
+    }
+}
+
+/// Status of an invocation that has ended.
+const fn tool_status(is_error: bool, cancelled: bool) -> &'static str {
+    if cancelled {
+        "cancelled"
+    } else if is_error {
+        "failed"
+    } else {
+        "completed"
     }
 }
 
@@ -1454,7 +1550,7 @@ fn project_shell_result(
             retained_output_bytes,
         } => {
             let attributes = shell_result_attributes(
-                &record.invocation_id,
+                record,
                 exit_code,
                 timed_out,
                 cancelled,
@@ -1496,7 +1592,7 @@ fn project_shell_result(
             stderr_bytes,
         } => {
             let common = shell_result_attributes(
-                &record.invocation_id,
+                record,
                 exit_code,
                 timed_out,
                 cancelled,
@@ -1589,7 +1685,7 @@ fn append_projected_records(target: &mut Vec<SessionSearchRecord>, projection: E
 
 #[allow(clippy::too_many_arguments)]
 fn shell_result_attributes(
-    invocation_id: &str,
+    record: &bcode_session_models::ToolInvocationResultRecord,
     exit_code: Option<i32>,
     timed_out: bool,
     cancelled: bool,
@@ -1599,8 +1695,12 @@ fn shell_result_attributes(
     retained_output_bytes: Option<u64>,
 ) -> BTreeMap<String, String> {
     let mut attributes = BTreeMap::from([
-        ("invocation_id".to_owned(), invocation_id.to_owned()),
+        ("invocation_id".to_owned(), record.invocation_id.clone()),
         ("tool_name".to_owned(), SHELL_RUN_TOOL_NAME.to_owned()),
+        (
+            "tool_status".to_owned(),
+            tool_status(record.is_error, cancelled).to_owned(),
+        ),
         ("timed_out".to_owned(), timed_out.to_string()),
         ("cancelled".to_owned(), cancelled.to_string()),
         ("source_truncated".to_owned(), source_truncated.to_string()),
@@ -1648,8 +1748,13 @@ fn project_tool_result(
             "tool-output",
         )
     };
-    let mut attributes =
-        BTreeMap::from([("invocation_id".to_owned(), record.invocation_id.clone())]);
+    let mut attributes = BTreeMap::from([
+        ("invocation_id".to_owned(), record.invocation_id.clone()),
+        (
+            "tool_status".to_owned(),
+            tool_status(record.is_error, false).to_owned(),
+        ),
+    ]);
     if let Some(result) = &record.result {
         attributes.insert("result_kind".to_owned(), result_kind(result).to_owned());
     }
@@ -1720,6 +1825,12 @@ fn project_text(
     let source_bytes = u64::try_from(source.len()).unwrap_or(u64::MAX);
     let source_range_end = u64::try_from(normalized.source_bytes_consumed).unwrap_or(u64::MAX);
     let mut attributes = attributes;
+    if let Some(role) = SearchMessageRole::ALL
+        .into_iter()
+        .find(|role| role.content_kind() == content_kind)
+    {
+        attributes.insert("role".to_owned(), role.name().to_owned());
+    }
     if normalized.invalid_utf8_replaced {
         attributes.insert("invalid_utf8_replaced".to_owned(), "true".to_owned());
     }
@@ -3102,6 +3213,163 @@ mod tests {
             let encoded = serde_json::to_string(&records).expect("encode records");
             assert!(!encoded.contains("do-not-index"));
             assert!(!encoded.contains("file:///secret/artifact"));
+        }
+    }
+
+    #[test]
+    fn records_name_the_role_of_messages_and_the_status_of_tool_results() {
+        let attribute = |kind, name: &str| {
+            let policy =
+                SearchProjectionPolicy::for_content_kinds(&BTreeSet::from(SearchContentKind::ALL));
+            match project_event(&event(30, kind), &policy).expect("projection") {
+                EventProjection::Records(records) => records[0].attributes.get(name).cloned(),
+                EventProjection::Excluded(reason) => panic!("excluded: {reason:?}"),
+            }
+        };
+        let text = "text".to_owned();
+        for (kind, role) in [
+            (
+                SessionEventKind::AssistantMessage { text: text.clone() },
+                "assistant",
+            ),
+            (
+                SessionEventKind::SystemMessage { text: text.clone() },
+                "system",
+            ),
+            (
+                SessionEventKind::AssistantReasoningMessage { text: text.clone() },
+                "reasoning",
+            ),
+        ] {
+            assert_eq!(attribute(kind, "role").as_deref(), Some(role));
+        }
+        for (is_error, status) in [(true, "failed"), (false, "completed")] {
+            let record = bcode_session_models::ToolInvocationResultRecord {
+                invocation_id: "call-1".to_owned(),
+                model_output: text.clone(),
+                is_error,
+                presentation: None,
+                result: None,
+                content: Vec::new(),
+            };
+            let kind = SessionEventKind::ToolInvocationResultRecorded { record };
+            assert_eq!(attribute(kind.clone(), "role"), None);
+            assert_eq!(attribute(kind, "tool_status").as_deref(), Some(status));
+        }
+        for (stage, status) in [
+            (ToolInvocationLifecycleStage::Failed, "failed"),
+            (ToolInvocationLifecycleStage::Cancelled, "cancelled"),
+        ] {
+            let kind = SessionEventKind::ToolInvocationLifecycle {
+                event: bcode_session_models::ToolInvocationLifecycleEvent {
+                    invocation_id: "call-1".to_owned(),
+                    stage,
+                    sequence: 1,
+                    message: Some(text.clone()),
+                    metadata: serde_json::Value::Null,
+                },
+            };
+            assert_eq!(attribute(kind, "tool_status").as_deref(), Some(status));
+        }
+    }
+
+    #[test]
+    fn content_can_pass_the_facts_of_its_own_records() {
+        use bcode_session_models::{SessionTraceEvent, SessionTracePayload, SessionTracePhase};
+
+        let tool_call =
+            |tool_name: &str, arguments_json: &str| SessionEventKind::ToolCallRequested {
+                tool_call_id: "call-1".to_owned(),
+                tool_name: tool_name.to_owned(),
+                arguments_json: arguments_json.to_owned(),
+                working_directory: None,
+                producer_plugin_id: None,
+            };
+        let trace = |payload| SessionEventKind::TraceEvent {
+            trace: Box::new(SessionTraceEvent {
+                timestamp_ms: 1,
+                turn_id: None,
+                phase: SessionTracePhase::ToolInvocationStarted,
+                payload,
+            }),
+        };
+        let result = |is_error| SessionEventKind::ToolInvocationResultRecorded {
+            record: bcode_session_models::ToolInvocationResultRecord {
+                invocation_id: "call-1".to_owned(),
+                model_output: "text".to_owned(),
+                is_error,
+                presentation: None,
+                result: None,
+                content: Vec::new(),
+            },
+        };
+        let policy =
+            SearchProjectionPolicy::for_content_kinds(&BTreeSet::from(SearchContentKind::ALL));
+        for (kind, content) in [
+            (
+                SessionEventKind::AssistantMessage {
+                    text: "text".to_owned(),
+                },
+                SearchContentKind::AssistantMessage,
+            ),
+            (result(true), SearchContentKind::ToolError),
+            (result(false), SearchContentKind::ToolOutput),
+            (
+                tool_call(SHELL_RUN_TOOL_NAME, r#"{"command":"ls"}"#),
+                SearchContentKind::ShellCommand,
+            ),
+            (
+                tool_call("filesystem.read", "{}"),
+                SearchContentKind::ToolArguments,
+            ),
+            (
+                trace(SessionTracePayload::ToolInvocationStarted {
+                    tool_call_id: "call-1".to_owned(),
+                    plugin_id: "plugin".to_owned(),
+                    tool_name: "filesystem.read".to_owned(),
+                    side_effect: "none".to_owned(),
+                    requires_permission: false,
+                    arguments: None,
+                }),
+                SearchContentKind::TraceMetadata,
+            ),
+            (
+                trace(SessionTracePayload::ToolPolicyEvaluated {
+                    tool_call_id: "call-1".to_owned(),
+                    agent_id: "agent".to_owned(),
+                    decision: "allow".to_owned(),
+                    reason: None,
+                }),
+                SearchContentKind::TraceMetadata,
+            ),
+        ] {
+            let EventProjection::Records(records) =
+                project_event(&event(30, kind), &policy).expect("projection")
+            else {
+                panic!("no records of {content:?}");
+            };
+            let record = &records[0];
+            assert_eq!(record.content_kind, content);
+            let fact = |name: &str| record.attributes.get(name).cloned().into_iter().collect();
+            let filters = SessionSearchFilters {
+                roles: SearchMessageRole::ALL
+                    .into_iter()
+                    .filter(|role| {
+                        record
+                            .attributes
+                            .get("role")
+                            .is_some_and(|r| r == role.name())
+                    })
+                    .collect(),
+                tool_names: fact("tool_name"),
+                tool_statuses: fact("tool_status"),
+                providers: fact("provider"),
+                models: fact("model"),
+                agents: fact("agent"),
+                ..SessionSearchFilters::default()
+            };
+            assert_ne!(filters, SessionSearchFilters::default());
+            assert!(content_can_pass(content, &filters), "{filters:?}");
         }
     }
 

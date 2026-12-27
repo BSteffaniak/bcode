@@ -8,8 +8,8 @@
 //! known until its files change, and one search looks up only a bounded number of them.
 
 use super::{
-    ServerState, canonical_generation_fingerprint, last_event_query,
-    projected_generation_fingerprint,
+    ServerState, canonical_generation_fingerprint, earlier_generation_fingerprints,
+    last_event_query, projected_generation_fingerprint,
 };
 use bcode_session::{SessionError, SessionStoreStamp};
 use bcode_session_models::{SessionId, SessionSummary};
@@ -166,8 +166,8 @@ pub(super) struct SearchScope {
 }
 
 struct ScopedSession {
-    /// Identity of records that an earlier projection derived.
-    earlier_fingerprint: String,
+    /// Identities of records that earlier projections derived.
+    earlier_fingerprints: Vec<String>,
     fingerprint: String,
     /// The last sequence of the session, when this search could make sure of it.
     tail: Option<VerifiedTail>,
@@ -212,12 +212,12 @@ impl SearchScope {
         let sessions = in_scope
             .into_iter()
             .map(|summary| {
-                let earlier_fingerprint = canonical_generation_fingerprint(summary);
+                let canonical = canonical_generation_fingerprint(summary);
                 (
                     summary.id,
                     ScopedSession {
-                        fingerprint: projected_generation_fingerprint(&earlier_fingerprint),
-                        earlier_fingerprint,
+                        fingerprint: projected_generation_fingerprint(&canonical),
+                        earlier_fingerprints: earlier_generation_fingerprints(&canonical).collect(),
                         tail: tails.get(&summary.id).copied().map(VerifiedTail),
                     },
                 )
@@ -257,7 +257,9 @@ impl SearchScope {
             };
             indexed_sessions += 1;
             let through = coverage.indexed_through_sequence;
-            let outdated = coverage.generation.fingerprint == session.earlier_fingerprint;
+            let outdated = session
+                .earlier_fingerprints
+                .contains(&coverage.generation.fingerprint);
             let foreign = !outdated && coverage.generation.fingerprint != session.fingerprint;
             // Ingestion refuses a session that is not the one it indexed, or that got shorter.
             if foreign || session.tail.is_some_and(|tail| through > tail.0) {

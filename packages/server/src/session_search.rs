@@ -25,6 +25,7 @@ mod scope;
 
 use crate::ServerState;
 use bcode_session_search::contract::{self, client};
+use bcode_session_search::projection::PROJECTION_REVISION;
 use scope::{BriefTail, ScopeCoverage, SearchScope, SessionTails};
 
 /// How long, and under which cancellation, one provider call may run.
@@ -1207,7 +1208,7 @@ fn maintenance_call_error(
     }
 }
 
-/// Remove the records that an earlier projection revision left for a deleted session.
+/// Remove the records that earlier projection revisions left for a deleted session.
 ///
 /// The caller removes the current ones last, because a provider rejects late ingestion of the
 /// generation that was removed last. Returns their fingerprint.
@@ -1217,20 +1218,22 @@ async fn remove_outdated_projection(
     session_id: bcode_session_models::SessionId,
     canonical: &str,
 ) -> String {
-    // The provider refuses this when it holds the current generation, which is removed next.
-    let _refused = call_provider::<client::RemoveSessionEndpoint, ()>(
-        state,
-        provider_id,
-        &client::RemoveSessionRequest {
-            request: RemoveSessionSearchRequest {
-                session_id,
-                expected_generation_fingerprint: Some(canonical.to_owned()),
-            }
-            .into(),
-        },
-        ProviderCall::Unbounded,
-    )
-    .await;
+    for earlier in earlier_generation_fingerprints(canonical) {
+        // The provider refuses this when it holds another generation, which is removed later.
+        let _refused = call_provider::<client::RemoveSessionEndpoint, ()>(
+            state,
+            provider_id,
+            &client::RemoveSessionRequest {
+                request: RemoveSessionSearchRequest {
+                    session_id,
+                    expected_generation_fingerprint: Some(earlier),
+                }
+                .into(),
+            },
+            ProviderCall::Unbounded,
+        )
+        .await;
+    }
     projected_generation_fingerprint(canonical)
 }
 
@@ -1882,16 +1885,18 @@ async fn ingest_provider_pages(
         .coverage
         .iter()
         .find(|coverage| coverage.generation.session_id == session_id);
-    let earlier_generation = canonical_generation_fingerprint(summary);
-    let generation = projected_generation_fingerprint(&earlier_generation);
-    let outdated_projection = checkpoint.is_some_and(|coverage| {
-        coverage.generation.fingerprint == earlier_generation
-            && provider
-                .capabilities
-                .features
-                .contains(&SearchFeature::RemoveSession)
-    });
-    if !outdated_projection
+    let canonical = canonical_generation_fingerprint(summary);
+    let generation = projected_generation_fingerprint(&canonical);
+    let outdated_projection = checkpoint
+        .map(|coverage| &coverage.generation.fingerprint)
+        .filter(|fingerprint| {
+            earlier_generation_fingerprints(&canonical).any(|earlier| earlier == **fingerprint)
+                && provider
+                    .capabilities
+                    .features
+                    .contains(&SearchFeature::RemoveSession)
+        });
+    if outdated_projection.is_none()
         && checkpoint.is_some_and(|coverage| coverage.generation.fingerprint != generation)
     {
         return Err(IngestionError::permanent(
@@ -1908,14 +1913,14 @@ async fn ingest_provider_pages(
             "provider checkpoint is ahead of the canonical session tail; explicit rebuild is required after canonical repair or truncation",
         ));
     }
-    let checkpoint = if outdated_projection {
+    let checkpoint = if let Some(earlier_generation) = outdated_projection {
         // The index lacks records that the projection now derives. Only this session starts over,
         // in the same bounded batches and slices as any other ingestion.
         invoke_remove_session(
             state,
             provider,
             session_id,
-            earlier_generation,
+            earlier_generation.clone(),
             deadline,
             cancellation,
         )
@@ -2037,11 +2042,22 @@ fn canonical_generation_fingerprint(summary: &bcode_session_models::SessionSumma
 
 /// Fingerprint of the records that the current projection derives from a canonical session.
 fn projected_generation_fingerprint(canonical: &str) -> String {
+    revision_fingerprint(canonical, PROJECTION_REVISION)
+}
+
+fn revision_fingerprint(canonical: &str, revision: u16) -> String {
     let mut digest = Sha256::new();
     digest.update(b"bcode-session-search-projection-revision\0");
-    digest.update(bcode_session_search::projection::PROJECTION_REVISION.to_le_bytes());
+    digest.update(revision.to_le_bytes());
     digest.update(canonical.as_bytes());
     hex::encode(digest.finalize())
+}
+
+/// Fingerprints of the records that earlier revisions derived. The first one used the canonical
+/// fingerprint itself.
+fn earlier_generation_fingerprints(canonical: &str) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(canonical.to_owned())
+        .chain((2..PROJECTION_REVISION).map(|revision| revision_fingerprint(canonical, revision)))
 }
 
 /// Identity of the batch that starts at `first_sequence`.
@@ -2052,8 +2068,7 @@ fn ingestion_batch_id(
     first_sequence: u64,
     last_sequence: u64,
 ) -> String {
-    let revision = bcode_session_search::projection::PROJECTION_REVISION;
-    format!("{session_id}:r{revision}:{first_sequence}:{last_sequence}")
+    format!("{session_id}:r{PROJECTION_REVISION}:{first_sequence}:{last_sequence}")
 }
 
 fn apply_session_summary_attributes(
@@ -4349,7 +4364,10 @@ pub(crate) mod tests {
         let session_id = SessionId::new();
         remove_session_from_providers(&state, session_id, Some("generation".to_owned())).await;
         // One call for the records of each projection.
-        assert_eq!(REMOVE_SESSION_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            REMOVE_SESSION_CALLS.load(Ordering::SeqCst),
+            usize::from(PROJECTION_REVISION)
+        );
     }
 
     #[tokio::test]
@@ -4361,7 +4379,10 @@ pub(crate) mod tests {
         remove_session_from_providers(&state, SessionId::new(), Some("generation".to_owned()))
             .await;
         // One call for the records of each projection.
-        assert_eq!(REMOVE_SESSION_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            REMOVE_SESSION_CALLS.load(Ordering::SeqCst),
+            usize::from(PROJECTION_REVISION)
+        );
     }
 
     #[test]

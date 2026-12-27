@@ -423,7 +423,7 @@ impl SearchRun {
                 }
                 SearchOmissionReason::OutdatedIndex => {
                     format!(
-                        "Some output can be missing in {}: an earlier release indexed them.",
+                        "Some matches can be missing in {}: an earlier release indexed them.",
                         counted(count, "session")
                     )
                 }

@@ -171,7 +171,7 @@ fn parse_field(value: &str) -> Result<SearchField, String> {
 }
 
 /// Discoverable textual filter/help summary for renderer surfaces.
-pub const SEARCH_CONTROL_HELP: &str = "controls: mode:terms|phrase|prefix|fuzzy|regex deep:on|off content:<kind> cwd:<path> after:<ms> before:<ms> provider:<id> model:<id> agent:<id> tool:<name> status:<status> field:<field> sort:relevance|newest|oldest|session";
+pub const SEARCH_CONTROL_HELP: &str = "controls: mode:terms|phrase|prefix|fuzzy|regex deep:on|off content:<kind> cwd:<path> after:<ms> before:<ms> provider:<id> model:<id> agent:<id> tool:<name> status:completed|failed|cancelled field:<field> sort:relevance|newest|oldest|session";
 
 /// Explicit ordinary versus deep search intent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -351,6 +351,9 @@ mod tests {
         assert!(parsed.controls.fields.contains(&SearchField::ErrorMessage));
         assert_eq!(parsed.controls.sort, SessionSearchSort::NewestFirst);
         assert!(parse_search_input("mode:nope needle", SessionSearchControls::default()).is_err());
+        assert!(
+            parse_search_input("status:error needle", SessionSearchControls::default()).is_err()
+        );
         assert!(parse_search_input("deep:on", SessionSearchControls::default()).is_err());
     }
 

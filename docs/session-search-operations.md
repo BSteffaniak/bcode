@@ -299,6 +299,8 @@ bcode session search-purge --provider bcode.tantivy-session-search \
   replayable operation log.
 * corrupt/degraded provider state: preserve canonical storage, purge or rebuild only the provider
   root, then backfill.
+* sessions indexed by an earlier projection: they stay searchable, and the next commit or a backfill
+  indexes each one again. Until then filters by role and tool status do not find their records.
 * canonical `repair_required` or incompatible hydration: use `session diagnose`, `session doctor`,
   and explicit canonical repair/migration commands. Never use a derived index to repair canonical
   history. Search ingestion refuses active canonical migration. After repair or truncation, a

@@ -356,13 +356,14 @@ exact configured content-kind allowlist. Mutable title, activity, working-direct
 fields do not change generation. A changed content allowlist or quota produces explicit degraded,
 rebuild-required status rather than reusing prior coverage; canonical generation mismatch likewise
 produces terminal stale or rebuild-required state before paging and never causes silent reuse or
-merge. The fingerprint also carries the revision of the projection. Coverage under the earlier fingerprint of the same session stays
-searchable and is reported as `outdated_index`; the next ingestion of that session, by a commit or by
-backfill, removes it and indexes the session again in ordinary bounded pages. Opening an index or
-searching it starts no such work. A failed engine open (for example a Tantivy writer lock still held by another daemon on a
-shared state root) is reported as degraded and remembered, but it is retried at most once per
-30-second cooldown rather than permanently until explicit rebuild, so a transient lock resolves
-without maintenance once the other process exits.
+merge. The fingerprint also carries the revision of the projection. Coverage under the fingerprint
+of any earlier revision of the same session stays searchable and is reported as `outdated_index`;
+the next ingestion of that session, by a commit or by backfill, removes it and indexes the session
+again in ordinary bounded pages. Opening an index or searching it starts no such work. A failed
+engine open (for example a Tantivy writer lock still held by another daemon on a shared state root)
+is reported as degraded and remembered, but it is retried at most once per 30-second cooldown rather
+than permanently until explicit rebuild, so a transient lock resolves without maintenance once the
+other process exits.
 
 Historical backfill, full rebuild, policy-change reindexing, and purge are explicit cancellable
 maintenance operations. Provider routing is query-time policy, not derived-state identity. Changing a route may leave

@@ -294,6 +294,78 @@ async fn an_ordinary_search_tells_that_it_did_not_read_tool_output() {
     assert!(titles.is_complete(), "{:?}", titles.summary());
 }
 
+#[tokio::test]
+async fn a_provider_that_cannot_answer_the_filters_does_not_spoil_a_deep_search() {
+    let fixture = Fixture::new().await;
+    let metadata = serde_json::json!({
+        "mode": "captured",
+        "exit_code": 1,
+        "timed_out": false,
+        "cancelled": false,
+        "duration_ms": 25,
+        "stdout": "needle",
+        "stderr": "",
+        "stdout_truncated": false,
+        "stderr_truncated": false,
+        "stdout_bytes": 6,
+        "stderr_bytes": 0
+    });
+    let artifact = bcode_session_models::ToolArtifact {
+        artifact_id: "shell-result".to_owned(),
+        producer_plugin_id: "bcode.shell".to_owned(),
+        schema: "bcode.shell.run".to_owned(),
+        schema_version: 1,
+        tool_call_id: Some("call-shell".to_owned()),
+        title: None,
+        metadata,
+        refs: Vec::new(),
+    };
+    fixture
+        .state
+        .sessions
+        .append_tool_invocation_result(
+            fixture.session,
+            ToolInvocationResultRecord {
+                invocation_id: "call-shell".to_owned(),
+                model_output: "needle".to_owned(),
+                is_error: true,
+                presentation: None,
+                result: Some(bcode_session_models::ToolInvocationResult::Artifact {
+                    artifact: Box::new(artifact),
+                }),
+                content: Vec::new(),
+            },
+        )
+        .await
+        .expect("append shell result");
+    // This output names no tool.
+    fixture.commit_outputs(["needle".to_owned()]).await;
+    fixture.ingest().await;
+
+    let mut request = run_request("needle", BTreeSet::new());
+    request.filters.tool_names = BTreeSet::from(["shell.run".to_owned()]);
+    request.filters.tool_statuses = BTreeSet::from(["failed".to_owned()]);
+    let mut deep = SearchRun::new(request.clone(), deep_search("needle").policy().clone());
+    while deep.can_continue() {
+        fixture.step(&mut deep).await;
+    }
+    assert_eq!(found(&deep), [1]);
+    assert!(deep.is_complete(), "{:?}", deep.summary());
+    assert_eq!(deep.providers().count(), 1);
+
+    let mut ordinary = SearchRun::new(request, SessionSearchPlanPolicy::default());
+    fixture.step(&mut ordinary).await;
+    assert_eq!(
+        ordinary.failures()[0].error.code,
+        SearchErrorCode::UnsupportedQuery
+    );
+    assert!(
+        ordinary.failures()[0].error.message.contains("deep search"),
+        "{:?}",
+        ordinary.failures()
+    );
+}
+
 fn run_request(text: &str, content_kinds: BTreeSet<SearchContentKind>) -> SessionSearchRequest {
     let mut request = deep_search(text).next_request().expect("request");
     request.filters.content_kinds = content_kinds;
@@ -331,7 +403,18 @@ async fn sessions_that_no_index_holds_are_reported() {
 }
 
 #[tokio::test]
-async fn an_index_of_an_earlier_projection_is_replaced_in_bounded_slices() {
+async fn an_index_of_the_first_projection_is_replaced_in_bounded_slices() {
+    // An earlier release recorded the canonical fingerprint.
+    Box::pin(assert_earlier_index_is_replaced(str::to_owned)).await;
+}
+
+#[tokio::test]
+async fn an_index_without_roles_and_tool_status_is_replaced_in_bounded_slices() {
+    let revision_2 = |canonical: &str| revision_fingerprint(canonical, 2);
+    Box::pin(assert_earlier_index_is_replaced(revision_2)).await;
+}
+
+async fn assert_earlier_index_is_replaced(earlier_fingerprint: impl Fn(&str) -> String) {
     let fixture = Fixture::new().await;
     fixture.commit_outputs(long_outputs("needle")).await;
     let summary = fixture
@@ -348,7 +431,7 @@ async fn an_index_of_an_earlier_projection_is_replaced_in_bounded_slices() {
             .find(|provider| provider.plugin_id == SCAN)
             .expect("scan provider")
     };
-    // An earlier release recorded the canonical fingerprint and claimed all events at once.
+    // It claims all events at once.
     let tail = canonical_session_tail(&fixture.state, fixture.session)
         .await
         .expect("tail");
@@ -357,7 +440,7 @@ async fn an_index_of_an_earlier_projection_is_replaced_in_bounded_slices() {
         batch_id: format!("{}:0:{}", fixture.session, tail.expect("events")),
         generation: SearchCanonicalGeneration {
             session_id: fixture.session,
-            fingerprint: canonical_generation_fingerprint(&summary),
+            fingerprint: earlier_fingerprint(&canonical_generation_fingerprint(&summary)),
             last_sequence: tail,
         },
         expected_previous_sequence: None,
