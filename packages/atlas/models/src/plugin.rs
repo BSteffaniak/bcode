@@ -79,7 +79,7 @@ pub const MAX_NODE_PAGE: usize = 64;
 pub const MAX_SCOPE_ENTRIES: usize = 64;
 /// Maximum subjects in one group or decorate request.
 pub const MAX_SUBJECTS: usize = 128;
-/// Maximum badges on one node or panel.
+/// Maximum badges on one node, or in one plugin's decoration of a panel.
 pub const MAX_BADGES: usize = 4;
 /// Maximum UTF-8 bytes of a node key or page cursor.
 pub const MAX_KEY_BYTES: usize = 256;
