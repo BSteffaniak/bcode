@@ -883,8 +883,8 @@ pub struct PropertyPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indent: Option<u8>,
     /// Name headers present for the unit's tool (`{tool}`); summaries keep the tool's own name, as
-    /// does the terminal renderer in group headers without a `template`. Truncated to
-    /// [`MAX_DISPLAY_NAME_BYTES`] on resolution.
+    /// does the `tools` field of group headers. Truncated to [`MAX_DISPLAY_NAME_BYTES`] on
+    /// resolution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     /// How body sections are introduced.
