@@ -14,6 +14,7 @@ mod history;
 pub mod history_page;
 pub mod live;
 mod permissions;
+mod sessions;
 
 use std::collections::BTreeMap;
 
@@ -37,7 +38,17 @@ pub fn with_routes(
     let download_state = state.clone();
     let history_page_state = state.clone();
     let live_state = state.clone();
+    let sessions_state = state.clone();
+    let create_state = state.clone();
     router
+        .with_route("/api/sessions", move |request| {
+            let state = sessions_state.clone();
+            async move { state.browser_sessions(request).await }
+        })
+        .with_route("/api/sessions/create", move |request| {
+            let state = create_state.clone();
+            async move { state.browser_create_session(request).await }
+        })
         .with_route("/api/session-view/history-page", move |request| {
             let state = history_page_state.clone();
             async move { state.browser_history_page(request).await }
@@ -875,6 +886,113 @@ mod tests {
             let value: serde_json::Value = serde_json::from_slice(&data).unwrap();
             assert_eq!(value["error"], expected);
         }
+    }
+
+    #[tokio::test]
+    async fn session_routes_have_the_access_rules_of_the_others() {
+        let state = HyperChadAppState::new(bcode_client::BcodeClient::default_endpoint(), "secret")
+            .with_browser_origins(&["http://127.0.0.1:1".to_owned()])
+            .unwrap();
+        let router = crate::router_from_state(state);
+        let long = format!(r#"{{"filter":"{}"}}"#, "x".repeat(2000));
+        let huge = format!(r#"{{"filter":"{}"}}"#, "x".repeat(MAX_REQUEST_BYTES));
+        let json = "application/json";
+        for path in ["/api/sessions", "/api/sessions/create"] {
+            for (query, origin, method, content_type, body, expected) in [
+                ("", None, "POST", json, "{}", "unauthorized"),
+                ("?token=wrong", None, "POST", json, "{}", "unauthorized"),
+                (
+                    "?token=secret",
+                    Some("https://evil.example"),
+                    "POST",
+                    json,
+                    "{}",
+                    "unauthorized",
+                ),
+                ("?token=secret", None, "GET", json, "", "method_not_allowed"),
+                (
+                    "?token=secret",
+                    Some("http://127.0.0.1:1"),
+                    "POST",
+                    "text/plain",
+                    "{}",
+                    "invalid_content_type",
+                ),
+                (
+                    "?token=secret",
+                    None,
+                    "POST",
+                    json,
+                    r#"{"scope":"/"}"#,
+                    "invalid_request",
+                ),
+                (
+                    "?token=secret",
+                    None,
+                    "POST",
+                    json,
+                    &long,
+                    "invalid_request",
+                ),
+                (
+                    "?token=secret",
+                    None,
+                    "POST",
+                    json,
+                    &huge,
+                    "request_too_large",
+                ),
+            ] {
+                let mut request = RouteRequest::from_path(
+                    &format!("{path}{query}"),
+                    hyperchad::router::RequestInfo::default(),
+                );
+                request.method = method.parse().unwrap();
+                request
+                    .headers
+                    .insert("content-type".to_owned(), content_type.to_owned());
+                if let Some(origin) = origin {
+                    request
+                        .headers
+                        .insert("origin".to_owned(), origin.to_owned());
+                }
+                request.body = Some(std::sync::Arc::new(body.as_bytes().to_vec().into()));
+                let value = published(router.navigate(request).await.unwrap().unwrap());
+                assert_eq!(
+                    value["error"], expected,
+                    "{path}{query} {method} {origin:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_session_needs_an_existing_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let state = HyperChadAppState::new_in_working_directory(
+            bcode_client::BcodeClient::default_endpoint(),
+            "secret",
+            root.path().to_path_buf(),
+        );
+        let mut request = RouteRequest::from_path(
+            "/api/sessions/create?token=secret",
+            hyperchad::router::RequestInfo::default(),
+        );
+        request.method = "POST".parse().unwrap();
+        request
+            .headers
+            .insert("content-type".to_owned(), "application/json".to_owned());
+        request.body = Some(std::sync::Arc::new(
+            br#"{"directory":"missing"}"#.to_vec().into(),
+        ));
+        let value = published(state.browser_create_session(request).await);
+        assert_eq!(value["error"], "invalid_directory");
+        assert!(
+            value["message"]
+                .as_str()
+                .unwrap()
+                .contains("not accessible")
+        );
     }
 
     #[test]
