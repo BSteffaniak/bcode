@@ -11,16 +11,25 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bcode_model::host_operation::contract as model_host;
 use bcode_model::judgement::{self, application_contract};
 use bcode_plugin::PluginInvocationBridge;
 use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
 use bcode_plugin_sdk::session_derivation::contract as derivation;
 use bcode_plugin_sdk::{InvocationHost, NestedCall, ServiceCancellation, ServiceOutcome};
+use bcode_provider_auth_models::grants_contract as grants;
 use bcode_session_models::SessionId;
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use tokio::sync::{mpsc, oneshot};
+
+/// The plugin and invocation a call comes from, as the host admitted them.
+#[derive(Debug, Clone, Copy)]
+pub struct Owner<'a> {
+    pub plugin: &'a str,
+    pub invocation: &'a str,
+}
 
 /// What the host admitted an invocation for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +53,10 @@ pub enum Service {
     Judgement,
     /// `session-derivation/v1`, for the invocation's own session.
     SessionDerivation,
+    /// `model-host/v1`, for the plugin the configuration admits.
+    ModelHost,
+    /// `credential-grants/v1`, for what the configuration grants the plugin.
+    CredentialGrants,
 }
 
 impl Service {
@@ -56,6 +69,8 @@ impl Service {
             }
             // The service refuses operations it does not have.
             derivation::INTERFACE_ID_STR => Some(Self::SessionDerivation),
+            model_host::INTERFACE_ID_STR => Some(Self::ModelHost),
+            grants::INTERFACE_ID_STR => Some(Self::CredentialGrants),
             _ => None,
         }
     }
@@ -65,8 +80,14 @@ impl Caller {
     /// The service `call` names, when this kind of invocation may call it.
     pub fn admit(self, call: &NestedCall) -> Option<Service> {
         let offered: &[Service] = match self {
-            Self::Tool | Self::Service | Self::Review | Self::Advisory => &[Service::Judgement],
-            Self::Command => &[Service::SessionDerivation],
+            Self::Tool => &[Service::Judgement, Service::ModelHost],
+            Self::Command => &[Service::SessionDerivation, Service::ModelHost],
+            Self::Service => &[
+                Service::Judgement,
+                Service::ModelHost,
+                Service::CredentialGrants,
+            ],
+            Self::Review | Self::Advisory => &[Service::Judgement],
         };
         Service::named(call).filter(|service| offered.contains(service))
     }
@@ -82,11 +103,19 @@ pub struct Asked {
 
 impl Asked {
     /// Answer with `outcome`; its work ends when nobody waits for it any more.
-    pub async fn answer(mut self, outcome: impl Future<Output = ServiceOutcome> + Send) {
+    pub async fn answer(self, outcome: impl Future<Output = ServiceOutcome> + Send) {
+        self.serve(|_| outcome).await;
+    }
+
+    /// Answer with the outcome of `work`, which ends when nobody waits for it any more.
+    pub async fn serve<F>(mut self, work: impl FnOnce(NestedCall) -> F)
+    where
+        F: Future<Output = ServiceOutcome> + Send,
+    {
         let outcome = tokio::select! {
             biased;
             () = Self::abandoned(&mut self.answer, &self.stopped) => return,
-            outcome = outcome => outcome,
+            outcome = work(self.call) => outcome,
         };
         let _ = self.answer.send(outcome);
     }
@@ -252,19 +281,72 @@ pub fn judged(response: judgement::OptionalResponse) -> ServiceOutcome {
     ServiceOutcome::answer::<application_contract::client::OptionalJudgeEndpoint>(&response.into())
 }
 
-/// Answer the typed calls of a service invocation, which carries no turn or session.
-pub async fn answer_service(state: &super::ServerState, asked: Asked) {
-    answer_judgement(Caller::Service, asked, |input| async move {
-        let config = &state.startup_config;
-        judged(
-            super::plugin_operations::judge_correlated_optional(state, config, input, None).await,
-        )
-    })
-    .await;
+/// Answer a model-host call of `owner`, which lives as long as its invocation; without one
+/// nothing is admitted.
+pub async fn answer_model_host(state: &super::ServerState, owner: Option<Owner<'_>>, asked: Asked) {
+    asked
+        .serve(|call| async move {
+            let Some(owner) = owner else {
+                return ServiceOutcome::failed(
+                    "model_host_not_admitted",
+                    "model host invocation ownership is unavailable",
+                );
+            };
+            Box::pin(Arc::clone(&state.model_host).dispatch(owner.plugin, owner.invocation, &call))
+                .await
+        })
+        .await;
+}
+
+/// Read a credential granted to the plugin of `owner`.
+async fn answer_grant(state: &super::ServerState, owner: Option<Owner<'_>>, asked: Asked) {
+    asked
+        .serve(|call| async move {
+            let Some(owner) = owner else {
+                return ServiceOutcome::failed(
+                    "credential_not_granted",
+                    "credential invocation ownership is unavailable",
+                );
+            };
+            // Its own task: losing this caller must not cancel a renewal.
+            tokio::spawn(super::credential_grants::resolve(
+                state.plugins.clone(),
+                state.startup_config.clone(),
+                owner.plugin.to_owned(),
+                call,
+            ))
+            .await
+            .unwrap_or(ServiceOutcome::Cancelled)
+        })
+        .await;
+}
+
+/// Answer the typed calls of a service invocation, which carries no turn or session. `owner`
+/// is known only for a service the administrator's configuration started.
+pub async fn answer_service(state: &super::ServerState, owner: Option<Owner<'_>>, asked: Asked) {
+    match Caller::Service.admit(&asked.call) {
+        Some(Service::ModelHost) => answer_model_host(state, owner, asked).await,
+        Some(Service::CredentialGrants) => answer_grant(state, owner, asked).await,
+        _ => {
+            answer_judgement(Caller::Service, asked, |input| async move {
+                let config = &state.startup_config;
+                judged(
+                    super::plugin_operations::judge_correlated_optional(state, config, input, None)
+                        .await,
+                )
+            })
+            .await;
+        }
+    }
 }
 
 /// Answer the typed calls of an admitted command, bound to `session`.
-pub async fn answer_command(state: &super::ServerState, session: Option<SessionId>, asked: Asked) {
+pub async fn answer_command(
+    state: &super::ServerState,
+    session: Option<SessionId>,
+    owner: Option<Owner<'_>>,
+    asked: Asked,
+) {
     match Caller::Command.admit(&asked.call) {
         Some(Service::SessionDerivation) => {
             asked
@@ -279,10 +361,11 @@ pub async fn answer_command(state: &super::ServerState, session: Option<SessionI
                 })
                 .await;
         }
+        Some(Service::ModelHost) => answer_model_host(state, owner, asked).await,
         _ => {
             asked
                 .answer(std::future::ready(ServiceOutcome::Unsupported))
-                .await
+                .await;
         }
     }
 }

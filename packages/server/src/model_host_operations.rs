@@ -1,7 +1,9 @@
 //! Admitted plugin model-host adapter. This module owns provider routing and process-local
 //! lifecycle retention, not OIDC, subscriptions, or caller policy interpretation.
 use super::*;
-use bcode_model::host_operation as wire;
+use bcode_model::host_operation::contract::client;
+use bcode_model::host_operation::{self as wire, TypedServiceEndpoint};
+use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
 #[cfg(target_os = "linux")]
 use bcode_provider_auth::operations::AuthRequestCustody;
 use serde::Deserialize;
@@ -117,7 +119,7 @@ fn now() -> u64 {
         .map_or(0, |time| time.as_secs())
 }
 
-/// The contract operation a bridge call names.
+/// The contract operation a call names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Operation {
     Admission,
@@ -148,18 +150,30 @@ impl Operation {
     }
 }
 
-fn failed(code: &str) -> ToolInvocationServiceResolution {
-    ToolInvocationServiceResolution::Failed {
-        code: code.to_owned(),
-        message: "model host operation was not admitted or could not complete".to_owned(),
+fn failed(code: &str) -> ServiceOutcome {
+    ServiceOutcome::failed(
+        code,
+        "model host operation was not admitted or could not complete",
+    )
+}
+
+/// The answer of a call of `E`.
+fn answered<E: TypedServiceEndpoint>(result: Result<E::Response, &'static str>) -> ServiceOutcome
+where
+    E::Response: serde::Serialize,
+{
+    match result {
+        Ok(response) => ServiceOutcome::answer::<E>(&response),
+        Err(code) => failed(code),
     }
 }
 
-fn responded(value: &impl serde::Serialize) -> ToolInvocationServiceResolution {
-    serde_json::to_value(value).map_or_else(
-        |_| failed("response_encoding_failed"),
-        |payload| ToolInvocationServiceResolution::Responded { payload },
-    )
+/// The JSON of the request of a call of `E`, which the public-content checks read.
+fn request_json<E: TypedServiceEndpoint>(call: &NestedCall) -> Option<serde_json::Value>
+where
+    E::Request: serde::Serialize + serde::de::DeserializeOwned,
+{
+    serde_json::to_value(call.read::<E>()?).ok()
 }
 
 impl ModelHostOperations {
@@ -226,18 +240,16 @@ impl ModelHostOperations {
             && !self.stopping.load(Ordering::Acquire)
     }
 
-    /// Dispatch a normalized request. `caller` MUST come from the authenticated outer invocation.
-    /// The caller's outer invocation ID must be validated before entering this operation.
+    /// Answer one call. `caller` and `invocation` MUST be the plugin and the invocation the
+    /// host admitted, never what the call says.
     pub async fn dispatch(
         self: Arc<Self>,
         caller: &str,
-        request: bcode_tool::ToolInvocationServiceRequest,
-    ) -> ToolInvocationServiceResolution {
-        if request.interface_id != wire::contract::INTERFACE_ID_STR {
-            return ToolInvocationServiceResolution::Unsupported;
-        }
-        if request.route_id.is_some() {
-            return failed("invalid_model_host_route");
+        invocation: &str,
+        call: &NestedCall,
+    ) -> ServiceOutcome {
+        if call.interface_id != wire::contract::INTERFACE_ID_STR {
+            return ServiceOutcome::Unsupported;
         }
         if caller != self.admission.allowed_plugin_id
             || !self.admission.supported_account_use
@@ -248,8 +260,8 @@ impl ModelHostOperations {
         {
             return failed("model_host_not_admitted");
         }
-        let Some(operation) = Operation::named(&request.operation) else {
-            return ToolInvocationServiceResolution::Unsupported;
+        let Some(operation) = Operation::named(&call.operation) else {
+            return ServiceOutcome::Unsupported;
         };
         if matches!(
             operation,
@@ -263,101 +275,148 @@ impl ModelHostOperations {
             return failed("model_host_not_admitted");
         }
         match operation {
-            Operation::Admission => responded(&wire::ModelHostAck {}),
-            Operation::RecoveryIdentity | Operation::RecoveryIdentityParts => {
-                self.recovery_identity(operation)
+            Operation::Admission => {
+                answered::<client::AdmissionEndpoint>(Ok(wire::ModelHostAck {}))
             }
-            Operation::Start => {
-                let Ok(input) = wire::decode_start_turn(request.payload) else {
-                    return failed("invalid_request");
-                };
-                let Some(state) = self.server.get().and_then(Weak::upgrade) else {
-                    return failed("model_host_unavailable");
-                };
-                self.start(state, caller, &request.invocation_id, input, None)
-                    .await
+            Operation::RecoveryIdentity => {
+                answered::<client::RecoveryIdentityEndpoint>(self.recovery_identity())
             }
-            Operation::StartStructured => {
-                let input = match decode_structured_start(request.payload) {
-                    Ok(input) => input,
-                    Err(code) => return failed(code),
-                };
-                let Some(state) = self.server.get().and_then(Weak::upgrade) else {
-                    return failed("model_host_unavailable");
-                };
-                let output = input.output;
-                let text = wire::StartRequest {
-                    scope_id: input.scope_id,
-                    expires_at: input.expires_at,
-                    request_id: input.request_id,
-                    messages: input.messages,
-                    tools: Vec::new(),
-                    tool_call_policy: bcode_model::ToolCallRequestPolicy::default(),
-                    tool_schema_mode: None,
-                    max_output_tokens: input.max_output_tokens,
-                };
-                self.start(state, caller, &request.invocation_id, text, Some(output))
-                    .await
+            Operation::RecoveryIdentityParts => {
+                answered::<client::RecoveryIdentityPartsEndpoint>(self.recovery_identity_parts())
             }
+            Operation::Start => answered::<client::StartTurnEndpoint>(
+                self.start_text(caller, invocation, call).await,
+            ),
+            Operation::StartStructured => answered::<client::StartStructuredTurnEndpoint>(
+                self.start_structured(caller, invocation, call).await,
+            ),
             Operation::Poll => {
-                let Ok(wire::contract::client::PollTurnEventsRequest { request: input }) =
-                    serde_json::from_value(request.payload)
-                else {
+                let Some(input) = call.read::<client::PollTurnEventsEndpoint>() else {
                     return failed("invalid_request");
                 };
-                self.poll(caller, &request.invocation_id, input).await
+                answered::<client::PollTurnEventsEndpoint>(
+                    self.poll(caller, invocation, input.request).await,
+                )
             }
-            Operation::Cancel | Operation::Finish => {
-                // Both operations take the same request frame.
-                let Ok(wire::contract::client::CancelTurnRequest { request: input }) =
-                    serde_json::from_value(request.payload)
-                else {
+            Operation::Cancel => {
+                let Some(input) = call.read::<client::CancelTurnEndpoint>() else {
                     return failed("invalid_request");
                 };
-                let Some(turn) = self
-                    .owned(
-                        caller,
-                        &request.invocation_id,
-                        &input.scope_id,
-                        &input.turn_id,
-                    )
-                    .await
-                else {
-                    return failed("turn_unavailable");
+                answered::<client::CancelTurnEndpoint>(
+                    self.cancel(caller, invocation, &input.request)
+                        .await
+                        .map(|_| wire::ModelHostAck {}),
+                )
+            }
+            Operation::Finish => {
+                let Some(input) = call.read::<client::FinishTurnEndpoint>() else {
+                    return failed("invalid_request");
                 };
-                turn.cancel.store(true, Ordering::Release);
-                if operation == Operation::Finish && !turn.inner.lock().await.cleaned {
-                    return failed("cleanup_pending");
-                }
-                responded(&wire::ModelHostAck {})
+                answered::<client::FinishTurnEndpoint>(
+                    self.finish(caller, invocation, &input.request).await,
+                )
             }
         }
     }
 
-    /// Identify what the admitted profile selects, or name the parts of that identity; see
+    fn server(&self) -> Result<Arc<ServerState>, &'static str> {
+        self.server
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or("model_host_unavailable")
+    }
+
+    async fn start_text(
+        self: Arc<Self>,
+        caller: &str,
+        invocation: &str,
+        call: &NestedCall,
+    ) -> Result<wire::StartResponse, &'static str> {
+        let input = request_json::<client::StartTurnEndpoint>(call)
+            .and_then(|request| wire::decode_start_turn(request).ok())
+            .ok_or("invalid_request")?;
+        let state = self.server()?;
+        self.start(state, caller, invocation, input, None).await
+    }
+
+    async fn start_structured(
+        self: Arc<Self>,
+        caller: &str,
+        invocation: &str,
+        call: &NestedCall,
+    ) -> Result<wire::StartResponse, &'static str> {
+        let input = request_json::<client::StartStructuredTurnEndpoint>(call)
+            .ok_or("structured_decode_rejected")
+            .and_then(decode_structured_start)?;
+        let state = self.server()?;
+        let output = input.output;
+        let text = wire::StartRequest {
+            scope_id: input.scope_id,
+            expires_at: input.expires_at,
+            request_id: input.request_id,
+            messages: input.messages,
+            tools: Vec::new(),
+            tool_call_policy: bcode_model::ToolCallRequestPolicy::default(),
+            tool_schema_mode: None,
+            max_output_tokens: input.max_output_tokens,
+        };
+        self.start(state, caller, invocation, text, Some(output))
+            .await
+    }
+
+    async fn cancel(
+        &self,
+        caller: &str,
+        invocation: &str,
+        input: &wire::TurnRequest,
+    ) -> Result<Arc<Turn>, &'static str> {
+        let turn = self
+            .owned(caller, invocation, &input.scope_id, &input.turn_id)
+            .await
+            .ok_or("turn_unavailable")?;
+        turn.cancel.store(true, Ordering::Release);
+        Ok(turn)
+    }
+
+    async fn finish(
+        &self,
+        caller: &str,
+        invocation: &str,
+        input: &wire::TurnRequest,
+    ) -> Result<wire::ModelHostAck, &'static str> {
+        let turn = self.cancel(caller, invocation, input).await?;
+        let cleaned = turn.inner.lock().await.cleaned;
+        cleaned
+            .then_some(wire::ModelHostAck {})
+            .ok_or("cleanup_pending")
+    }
+
+    /// Identify what the admitted profile selects; see
     /// [`bcode_config::BcodeConfig::model_identity`].
-    fn recovery_identity(&self, operation: Operation) -> ToolInvocationServiceResolution {
+    fn model_identity(&self) -> Result<bcode_config::ModelIdentity, &'static str> {
         let Some(selection) = self
             .config
             .resolved_model_profile(&self.admission.model_profile)
         else {
-            return failed("model_profile_missing");
+            return Err("model_profile_missing");
         };
-        self.config.model_identity(&selection).map_or_else(
-            |_| failed("model_host_identity_unavailable"),
-            |identity| {
-                if operation == Operation::RecoveryIdentityParts {
-                    responded(&wire::RecoveryIdentityParts {
-                        parts: identity.parts,
-                    })
-                } else {
-                    responded(&wire::RecoveryIdentity {
-                        version: 1,
-                        identity: identity.hash,
-                    })
-                }
-            },
-        )
+        self.config
+            .model_identity(&selection)
+            .map_err(|_| "model_host_identity_unavailable")
+    }
+
+    fn recovery_identity(&self) -> Result<wire::RecoveryIdentity, &'static str> {
+        Ok(wire::RecoveryIdentity {
+            version: 1,
+            identity: self.model_identity()?.hash,
+        })
+    }
+
+    /// Name the parts of the recovery identity, so that an integration can tell what changed.
+    fn recovery_identity_parts(&self) -> Result<wire::RecoveryIdentityParts, &'static str> {
+        Ok(wire::RecoveryIdentityParts {
+            parts: self.model_identity()?.parts,
+        })
     }
 
     async fn start(
@@ -367,7 +426,7 @@ impl ModelHostOperations {
         invocation: &str,
         input: wire::StartRequest,
         structured_output: Option<bcode_model::StructuredOutputRequest>,
-    ) -> ToolInvocationServiceResolution {
+    ) -> Result<wire::StartResponse, &'static str> {
         let valid = valid_start_envelope(&input, &self.admission, now())
             && (structured_output.is_some() || valid_start(&input, &self.admission, now()));
         if self.stopping.load(Ordering::Acquire) || !valid {
@@ -379,29 +438,29 @@ impl ModelHostOperations {
                 max_scope_seconds = self.admission.max_scope_seconds,
                 "model host request rejected"
             );
-            return failed("start_envelope_rejected");
+            return Err("start_envelope_rejected");
         }
         let mut turns = self.turns.lock().await;
         // Serialize shutdown admission with reservation. An invocation that waited for
         // this lock must not spawn work after shutdown took its worker snapshot.
         if self.stopping.load(Ordering::Acquire) {
-            return failed("model_host_stopping");
+            return Err("model_host_stopping");
         }
         for (id, turn) in turns.iter() {
             if let Some(result) = reserve_match(turn, caller, invocation, &input) {
                 return match result {
                     Ok(()) if turn.structured_output != structured_output => {
-                        failed("request_conflict")
+                        Err("request_conflict")
                     }
-                    Ok(()) => responded(&wire::StartResponse {
+                    Ok(()) => Ok(wire::StartResponse {
                         turn_id: id.clone(),
                     }),
-                    Err(code) => failed(code),
+                    Err(code) => Err(code),
                 };
             }
         }
         if turns.len() >= self.admission.max_turns {
-            return failed("capacity_exhausted");
+            return Err("capacity_exhausted");
         }
         let id = uuid::Uuid::new_v4().to_string();
         let turn = Arc::new(Turn {
@@ -422,7 +481,7 @@ impl ModelHostOperations {
         tokio::spawn(async move {
             Box::pin(host.run(state, &task_id, turn)).await;
         });
-        responded(&wire::StartResponse { turn_id: id })
+        Ok(wire::StartResponse { turn_id: id })
     }
 
     async fn owned(
@@ -445,16 +504,14 @@ impl ModelHostOperations {
         caller: &str,
         invocation: &str,
         input: wire::PollRequest,
-    ) -> ToolInvocationServiceResolution {
-        let Some(turn) = self
+    ) -> Result<wire::PollResponse, &'static str> {
+        let turn = self
             .owned(caller, invocation, &input.scope_id, &input.turn_id)
             .await
-        else {
-            return failed("turn_unavailable");
-        };
+            .ok_or("turn_unavailable")?;
         let inner = turn.inner.lock().await;
         if let Some(code) = inner.failure {
-            return failed(code);
+            return Err(code);
         }
         if input.after_sequence > inner.sequence
             || inner
@@ -462,7 +519,7 @@ impl ModelHostOperations {
                 .front()
                 .is_some_and(|event| input.after_sequence.saturating_add(1) < event.sequence)
         {
-            return failed("cursor_gap");
+            return Err("cursor_gap");
         }
         let events: Vec<_> = inner
             .events
@@ -474,7 +531,7 @@ impl ModelHostOperations {
         let next_sequence = events
             .last()
             .map_or(input.after_sequence, |event| event.sequence);
-        responded(&wire::PollResponse {
+        Ok(wire::PollResponse {
             events,
             next_sequence,
             terminal: inner.terminal && next_sequence == inner.sequence,
@@ -1280,10 +1337,13 @@ mod tests {
         settings: BTreeMap<String, String>,
         external_auth_binding: Option<String>,
     ) -> (Arc<ModelHostOperations>, Arc<ServerState>) {
-        let state = Arc::new(crate::tests::test_server_state_with_fake_provider(
+        let host = host_for_model("fake-echo", settings, external_auth_binding);
+        let mut state = Arc::new(crate::tests::test_server_state_with_fake_provider(
             bcode_session::SessionManager::default(),
         ));
-        let host = host_for_model("fake-echo", settings, external_auth_binding);
+        Arc::get_mut(&mut state)
+            .expect("the state is not shared yet")
+            .model_host = Arc::clone(&host);
         host.bind_server(&state);
         (host, state)
     }
@@ -1317,44 +1377,81 @@ mod tests {
         ))
     }
 
-    async fn call_host(
+    async fn call_host<E: TypedServiceEndpoint>(
         host: &Arc<ModelHostOperations>,
         caller: &str,
         invocation: &str,
-        operation: &str,
-        payload: impl serde::Serialize,
-    ) -> ToolInvocationServiceResolution {
-        Arc::clone(host)
-            .dispatch(
-                caller,
-                bcode_tool::ToolInvocationServiceRequest {
-                    invocation_id: invocation.into(),
-                    request_id: uuid::Uuid::new_v4().to_string(),
-                    route_id: None,
-                    interface_id: wire::contract::INTERFACE_ID_STR.into(),
-                    operation: operation.into(),
-                    // Every operation these tests call takes one request record.
-                    payload: serde_json::json!({ "request": payload }),
-                },
-            )
-            .await
+        request: E::Request,
+    ) -> Result<E::Response, String>
+    where
+        E::Response: serde::de::DeserializeOwned,
+    {
+        let call = NestedCall::new::<E>(&request).unwrap();
+        match Arc::clone(host).dispatch(caller, invocation, &call).await {
+            ServiceOutcome::Responded { response } => {
+                Ok(bcode_plugin_sdk::decode_endpoint_response_payload::<E>(&response).unwrap())
+            }
+            ServiceOutcome::Failed { code, .. } => Err(code),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn start_text(
+        host: &Arc<ModelHostOperations>,
+        request: &wire::StartRequest,
+    ) -> Result<wire::StartResponse, String> {
+        let request = client::StartTurnRequest {
+            request: request.clone(),
+        };
+        call_host::<client::StartTurnEndpoint>(host, "plugin", "serve", request).await
     }
 
     async fn start_host(host: &Arc<ModelHostOperations>, request: &wire::StartRequest) -> String {
-        let ToolInvocationServiceResolution::Responded { payload } = call_host(
-            host,
-            "plugin",
-            "serve",
-            wire::contract::OP_START_TURN.as_str(),
-            request,
-        )
-        .await
-        else {
-            panic!("start reservation must succeed");
-        };
-        serde_json::from_value::<wire::StartResponse>(payload)
-            .unwrap()
+        start_text(host, request)
+            .await
+            .expect("start reservation must succeed")
             .turn_id
+    }
+
+    async fn poll_host(
+        host: &Arc<ModelHostOperations>,
+        caller: &str,
+        invocation: &str,
+        scope: &str,
+        id: &str,
+    ) -> Result<wire::PollResponse, String> {
+        let request = client::PollTurnEventsRequest {
+            request: wire::PollRequest {
+                scope_id: scope.into(),
+                turn_id: id.into(),
+                after_sequence: 0,
+            },
+        };
+        call_host::<client::PollTurnEventsEndpoint>(host, caller, invocation, request).await
+    }
+
+    async fn cancel_host(
+        host: &Arc<ModelHostOperations>,
+        caller: &str,
+        invocation: &str,
+        request: &wire::TurnRequest,
+    ) -> Result<wire::ModelHostAck, String> {
+        let request = client::CancelTurnRequest {
+            request: request.clone(),
+        };
+        call_host::<client::CancelTurnEndpoint>(host, caller, invocation, request).await
+    }
+
+    async fn finish_host(
+        host: &Arc<ModelHostOperations>,
+        caller: &str,
+        invocation: &str,
+        request: &wire::TurnRequest,
+    ) -> Result<wire::ModelHostAck, String> {
+        let request = client::FinishTurnRequest {
+            request: request.clone(),
+        };
+        call_host::<client::FinishTurnEndpoint>(host, caller, invocation, request).await
     }
 
     async fn settled(host: &ModelHostOperations, id: &str) -> Arc<Turn> {
@@ -1377,22 +1474,9 @@ mod tests {
         scope: &str,
         id: &str,
     ) -> wire::PollResponse {
-        let ToolInvocationServiceResolution::Responded { payload } = call_host(
-            host,
-            "plugin",
-            "serve",
-            wire::contract::OP_POLL_TURN_EVENTS.as_str(),
-            wire::PollRequest {
-                scope_id: scope.into(),
-                turn_id: id.into(),
-                after_sequence: 0,
-            },
-        )
-        .await
-        else {
-            panic!("settled normalized host poll must succeed");
-        };
-        serde_json::from_value(payload).unwrap()
+        poll_host(host, "plugin", "serve", scope, id)
+            .await
+            .expect("settled normalized host poll must succeed")
     }
 
     #[tokio::test]
@@ -1454,27 +1538,22 @@ mod tests {
             text: "e".repeat(220_000),
         }];
         assert!(input.validate_public().is_ok());
-        assert!(
-            matches!(call_host(&host, "foreign", "serve", wire::contract::OP_START_STRUCTURED_TURN.as_str(), &input).await,
-            ToolInvocationServiceResolution::Failed { code, .. } if code == "model_host_not_admitted")
+        let start = async |caller: &str, input: &wire::StructuredStartRequest| {
+            let request = client::StartStructuredTurnRequest {
+                request: input.clone(),
+            };
+            call_host::<client::StartStructuredTurnEndpoint>(&host, caller, "serve", request).await
+        };
+        assert_eq!(
+            start("foreign", &input).await,
+            Err("model_host_not_admitted".to_owned())
         );
-        let first = call_host(
-            &host,
-            "plugin",
-            "serve",
-            wire::contract::OP_START_STRUCTURED_TURN.as_str(),
-            &input,
-        )
-        .await;
-        assert!(matches!(
-            first,
-            ToolInvocationServiceResolution::Responded { .. }
-        ));
+        assert!(start("plugin", &input).await.is_ok());
         let mut changed = input;
         changed.output.schema = serde_json::json!({"type":"array"});
-        assert!(
-            matches!(call_host(&host, "plugin", "serve", wire::contract::OP_START_STRUCTURED_TURN.as_str(), changed).await,
-            ToolInvocationServiceResolution::Failed { code, .. } if code == "request_conflict")
+        assert_eq!(
+            start("plugin", &changed).await,
+            Err("request_conflict".to_owned())
         );
         host.shutdown().await;
     }
@@ -1483,53 +1562,67 @@ mod tests {
     async fn real_host_authorization_and_reservation() {
         let (host, _state) = fake_host(BTreeMap::new());
         let request = retained_test_turn().request.clone();
-        let mut injected = serde_json::to_value(&request).unwrap();
-        injected["provider_context"] = serde_json::json!({"auth":{"token":"secret"},"settings":{}});
-        assert!(
-            matches!(call_host(&host, "plugin", "serve", wire::contract::OP_START_TURN.as_str(), injected).await,
-            ToolInvocationServiceResolution::Failed { code, .. } if code == "invalid_request")
+        // A frame that is not the operation's, and content that no caller may send.
+        let mut foreign_frame =
+            NestedCall::new::<client::PollTurnEventsEndpoint>(&client::PollTurnEventsRequest {
+                request: wire::PollRequest {
+                    scope_id: "scope".into(),
+                    turn_id: "turn".into(),
+                    after_sequence: 0,
+                },
+            })
+            .unwrap();
+        foreign_frame.operation = wire::contract::OP_START_TURN.as_str().to_owned();
+        assert!(matches!(
+            Arc::clone(&host).dispatch("plugin", "serve", &foreign_frame).await,
+            ServiceOutcome::Failed { code, .. } if code == "invalid_request"
+        ));
+        let mut image = request.clone();
+        image.messages[0].content = vec![bcode_model::ContentBlock::Image {
+            image: bcode_model::ImageContent {
+                mime_type: "image/png".into(),
+                data_base64: "AQID".into(),
+                metadata: bcode_model::ImageMetadata::default(),
+            },
+        }];
+        assert_eq!(
+            start_text(&host, &image).await,
+            Err("invalid_request".to_owned())
         );
         let id = start_host(&host, &request).await;
         assert_eq!(start_host(&host, &request).await, id);
         let mut conflict = request.clone();
         conflict.max_output_tokens = Some(42);
-        assert!(
-            matches!(call_host(&host, "plugin", "serve", wire::contract::OP_START_TURN.as_str(), &conflict).await,
-            ToolInvocationServiceResolution::Failed { code, .. } if code == "request_conflict")
+        assert_eq!(
+            start_text(&host, &conflict).await,
+            Err("request_conflict".to_owned())
         );
         for (caller, invocation, scope) in [
             ("other", "serve", "scope"),
             ("plugin", "other", "scope"),
             ("plugin", "serve", "other-lease"),
         ] {
-            for operation in [
-                wire::contract::OP_CANCEL_TURN.as_str(),
-                wire::contract::OP_FINISH_TURN.as_str(),
-            ] {
-                let forbidden = wire::TurnRequest {
-                    scope_id: scope.into(),
-                    turn_id: id.clone(),
-                };
-                assert!(matches!(
-                    call_host(&host, caller, invocation, operation, forbidden).await,
-                    ToolInvocationServiceResolution::Failed { .. }
-                ));
-            }
-            assert!(matches!(
-                call_host(
-                    &host,
-                    caller,
-                    invocation,
-                    wire::contract::OP_POLL_TURN_EVENTS.as_str(),
-                    wire::PollRequest {
-                        scope_id: scope.into(),
-                        turn_id: id.clone(),
-                        after_sequence: 0
-                    }
-                )
-                .await,
-                ToolInvocationServiceResolution::Failed { .. }
-            ));
+            let forbidden = wire::TurnRequest {
+                scope_id: scope.into(),
+                turn_id: id.clone(),
+            };
+            let refused = if caller == "plugin" {
+                "turn_unavailable"
+            } else {
+                "model_host_not_admitted"
+            };
+            assert_eq!(
+                cancel_host(&host, caller, invocation, &forbidden).await,
+                Err(refused.to_owned())
+            );
+            assert_eq!(
+                finish_host(&host, caller, invocation, &forbidden).await,
+                Err(refused.to_owned())
+            );
+            assert_eq!(
+                poll_host(&host, caller, invocation, scope, &id).await,
+                Err(refused.to_owned())
+            );
         }
         let turn = settled(&host, &id).await;
         assert!(turn.inner.lock().await.cleaned);
@@ -1572,17 +1665,11 @@ mod tests {
             })
             .expect("actual fake provider must emit a normalized tool call");
         assert_eq!(call.name, "read_file");
-        assert!(matches!(
-            call_host(
-                &host,
-                "plugin",
-                "serve",
-                wire::contract::OP_FINISH_TURN.as_str(),
-                turn_request
-            )
-            .await,
-            ToolInvocationServiceResolution::Responded { .. }
-        ));
+        assert!(
+            finish_host(&host, "plugin", "serve", &turn_request)
+                .await
+                .is_ok()
+        );
         request.request_id = "continuation".into();
         request.tool_call_policy.choice = ToolChoice::Auto;
         request.messages.push(ModelMessage {
@@ -1658,21 +1745,11 @@ mod tests {
                         scope_id: request.scope_id.clone(),
                         turn_id: id.clone(),
                     };
-                    assert!(
-                        matches!(call_host(&host, "plugin", "serve", wire::contract::OP_FINISH_TURN.as_str(), &input).await,
-                        ToolInvocationServiceResolution::Failed { code, .. } if code == "cleanup_pending")
+                    assert_eq!(
+                        finish_host(&host, "plugin", "serve", &input).await,
+                        Err("cleanup_pending".to_owned())
                     );
-                    assert!(matches!(
-                        call_host(
-                            &host,
-                            "plugin",
-                            "serve",
-                            wire::contract::OP_CANCEL_TURN.as_str(),
-                            &input
-                        )
-                        .await,
-                        ToolInvocationServiceResolution::Responded { .. }
-                    ));
+                    assert!(cancel_host(&host, "plugin", "serve", &input).await.is_ok());
                 }
                 "disconnect" => host.cancel_owner("plugin", "serve").await,
                 "expiry" => {
@@ -1694,34 +1771,66 @@ mod tests {
             );
             drop(inner);
             if ending != "expiry" {
-                assert!(matches!(
-                    call_host(
-                        &host,
-                        "plugin",
-                        "serve",
-                        wire::contract::OP_FINISH_TURN.as_str(),
-                        wire::TurnRequest {
-                            scope_id: request.scope_id.clone(),
-                            turn_id: id.clone()
-                        }
-                    )
-                    .await,
-                    ToolInvocationServiceResolution::Responded { .. }
-                ));
+                let input = wire::TurnRequest {
+                    scope_id: request.scope_id.clone(),
+                    turn_id: id.clone(),
+                };
+                assert!(finish_host(&host, "plugin", "serve", &input).await.is_ok());
             }
             host.shutdown().await;
-            assert!(matches!(
-                call_host(
-                    &host,
-                    "plugin",
-                    "serve",
-                    wire::contract::OP_START_TURN.as_str(),
-                    request
-                )
-                .await,
-                ToolInvocationServiceResolution::Failed { .. }
-            ));
+            assert!(start_text(&host, &request).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn an_invocation_ends_while_its_model_host_call_waits_and_cancels_its_turn() {
+        use crate::nested_services::ServiceHost;
+        use bcode_plugin_sdk::InvocationHost as _;
+        let (host, state) = fake_host(BTreeMap::from([(
+            "fake_stream_delta_delay_ms".into(),
+            "2000".into(),
+        )]));
+        let mut request = retained_test_turn().request.clone();
+        request.messages[0].content = vec![bcode_model::ContentBlock::Text {
+            text: format!("stream-text {}", "long output ".repeat(1000)),
+        }];
+        let id = start_host(&host, &request).await;
+        let turn = host.turns.lock().await.get(&id).unwrap().clone();
+        // Holding the turn's state keeps a poll of it waiting.
+        let held = turn.inner.lock().await;
+        let (sender, calls) = mpsc::unbounded_channel();
+        let services = ServiceHost::new(sender);
+        let poll =
+            NestedCall::new::<client::PollTurnEventsEndpoint>(&client::PollTurnEventsRequest {
+                request: wire::PollRequest {
+                    scope_id: request.scope_id.clone(),
+                    turn_id: id.clone(),
+                    after_sequence: 0,
+                },
+            })
+            .unwrap();
+        let mut waiting = services.call_service(poll);
+        let invocation = async {
+            let waited = tokio::time::timeout(Duration::from_millis(100), &mut waiting).await;
+            assert!(waited.is_err(), "the poll must still wait");
+        };
+        let (_bridge, bridge_requests) = server_plugin_bridge();
+        let driven = plugin_operations::drive_service_bridge_owned(
+            &state,
+            None,
+            (bridge_requests, calls),
+            invocation,
+            Some(("plugin".into(), "serve".into())),
+            None,
+        );
+        tokio::time::timeout(Duration::from_secs(5), Box::pin(driven))
+            .await
+            .expect("an open call must not hold the invocation");
+        assert_eq!(waiting.await, ServiceOutcome::Cancelled);
+        assert!(turn.cancel.load(Ordering::Acquire));
+        drop(held);
+        assert!(settled(&host, &id).await.inner.lock().await.cleaned);
+        host.shutdown().await;
     }
 
     #[tokio::test]
@@ -1739,10 +1848,13 @@ mod tests {
         drop(inner);
         assert_eq!(start_host(&host, &request).await, id);
         assert_eq!(host.turns.lock().await.len(), 1);
-        assert!(
-            matches!(call_host(&host, "plugin", "serve", wire::contract::OP_FINISH_TURN.as_str(),
-            wire::TurnRequest { scope_id: request.scope_id, turn_id: id }).await,
-            ToolInvocationServiceResolution::Failed { code, .. } if code == "cleanup_pending")
+        let input = wire::TurnRequest {
+            scope_id: request.scope_id,
+            turn_id: id,
+        };
+        assert_eq!(
+            finish_host(&host, "plugin", "serve", &input).await,
+            Err("cleanup_pending".to_owned())
         );
         host.shutdown().await;
     }
@@ -1851,39 +1963,24 @@ mod tests {
 
     /// Recovery identity of the fake host with its configuration changed by `change`.
     fn changed_identity(change: impl Fn(&mut bcode_config::BcodeConfig)) -> String {
-        let payload = identity_answer(wire::contract::OP_RECOVERY_IDENTITY.as_str(), change);
-        serde_json::from_value::<wire::RecoveryIdentity>(payload)
-            .unwrap()
-            .identity
+        identity_answer::<client::RecoveryIdentityEndpoint>(change).identity
     }
 
-    /// Answer of the changed fake host to the recovery `operation`.
-    fn identity_answer(
-        operation: &str,
-        change: impl Fn(&mut bcode_config::BcodeConfig),
-    ) -> serde_json::Value {
+    /// Answer of the changed fake host to the recovery operation `E`.
+    fn identity_answer<E>(change: impl Fn(&mut bcode_config::BcodeConfig)) -> E::Response
+    where
+        E: TypedServiceEndpoint<Request = ()>,
+    {
         let (host, _state) = fake_host(BTreeMap::new());
         let mut config = host.config.clone();
         change(&mut config);
         let admission = host.admission.clone();
         drop(host);
         let caller = admission.allowed_plugin_id.clone();
-        let request = bcode_tool::ToolInvocationServiceRequest {
-            invocation_id: "recovery-test".into(),
-            request_id: "recovery-test".into(),
-            route_id: None,
-            interface_id: wire::contract::INTERFACE_ID_STR.into(),
-            operation: operation.into(),
-            payload: serde_json::json!({}),
-        };
-        let answer =
-            Arc::new(ModelHostOperations::new(config, admission)).dispatch(&caller, request);
-        let Some(ToolInvocationServiceResolution::Responded { payload }) =
-            futures::FutureExt::now_or_never(answer)
-        else {
-            panic!("expected an identity without waiting");
-        };
-        payload
+        let host = Arc::new(ModelHostOperations::new(config, admission));
+        futures::FutureExt::now_or_never(call_host::<E>(&host, &caller, "recovery-test", ()))
+            .expect("an identity without waiting")
+            .expect("an identity")
     }
 
     #[test]
@@ -1894,16 +1991,11 @@ mod tests {
             "integrations compare the whole text: {identity}"
         );
         let parts = |model: &'static str| {
-            let answer = identity_answer(
-                wire::contract::OP_RECOVERY_IDENTITY_PARTS.as_str(),
-                |config| {
-                    let profile = config.model.profiles.get_mut("fixed").unwrap();
-                    profile.model_id = Some(model.into());
-                },
-            );
-            serde_json::from_value::<wire::RecoveryIdentityParts>(answer)
-                .unwrap()
-                .parts
+            identity_answer::<client::RecoveryIdentityPartsEndpoint>(|config| {
+                let profile = config.model.profiles.get_mut("fixed").unwrap();
+                profile.model_id = Some(model.into());
+            })
+            .parts
         };
         let (one, two) = (parts("one"), parts("two"));
         let changed = one
@@ -2147,9 +2239,7 @@ mod tests {
                 },
             )
             .await;
-        assert!(
-            matches!(result, ToolInvocationServiceResolution::Failed { code, .. } if code == "cursor_gap")
-        );
+        assert_eq!(result, Err("cursor_gap"));
         let result = host
             .poll(
                 "plugin",
@@ -2161,10 +2251,7 @@ mod tests {
                 },
             )
             .await;
-        let ToolInvocationServiceResolution::Responded { payload } = result else {
-            panic!("retained cursor must succeed");
-        };
-        let page: wire::PollResponse = serde_json::from_value(payload).unwrap();
+        let page = result.expect("retained cursor must succeed");
         assert_eq!(page.events.len(), 64);
         assert_eq!(page.events[0].sequence, 45);
         assert_eq!(page.next_sequence, 108);
@@ -2172,10 +2259,20 @@ mod tests {
             !page.terminal,
             "terminal must not hide retained events on later pages"
         );
-        assert!(matches!(host.poll("plugin", "serve", wire::PollRequest {
-            scope_id: "scope".into(), turn_id: "turn".into(), after_sequence: 301,
-        }).await, ToolInvocationServiceResolution::Failed { code, .. } if code == "cursor_gap"));
-        let ToolInvocationServiceResolution::Responded { payload } = host
+        assert_eq!(
+            host.poll(
+                "plugin",
+                "serve",
+                wire::PollRequest {
+                    scope_id: "scope".into(),
+                    turn_id: "turn".into(),
+                    after_sequence: 301,
+                }
+            )
+            .await,
+            Err("cursor_gap")
+        );
+        let final_page = host
             .poll(
                 "plugin",
                 "serve",
@@ -2186,10 +2283,7 @@ mod tests {
                 },
             )
             .await
-        else {
-            panic!("final retained page must succeed");
-        };
-        let final_page: wire::PollResponse = serde_json::from_value(payload).unwrap();
+            .expect("final retained page must succeed");
         assert!(final_page.terminal);
         assert_eq!(final_page.next_sequence, 300);
         host.cancel_owner("plugin", "serve").await;

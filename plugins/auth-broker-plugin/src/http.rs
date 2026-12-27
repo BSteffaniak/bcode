@@ -1,4 +1,4 @@
-//! Thin HTTP transport over a long-lived invocation's normalized host bridge.
+//! Thin HTTP transport over the host services of a long-lived invocation.
 use crate::{
     leases::{Lease, Leases},
     oidc::Verifier,
@@ -11,10 +11,7 @@ use axum::{
 };
 use bcode_model::host_operation as wire;
 use bcode_model::host_operation::contract::client;
-use bcode_plugin_sdk::{
-    ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation,
-};
-use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
+use bcode_plugin_sdk::{InvocationHostPort, ServiceCancellation};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::Arc,
@@ -61,9 +58,8 @@ struct AppState {
     verifier: Verifier,
     leases: Mutex<Leases>,
     ttl: u64,
-    bridge: ServiceBridge,
-    invocation_id: String,
-    calls: Arc<Semaphore>,
+    host: InvocationHostPort,
+    calls: Semaphore,
     identities: Arc<Semaphore>,
 }
 
@@ -76,61 +72,32 @@ impl AppState {
         lease.ok_or_else(|| error(StatusCode::UNAUTHORIZED, "lease_unavailable"))
     }
 
-    /// Call `E` over the bridge with its generated request frame.
+    /// Call the model host's operation `E`.
     async fn host<E>(&self, input: &E::Request) -> Result<E::Response, HttpError>
     where
         E: wire::TypedServiceEndpoint,
-        E::Response: Send + 'static,
     {
-        let (operation, payload) = wire::bridge_call::<E>(input)
-            .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid_request"))?;
-        let permit = Arc::clone(&self.calls)
-            .try_acquire_owned()
+        let _permit = self
+            .calls
+            .try_acquire()
             .map_err(|_| error(StatusCode::TOO_MANY_REQUESTS, "gateway_busy"))?;
-        let bridge = self.bridge.clone();
-        let request = ToolInvocationServiceRequest {
-            invocation_id: self.invocation_id.clone(),
-            request_id: operation.clone(),
-            route_id: None,
-            interface_id: wire::contract::INTERFACE_ID_STR.to_owned(),
-            operation,
-            payload,
-        };
-        let response = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            bridge.request(&ServiceBridgeRequest::InvokeService(request))
+        self.host.invoke::<E>(input).await.map_err(|failure| {
+            let (status, public) = match failure.code() {
+                None => (StatusCode::SERVICE_UNAVAILABLE, "host_unavailable"),
+                Some("request_conflict" | "scope_conflict") => {
+                    (StatusCode::CONFLICT, "request_conflict")
+                }
+                Some("cursor_gap") => (StatusCode::GONE, "cursor_gap"),
+                Some("turn_unavailable") => (StatusCode::NOT_FOUND, "turn_unavailable"),
+                Some("capacity_exhausted") => (StatusCode::TOO_MANY_REQUESTS, "capacity_exhausted"),
+                Some("invalid_request" | "start_envelope_rejected") => {
+                    (StatusCode::BAD_REQUEST, "invalid_request")
+                }
+                Some("cleanup_pending") => (StatusCode::CONFLICT, "cleanup_pending"),
+                Some(_) => (StatusCode::SERVICE_UNAVAILABLE, "model_host_failed"),
+            };
+            error(status, public)
         })
-        .await
-        .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable"))?
-        .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable"))?;
-        match response {
-            ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded {
-                payload,
-            }) => serde_json::from_value(payload)
-                .map_err(|_| error(StatusCode::BAD_GATEWAY, "invalid_host_response")),
-            ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Failed {
-                code,
-                ..
-            }) => {
-                let (status, public) = match code.as_str() {
-                    "request_conflict" | "scope_conflict" => {
-                        (StatusCode::CONFLICT, "request_conflict")
-                    }
-                    "cursor_gap" => (StatusCode::GONE, "cursor_gap"),
-                    "turn_unavailable" => (StatusCode::NOT_FOUND, "turn_unavailable"),
-                    "capacity_exhausted" => (StatusCode::TOO_MANY_REQUESTS, "capacity_exhausted"),
-                    "invalid_request" | "start_envelope_rejected" => {
-                        (StatusCode::BAD_REQUEST, "invalid_request")
-                    }
-                    "cleanup_pending" => (StatusCode::CONFLICT, "cleanup_pending"),
-                    _ => (StatusCode::SERVICE_UNAVAILABLE, "model_host_failed"),
-                };
-                Err(error(status, public))
-            }
-            ServiceBridgeResponse::Service(_) => {
-                Err(error(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable"))
-            }
-        }
     }
 }
 
@@ -268,19 +235,19 @@ async fn finish(
 
 pub async fn serve(
     config: crate::ServeRequest,
-    bridge: ServiceBridge,
+    host: InvocationHostPort,
     cancellation: ServiceCancellation,
 ) -> Result<(), &'static str> {
     config.validate()?;
-    if !bridge.is_available() {
-        return Err("model host bridge is unavailable");
+    if !host.is_available() {
+        return Err("model host is unavailable");
     }
     let bind = config
         .bind_address()
         .ok_or("invalid broker configuration")?;
     let relay = config
         .relay
-        .map(|relay| crate::grants::relay(relay, &bridge, &config.invocation_id, now))
+        .map(|relay| crate::grants::relay(relay, &host, now))
         .transpose()?;
     let gateway = !config.allow.is_empty();
     let verifier = Verifier::new(config.audience, config.allow)?;
@@ -290,9 +257,8 @@ pub async fn serve(
             usize::try_from(config.max_leases).map_err(|_| "invalid broker configuration")?,
         )),
         ttl: config.lease_seconds,
-        bridge,
-        invocation_id: config.invocation_id,
-        calls: Arc::new(Semaphore::new(32)),
+        host,
+        calls: Semaphore::new(32),
         identities: Arc::new(Semaphore::new(8)),
     });
     let mut router = Router::new();
@@ -344,9 +310,8 @@ mod tests {
             verifier: Verifier::new("aud".into(), Vec::new()).unwrap(),
             leases: Mutex::new(Leases::new(1)),
             ttl: 60,
-            bridge: ServiceBridge::default(),
-            invocation_id: "serve".into(),
-            calls: Arc::new(Semaphore::new(1)),
+            host: InvocationHostPort::default(),
+            calls: Semaphore::new(1),
             identities: Arc::new(Semaphore::new(1)),
         };
         let headers = HeaderMap::new();

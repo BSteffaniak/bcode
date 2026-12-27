@@ -545,30 +545,8 @@ async fn drive_service_bridge<T>(
     .await
 }
 
-/// Read a credential granted to the plugin that owns this invocation.
-async fn granted_credential(
-    state: &ServerState,
-    owner: Option<&(String, String)>,
-    request: &bcode_tool::ToolInvocationServiceRequest,
-) -> bcode_tool::ToolInvocationServiceResolution {
-    let Some((caller, _)) = owner.filter(|(_, id)| request.invocation_id == *id) else {
-        return bcode_tool::ToolInvocationServiceResolution::Failed {
-            code: "credential_not_granted".into(),
-            message: "credential invocation ownership is unavailable".into(),
-        };
-    };
-    // Its own task: losing this caller must not cancel a renewal.
-    tokio::spawn(super::credential_grants::resolve(
-        state.plugins.clone(),
-        state.startup_config.clone(),
-        caller.clone(),
-        request.clone(),
-    ))
-    .await
-    .unwrap_or(bcode_tool::ToolInvocationServiceResolution::Cancelled)
-}
-
-async fn drive_service_bridge_owned<T>(
+/// Drive `invocation`, answering what it asks of the host.
+pub async fn drive_service_bridge_owned<T>(
     state: &ServerState,
     authorized_session_id: Option<bcode_session_models::SessionId>,
     (mut bridge_requests, service_calls): (
@@ -584,15 +562,19 @@ async fn drive_service_bridge_owned<T>(
         owner: model_owner.clone(),
     };
     let is_command = command_owner.is_some();
+    let owner = model_owner
+        .as_ref()
+        .map(|(plugin, invocation)| super::nested_services::Owner { plugin, invocation });
     let mut answering = super::nested_services::Answering::new(service_calls, |asked| {
         if is_command {
             Box::pin(super::nested_services::answer_command(
                 state,
                 authorized_session_id,
+                owner,
                 asked,
             )) as futures::future::BoxFuture<'_, ()>
         } else {
-            Box::pin(super::nested_services::answer_service(state, asked))
+            Box::pin(super::nested_services::answer_service(state, owner, asked))
         }
     });
     let mut bridge_open = true;
@@ -600,6 +582,8 @@ async fn drive_service_bridge_owned<T>(
     loop {
         tokio::select! {
             result = &mut invocation => {
+                // Before the owner is cancelled, so no open call can still start a turn. Model-host
+                // calls end by themselves when nobody waits for them.
                 answering.finish().await;
                 if let Some((caller, id)) = &model_owner { state.model_host.cancel_owner(caller, id).await; }
                 break result;
@@ -612,23 +596,7 @@ async fn drive_service_bridge_owned<T>(
                 };
                 let bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(request) =
                     &bridge_call.request;
-                let response = if request.interface_id == bcode_model::host_operation::contract::INTERFACE_ID_STR
-                {
-                    let result = match &model_owner {
-                        Some((caller, id)) if request.invocation_id == *id && !bridge_call.cancellation.is_cancelled() => {
-                            state.model_host.clone().dispatch(caller, request.clone()).await
-                        }
-                        _ => bcode_tool::ToolInvocationServiceResolution::Failed {
-                            code: "model_host_not_admitted".into(), message: "model host invocation ownership is unavailable".into(),
-                        },
-                    };
-                    Ok(bcode_plugin_sdk::ServiceBridgeResponse::Service(result))
-                } else if request.interface_id
-                        == bcode_provider_auth_models::grants_contract::INTERFACE_ID_STR
-                {
-                    let result = granted_credential(state, model_owner.as_ref(), request).await;
-                    Ok(bcode_plugin_sdk::ServiceBridgeResponse::Service(result))
-                } else if request.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR
+                let response = if request.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR
                 {
                     match &command_owner {
                         Some((producer, invocation_id, command_id))

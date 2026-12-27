@@ -15,22 +15,51 @@ fn call(interface_id: &str, operation: &str) -> NestedCall {
 
 #[test]
 fn each_kind_of_invocation_reaches_only_its_own_services() {
-    let judge = call(
-        application_contract::INTERFACE_ID_STR,
-        application_contract::OP_OPTIONAL_JUDGE.as_str(),
-    );
-    let derive = call(derivation::INTERFACE_ID_STR, derivation::OP_DERIVE.as_str());
+    let calls = [
+        (
+            Service::Judgement,
+            call(
+                application_contract::INTERFACE_ID_STR,
+                application_contract::OP_OPTIONAL_JUDGE.as_str(),
+            ),
+        ),
+        (
+            Service::SessionDerivation,
+            call(derivation::INTERFACE_ID_STR, derivation::OP_DERIVE.as_str()),
+        ),
+        (
+            Service::ModelHost,
+            call(
+                model_host::INTERFACE_ID_STR,
+                model_host::OP_ADMISSION.as_str(),
+            ),
+        ),
+        (
+            Service::CredentialGrants,
+            call(grants::INTERFACE_ID_STR, grants::OP_READ.as_str()),
+        ),
+    ];
     for (caller, offered) in [
-        (Caller::Tool, Service::Judgement),
-        (Caller::Service, Service::Judgement),
-        (Caller::Review, Service::Judgement),
-        (Caller::Advisory, Service::Judgement),
-        (Caller::Command, Service::SessionDerivation),
+        (Caller::Tool, &[Service::Judgement, Service::ModelHost][..]),
+        (
+            Caller::Command,
+            &[Service::SessionDerivation, Service::ModelHost],
+        ),
+        (
+            Caller::Service,
+            &[
+                Service::Judgement,
+                Service::ModelHost,
+                Service::CredentialGrants,
+            ],
+        ),
+        (Caller::Review, &[Service::Judgement]),
+        (Caller::Advisory, &[Service::Judgement]),
     ] {
-        let admitted = [&judge, &derive].map(|call| caller.admit(call));
-        let expected = [Service::Judgement, Service::SessionDerivation]
-            .map(|service| (service == offered).then_some(service));
-        assert_eq!(admitted, expected, "{caller:?}");
+        for (service, call) in &calls {
+            let expected = offered.contains(service).then_some(*service);
+            assert_eq!(caller.admit(call), expected, "{caller:?} {service:?}");
+        }
         for unknown in [
             call(application_contract::INTERFACE_ID_STR, "judge"),
             call(host_contract::INTERFACE_ID_STR, "register"),
@@ -108,4 +137,57 @@ async fn an_ended_invocation_completes_work_that_has_effects() {
     assert_eq!(settled.expect("settles"), ServiceOutcome::Cancelled);
     assert_eq!(second.await, ServiceOutcome::Cancelled);
     assert_eq!(done.load(Ordering::SeqCst), 2);
+}
+
+/// The refusal's code of what `answer` makes of `call`.
+async fn refusal<F: Future<Output = ()>>(
+    call: NestedCall,
+    answer: impl FnOnce(Asked) -> F,
+) -> Option<String> {
+    let mut asked = None;
+    let outcome = ServiceHost::ask(call, |call| asked = Some(call));
+    answer(asked.expect("asked")).await;
+    match outcome.await {
+        ServiceOutcome::Unsupported => None,
+        ServiceOutcome::Failed { code, .. } => Some(code),
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_model_host_and_granted_credentials_need_an_admitted_owner() {
+    let state = crate::tests::test_server_state_with_fake_provider(
+        bcode_session::SessionManager::default(),
+    );
+    let admission = || {
+        call(
+            model_host::INTERFACE_ID_STR,
+            model_host::OP_ADMISSION.as_str(),
+        )
+    };
+    let read = || call(grants::INTERFACE_ID_STR, grants::OP_READ.as_str());
+    let refused = |code: &str| Some(code.to_owned());
+    let owner = Some(Owner {
+        plugin: "example.plugin",
+        invocation: "call",
+    });
+    // The configuration admits no plugin here, so also a known owner is refused.
+    for owner in [None, owner] {
+        let service = |asked| answer_service(&state, owner, asked);
+        assert_eq!(
+            refusal(admission(), service).await,
+            refused("model_host_not_admitted")
+        );
+        let command = |asked| answer_command(&state, None, owner, asked);
+        assert_eq!(
+            refusal(admission(), command).await,
+            refused("model_host_not_admitted")
+        );
+        assert_eq!(refusal(read(), command).await, None);
+    }
+    let service = |asked| answer_service(&state, None, asked);
+    assert_eq!(
+        refusal(read(), service).await,
+        refused("credential_not_granted")
+    );
 }

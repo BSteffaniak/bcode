@@ -14,28 +14,22 @@ version     = { workspace = true }
 crate-type = ["rlib"]
 
 [dependencies]
-axum = { workspace = true, features = ["http1", "json", "tokio"] }
-bcode_model = { workspace = true }
+axum                         = { workspace = true, features = ["http1", "json", "tokio"] }
+bcode_model                  = { workspace = true }
 bcode_model_provider_runtime = { workspace = true }
-bcode_plugin_sdk = { workspace = true }
-bcode_provider_auth_models = { workspace = true }
-bcode_tool = { workspace = true }
-bmux_ipc = { workspace = true }
-bmux_plugin_sdk = { workspace = true }
-chrono = { workspace = true }
-futures-util = { workspace = true }
-jsonwebtoken = { workspace = true, features = ["use_pem"] }
-rand = { workspace = true }
-reqwest = { workspace = true }
-serde = { workspace = true, features = ["derive", "std"] }
-serde_json = { workspace = true }
-sha2 = { workspace = true }
-tokio = { workspace = true, features = [
-    "rt",
-    "net",
-    "sync",
-    "time",
-] }
+bcode_plugin_sdk             = { workspace = true }
+bcode_provider_auth_models   = { workspace = true }
+bmux_ipc                     = { workspace = true }
+bmux_plugin_sdk              = { workspace = true }
+chrono                       = { workspace = true }
+futures-util                 = { workspace = true }
+jsonwebtoken                 = { workspace = true, features = ["use_pem"] }
+rand                         = { workspace = true }
+reqwest                      = { workspace = true }
+serde                        = { workspace = true, features = ["derive", "std"] }
+serde_json                   = { workspace = true }
+sha2                         = { workspace = true }
+tokio                        = { workspace = true, features = ["rt", "net", "sync", "time"] }
 
 [build-dependencies]
 bcode_bpdl_build = { workspace = true }

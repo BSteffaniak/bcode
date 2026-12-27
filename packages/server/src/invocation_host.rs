@@ -15,7 +15,7 @@ use bcode_tool::{
 use futures::StreamExt as _;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
-use super::nested_services::{self, Asked, Caller, ServiceHost};
+use super::nested_services::{self, Asked, Caller, Owner, Service, ServiceHost};
 use super::{
     InvocationExchangeBroker as _, InvocationInputRouter as _, ServerExchangeBroker,
     ServerInputRouter, ServerState, SessionId, TurnCancelState, write_plugin_artifact,
@@ -90,6 +90,8 @@ impl InvocationHost for ToolHost {
 pub struct ToolInvocation<'a> {
     pub state: &'a Arc<ServerState>,
     pub session_id: SessionId,
+    /// The plugin that owns the tool.
+    pub plugin_id: &'a str,
     pub call: &'a bcode_model::ToolCall,
     pub inputs: &'a Mutex<mpsc::Receiver<ToolInvocationInput>>,
     pub cancel_state: &'a TurnCancelState,
@@ -115,6 +117,7 @@ async fn answer(invocation: ToolInvocation<'_>, call: HostCall) {
     let ToolInvocation {
         state,
         session_id,
+        plugin_id,
         call: tool,
         inputs,
         cancel_state,
@@ -144,12 +147,26 @@ async fn answer(invocation: ToolInvocation<'_>, call: HostCall) {
                 .await;
             let _ = answer.send(resolution);
         }
-        HostCall::Service(asked) => {
-            nested_services::answer_judgement(Caller::Tool, asked, |input| {
-                judge(invocation, input)
-            })
-            .await;
-        }
+        HostCall::Service(asked) => match Caller::Tool.admit(&asked.call) {
+            Some(Service::ModelHost) if cancel_state.is_cancelled() => {
+                asked
+                    .answer(std::future::ready(ServiceOutcome::Cancelled))
+                    .await;
+            }
+            Some(Service::ModelHost) => {
+                let owner = Owner {
+                    plugin: plugin_id,
+                    invocation: &tool.id,
+                };
+                nested_services::answer_model_host(state, Some(owner), asked).await;
+            }
+            _ => {
+                nested_services::answer_judgement(Caller::Tool, asked, |input| {
+                    judge(invocation, input)
+                })
+                .await;
+            }
+        },
         // An input nobody waits for any more stays for the next wait.
         HostCall::Input(timeout, mut answer) => {
             let router = ServerInputRouter::new(&tool.id, inputs, cancel_state);

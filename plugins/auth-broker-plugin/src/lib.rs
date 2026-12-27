@@ -76,7 +76,7 @@ impl contract::v1::AuthBroker for AuthBrokerPlugin {
         self.runtime
             .get()
             .map_err(unavailable)?
-            .execute(http::serve(config, context.bridge, context.cancellation))
+            .execute(http::serve(config, context.host, context.cancellation))
             .await
             .map_err(unavailable)?
             .map_err(|message| author::Error::service("broker_failed", message))

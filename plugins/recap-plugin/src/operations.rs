@@ -214,14 +214,10 @@ pub async fn run(
     if context.cancellation.is_cancelled() {
         return Err("recap cancelled".into());
     }
-    let executor = super::model::HostExecutor {
-        bridge: context.bridge.clone(),
-        invocation_id: invocation.into(),
-        cancellation: context.cancellation.clone(),
-        refusal: std::sync::Mutex::default(),
-    };
+    let mut executor =
+        super::model::HostExecutor::new(context.host.clone(), context.cancellation.clone());
     if matches!(operation, "recap.create" | "recap.refine" | "recap.resume") {
-        executor.check_admission().map_err(
+        executor.admit().await.map_err(
             |_| "recap model-host admission required; no media or store writes performed",
         )?;
     }

@@ -825,9 +825,16 @@ fn route<'a>(
         let mut answering = nested_services::Answering::new(service_calls, |asked| {
             Box::pin(async move {
                 if is_command {
-                    nested_services::answer_command(state, bound.session, asked).await;
+                    // Execution, idempotency and cancellation are fenced by this unique receipt.
+                    let owner = nested_services::Owner {
+                        plugin,
+                        invocation: &bound.id,
+                    };
+                    nested_services::answer_command(state, bound.session, Some(owner), asked).await;
                 } else {
-                    asked.answer(async { ServiceOutcome::Unsupported }).await;
+                    asked
+                        .answer(std::future::ready(ServiceOutcome::Unsupported))
+                        .await;
                 }
             }) as futures::future::BoxFuture<'_, ()>
         });
@@ -849,17 +856,6 @@ fn route<'a>(
                 () = answering.run() => {}
                 Some(call) = requests.recv() => {
                     let result = match call.request {
-                        ServiceBridgeRequest::InvokeService(mut request)
-                            if depth == 0 && command_id.is_some()
-                                && request.interface_id == bcode_model::host_operation::contract::INTERFACE_ID_STR
-                                && request.route_id.is_none()
-                                && (request.invocation_id == bound.id || command_id.as_deref() == Some(request.invocation_id.as_str())) => {
-                            // Command clients retain their semantic correlation ID; execution,
-                            // idempotency and cancellation are fenced by this unique receipt.
-                            request.invocation_id.clone_from(&bound.id);
-                            if call.cancellation.is_cancelled() { ToolInvocationServiceResolution::Cancelled }
-                            else { state.model_host.clone().dispatch(plugin, request).await }
-                        }
                         ServiceBridgeRequest::InvokeService(mut request)
                             if command_application_request_allowed(command_id.as_deref(), &bound.id, &request) => {
                             // Only the admitted top-level command receives the existing session

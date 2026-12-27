@@ -126,7 +126,27 @@ pub const BMUX_IMPORTABLE: &[(&str, &str, &str)] = &[(
 pub fn generate(schema_path: &str, output: &str) {
     let mut resolver = Resolver::from_environment();
     let path = resolver.manifest_dir.join(schema_path);
-    let (schema, imports) = resolver.load(&path);
+    let (schema, mut imports) = resolver.load(&path);
+    // An interface's identity covers every type it reaches, also those that an imported
+    // package imports itself. No alias has a dot, so a package id is a key of its own.
+    for reached in &resolver.reached {
+        let (_, crate_path) = resolver.locate(&reached.package);
+        imports
+            .entry(reached.package.clone())
+            .or_insert_with(|| ImportInfo {
+                crate_path: crate_path.to_owned(),
+                schema: reached.schema.clone(),
+            });
+    }
+    for interface in &schema.interfaces {
+        assert!(
+            !bmux_plugin_schema::canonical::interface_contract(&schema, interface, &imports)
+                .is_empty(),
+            "{}: interface {} has no contract identity; every type it reaches must be declared",
+            path.display(),
+            interface.name,
+        );
+    }
     let published = resolver.published(&schema.plugin.plugin_id, &path);
     assert!(
         published.is_empty() || std::env::var_os("CARGO_MANIFEST_LINKS").is_some(),

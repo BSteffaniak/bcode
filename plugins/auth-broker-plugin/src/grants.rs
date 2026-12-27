@@ -7,9 +7,8 @@ use crate::{
     shared_access::{AccessToken, RenewError, Renewal, Renewer, SharedAccess},
     usage::Usage,
 };
-use bcode_plugin_sdk::{ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse};
+use bcode_plugin_sdk::InvocationHostPort;
 use bcode_provider_auth_models::grants_contract as grants;
-use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -26,52 +25,29 @@ type Clock = fn() -> u64;
 
 /// Reads one granted credential from the host's custody.
 struct GrantedKey {
-    bridge: ServiceBridge,
-    invocation_id: String,
+    host: InvocationHostPort,
     grant: String,
     clock: Clock,
 }
 
-fn read(
-    bridge: &ServiceBridge,
-    invocation_id: String,
-    request: grants::CredentialRequest,
-) -> Result<grants::CredentialResponse, RenewError> {
-    let operation = grants::OP_READ.as_str().to_owned();
-    let request = ToolInvocationServiceRequest {
-        invocation_id,
-        request_id: format!("{operation}-{}", request.grant),
-        route_id: None,
-        interface_id: grants::INTERFACE_ID_STR.to_owned(),
-        operation,
-        payload: serde_json::to_value(grants::client::ReadRequest { request })
-            .map_err(|_| RenewError::Unavailable)?,
-    };
-    match bridge.request(&ServiceBridgeRequest::InvokeService(request)) {
-        Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded {
-            payload,
-        })) => serde_json::from_value(payload).map_err(|_| RenewError::Unavailable),
-        Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Failed {
-            code,
-            ..
-        })) if code != "credential_temporarily_unavailable" => Err(RenewError::SignInRequired),
-        _ => Err(RenewError::Unavailable),
-    }
-}
-
 impl Renewer for GrantedKey {
     fn renew(&self, refused: Option<String>) -> Renewal {
-        let bridge = self.bridge.clone();
-        let invocation_id = self.invocation_id.clone();
-        let request = grants::CredentialRequest {
-            grant: self.grant.clone(),
-            refused,
+        let host = self.host.clone();
+        let request = grants::client::ReadRequest {
+            request: grants::CredentialRequest {
+                grant: self.grant.clone(),
+                refused,
+            },
         };
         let clock = self.clock;
         Box::pin(async move {
-            let access = tokio::task::spawn_blocking(move || read(&bridge, invocation_id, request))
+            let access = host
+                .invoke::<grants::client::ReadEndpoint>(&request)
                 .await
-                .map_err(|_| RenewError::Unavailable)??;
+                .map_err(|error| match error.code() {
+                    None | Some("credential_temporarily_unavailable") => RenewError::Unavailable,
+                    Some(_) => RenewError::SignInRequired,
+                })?;
             Ok(AccessToken {
                 token: access.value,
                 expires_at: access
@@ -89,8 +65,7 @@ impl Renewer for GrantedKey {
 /// * Two owners or two credentials share a name
 pub fn relay(
     config: RelayConfig,
-    bridge: &ServiceBridge,
-    invocation_id: &str,
+    host: &InvocationHostPort,
     clock: Clock,
 ) -> Result<Arc<Relay>, &'static str> {
     let registry = PathBuf::from(config.registry_file);
@@ -103,8 +78,7 @@ pub fn relay(
     let owners = config.owners.len();
     let credentials = config.credentials.len() + config.github_apps.len();
     let granted = |name: &str| GrantedKey {
-        bridge: bridge.clone(),
-        invocation_id: invocation_id.to_owned(),
+        host: host.clone(),
         grant: name.to_owned(),
         clock,
     };

@@ -33429,16 +33429,6 @@ async fn resolve_server_plugin_bridge_request(
             );
             ServiceBridgeResponse::Service(admission.await)
         }
-        ServiceBridgeRequest::InvokeService(request)
-            if request.interface_id == bcode_model::host_operation::contract::INTERFACE_ID_STR =>
-        {
-            let result = if request.invocation_id == call.id && !cancel_state.is_cancelled() {
-                state.model_host.clone().dispatch(plugin_id, request).await
-            } else {
-                ToolInvocationServiceResolution::Cancelled
-            };
-            ServiceBridgeResponse::Service(result)
-        }
         ServiceBridgeRequest::InvokeService(request) => {
             let router = ServerServiceRouter::new(state, session_id, call, cancel_state);
             ServiceBridgeResponse::Service(router.invoke(request).await)
@@ -33905,6 +33895,7 @@ async fn invoke_plugin_tool_transport(
             invocation_host::ToolInvocation {
                 state,
                 session_id,
+                plugin_id,
                 call,
                 inputs: &input_receiver,
                 cancel_state,

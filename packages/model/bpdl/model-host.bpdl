@@ -1,8 +1,7 @@
 /// The host's normalized model operations for admitted integration plugins
 /// (the recap and auth-broker plugins). Requests never select credentials,
 /// provider settings, model profiles or URLs: the host binds those from
-/// admission configuration and binds the caller from its bridge. It is served
-/// over the tool-invocation bridge, where it crosses as JSON.
+/// admission configuration, and the caller from the invocation it admitted.
 plugin bcode.model_host version 1;
 
 import provider = bcode.model_provider;

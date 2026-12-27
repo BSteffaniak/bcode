@@ -4,9 +4,9 @@
 //! The host binds those from admission configuration and binds caller identity from its bridge.
 //!
 //! The contract (`model-host/v1`, [`contract`]) is declared in `bpdl/model-host.bpdl`. The host
-//! serves it over the tool-invocation bridge, so a call carries the JSON of the generated
-//! request frame ([`bridge_call`]) and the host reads it back with the public-content checks
-//! the generated types cannot express ([`decode_start_turn`], [`decode_start_structured_turn`]).
+//! serves it to the plugin's invocation and reads a start request's JSON with the
+//! public-content checks the generated types cannot express ([`decode_start_turn`],
+//! [`decode_start_structured_turn`]).
 use serde::Deserialize;
 
 /// The model-host contract generated from `bpdl/model-host.bpdl`.
@@ -31,22 +31,6 @@ pub use bpdl::model_host::{
     ModelHostAck, PollRequest, PollResponse, RecoveryIdentity, RecoveryIdentityParts,
     SequencedEvent, StartRequest, StartResponse, StructuredStartRequest, TurnRequest,
 };
-
-/// The bridge operation and payload of a call to `E`: its operation name and the JSON of its
-/// generated request frame.
-///
-/// # Errors
-///
-/// Returns an error when the request cannot be encoded as JSON.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn bridge_call<E: TypedServiceEndpoint>(
-    request: &E::Request,
-) -> Result<(String, serde_json::Value), serde_json::Error> {
-    Ok((
-        E::OPERATION.as_str().to_owned(),
-        serde_json::to_value(request)?,
-    ))
-}
 
 /// The request a generated frame (`{"request": ...}`) carries, refusing anything else in it.
 fn frame_request(payload: serde_json::Value) -> Result<serde_json::Value, &'static str> {

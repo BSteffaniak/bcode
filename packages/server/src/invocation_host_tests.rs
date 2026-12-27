@@ -37,6 +37,7 @@ impl Fixture {
             ToolInvocation {
                 state: &self.state,
                 session_id: SessionId::new(),
+                plugin_id: "example.tool",
                 call: &self.call,
                 inputs: &self.inputs,
                 cancel_state: &self.cancel_state,

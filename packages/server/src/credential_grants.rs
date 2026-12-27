@@ -3,11 +3,11 @@
 //! `plugins.config.<plugin>.credential_grants.<name>` names an exact sign-in and one credential
 //! of it, or a variable of the host's environment. The host looks the grant up under the calling plugin's own configuration, so a plugin
 //! can read only what the owner listed for it, and never learns of other sign-ins.
+use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
 use bcode_provider_auth_models::{
     AUTH_FLOW_SCHEMA_VERSION, AuthMethodContribution, AuthRenewRequest, AuthRenewResponse,
     AuthRenewStatus, auth_contract, grants_contract as contract,
 };
-use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 use serde::Deserialize;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -46,13 +46,6 @@ struct Grant {
     auth_profile: String,
     /// Credential within the profile, such as `api_key`.
     credential: String,
-}
-
-fn failed(code: &str, message: &str) -> ToolInvocationServiceResolution {
-    ToolInvocationServiceResolution::Failed {
-        code: code.to_owned(),
-        message: message.to_owned(),
-    }
 }
 
 /// Whether the owner granted `plugin_id` any credential.
@@ -111,7 +104,7 @@ impl SignIn {
         })
     }
 
-    fn respond(mut self) -> ToolInvocationServiceResolution {
+    fn respond(mut self) -> ServiceOutcome {
         let expires_at = self.expires_at();
         let value = self
             .credentials
@@ -121,22 +114,22 @@ impl SignIn {
     }
 }
 
-fn responded(value: String, expires_at: Option<u64>) -> ToolInvocationServiceResolution {
-    serde_json::to_value(contract::CredentialResponse { value, expires_at }).map_or_else(
-        |_| failed("response_encoding_failed", "credential response is invalid"),
-        |payload| ToolInvocationServiceResolution::Responded { payload },
-    )
+fn responded(value: String, expires_at: Option<u64>) -> ServiceOutcome {
+    ServiceOutcome::answer::<contract::client::ReadEndpoint>(&contract::CredentialResponse {
+        value,
+        expires_at,
+    })
 }
 
-fn sign_in_required() -> ToolInvocationServiceResolution {
-    failed(
+fn sign_in_required() -> ServiceOutcome {
+    ServiceOutcome::failed(
         "credential_unavailable",
         "the granted sign-in has no usable credential; sign in to it again",
     )
 }
 
-fn temporarily_unavailable() -> ToolInvocationServiceResolution {
-    failed(
+fn temporarily_unavailable() -> ServiceOutcome {
+    ServiceOutcome::failed(
         "credential_temporarily_unavailable",
         "the granted sign-in could not be renewed; try again later",
     )
@@ -174,7 +167,7 @@ fn store(
     .map_err(|_| FAILED)
 }
 
-/// Read one credential for `caller`, which MUST come from the authenticated outer invocation.
+/// Read one credential for `caller`, which MUST be the plugin the host admitted.
 ///
 /// Do not cancel this: a renewal the service has performed but the host has not stored loses
 /// the sign-in.
@@ -182,8 +175,8 @@ pub async fn resolve(
     plugins: bcode_plugin::PluginRuntimeHost,
     config: bcode_config::BcodeConfig,
     caller: String,
-    request: ToolInvocationServiceRequest,
-) -> ToolInvocationServiceResolution {
+    call: NestedCall,
+) -> ServiceOutcome {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
@@ -198,7 +191,7 @@ pub async fn resolve(
     resolve_with(
         config,
         &caller,
-        request,
+        call,
         now,
         methods,
         async |plugin_id, request| {
@@ -219,20 +212,18 @@ pub async fn resolve(
 async fn resolve_with(
     config: bcode_config::BcodeConfig,
     caller: &str,
-    request: ToolInvocationServiceRequest,
+    call: NestedCall,
     now: u64,
     methods: impl FnOnce(&str, &str) -> Vec<AuthMethodContribution>,
     renew: impl AsyncFnOnce(String, AuthRenewRequest) -> Option<AuthRenewResponse>,
-) -> ToolInvocationServiceResolution {
-    if request.interface_id != contract::INTERFACE_ID_STR
-        || request.operation != contract::OP_READ.as_str()
-    {
-        return ToolInvocationServiceResolution::Unsupported;
+) -> ServiceOutcome {
+    if !call.names::<contract::client::ReadEndpoint>() {
+        return ServiceOutcome::Unsupported;
     }
-    let Ok(contract::client::ReadRequest { request: input }) =
-        serde_json::from_value(request.payload)
+    let Some(contract::client::ReadRequest { request: input }) =
+        call.read::<contract::client::ReadEndpoint>()
     else {
-        return failed("invalid_request", "invalid credential request");
+        return ServiceOutcome::failed("invalid_request", "invalid credential request");
     };
     let grant = config
         .plugins
@@ -250,7 +241,7 @@ async fn resolve_with(
                 .map_or_else(sign_in_required, |value| responded(value, None));
         }
         None => {
-            return failed(
+            return ServiceOutcome::failed(
                 "credential_not_granted",
                 "the credential is not granted to this plugin",
             );
@@ -336,18 +327,17 @@ mod tests {
         env = "BCODE_TEST_VARIABLE_THAT_IS_NEVER_SET"
     "#;
 
-    fn request(grant: &str, refused: Option<&str>) -> ToolInvocationServiceRequest {
-        ToolInvocationServiceRequest {
-            invocation_id: "serve".into(),
-            request_id: "read".into(),
-            route_id: None,
-            interface_id: contract::INTERFACE_ID_STR.into(),
-            operation: contract::OP_READ.as_str().into(),
-            payload: serde_json::json!({ "request": { "grant": grant, "refused": refused } }),
-        }
+    fn request(grant: &str, refused: Option<&str>) -> NestedCall {
+        NestedCall::new::<contract::client::ReadEndpoint>(&contract::client::ReadRequest {
+            request: contract::CredentialRequest {
+                grant: grant.to_owned(),
+                refused: refused.map(str::to_owned),
+            },
+        })
+        .expect("request encodes")
     }
 
-    async fn read(caller: &str, grant: &str) -> ToolInvocationServiceResolution {
+    async fn read(caller: &str, grant: &str) -> ServiceOutcome {
         let config = toml::from_str(CONFIG).expect("config");
         // Refusing a stored key changes nothing: it cannot be exchanged.
         let refused = std::env::var("PATH").ok();
@@ -362,9 +352,9 @@ mod tests {
         .await
     }
 
-    fn code(resolution: &ToolInvocationServiceResolution) -> &str {
+    fn code(resolution: &ServiceOutcome) -> &str {
         match resolution {
-            ToolInvocationServiceResolution::Failed { code, .. } => code,
+            ServiceOutcome::Failed { code, .. } => code,
             _ => "",
         }
     }
@@ -447,7 +437,7 @@ mod tests {
             &self,
             refused: Option<&str>,
             answer: Option<(AuthRenewStatus, BTreeMap<String, String>)>,
-        ) -> (ToolInvocationServiceResolution, Option<String>) {
+        ) -> (ServiceOutcome, Option<String>) {
             let mut exchanged = None;
             let resolution = resolve_with(
                 self.config.clone(),
@@ -470,20 +460,22 @@ mod tests {
         }
     }
 
-    fn value(resolution: &ToolInvocationServiceResolution) -> &str {
-        match resolution {
-            ToolInvocationServiceResolution::Responded { payload } => {
-                payload["value"].as_str().expect("value")
-            }
-            other => panic!("no credential: {other:?}"),
-        }
+    fn value(outcome: &ServiceOutcome) -> String {
+        let ServiceOutcome::Responded { response } = outcome else {
+            panic!("no credential: {outcome:?}");
+        };
+        bcode_plugin_sdk::decode_endpoint_response_payload::<contract::client::ReadEndpoint>(
+            response,
+        )
+        .expect("credential")
+        .value
     }
 
     #[tokio::test]
     async fn an_expiring_or_refused_sign_in_is_renewed_and_stored() {
         let stored = Stored::new(sign_in("a1", "r1", NOW + 3600));
         let (current, exchanged) = stored.read(None, None).await;
-        assert_eq!((value(&current), exchanged), ("a1", None));
+        assert_eq!((value(&current).as_str(), exchanged), ("a1", None));
 
         let next = (AuthRenewStatus::Renewed, sign_in("a2", "r2", NOW + 60));
         let (renewed, exchanged) = stored.read(Some("a1"), Some(next)).await;
@@ -498,7 +490,7 @@ mod tests {
 
         // A refusal of a token that has since been replaced renews nothing.
         let (current, exchanged) = stored.read(Some("a2"), None).await;
-        assert_eq!((value(&current), exchanged), ("a3", None));
+        assert_eq!((value(&current).as_str(), exchanged), ("a3", None));
     }
 
     #[tokio::test]
@@ -518,11 +510,7 @@ mod tests {
     async fn a_plugin_reads_only_the_credentials_granted_to_it() {
         for grant in ["openai", "variable"] {
             let granted = read("bcode.auth-broker", grant).await;
-            assert_eq!(
-                Some(value(&granted)),
-                std::env::var("PATH").ok().as_deref(),
-                "{grant}"
-            );
+            assert_eq!(Some(value(&granted)), std::env::var("PATH").ok(), "{grant}");
         }
         assert_eq!(
             code(&read("bcode.other", "openai").await),

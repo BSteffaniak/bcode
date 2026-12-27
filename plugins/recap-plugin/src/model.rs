@@ -4,9 +4,7 @@ use bcode_model::host_operation::contract::client;
 use bcode_model::{
     ContentBlock, MessageRole, ModelMessage, ProviderTurnEvent, host_operation as wire,
 };
-use bcode_plugin_sdk::{
-    ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation,
-};
+use bcode_plugin_sdk::{InvocationHostPort, NestedServiceError, ServiceCancellation};
 use bcode_recap::{
     analysis_contracts::analysis_response_schema,
     model::{
@@ -15,25 +13,58 @@ use bcode_recap::{
     },
     process::Cancellation,
 };
-use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Time for one model request, counted by the host as well.
 pub const REQUEST_SECONDS: u64 = 120;
 
 static NEXT_CALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Runs recap's model requests on the host's admitted model.
 pub struct HostExecutor {
-    pub bridge: ServiceBridge,
-    pub invocation_id: String,
-    pub cancellation: ServiceCancellation,
+    host: InvocationHostPort,
+    cancellation: ServiceCancellation,
+    /// The host's replay namespace, known once it admitted this executor.
+    recovery_identity: Option<String>,
     /// Reason of the host for refusing the latest failed call.
-    pub refusal: std::sync::Mutex<Option<String>>,
+    refusal: std::sync::Mutex<Option<String>>,
 }
+
 impl HostExecutor {
-    pub fn check_admission(&self) -> Result<(), ModelError> {
-        self.call::<client::AdmissionEndpoint>(&())?;
+    /// An executor of the invocation `host` serves, not admitted yet.
+    pub const fn new(host: InvocationHostPort, cancellation: ServiceCancellation) -> Self {
+        Self {
+            host,
+            cancellation,
+            recovery_identity: None,
+            refusal: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Ask the host whether this plugin may use its model.
+    pub async fn admit(&mut self) -> Result<(), ModelError> {
+        self.call::<client::AdmissionEndpoint>(&()).await?;
+        self.recovery_identity = self.replay_namespace().await;
         Ok(())
     }
+
+    async fn replay_namespace(&self) -> Option<String> {
+        let identity = self
+            .call::<client::RecoveryIdentityEndpoint>(&())
+            .await
+            .ok()
+            .filter(|identity| identity.version == 1 && !identity.identity.is_empty())?
+            .identity;
+        // Older hosts do not have the parts, which only explain a refusal.
+        let parts = self
+            .call::<client::RecoveryIdentityPartsEndpoint>(&())
+            .await;
+        Some(match parts {
+            Ok(answer) => bcode_recap::generation::identity_with_parts(&identity, &answer.parts),
+            Err(_) => identity,
+        })
+    }
+
     /// Reason of the host for refusing the latest failed call, a machine-readable code.
     pub fn refusal(&self) -> Option<String> {
         self.refusal
@@ -41,86 +72,54 @@ impl HostExecutor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
-    /// Release a turn whose outcome is settled. A failure here does not replace the reason why the
-    /// turn itself failed.
-    fn clean_up<E: wire::TypedServiceEndpoint>(&self, request: &E::Request) {
-        let refusal = self.refusal();
-        let _ = self.call::<E>(request);
+
+    fn refused(&self, code: Option<String>) {
         *self
             .refusal
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = refusal;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = code;
     }
-    /// Call `E` over the bridge with its generated request frame.
-    fn call<E: wire::TypedServiceEndpoint>(
+
+    /// Release a turn whose outcome is settled. A failure here does not replace the reason why
+    /// the turn itself failed.
+    async fn clean_up<E: wire::TypedServiceEndpoint>(&self, request: &E::Request) {
+        let refusal = self.refusal();
+        let _ = self.call::<E>(request).await;
+        self.refused(refusal);
+    }
+
+    async fn call<E: wire::TypedServiceEndpoint>(
         &self,
         request: &E::Request,
     ) -> Result<E::Response, ModelError> {
-        let (operation, payload) =
-            wire::bridge_call::<E>(request).map_err(|_| ModelError::ExecutionFailed)?;
-        let response = self
-            .bridge
-            .request(&ServiceBridgeRequest::InvokeService(
-                ToolInvocationServiceRequest {
-                    invocation_id: self.invocation_id.clone(),
-                    request_id: format!("{}-{operation}", self.invocation_id),
-                    route_id: None,
-                    interface_id: wire::contract::INTERFACE_ID_STR.into(),
-                    operation,
-                    payload,
-                },
-            ))
-            .map_err(|_| ModelError::ExecutionFailed)?;
-        match response {
-            ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded {
-                payload,
-            }) => serde_json::from_value(payload).map_err(|_| ModelError::InvalidResponse),
-            ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Cancelled) => {
-                Err(ModelError::Cancelled)
-            }
-            ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Failed {
-                code,
-                ..
-            }) => {
-                let category = match code.as_str() {
-                    "model_host_not_admitted" => "admission_denied",
-                    "invalid_request" => "request_invalid",
-                    "structured_decode_rejected" => "structured_decode_rejected",
-                    "structured_validation_rejected" => "structured_validation_rejected",
-                    "start_envelope_rejected" => "start_envelope_rejected",
-                    "request_conflict" => "request_conflict",
-                    "cursor_evicted" => "event_cursor_evicted",
-                    "cleanup_pending" => "cleanup_pending",
-                    "model_unavailable" => "model_unavailable",
-                    _ => "host_operation_failed",
-                };
-                eprintln!("recap_model_host: {category}");
-                *self
-                    .refusal
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(code);
-                Err(ModelError::Unavailable)
-            }
-            ServiceBridgeResponse::Service(_) => Err(ModelError::Unavailable),
-        }
+        self.host.invoke::<E>(request).await.map_err(|error| {
+            let code = match error {
+                NestedServiceError::Cancelled => return ModelError::Cancelled,
+                NestedServiceError::Host(_) => return ModelError::ExecutionFailed,
+                NestedServiceError::Unsupported => return ModelError::Unavailable,
+                NestedServiceError::Failed { code, .. } => code,
+            };
+            let category = match code.as_str() {
+                "model_host_not_admitted" => "admission_denied",
+                "invalid_request" => "request_invalid",
+                "structured_decode_rejected" => "structured_decode_rejected",
+                "structured_validation_rejected" => "structured_validation_rejected",
+                "start_envelope_rejected" => "start_envelope_rejected",
+                "request_conflict" => "request_conflict",
+                "cursor_evicted" => "event_cursor_evicted",
+                "cleanup_pending" => "cleanup_pending",
+                "model_unavailable" => "model_unavailable",
+                _ => "host_operation_failed",
+            };
+            eprintln!("recap_model_host: {category}");
+            self.refused(Some(code));
+            ModelError::Unavailable
+        })
     }
 }
 impl ModelExecutor for HostExecutor {
     fn recovery_identity(&self) -> Option<String> {
-        let identity = self.call::<client::RecoveryIdentityEndpoint>(&()).ok()?;
-        (identity.version == 1 && !identity.identity.is_empty()).then(|| {
-            // Older hosts do not have the parts, which only explain a refusal.
-            self.call::<client::RecoveryIdentityPartsEndpoint>(&())
-                .map_or_else(
-                    |_| identity.identity.clone(),
-                    |answer| {
-                        bcode_recap::generation::identity_with_parts(
-                            &identity.identity,
-                            &answer.parts,
-                        )
-                    },
-                )
-        })
+        self.recovery_identity.clone()
     }
 
     fn execute<'a>(&'a self, request: ModelRequest, cancel: &'a Cancellation) -> ModelFuture<'a> {
@@ -165,9 +164,11 @@ impl HostExecutor {
             eprintln!("recap_model_request_rejected: {reason}");
             ModelError::ExecutionFailed
         })?;
-        let started = self.call::<client::StartStructuredTurnEndpoint>(
-            &client::StartStructuredTurnRequest { request: input },
-        )?;
+        let started = self
+            .call::<client::StartStructuredTurnEndpoint>(&client::StartStructuredTurnRequest {
+                request: input,
+            })
+            .await?;
         let turn = wire::TurnRequest {
             scope_id: scope_id.clone(),
             turn_id: started.turn_id.clone(),
@@ -187,17 +188,19 @@ impl HostExecutor {
             if expired() {
                 break Err(ModelError::TimedOut);
             }
-            let page =
-                match self.call::<client::PollTurnEventsEndpoint>(&client::PollTurnEventsRequest {
+            let page = match self
+                .call::<client::PollTurnEventsEndpoint>(&client::PollTurnEventsRequest {
                     request: wire::PollRequest {
                         scope_id: scope_id.clone(),
                         turn_id: started.turn_id.clone(),
                         after_sequence: cursor,
                     },
-                }) {
-                    Ok(page) => page,
-                    Err(error) => break Err(error),
-                };
+                })
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => break Err(error),
+            };
             let mut failed = false;
             for event in page.events {
                 match event.event {
@@ -238,8 +241,10 @@ impl HostExecutor {
         // Finish is explicit and never triggers retry of an uncertain model operation.
         self.clean_up::<client::CancelTurnEndpoint>(&client::CancelTurnRequest {
             request: turn.clone(),
-        });
-        self.clean_up::<client::FinishTurnEndpoint>(&client::FinishTurnRequest { request: turn });
+        })
+        .await;
+        self.clean_up::<client::FinishTurnEndpoint>(&client::FinishTurnRequest { request: turn })
+            .await;
         cancel.activity(bcode_recap::activity::Activity::Finished {
             id: call_id,
             succeeded: result.is_ok(),
@@ -348,6 +353,8 @@ fn structured_request_with_schema(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
+    use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
     use bcode_recap::model::AnalysisStage;
 
     #[test]
@@ -398,13 +405,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_analysis_never_requires_a_host_bridge() {
-        let executor = HostExecutor {
-            bridge: ServiceBridge::default(),
-            invocation_id: "cancelled-test".into(),
-            cancellation: ServiceCancellation::default(),
-            refusal: std::sync::Mutex::default(),
-        };
+    async fn cancelled_analysis_never_requires_a_host() {
+        let executor = HostExecutor::new(
+            InvocationHostPort::default(),
+            ServiceCancellation::default(),
+        );
         let cancel = Cancellation::default();
         cancel.cancel();
         let result = executor
@@ -429,34 +434,28 @@ mod tests {
         fails_at: Option<u64>,
         polls: std::sync::atomic::AtomicUsize,
     }
-    impl bcode_plugin_sdk::ProductHostBridge for FailingHost {
-        fn request(
-            &self,
-            request: &ServiceBridgeRequest,
-        ) -> Result<ServiceBridgeResponse, bcode_plugin_sdk::ServiceBridgeError> {
-            let ServiceBridgeRequest::InvokeService(request) = request;
-            let failed = |code: &str| ToolInvocationServiceResolution::Failed {
-                code: code.into(),
-                message: String::new(),
-            };
-            let operation = request.operation.as_str();
-            let resolution = if operation == wire::contract::OP_START_STRUCTURED_TURN.as_str() {
-                ToolInvocationServiceResolution::Responded {
-                    payload: serde_json::json!({"turn_id": "turn"}),
+    impl bcode_plugin_sdk::InvocationHost for FailingHost {
+        fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+            if call.names::<client::StartStructuredTurnEndpoint>() {
+                let answer = ServiceOutcome::answer::<client::StartStructuredTurnEndpoint>(
+                    &wire::StartResponse {
+                        turn_id: "turn".into(),
+                    },
+                );
+                return Box::pin(std::future::ready(answer));
+            }
+            if !call.names::<client::PollTurnEventsEndpoint>() {
+                let answer = ServiceOutcome::failed("cleanup_pending", "");
+                return Box::pin(std::future::ready(answer));
+            }
+            self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let fails_at = self.fails_at;
+            Box::pin(async move {
+                while fails_at.is_some_and(|time| unix_seconds().unwrap() < time) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-            } else if operation == wire::contract::OP_POLL_TURN_EVENTS.as_str() {
-                self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                while self
-                    .fails_at
-                    .is_some_and(|time| unix_seconds().unwrap() < time)
-                {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                failed("start_failed_no_retry")
-            } else {
-                failed("cleanup_pending")
-            };
-            Ok(ServiceBridgeResponse::Service(resolution))
+                ServiceOutcome::failed("start_failed_no_retry", "")
+            })
         }
     }
 
@@ -512,12 +511,10 @@ mod tests {
     }
 
     fn executor_of(host: std::sync::Arc<FailingHost>) -> HostExecutor {
-        HostExecutor {
-            bridge: ServiceBridge::from_owned(host, ServiceCancellation::default()),
-            invocation_id: "failing-test".into(),
-            cancellation: ServiceCancellation::default(),
-            refusal: std::sync::Mutex::default(),
-        }
+        HostExecutor::new(
+            InvocationHostPort::serving(host, ServiceCancellation::default()),
+            ServiceCancellation::default(),
+        )
     }
 
     fn empty_request() -> ModelRequest {

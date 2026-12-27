@@ -299,8 +299,7 @@ async fn read_pinned<T>(
             Ok(value) => return Ok((snapshot, value)),
             Err(error) => {
                 let moved = attempt < SNAPSHOT_ATTEMPTS
-                    && source_snapshot(host, session_id).await?.generation
-                        != snapshot.generation;
+                    && source_snapshot(host, session_id).await?.generation != snapshot.generation;
                 if !moved {
                     return Err(author::Error::service(failure, error));
                 }
@@ -316,24 +315,19 @@ async fn selected_prompt(
     session_id: bcode_session_models::SessionId,
     sequence: u64,
 ) -> author::Result<(derivation::SourceSnapshot, derivation::PromptPosition)> {
-    read_pinned(
-        host,
-        session_id,
-        "prompt_failed",
-        async |snapshot| {
-            call_derivation_service::<client::PromptPositionEndpoint>(
-                host,
-                &client::PromptPositionRequest {
-                    request: derivation::PromptRequest {
-                        session_id: session_id.into(),
-                        generation: snapshot.generation,
-                        sequence,
-                    },
+    read_pinned(host, session_id, "prompt_failed", async |snapshot| {
+        call_derivation_service::<client::PromptPositionEndpoint>(
+            host,
+            &client::PromptPositionRequest {
+                request: derivation::PromptRequest {
+                    session_id: session_id.into(),
+                    generation: snapshot.generation,
+                    sequence,
                 },
-            )
-            .await
-        },
-    )
+            },
+        )
+        .await
+    })
     .await
 }
 
@@ -342,25 +336,20 @@ async fn prompt_selection_fallback(
     session_id: bcode_session_models::SessionId,
     name: Option<&str>,
 ) -> author::Result<InvokeCommandResponse> {
-    let (_, page) = read_pinned(
-        host,
-        session_id,
-        "prompts_failed",
-        async |snapshot| {
-            call_derivation_service::<client::PromptsEndpoint>(
-                host,
-                &client::PromptsRequest {
-                    request: derivation::PromptsRequest {
-                        session_id: session_id.into(),
-                        generation: snapshot.generation,
-                        before_sequence: None,
-                        limit: MAX_LISTED_PROMPTS,
-                    },
+    let (_, page) = read_pinned(host, session_id, "prompts_failed", async |snapshot| {
+        call_derivation_service::<client::PromptsEndpoint>(
+            host,
+            &client::PromptsRequest {
+                request: derivation::PromptsRequest {
+                    session_id: session_id.into(),
+                    generation: snapshot.generation,
+                    before_sequence: None,
+                    limit: MAX_LISTED_PROMPTS,
                 },
-            )
-            .await
-        },
-    )
+            },
+        )
+        .await
+    })
     .await?;
     if page.candidates.is_empty() {
         return Err(author::Error::service(
