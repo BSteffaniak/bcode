@@ -512,6 +512,28 @@ pub fn iteration_line(output: &JudgeOutput, max_iterations: Option<u64>) -> Stri
     line
 }
 
+/// What `command` (`/loop`, `bcode goal`) says when `run` already had a continuation, so that
+/// nothing started. `limit` is the iteration limit the caller asked for, as they wrote it.
+#[must_use]
+pub fn already_continued(
+    command: &str,
+    run: &RunId,
+    continuation: &RunId,
+    limit: Option<&str>,
+) -> String {
+    let mut text =
+        format!("Run {continuation} already continues run {run}; no new run was started.");
+    if let Some(limit) = limit {
+        let _ = write!(
+            text,
+            "\nIt keeps the limit it was started with; `{limit}` did not change it. If it ends \
+             without reaching its goal, `{command} continue {continuation} {limit}` grants it \
+             more iterations."
+        );
+    }
+    text
+}
+
 /// Where a run is: its status, its iterations and what it produced.
 #[must_use]
 pub fn describe(snapshot: &RunSnapshot) -> String {

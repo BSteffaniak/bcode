@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
 use bcode_workflow_models::{RunId, RunStatus, TaskId};
+use bcode_workflow_plugin_models::StartRunResponse;
 use bcode_workflow_plugin_models::person::session_requests;
 use bcode_workflow_plugin_models::ui::{
     BlockedChange, BlockedSteps, PersonRequest, RunSnapshot, blocked_lines, unblocked_line,
@@ -241,10 +242,21 @@ async fn subcommand(command: GoalCommand) -> Result<i32, String> {
                     &launch,
                 )
                 .await?;
+            let existing = started
+                .existing
+                .then(|| already_continued(&RunId::from(run.clone()), &started, max_iterations));
             if !options.json && !options.detach {
-                eprintln!("goal run {} continues run {run}", started.run_id);
+                eprintln!(
+                    "{}",
+                    existing.clone().unwrap_or_else(|| format!(
+                        "goal run {} continues run {run}",
+                        started.run_id
+                    ))
+                );
             }
-            follow(&workflows, started.run_id, options, max_iterations).await
+            // An existing run has its own limit, not the one asked for here.
+            let limit = max_iterations.filter(|_| existing.is_none());
+            follow(&workflows, started.run_id, options, limit, existing).await
         }
         GoalCommand::Answer { run, answer } => {
             workflows
@@ -286,7 +298,34 @@ async fn run(args: GoalArgs) -> Result<i32, String> {
     if !args.follow.json && !args.follow.detach {
         eprintln!("goal run {} started", started.run_id);
     }
-    follow(&workflows, started.run_id, args.follow, args.max_iterations).await
+    follow(
+        &workflows,
+        started.run_id,
+        args.follow,
+        args.max_iterations,
+        None,
+    )
+    .await
+}
+
+/// That `run` already had the continuation `started` names, and what became of the limit.
+fn already_continued(run: &RunId, started: &StartRunResponse, limit: Option<u64>) -> String {
+    let limit = limit.map(|max| format!("--max-iterations {max}"));
+    runs::already_continued("bcode goal", run, &started.run_id, limit.as_deref())
+}
+
+/// What `--detach` prints for `run`. `existing` says that nothing started, and why.
+fn detached(run: &RunId, json: bool, existing: Option<&str>) -> String {
+    match (json, existing) {
+        (true, None) => serde_json::json!({ "run_id": run }).to_string(),
+        (true, Some(_)) => serde_json::json!({ "run_id": run, "existing": true }).to_string(),
+        (false, None) => {
+            format!("started goal run {run}; follow it with `bcode workflows watch {run}`")
+        }
+        (false, Some(existing)) => {
+            format!("{existing}\nFollow it with `bcode workflows watch {run}`.")
+        }
+    }
 }
 
 /// What `bcode goal` says about pre-approvals before starting: the chosen tools, or the
@@ -381,19 +420,17 @@ where
 }
 
 /// Report the started `run` and, unless detached, follow it until it ends; the exit code is 0
-/// when the goal was achieved, 1 when it ended otherwise and 2 when it was aborted.
+/// when the goal was achieved, 1 when it ended otherwise and 2 when it was aborted. `existing`
+/// says that `run` is not a new one, and why.
 async fn follow(
     workflows: &Workflows,
     run: RunId,
     options: Follow,
     max_iterations: Option<u64>,
+    existing: Option<String>,
 ) -> Result<i32, String> {
     if options.detach {
-        if options.json {
-            println!("{}", serde_json::json!({ "run_id": run }));
-        } else {
-            println!("started goal run {run}; follow it with `bcode workflows watch {run}`");
-        }
+        println!("{}", detached(&run, options.json, existing.as_deref()));
         return Ok(0);
     }
     let mut after = None;
@@ -428,15 +465,18 @@ async fn follow(
         }
     };
     if options.json {
+        let mut report = serde_json::json!({
+            "run_id": run,
+            "status": snapshot.summary.status,
+            "output": snapshot.output,
+            "error": snapshot.error,
+        });
+        if existing.is_some() {
+            report["existing"] = Value::Bool(true);
+        }
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "run_id": run,
-                "status": snapshot.summary.status,
-                "output": snapshot.output,
-                "error": snapshot.error,
-            }))
-            .map_err(|error| error.to_string())?
+            serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
         );
     } else {
         println!("{}", runs::describe(&snapshot));
@@ -538,6 +578,34 @@ mod tests {
         let args = parse(&["goal", "ship", "it"]).expect("a start");
         assert!(args.command.is_none());
         assert_eq!(args.objective, ["ship", "it"]);
+    }
+
+    #[test]
+    fn a_continuation_that_already_exists_is_not_reported_as_started() {
+        let started = StartRunResponse {
+            run_id: RunId::from("run-2"),
+            existing: true,
+        };
+        let existing = already_continued(&RunId::from("run-1"), &started, Some(5));
+        let text = detached(&started.run_id, false, Some(&existing));
+        assert!(
+            text.starts_with("Run run-2 already continues run run-1; no new run was started."),
+            "{text}"
+        );
+        assert!(
+            text.contains("`--max-iterations 5` did not change it"),
+            "{text}"
+        );
+        assert!(
+            text.contains("`bcode goal continue run-2 --max-iterations 5`"),
+            "{text}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&detached(&started.run_id, true, Some(&existing)))
+                .unwrap(),
+            json!({ "run_id": "run-2", "existing": true })
+        );
+        assert!(detached(&started.run_id, false, None).starts_with("started goal run run-2"));
     }
 
     /// A goal run whose agent step `work/implement` (session `s-1`) waits for `wait`.

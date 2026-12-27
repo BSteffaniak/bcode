@@ -455,12 +455,17 @@ async fn continue_run<A: PluginApplication>(
     launch: Launch,
 ) -> Result<Reply, String> {
     let started = workflows.continue_run(template, run, max, &launch).await?;
+    let new = &started.run_id;
+    let outcome = if started.existing {
+        let limit = max.map(|max| format!("--max {max}"));
+        runs::already_continued(&format!("/{template}"), run, new, limit.as_deref())
+    } else {
+        format!("Started {template} run {new}, continuing run {run}.")
+    };
     Ok(Reply {
         text: format!(
-            "Started {template} run {new}, continuing run {run}.\nFollow it with `/workflows \
-             {new}` or `bcode workflows watch {new}`; `/{template} status` shows its \
-             iterations.",
-            new = started.run_id
+            "{outcome}\nFollow it with `/workflows {new}` or `bcode workflows watch {new}`; \
+             `/{template} status` shows its iterations."
         ),
         run: Some(started.run_id.to_string()),
     })
@@ -529,6 +534,8 @@ mod tests {
     struct Daemon {
         services: Vec<PluginServiceSummary>,
         run: Option<Value>,
+        /// A start finds that its idempotency key already named a run.
+        already_started: bool,
         calls: std::sync::Mutex<Vec<(String, Value)>>,
     }
 
@@ -545,6 +552,7 @@ mod tests {
                     })
                     .collect(),
                 run: None,
+                already_started: false,
                 calls: std::sync::Mutex::default(),
             }
         }
@@ -596,7 +604,8 @@ mod tests {
                         json!({ "delivery": "delivered" }),
                     ),
                 op if op == contract::OP_START_RUN.as_str() => {
-                    self.answer::<endpoint::StartRunEndpoint>(payload, json!({ "run_id": "run-2" }))
+                    let answer = json!({ "run_id": "run-2", "existing": self.already_started });
+                    self.answer::<endpoint::StartRunEndpoint>(payload, answer)
                 }
                 op if op == contract::OP_PREVIEW_APPROVALS.as_str() => {
                     self.answer::<endpoint::PreviewApprovalsEndpoint>(
@@ -1072,6 +1081,72 @@ mod tests {
                 .all(|(operation, _)| operation != contract::OP_START_RUN.as_str()),
             "nothing started"
         );
+    }
+
+    /// A loop run of `session-1` that was aborted.
+    fn ended_loop() -> Value {
+        json!({
+            "summary": {
+                "run_id": "run-1",
+                "definition": { "name": "loop", "hash": "h" },
+                "status": "aborted",
+                "created_at": 1,
+                "session": "session-1",
+            },
+            "graph": { "run_id": "run-1", "seq": 3, "nodes": [], "edges": [], "clusters": [] },
+            "tree": { "run_id": "run-1", "seq": 3 },
+            "tasks": [{
+                "record": {
+                    "run_id": "run-1",
+                    "id": 0,
+                    "kind": "sequence",
+                    "version": 1,
+                    "input": { "scope": { "params": {
+                        "prompt": "fix it",
+                        "stop_condition": "it works",
+                    } } },
+                    "state": { "status": "sleeping", "checkpoint": {} },
+                    "created_at": 0,
+                    "revision": 1,
+                },
+            }],
+        })
+    }
+
+    #[tokio::test]
+    async fn continuing_says_whether_the_run_and_its_new_limit_are_new() {
+        let continued = |already_started, arguments| async move {
+            let workflows = Workflows::over(Daemon {
+                already_started,
+                ..Daemon::serving(ended_loop())
+            });
+            let action = parse_loop(arguments).unwrap();
+            let reply = act(&workflows, templates::LOOP, action, launch())
+                .await
+                .expect("continued");
+            assert_eq!(reply.run.as_deref(), Some("run-2"));
+            reply.text
+        };
+
+        let text = continued(false, "continue run-1 --max 5").await;
+        assert!(
+            text.starts_with("Started loop run run-2, continuing run run-1."),
+            "{text}"
+        );
+        assert!(!text.contains("--max"), "{text}");
+
+        let text = continued(true, "continue run-1 --max 5").await;
+        assert!(
+            text.starts_with("Run run-2 already continues run run-1; no new run was started."),
+            "{text}"
+        );
+        assert!(!text.contains("Started"), "{text}");
+        assert!(text.contains("`--max 5` did not change it"), "{text}");
+        assert!(text.contains("`/loop continue run-2 --max 5`"), "{text}");
+
+        let text = continued(true, "continue run-1").await;
+        assert!(text.contains("already continues"), "{text}");
+        assert!(!text.contains("limit"), "{text}");
     }
 
     #[test]
