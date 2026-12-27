@@ -84,6 +84,8 @@ pub struct Share {
     email: Option<String>,
     configuration: Option<Configuration>,
     pub github: Option<Github>,
+    /// What there is to say about the sign-in to GitHub.
+    pub note: Option<String>,
     credentials: Vec<Credential>,
 }
 
@@ -135,7 +137,8 @@ impl Share {
                 }
             }
         }
-        share.github = github::choose(config).await?;
+        let chosen = github::choose(config).await?;
+        (share.github, share.note) = (chosen.github, chosen.note);
         Ok(share)
     }
 

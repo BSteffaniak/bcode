@@ -960,6 +960,49 @@ async fn end(
     Ok(how)
 }
 
+/// What its service thinks of this secret now, as far as that can be known.
+async fn standing(kind: &Kind<'_>, secret: Option<&Secret>) -> CredentialStanding {
+    match secret {
+        Some(secret) => {
+            (kind.check(secret).await).map_or(CredentialStanding::Unknown, |check| check.standing)
+        }
+        None => CredentialStanding::Unknown,
+    }
+}
+
+/// Look once more at one that has ended, where only the user said so and a copy is there. Returns
+/// what is known of its end now.
+async fn ended_before(
+    providers: &Providers<'_>,
+    kind: &Kind<'_>,
+    entry: &Entry,
+    saved: Option<&Secret>,
+) -> Result<String, String> {
+    let name = called(entry);
+    let by_user = (entry.ended).is_some_and(|ended| ended.how == How::ByUser);
+    if !by_user {
+        return Ok(format!("{name} has ended already."));
+    }
+    let mut secret = secret_of(entry, saved, &[]);
+    if secret.is_none() {
+        secret = secret_of(entry, saved, &survey(providers).await);
+    }
+    match standing(kind, secret.as_ref()).await {
+        CredentialStanding::Refused => {
+            ledger::end(&entry.fingerprint, How::Confirmed)?;
+            Ok(ended(entry, How::Confirmed))
+        }
+        // Its copies stay, as nothing else can tell when it has ended.
+        CredentialStanding::Works => {
+            let how = end(kind, entry, secret.as_ref(), true).await?;
+            Ok(ended(entry, how))
+        }
+        CredentialStanding::Unknown => Ok(format!(
+            "{name} has ended, as you said. This could not be checked."
+        )),
+    }
+}
+
 /// Have the user end one on its page, and look whether they did.
 async fn by_hand(
     kind: &Kind<'_>,
@@ -968,12 +1011,7 @@ async fn by_hand(
     revoked: &CredentialRevoked,
     done: bool,
 ) -> Result<How, String> {
-    let standing = async || match secret {
-        Some(secret) => {
-            (kind.check(secret).await).map_or(CredentialStanding::Unknown, |check| check.standing)
-        }
-        None => CredentialStanding::Unknown,
-    };
+    let standing = || standing(kind, secret);
     if standing().await == CredentialStanding::Refused {
         return Ok(How::Confirmed);
     }
@@ -1059,14 +1097,22 @@ async fn revoke(
     // What was damaged was told.
     let saved = kind.slot.saved().unwrap_or_default();
     if entry.is_done() {
+        let mut failures = Vec::new();
         for entry in &chosen {
-            say(&format!(
-                "{} has ended already. What is left of it is deleted now.",
-                called(entry)
-            ));
-            clear(providers, &kind, entry, saved.as_ref()).await?;
+            match ended_before(providers, &kind, entry, saved.as_ref()).await {
+                Ok(told) => {
+                    say(&format!("{told} What is left of it is deleted now."));
+                    let cleared = clear(providers, &kind, entry, saved.as_ref()).await;
+                    failures.extend(cleared.err());
+                }
+                Err(error) => failures.push(error),
+            }
         }
-        return Ok(());
+        return if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("\n"))
+        };
     }
     let is_saved = (saved.as_ref()).is_some_and(|it| it.fingerprint() == entry.fingerprint);
     let mut secret = secret_of(&entry, saved.as_ref(), &[]);
@@ -1121,7 +1167,12 @@ async fn clear(
         say(&line);
     }
     deleted.map_err(|error| {
-        format!("it has ended, but it is still saved here: {error}. The same command tries again")
+        // By its kind, a newer one that was made meanwhile would be ended.
+        format!(
+            "it has ended, but it is still saved here: {error}. `bcode machine credentials revoke \
+             {}` tries again",
+            entry.fingerprint
+        )
     })
 }
 

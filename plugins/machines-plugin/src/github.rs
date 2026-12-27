@@ -44,8 +44,22 @@ impl std::fmt::Debug for Github {
     }
 }
 
+/// The sign-in that machines get, or what there is to say when they get none.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct Chosen {
+    pub github: Option<Github>,
+    /// Why they get none, where the user may expect one.
+    pub note: Option<String>,
+}
+
+impl From<Option<Github>> for Chosen {
+    fn from(github: Option<Github>) -> Self {
+        Self { github, note: None }
+    }
+}
+
 /// Settle the sign-in. The broker, when there is one, is set up elsewhere.
-pub async fn choose(config: &MachinesConfig) -> Result<Option<Github>, String> {
+pub async fn choose(config: &MachinesConfig) -> Result<Chosen, String> {
     choose_with(config, here()).await
 }
 
@@ -53,50 +67,50 @@ pub async fn choose(config: &MachinesConfig) -> Result<Option<Github>, String> {
 pub async fn choose_with(
     config: &MachinesConfig,
     here: impl Future<Output = Result<Option<(Github, bool)>, String>>,
-) -> Result<Option<Github>, String> {
+) -> Result<Chosen, String> {
+    let none = |note: String| {
+        Ok(Chosen {
+            github: None,
+            note: Some(format!("GitHub: {note}")),
+        })
+    };
     match config.github {
-        Some(GithubSignIn::None) => Ok(None),
-        Some(GithubSignIn::Broker) if brokered(config) => Ok(None),
+        Some(GithubSignIn::None) => Ok(None.into()),
+        Some(GithubSignIn::Broker) if brokered(config) => Ok(None.into()),
         Some(GithubSignIn::Broker) => {
             Err("the broker settings name no credential for GitHub".to_owned())
         }
-        Some(GithubSignIn::Machine) => usable()?.map(Some).ok_or_else(|| {
+        Some(GithubSignIn::Machine) => usable()?.map(|it| Some(it).into()).ok_or_else(|| {
             "no GitHub sign-in for machines is saved; run `bcode machine github-login` first"
                 .to_owned()
         }),
         Some(GithubSignIn::Host) => here
             .await?
-            .map(|(github, _)| Some(github))
+            .map(|(github, _)| Some(github).into())
             .ok_or_else(|| "`gh` is not signed in to GitHub here".to_owned()),
-        None if !config.inherits() || brokered(config) => Ok(None),
+        None if !config.inherits() || brokered(config) => Ok(None.into()),
         None => {
             if let Some(github) = usable()? {
-                return Ok(Some(github));
+                return Ok(Some(github).into());
             }
             // Whoever ended one that was exposed does not expect their own to go to machines.
             if credentials::any_ended(Slot::Github)? {
-                eprintln!(
-                    "GitHub: machines get no sign-in, because the one that was made for them was \
-                     ended. {WAYS}."
-                );
-                return Ok(None);
+                return none(format!(
+                    "machines get no sign-in, because the one that was made for them was ended. \
+                     {WAYS}."
+                ));
             }
             // Without one, machines work as before, so nothing here stops them.
             match here.await {
-                Ok(Some((github, true))) => Ok(Some(github)),
-                Ok(Some((_, false))) => {
-                    eprintln!(
-                        "GitHub: your sign-in here may do more than work on code, such as \
-                         administer your account, so machines do not get it. Run `bcode machine \
-                         github-login` once for a sign-in that machines use."
-                    );
-                    Ok(None)
-                }
-                Ok(None) => Ok(None),
-                Err(error) => {
-                    eprintln!("GitHub: machines are not signed in: {error}");
-                    Ok(None)
-                }
+                Ok(Some((github, true))) => Ok(Some(github).into()),
+                Ok(Some((_, false))) => none(
+                    "your sign-in here may do more than work on code, such as administer your \
+                     account, so machines do not get it. Run `bcode machine github-login` once for \
+                     a sign-in that machines use."
+                        .to_owned(),
+                ),
+                Ok(None) => Ok(None.into()),
+                Err(error) => none(format!("machines are not signed in: {error}")),
             }
         }
     }
@@ -253,12 +267,12 @@ mod tests {
             github: Some(github),
             ..MachinesConfig::default()
         };
-        assert_eq!(choose(&config(GithubSignIn::None)).await, Ok(None));
+        assert_eq!(choose(&config(GithubSignIn::None)).await, Ok(None.into()));
         assert!(choose(&config(GithubSignIn::Broker)).await.is_err());
         let untrusted = MachinesConfig {
             inherit: Some(false),
             ..MachinesConfig::default()
         };
-        assert_eq!(choose(&untrusted).await, Ok(None));
+        assert_eq!(choose(&untrusted).await, Ok(None.into()));
     }
 }
