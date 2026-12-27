@@ -22,7 +22,7 @@ fn operation(name: &str) -> Result<&str, String> {
 const ADVANCED_DESCRIPTION: &str = "Supply a typed managed-session request as request_json; retain all mutation IDs after lost acknowledgements. Inspect/reconcile instead of replaying uncertain mutations. Parentage grants no response, approval, cancellation or execution authority beyond delegated control of the calling session's own managed children. Respond permits explicit parent assistance while a parent waits; the host checks current generation and independent response authority. Native tool observations never invoke Bcode tools. Interrupt acknowledgement is not settlement.";
 
 fn request_json_property() -> Value {
-    json!({"type":"string", "maxLength":MAX_REQUEST_BYTES, "description":"Advanced: ManagedSessionCall: harness (versioned HarnessRequest), parent_session_id (creation only or null), assistance_destination_session_id (explicit host-admitted destination or null). Never include secrets/auth inputs."})
+    json!({"type":"string", "maxLength":MAX_REQUEST_BYTES, "description":"Advanced: ManagedSessionCall: harness (versioned HarnessRequest), parent_session_id (creation only or null). Never include secrets/auth inputs."})
 }
 
 fn advanced_definition(op: &str) -> ToolDefinition {

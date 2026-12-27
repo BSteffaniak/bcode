@@ -3,10 +3,10 @@
 The disableable `bcode_harness_plugin` (`bcode.harness`) exports `plugin_definition()` and
 five advanced tools/palette commands: `harness.start`, `inspect`, `followup`, `respond`, `interrupt`.
 Each accepts `request_json`, a bounded `managed-session/v1` `ManagedSessionCall` containing the shared
-`HarnessRequest`, optional `session_id` (instance inspection), optional creation-only
-`parent_session_id`, and optional explicit `assistance_destination_session_id`.
-Parentage and destination hints never grant response/approval/control authority; only the
-active authenticated invocation of a child's canonical parent has delegated control.
+`HarnessRequest`, optional `session_id` (instance inspection) and optional creation-only
+`parent_session_id`. The host refuses calls that set `assistance_destination_session_id`.
+Parentage never grants response/approval/control authority; only the active authenticated
+invocation of a child's canonical parent has delegated control.
 Mutation correlation must equal the retained open/submission/response/control ID.
 No auth secrets or native login inputs are accepted by these model-facing operations.
 The bundled default agents do not offer `harness.start`, `inspect` or `followup` to models.
