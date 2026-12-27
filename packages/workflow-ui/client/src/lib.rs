@@ -289,7 +289,7 @@ impl WorkflowClient {
 
     /// What the agents of the run a start would launch will likely ask about.
     ///
-    /// Starts nothing, but stores the definition as a start does.
+    /// Starts and stores nothing.
     ///
     /// # Errors
     ///
