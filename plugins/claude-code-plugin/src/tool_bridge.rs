@@ -13,6 +13,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// SDK server identity; its name alone grants no authority.
 pub const SERVER: &str = "bcode-tools";
 
+/// Told to the agent when the host's answer to its call cannot be used.
+const MALFORMED_ANSWER: &str = "Malformed host tool answer; do not replay";
+
 const SUPPORTED_MCP_PROTOCOLS: &[&str] = &["2024-11-05", "2025-03-26", "2025-11-25"];
 const DEFAULT_MCP_PROTOCOL: &str = "2024-11-05";
 
@@ -237,7 +240,8 @@ impl Queue {
     }
 
     /// Consume an exact correlated host response. A prepared response queues invoke; it never
-    /// executes locally or treats an ID/hash/native argument as permission.
+    /// executes locally or treats an ID/hash/native argument as permission. A malformed one
+    /// fails the native call, so that it never waits for an answer that cannot come.
     pub fn complete(
         &mut self,
         scope: &ManagedToolQueueScope,
@@ -263,7 +267,12 @@ impl Queue {
                         preparation_sha256,
                     },
                 };
-                request.validate().map_err(|_| ())?;
+                if request.validate().is_err() {
+                    return Ok(Some((
+                        pending.callback_id,
+                        error(&pending.rpc_id, MALFORMED_ANSWER),
+                    )));
+                }
                 self.pending.insert(
                     response.request_id,
                     Pending {
@@ -308,15 +317,17 @@ impl Queue {
                 Ok(Some((pending.callback_id, reply(&pending.rpc_id, &result))))
             }
             (Operation::Invoke, ManagedToolOutcome::Recorded { result }) => {
-                let output = result["model_output"].as_str().ok_or(())?;
-                let is_error = result["is_error"].as_bool().ok_or(())?;
-                Ok(Some((
-                    pending.callback_id,
-                    reply(
+                let answer = match (
+                    result["model_output"].as_str(),
+                    result["is_error"].as_bool(),
+                ) {
+                    (Some(output), Some(is_error)) => reply(
                         &pending.rpc_id,
                         &json!({"content":[{"type":"text","text":output}],"isError":is_error}),
                     ),
-                )))
+                    _ => error(&pending.rpc_id, MALFORMED_ANSWER),
+                };
+                Ok(Some((pending.callback_id, answer)))
             }
             // The tool refused the call itself; its explanation lets the agent correct it.
             (_, ManagedToolOutcome::Failed { message }) => Ok(Some((
@@ -486,6 +497,64 @@ mod tests {
         ));
         assert!(queue.queued.is_empty());
         assert!(queue.pending.is_empty());
+    }
+
+    #[test]
+    fn a_malformed_host_answer_fails_the_call_instead_of_leaving_it_open() {
+        for bad_preparation in [true, false] {
+            let mut queue = Queue::default();
+            queue.seed_advertisements(&[ManagedToolAdvertisement {
+                canonical_name: "fixture.strict".into(),
+                wire_name: "fixture_strict".into(),
+                description: "fixture".into(),
+                input_schema: json!({"type": "object"}),
+            }]);
+            assert!(queue.bind(scope()));
+            let request = CallbackRequest::McpMessage {
+                server_name: SERVER.into(),
+                message: json!({"jsonrpc":"2.0","id":9,"method":"tools/call",
+                    "params":{"name":"fixture_strict","arguments":{}}}),
+            };
+            assert!(matches!(
+                queue.callback("call", &request),
+                Some(CallbackAction::Queued)
+            ));
+            let prepare = queue.drain(&scope()).unwrap().remove(0);
+            let ManagedToolOperation::Prepare { invocation_id, .. } = prepare.operation else {
+                panic!("Prepare required");
+            };
+            let mut answer = |request_id, outcome| {
+                let version = MANAGED_TOOL_BRIDGE_VERSION;
+                let response = ManagedToolResponse {
+                    version,
+                    request_id,
+                    outcome,
+                };
+                queue.complete(&scope(), response).unwrap()
+            };
+            let digest = if bad_preparation {
+                "short"
+            } else {
+                &"a".repeat(64)
+            };
+            let prepared = ManagedToolOutcome::Prepared {
+                invocation_id,
+                preparation_sha256: digest.into(),
+            };
+            let mut reply = answer(prepare.request_id.clone(), prepared);
+            if !bad_preparation {
+                assert!(reply.is_none());
+                let result = json!({"model_output": "no is_error"});
+                reply = answer(prepare.request_id, ManagedToolOutcome::Recorded { result });
+            }
+            let Some((callback_id, CallbackResponse::Mcp { response })) = reply else {
+                panic!("MCP response required");
+            };
+            assert_eq!(callback_id, "call");
+            assert_eq!(response["id"], 9);
+            assert_eq!(response["error"]["message"], MALFORMED_ANSWER);
+            assert!(queue.pending.is_empty());
+        }
     }
 
     #[test]

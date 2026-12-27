@@ -2177,6 +2177,76 @@ fn bridged_tool_call_unbound_denied_revoked_and_namespaced_reply_with_failure() 
 }
 
 #[test]
+fn a_malformed_host_answer_fails_the_bridged_call_and_the_turn_goes_on() {
+    use bcode_harness_models::{
+        MANAGED_TOOL_BRIDGE_VERSION, ManagedToolOperation, ManagedToolOutcome, ManagedToolResponse,
+    };
+    for bad_preparation in [true, false] {
+        let (temp, launch) = fixture();
+        let ads = bridged_ads();
+        let mut session =
+            CodexSession::open_with_tools(&launch, binding(), false, None, None, None, &ads)
+                .unwrap();
+        let scope = queue_scope("bcode-session", 7, "bridge-malformed");
+        assert!(session.bind_tool_queue(scope.clone()));
+        session
+            .submit(&HarnessSubmission {
+                placement: HarnessPlacement::NextTurn,
+                ..submission("bridged-ocr")
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let prepare = loop {
+            assert!(Instant::now() < deadline);
+            let _ = session.observe(16).unwrap();
+            if let Some(request) = session.drain_tool_queue(&scope).unwrap().pop() {
+                break request;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let ManagedToolOperation::Prepare { invocation_id, .. } = prepare.operation else {
+            panic!("expected Prepare");
+        };
+        let mut answer = |outcome| {
+            let response = ManagedToolResponse {
+                version: MANAGED_TOOL_BRIDGE_VERSION,
+                request_id: prepare.request_id.clone(),
+                outcome,
+            };
+            assert!(session.complete_tool_queue(&scope, response).is_some());
+        };
+        let digest = if bad_preparation {
+            "short"
+        } else {
+            &"a".repeat(64)
+        };
+        answer(ManagedToolOutcome::Prepared {
+            invocation_id,
+            preparation_sha256: digest.into(),
+        });
+        if !bad_preparation {
+            answer(ManagedToolOutcome::Recorded {
+                result: serde_json::json!({"model_output": 1, "is_error": false}),
+            });
+        }
+        // The turn ends only once the native call was answered.
+        let _ = observations(&mut session, false);
+        let replies: Vec<_> = calls(&temp)
+            .into_iter()
+            .filter(|call| call["callback"] == 92)
+            .collect();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["success"], false);
+        let mut next = submission("queued");
+        next.placement = HarnessPlacement::NextTurn;
+        assert_eq!(
+            session.submit(&next).unwrap().state,
+            HarnessDeliveryState::NativeAccepted
+        );
+    }
+}
+
+#[test]
 fn resumed_session_handles_bridged_tool_call_without_dynamic_tools_on_resume() {
     use bcode_harness_models::{
         MANAGED_TOOL_BRIDGE_VERSION, ManagedToolOperation, ManagedToolOutcome, ManagedToolResponse,

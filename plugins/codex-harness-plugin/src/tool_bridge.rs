@@ -18,6 +18,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// ordinary managed tool.
 pub const RESERVED_ASSISTANCE_TOOL: &str = "bcode_parent_assistance";
 
+/// Told to the agent when the host's answer to its call cannot be used.
+const MALFORMED_ANSWER: &str = "Malformed host tool answer; do not replay";
+
 /// Disposition of an incoming Codex `item/tool/call` routed to the managed-tool queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolCallAction {
@@ -268,13 +271,12 @@ impl Queue {
     /// * A correlated `Prepared` outcome queues `Invoke` and returns `Ok(None)`.
     /// * A correlated `Recorded` outcome returns `Ok(Some((native_rpc_id, result_json)))`.
     /// * A `Failed` outcome returns a failed Codex tool result carrying its message.
-    /// * Any `Denied`, `Rejected`, `Uncertain`, or mismatched outcome returns a failed
+    /// * Any `Denied`, `Rejected`, `Uncertain`, mismatched or malformed outcome returns a failed
     ///   Codex tool result without queueing execution.
     ///
     /// # Errors
-    /// Returns `Err(())` when the scope, protocol version, request identity, or payload shape
-    /// does not match a live pending operation. A payload shape error still consumes the
-    /// operation, so no reply to its native call is produced.
+    /// Returns `Err(())` when the scope, protocol version or request identity does not match a
+    /// live pending operation, which then stays pending.
     #[allow(clippy::result_unit_err)]
     pub fn complete(
         &mut self,
@@ -301,7 +303,9 @@ impl Queue {
                         preparation_sha256,
                     },
                 };
-                request.validate().map_err(|_| ())?;
+                if request.validate().is_err() {
+                    return Ok(Some((pending.native_rpc_id, tool_error(MALFORMED_ANSWER))));
+                }
                 self.pending.insert(
                     response.request_id,
                     Pending {
@@ -315,12 +319,14 @@ impl Queue {
                 Ok(None)
             }
             (Operation::Invoke, ManagedToolOutcome::Recorded { result }) => {
-                let output = result["model_output"].as_str().ok_or(())?;
-                let is_error = result["is_error"].as_bool().ok_or(())?;
-                Ok(Some((
-                    pending.native_rpc_id,
-                    tool_result(output, !is_error),
-                )))
+                let answer = match (
+                    result["model_output"].as_str(),
+                    result["is_error"].as_bool(),
+                ) {
+                    (Some(output), Some(is_error)) => tool_result(output, !is_error),
+                    _ => tool_error(MALFORMED_ANSWER),
+                };
+                Ok(Some((pending.native_rpc_id, answer)))
             }
             // The tool refused the call itself; its explanation lets the agent correct it.
             (_, ManagedToolOutcome::Failed { message }) => {
