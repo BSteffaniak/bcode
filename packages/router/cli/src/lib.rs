@@ -1030,7 +1030,12 @@ async fn run_openai_codex_device_oauth() -> Result<OpenAiOauthTokenResponse> {
     println!("Open this URL:\nhttps://auth.openai.com/codex/device\n");
     println!("Enter this code: {}", device.user_code);
     let interval = device.interval.parse::<u64>().unwrap_or(5).max(1);
-    let token = poll_openai_codex_device_auth(&device, interval).await?;
+    let token = tokio::time::timeout(
+        OPENAI_CODEX_DEVICE_LOGIN_LIMIT,
+        poll_openai_codex_device_auth(&device, interval),
+    )
+    .await
+    .context("OpenAI device authorization timed out, as the code was not confirmed")??;
     exchange_openai_codex_code_async(
         "https://auth.openai.com/deviceauth/callback",
         &token.code_verifier,
@@ -1487,6 +1492,8 @@ const OPENAI_CODEX_AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authoriz
 const OPENAI_CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const OPENAI_CODEX_SCOPE: &str = "openid profile email offline_access";
 const OPENAI_CODEX_OAUTH_PORT: u16 = 1455;
+/// How long to wait until the user confirms the code of a device login. The code is valid as long.
+const OPENAI_CODEX_DEVICE_LOGIN_LIMIT: Duration = Duration::from_mins(15);
 
 #[derive(Deserialize)]
 struct OpenAiOauthTokenResponse {
