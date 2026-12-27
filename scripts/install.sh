@@ -9,7 +9,8 @@
 #   <root>/versions/<version>/   the files of a release
 #   <root>/bcode                 link to the program in use
 #   <root>/previous              link to the program before it
-#   <root>/channel               stable or alpha
+#   <root>/channel               stable or alpha, once one was chosen
+#   <root>/.lock/                there while a version is changed
 #   <bin>/bcode                  link to <root>/bcode
 #
 # Everything is a function, so that a download of this script that breaks off does nothing.
@@ -143,27 +144,81 @@ download() {
     esac || fail "could not unpack Bcode $1; nothing was changed"
     rm "$new/archive"
     chmod 755 "$new/files" "$new/files/bcode"
+    : >"$new/files/$mark"
     if ! runs "$new/files" "$1"; then
         cat "$new/output" >&2
         fail "Bcode $1 does not run on this system; nothing was changed"
     fi
-    rm -rf "${root:?}/versions/$1"
+    if [ -e "$root/versions/$1" ]; then
+        [ -e "$root/versions/$1/$mark" ] ||
+            fail "$root/versions/$1 is not from this script; move it away. Nothing was changed"
+        rm -rf "${root:?}/versions/$1"
+    fi
     mv "$new/files" "$root/versions/$1"
 }
 
-# Use a version that is in place, and keep only it and the one before.
+# Use a version that is in place. Of those that this script installed, keep it and the one before.
 use_version() {
     if [ -n "$installed" ] && [ "$installed" != "$1" ]; then
         point "$root/previous" "versions/$installed/bcode"
     fi
     point "$root/bcode" "versions/$1/bcode"
-    before=$(linked previous)
+    kept=$(linked previous)
     for directory in "$root/versions"/*; do
         case ${directory##*/} in
-        "$1" | "$before") ;;
-        *) rm -rf "$directory" ;;
+        "$1" | "$kept") ;;
+        *) [ ! -e "$directory/$mark" ] || rm -rf "$directory" ;;
         esac
     done
+}
+
+recorded_channel() {
+    case $(cat "$root/channel" 2>/dev/null || true) in
+    stable) echo stable ;;
+    alpha) echo alpha ;;
+    esac
+}
+
+# Other programs keep their versions in a directory of this name too.
+check_root() {
+    [ -z "$(linked bcode)$(recorded_channel)" ] || return 0
+    for directory in "$root/versions"/*; do
+        # An installation that was interrupted before its link leaves a version with the mark.
+        if [ -e "$directory" ] && [ ! -e "$directory/$mark" ]; then
+            fail "$root has versions of another program; set BCODE_INSTALL_ROOT to another directory"
+        fi
+    done
+}
+
+# Only one may change the versions at a time: `mkdir` succeeds for one of them.
+take_lock() {
+    lock=$root/.lock
+    if ! mkdir "$lock" 2>/dev/null; then
+        holder=$(cat "$lock/holder" 2>/dev/null || true)
+        abandoned "$holder" && mkdir "$lock/after-${holder%% *}" 2>/dev/null &&
+            # Unless somebody else took it over, and it is a new one by now.
+            [ "$(cat "$lock/holder" 2>/dev/null || true)" = "$holder" ] ||
+            fail "another installation or update is changing $root; try again when it is done. If there is none, remove $lock"
+    fi
+    locked=yes
+    printf '%s\n' "$$ $(uname -n)" >"$lock/holder"
+}
+
+# Whether the process that took the lock is gone. One on another machine cannot be seen.
+abandoned() {
+    if [ -z "$1" ]; then
+        # It ended right after `mkdir`, or it is about to write its name.
+        [ -n "$(find "$lock" -prune -mmin +10 2>/dev/null)" ]
+        return
+    fi
+    [ "${1#* }" = "$(uname -n)" ] || return 1
+    ! kill -0 "${1%% *}" 2>/dev/null && ! ps -p "${1%% *}" >/dev/null 2>&1
+}
+
+clean_up() {
+    # In one step, so that nobody finds a lock that is half gone.
+    [ -z "$locked" ] || mv "$lock" "$new/lock"
+    rm -rf "$new"
 }
 
 check_command() {
@@ -205,7 +260,7 @@ go_back() {
 }
 
 main() {
-    channel='' version='' action=install link=yes
+    channel='' version='' action=install link=yes locked='' mark=.bcode-release
     while [ $# -gt 0 ]; do
         case $1 in
         --channel | --version)
@@ -256,12 +311,15 @@ main() {
         fail "this needs sha256sum or shasum"
 
     umask 022
+    check_root
     # Beside the versions, so that moving files into place is one step.
     mkdir -p "$root/versions"
-    find "$root" -maxdepth 1 -name '.new.*' -mmin +1440 -exec rm -rf {} +
+    # What was left long ago. Others that run now remove theirs meanwhile, which is no failure.
+    find "$root" -maxdepth 1 -name '.new.*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
     new=$(mktemp -d "$root/.new.XXXXXX")
-    trap 'rm -rf "$new"' EXIT
+    trap clean_up EXIT
     trap 'exit 1' HUP INT TERM
+    [ "$action" = check ] || take_lock
     installed=$(linked bcode)
 
     if [ "$action" = rollback ]; then
@@ -269,18 +327,19 @@ main() {
         return
     fi
 
-    given=$channel
+    given=$channel fallback=no
+    [ -n "$channel" ] || channel=$(recorded_channel)
     if [ -z "$channel" ]; then
-        channel=$(cat "$root/channel" 2>/dev/null || true)
-        case ${channel:-$version} in alpha | *-*) channel=alpha ;; *) channel=stable ;; esac
+        channel=stable
+        case $installed in '' | *-*) fallback=yes ;; esac
     fi
     wanted=$version
     if [ -z "$wanted" ]; then
         wanted=$(newest_release)
-        if [ -z "$wanted" ] && [ -z "$given" ]; then
+        if [ -z "$wanted" ] && [ "$fallback" = yes ]; then
             channel=alpha
             wanted=$(newest_release)
-            [ -z "$wanted" ] || say "There is no stable release yet, so this follows the alpha channel"
+            [ -z "$wanted" ] || say "There is no stable release yet, so this takes the newest alpha"
         fi
         [ -n "$wanted" ] || fail "there is no release in the $channel channel; nothing was changed"
         if [ -n "$installed" ] && [ "$installed" != "$wanted" ] &&
@@ -310,8 +369,11 @@ main() {
         say "Installed Bcode $wanted"
         [ -z "$installed" ] || say "$still_running"
     fi
-    printf '%s\n' "$channel" >"$new/channel"
-    mv -f "$new/channel" "$root/channel"
+    # Only a choice is recorded, so that the others move to the first stable release.
+    if [ -n "$given" ]; then
+        printf '%s\n' "$given" >"$new/channel"
+        mv -f "$new/channel" "$root/channel"
+    fi
     [ "$link" = no ] || link_command
 }
 

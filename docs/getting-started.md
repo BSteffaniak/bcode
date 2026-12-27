@@ -21,7 +21,7 @@ bcode update --channel alpha  # follow the pre-releases as well, or `stable` to 
 
 Running the install command again updates too, also for a version without `bcode update`. To pass options to the script, such as `--version v0.1.0`, end the command with `| sh -s -- --version v0.1.0`.
 
-* The **stable** channel has the releases without a suffix such as `-alpha.1`; the **alpha** channel has all of them. A first installation follows stable, or alpha as long as there is no stable release. An update never installs an older version.
+* The **stable** channel has the releases without a suffix such as `-alpha.1`; the **alpha** channel has all of them. Without a choice, Bcode follows stable, and takes the newest alpha only until there is a stable release. An update never installs an older version.
 * All files of a version are in `~/.local/lib/bcode-releases/versions/<version>`, and one link selects the version, so an update that fails or is interrupted leaves the old version in use. The version before is kept, older ones are removed.
 * Open windows and running daemons keep their version and their sessions. Bcode uses the new version when you start it again; each version has [its own daemon](daemon-lifecycle-architecture.md#identity-model).
 * `BCODE_INSTALL_ROOT` and `BCODE_INSTALL_BIN` select other directories for the files and for the command. A `bcode` that is already there and not from the script is never replaced.

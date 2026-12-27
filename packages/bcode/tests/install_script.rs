@@ -257,7 +257,8 @@ fn installs_updates_and_goes_back() {
     assert_eq!(world.installed().as_deref(), Some("v0.10.2"));
     assert_eq!(world.kept(), ["v0.10.1", "v0.10.2"]);
 
-    world.succeeds(&["--rollback"]);
+    let output = world.succeeds(&["--rollback"]);
+    assert!(output.contains("from Bcode v0.10.2 to v0.10.1"), "{output}");
     assert_eq!(world.installed().as_deref(), Some("v0.10.1"));
     world.succeeds(&["--rollback"]);
     assert_eq!(world.installed().as_deref(), Some("v0.10.2"));
@@ -268,15 +269,19 @@ fn installs_updates_and_goes_back() {
 fn channels_follow_semantic_versions() {
     let mut world = World::new(&["v1.0.0-alpha.2", "v1.0.0-alpha.10", "v1.0.0-alpha"]);
     assert!(world.fails(&["--channel", "stable"]).contains("no release"));
-    // Without a stable release, the first installation follows alpha, and later ones do too.
-    assert!(world.succeeds(&[]).contains("follows the alpha channel"));
+    // Until there is a stable release, an installation without a choice takes alphas.
+    assert!(world.succeeds(&[]).contains("takes the newest alpha"));
     assert_eq!(world.installed().as_deref(), Some("v1.0.0-alpha.10"));
+    world.publish(&["v1.0.0-alpha.11"]);
+    world.succeeds(&[]);
+    assert_eq!(world.installed().as_deref(), Some("v1.0.0-alpha.11"));
 
-    world.publish(&["v1.0.0", "v1.0.0-beta.1", "v0.9.9"]);
+    // From then on it stays with the stable ones.
+    world.publish(&["v1.0.0", "v1.0.0-beta.1", "v0.9.9", "v1.1.0-alpha.1"]);
     world.succeeds(&[]);
     assert_eq!(world.installed().as_deref(), Some("v1.0.0"));
-    world.publish(&["v1.1.0-alpha.1"]);
-    world.succeeds(&[]);
+    assert!(world.succeeds(&[]).contains("v1.0.0 is installed"));
+    world.succeeds(&["--channel", "alpha"]);
     assert_eq!(world.installed().as_deref(), Some("v1.1.0-alpha.1"));
 
     // Changing to stable never installs an older version, and stays chosen.
@@ -286,6 +291,97 @@ fn channels_follow_semantic_versions() {
     world.publish(&["v1.1.0", "v1.2.0-alpha.1"]);
     world.succeeds(&[]);
     assert_eq!(world.installed().as_deref(), Some("v1.1.0"));
+}
+
+#[test]
+fn a_withdrawn_stable_release_does_not_lead_to_an_alpha() {
+    let mut world = World::new(&["v1.0.0", "v1.1.0-alpha.1"]);
+    world.succeeds(&[]);
+    world.tags.retain(|tag| tag != "v1.0.0");
+    world.publish(&[]);
+    // Without a choice, and with one.
+    assert!(world.fails(&[]).contains("no release in the stable"));
+    world.publish(&["v1.0.0"]);
+    world.succeeds(&["--channel", "stable"]);
+    world.tags.retain(|tag| tag != "v1.0.0");
+    world.publish(&[]);
+    assert!(world.fails(&[]).contains("no release in the stable"));
+    assert_eq!(world.installed().as_deref(), Some("v1.0.0"));
+    let channel = std::fs::read_to_string(world.installation().join("channel")).unwrap();
+    assert_eq!(channel, "stable\n");
+}
+
+#[test]
+fn only_one_changes_the_versions_at_a_time() {
+    let mut world = World::new(&["v1.0.0"]);
+    world.succeeds(&[]);
+    world.publish(&["v1.0.1"]);
+    world.succeeds(&[]);
+    let lock = world.installation().join(".lock");
+    let hold = |holder: &str| {
+        std::fs::create_dir(&lock).unwrap();
+        std::fs::write(lock.join("holder"), holder).unwrap();
+    };
+
+    // The test's `uname` gives no name of the machine.
+    hold(&format!("{} \n", std::process::id()));
+    world.publish(&["v1.0.2"]);
+    assert!(world.fails(&[]).contains("another installation or update"));
+    assert!(
+        world
+            .fails(&["--rollback"])
+            .contains("another installation")
+    );
+    assert!(world.succeeds(&["--check"]).contains("v1.0.2 is available"));
+    assert_eq!(world.installed().as_deref(), Some("v1.0.1"));
+    std::fs::remove_dir_all(&lock).unwrap();
+    hold("1 elsewhere\n");
+    assert!(world.fails(&[]).contains("another installation or update"));
+    std::fs::remove_dir_all(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    assert!(world.fails(&[]).contains("another installation or update"));
+    std::fs::remove_dir_all(&lock).unwrap();
+
+    // One that ended without releasing the lock does not block the next.
+    let mut ended = Command::new("true").spawn().unwrap();
+    ended.wait().unwrap();
+    hold(&format!("{} \n", ended.id()));
+    world.succeeds(&[]);
+    assert_eq!(world.installed().as_deref(), Some("v1.0.2"));
+
+    // At the same time, all end with a program that runs, and nothing is left behind.
+    world.publish(&["v1.0.3"]);
+    std::thread::scope(|scope| {
+        for arguments in [&[][..], &["--version", "v1.0.0"], &["--rollback"], &[]] {
+            scope.spawn(|| world.install(arguments));
+        }
+    });
+    assert!(
+        world
+            .installed()
+            .is_some_and(|version| version.starts_with('v'))
+    );
+    assert!(world.kept().len() <= 2);
+}
+
+#[test]
+fn versions_of_other_programs_are_kept() {
+    let mut world = World::new(&["v1.0.0"]);
+    let versions = world.installation().join("versions");
+    std::fs::create_dir_all(versions.join("3.12.1")).unwrap();
+    assert!(world.fails(&[]).contains("versions of another program"));
+    assert_eq!(world.kept(), ["3.12.1"]);
+
+    // Also when they come into an installation of this script later.
+    std::fs::remove_dir(versions.join("3.12.1")).unwrap();
+    world.succeeds(&[]);
+    std::fs::create_dir(versions.join("3.12.1")).unwrap();
+    std::fs::create_dir(versions.join("v1.0.2")).unwrap();
+    world.publish(&["v1.0.1"]);
+    world.succeeds(&[]);
+    world.publish(&["v1.0.2"]);
+    assert!(world.fails(&[]).contains("v1.0.2 is not from this script"));
+    assert_eq!(world.kept(), ["3.12.1", "v1.0.0", "v1.0.1", "v1.0.2"]);
 }
 
 #[test]
