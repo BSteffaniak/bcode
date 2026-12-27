@@ -236,7 +236,8 @@ pub struct Annotation {
 
 /// Group persisted annotations into threads and agent threads, attaching suggestions to the
 /// exchange from the same session, else to an annotation with the same anchor, else to their
-/// own agent item. The result is ordered by creation time, then key.
+/// own agent item. The result is ordered by creation time, then key, with every exchange asked
+/// from one of the threads directly after that thread.
 #[must_use]
 pub fn collect(annotations: &Annotations) -> Vec<Annotation> {
     let mut out: Vec<Annotation> = Vec::new();

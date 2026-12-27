@@ -105,7 +105,7 @@ pub struct Follower {
     head: usize,
     /// Lines at the end kept by every alignment.
     tail: usize,
-    /// A version has more than [`MAX_LINES`] lines: only equal versions are followed.
+    /// A version has more than [`MAX_LINES`] lines: only its settled ends are followed.
     too_large: bool,
 }
 

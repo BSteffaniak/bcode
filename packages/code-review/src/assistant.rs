@@ -1587,7 +1587,6 @@ impl<'a> ReviewTools<'a> {
     /// # Errors
     ///
     /// * [`AssistantError::Store`] when stored state cannot be read.
-    /// * [`AssistantError::Data`] when the repository cannot be read.
     pub fn threads(
         &self,
         review: &OpenReview,
@@ -1715,7 +1714,6 @@ impl<'a> ReviewTools<'a> {
     /// * [`AssistantError::NotFound`] for an unknown thread, or a pull request thread while the
     ///   review app has not read the review's pull request threads.
     /// * [`AssistantError::Store`] when stored state cannot be read.
-    /// * [`AssistantError::Data`] when the repository cannot be read.
     pub fn thread(
         &self,
         review: &OpenReview,
@@ -2388,9 +2386,6 @@ impl<'a> ReviewTools<'a> {
 
     /// Suggest a change at `location`: a comment the reviewer can accept as a draft, with an
     /// optional replacement for the lines as a `suggestion` block.
-    ///
-    /// Pass a different `now_ms` each time: a suggestion replaces the review's earlier one with
-    /// the same `now_ms`.
     ///
     /// # Errors
     ///

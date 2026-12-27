@@ -127,8 +127,7 @@ struct Task {
 struct Side {
     followed: Option<Followed>,
     range: (u32, u32),
-    /// The original lines: all of a selection's side up to [`MAX_SELECTION_LINES`], else the
-    /// first [`REVIEW_FOLLOW_MAX_LINES`].
+    /// The original lines, up to [`MAX_SELECTION_LINES`].
     lines: Vec<String>,
 }
 

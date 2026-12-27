@@ -227,7 +227,7 @@ pub struct ViewedReport {
     pub changed: Vec<String>,
     /// Files selected that already had the requested state.
     pub unchanged: Vec<String>,
-    /// Named paths that are not files of the review.
+    /// Named paths that are not files of the selected layers.
     pub not_found: Vec<String>,
     /// Files changed, in all.
     pub changed_count: usize,
@@ -358,7 +358,7 @@ impl ReviewTools<'_> {
     /// # Errors
     ///
     /// * [`AssistantError::NotFound`] when no saved review has that id.
-    /// * [`AssistantError::Invalid`] for an empty title or a change that changes nothing.
+    /// * [`AssistantError::Invalid`] for an empty title or a change that sets nothing.
     /// * [`AssistantError::Store`] when it cannot be saved.
     pub fn update_review(
         &self,
@@ -549,7 +549,7 @@ impl ReviewTools<'_> {
         })
     }
 
-    /// The files `selection` selects, and the named paths that are not files of the review.
+    /// The files `selection` selects, and the named paths that are not files of its layers.
     fn select_files(
         &self,
         review: &OpenReview,

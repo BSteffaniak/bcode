@@ -202,7 +202,7 @@ struct Heading {
     text: String,
 }
 
-/// First pass: every `<a>` with its text and whether it is code, and every heading.
+/// First pass: every `<a>` with its text that is code, and every heading.
 #[derive(Default)]
 struct Scan {
     anchors: Vec<Anchor>,
@@ -340,7 +340,7 @@ impl ElementRewriter for Rewriter<'_> {
     }
 }
 
-/// The attributes of the `<a>` `element` kept on what it becomes (everything but `href`).
+/// The attributes of an `<a>` kept on what it becomes (everything but `href` and `data-quote`).
 fn kept_attributes(anchor_attributes: &[(String, String)]) -> Vec<(String, String)> {
     anchor_attributes
         .iter()
