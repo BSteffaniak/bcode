@@ -152,6 +152,10 @@ pub struct TimelineDialogState {
     loading: bool,
     selected: usize,
     scroll: usize,
+    /// Prompts older than the entries exist, and are not loaded.
+    older_prompts: bool,
+    /// Go on to the oldest prompt while older ones arrive.
+    seek_first: bool,
 }
 
 impl TimelineDialogState {
@@ -165,6 +169,50 @@ impl TimelineDialogState {
             loading: false,
             selected,
             scroll: 0,
+            older_prompts: false,
+            seek_first: false,
+        }
+    }
+
+    /// Create a timeline dialog from the loaded prompts of a session.
+    #[must_use]
+    pub const fn prompts(entries: Vec<TimelineEntry>, older_prompts: bool) -> Self {
+        let mut state = Self::new(entries);
+        state.older_prompts = older_prompts;
+        state
+    }
+
+    /// Whether the dialog lists prompts, and older ones are still to be loaded.
+    #[must_use]
+    pub const fn has_older_prompts(&self) -> bool {
+        self.older_prompts
+    }
+
+    /// Whether the selection is so close to the oldest entry that older prompts are needed.
+    #[must_use]
+    pub const fn wants_older_prompts(&self) -> bool {
+        self.older_prompts && self.selected < super::input_history::PREFETCH_ENTRIES
+    }
+
+    /// The sequence of the oldest entry.
+    #[must_use]
+    pub fn first_sequence(&self) -> Option<u64> {
+        self.entries.first().map(TimelineEntry::sequence)
+    }
+
+    /// Put older prompts before the entries, and keep the selection.
+    pub fn add_older_prompts(&mut self, older: Vec<TimelineEntry>, older_prompts: bool) {
+        self.older_prompts = older_prompts;
+        let empty = self.entries.is_empty();
+        let added = older.len();
+        self.entries.splice(..0, older);
+        if self.seek_first {
+            self.select_first();
+        } else if empty {
+            self.select_last();
+        } else {
+            self.selected += added;
+            self.scroll += added;
         }
     }
 
@@ -268,7 +316,11 @@ impl TimelineDialogState {
         stroke: KeyStroke,
         keymap: &super::keymap::BmuxKeyMap,
     ) -> TimelineDialogOutcome {
-        match keymap.action("timeline", stroke) {
+        let action = keymap.action("timeline", stroke);
+        if action.is_some() {
+            self.seek_first = action == Some("tui.control.home");
+        }
+        match action {
             Some("tui.timeline.milestones") => TimelineDialogOutcome::Milestones,
             Some("tui.timeline.prompts") => TimelineDialogOutcome::Prompts,
             Some("tui.timeline.nextMilestonePage") => TimelineDialogOutcome::NextMilestonePage,
@@ -296,7 +348,11 @@ impl TimelineDialogState {
                 self.select_last();
                 TimelineDialogOutcome::Handled
             }
-            Some("tui.control.submit") if self.loading => TimelineDialogOutcome::Handled,
+            Some("tui.control.submit")
+                if self.loading || (self.entries.is_empty() && self.older_prompts) =>
+            {
+                TimelineDialogOutcome::Handled
+            }
             Some("tui.control.submit") => TimelineDialogOutcome::Activate,
             Some("tui.control.cancel") => TimelineDialogOutcome::Cancel,
             _ => TimelineDialogOutcome::Ignored,

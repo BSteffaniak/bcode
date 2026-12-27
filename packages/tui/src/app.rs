@@ -19,8 +19,9 @@ use bcode_config::{
 use bcode_plugin_sdk::path::display;
 use bcode_session_models::{
     ProviderStreamEvent, SessionActivity, SessionActivityPage, SessionEvent, SessionEventKind,
-    SessionId, SessionInputHistoryEntry, SessionLiveEvent, SessionLiveEventKind, SessionTraceEvent,
-    SessionTracePayload, SessionTracePhase, ToolInvocationResult,
+    SessionId, SessionInputHistoryEntry, SessionInputHistoryPage, SessionLiveEvent,
+    SessionLiveEventKind, SessionTraceEvent, SessionTracePayload, SessionTracePhase,
+    ToolInvocationResult,
 };
 use bmux_text_edit::{SelectionMode, TextEditBuffer, TextMotion};
 use bmux_tui::event::MouseEvent;
@@ -526,25 +527,31 @@ impl BmuxApp {
         history: &[SessionEvent],
         input_history: &[SessionInputHistoryEntry],
     ) -> Self {
-        Self::initial_session_state(session_id, input_history).with_initial_history(history)
+        Self::new_with_recent_prompts(session_id, history, input_history, None)
     }
 
-    fn initial_session_state(
+    /// Create TUI state with replayed session data and the newest prompts.
+    ///
+    /// `older_before` is the sequence that prompts still to be loaded come before.
+    #[must_use]
+    pub fn new_with_recent_prompts(
         session_id: Option<SessionId>,
+        history: &[SessionEvent],
         input_history: &[SessionInputHistoryEntry],
+        older_before: Option<u64>,
     ) -> Self {
+        let mut app = Self::initial_session_state(session_id);
+        app.input_history = InputHistory::new(input_history, older_before);
+        app.with_initial_history(history)
+    }
+
+    fn initial_session_state(session_id: Option<SessionId>) -> Self {
         let (now, initial_theme) = Self::initial_presentation();
-        Self::initial_session_state_with_presentation(
-            session_id,
-            input_history,
-            now,
-            &initial_theme,
-        )
+        Self::initial_session_state_with_presentation(session_id, now, &initial_theme)
     }
 
     fn initial_session_state_with_presentation(
         session_id: Option<SessionId>,
-        input_history: &[SessionInputHistoryEntry],
         now: Instant,
         initial_theme: &ResolvedTheme,
     ) -> Self {
@@ -599,7 +606,7 @@ impl BmuxApp {
             managed_queue: Vec::new(),
             native_agent_announced: None,
             native_resends: std::collections::BTreeMap::new(),
-            input_history: InputHistory::from_entries(input_history),
+            input_history: InputHistory::new(&[], None),
             queue_recovery: QueueRecoveryPresentation::default(),
             notices: super::ephemeral_notices::EphemeralNotices::default(),
             pending_defaults: super::inspector::PendingDefaults::default(),
@@ -836,9 +843,16 @@ impl BmuxApp {
     /// while pagination or reconnect replaces its transcript window.
     #[must_use]
     pub fn timeline_entries(&self) -> Vec<TimelineEntry> {
+        self.timeline_entries_before(u64::MAX)
+    }
+
+    /// Return the timeline entries that come before `sequence`.
+    #[must_use]
+    pub fn timeline_entries_before(&self, sequence: u64) -> Vec<TimelineEntry> {
         self.input_history
             .entries()
             .iter()
+            .take_while(|entry| entry.sequence < sequence)
             .map(|entry| TimelineEntry::new(entry.sequence, entry.timestamp_ms, entry.text.clone()))
             .collect()
     }
@@ -4006,38 +4020,40 @@ impl BmuxApp {
 
     /// Show the previous input-history entry, if available.
     pub fn previous_input_history(&mut self) -> bool {
-        match self
+        let outcome = self
             .input_history
-            .previous(self.composer_input.buffer().text())
-        {
-            InputHistoryOutcome::Entry { index, total, text } => {
-                self.replace_composer_from_history(&text);
-                self.status = format!("input history {index}/{total}");
-            }
-            InputHistoryOutcome::DraftRestored(text) => {
-                self.replace_composer_from_history(&text);
-                "draft restored".clone_into(&mut self.status);
-            }
-            InputHistoryOutcome::Empty => {
-                "no input history in this session".clone_into(&mut self.status);
-            }
-            InputHistoryOutcome::NotBrowsing => {
-                "not browsing input history".clone_into(&mut self.status);
-            }
-        }
+            .previous(self.composer_input.buffer().text());
+        self.apply_input_history_outcome(outcome);
         true
     }
 
     /// Show the next input-history entry, or restore the draft.
     pub fn next_input_history(&mut self) -> bool {
-        match self.input_history.next() {
-            InputHistoryOutcome::Entry { index, total, text } => {
+        let outcome = self.input_history.next();
+        self.apply_input_history_outcome(outcome);
+        true
+    }
+
+    fn apply_input_history_outcome(&mut self, outcome: InputHistoryOutcome) {
+        match outcome {
+            InputHistoryOutcome::Entry {
+                index,
+                total,
+                back,
+                text,
+            } => {
                 self.replace_composer_from_history(&text);
-                self.status = format!("input history {index}/{total}");
+                self.status = total.map_or_else(
+                    || format!("input history {back} back"),
+                    |total| format!("input history {index}/{total}"),
+                );
             }
             InputHistoryOutcome::DraftRestored(text) => {
                 self.replace_composer_from_history(&text);
                 "draft restored".clone_into(&mut self.status);
+            }
+            InputHistoryOutcome::Loading => {
+                "loading older input history…".clone_into(&mut self.status);
             }
             InputHistoryOutcome::Empty => {
                 "no input history in this session".clone_into(&mut self.status);
@@ -4046,7 +4062,44 @@ impl BmuxApp {
                 "not browsing input history".clone_into(&mut self.status);
             }
         }
-        true
+    }
+
+    /// Whether prompts older than the loaded ones exist.
+    #[must_use]
+    pub const fn has_older_input_history(&self) -> bool {
+        self.input_history.has_older()
+    }
+
+    /// The sequence to request older prompts before, if they are needed now.
+    ///
+    /// `wanted` tells that something else than composer history needs them.
+    pub fn request_older_input_history(&mut self, wanted: bool) -> Option<u64> {
+        self.input_history.request_page(wanted)
+    }
+
+    /// Whether the prompts before `before` were requested, and have not arrived.
+    #[must_use]
+    pub fn awaits_older_input_history(&self, before: u64) -> bool {
+        self.input_history.awaits_page(before)
+    }
+
+    /// Add the requested older prompts, and take the steps back that waited for them.
+    pub fn add_older_input_history(&mut self, page: SessionInputHistoryPage) {
+        for _ in 0..self.input_history.add_page(page) {
+            self.previous_input_history();
+        }
+    }
+
+    /// Give up on the requested older prompts. Returns whether the user waited for them.
+    pub const fn fail_older_input_history(&mut self) -> bool {
+        let waited = self.input_history.is_waiting();
+        self.input_history.page_failed();
+        waited
+    }
+
+    /// Allow another request for older prompts after a failed one.
+    pub fn retry_older_input_history(&mut self) {
+        self.input_history.retry_page();
     }
 
     /// Return whether input-history navigation is active.

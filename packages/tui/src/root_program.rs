@@ -6076,6 +6076,7 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
         if let Some(publisher) = &mut self.resurrection {
             publisher.observe(self.chat.attachment);
         }
+        self.loop_state.load_older_input_history(&mut self.chat);
         let housekeeping = self
             .loop_state
             .prepare_runtime_work(&self.chat, self.committed_area);
@@ -6376,6 +6377,10 @@ mod tests {
     }
 
     fn assert_runtime_message_is_send<T: Send + 'static>() {}
+
+    mod input_history_paging_tests {
+        include!("input_history_paging_tests.rs");
+    }
 
     #[tokio::test]
     async fn milestone_root_close_reopen_rejects_stale_success_and_failure() {

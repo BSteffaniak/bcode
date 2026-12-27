@@ -2176,11 +2176,15 @@ impl ChatLoopState {
             }
             super::timeline_dialog::TimelineDialogOutcome::Prompts => {
                 self.milestone_requests.cancel();
-                *dialog =
-                    super::timeline_dialog::TimelineDialogState::new(chat.app.timeline_entries());
+                chat.app.retry_older_input_history();
+                *dialog = super::timeline_dialog::TimelineDialogState::prompts(
+                    chat.app.timeline_entries(),
+                    chat.app.has_older_input_history(),
+                );
                 TimelineDialogRootOutcome::Handled
             }
             super::timeline_dialog::TimelineDialogOutcome::Handled => {
+                chat.app.retry_older_input_history();
                 chat.app.set_status("timeline".to_owned());
                 TimelineDialogRootOutcome::Handled
             }
@@ -2364,6 +2368,27 @@ impl ChatLoopState {
             }
             drop(connection);
         }));
+    }
+
+    #[cfg(test)]
+    pub const fn timeline_dialog_for_test(
+        &self,
+    ) -> Option<&super::timeline_dialog::TimelineDialogState> {
+        self.timeline_dialog.as_ref()
+    }
+
+    /// Load older prompts when the composer's history or the timeline gets close to them.
+    pub fn load_older_input_history(&self, chat: &mut ActiveChat) {
+        let wanted = self
+            .timeline_dialog
+            .as_ref()
+            .is_some_and(super::timeline_dialog::TimelineDialogState::wants_older_prompts);
+        // While another session opens, the app still shows this one.
+        if let Some(session_id) = chat.app.session_id()
+            && let Some(before) = chat.app.request_older_input_history(wanted)
+        {
+            chat.replace_effect(TuiEffect::LoadInputHistory { session_id, before });
+        }
     }
 
     pub fn prepare_runtime_work(
@@ -4420,6 +4445,42 @@ pub fn apply_effect_result_with_frontend(
                 }
             }
         }
+        TuiEffectResult::InputHistoryLoaded {
+            session_id,
+            before,
+            result,
+        } => {
+            if chat.app.session_id() == Some(session_id)
+                && chat.app.awaits_older_input_history(before)
+            {
+                let dialog = loop_state
+                    .timeline_dialog
+                    .as_mut()
+                    .filter(|dialog| dialog.has_older_prompts());
+                match result {
+                    Ok(page) => {
+                        chat.app.add_older_input_history(page);
+                        if let Some(dialog) = dialog {
+                            let first = dialog.first_sequence().unwrap_or(u64::MAX);
+                            dialog.add_older_prompts(
+                                chat.app.timeline_entries_before(first),
+                                chat.app.has_older_input_history(),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        // A page that was only loaded ahead is asked for again when it is needed.
+                        if chat.app.fail_older_input_history() || dialog.is_some() {
+                            report_nonfatal_client_error(
+                                chat,
+                                "Older input history unavailable",
+                                &error,
+                            );
+                        }
+                    }
+                }
+            }
+        }
         TuiEffectResult::ThinkingDialogLoaded { focus, result } => match result {
             Ok(mut status) => {
                 if let Some(pending_effort) = chat.app.pending_reasoning_effort() {
@@ -5429,13 +5490,15 @@ fn apply_root_slash_command_outcome(
         }
         SlashCommandOutcome::OpenTimeline => {
             loop_state.milestone_requests.cancel();
-            let entries = if chat.viewing_session_id().is_some() {
-                chat.app.timeline_entries()
+            chat.app.retry_older_input_history();
+            loop_state.timeline_dialog = Some(if chat.viewing_session_id().is_some() {
+                super::timeline_dialog::TimelineDialogState::prompts(
+                    chat.app.timeline_entries(),
+                    chat.app.has_older_input_history(),
+                )
             } else {
-                Vec::new()
-            };
-            loop_state.timeline_dialog =
-                Some(super::timeline_dialog::TimelineDialogState::new(entries));
+                super::timeline_dialog::TimelineDialogState::new(Vec::new())
+            });
             chat.app
                 .set_status("timeline: select a user message".to_owned());
         }

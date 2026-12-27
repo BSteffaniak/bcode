@@ -1516,6 +1516,13 @@ pub enum TuiEffect {
     LoadMilestones {
         request: super::timeline_dialog::MilestonePageRequest,
     },
+    /// Load one bounded page of the user's prompts that are older than the loaded ones.
+    LoadInputHistory {
+        /// Session the prompts belong to.
+        session_id: SessionId,
+        /// Exclusive sequence that the page comes before.
+        before: u64,
+    },
     /// Invoke a plugin-owned command without terminal navigation effects.
     InvokePluginCommand {
         /// Plugin owner.
@@ -2018,6 +2025,15 @@ pub enum TuiEffectResult {
         /// Bounded canonical page.
         result: Result<bcode_session_models::SessionMilestonePage, ClientError>,
     },
+    /// Older prompts of the user loaded.
+    InputHistoryLoaded {
+        /// Session the prompts belong to.
+        session_id: SessionId,
+        /// Exclusive sequence that the page comes before.
+        before: u64,
+        /// Bounded page.
+        result: Result<bcode_session_models::SessionInputHistoryPage, ClientError>,
+    },
     /// Plugin command invocation completed.
     PluginCommandInvoked {
         /// Plugin owner.
@@ -2263,6 +2279,7 @@ impl TuiEffectResult {
             | Self::SlashCommandExecuted { .. }
             | Self::ThinkingDialogLoaded { .. }
             | Self::MilestonesLoaded { .. }
+            | Self::InputHistoryLoaded { .. }
             | Self::PluginCommandInvoked { .. } => DaemonObservation::None,
             Self::PluginSurfaceOpened { result, .. } => DaemonObservation::from_tui_result(result),
             Self::ExternalConnectionsAnnounced { result } => {
@@ -2414,6 +2431,7 @@ enum EffectKey {
     SkillDescription,
     ThinkingDialog,
     TimelineJump,
+    InputHistory,
     PluginCommand(String, String),
     SubmitMessage(bcode_session_models::SubmissionId),
     SkillAction(SkillId),
@@ -2812,6 +2830,11 @@ impl TuiEffect {
                 request,
                 result: Err(client_error),
             },
+            Self::LoadInputHistory { session_id, before } => TuiEffectResult::InputHistoryLoaded {
+                session_id,
+                before,
+                result: Err(client_error),
+            },
             Self::InvokePluginCommand { plugin_id, .. } => TuiEffectResult::PluginCommandInvoked {
                 plugin_id,
                 result: Err(client_error.into()),
@@ -2923,6 +2946,7 @@ impl TuiEffect {
             | Self::DescribeSkill { .. }
             | Self::LoadThinkingDialog { .. }
             | Self::LoadMilestones { .. }
+            | Self::LoadInputHistory { .. }
             | Self::LoadTranscriptV2History { .. } => EffectDaemonIntent::Background,
         }
     }
@@ -3300,6 +3324,7 @@ impl TuiEffect {
             Self::DescribeSkill { .. } => EffectKey::SkillDescription,
             Self::LoadThinkingDialog { .. } => EffectKey::ThinkingDialog,
             Self::LoadMilestones { .. } => EffectKey::TimelineJump,
+            Self::LoadInputHistory { .. } => EffectKey::InputHistory,
             Self::InvokePluginCommand {
                 plugin_id,
                 command_id,
@@ -3371,6 +3396,7 @@ impl TuiEffect {
                 | Self::CancelSearchIndexing { .. }
                 | Self::WaitSearchIndexing { .. }
                 | Self::LoadMilestones { .. }
+                | Self::LoadInputHistory { .. }
                 | Self::OpenXray { .. }
                 | Self::LoadAgentCatalog
                 // The session's permission bypass is daemon-held; for a managed session the
@@ -4154,6 +4180,13 @@ impl TuiEffect {
             Self::DescribeSkill { skill_id } => TuiEffectResult::SkillDescribed {
                 skill_id: skill_id.clone(),
                 result: client.describe_skill(skill_id).await,
+            },
+            Self::LoadInputHistory { session_id, before } => TuiEffectResult::InputHistoryLoaded {
+                session_id,
+                before,
+                result: client
+                    .session_input_history_before(session_id, before)
+                    .await,
             },
             Self::LoadMilestones { request } => TuiEffectResult::MilestonesLoaded {
                 request,

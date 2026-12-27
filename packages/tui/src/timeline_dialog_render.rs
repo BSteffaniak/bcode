@@ -104,6 +104,8 @@ fn rows(
         rows.push(Line::from_spans(vec![Span::styled(
             if state.is_loading() {
                 "Loading canonical milestones…"
+            } else if state.has_older_prompts() {
+                "Loading older prompts…"
             } else {
                 "No entries in this bounded view."
             },

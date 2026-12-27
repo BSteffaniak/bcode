@@ -484,10 +484,11 @@ pub fn complete_switch_session_state(
             chat.mark_attached(session_id);
             let mut previous_app = std::mem::replace(
                 &mut chat.app,
-                BmuxApp::new_with_history(
+                BmuxApp::new_with_recent_prompts(
                     Some(session_id),
                     &attached.history,
                     &attached.input_history,
+                    attached.input_history_older_before,
                 ),
             );
             chat.app.apply_submission_records(&attached.submissions);
