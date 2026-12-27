@@ -8,6 +8,8 @@ else depends on them.
 
 ```text
 bcode machine                        # a control panel for all of it; see below
+bcode machine task "Fix the tabs."   # chooses a place, makes a machine, has an agent begin
+bcode machine open                   # Bcode on a new machine for the project you are in
 bcode machine create work            # create, wait, set up
 bcode machine open work              # Bcode on the machine, in this terminal
 bcode machine open work web          # the same, in the directory ~/web there
@@ -486,11 +488,97 @@ user can read them, in `~/.config/bcode/machine` and the files you name. They ar
 part of a command line. Every agent and program on the machine can use them, and deleting the machine
 does not end them. The [broker](../auth-broker-plugin/README.md) avoids both where it is set up.
 
+## Where machines run
+
+You never have to say where a machine is made. `create`, `task "TASK"` and `open` without a machine's name choose
+among the providers that are ready:
+
+1. free for this repository
+2. paid by your plan for the whole time
+3. what costs money, the cheapest first
+4. what does not tell its price
+
+Without a [store](#machines-that-run-out-of-time), machines that keep nothing come after all others. One line on
+standard error says what was chosen, why, and what it costs:
+
+```text
+$ bcode machine task "The tabs jump when a file is closed. Fix it."
+web-3 on boat (default): not github, which keeps nothing without a store; about 0.07 USD, paid by the plan
+```
+
+```text
+bcode machine place                  # where a machine would be made now, without making it
+bcode machine place --why --hours 8  # and all that counted for it
+bcode machine create --on boat       # a target, a group or a provider; also with `task`, `open` and `place`
+bcode machine create --memory 16 --system linux   # what the work needs; the provider's size follows from it
+```
+
+* **`task "TASK"` and `open` bring the project** that you are in: they clone its remote, unless a layer brought it,
+  and go to your branch when the remote has it. Commits and changes that are only here are not sent, and you are told so.
+  With a `directory` in the settings of the [agent](#tasks), the agent begins there instead and nothing is cloned.
+* **One word or two:** `task web "Fix it."` gives the task to the machine `web`, `task "Fix it."` to a new one. A
+  task of a single word is refused, as it is more likely a machine's name without a task.
+* **When a place refuses**, or a machine there does not start within ten minutes, the next one is tried. That
+  happens only when it is certain that no machine is left there. After a lost answer Bcode looks for the machine first.
+* A machine without a name is called after the project, such as `web-3`.
+
+### Rules
+
+A **target** is a provider with bounds, and a **group** is an order of targets:
+
+```toml
+[plugins.config."bcode.machines"]
+target = "usual"              # a target or group, in place of `provider`; also in a profile
+
+[plugins.config."bcode.machines".placement]
+when_full = "ask"             # whether to go past a limit, when nothing else is left; or "fail"
+
+[plugins.config."bcode.machines".placement.groups.usual]
+of = ["runners", "plan", "paid"]
+
+[plugins.config."bcode.machines".placement.targets.runners]
+provider = "github"
+repositories = ["github.com/me/*"]   # work on others is refused
+places = 20                   # for a provider that does not tell how many there are
+keep_free = 5                 # for CI
+start_within = 10             # minutes; then the next target is tried
+
+[plugins.config."bcode.machines".placement.targets.plan]
+provider = "boat"
+size = ["default", "large"]   # these only; the usual one when it fits the need, else the cheapest
+within_plan = true            # only while the plan pays for the whole time
+
+[plugins.config."bcode.machines".placement.targets.paid]
+provider = "boat"
+limits = [
+  { most = 20, unit = "USD", per = "month", urgent = 5 },   # the last 5 only with --urgent
+  { most = 4, unit = "machines" },                          # at once
+]
+
+[plugins.config."bcode.machines".placement.projects."github.com/me/web"]
+need = { processors = 4, memory_gb = 8 }
+```
+
+* **Limits** can also be of a group, and of everything as `placement.limits`. They are in `machines` at once, or in
+  `hours` or money per `day`, `week` or `month`, in UTC. A limit counts the most that every machine can cost until
+  its end, also what is only reserved. When that is not known, the target is left out. A `price` of the target, such as
+  `{ hour = 0.05, at_most = 0.1, asleep = 0, unit = "USD" }`, tells it.
+* **They hold for what this computer starts** and do not know other computers. Where a provider does not end its
+  machines by itself, they are estimates, and `place --why` says so.
+* **What you type wins:** a target or provider that you name for one start is used, and rules against it are warnings.
+  With a group, the limits hold. They also hold for a `provider` or `target` in the settings, and for what an agent
+  of Bcode types.
+* **Not yet:** `extend`, `start` and work that moves on count for limits but are never refused by them. Machines that
+  are there already are not used again for a new task.
+* **When a command is interrupted**, what it reserved is given back once it is certain that no machine was made.
+  `bcode machine queue release NAME` gives it up where nobody can tell.
+
 ## Tasks
 
 An agent can begin without you opening a terminal:
 
 ```text
+bcode machine task "The tabs jump when a file is closed. Fix it."   # on a new machine; see above
 bcode machine create fix-tabs --profile web --task "The tabs jump when a file is closed. Fix it."
 bcode machine create fix-tabs --task-file task.md     # or - for standard input
 bcode machine task fix-tabs "Now the same for panes"  # on a machine that runs, in a new session
@@ -711,7 +799,8 @@ otherwise run things where you are signed in.
 
 ```toml
 [plugins.config."bcode.machines"]
-provider = "boat"     # for `create`; needed only when several are ready
+provider = "boat"     # for new machines; otherwise one is chosen, see above
+need = { processors = 4, memory_gb = 8 }   # what work needs, by which a size is chosen
 copy_of = "base"      # default for `create`; skipped with `--plain`, once it is gone, or for another provider
 size = "default"      # the provider's name
 project = "me/work"   # the provider's name for what it is part of, such as a GitHub repository
@@ -740,8 +829,8 @@ github = "github"     # broker credential for Git on github.com
 daily_tokens = 5000000  # each machine's limit per UTC day, without cached input
 ```
 
-All but `provider` and `store` can also be set in `providers.NAME`, and all but `store` in
-`profiles.NAME`. The general `size` and `project` belong to the general `provider`: they do not count
+All but `provider`, `target`, `placement` and `store` can also be set in `providers.NAME`, and all but
+`placement` and `store` in `profiles.NAME`. The general `size` and `project` belong to the general `provider`: they do not count
 when a profile or `--provider` names another one, or names one while there is no general one.
 The `size` and `project` of a profile belong to its provider in the same way.
 

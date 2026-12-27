@@ -1,5 +1,6 @@
 //! The `bcode machine` commands.
 use crate::{
+    begin::{Here, free_name},
     care,
     carry::{self, ended, forget_work, keep_work},
     choose::{AT_ONCE, Chosen, LOOKS_AT_ONCE, One, Which, at_once, choose, is_pattern},
@@ -13,6 +14,13 @@ use crate::{
     layers::{self, Layer},
     look, overview,
     packs::Packs,
+    placement::{
+        self, Meaning, Search, Wish,
+        config::{NeedConfig, WhenFull},
+        decide::{Candidate, Decision, Kind, Question},
+        show,
+        starts::{Failure, Held, Starts},
+    },
     providers::{self, Provider, Providers},
     record::{self, Named, Record},
     run, service, setup,
@@ -31,7 +39,7 @@ use bcode_session_models::{SessionId, SessionSummary};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use futures_util::future::BoxFuture;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -75,10 +83,21 @@ enum Operation {
         #[arg(long)]
         json: bool,
     },
-    /// Give a running machine's agent a task, in a new session.
+    /// Give an agent a task, in a new session.
     ///
-    /// Returns once the agent has it. The agent works on without this computer.
-    Task(Task),
+    /// With a machine's name before the task, that machine gets it. With the task alone, a new one is
+    /// made for the project you are in. Returns once the agent has the task, and works on without
+    /// this computer.
+    #[command(
+        override_usage = "bcode machine task [MACHINE] TASK [OPTIONS]\n       \
+                                bcode machine task [MACHINE] --file FILE [OPTIONS]"
+    )]
+    Task(Box<Task>),
+    /// Show where a new machine would be made and why, without making it.
+    Place(Box<Place>),
+    /// See to starts of machines that are not finished.
+    #[command(subcommand)]
+    Queue(Queue),
     /// Show what machines and the agents on them do, those that need somebody first.
     ///
     /// Of a machine that cannot be reached, the last look from this computer is shown with its age.
@@ -93,14 +112,9 @@ enum Operation {
     /// Show what agents ask, or answer it.
     Answer(talk::Answer),
     /// Open Bcode on a machine, in this terminal.
-    Open {
-        name: String,
-        /// Directory on the machine.
-        directory: Option<String>,
-        /// Continue this session, as shown by `sessions`.
-        #[arg(long, conflicts_with = "directory")]
-        session: Option<SessionId>,
-    },
+    ///
+    /// Without a name, on a new one for the project you are in.
+    Open(Box<Open>),
     /// Show the sessions on running machines, newest first.
     Sessions {
         /// Only this machine.
@@ -300,6 +314,9 @@ enum Operation {
     /// Move work on before machines end. Runs by itself while there is any.
     #[command(hide = true)]
     Watch,
+    /// Find out what became of starts whose command ended. Runs by itself while there are any.
+    #[command(hide = true)]
+    Settle,
     /// Move the work of one machine on when it is about to end or has ended.
     #[command(hide = true)]
     HandOver { provider: String, machine: String },
@@ -376,14 +393,40 @@ struct Prepare {
     yes: bool,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Default, Args)]
 pub(crate) struct Create {
-    pub name: String,
+    /// What to call it [default: after the project you are in, with a number].
+    pub name: Option<String>,
+    #[command(flatten)]
+    pub fresh: Fresh,
+    /// Such texts as `--instructions` names, that were read before.
+    #[arg(skip)]
+    pub told: Vec<String>,
+    /// Settings that a machine before it was given alone.
+    #[arg(skip)]
+    pub layer: Option<String>,
+    /// Give this task to an agent there when the machine is ready.
+    #[arg(long, value_name = "TEXT", conflicts_with_all = ["task_file", "no_setup"])]
+    pub task: Option<String>,
+    /// As `--task`, with the text of a file. `-` is standard input.
+    #[arg(long, value_name = "FILE", conflicts_with = "no_setup")]
+    pub task_file: Option<PathBuf>,
+    /// Leave the machine as the provider made it.
+    #[arg(long, conflicts_with_all = ["with", "claude", "instructions"])]
+    pub no_setup: bool,
+    /// Address of the Git remote it is for [default: that of the current checkout].
+    #[arg(skip)]
+    pub origin: Option<String>,
+}
+
+/// What a new machine is like.
+#[derive(Clone, Debug, Default, Args, PartialEq)]
+pub(crate) struct Fresh {
     /// Kind of machine, from the configuration.
     #[arg(long, value_name = "NAME")]
     pub profile: Option<String>,
     /// Add this layer and what it needs. May be repeated.
-    #[arg(long, value_name = "LAYER", conflicts_with = "no_setup")]
+    #[arg(long, value_name = "LAYER")]
     pub with: Vec<String>,
     /// Machine whose disk to copy.
     #[arg(long, value_name = "NAME")]
@@ -394,6 +437,12 @@ pub(crate) struct Create {
     /// Copy no machine, whatever the configuration says. Packed layers are still unpacked.
     #[arg(long, conflicts_with = "copy_of")]
     pub plain: bool,
+    /// Where it runs: a target, a group or a provider [default: as configured, else chosen].
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["target", "provider"])]
+    pub on: Option<String>,
+    /// Target or group of the configuration to create it on.
+    #[arg(long, value_name = "NAME", conflicts_with = "provider")]
+    pub target: Option<String>,
     /// Provider to create it with.
     #[arg(long)]
     pub provider: Option<String>,
@@ -406,51 +455,117 @@ pub(crate) struct Create {
     /// Hours until it stops by itself [default: as configured, else 2].
     #[arg(long)]
     pub hours: Option<f64>,
+    /// It is urgent: also use what limits keep for that.
+    #[arg(long)]
+    pub urgent: bool,
+    #[command(flatten)]
+    pub need: Needs,
     /// What Claude Code signs in with there [default: as configured, else a saved token, else the
     /// broker].
-    #[arg(long, value_name = "SIGN_IN", conflicts_with = "no_setup")]
+    #[arg(long, value_name = "SIGN_IN")]
     pub claude: Option<ClaudeSignIn>,
     /// File whose text every agent there is given, besides those in the configuration. `-` is
     /// standard input. May be repeated.
-    #[arg(long, value_name = "FILE", conflicts_with = "no_setup")]
+    #[arg(long, value_name = "FILE")]
     pub instructions: Vec<PathBuf>,
-    /// Such texts that were read before.
-    #[arg(skip)]
-    pub told: Vec<String>,
-    /// Settings that a machine before it was given alone.
-    #[arg(skip)]
-    pub layer: Option<String>,
-    /// Give this task to an agent there when the machine is ready.
-    #[arg(long, value_name = "TEXT", conflicts_with_all = ["task_file", "no_setup"])]
-    pub task: Option<String>,
-    /// As `--task`, with the text of a file. `-` is standard input.
-    #[arg(long, value_name = "FILE", conflicts_with = "no_setup")]
-    pub task_file: Option<PathBuf>,
     #[command(flatten)]
     pub agent: AgentConfig,
-    /// Leave the machine as the provider made it.
-    #[arg(long)]
-    pub no_setup: bool,
     /// Do not ask, should the provider say that something is lost with it.
     #[arg(long, short)]
     pub yes: bool,
-    /// Address of the Git remote it is for [default: that of the current checkout].
-    #[arg(skip)]
-    pub origin: Option<String>,
+}
+
+impl Fresh {
+    /// Whether nothing is said of a new machine. A machine that is there can have another agent.
+    fn is_empty(&self) -> bool {
+        let rest = Self {
+            agent: AgentConfig::default(),
+            on: None,
+            ..self.clone()
+        };
+        rest == Self::default()
+    }
+}
+
+/// What the work needs of a machine.
+#[derive(Clone, Debug, Default, Args, PartialEq)]
+pub(crate) struct Needs {
+    /// Processors that it needs at least.
+    #[arg(long, value_name = "COUNT")]
+    processors: Option<f64>,
+    /// Memory that it needs at least, in GB.
+    #[arg(long, value_name = "GB")]
+    memory: Option<f64>,
+    /// Disk that it needs at least, in GB.
+    #[arg(long, value_name = "GB")]
+    disk: Option<f64>,
+    /// System that it needs, such as `linux` or `macos`.
+    #[arg(long)]
+    system: Option<String>,
+    /// Architecture that it needs, such as `x86_64` or `aarch64`.
+    #[arg(long)]
+    architecture: Option<String>,
+}
+
+impl Needs {
+    fn read(&self) -> Result<NeedConfig, String> {
+        let need = NeedConfig {
+            processors: self.processors,
+            memory_gb: self.memory,
+            disk_gb: self.disk,
+            system: self.system.clone(),
+            architecture: self.architecture.clone(),
+            ..NeedConfig::default()
+        };
+        need.check().map(|()| need)
+    }
 }
 
 #[derive(Debug, Args)]
 struct Task {
-    /// The machine to work on.
-    name: String,
-    /// What to do.
-    #[arg(required_unless_present = "file")]
-    text: Option<String>,
+    /// The machine to work on, if it is there already, and what to do.
+    #[arg(value_name = "MACHINE] [TASK", num_args = 1..=2, required_unless_present = "file")]
+    words: Vec<String>,
     /// Read what to do from this file. `-` is standard input.
-    #[arg(long, value_name = "FILE", conflicts_with = "text")]
+    #[arg(long, value_name = "FILE")]
     file: Option<PathBuf>,
     #[command(flatten)]
-    agent: AgentConfig,
+    fresh: Fresh,
+}
+
+#[derive(Debug, Args)]
+struct Open {
+    /// The machine [default: a new one for the project you are in].
+    name: Option<String>,
+    /// Directory on the machine.
+    #[arg(value_name = "DIRECTORY")]
+    at: Option<String>,
+    /// Continue this session, as shown by `sessions`.
+    #[arg(long, conflicts_with = "at", requires = "name")]
+    session: Option<SessionId>,
+    #[command(flatten)]
+    fresh: Fresh,
+}
+
+#[derive(Debug, Args)]
+struct Place {
+    /// Say everything that counted: the other places, what is against them, and what is needed.
+    #[arg(long)]
+    why: bool,
+    #[command(flatten)]
+    fresh: Fresh,
+}
+
+#[derive(Debug, Subcommand)]
+enum Queue {
+    /// Give up a start of which nobody knows whether a machine was made.
+    ///
+    /// Limits no longer count what was reserved for it. Look at its provider whether there is a
+    /// machine.
+    Release {
+        /// The machine's name, or the identifier that a message named.
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, Default, Args)]
@@ -502,7 +617,7 @@ pub fn registration() -> StaticCliRegistration {
     StaticCliRegistration {
         requires_daemon: |matches| !match matches.subcommand() {
             Some(("claude-token" | "github-login", options)) => options.get_flag("forget"),
-            command => matches!(command, Some(("watch", _))),
+            command => matches!(command, Some(("watch" | "queue", _))),
         },
         command: Cli::command,
         invoke,
@@ -567,6 +682,7 @@ async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> 
             Some(credentials::forget(Slot::Github, forget.yes))
         }
         Operation::Watch => Some(carry::watch().await),
+        Operation::Queue(Queue::Release { ref name }) => Some(release(name)),
         _ => None,
     };
     if let Some(done) = done {
@@ -581,6 +697,10 @@ async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> 
     let client = client.with_request_timeout(patience);
     let providers = providers::enabled(&client).await?;
     providers.mean_only(machine);
+    if matches!(command, Operation::Settle) {
+        Starts::here().settle(&providers, true).await;
+        return Ok(0);
+    }
     if let Operation::Wait(arguments) = command {
         return overview::wait(&providers, arguments).await;
     }
@@ -614,6 +734,8 @@ const fn uses_settings(command: &Operation) -> bool {
         | Operation::Sessions { .. }
         | Operation::Status(_)
         | Operation::Wait(_)
+        | Operation::Queue(_)
+        | Operation::Settle
         | Operation::Send(_)
         | Operation::Answer(_)
         | Operation::Shell { .. }
@@ -631,9 +753,10 @@ const fn uses_settings(command: &Operation) -> bool {
         | Operation::ClaudeToken { .. }
         | Operation::GithubLogin { .. } => false,
         Operation::Create(_)
+        | Operation::Place(_)
         | Operation::Add(_)
         | Operation::Task(_)
-        | Operation::Open { .. }
+        | Operation::Open(_)
         | Operation::Start { .. }
         | Operation::Extend { .. }
         | Operation::Rename { .. }
@@ -660,7 +783,10 @@ async fn run_with(
         Operation::Create(arguments) => {
             Box::pin(create(client, providers, settings, *arguments)).await
         }
-        Operation::Task(arguments) => give_task(client, providers, settings, arguments).await,
+        Operation::Task(arguments) => {
+            Box::pin(give_task(client, providers, settings, *arguments)).await
+        }
+        Operation::Place(place) => Box::pin(show_place(client, providers, settings, *place)).await,
         Operation::Apply(arguments) => apply(providers, settings, arguments).await,
         Operation::Prepare(arguments) => {
             Box::pin(prepare(client, providers, settings, arguments)).await
@@ -671,13 +797,8 @@ async fn run_with(
         Operation::Continue(arguments) => {
             carry::go_on(client, providers, settings, arguments).await
         }
-        Operation::Open {
-            name,
-            directory,
-            session,
-        } => {
-            refresh(client, providers, settings, &name).await?;
-            open(providers, &name, directory, session).await
+        Operation::Open(arguments) => {
+            Box::pin(open_on(client, providers, settings, *arguments)).await
         }
         Operation::Shell { name } => attach(providers, &name, true, None).await,
         Operation::Status(arguments) => overview::show(providers, arguments).await,
@@ -748,7 +869,7 @@ async fn run_with(
         Operation::ClaudeToken { forget } => save(providers, Slot::Claude, &forget).await,
         Operation::GithubLogin { forget } => save(providers, Slot::Github, &forget).await,
         // Handled above.
-        Operation::Watch | Operation::Wait(_) => Ok(()),
+        Operation::Watch | Operation::Queue(_) | Operation::Settle | Operation::Wait(_) => Ok(()),
         Operation::HandOver { provider, machine } => {
             carry::hand_over(client, providers, settings, &provider, &machine).await
         }
@@ -1768,30 +1889,148 @@ fn apply_command(name: &str, layers: &[String]) -> String {
     command
 }
 
-/// Where to create a machine, and the name of the one it copies. A copy has to be made where the
-/// original is.
-async fn place<'a, 'b>(
-    providers: &'b Providers<'a>,
-    named: Option<&str>,
-    copy_of: Option<&str>,
-    usual_copy: Option<&str>,
-) -> Result<(&'b Provider<'a>, Option<String>), String> {
-    let source = match (copy_of, usual_copy) {
-        (Some(source), _) => Some(source.to_owned()),
-        (None, Some(source)) => usual_source(providers, source, named).await?,
-        (None, None) => None,
+/// A search for a place, and what the new machine is copied from.
+struct Sought<'s> {
+    search: Search<'s>,
+    snapshot: Option<String>,
+    /// The machine to copy.
+    source: Option<String>,
+    /// Nothing usual is copied.
+    without_copy: bool,
+}
+
+/// Find out where a new machine may be made. A copy has to be made where the original is.
+async fn seek<'s>(
+    client: &BcodeClient,
+    providers: &Providers<'_>,
+    settings: &'s Settings,
+    fresh: &Fresh,
+    origin: Option<&str>,
+    packs: Option<&Packs<'_>>,
+) -> Result<Sought<'s>, String> {
+    let config = &settings.placement;
+    let profile = settings.profile(fresh.profile.as_deref())?;
+    let profile = profile.as_deref();
+    let (snapshot, provider) =
+        from_snapshot(providers, fresh.snapshot.clone(), fresh.provider.clone()).await?;
+    let repository = origin.and_then(placement::repository);
+    let wish = Wish {
+        on: fresh.on.clone(),
+        target: fresh.target.clone(),
+        provider: fresh.provider.clone(),
     };
-    let Some(source) = source else {
-        return Ok((providers::choose(providers, named, false).await?, None));
-    };
-    let (owner, _) = find(providers, &source).await?;
-    if named.is_some_and(|named| named != owner.info.provider_id) {
-        return Err(format!(
-            "{source} is on {}, and copies stay with their provider",
-            owner.info.display_name
-        ));
+    let usual_place = settings.usual_place(profile, repository.as_deref());
+    let mut places = placement::places(providers, config, &wish, usual_place).await?;
+    if let (Some(name), Some(owner)) = (&snapshot, &provider) {
+        (places.keep_only(owner)).map_err(|error| format!("the snapshot {name}: {error}"))?;
     }
-    Ok((owner, Some(source)))
+    let usual = settings.unplaced(profile)?;
+    // A copy may be slow. One is still made where the packs are of another provider's machines.
+    let fitting = |provider: &str| packs.is_some_and(|packs| packs.made_on(provider));
+    let named = places.provider.as_deref();
+    let without_copy = fresh.plain || snapshot.is_some() || named.is_some_and(fitting);
+    let mut source = match (&fresh.copy_of, &usual.copy_of) {
+        (Some(source), _) => Some(source.clone()),
+        (None, Some(source)) if !without_copy => usual_source(providers, source, named).await?,
+        _ => None,
+    };
+    if let Some(name) = source.clone() {
+        let (owner, _) = find(providers, &name).await?;
+        match places.keep_only(&owner.info.provider_id) {
+            Err(error) if fresh.copy_of.is_some() => return Err(format!("{name}: {error}")),
+            // The usual one is not for machines elsewhere.
+            Err(_) => source = None,
+            Ok(()) => {}
+        }
+    }
+    for target in &mut places.targets {
+        let id = &target.settings.provider;
+        let its = settings.placed(profile, id, false, places.is_elsewhere)?;
+        let hours = fresh.hours.or(its.hours).unwrap_or(DEFAULT_HOURS);
+        lifetime(Some(hours))?;
+        target.hours = Some(hours);
+        if let (Some(size), true) = (its.size, target.settings.size.list().is_empty()) {
+            target.settings.size = placement::config::Sizes::One(size);
+        }
+        let project = fresh
+            .project
+            .clone()
+            .or_else(|| target.settings.project.clone());
+        target.settings.project = project.or(its.project);
+    }
+    let hours = fresh.hours.or(usual.hours).unwrap_or(DEFAULT_HOURS);
+    let need = fresh.need.read()?;
+    let question = Question {
+        need: placement::need(settings, &need, profile, repository.as_deref(), hours),
+        repository,
+        now: now(),
+        urgent: fresh.urgent && !placement::is_agent(),
+        chosen: places.chosen,
+        moves_on: false,
+        size: fresh.size.clone(),
+    };
+    let mut search = Search {
+        config,
+        places,
+        question,
+        told: BTreeMap::new(),
+        starts: Starts::here(),
+    };
+    let does = making(source.is_some(), snapshot.is_some());
+    search.ask(providers, &does, origin).await;
+    if search.may_end() && usual.auto_continue != Some(false) && usual.save_work != Some(false) {
+        let store = stores::choose(client, settings.store.as_deref()).await;
+        search.question.moves_on = matches!(store, Ok(Some(_)));
+    }
+    Ok(Sought {
+        search,
+        snapshot,
+        source,
+        without_copy,
+    })
+}
+
+/// Say where a new machine would be made.
+async fn show_place(
+    client: &BcodeClient,
+    providers: &Providers<'_>,
+    settings: &Settings,
+    arguments: Place,
+) -> Result<(), String> {
+    let Place { why, fresh } = arguments;
+    let origin = origin().await;
+    let profile = settings.profile(fresh.profile.as_deref())?;
+    let (_, layers) = wanted_layers(settings, profile.as_deref(), fresh.with.clone())?;
+    let packs = packed(client, settings, &layers).await;
+    let origin = origin.as_deref();
+    let sought = seek(client, providers, settings, &fresh, origin, packs.as_ref()).await?;
+    let search = sought.search;
+    let decision = search.decide(&search.starts.read());
+    if let Some(first) = decision.ranked.first() {
+        println!("{}", show::line(first, &decision.why));
+    }
+    if why {
+        println!(
+            "\n{}",
+            show::table(&decision, &search.question.need).trim_end()
+        );
+    }
+    if decision.ranked.is_empty() {
+        return Err(decision.nothing());
+    }
+    Ok(())
+}
+
+/// Give up starts that stay unclear.
+fn release(name: &str) -> Result<(), String> {
+    if Starts::here().release(name)? == 0 {
+        return Err(format!("no start called {name} is unclear"));
+    }
+    println!(
+        "{name}: limits no longer count it. A machine may have been made: look at \
+         `bcode machine list`, and delete it there if so."
+    );
+    Ok(())
 }
 
 /// What the store has for the layers of a new machine. It only saves time, so machines are made
@@ -1825,9 +2064,6 @@ pub(crate) async fn create(
     settings: &Settings,
     mut arguments: Create,
 ) -> Result<(), String> {
-    for path in std::mem::take(&mut arguments.instructions) {
-        arguments.told.push(given_text(&path)?);
-    }
     if arguments.origin.is_none() {
         arguments.origin = origin().await;
     }
@@ -1924,114 +2160,239 @@ pub(crate) async fn able_to_replace(
     if copies { Err(refused) } else { Ok(()) }
 }
 
-/// Create a machine and set it up.
+/// How long a place may take to start a machine before the next one is tried, unless it is
+/// configured, in minutes.
+const START_WITHIN: f64 = 10.0;
+
+/// What a new machine is made of, wherever that is.
+struct Plan<'p, 's> {
+    client: &'p BcodeClient,
+    settings: &'s Settings,
+    arguments: Create,
+    profile: Option<String>,
+    wanted: Vec<String>,
+    layers: Vec<Layer>,
+    packs: Option<Packs<'p>>,
+    sought: Sought<'s>,
+}
+
+/// Create a machine where there is a place, and set it up.
 async fn make<'a, 'b>(
     client: &BcodeClient,
     providers: &'b Providers<'a>,
     settings: &Settings,
-    arguments: Create,
+    mut arguments: Create,
 ) -> Result<(&'b Provider<'a>, Machine), String> {
-    let Create {
-        name,
-        profile,
-        with,
-        copy_of,
-        snapshot,
-        plain,
-        provider: chosen,
-        size,
-        project,
-        hours,
-        claude,
-        told,
-        layer,
-        agent,
-        no_setup,
-        yes,
-        origin,
-        ..
-    } = arguments;
-    check_name(&name)?;
-    let (snapshot, chosen) = from_snapshot(providers, snapshot, chosen).await?;
-    let plain = plain || snapshot.is_some();
-    let profile = settings.profile(profile.as_deref())?;
-    let (wanted, layers) = wanted_layers(settings, profile.as_deref(), with.clone())?;
-    let usual = settings.unplaced(profile.as_deref())?;
-    let named = chosen.as_deref().or(usual.provider.as_deref());
-    let packs = if copy_of.is_some() || snapshot.is_some() || no_setup {
+    for path in std::mem::take(&mut arguments.fresh.instructions) {
+        arguments.told.push(given_text(&path)?);
+    }
+    if let Some(name) = &arguments.name {
+        check_name(name)?;
+    }
+    // What a command left behind that ended halfway.
+    Starts::here().settle(providers, false).await;
+    let fresh = &arguments.fresh;
+    let profile = settings.profile(fresh.profile.as_deref())?;
+    let (wanted, layers) = wanted_layers(settings, profile.as_deref(), fresh.with.clone())?;
+    let packs = if fresh.copy_of.is_some() || fresh.snapshot.is_some() || arguments.no_setup {
         None
     } else {
         packed(client, settings, &layers).await
     };
-    // A copy may be slow. One is still made where the packs are of another provider's machines.
-    let fitting = |provider: &str| packs.as_ref().is_some_and(|packs| packs.made_on(provider));
-    let without_copy = plain || named.is_some_and(fitting);
-    let usual_copy = usual.copy_of.as_deref().filter(|_| !without_copy);
-    let (provider, source) = place(providers, named, copy_of.as_deref(), usual_copy).await?;
-    unused(provider, &name).await?;
-    let mut record = Record {
+    let origin = arguments.origin.as_deref();
+    let sought = seek(client, providers, settings, fresh, origin, packs.as_ref()).await?;
+    let mut plan = Plan {
+        client,
+        settings,
+        arguments,
         profile,
-        claude,
-        with: with.clone(),
-        instructions: told,
-        layer,
-        agent,
-        plain,
-        origin: origin.clone(),
-        ..Record::default()
+        wanted,
+        layers,
+        packs,
+        sought,
     };
-    let provider_id = &*provider.info.provider_id;
-    let placed = settings.placed(
-        record.profile.as_deref(),
-        provider_id,
-        false,
-        chosen.is_some(),
-    )?;
-    let hours = hours.or(placed.hours);
-    record.hours = hours;
-    let lifetime_seconds = lifetime(hours)?;
-    // The provider's own settings may name another machine to copy.
-    let source = match (copy_of, &placed.copy_of) {
-        (None, _) if fitting(provider_id) => None,
-        (None, Some(source)) if !without_copy => {
-            usual_source(providers, source, Some(provider_id)).await?
+    let taken = match &plan.arguments.name {
+        Some(_) => BTreeSet::new(),
+        None => names(providers).await,
+    };
+    loop {
+        // The place before may have taken its time.
+        let now = now();
+        plan.sought.search.question.now = now;
+        let (mut decision, held) = plan.sought.search.reserve(|ledger| {
+            let of_starts = |name: &str| {
+                let mut starts = ledger.starts.iter();
+                starts.any(|start| start.name == name && start.may_exist(now))
+            };
+            let is_taken = |name: &str| taken.contains(name) || of_starts(name);
+            let origin = plan.arguments.origin.as_deref();
+            let named = plan.arguments.name.clone();
+            named.unwrap_or_else(|| free_name(origin, is_taken))
+        })?;
+        let Some(mut held) = held else {
+            go_past(settings, &mut plan.sought.search, &decision)?;
+            continue;
+        };
+        let has_others = decision.ranked.len() > 1;
+        let candidate = decision.ranked.swap_remove(0);
+        let name = held.start.name.clone();
+        eprintln!("{name} on {}", held.start.why);
+        for warning in &candidate.warnings {
+            eprintln!("{name}: that is against a rule: {warning}");
         }
-        _ => source,
-    };
-    let project = project.or(placed.project);
-    record.project.clone_from(&project);
-    // A missing credential shows before there is a machine.
-    let wares = if no_setup {
-        None
-    } else {
-        Some(Wares::read_new(settings, provider, record, chosen.is_some()).await?)
-    };
-    let packs = packs.filter(|_| source.is_none());
-    let does = making(source.is_some(), snapshot.is_some());
-    ending::agree_told(&does, ("Create", "created"), &[(provider, &name)], yes)?;
-    let copy_of = to_copy(providers, provider, source.as_deref()).await?;
-    let request = MachineCreateRequest {
-        name,
-        copy_of,
-        address: None,
-        size: size.or(placed.size),
-        project,
-        origin,
-        lifetime_seconds,
-    };
-    let machine = match snapshot {
-        Some(snapshot) => provider.create_from_snapshot(snapshot, request).await?,
-        None => provider.create(request).await?,
-    };
-    let machine = wait(provider, machine).await?;
-    if let Some(packs) = packs {
-        unpack(&packs, provider, &machine).await;
+        let made = plan
+            .make_on(providers, &candidate, &mut held, has_others)
+            .await;
+        held.finish()?;
+        match made {
+            Ok(done) => return Ok(done),
+            Err(Failure::Refused(why)) if has_others => {
+                eprintln!("{name}: {why}. Trying the next place");
+                let target = &candidate.target.name;
+                plan.sought.search.refuse(target, why);
+            }
+            Err(Failure::Unclear(why)) if has_limits(settings) => {
+                return Err(format!(
+                    "{why}\nNobody knows whether {name} was made. Limits count it until \
+                     `bcode machine queue release {name}`."
+                ));
+            }
+            Err(failure) => return Err(failure.text()),
+        }
     }
-    if let Some(wares) = wares {
-        equip(provider, &machine, wares, &layers, &wanted).await?;
-        keep_work(client, settings, provider, &machine).await;
+}
+
+fn has_limits(settings: &Settings) -> bool {
+    let placement = &settings.placement;
+    !placement.limits.is_empty()
+        || (placement.targets.values()).any(|target| !target.limits.is_empty())
+        || (placement.groups.values()).any(|group| !group.limits.is_empty())
+}
+
+/// The names of all machines that this computer knows of.
+async fn names(providers: &Providers<'_>) -> BTreeSet<String> {
+    let machines = crate::find::asked(providers).await.machines;
+    let machines = machines.into_iter().map(|(_, machine)| machine.name);
+    machines.chain(record::names()).collect()
+}
+
+/// Ask whether to go past a limit when nothing else is left.
+///
+/// # Errors
+/// When it is not to be, with what is in the way.
+fn go_past(
+    settings: &Settings,
+    search: &mut Search<'_>,
+    decision: &Decision,
+) -> Result<(), String> {
+    let nothing = decision.nothing();
+    let mut limited = decision.removed.iter();
+    let limited = limited.find(|one| matches!(one.reason.kind, Kind::Limit { .. }));
+    let asks = settings.placement.when_full == WhenFull::Ask && !placement::is_agent();
+    let Some(limited) = limited.filter(|_| asks) else {
+        return Err(nothing);
+    };
+    let target = printable(&limited.target.name);
+    let question = format!(
+        "{}\nMake it on {target} all the same?",
+        printable_lines(&nothing)
+    );
+    if !ending::confirm(&question)? {
+        return Err(nothing);
     }
-    Ok((provider, machine))
+    search.insist(&limited.target);
+    Ok(())
+}
+
+impl Plan<'_, '_> {
+    /// Make the machine at one place. With `has_others`, another one is tried when it does not start.
+    async fn make_on<'a, 'b>(
+        &self,
+        providers: &'b Providers<'a>,
+        candidate: &Candidate,
+        held: &mut Held,
+        has_others: bool,
+    ) -> Result<(&'b Provider<'a>, Machine), Failure> {
+        let (settings, fresh) = (self.settings, &self.arguments.fresh);
+        let target = &candidate.target;
+        let provider = providers.named(&target.settings.provider).await?;
+        let provider_id = &*provider.info.provider_id;
+        let name = held.start.name.clone();
+        if self.arguments.name.is_some() {
+            unused(provider, &name).await?;
+        }
+        let is_elsewhere = self.sought.search.places.is_elsewhere;
+        let profile = self.profile.as_deref();
+        let placed = settings.placed(profile, provider_id, false, is_elsewhere)?;
+        // The provider's own settings may name another machine to copy.
+        let fits = (self.packs.as_ref()).is_some_and(|packs| packs.made_on(provider_id));
+        let source = match (&fresh.copy_of, &placed.copy_of) {
+            (None, _) if fits => None,
+            (None, Some(source)) if !self.sought.without_copy => {
+                usual_source(providers, source, Some(provider_id)).await?
+            }
+            _ => self.sought.source.clone(),
+        };
+        let record = Record {
+            profile: self.profile.clone(),
+            claude: fresh.claude,
+            with: fresh.with.clone(),
+            instructions: self.arguments.told.clone(),
+            layer: self.arguments.layer.clone(),
+            agent: fresh.agent.clone(),
+            plain: fresh.plain || self.sought.snapshot.is_some(),
+            hours: fresh.hours.or(placed.hours),
+            project: target.settings.project.clone(),
+            origin: self.arguments.origin.clone(),
+            ..Record::default()
+        };
+        // A missing credential shows before there is a machine.
+        let wares = if self.arguments.no_setup {
+            None
+        } else {
+            Some(Wares::read_new(settings, provider, record, is_elsewhere).await?)
+        };
+        let does = making(source.is_some(), self.sought.snapshot.is_some());
+        let asked = [(provider, &*name)];
+        ending::agree_told(&does, ("Create", "created"), &asked, fresh.yes)?;
+        let request = MachineCreateRequest {
+            name,
+            copy_of: to_copy(providers, provider, source.as_deref()).await?,
+            address: None,
+            size: candidate.size_to_ask_for(fresh.size.as_deref()),
+            project: candidate.project.clone(),
+            origin: self.arguments.origin.clone(),
+            lifetime_seconds: lifetime(Some(candidate.hours))?,
+        };
+        let snapshot = self.sought.snapshot.clone();
+        let machine = held.make(provider, request, snapshot).await?;
+        if machine.name != held.start.name {
+            eprintln!("{}: it is called {} there", held.start.name, machine.name);
+        }
+        let limit = target.settings.start_within;
+        let limit = limit.or_else(|| (has_others && !target.is_configured).then_some(START_WITHIN));
+        let limit = limit.map(|minutes| Duration::from_secs_f64(minutes * 60.0));
+        let id = machine.id.clone();
+        let Some(machine) = wait_within(provider, machine, limit).await? else {
+            provider.delete(&id).await?;
+            let minutes = limit.map_or(0, |limit| limit.as_secs() / 60);
+            return Err(Failure::Refused(format!(
+                "it did not start within {minutes} minutes and is deleted"
+            )));
+        };
+        if let Some(stops) = machine.stops_at {
+            // The service has the last word about its end.
+            (self.sought.search.starts).runs(provider_id, &machine.id, now(), stops)?;
+        }
+        if let Some(packs) = self.packs.as_ref().filter(|_| source.is_none()) {
+            unpack(packs, provider, &machine).await;
+        }
+        if let Some(wares) = wares {
+            equip(provider, &machine, wares, &self.layers, &self.wanted).await?;
+            keep_work(self.client, settings, provider, &machine).await;
+        }
+        Ok((provider, machine))
+    }
 }
 
 /// The task that was given as text or in a file, if any.
@@ -2046,23 +2407,151 @@ fn the_task(text: Option<String>, file: Option<&Path>) -> Result<Option<String>,
     Ok(task)
 }
 
+/// Whether the words name a machine, and what they say is to be done. How many there are decides,
+/// and never what they say or which machines exist.
+fn whom(words: Vec<String>, has_file: bool) -> Result<(Option<String>, Option<String>), String> {
+    let mut words = words.into_iter();
+    match (words.next(), words.next(), has_file) {
+        (Some(_), Some(_), true) => Err("the task is in the file, so name only the machine".into()),
+        (Some(machine), Some(task), false) => Ok((Some(machine), Some(task))),
+        (machine, None, true) => Ok((machine, None)),
+        (Some(task), None, false) if !task.trim().contains(char::is_whitespace) => Err(format!(
+            "“{task}” is one word. For a machine, name the task too: `bcode machine task {task} \
+             \"TASK\"`. A task of one word is given with `--file -`"
+        )),
+        (task, _, _) => Ok((None, task)),
+    }
+}
+
+/// The machine that is there already, if the words or `--on` mean one.
+async fn there_already(
+    providers: &Providers<'_>,
+    settings: &Settings,
+    name: Option<String>,
+    fresh: &Fresh,
+) -> Result<Option<String>, String> {
+    let name = match (name, &fresh.on) {
+        (Some(_), Some(_)) => {
+            return Err("a machine is named already, so `--on` is too much".into());
+        }
+        (Some(name), None) => name,
+        (None, None) => return Ok(None),
+        (None, Some(on)) => {
+            match placement::meaning_of(providers, &settings.placement, on).await? {
+                Meaning::Machine => on.clone(),
+                Meaning::Unknown => match look_up(providers, on, Purpose::Use).await? {
+                    Looked::Found(..) => on.clone(),
+                    Looked::Missing(_) => {
+                        return Err(format!(
+                            "nothing is called {on}: no machine, target, group or provider"
+                        ));
+                    }
+                },
+                Meaning::Target | Meaning::Group | Meaning::Provider => return Ok(None),
+            }
+        }
+    };
+    if !fresh.is_empty() {
+        return Err(format!(
+            "{name} is there already, and some of these options are for a new machine"
+        ));
+    }
+    Ok(Some(name))
+}
+
 async fn give_task(
     client: &BcodeClient,
     providers: &Providers<'_>,
     settings: &Settings,
     arguments: Task,
 ) -> Result<(), String> {
-    let Task {
-        name,
-        text,
-        file,
-        agent,
-    } = arguments;
+    let Task { words, file, fresh } = arguments;
+    let (name, text) = whom(words, file.is_some())?;
+    let is_named = name.is_some();
     let task = the_task(text, file.as_deref())?.ok_or("there is no task")?;
-    let (provider, machine) = find(providers, &name).await?;
+    let Some(name) = there_already(providers, settings, name, &fresh).await? else {
+        let (provider, machine, directory) =
+            Box::pin(begin(client, providers, settings, fresh)).await?;
+        let chosen = AgentConfig {
+            directory,
+            ..AgentConfig::default()
+        };
+        return start_task(settings, provider, &machine, chosen, &task, file.as_deref())
+            .await
+            .map_err(|error| format!("{} is ready. {error}", machine.name));
+    };
+    let (provider, machine) = find(providers, &name).await.map_err(|error| {
+        if is_named && file.is_none() {
+            format!("{error}\nFor a new machine, put the whole task into quotes.")
+        } else {
+            error
+        }
+    })?;
     let machine = provider.usable(machine)?;
     refresh(client, providers, settings, &name).await?;
-    start_task(settings, provider, &machine, agent, &task, file.as_deref()).await
+    start_task(
+        settings,
+        provider,
+        &machine,
+        fresh.agent,
+        &task,
+        file.as_deref(),
+    )
+    .await
+}
+
+/// Make a machine for the project that the user is in. Returns the directory to begin in, unless
+/// another one is configured.
+async fn begin<'a, 'b>(
+    client: &BcodeClient,
+    providers: &'b Providers<'a>,
+    settings: &Settings,
+    fresh: Fresh,
+) -> Result<(&'b Provider<'a>, Machine, Option<String>), String> {
+    let here = Here::read(Path::new(".")).await;
+    let new = Create {
+        fresh,
+        origin: here.origin.clone(),
+        ..Create::default()
+    };
+    let (provider, machine) = make(client, providers, settings, new).await?;
+    let (record, config) = settings_of(settings, provider, &machine)?;
+    let agent = agent_for_task(config, record, AgentConfig::default());
+    let directory = if agent.directory.is_some() {
+        agent.directory
+    } else {
+        let brought = here.bring(provider, &machine).await;
+        brought.map_err(|error| {
+            format!(
+                "{} is ready, but the project is not there: {error}",
+                machine.name
+            )
+        })?
+    };
+    Ok((provider, machine, directory))
+}
+
+/// Open Bcode on a machine that is there, or on a new one.
+async fn open_on(
+    client: &BcodeClient,
+    providers: &Providers<'_>,
+    settings: &Settings,
+    arguments: Open,
+) -> Result<(), String> {
+    let Open {
+        name,
+        at,
+        session,
+        fresh,
+    } = arguments;
+    if let Some(name) = there_already(providers, settings, name, &fresh).await? {
+        refresh(client, providers, settings, &name).await?;
+        return open(providers, &name, at, session).await;
+    }
+    let (provider, machine, directory) =
+        Box::pin(begin(client, providers, settings, fresh)).await?;
+    let name = format!("{}/{}", provider.info.provider_id, machine.name);
+    open(providers, &name, at.or(directory), None).await
 }
 
 /// Have an agent begin with a task, and say how to look at it.
@@ -2231,7 +2720,7 @@ pub(crate) async fn origin() -> Option<String> {
     (output.status.success() && !address.is_empty()).then(|| without_sign_in(address))
 }
 
-fn without_sign_in(address: &str) -> String {
+pub(crate) fn without_sign_in(address: &str) -> String {
     let Some((scheme, rest)) = address.split_once("://") else {
         return address.to_owned();
     };
@@ -2299,23 +2788,37 @@ async fn stopped(provider: &Provider<'_>, mut machine: Machine) -> Result<Machin
 }
 
 /// Wait until the machine is ready to use.
-async fn wait(provider: &Provider<'_>, mut machine: Machine) -> Result<Machine, String> {
+async fn wait(provider: &Provider<'_>, machine: Machine) -> Result<Machine, String> {
+    let name = machine.name.clone();
+    let ready = wait_within(provider, machine, None).await?;
+    ready.ok_or_else(|| format!("{name} did not start"))
+}
+
+/// Wait until the machine is ready to use, or return nothing when it takes longer than `limit`.
+async fn wait_within(
+    provider: &Provider<'_>,
+    mut machine: Machine,
+    limit: Option<Duration>,
+) -> Result<Option<Machine>, String> {
     let started = Instant::now();
     let mut shown = None;
     let mut failures = 0;
     loop {
         match machine.state {
-            MachineState::Running => return Ok(machine),
+            MachineState::Running => return Ok(Some(machine)),
             // Nobody used it yet.
-            _ if provider.is_asleep(&machine) => return provider.usable(machine),
+            _ if provider.is_asleep(&machine) => return provider.usable(machine).map(Some),
             MachineState::Starting => {}
             // A start that was only just accepted may still show the state it began in.
             MachineState::Stopped | MachineState::Stopping
                 if started.elapsed() < Duration::from_secs(60) => {}
             _ => return Err(format!("{} is {}", machine.name, status(&machine))),
         }
+        if limit.is_some_and(|limit| started.elapsed() > limit) {
+            return Ok(None);
+        }
         // Until others are done, a runner may take hours to come.
-        if started.elapsed() > START_LIMIT && !provider.info.disposable {
+        if limit.is_none() && started.elapsed() > START_LIMIT && !provider.info.disposable {
             return Err(format!("{} is still {}", machine.name, status(&machine)));
         }
         let status = status(&machine);
@@ -2754,7 +3257,7 @@ mod tests {
         assert!(matches!(
             parse(&["create", "box", "--claude", "subscription"]),
             Ok(Operation::Create(create))
-                if matches!(create.claude, Some(ClaudeSignIn::Subscription))
+                if matches!(create.fresh.claude, Some(ClaudeSignIn::Subscription))
         ));
         assert!(parse(&["create", "box", "--claude", "broker", "--no-setup"]).is_err());
         assert!(parse(&["create", "box", "--with", "web", "--no-setup"]).is_err());
@@ -2815,14 +3318,14 @@ mod tests {
                 panic!("task");
             };
             let record = Record {
-                agent: create.agent,
+                agent: create.fresh.agent,
                 ..Record::default()
             };
             // `create` remembers what was chosen, and a task without options follows that too.
             let created = agent_for_task(config(settings), Some(record), AgentConfig::default());
             // A machine that was made without options, and one that is not remembered here.
             for record in [Some(Record::default()), None] {
-                let later = agent_for_task(config(settings), record, task.agent.clone());
+                let later = agent_for_task(config(settings), record, task.fresh.agent.clone());
                 assert_eq!(later, created, "{settings} {options:?}");
             }
             if options.is_empty() && !settings.is_empty() {
@@ -2837,14 +3340,16 @@ mod tests {
         else {
             panic!("task");
         };
-        assert_eq!(task.agent.model.as_deref(), Some("large"));
+        assert_eq!(task.fresh.agent.model.as_deref(), Some("large"));
+        let (machine, text) = whom(task.words, false).expect("both");
+        assert_eq!(machine.as_deref(), Some("box"));
         assert_eq!(
-            the_task(task.text, None),
+            the_task(text, None),
             Ok(Some("Do it.".to_owned())),
             "as it was written"
         );
-        assert!(parse(&["task", "box"]).is_err());
-        assert!(parse(&["task", "box", "Do it.", "--file", "a"]).is_err());
+        assert!(parse(&["task"]).is_err());
+        assert!(parse(&["task", "box", "Do it.", "more"]).is_err());
         assert!(parse(&["create", "box", "--task", "a", "--task-file", "b"]).is_err());
         assert_eq!(the_task(None, None), Ok(None));
         assert!(the_task(Some(" \n".to_owned()), None).is_err());
@@ -2852,6 +3357,56 @@ mod tests {
         std::fs::write(file.path(), "From a file.").expect("written");
         let read = the_task(None, Some(file.path()));
         assert_eq!(read, Ok(Some("From a file.".to_owned())));
+    }
+
+    #[test]
+    fn the_number_of_words_tells_a_machine_from_a_task() {
+        let of = |words: &[&str], has_file| {
+            whom(
+                words.iter().map(|&word| word.to_owned()).collect(),
+                has_file,
+            )
+        };
+        let text = |text: &str| Some(text.to_owned());
+        assert_eq!(
+            of(&["web", "Fix it."], false),
+            Ok((text("web"), text("Fix it.")))
+        );
+        assert_eq!(of(&["Fix it."], false), Ok((None, text("Fix it."))));
+        assert_eq!(of(&["web"], true), Ok((text("web"), None)));
+        assert_eq!(of(&[], true), Ok((None, None)));
+        assert!(of(&["web", "Fix it."], true).is_err());
+        let error = of(&["web"], false).expect_err("a forgotten task");
+        assert!(error.contains("task web \"TASK\""), "{error}");
+    }
+
+    #[test]
+    fn a_place_is_named_once_and_only_for_new_machines() {
+        for command in [
+            &["create", "box"][..],
+            &["task", "Fix it."],
+            &["open"],
+            &["place"],
+        ] {
+            let with = |options: &[&'static str]| parse(&[command, options].concat());
+            assert!(
+                with(&["--on", "plan", "--memory", "8"]).is_ok(),
+                "{command:?}"
+            );
+            assert!(with(&["--on", "plan", "--provider", "one"]).is_err());
+            assert!(with(&["--target", "plan", "--provider", "one"]).is_err());
+        }
+        let Ok(Operation::Open(open)) = parse(&["open", "--on", "web", "--harness", "tool"]) else {
+            panic!("open");
+        };
+        assert!(
+            open.fresh.is_empty(),
+            "a machine that is there can be meant"
+        );
+        let Ok(Operation::Open(open)) = parse(&["open", "web", "--hours", "3"]) else {
+            panic!("open");
+        };
+        assert!(!open.fresh.is_empty());
     }
 
     #[test]
@@ -2894,7 +3449,7 @@ mod tests {
     fn a_session_is_opened_by_its_identifier() {
         let id = SessionId::new();
         let parsed = parse(&["open", "box", "--session", &id.to_string()]);
-        assert!(matches!(parsed, Ok(Operation::Open { session: Some(found), .. }) if found == id));
+        assert!(matches!(parsed, Ok(Operation::Open(open)) if open.session == Some(id)));
         assert_eq!(
             open_command(Some("/work/a b"), Some(id)),
             format!("cd '/work/a b' && exec bcode tui {id}")
@@ -2947,3 +3502,7 @@ mod life_tests;
 #[cfg(test)]
 #[path = "several_tests.rs"]
 mod several_tests;
+
+#[cfg(test)]
+#[path = "place_tests.rs"]
+mod place_tests;

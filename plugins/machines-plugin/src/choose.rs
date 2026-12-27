@@ -56,7 +56,7 @@ pub fn is_pattern(name: &str) -> bool {
 }
 
 /// Whether a name fits a pattern: `*` is any text and `?` any letter.
-fn fits(pattern: &str, name: &str) -> bool {
+pub fn fits(pattern: &str, name: &str) -> bool {
     let mut letters = pattern.chars();
     match letters.next() {
         None => name.is_empty(),

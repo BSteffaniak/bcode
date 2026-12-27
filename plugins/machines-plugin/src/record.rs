@@ -232,6 +232,13 @@ fn records(directory: &Path) -> impl Iterator<Item = (PathBuf, Record)> {
         })
 }
 
+/// The names of all machines that are remembered.
+pub fn names() -> Vec<String> {
+    let directory = directory();
+    let names = records(&directory).filter_map(|(_, record)| record.its_name().map(str::to_owned));
+    names.collect()
+}
+
 /// The machine's record, or nothing when there is none to read, as when another computer set it up.
 pub fn load(provider: &str, machine: &Machine) -> Option<Record> {
     let text = std::fs::read(file(provider, &machine.id)).ok()?;

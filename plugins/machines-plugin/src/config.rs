@@ -2,7 +2,10 @@
 //!
 //! The same settings can be given for all machines, for those of one provider and for one profile.
 //! Each level is merged over the one before it.
-use crate::claude::ClaudeSignIn;
+use crate::{
+    claude::ClaudeSignIn,
+    placement::config::{NeedConfig, PlacementConfig},
+};
 use bcode_config::{BcodeConfig, ConfigLoadOverrides};
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -31,8 +34,12 @@ const ADDED: [&str; 2] = ["config", "instructions"];
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MachinesConfig {
-    /// Provider for new machines. Needed only when several are ready.
+    /// Provider for new machines. Without it and `target`, one is chosen among those that are ready.
     pub provider: Option<String>,
+    /// Target or group of `placement` for new machines, in place of a provider.
+    pub target: Option<String>,
+    /// What the work needs of a machine.
+    pub need: NeedConfig,
     /// Name of the machine new ones copy, unless told otherwise.
     pub copy_of: Option<String>,
     /// Provider's name for the size of new machines.
@@ -249,7 +256,12 @@ pub struct Settings {
     pub layers: BTreeMap<String, LayerConfig>,
     /// Where prepared machines and saved work are kept. Needed only when several stores are ready.
     pub store: Option<String>,
+    /// Where new machines may go, and what that may cost.
+    pub placement: PlacementConfig,
 }
+
+/// The settings that choose a place, of which a level has one at most.
+const PLACES: [&str; 2] = ["provider", "target"];
 
 impl Settings {
     /// Read the user's settings. They decide what runs on machines that are signed in as the user
@@ -286,6 +298,8 @@ impl Settings {
         let layers = take(&mut general, "layers")?;
         let usual_profile = take(&mut general, "profile")?;
         let store = take(&mut general, "store")?;
+        let placement: PlacementConfig = take(&mut general, "placement")?;
+        placement.check()?;
         let providers: BTreeMap<String, Table> = take(&mut general, "providers")?;
         let mut profiles = BTreeMap::new();
         for (name, mut settings) in take::<BTreeMap<String, Table>>(&mut general, "profiles")? {
@@ -294,12 +308,25 @@ impl Settings {
             profiles.insert(name, Profile { layers, settings });
         }
         // A mistake shows now, and not only once a machine uses that level.
-        typed(&general)?;
+        let check = |settings: &Table| {
+            let settings = typed(settings)?;
+            if let Some(target) = &settings.target {
+                placement.knows(target)?;
+                if settings.provider.is_some() {
+                    return Err("it has a `provider` and a `target`; keep one".to_owned());
+                }
+            }
+            settings.need.check()
+        };
+        check(&general)?;
         for (name, settings) in &providers {
-            typed(settings).map_err(|error| format!("the provider {name}: {error}"))?;
+            if settings.contains_key("target") {
+                return Err(format!("the provider {name}: it cannot have a `target`"));
+            }
+            check(settings).map_err(|error| format!("the provider {name}: {error}"))?;
         }
         for (name, profile) in &profiles {
-            typed(&profile.settings).map_err(|error| format!("the profile {name}: {error}"))?;
+            check(&profile.settings).map_err(|error| format!("the profile {name}: {error}"))?;
         }
         Ok(Self {
             general,
@@ -308,6 +335,7 @@ impl Settings {
             usual_profile,
             layers,
             store,
+            placement,
         })
     }
 
@@ -334,6 +362,39 @@ impl Settings {
         profile
             .and_then(|name| self.profiles.get(name))
             .map_or_default(|profile| profile.layers.clone())
+    }
+
+    /// The target and the provider that are configured, of which there is one at most. A profile
+    /// comes before the project, and that before the general settings.
+    pub fn usual_place(
+        &self,
+        profile: Option<&str>,
+        repository: Option<&str>,
+    ) -> (Option<String>, Option<String>) {
+        let of = |settings: &Table| {
+            let [provider, target] = PLACES.map(|name| {
+                let value = settings.get(name).and_then(Value::as_str);
+                value.map(str::to_owned)
+            });
+            (target.is_some() || provider.is_some()).then_some((target, provider))
+        };
+        let profile = profile.and_then(|name| self.profiles.get(name));
+        let project = repository.and_then(|name| self.placement.projects.get(name));
+        profile
+            .and_then(|profile| of(&profile.settings))
+            .or_else(|| Some((Some(project?.target.clone()?), None)))
+            .or_else(|| of(&self.general))
+            .unwrap_or_default()
+    }
+
+    /// What a profile's work needs, and what all work needs.
+    pub fn needs(&self, profile: Option<&str>) -> [NeedConfig; 2] {
+        let of = |settings: &Table| typed(settings).map_or_default(|settings| settings.need);
+        let profile = profile.and_then(|name| self.profiles.get(name));
+        [
+            profile.map_or_default(|profile| of(&profile.settings)),
+            of(&self.general),
+        ]
     }
 
     /// The settings before the provider is known, which may choose it.
@@ -399,6 +460,11 @@ impl Settings {
                 clear(&mut settings);
             }
             let mut level = level.clone();
+            if PLACES.iter().any(|name| level.contains_key(*name)) {
+                for name in PLACES {
+                    settings.remove(name);
+                }
+            }
             for name in ADDED {
                 if let (Some(Value::Array(before)), Some(Value::Array(after))) =
                     (settings.get(name), level.get_mut(name))

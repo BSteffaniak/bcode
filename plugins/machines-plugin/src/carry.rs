@@ -4,9 +4,10 @@
 //! computer: a process in the background waits until a machine is about to end. When this computer
 //! was off then, it goes on with what the machine saved last.
 use crate::{
-    cli::{Continue, Create, able_to_replace, create, now, settings_of},
+    cli::{Continue, Create, Fresh, able_to_replace, create, now, settings_of},
     config::Settings,
     find::{Answers, Looked, Purpose, find, look_up},
+    placement::starts::Starts,
     providers::{Provider, Providers},
     record::{self, Named, Record},
     setup, stores,
@@ -31,6 +32,8 @@ const LATE: u64 = 24 * 60 * 60;
 /// Set for the process that waits, and for what it starts.
 const WATCHED: &str = "BCODE_MACHINE_WATCH";
 const POLL: Duration = Duration::from_secs(20);
+/// Seconds between two looks at what became of starts whose command ended.
+const SETTLE_EVERY: u64 = 10 * 60;
 /// Longest pause between attempts that fail, in seconds.
 const LONGEST_PAUSE: u64 = 15 * 60;
 
@@ -293,12 +296,9 @@ async fn running(
 
 /// What makes a machine like the one that was recorded, but for what is asked for.
 fn like(record: &Record, work: &Work, asked: Continue, name: String) -> Create {
-    Create {
-        name,
+    let fresh = Fresh {
         profile: record.profile.clone(),
         with: record.with.clone(),
-        copy_of: None,
-        snapshot: None,
         plain: record.plain,
         // A size or project of one provider is not for another.
         size: asked.size,
@@ -308,15 +308,17 @@ fn like(record: &Record, work: &Work, asked: Continue, name: String) -> Create {
         provider: asked.provider.or_else(|| Some(work.provider.clone())),
         hours: asked.hours.or(record.hours),
         claude: record.claude,
-        instructions: Vec::new(),
+        agent: record.agent.clone(),
+        yes: asked.yes,
+        ..Fresh::default()
+    };
+    Create {
+        name: Some(name),
+        fresh,
         told: record.instructions.clone(),
         layer: record.layer.clone(),
-        agent: record.agent.clone(),
-        task: None,
-        task_file: None,
-        no_setup: false,
-        yes: asked.yes,
         origin: record.origin.clone(),
+        ..Create::default()
     }
 }
 
@@ -332,6 +334,7 @@ pub fn wake() {
         record::with_work()
             .iter()
             .any(|(work, record)| is_waiting(work, record))
+            || Starts::here().need_care(now())
     };
     // What that process starts must not start another one.
     if std::env::var_os(WATCHED).is_none()
@@ -345,12 +348,18 @@ pub fn wake() {
 /// Start the process that moves work on, unless it runs.
 fn start_watch() -> Result<(), String> {
     use std::os::unix::process::CommandExt as _;
+    // The program of a test runs tests, whatever it is told.
+    if cfg!(test) {
+        return Ok(());
+    }
     let start = || {
         let log = record::directory().join("watch.log");
         let log = OpenOptions::new().create(true).append(true).open(log)?;
         std::process::Command::new(std::env::current_exe()?)
             .args(["machine", "watch"])
             .env(WATCHED, "1")
+            // It goes on for the user, also when an agent's command started it.
+            .env_remove("BCODE_SESSION_ID")
             .current_dir("/")
             // Closing the terminal does not end it.
             .process_group(0)
@@ -373,6 +382,7 @@ pub async fn watch() -> Result<(), String> {
     let program = std::env::current_exe().map_err(error)?;
     // When to try again after a failure, and how long to wait after another one.
     let mut failed: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut settles = 0;
     loop {
         let waiting: Vec<_> = record::with_work()
             .into_iter()
@@ -380,8 +390,17 @@ pub async fn watch() -> Result<(), String> {
             .map(|(work, _)| work)
             .collect();
         // An update replaced the program: the next one started takes over.
-        if waiting.is_empty() || !program.exists() {
+        let has_starts = Starts::here().need_care(now());
+        if waiting.is_empty() && !has_starts || !program.exists() {
             return Ok(());
+        }
+        if has_starts && now() >= settles {
+            settles = now() + SETTLE_EVERY;
+            let settle = tokio::process::Command::new(&program)
+                .args(["machine", "settle"])
+                .status();
+            // What it could not find out, the next one does.
+            let _ = settle.await;
         }
         for work in waiting {
             // Time goes on while this computer sleeps, so this looks at the clock.
@@ -637,12 +656,12 @@ mod tests {
             ..Work::default()
         };
         let next = like(&record, &work, Continue::default(), "next".to_owned());
-        assert_eq!(next.profile, record.profile);
-        assert_eq!(next.with, record.with);
+        assert_eq!(next.fresh.profile, record.profile);
+        assert_eq!(next.fresh.with, record.with);
         assert_eq!(next.told, record.instructions);
         assert_eq!(next.layer, record.layer);
-        assert_eq!(next.agent, record.agent);
+        assert_eq!(next.fresh.agent, record.agent);
         assert!(next.task.is_none(), "its sessions go on instead");
-        assert_eq!(next.provider.as_deref(), Some("one"));
+        assert_eq!(next.fresh.provider.as_deref(), Some("one"));
     }
 }

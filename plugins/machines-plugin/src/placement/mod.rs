@@ -1,0 +1,534 @@
+//! Choosing where work runs, by rules that the user can configure: `docs/machine-placement.md`.
+//!
+//! It knows no provider. All it knows comes from the contract and the user's settings. What nobody
+//! told is not known, and never zero.
+pub mod config;
+pub mod decide;
+pub mod limits;
+pub mod show;
+pub mod size;
+pub mod starts;
+
+use crate::{
+    config::Settings,
+    providers::{self, Provider, Providers},
+    record::{self, Named},
+};
+use bcode_machine_models::{Ability, RoomRequest, SizesRequest};
+use config::{NeedConfig, PlacementConfig};
+use decide::{Chosen, Decision, Facts, Question, Target, Told};
+use futures_util::future::{join, join_all};
+use size::Need;
+use starts::{Held, Ledger, Start, Starts};
+use std::{collections::BTreeMap, time::Duration};
+
+/// How long providers may take to tell what is needed to choose. Without it, that is not known.
+const TELL_LIMIT: Duration = Duration::from_secs(5);
+
+/// The repository of a Git address, as host and path in small letters without `.git`.
+pub fn repository(address: &str) -> Option<String> {
+    let address = address.trim().trim_end_matches('/');
+    let (host, path) = match address.split_once("://") {
+        Some((_, rest)) => rest.split_once('/')?,
+        // `git@github.com:me/web`, or without a user.
+        None => match address.split_once(':') {
+            Some((host, path)) if !host.contains('/') => (host, path),
+            _ => address.split_once('/')?,
+        },
+    };
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    let host = host.split_once(':').map_or(host, |(host, _)| host);
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let is_one = host.starts_with(|first: char| first.is_ascii_alphanumeric())
+        && host.contains('.')
+        && !path.is_empty()
+        && !path.contains(char::is_whitespace);
+    is_one.then(|| format!("{host}/{path}").to_lowercase())
+}
+
+/// Where the user wants a machine, by one of these names at most.
+#[derive(Clone, Debug, Default)]
+pub struct Wish {
+    /// A target, a group or a provider.
+    pub on: Option<String>,
+    pub target: Option<String>,
+    pub provider: Option<String>,
+}
+
+/// The places that are considered.
+#[derive(Debug, Default)]
+pub struct Places {
+    pub targets: Vec<Target>,
+    /// Whether they are in the order of the user.
+    pub is_ordered: bool,
+    pub chosen: Chosen,
+    /// The one provider that was named or configured.
+    pub provider: Option<String>,
+    /// Whether the general size and project are not for them, as another place was named.
+    pub is_elsewhere: bool,
+}
+
+impl Places {
+    /// Leave out all but those of the provider that has what is to be copied.
+    ///
+    /// # Errors
+    /// When none is left. Then nothing changed.
+    pub fn keep_only(&mut self, provider: &str) -> Result<(), String> {
+        let is_there = |target: &Target| target.settings.provider == provider;
+        if !self.targets.iter().any(is_there) {
+            return Err(format!(
+                "it is on {provider}, and copies stay with their provider"
+            ));
+        }
+        self.targets.retain(is_there);
+        Ok(())
+    }
+}
+
+/// Whether an agent of a session runs this command. That prevents mistakes and is no protection.
+pub fn is_agent() -> bool {
+    std::env::var_os("BCODE_SESSION_ID").is_some_and(|id| !id.is_empty())
+}
+
+/// What a name after `--on` means.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Meaning {
+    /// One that this computer remembers, or whose provider was named too.
+    Machine,
+    Target,
+    Group,
+    Provider,
+    /// None of what is known without asking a service.
+    Unknown,
+}
+
+/// What a name means, going by what is known here.
+///
+/// # Errors
+/// When it means several things, with the ways to say each.
+pub fn meaning(
+    name: &str,
+    config: &PlacementConfig,
+    providers: &[&str],
+    is_machine: bool,
+) -> Result<Meaning, String> {
+    if name.contains('/') {
+        return Ok(Meaning::Machine);
+    }
+    let target = config.targets.get(name);
+    let is_provider = providers.contains(&name);
+    let mut meanings = Vec::new();
+    if is_machine {
+        meanings.push((
+            Meaning::Machine,
+            format!("`--on PROVIDER/{name}` for the machine"),
+        ));
+    }
+    if target.is_some() || config.groups.contains_key(name) {
+        let (meaning, word) = if target.is_some() {
+            (Meaning::Target, "target")
+        } else {
+            (Meaning::Group, "group")
+        };
+        meanings.push((meaning, format!("`--target {name}` for the {word}")));
+    }
+    // A target of the same name on that provider is the narrower one.
+    if is_provider && target.is_none_or(|target| target.provider != name) {
+        meanings.push((
+            Meaning::Provider,
+            format!("`--provider {name}` for the provider"),
+        ));
+    }
+    match meanings.len() {
+        0 => Ok(Meaning::Unknown),
+        1 => Ok(meanings.swap_remove(0).0),
+        _ => {
+            let ways: Vec<_> = meanings.into_iter().map(|(_, way)| way).collect();
+            Err(format!(
+                "{name} means several things; use {}",
+                ways.join(", or ")
+            ))
+        }
+    }
+}
+
+/// The place that a name after `--on` stands for, which is no machine.
+async fn place_on(
+    providers: &Providers<'_>,
+    config: &PlacementConfig,
+    on: &str,
+) -> Result<Wish, String> {
+    let (mut target, mut provider) = (None, None);
+    match meaning_of(providers, config, on).await? {
+        Meaning::Machine => {
+            return Err(format!(
+                "{on} is a machine that is there, and this makes a new one"
+            ));
+        }
+        Meaning::Target | Meaning::Group => target = Some(on.to_owned()),
+        Meaning::Provider => provider = Some(on.to_owned()),
+        Meaning::Unknown => {
+            return Err(format!(
+                "nothing is called {on}: no target, no group and no provider"
+            ));
+        }
+    }
+    Ok(Wish {
+        on: None,
+        target,
+        provider,
+    })
+}
+
+/// What a name after `--on` means, as far as this computer knows it.
+///
+/// # Errors
+/// When it means several things.
+pub async fn meaning_of(
+    providers: &Providers<'_>,
+    config: &PlacementConfig,
+    on: &str,
+) -> Result<Meaning, String> {
+    let all = providers.all().await;
+    let ids: Vec<_> = all.iter().map(|one| &*one.info.provider_id).collect();
+    // Records of earlier versions may not tell a name, which must not make every name a machine.
+    let is_machine = record::all_named(Named::new(on)).map_or(true, |found| !found.is_empty());
+    meaning(on, config, &ids, is_machine)
+}
+
+/// The places for a new machine. What is `configured` is a target or a provider.
+///
+/// # Errors
+/// When a name is not known, or nothing is ready.
+pub async fn places(
+    providers: &Providers<'_>,
+    config: &PlacementConfig,
+    wish: &Wish,
+    configured: (Option<String>, Option<String>),
+) -> Result<Places, String> {
+    let on = match &wish.on {
+        Some(on) => place_on(providers, config, on).await?,
+        None => wish.clone(),
+    };
+    let is_typed = on.target.is_some() || on.provider.is_some();
+    let (target, provider) = if is_typed {
+        (on.target, on.provider)
+    } else {
+        configured
+    };
+    // What an agent types obeys the rules, as what is configured does.
+    let chosen = if is_typed && !is_agent() {
+        Chosen::Typed
+    } else {
+        Chosen::Only
+    };
+    if let Some(name) = target {
+        return of_target(config, &name, chosen);
+    }
+    if provider.is_some() {
+        let named = providers::choose(providers, provider.as_deref(), false).await?;
+        let id = &named.info.provider_id;
+        return Ok(Places {
+            targets: vec![Target::of_provider(id)],
+            is_ordered: true,
+            chosen,
+            provider: Some(id.clone()),
+            is_elsewhere: is_typed,
+        });
+    }
+    let all = providers.all().await.into_iter();
+    let ready: Vec<_> = all
+        .filter(|one| !one.info.existing && one.info.problem.is_none())
+        .map(|one| Target::of_provider(&one.info.provider_id))
+        .collect();
+    if ready.is_empty() {
+        // This says why.
+        providers::choose(providers, None, false).await?;
+    }
+    let is_only = ready.len() == 1;
+    Ok(Places {
+        targets: ready,
+        is_ordered: false,
+        chosen: if is_only { Chosen::Only } else { Chosen::Rules },
+        provider: None,
+        is_elsewhere: !is_only,
+    })
+}
+
+fn of_target(config: &PlacementConfig, name: &str, chosen: Chosen) -> Result<Places, String> {
+    config.knows(name)?;
+    let of = |name: &str| Target {
+        name: name.to_owned(),
+        is_configured: true,
+        settings: config.targets.get(name).cloned().unwrap_or_default(),
+        hours: None,
+    };
+    let group = config.groups.get(name);
+    let targets = group.map_or_else(
+        || vec![of(name)],
+        |group| group.of.iter().map(|name| of(name)).collect(),
+    );
+    Ok(Places {
+        provider: (group.is_none()).then(|| targets[0].settings.provider.clone()),
+        targets,
+        is_ordered: true,
+        // A group still leaves something to choose, so its limits hold.
+        chosen: if group.is_some() {
+            Chosen::Rules
+        } else {
+            chosen
+        },
+        is_elsewhere: true,
+    })
+}
+
+/// What work needs: what was typed, then the profile, the project and what holds for all.
+pub fn need(
+    settings: &Settings,
+    typed: &NeedConfig,
+    profile: Option<&str>,
+    repository: Option<&str>,
+    hours: f64,
+) -> Need {
+    let project = repository.and_then(|name| settings.placement.projects.get(name));
+    let project = project.map_or_default(|project| project.need.clone());
+    let [profile, general] = settings.needs(profile);
+    let levels = [
+        ("flag", typed),
+        ("profile", &profile),
+        ("project", &project),
+        ("settings", &general),
+        ("settings", &settings.placement.need),
+    ];
+    Need::new(levels, hours)
+}
+
+/// A place that is looked for, with all that is known for it.
+pub struct Search<'s> {
+    pub config: &'s PlacementConfig,
+    pub places: Places,
+    pub question: Question,
+    pub told: BTreeMap<String, Told>,
+    pub starts: Starts,
+}
+
+impl Search<'_> {
+    /// Ask the providers of all places at once. `does` is what they have to be able to do.
+    pub async fn ask(&mut self, providers: &Providers<'_>, does: &[Ability], origin: Option<&str>) {
+        let all = providers.all().await;
+        let asks_room = self.places.chosen == Chosen::Rules;
+        let asked = self.places.targets.iter().map(async |target| {
+            let id = &target.settings.provider;
+            let provider = all.iter().find(|one| one.info.provider_id == *id);
+            let told = match provider {
+                Some(provider) => {
+                    // Without rules for it, the service itself says when it is full.
+                    let asks_room = asks_room || target.is_configured;
+                    tell(provider, target, &self.question, does, origin, asks_room).await
+                }
+                None => Told {
+                    cannot: Some(format!("no provider is called {id}")),
+                    ..Told::default()
+                },
+            };
+            (target.name.clone(), told)
+        });
+        self.told = join_all(asked).await.into_iter().collect();
+    }
+
+    /// Whether it matters that work can move on to another machine.
+    pub fn may_end(&self) -> bool {
+        let sizes = self.told.values().filter_map(|told| told.sizes.as_ref());
+        let mut sizes = sizes.flat_map(|list| &list.sizes);
+        self.told.values().any(|told| told.disposable)
+            || sizes.any(|size| size.may_end_early.is_some())
+    }
+
+    /// Decide by what these starts reserve.
+    pub fn decide(&self, ledger: &Ledger) -> Decision {
+        let facts = Facts {
+            question: &self.question,
+            config: self.config,
+            told: &self.told,
+            commitments: &ledger.commitments(),
+            unread: &ledger.unread,
+        };
+        decide::decide(&facts, &self.places.targets, self.places.is_ordered)
+    }
+
+    /// Decide, and reserve the first place. `name` gives the new machine one that is free.
+    ///
+    /// # Errors
+    /// When nothing can be written.
+    pub fn reserve(
+        &self,
+        name: impl FnOnce(&Ledger) -> String,
+    ) -> Result<(Decision, Option<Held>), String> {
+        self.starts.reserve(|ledger| {
+            let decision = self.decide(ledger);
+            let start = decision.ranked.first().map(|first| {
+                let removed = decision.removed.iter();
+                let removed = removed.map(|one| (one.target.name.clone(), one.reason.text.clone()));
+                Start {
+                    why: show::line(first, &decision.why),
+                    need: self.question.need.clone(),
+                    removed: removed.collect(),
+                    commitment: first.commitment.clone(),
+                    ..Start::new(&name(ledger), self.question.now)
+                }
+            });
+            (decision, start)
+        })
+    }
+
+    /// This place failed, so that another one is taken.
+    pub fn refuse(&mut self, target: &str, why: String) {
+        if let Some(told) = self.told.get_mut(target) {
+            told.cannot = Some(why);
+        }
+    }
+
+    /// Go to this place, as the user says so, whatever is against it.
+    pub fn insist(&mut self, target: &Target) {
+        self.places.targets = vec![target.clone()];
+        self.places.chosen = Chosen::Typed;
+        self.question.chosen = Chosen::Typed;
+    }
+}
+
+async fn in_time<T>(answer: impl Future<Output = Option<Result<T, String>>>) -> Option<T> {
+    tokio::time::timeout(TELL_LIMIT, answer).await.ok()??.ok()
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // It was checked.
+async fn tell(
+    provider: &Provider<'_>,
+    target: &Target,
+    question: &Question,
+    does: &[Ability],
+    origin: Option<&str>,
+    asks_room: bool,
+) -> Told {
+    let info = &provider.info;
+    let hours = target.hours.unwrap_or(question.need.hours);
+    let seconds = (hours * 3600.0) as u64;
+    let refused = does.iter().find_map(|does| {
+        let seconds = (*does == Ability::Create).then_some(seconds);
+        provider.able(*does, seconds).err()
+    });
+    let cannot = if info.existing {
+        Some("its machines are computers that you have already".to_owned())
+    } else {
+        provider.problem().or(refused)
+    };
+    if cannot.is_some() {
+        return Told {
+            cannot,
+            ..Told::default()
+        };
+    }
+    let project = target.settings.project.clone();
+    let origin = origin.map(str::to_owned);
+    let request = SizesRequest {
+        project: project.clone(),
+        origin: origin.clone(),
+    };
+    let allowance = async {
+        if provider.tells_allowance() {
+            Some(provider.allowance().await)
+        } else {
+            None
+        }
+    };
+    let (sizes, allowance) = join(in_time(provider.sizes(request)), in_time(allowance)).await;
+    let mut told = Told {
+        cannot,
+        disposable: info.disposable,
+        sizes,
+        allowance,
+        room: None,
+    };
+    if !asks_room {
+        return told;
+    }
+    let size = decide::size_of(question, target, &told);
+    let place = told
+        .sizes
+        .as_ref()
+        .and_then(|sizes| sizes.project.clone())
+        .or(project);
+    let request = RoomRequest {
+        size: Some(size).filter(|size| !size.is_empty()),
+        project: place,
+        origin,
+    };
+    told.room = in_time(provider.room(request)).await;
+    told
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_is_told_as_the_repository_that_it_is_of() {
+        for address in [
+            "https://github.com/Me/Web.git",
+            "https://github.com/me/web/",
+            "git@github.com:me/web.git",
+            "ssh://git@github.com:22/me/web",
+            "github.com/me/web",
+        ] {
+            assert_eq!(
+                repository(address).as_deref(),
+                Some("github.com/me/web"),
+                "{address}"
+            );
+        }
+        for address in ["", "/home/me/web", "../web", "web", "file:///home/me/web"] {
+            assert_eq!(repository(address), None, "{address}");
+        }
+        assert_eq!(
+            repository("git@gitlab.example.org:group/part/web.git").as_deref(),
+            Some("gitlab.example.org/group/part/web")
+        );
+    }
+
+    #[test]
+    fn a_name_means_one_thing_or_the_ways_to_say_each_are_told() {
+        let config: PlacementConfig = toml::from_str(
+            r#"
+            [targets.web]
+            provider = "boat"
+            [targets.boat]
+            provider = "boat"
+            [targets.github]
+            provider = "boat"
+            [groups.usual]
+            of = ["web"]
+            "#,
+        )
+        .expect("rules");
+        let of =
+            |name: &str, is_machine| meaning(name, &config, &["boat", "github", "ssh"], is_machine);
+        assert_eq!(of("boat/web", false), Ok(Meaning::Machine));
+        assert_eq!(of("web", false), Ok(Meaning::Target));
+        assert_eq!(of("usual", false), Ok(Meaning::Group));
+        assert_eq!(of("ssh", false), Ok(Meaning::Provider));
+        assert_eq!(
+            of("boat", false),
+            Ok(Meaning::Target),
+            "it is the narrower one"
+        );
+        assert_eq!(of("other", true), Ok(Meaning::Machine));
+        assert_eq!(of("other", false), Ok(Meaning::Unknown));
+        let error = of("web", true).expect_err("two");
+        assert!(
+            error.contains("--on PROVIDER/web") && error.contains("--target web"),
+            "{error}"
+        );
+        let error = of("github", false).expect_err("two");
+        assert!(error.contains("--provider github"), "{error}");
+    }
+}

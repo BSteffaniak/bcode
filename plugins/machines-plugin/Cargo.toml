@@ -40,9 +40,10 @@ sha2                       = { workspace = true }
 tempfile                   = { workspace = true }
 tokio                      = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 toml                       = { workspace = true, features = ["display"] }
+uuid                       = { workspace = true, features = ["std", "v4"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["process", "std"] }
+rustix = { workspace = true, features = ["process", "std", "time"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

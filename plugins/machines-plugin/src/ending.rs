@@ -173,6 +173,31 @@ pub fn agree_to(words: (&str, &str), lost: &[Lost], yes: bool) -> Result<(), Str
     ask(words, lost, yes, input, &mut std::io::stderr())
 }
 
+/// Ask a question that is answered with yes or no. Without a terminal, the answer is no.
+///
+/// # Errors
+/// When it cannot be asked.
+pub fn confirm(question: &str) -> Result<bool, String> {
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        return Ok(false);
+    }
+    says_yes(question, &mut stdin.lock(), &mut std::io::stderr())
+}
+
+fn says_yes(
+    question: &str,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<bool, String> {
+    let mut line = String::new();
+    write!(output, "{question} [y/N] ")
+        .and_then(|()| output.flush())
+        .and_then(|()| input.read_line(&mut line))
+        .map_err(|error| error.to_string())?;
+    Ok(matches!(&*line.trim().to_lowercase(), "y" | "yes"))
+}
+
 fn ask(
     (does, done): (&str, &str),
     lost: &[Lost],
@@ -210,12 +235,7 @@ fn ask(
         [one] => printable(&one.name),
         several => format!("all {} machines", several.len()),
     };
-    let mut line = String::new();
-    let asked = write!(output, "{question}{does} {which}? [y/N] ")
-        .and_then(|()| output.flush())
-        .and_then(|()| input.read_line(&mut line));
-    asked.map_err(|error| error.to_string())?;
-    if matches!(&*line.trim().to_lowercase(), "y" | "yes") {
+    if says_yes(&format!("{question}{does} {which}?"), &mut input, output)? {
         Ok(())
     } else {
         Err(format!("nothing was {done}"))

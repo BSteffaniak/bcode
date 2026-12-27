@@ -1,0 +1,266 @@
+//! Beginning on a machine that nobody named: with the project that the user is in.
+use crate::{
+    layers::checkout_name,
+    placement::repository,
+    providers::Provider,
+    setup::{login, quote, remote},
+};
+use bcode_machine_models::Machine;
+use std::path::Path;
+
+/// The checkout that a command runs in.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Here {
+    /// Address of its remote, without any sign-in that it holds.
+    pub origin: Option<String>,
+    branch: Option<String>,
+    /// Commits that no branch of the remote is known to have, and files that were changed.
+    unsent: (usize, usize),
+}
+
+/// What Git prints, unless it fails.
+async fn git(directory: &Path, arguments: &[&str]) -> Option<String> {
+    let output = tokio::process::Command::new("git")
+        .current_dir(directory)
+        .args(arguments)
+        .stderr(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_owned();
+    (output.status.success() && !text.is_empty()).then_some(text)
+}
+
+impl Here {
+    pub async fn read(directory: &Path) -> Self {
+        let origin = git(directory, &["remote", "get-url", "origin"]).await;
+        let branch = git(directory, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await;
+        let commits = ["rev-list", "--count", "HEAD", "--not", "--remotes=origin"];
+        let commits = git(directory, &commits).await;
+        let changed = git(directory, &["status", "--porcelain"]).await;
+        Self {
+            origin: origin.map(|address| crate::cli::without_sign_in(&address)),
+            branch,
+            unsent: (
+                commits.and_then(|count| count.parse().ok()).unwrap_or(0),
+                changed.map_or(0, |changed| changed.lines().count()),
+            ),
+        }
+    }
+
+    /// What stays behind, for people.
+    fn left_behind(&self) -> Option<String> {
+        let count = |count: usize, one: &str, many: &str| match count {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            count => Some(format!("{count} {many}")),
+        };
+        let (commits, files) = self.unsent;
+        let each = [
+            count(commits, "commit", "commits"),
+            count(files, "changed file", "changed files"),
+        ];
+        let each: Vec<_> = each.into_iter().flatten().collect();
+        (!each.is_empty()).then(|| each.join(" and "))
+    }
+
+    /// Have the project on a machine, on the same branch. Returns its directory there, relative to
+    /// the home directory, or nothing outside of a project.
+    ///
+    /// # Errors
+    /// When it is not there afterwards.
+    pub async fn bring(
+        &self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+    ) -> Result<Option<String>, String> {
+        let Some(address) = &self.origin else {
+            return Ok(None);
+        };
+        let Some(project) = repository(address) else {
+            eprintln!(
+                "{}: this checkout is not from a server that it can reach, so it is not there",
+                machine.name
+            );
+            return Ok(None);
+        };
+        let directory = checkout_name(address)
+            .ok_or_else(|| format!("no directory can be named after {address}"))?;
+        // A layer or the provider may have brought it.
+        let there = format!(
+            "git -C {} remote get-url origin 2>/dev/null || :",
+            quote(&directory)
+        );
+        let there = remote(provider, machine, &login(&there), &[]).await?;
+        let there = there.lines().filter_map(repository).next_back();
+        if let Some(other) = there.filter(|other| *other != project) {
+            return Err(format!("~/{directory} there is {other}, and not {project}"));
+        }
+        let command = login(&bring_command(address, &directory, self.branch.as_deref()));
+        let output = remote(provider, machine, &command, &[]).await?;
+        if let Some(branch) = &self.branch
+            && output.lines().any(|line| line == NO_BRANCH)
+        {
+            eprintln!(
+                "{}: the server does not have the branch {branch}, so it begins on the usual one",
+                machine.name
+            );
+        }
+        if let Some(left) = self.left_behind() {
+            eprintln!(
+                "{}: it does not have {left}, which are only on this computer",
+                machine.name
+            );
+        }
+        Ok(Some(directory))
+    }
+}
+
+const NO_BRANCH: &str = "BCODE_NO_BRANCH";
+
+/// Clones the repository unless it is there, and goes to the branch. Whatever is there already stays:
+/// a machine that was copied may have work on it.
+fn bring_command(address: &str, directory: &str, branch: Option<&str>) -> String {
+    let (address, directory) = (quote(address), quote(directory));
+    let to_branch = branch.map_or_else(String::new, |branch| {
+        let remote = quote(&format!("origin/{branch}"));
+        let spec = quote(&format!(
+            "+refs/heads/{branch}:refs/remotes/origin/{branch}"
+        ));
+        let branch = quote(branch);
+        format!(
+            "if git fetch -q origin {spec} </dev/null >&2; then\n\
+             git checkout -q {branch} -- 2>/dev/null || \
+             git checkout -q -b {branch} {remote} >&2 || exit 1\n\
+             git merge -q --ff-only {remote} >&2 || :\n\
+             else echo {NO_BRANCH}; fi\n"
+        )
+    });
+    format!(
+        "export GIT_TERMINAL_PROMPT=0\n\
+         [ -e {directory}/.git ] || git clone -q -- {address} {directory} </dev/null >&2 || exit 1\n\
+         cd {directory} || exit 1\n{to_branch}"
+    )
+}
+
+/// What a new machine is called when nobody says it: after the project, with a number.
+pub fn free_name(origin: Option<&str>, is_taken: impl Fn(&str) -> bool) -> String {
+    let base = origin.and_then(checkout_name).unwrap_or_default();
+    // The number needs some room, and providers may allow less than Bcode does.
+    let base: String = base
+        .to_lowercase()
+        .replace(['.', '_'], "-")
+        .chars()
+        .take(40)
+        .collect();
+    let base = base.trim_matches('-');
+    let base = if base.is_empty() { "machine" } else { base };
+    let mut number = 1_u64;
+    loop {
+        let name = format!("{base}-{number}");
+        if !is_taken(&name) {
+            return name;
+        }
+        number += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn run(directory: &Path, words: &[&str]) {
+        let done = Command::new("git")
+            .current_dir(directory)
+            .args([
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@b.c",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(words)
+            .output()
+            .expect("git");
+        assert!(
+            done.status.success(),
+            "{words:?}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    }
+
+    /// Does what a machine would, in this directory.
+    fn bring(home: &Path, address: &str, branch: Option<&str>) -> (bool, String) {
+        let done = Command::new("sh")
+            .current_dir(home)
+            .args(["-c", &bring_command(address, "web", branch)])
+            .output()
+            .expect("sh");
+        (
+            done.status.success(),
+            String::from_utf8_lossy(&done.stdout).into_owned(),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_project_is_cloned_on_the_branch_that_the_user_is_on() {
+        let directory = tempfile::tempdir().expect("directory");
+        let at = |name: &str| directory.path().join(name);
+        std::fs::create_dir_all(at("web")).expect("directory");
+        std::fs::create_dir_all(at("home")).expect("directory");
+        run(&at("web"), &["init", "-q"]);
+        run(&at("web"), &["commit", "-q", "--allow-empty", "-m", "one"]);
+        run(&at("web"), &["checkout", "-q", "-b", "fix/tabs"]);
+        std::fs::write(at("web").join("a"), "1").expect("written");
+        run(&at("web"), &["add", "a"]);
+        run(&at("web"), &["commit", "-q", "-m", "two"]);
+        run(&at("web"), &["checkout", "-q", "main"]);
+        let address = at("web").display().to_string();
+        assert_eq!(
+            bring(&at("home"), &address, Some("fix/tabs")),
+            (true, String::new())
+        );
+        assert!(at("home/web/a").exists());
+        // Again, as where a layer brought it, and to a branch that only exists here.
+        assert_eq!(
+            bring(&at("home"), &address, Some("fix/tabs")),
+            (true, String::new())
+        );
+        let (done, said) = bring(&at("home"), &address, Some("mine"));
+        assert!(done && said.trim() == NO_BRANCH, "{said}");
+
+        run(directory.path(), &["clone", "-q", &address, "here"]);
+        run(
+            &at("here"),
+            &["commit", "-q", "--allow-empty", "-m", "three"],
+        );
+        std::fs::write(at("here").join("b"), "1").expect("written");
+        let here = Here::read(&at("here")).await;
+        assert_eq!(here.branch.as_deref(), Some("main"));
+        assert_eq!(
+            here.left_behind().as_deref(),
+            Some("1 commit and 1 changed file")
+        );
+        assert_eq!(Here::default().left_behind(), None);
+    }
+
+    #[test]
+    fn a_machine_is_named_after_its_project() {
+        let free = |origin, taken: &[&str]| free_name(origin, |name| taken.contains(&name));
+        assert_eq!(
+            free(Some("git@github.com:me/Web.App.git"), &[]),
+            "web-app-1"
+        );
+        assert_eq!(
+            free(Some("https://github.com/me/web"), &["web-1", "web-2"]),
+            "web-3"
+        );
+        assert_eq!(free(None, &["machine-1"]), "machine-2");
+        let long = free(Some(&format!("https://a.b/me/{}", "x".repeat(90))), &[]);
+        assert!(crate::cli::check_name(&long).is_ok(), "{long}");
+    }
+}

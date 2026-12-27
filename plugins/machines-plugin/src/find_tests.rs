@@ -1,17 +1,29 @@
 use super::*;
 use crate::providers::Host;
 use bcode_machine_models::{
-    Ability, AccountCheck, ActionRequest, ActionResult, KeptMachine, KeptMachines, MachineAbility,
-    MachineAllowance, MachineAmount, MachineCommand, MachineCreateRequest, MachineDeleted,
-    MachineList, MachineLog, MachineProviderInfo, MachineState, MachineUsage, Offers,
-    RenameRequest, SignedOut, SleepingMachines, Snapshot, SnapshotCreateRequest, SnapshotList,
-    SnapshotSaveRequest, SnapshotState, account, actions, allowances, care, contract,
-    contract::client as api, offers, sleep, snapshots,
+    Ability, AccountCheck, ActionRequest, ActionResult, AttemptResult, KeptMachine, KeptMachines,
+    MachineAbility, MachineAllowance, MachineAmount, MachineCommand, MachineCreateRequest,
+    MachineDeleted, MachineList, MachineLog, MachineProviderInfo, MachineState, MachineUsage,
+    Offers, Refused, RenameRequest, Room, SignedOut, SizeList, SleepingMachines, Snapshot,
+    SnapshotCreateRequest, SnapshotList, SnapshotSaveRequest, SnapshotState, account, actions,
+    allowances, attempts, care, contract, contract::client as api, offers, room, sizes, sleep,
+    snapshots,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
 use futures_util::future::BoxFuture;
 use std::{collections::BTreeMap, sync::Mutex, time::Duration};
+
+/// Whether it makes a machine at most once with each attempt.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Attempts {
+    /// It does not know that interface.
+    #[default]
+    Unknown,
+    Kept,
+    /// Its answer is lost after it made the machine.
+    Lost,
+}
 
 /// One provider plugin that is not there.
 #[derive(Clone, Default)]
@@ -42,6 +54,15 @@ pub struct Fake {
     pub meanwhile: Option<fn()>,
     /// It fails to declare anything.
     pub undeclared: bool,
+    pub sizes: Option<SizeList>,
+    pub room: Option<Room>,
+    pub attempts: Attempts,
+    /// Why it makes none.
+    pub refuses: Option<Refused>,
+    /// What the test calls it.
+    pub id: &'static str,
+    /// Its machines never leave this state.
+    pub stays: Option<MachineState>,
 }
 
 impl Fake {
@@ -71,7 +92,7 @@ impl Fake {
 }
 
 /// The interfaces beside the first, with their identities.
-const OPTIONAL: [(&str, &[u8]); 7] = [
+const OPTIONAL: [(&str, &[u8]); 10] = [
     (allowances::INTERFACE_ID_STR, allowances::SERVICE_CONTRACT),
     (sleep::INTERFACE_ID_STR, sleep::SERVICE_CONTRACT),
     (offers::INTERFACE_ID_STR, offers::SERVICE_CONTRACT),
@@ -79,6 +100,9 @@ const OPTIONAL: [(&str, &[u8]); 7] = [
     (care::INTERFACE_ID_STR, care::SERVICE_CONTRACT),
     (snapshots::INTERFACE_ID_STR, snapshots::SERVICE_CONTRACT),
     (actions::INTERFACE_ID_STR, actions::SERVICE_CONTRACT),
+    (sizes::INTERFACE_ID_STR, sizes::SERVICE_CONTRACT),
+    (room::INTERFACE_ID_STR, room::SERVICE_CONTRACT),
+    (attempts::INTERFACE_ID_STR, attempts::SERVICE_CONTRACT),
 ];
 
 /// Stands in for the daemon and its plugins, and notes what they are asked.
@@ -94,6 +118,8 @@ pub struct Fakes {
     renamed: Mutex<BTreeMap<String, String>>,
     /// How often each was asked about itself.
     described: Mutex<BTreeMap<String, usize>>,
+    /// The machines that were made with an attempt, by that, with who made them.
+    made: Mutex<BTreeMap<String, (String, Machine)>>,
 }
 
 /// What a request holds, once its interface was checked.
@@ -109,13 +135,51 @@ fn body(request: &ServiceRequest) -> &[u8] {
 impl Fakes {
     pub fn new(plugins: impl IntoIterator<Item = (&'static str, Fake)>) -> Self {
         Self {
-            plugins: plugins.into_iter().collect(),
+            plugins: (plugins
+                .into_iter()
+                .map(|(id, fake)| (id, Fake { id, ..fake })))
+            .collect(),
             asked: Mutex::default(),
             changes: Mutex::default(),
             states: Mutex::default(),
             renamed: Mutex::default(),
             described: Mutex::default(),
+            made: Mutex::default(),
         }
+    }
+
+    /// An attempt at this provider made this machine.
+    pub fn appear(&self, provider: &str, attempt: &str, machine: Machine) {
+        let mut made = self.made.lock().expect("made");
+        made.insert(attempt.to_owned(), (provider.to_owned(), machine));
+    }
+
+    fn answer_attempt(&self, fake: &Fake, operation: &str, body: &[u8]) -> ServiceResponse {
+        if operation == "find-attempt" {
+            let wanted: attempts::client::FindAttemptRequest =
+                decode_service_message(body).expect("attempt");
+            let made = self.made.lock().expect("made");
+            return said(&made.get(&wanted.request.attempt).map_or_else(
+                || AttemptResult::not_found(wanted.request.create_before, crate::cli::now()),
+                |(_, machine)| AttemptResult::made(machine.clone()),
+            ));
+        }
+        let wanted: attempts::client::CreateOnceRequest =
+            decode_service_message(body).expect("attempt");
+        if let Some(reason) = fake.refuses {
+            return said(&AttemptResult::refused(reason, "it says no"));
+        }
+        let new = wanted.request.machine;
+        let mut machine = machine(&new.name, &new.name);
+        machine.state = fake.stays.unwrap_or(machine.state);
+        self.appear(fake.id, &wanted.request.attempt, machine.clone());
+        let mut changes = self.changes.lock().expect("changes");
+        changes.push(format!("create {} {:?}", new.name, new.size));
+        drop(changes);
+        if fake.attempts == Attempts::Lost {
+            return ServiceResponse::error("failed", "the connection ended".to_owned());
+        }
+        said(&AttemptResult::made(machine))
     }
 
     /// What was changed since the last question, by machine.
@@ -133,6 +197,10 @@ impl Fakes {
         let states = self.states.lock().expect("states");
         let renamed = self.renamed.lock().expect("renamed");
         let mut machines = fake.machines.clone();
+        let made = self.made.lock().expect("made");
+        let own = made.values().filter(|(by, _)| by == fake.id);
+        machines.extend(own.map(|(_, machine)| machine.clone()));
+        drop(made);
         for machine in &mut machines {
             if let Some(name) = renamed.get(&machine.id) {
                 *machine = Machine {
@@ -171,6 +239,9 @@ impl Fakes {
                 allowances::INTERFACE_ID_STR => fake.allowance.is_some(),
                 sleep::INTERFACE_ID_STR => !fake.asleep.is_empty(),
                 offers::INTERFACE_ID_STR if fake.undeclared => true,
+                sizes::INTERFACE_ID_STR => fake.sizes.is_some(),
+                room::INTERFACE_ID_STR => fake.room.is_some(),
+                attempts::INTERFACE_ID_STR => fake.attempts != Attempts::Unknown,
                 _ => fake.offers.is_some(),
             });
             let serves = serves.map(|(interface, _)| *interface);
@@ -332,6 +403,9 @@ impl Fakes {
     fn answer_more(&self, fake: &Fake, operation: &str, body: &[u8]) -> ServiceResponse {
         let change = |what: String| self.changes.lock().expect("changes").push(what);
         match operation {
+            "sizes" => said(fake.sizes.as_ref().expect("sizes")),
+            "room" => said(fake.room.as_ref().expect("room")),
+            "create-once" | "find-attempt" => self.answer_attempt(fake, operation, body),
             "declare" if fake.undeclared => {
                 ServiceResponse::error("failed", "it lost its list".to_owned())
             }

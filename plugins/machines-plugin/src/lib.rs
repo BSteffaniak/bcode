@@ -7,6 +7,7 @@
 //! machines here. With the feature `tui` it also has a control panel for them, which `bcode machine`
 //! and `/machines` show.
 
+mod begin;
 mod care;
 mod carry;
 mod channel;
@@ -29,6 +30,7 @@ mod overview;
 mod packs;
 #[cfg(feature = "tui")]
 mod panel;
+mod placement;
 mod providers;
 mod record;
 mod run;

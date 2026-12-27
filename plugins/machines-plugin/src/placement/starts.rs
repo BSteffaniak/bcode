@@ -1,0 +1,885 @@
+//! Starts of machines: what is reserved for each, and what became of it.
+//!
+//! One file is the reservation and the record, so these cannot disagree. No service is asked while
+//! the lock for all of them is held.
+use super::{limits::Commitment, size::Need};
+use crate::providers::{LIST_LIMIT, Provider, Providers, Tried};
+use bcode_machine_models::{LATE_SECONDS, Machine, MachineCreateRequest, Refused};
+use serde::{Deserialize, Serialize};
+use std::{fs::File, path::PathBuf, time::Duration};
+
+const VERSION: u32 = 1;
+/// How long nobody may create a machine after it was asked for, in seconds.
+const CREATE_WITHIN: u64 = 300;
+/// How long clients go on looking for a machine that a failing service may show late, in seconds.
+const LOOK_FOR: u64 = 24 * 60 * 60;
+/// How long a start is remembered once it costs nothing more, in seconds. Longer than any period.
+const REMEMBER: u64 = 90 * 24 * 60 * 60;
+
+/// Two clocks: that of the calendar, which may be set, and one that never jumps.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Clock {
+    /// Absolute UNIX seconds.
+    pub wall: u64,
+    /// Seconds since this computer started, also those in which it slept.
+    pub steady: u64,
+}
+
+impl Clock {
+    pub fn now() -> Self {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let clock = rustix::time::ClockId::Boottime;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let clock = rustix::time::ClockId::Monotonic;
+        Self {
+            wall: crate::cli::now(),
+            steady: u64::try_from(rustix::time::clock_gettime(clock).tv_sec).unwrap_or_default(),
+        }
+    }
+
+    /// The least time that has passed since, whatever happened to the calendar. The computer may
+    /// have started again since, so that it can be more.
+    const fn at_least_since(self, earlier: Self) -> u64 {
+        match self.steady.checked_sub(earlier.steady) {
+            Some(passed) => passed,
+            None => self.steady,
+        }
+    }
+}
+
+/// How far a start is.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    /// Reserved, and the provider was not asked.
+    #[default]
+    Chosen,
+    /// Written before the provider is asked.
+    Asked,
+    /// The machine is known.
+    Made,
+    Done,
+    /// There is no machine.
+    Refused,
+}
+
+/// What a provider was asked for once.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Attempt {
+    pub name: String,
+    pub create_before: u64,
+    pub project: Option<String>,
+    /// When it was asked for.
+    pub asked: Clock,
+    /// How many seconds after that it is certain what became of it.
+    pub certain_after: u64,
+    /// A machine may still show up late, so somebody has to look.
+    pub look_until: Option<u64>,
+}
+
+/// One start of a machine.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Start {
+    pub version: u32,
+    pub id: String,
+    /// The machine's name.
+    pub name: String,
+    pub at: u64,
+    pub state: State,
+    /// Why it is where it is.
+    pub why: String,
+    pub need: Need,
+    /// Targets that were left out, with the reason.
+    pub removed: Vec<(String, String)>,
+    pub commitment: Commitment,
+    pub attempt: Option<Attempt>,
+    /// The machine's identifier.
+    pub machine: Option<String>,
+}
+
+impl Start {
+    /// A new one with an identifier that no other has.
+    pub fn new(name: &str, at: u64) -> Self {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        Self {
+            version: VERSION,
+            // It is also the name of the attempt, which begins with a letter.
+            id: format!("b{}", &id[..24]),
+            name: name.to_owned(),
+            at,
+            ..Self::default()
+        }
+    }
+
+    /// Note that the provider is about to be asked, which happens once. Without `is_attempt` nobody
+    /// can find out later what became of it.
+    pub fn ask(&mut self, clock: Clock, project: Option<String>, is_attempt: bool) {
+        self.state = State::Asked;
+        self.attempt = is_attempt.then(|| Attempt {
+            name: self.id.clone(),
+            create_before: clock.wall + CREATE_WITHIN,
+            project,
+            asked: clock,
+            certain_after: CREATE_WITHIN + LATE_SECONDS,
+            look_until: None,
+        });
+    }
+
+    /// What it means that the provider says so. Returns whether that is certain.
+    ///
+    /// The time of this computer may have been set since, so that "nothing was made" counts only
+    /// after the same time by the other clock.
+    fn settle(&mut self, tried: &Tried, clock: Clock) -> bool {
+        match tried {
+            Tried::Made(machine) => {
+                self.state = State::Made;
+                self.machine = Some(machine.id.clone());
+                true
+            }
+            Tried::Refused(Refused::None, _) => {
+                let Some(attempt) = &mut self.attempt else {
+                    return false;
+                };
+                let is_certain = clock.at_least_since(attempt.asked) >= attempt.certain_after;
+                if is_certain {
+                    attempt.look_until = Some(clock.wall + LOOK_FOR);
+                    self.state = State::Refused;
+                }
+                is_certain
+            }
+            Tried::Refused(..) => {
+                self.state = State::Refused;
+                true
+            }
+            Tried::Unclear(until, _) => {
+                if let (Some(attempt), Some(until)) = (&mut self.attempt, until) {
+                    // A provider may allow for more.
+                    let margin = until.saturating_sub(attempt.create_before);
+                    attempt.certain_after = attempt.certain_after.max(CREATE_WITHIN + margin);
+                }
+                false
+            }
+        }
+    }
+
+    /// Whether its machine may be there, or will be.
+    pub fn may_exist(&self, now: u64) -> bool {
+        let is_there = self.commitment.keeps_disk || self.commitment.is_awake(now);
+        self.state != State::Refused && self.commitment.gone.is_none() && is_there
+    }
+
+    /// Whether nothing has to be remembered of it any more.
+    fn is_past(&self, now: u64) -> bool {
+        let costs = match self.state {
+            State::Refused => self.at,
+            // Nobody will ever know. By then even a disk that is kept would have been noticed.
+            State::Asked if self.attempt.is_none() => self.commitment.ends(),
+            State::Done if self.commitment.gone.is_some() || !self.commitment.keeps_disk => {
+                self.commitment.ends()
+            }
+            _ => return false,
+        };
+        costs.saturating_add(REMEMBER) < now
+    }
+}
+
+/// All starts of this computer.
+#[derive(Clone, Debug)]
+pub struct Starts {
+    directory: PathBuf,
+}
+
+/// What is in the files.
+#[derive(Debug, Default)]
+pub struct Ledger {
+    pub starts: Vec<Start>,
+    /// Those that cannot be read, as a later version wrote them. What they reserve is not known.
+    pub unread: Vec<String>,
+}
+
+impl Ledger {
+    /// What counts for limits.
+    pub fn commitments(&self) -> Vec<Commitment> {
+        let counting = self
+            .starts
+            .iter()
+            .filter(|start| start.state != State::Refused);
+        counting.map(|start| start.commitment.clone()).collect()
+    }
+}
+
+/// Why there is no machine to use.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Failure {
+    /// There certainly is none, so that another place may be tried.
+    Refused(String),
+    /// There may be one, and nobody can find out.
+    Unclear(String),
+    /// Another place would not help, or there is a machine.
+    Other(String),
+}
+
+impl From<String> for Failure {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl Failure {
+    pub fn text(self) -> String {
+        match self {
+            Self::Refused(text) | Self::Unclear(text) | Self::Other(text) => text,
+        }
+    }
+}
+
+/// A start that this process works on. Others leave it alone while it does.
+#[derive(Debug)]
+pub struct Held {
+    starts: Starts,
+    pub start: Start,
+    /// The system releases it when the process ends.
+    lock: File,
+}
+
+impl Held {
+    pub fn save(&mut self) -> Result<(), String> {
+        let _alone = self.starts.alone()?;
+        // Whatever was done with its machine meanwhile was noted there.
+        if let Some(now) = self
+            .starts
+            .load(&self.start.id)
+            .filter(|now| now.machine.is_some())
+        {
+            self.start.machine = now.machine;
+            self.start.name = now.name;
+            self.start.commitment = now.commitment;
+        }
+        self.starts.write(&self.start)
+    }
+
+    fn turn(&mut self, state: State) -> Result<(), String> {
+        self.start.state = state;
+        self.save()
+    }
+
+    /// Nothing more is to be done, whether or not all went well: the user was told.
+    pub fn finish(&mut self) -> Result<(), String> {
+        let is_made = self.start.machine.is_some();
+        match self.start.state {
+            State::Chosen => self.turn(State::Refused),
+            State::Asked if !is_made => Ok(()),
+            State::Refused | State::Done => Ok(()),
+            State::Asked | State::Made => self.turn(State::Done),
+        }
+    }
+
+    /// Have the provider make the machine, which it is asked for at most once.
+    pub async fn make(
+        &mut self,
+        provider: &Provider<'_>,
+        request: MachineCreateRequest,
+        snapshot: Option<String>,
+    ) -> Result<Machine, Failure> {
+        let name = self.start.name.clone();
+        let its = provider.knows_attempts();
+        self.start.ask(Clock::now(), request.project.clone(), its);
+        self.save()?;
+        let mut tried = match &self.start.attempt {
+            Some(attempt) => {
+                let once = provider.create_once(attempt, request.clone(), snapshot.clone());
+                match once.await {
+                    Ok(tried) => tried,
+                    // It was not asked.
+                    Err(error) => {
+                        self.turn(State::Refused)?;
+                        return Err(Failure::Other(error));
+                    }
+                }
+            }
+            None => Tried::Refused(Refused::Unsupported, String::new()),
+        };
+        if matches!(tried, Tried::Refused(Refused::Unsupported, _)) {
+            // Nobody can find out later what became of this.
+            self.start.ask(Clock::now(), None, false);
+            self.save()?;
+            let made = match snapshot {
+                Some(snapshot) => provider.create_from_snapshot(snapshot, request).await,
+                None => provider.create(request).await,
+            };
+            tried = match made {
+                Ok(machine) => Tried::Made(machine),
+                Err(error) => Tried::Unclear(None, error),
+            };
+        }
+        if !self.settle(&tried)? {
+            if self.start.attempt.is_none() {
+                let (Tried::Refused(_, error) | Tried::Unclear(_, error)) = tried else {
+                    return Err(Failure::Other(
+                        "nobody knows whether it was made".to_owned(),
+                    ));
+                };
+                return Err(Failure::Unclear(error));
+            }
+            if let Tried::Unclear(_, error) = &tried {
+                eprintln!("{error}");
+            }
+            eprintln!(
+                "{name}: it is not certain whether it was made. Looking for it for up to {} \
+                 minutes; ctrl+c leaves that to the background",
+                (CREATE_WITHIN + LATE_SECONDS) / 60
+            );
+            crate::carry::wake();
+            tried = self.find_out(provider).await?;
+        }
+        match tried {
+            Tried::Made(machine) => Ok(machine),
+            Tried::Refused(_, why) | Tried::Unclear(_, why) => Err(Failure::Refused(why)),
+        }
+    }
+
+    /// Note what the provider said, and return whether that is certain.
+    pub fn settle(&mut self, tried: &Tried) -> Result<bool, String> {
+        let is_certain = self.start.settle(tried, Clock::now());
+        self.save()?;
+        Ok(is_certain)
+    }
+
+    /// Look for the machine of an unclear attempt until it is certain what became of it.
+    pub async fn find_out(&mut self, provider: &Provider<'_>) -> Result<Tried, String> {
+        /// How often the service is asked.
+        const POLL: Duration = Duration::from_secs(10);
+        loop {
+            tokio::time::sleep(POLL).await;
+            let Some(attempt) = &self.start.attempt else {
+                return Err("nobody can tell what became of it".to_owned());
+            };
+            let tried = look(provider, attempt, &self.start.name).await;
+            if self.settle(&tried)? {
+                return Ok(tried);
+            }
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // The file would stay behind otherwise. Who waits for it looks at the start again.
+        let _ = std::fs::remove_file(self.starts.lock_file(&self.start.id));
+        let _ = self.lock.unlock();
+    }
+}
+
+async fn look(provider: &Provider<'_>, attempt: &Attempt, name: &str) -> Tried {
+    tokio::time::timeout(LIST_LIMIT, provider.find_attempt(attempt, name))
+        .await
+        .unwrap_or_else(|_| Tried::Unclear(None, "it did not answer".to_owned()))
+}
+
+fn failed(path: &std::path::Path, error: &std::io::Error) -> String {
+    format!("could not use {}: {error}", path.display())
+}
+
+impl Starts {
+    pub fn here() -> Self {
+        Self {
+            directory: crate::record::directory().join("placement"),
+        }
+    }
+
+    fn file(&self, id: &str) -> PathBuf {
+        self.directory.join(format!("{id}.json"))
+    }
+
+    fn lock_file(&self, id: &str) -> PathBuf {
+        self.directory.join(format!("{id}.lock"))
+    }
+
+    /// Nobody else on this computer changes a start until the file is dropped.
+    fn alone(&self) -> Result<File, String> {
+        let path = self.directory.join("lock");
+        let lock = || {
+            bcode_confined_fs::create_private_dir_all(&self.directory)?;
+            let file = File::create(&path)?;
+            file.lock()?;
+            Ok(file)
+        };
+        lock().map_err(|error| failed(&path, &error))
+    }
+
+    fn load(&self, id: &str) -> Option<Start> {
+        serde_json::from_slice(&std::fs::read(self.file(id)).ok()?).ok()
+    }
+
+    fn write(&self, start: &Start) -> Result<(), String> {
+        let path = self.file(&start.id);
+        let text = serde_json::to_string(start).map_err(|error| error.to_string())?;
+        crate::claude::write_private(&path, &text).map_err(|error| failed(&path, &error))
+    }
+
+    pub fn read(&self) -> Ledger {
+        #[derive(Deserialize)]
+        struct Versioned {
+            version: u32,
+        }
+        let mut ledger = Ledger::default();
+        for entry in std::fs::read_dir(&self.directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            let is_start = path
+                .extension()
+                .is_some_and(|extension| extension == "json");
+            let Some(id) = path
+                .file_stem()
+                .and_then(|id| id.to_str())
+                .filter(|_| is_start)
+            else {
+                continue;
+            };
+            let read = || {
+                let text = std::fs::read(&path).ok()?;
+                let version = serde_json::from_slice::<Versioned>(&text).ok()?.version;
+                let start = serde_json::from_slice::<Start>(&text).ok()?;
+                (version <= VERSION).then_some(start)
+            };
+            match read() {
+                Some(start) => ledger.starts.push(start),
+                // It was deleted meanwhile.
+                None if !path.exists() => {}
+                None => ledger.unread.push(id.to_owned()),
+            }
+        }
+        ledger
+            .starts
+            .sort_by(|one, other| (one.at, &one.id).cmp(&(other.at, &other.id)));
+        ledger
+    }
+
+    /// Decide with what is reserved now, and reserve the result before anybody else can decide.
+    /// Nothing is written when `decide` chooses nothing.
+    pub fn reserve<T>(
+        &self,
+        decide: impl FnOnce(&Ledger) -> (T, Option<Start>),
+    ) -> Result<(T, Option<Held>), String> {
+        let _alone = self.alone()?;
+        let ledger = self.read();
+        let now = crate::cli::now();
+        for start in ledger.starts.iter().filter(|start| start.is_past(now)) {
+            let _ = std::fs::remove_file(self.file(&start.id));
+        }
+        let (decision, start) = decide(&ledger);
+        let Some(start) = start else {
+            return Ok((decision, None));
+        };
+        let path = self.lock_file(&start.id);
+        let lock = File::create(&path).and_then(|file| file.lock().map(|()| file));
+        let lock = lock.map_err(|error| failed(&path, &error))?;
+        self.write(&start)?;
+        let held = Held {
+            starts: self.clone(),
+            start,
+            lock,
+        };
+        Ok((decision, Some(held)))
+    }
+
+    /// The start as it is now, unless a process works on it.
+    fn take(&self, id: &str) -> Option<Held> {
+        let _alone = self.alone().ok()?;
+        let lock = File::create(self.lock_file(id)).ok()?;
+        lock.try_lock().ok()?;
+        let start = self.load(id)?;
+        Some(Held {
+            starts: self.clone(),
+            start,
+            lock,
+        })
+    }
+
+    /// Whether some start has to be looked after when nobody runs a command.
+    pub fn need_care(&self, now: u64) -> bool {
+        self.read()
+            .starts
+            .iter()
+            .any(|start| match (&start.state, &start.attempt) {
+                (State::Chosen, _) | (State::Asked, Some(_)) => true,
+                (State::Refused, Some(attempt)) => {
+                    attempt.look_until.is_some_and(|until| until > now)
+                }
+                _ => false,
+            })
+    }
+
+    /// Find out what became of starts whose process is gone, and give back what they reserved. With
+    /// `late`, also look for machines that a service showed too late, and delete them.
+    pub async fn settle(&self, providers: &Providers<'_>, late: bool) {
+        let clock = Clock::now();
+        for start in self.read().starts {
+            let looks = match start.state {
+                State::Chosen | State::Asked => true,
+                // In the background nobody would read about it.
+                State::Made => !late,
+                State::Refused => {
+                    let attempt = start.attempt.as_ref();
+                    late && attempt
+                        .and_then(|it| it.look_until)
+                        .is_some_and(|until| until > clock.wall)
+                }
+                State::Done => false,
+            };
+            if looks
+                && let Some(held) = self.take(&start.id)
+                && let Err(error) = settle_one(providers, held, late).await
+            {
+                eprintln!("{}: {error}", start.name);
+            }
+        }
+    }
+
+    /// Have every start that made this machine follow a change of it.
+    fn follow(&self, provider: &str, id: &str, change: impl Fn(&mut Start)) -> Result<(), String> {
+        if !self.directory.exists() {
+            return Ok(());
+        }
+        let _alone = self.alone()?;
+        for mut start in self.read().starts {
+            let is_it =
+                start.machine.as_deref() == Some(id) && start.commitment.provider == provider;
+            if is_it {
+                change(&mut start);
+                self.write(&start)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A machine runs until then, from now on.
+    pub fn runs(&self, provider: &str, id: &str, now: u64, until: u64) -> Result<(), String> {
+        self.follow(provider, id, |start| start.commitment.run(now, until))
+    }
+
+    /// It is off, and only its disk may still cost something.
+    pub fn is_off(&self, provider: &str, id: &str, now: u64) -> Result<(), String> {
+        self.follow(provider, id, |start| start.commitment.stop(now))
+    }
+
+    pub fn is_gone(&self, provider: &str, id: &str, now: u64) -> Result<(), String> {
+        self.follow(provider, id, |start| {
+            start.commitment.gone.get_or_insert(now);
+        })
+    }
+
+    pub fn is_now(&self, provider: &str, old: &str, new: &str, name: &str) -> Result<(), String> {
+        self.follow(provider, old, |start| {
+            start.machine = Some(new.to_owned());
+            name.clone_into(&mut start.name);
+        })
+    }
+
+    /// Give up starts of which nobody knows whether they made a machine. Returns how many.
+    pub fn release(&self, name: &str) -> Result<usize, String> {
+        let ledger = self.read();
+        let mut released = 0;
+        if ledger.unread.iter().any(|id| id == name) {
+            let _alone = self.alone()?;
+            std::fs::remove_file(self.file(name))
+                .map_err(|error| failed(&self.file(name), &error))?;
+            released += 1;
+        }
+        for start in ledger.starts {
+            let is_open = matches!(start.state, State::Chosen | State::Asked);
+            if !(is_open && (start.name == name || start.id == name)) {
+                continue;
+            }
+            let mut held = self
+                .take(&start.id)
+                .ok_or_else(|| format!("{name} is being made just now"))?;
+            held.start.state = State::Refused;
+            held.save()?;
+            released += 1;
+        }
+        Ok(released)
+    }
+}
+
+async fn settle_one(
+    providers: &Providers<'_>,
+    mut held: Held,
+    in_background: bool,
+) -> Result<(), String> {
+    let was = held.start.state;
+    match was {
+        State::Chosen => return held.turn(State::Refused),
+        // Its own process did so meanwhile.
+        State::Done => return Ok(()),
+        State::Asked | State::Made | State::Refused => {}
+    }
+    if was != State::Made {
+        let Some(attempt) = held.start.attempt.clone() else {
+            return Ok(());
+        };
+        let provider = providers.named(&held.start.commitment.provider).await?;
+        let tried = look(provider, &attempt, &held.start.name).await;
+        if was == State::Refused {
+            let Tried::Made(machine) = tried else {
+                return Ok(());
+            };
+            provider.delete(&machine.id).await?;
+            held.start.attempt = None;
+            eprintln!(
+                "{}: {} showed it only now, after it had said that there was none, so it is \
+                 deleted",
+                machine.name, provider.info.display_name
+            );
+            return held.save();
+        }
+        held.settle(&tried)?;
+    }
+    if held.start.state == State::Made && !in_background {
+        eprintln!(
+            "{0}: it was made for a command that ended before it was set up. It costs what it \
+             costs until its end. Go on with `bcode machine setup {0}`, or delete it.",
+            held.start.name
+        );
+        return held.finish();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::find::tests::{Attempts, Fake, Fakes, machine};
+
+    fn starts(directory: &tempfile::TempDir) -> Starts {
+        Starts {
+            directory: directory.path().join("placement"),
+        }
+    }
+
+    fn one(name: &str, now: u64) -> Start {
+        Start {
+            commitment: Commitment {
+                provider: "one".to_owned(),
+                awake: vec![(now, now + 3600)],
+                keeps_disk: true,
+                ..Commitment::default()
+            },
+            ..Start::new(name, now)
+        }
+    }
+
+    fn reserve(starts: &Starts, start: Start) -> Held {
+        let ((), held) = starts.reserve(|_| ((), Some(start))).expect("reserved");
+        held.expect("start")
+    }
+
+    #[test]
+    fn a_start_counts_until_there_is_certainly_no_machine() {
+        let directory = tempfile::tempdir().expect("directory");
+        let starts = starts(&directory);
+        let now = crate::cli::now();
+        let mut held = reserve(&starts, one("web", now));
+        assert!(bcode_machine_models::is_attempt(&held.start.id));
+        assert_eq!(starts.read().commitments().len(), 1);
+        assert!(
+            starts.take(&held.start.id).is_none(),
+            "a process works on it"
+        );
+        held.start.ask(Clock::now(), None, true);
+        held.save().expect("saved");
+        let none = Tried::Refused(Refused::None, String::new());
+        assert_eq!(
+            held.settle(&none),
+            Ok(false),
+            "the calendar alone is not trusted"
+        );
+        assert_eq!(starts.read().commitments().len(), 1);
+        let full = Tried::Refused(Refused::Full, String::new());
+        assert_eq!(held.settle(&full), Ok(true));
+        assert_eq!(starts.read().commitments(), []);
+        assert!(!starts.need_care(now), "it said so itself");
+    }
+
+    #[test]
+    fn nothing_was_made_only_after_the_same_time_by_the_steady_clock() {
+        let begun = Clock {
+            wall: 1_000_000,
+            steady: 500,
+        };
+        let none = Tried::Refused(Refused::None, String::new());
+        let settled = |unclear: Option<u64>, clock: Clock| {
+            let mut start = one("web", begun.wall);
+            start.ask(begun, None, true);
+            start.settle(&Tried::Unclear(unclear, String::new()), begun);
+            start.settle(&none, clock)
+        };
+        let at = |wall: u64, steady: u64| Clock {
+            wall: begun.wall + wall,
+            steady,
+        };
+        assert!(!settled(None, at(90_000, 510)), "the calendar was set");
+        assert!(!settled(None, at(599, 1099)));
+        assert!(settled(None, at(600, 1100)));
+        // After a new start of the computer, at least the time since then has passed.
+        assert!(!settled(None, at(9000, 400)));
+        // The provider allows for more.
+        let until = begun.wall + CREATE_WITHIN + 900;
+        assert!(!settled(Some(until), at(700, 1200)));
+        assert!(settled(Some(until), at(1200, 1700)));
+    }
+
+    #[test]
+    fn a_reservation_follows_its_machine() {
+        let directory = tempfile::tempdir().expect("directory");
+        let starts = starts(&directory);
+        let mut held = reserve(&starts, one("web", 1000));
+        held.start.machine = Some("m1".to_owned());
+        held.start.state = State::Done;
+        held.save().expect("saved");
+        drop(held);
+        let commitment = || starts.read().starts.remove(0).commitment;
+        starts.runs("one", "m1", 2000, 9000).expect("extended");
+        assert_eq!(commitment().awake, [(1000, 9000)]);
+        starts
+            .runs("two", "m1", 2000, 99_000)
+            .expect("another provider's");
+        assert_eq!(commitment().ends(), 9000);
+        starts.is_off("one", "m1", 3000).expect("stopped");
+        assert_eq!(commitment().awake, [(1000, 3000)]);
+        starts.is_now("one", "m1", "m2", "api").expect("renamed");
+        starts.runs("one", "m2", 5000, 6000).expect("started");
+        assert_eq!(commitment().awake, [(1000, 3000), (5000, 6000)]);
+        starts.is_gone("one", "m2", 5500).expect("deleted");
+        assert_eq!(commitment().ends(), 5500);
+    }
+
+    #[test]
+    fn a_file_of_a_later_version_is_left_alone_and_can_be_released() {
+        let directory = tempfile::tempdir().expect("directory");
+        let starts = starts(&directory);
+        drop(reserve(&starts, one("web", crate::cli::now())));
+        std::fs::write(starts.file("later"), r#"{"version":2,"state":"dreaming"}"#)
+            .expect("written");
+        let ledger = starts.read();
+        assert_eq!(
+            (ledger.starts.len(), &*ledger.unread),
+            (1, &["later".to_owned()][..])
+        );
+        assert_eq!(starts.release("later"), Ok(1));
+        assert_eq!(starts.release("web"), Ok(1));
+        let ledger = starts.read();
+        assert!(ledger.commitments().is_empty() && ledger.unread.is_empty());
+        assert_eq!(starts.release("web"), Ok(0));
+    }
+
+    #[test]
+    fn old_starts_are_forgotten_once_they_cost_nothing() {
+        let directory = tempfile::tempdir().expect("directory");
+        let starts = starts(&directory);
+        for (name, gone) in [("kept", None), ("gone", Some(2000))] {
+            let mut held = reserve(&starts, one(name, 1000));
+            held.start.state = State::Done;
+            held.start.commitment.gone = gone;
+            held.save().expect("saved");
+        }
+        let _ = starts.reserve(|_| ((), None)).expect("looked");
+        let left: Vec<_> = starts
+            .read()
+            .starts
+            .into_iter()
+            .map(|start| start.name)
+            .collect();
+        assert_eq!(left, ["kept"], "its disk still costs something");
+    }
+
+    #[tokio::test]
+    async fn a_start_whose_process_is_gone_is_found_or_given_back() {
+        let directory = tempfile::tempdir().expect("directory");
+        let starts = starts(&directory);
+        let now = crate::cli::now();
+        let mut fake = Fake::default().offering(&[]);
+        fake.attempts = Attempts::Kept;
+        let fakes = Fakes::new([("one", fake)]);
+        // The provider was never asked for the first one.
+        drop(reserve(&starts, one("early", now)));
+        let mut ids = Vec::new();
+        for name in ["made", "lost"] {
+            let mut held = reserve(&starts, one(name, now));
+            held.start.ask(Clock::now(), None, true);
+            held.save().expect("saved");
+            ids.push(held.start.id.clone());
+        }
+        fakes.appear("one", &ids[0], machine("m1", "made"));
+        assert!(starts.need_care(now));
+        starts.settle(&fakes.providers(), false).await;
+        let state = |name: &str| {
+            let all = starts.read().starts.into_iter();
+            all.filter(|start| start.name == name)
+                .map(|start| (start.state, start.machine))
+                .next()
+        };
+        assert_eq!(state("early"), Some((State::Refused, None)));
+        assert_eq!(state("made"), Some((State::Done, Some("m1".to_owned()))));
+        assert_eq!(
+            state("lost"),
+            Some((State::Asked, None)),
+            "it is not certain yet"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_start_that_was_finished_meanwhile_is_left_alone() {
+        let directory = tempfile::tempdir().expect("directory");
+        let starts = starts(&directory);
+        let mut fake = Fake::default().offering(&[]);
+        fake.attempts = Attempts::Kept;
+        let fakes = Fakes::new([("one", fake)]);
+        let mut held = reserve(&starts, one("web", crate::cli::now()));
+        held.start.ask(Clock::now(), None, true);
+        held.start.state = State::Done;
+        held.save().expect("saved");
+        let settled = settle_one(&fakes.providers(), held, false).await;
+        assert_eq!(settled, Ok(()));
+        assert!(
+            !fakes
+                .asked()
+                .contains(&"plugin.one find-attempt".to_owned())
+        );
+        let start = starts.read().starts.remove(0);
+        assert_eq!(start.state, State::Done);
+        assert!(start.may_exist(start.at + 99_999), "its disk is kept");
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_shows_up_after_all_is_deleted() {
+        let directory = tempfile::tempdir().expect("directory");
+        let starts = starts(&directory);
+        let now = crate::cli::now();
+        let mut fake = Fake::default().offering(&[]);
+        fake.attempts = Attempts::Kept;
+        fake.machines = vec![machine("m1", "web")];
+        let fakes = Fakes::new([("one", fake)]);
+        let mut held = reserve(&starts, one("web", now));
+        held.start.ask(Clock::now(), None, true);
+        held.start.state = State::Refused;
+        held.start.attempt.as_mut().expect("attempt").look_until = Some(now + 1000);
+        held.save().expect("saved");
+        let id = held.start.id.clone();
+        drop(held);
+        fakes.appear("one", &id, machine("m1", "web"));
+        starts.settle(&fakes.providers(), false).await;
+        assert!(
+            fakes.changes().is_empty(),
+            "only the background process looks for these"
+        );
+        starts.settle(&fakes.providers(), true).await;
+        assert_eq!(fakes.changes(), ["delete m1"]);
+        assert!(!starts.need_care(now));
+    }
+}

@@ -2,17 +2,18 @@
 use crate::{
     channel::Channels,
     cli::{printable, printable_lines, status},
+    placement::starts::{Attempt, Starts},
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
-    Ability, AccountCheck, ActionRequest, ActionResult, KeptMachine, LogRequest, Machine,
-    MachineAllowance, MachineCommand, MachineCommandRequest, MachineCreateRequest,
-    MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, MachineState,
-    MachineUsage, Offered, Offers, RenameRequest, SignInRequest, Snapshot, SnapshotCreateRequest,
-    SnapshotRequest, SnapshotSaveRequest, account::client as account_api,
-    actions::client as actions_api, allowances, care::client as care_api, contract,
-    contract::client as api, credential, offers, offers::client as offers_api, sleep,
-    snapshots::client as snapshots_api,
+    Ability, AccountCheck, ActionRequest, ActionResult, AttemptName, AttemptRequest, AttemptResult,
+    KeptMachine, LogRequest, Machine, MachineAllowance, MachineCommand, MachineCommandRequest,
+    MachineCreateRequest, MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest,
+    MachineState, MachineUsage, Offered, Offers, Refused, RenameRequest, Room, RoomRequest,
+    SignInRequest, SizeList, SizesRequest, Snapshot, SnapshotCreateRequest, SnapshotRequest,
+    SnapshotSaveRequest, account::client as account_api, actions::client as actions_api,
+    allowances, attempts, care::client as care_api, contract, contract::client as api, credential,
+    offers, offers::client as offers_api, room, sizes, sleep, snapshots::client as snapshots_api,
 };
 use bcode_plugin_sdk::{ServiceError, ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::TypedServiceEndpoint;
@@ -261,6 +262,15 @@ const NOTHING: Offers = Offers {
     actions: Vec::new(),
 };
 
+/// What became of a machine that was asked for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Tried {
+    Made(Machine),
+    Refused(Refused, String),
+    /// Nobody knows it, until this time at least.
+    Unclear(Option<u64>, String),
+}
+
 /// One provider plugin.
 pub struct Provider<'a> {
     host: &'a dyn Host,
@@ -473,15 +483,102 @@ impl Provider<'_> {
             .map(told)
     }
 
+    /// Whether it can say for certain what became of a machine that was asked for.
+    pub fn knows_attempts(&self) -> bool {
+        self.serves.contains(attempts::INTERFACE_ID_STR)
+    }
+
+    /// As [`Self::create`] or [`Self::create_from_snapshot`], at most once with each attempt.
+    pub async fn create_once(
+        &self,
+        attempt: &Attempt,
+        machine: MachineCreateRequest,
+        snapshot: Option<String>,
+    ) -> Result<Tried, String> {
+        self.may(Ability::Create, Some(machine.lifetime_seconds))?;
+        if machine.copy_of.is_some() {
+            self.may(Ability::Copy, None)?;
+        }
+        if snapshot.is_some() {
+            self.may(Ability::Snapshots, None)?;
+        }
+        let request = AttemptRequest {
+            attempt: attempt.name.clone(),
+            create_before: attempt.create_before,
+            machine,
+            snapshot,
+        };
+        let request = attempts::client::CreateOnceRequest { request };
+        let result = self.call::<attempts::client::CreateOnceEndpoint>(&request);
+        Ok(self.tried(result.await))
+    }
+
+    /// What became of an attempt. `name` is what its machine was to be called.
+    pub async fn find_attempt(&self, attempt: &Attempt, name: &str) -> Tried {
+        let request = AttemptName {
+            attempt: attempt.name.clone(),
+            create_before: attempt.create_before,
+            name: name.to_owned(),
+            project: attempt.project.clone(),
+        };
+        let request = attempts::client::FindAttemptRequest { request };
+        let result = self.call::<attempts::client::FindAttemptEndpoint>(&request);
+        self.tried(result.await)
+    }
+
+    fn tried(&self, result: Result<AttemptResult, String>) -> Tried {
+        let unclear = |until| Tried::Unclear(until, self.says("it cannot tell yet"));
+        match result {
+            Err(error) => Tried::Unclear(None, error),
+            Ok(AttemptResult {
+                made: Some(machine),
+                ..
+            }) => Tried::Made(told(machine)),
+            Ok(AttemptResult {
+                refused: Some(refusal),
+                ..
+            }) => Tried::Refused(Refused::of(&refusal.reason), self.says(&refusal.message)),
+            Ok(result) => unclear(result.unclear_until),
+        }
+    }
+
+    /// The sizes of its machines, unless it cannot tell them.
+    pub async fn sizes(&self, request: SizesRequest) -> Option<Result<SizeList, String>> {
+        if !self.serves.contains(sizes::INTERFACE_ID_STR) {
+            return None;
+        }
+        let request = sizes::client::SizesRequest { request };
+        Some(self.call::<sizes::client::SizesEndpoint>(&request).await)
+    }
+
+    /// Whether there is room for another machine, unless it cannot tell.
+    pub async fn room(&self, request: RoomRequest) -> Option<Result<Room, String>> {
+        if !self.serves.contains(room::INTERFACE_ID_STR) {
+            return None;
+        }
+        let request = room::client::RoomRequest { request };
+        Some(self.call::<room::client::RoomEndpoint>(&request).await)
+    }
+
+    /// A change of one of its machines, for what was reserved for that. Limits then count the
+    /// machine as it was, which must not stop what was done.
+    fn note(&self, id: &str, note: impl FnOnce(&Starts, &str) -> Result<(), String>) {
+        if let Err(error) = note(&Starts::here(), &self.info.provider_id) {
+            eprintln!("{id}: limits do not know what was done with it: {error}");
+        }
+    }
+
     pub async fn extend(&self, id: &str, lifetime_seconds: u64) -> Result<Machine, String> {
         self.may(Ability::Extend, Some(lifetime_seconds))?;
         let request = MachineExtendRequest {
             id: id.to_owned(),
             lifetime_seconds,
         };
-        self.call::<api::ExtendEndpoint>(&api::ExtendRequest { request })
-            .await
-            .map(told)
+        let machine = self
+            .call::<api::ExtendEndpoint>(&api::ExtendRequest { request })
+            .await?;
+        self.runs(id, lifetime_seconds);
+        Ok(told(machine))
     }
 
     pub async fn start(&self, id: &str, lifetime_seconds: u64) -> Result<Machine, String> {
@@ -490,26 +587,36 @@ impl Provider<'_> {
             id: id.to_owned(),
             lifetime_seconds,
         };
-        self.call::<api::StartEndpoint>(&api::StartRequest { request })
-            .await
-            .map(told)
+        let machine = self
+            .call::<api::StartEndpoint>(&api::StartRequest { request })
+            .await?;
+        self.runs(id, lifetime_seconds);
+        Ok(told(machine))
+    }
+
+    fn runs(&self, id: &str, seconds: u64) {
+        let now = crate::cli::now();
+        self.note(id, |starts, own| starts.runs(own, id, now, now + seconds));
     }
 
     pub async fn stop(&self, id: &str) -> Result<Machine, String> {
         self.may(Ability::Stop, None)?;
         drop(self.channels.take(id));
         let request = MachineRequest { id: id.to_owned() };
-        self.call::<api::StopEndpoint>(&api::StopRequest { request })
-            .await
-            .map(told)
+        let machine = self
+            .call::<api::StopEndpoint>(&api::StopRequest { request })
+            .await?;
+        self.note(id, |starts, own| starts.is_off(own, id, crate::cli::now()));
+        Ok(told(machine))
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), String> {
         drop(self.channels.take(id));
         let request = MachineRequest { id: id.to_owned() };
         self.call::<api::DeleteEndpoint>(&api::DeleteRequest { request })
-            .await
-            .map(drop)
+            .await?;
+        self.note(id, |starts, own| starts.is_gone(own, id, crate::cli::now()));
+        Ok(())
     }
 
     pub async fn reach(&self, id: &str, terminal: bool) -> Result<MachineCommand, String> {
@@ -556,9 +663,14 @@ impl Provider<'_> {
             id: id.to_owned(),
             name: name.to_owned(),
         };
-        self.call::<care_api::RenameEndpoint>(&care_api::RenameRequest { request })
+        let machine = self
+            .call::<care_api::RenameEndpoint>(&care_api::RenameRequest { request })
             .await
-            .map(told)
+            .map(told)?;
+        self.note(id, |starts, own| {
+            starts.is_now(own, id, &machine.id, &machine.name)
+        });
+        Ok(machine)
     }
 
     pub async fn recover(&self, id: &str) -> Result<Machine, String> {

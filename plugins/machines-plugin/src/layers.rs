@@ -162,7 +162,7 @@ fn script(name: &str, layer: &LayerConfig) -> Result<Vec<u8>, String> {
 }
 
 /// The directory Git would choose for a repository.
-fn checkout(name: &str, address: &str) -> Result<String, String> {
+pub fn checkout_name(address: &str) -> Option<String> {
     let directory = address.trim_end_matches('/');
     let directory = directory.rsplit(['/', ':']).next().unwrap_or_default();
     let directory = directory.strip_suffix(".git").unwrap_or(directory);
@@ -171,13 +171,12 @@ fn checkout(name: &str, address: &str) -> Result<String, String> {
         && directory
             .chars()
             .all(|letter| letter.is_ascii_alphanumeric() || "-_.".contains(letter));
-    if plain && !address.starts_with('-') {
-        Ok(directory.to_owned())
-    } else {
-        Err(format!(
-            "the machine layer {name} has no usable `repository` address"
-        ))
-    }
+    (plain && !address.starts_with('-')).then(|| directory.to_owned())
+}
+
+fn checkout(name: &str, address: &str) -> Result<String, String> {
+    checkout_name(address)
+        .ok_or_else(|| format!("the machine layer {name} has no usable `repository` address"))
 }
 
 /// Run the layers in order. What they print is shown.
