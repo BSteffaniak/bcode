@@ -66,8 +66,8 @@ pub struct QuestionSnapshot {
     pub revision: u64,
     /// Revision that renderers remeasure on.
     ///
-    /// It advances when a `Change` or `Submit` input has an effect, and starts over with
-    /// `revision`. An `Activate` that adds or clears a validation error leaves it as is.
+    /// It advances when an `Activate`, `Change` or `Submit` input has an effect, and starts over
+    /// with `revision`.
     pub layout_revision: u64,
     /// Original normalized request.
     pub request: NormalizedQuestionRequest,
@@ -582,9 +582,12 @@ impl QuestionInteractionController {
         if self.closed {
             return InteractionOutput::None;
         }
+        // Each of these can add or clear an error row or change a custom answer's height.
         let layout_may_change = matches!(
             input,
-            InteractionInput::Change { .. } | InteractionInput::Submit
+            InteractionInput::Activate { .. }
+                | InteractionInput::Change { .. }
+                | InteractionInput::Submit
         );
         let output = match input {
             InteractionInput::Activate { control_id } => self.activate_control(&control_id),

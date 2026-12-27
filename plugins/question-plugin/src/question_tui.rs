@@ -142,8 +142,28 @@ struct QuestionMeasurement {
     title_rows: std::ops::Range<u16>,
     global_validation_rows: Option<std::ops::Range<u16>>,
     questions: Vec<QuestionGeometry>,
+    /// The custom answers whose heights were measured.
+    custom_answers: Vec<Option<String>>,
     action_rows: std::ops::Range<u16>,
     hint_rows: std::ops::Range<u16>,
+}
+
+impl QuestionMeasurement {
+    /// Whether the error rows and custom answers that were measured are those of `snapshot`.
+    /// Committed snapshots of a durable question start `layout_revision` over, so equal
+    /// revisions do not prove it.
+    fn has_content_of(&self, snapshot: &QuestionSnapshot) -> bool {
+        self.global_validation_rows.is_some() == snapshot.validation_error.is_some()
+            && self
+                .questions
+                .iter()
+                .position(|question| question.validation_rows.is_some())
+                == snapshot.invalid_question_index
+            && self
+                .custom_answers
+                .iter()
+                .eq(snapshot.answers.iter().map(|answer| &answer.custom))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -380,7 +400,9 @@ impl QuestionTerminalRenderer {
     fn measurement(&mut self, snapshot: &QuestionSnapshot, width: u16) -> &QuestionMeasurement {
         let width = width.max(1);
         let layout_changed = self.measurement.as_ref().is_none_or(|measurement| {
-            measurement.layout_revision != snapshot.layout_revision || measurement.width != width
+            measurement.layout_revision != snapshot.layout_revision
+                || measurement.width != width
+                || !measurement.has_content_of(snapshot)
         });
         if layout_changed {
             let geometry = self.content_geometry(snapshot, width);
@@ -398,6 +420,11 @@ impl QuestionTerminalRenderer {
                 title_rows: geometry.title_rows,
                 global_validation_rows: geometry.global_validation_rows,
                 questions: geometry.questions,
+                custom_answers: snapshot
+                    .answers
+                    .iter()
+                    .map(|answer| answer.custom.clone())
+                    .collect(),
                 action_rows: geometry.action_rows,
                 hint_rows: geometry.hint_rows,
             });
@@ -2854,6 +2881,93 @@ mod tests {
             renderer.measurement.as_ref().unwrap().layout_revision,
             edited.layout_revision
         );
+    }
+
+    /// Paint `snapshot` and check it against a renderer that has nothing cached.
+    fn assert_painted_as_measured_afresh(
+        renderer: &mut QuestionTerminalRenderer,
+        snapshot: &QuestionSnapshot,
+    ) -> String {
+        let area = Rect::new(0, 0, 60, 14);
+        let painted = rendered_text(&render_snapshot(renderer, snapshot, area));
+        let fresh = rendered_text(&render_snapshot(
+            &mut QuestionTerminalRenderer::default(),
+            snapshot,
+            area,
+        ));
+        assert_eq!(painted, fresh);
+        painted
+    }
+
+    #[test]
+    fn activating_submit_or_an_option_moves_the_rows_below_the_error() {
+        const ERROR: &str = "Please answer required question 1";
+        let mut controller = QuestionInteractionController::new(NormalizedQuestionRequest {
+            questions: vec![question(
+                "Proceed?",
+                &[("Yes", None), ("No", None)],
+                false,
+                true,
+            )],
+            submit_on_choice: false,
+        });
+        let mut renderer = QuestionTerminalRenderer::default();
+        assert_painted_as_measured_afresh(&mut renderer, &controller.snapshot());
+
+        // Activating the submit button, as a click does, adds the error row.
+        controller.handle_input(InteractionInput::Activate {
+            control_id: QuestionFocusTarget::Submit.control_id(),
+        });
+        let refused = assert_painted_as_measured_afresh(&mut renderer, &controller.snapshot());
+        assert!(refused.contains(ERROR), "{refused}");
+
+        // Choosing an option clears it.
+        controller.handle_input(InteractionInput::Activate {
+            control_id: option_control_id(0, 1),
+        });
+        let chosen = assert_painted_as_measured_afresh(&mut renderer, &controller.snapshot());
+        assert!(!chosen.contains(ERROR), "{chosen}");
+    }
+
+    /// Committed snapshots of a durable question can differ under one layout revision.
+    #[test]
+    fn an_error_is_measured_even_if_the_layout_revision_started_over() {
+        let mut controller = QuestionInteractionController::new(NormalizedQuestionRequest {
+            questions: vec![question("Proceed?", &[("Yes", None)], false, true)],
+            submit_on_choice: false,
+        });
+        let before = controller.snapshot();
+        controller.handle_input(InteractionInput::Submit);
+        let mut refused = controller.snapshot();
+        refused.layout_revision = before.layout_revision;
+        let mut renderer = QuestionTerminalRenderer::default();
+        for snapshot in [&before, &refused, &before] {
+            assert_painted_as_measured_afresh(&mut renderer, snapshot);
+        }
+    }
+
+    /// Two clients commit answers of different heights under one layout revision.
+    #[test]
+    fn a_custom_answer_is_measured_even_if_the_layout_revision_started_over() {
+        let mut controller = QuestionInteractionController::new(NormalizedQuestionRequest {
+            questions: vec![question("Describe it", &[("Yes", None)], true, true)],
+            submit_on_choice: false,
+        });
+        let mut committed = |text: &str| {
+            controller.handle_input(InteractionInput::Change {
+                control_id: custom_control_id(0),
+                value: InteractionValue::String(text.to_owned()),
+            });
+            let mut snapshot = controller.snapshot();
+            snapshot.layout_revision = 1;
+            snapshot
+        };
+        let (short, long) = (committed("one"), committed("one\ntwo\nthree"));
+        let mut renderer = QuestionTerminalRenderer::default();
+        for snapshot in [&short, &long, &short] {
+            assert_painted_as_measured_afresh(&mut renderer, snapshot);
+        }
+        assert!(renderer.height(&long, 60) > renderer.height(&short, 60));
     }
 
     #[test]
