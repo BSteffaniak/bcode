@@ -14,7 +14,7 @@ use bcode_harness_models::{
     HarnessAttention, HarnessChoice, HarnessCompleteness, HarnessConnectivity, HarnessContinuation,
     HarnessContractError, HarnessExecutionStatus, HarnessInteraction, HarnessInteractionKind,
     HarnessObservation, HarnessObservationKind, HarnessResponse, HarnessResponseValue,
-    HarnessSessionBinding, HarnessSessionTarget, HarnessSubmission,
+    HarnessSessionBinding, HarnessSessionTarget, HarnessSubmission, HarnessUsageLimit,
     MAX_HARNESS_APPROVAL_INPUT_BYTES, MAX_HARNESS_ID_BYTES, MAX_HARNESS_ITEMS,
     MAX_HARNESS_TEXT_BYTES,
 };
@@ -53,6 +53,10 @@ pub struct Normalizer {
     /// Kind and description of running background tasks, by native task id.
     task_descriptions: BTreeMap<String, (&'static str, String)>,
     turn: NativeTurn,
+    /// The usage limit that is reached, as Claude Code said last.
+    rejected_limit: Option<HarnessUsageLimit>,
+    /// Whether it said so since the last result.
+    limit_is_new: bool,
 }
 
 /// The turns of the agent itself, by its own markers and output.
@@ -97,6 +101,8 @@ impl Normalizer {
             report_api_key: false,
             task_descriptions: BTreeMap::new(),
             turn: NativeTurn::Unknown,
+            rejected_limit: None,
+            limit_is_new: false,
         }
     }
     /// The native activity that `event` tells of the agent's own turns, if any.
@@ -366,6 +372,11 @@ impl Normalizer {
                     return self.gap();
                 };
                 kinds.extend(normalized);
+                // Before the terminal evidence, so that no reader takes the turn for an ordinary
+                // failure first.
+                if let Some(limit) = self.usage_limit(&value) {
+                    kinds.insert(0, limit.observation());
+                }
             }
             Event::Message(NativeMessage::System(value)) => {
                 if value.get("subtype").and_then(Value::as_str) == Some("init") {
@@ -417,6 +428,7 @@ impl Normalizer {
                 });
             }
             Event::Message(NativeMessage::Notice(value)) => {
+                self.rate_limit(&value);
                 kinds.extend(self.skipped_frame(&value));
             }
             Event::Message(NativeMessage::Stream(value)) => {
@@ -478,6 +490,44 @@ impl Normalizer {
             code: "native_api_key".into(),
             message: "signed in with ANTHROPIC_API_KEY, which is billed to that key and not to a Claude subscription".into(),
         })
+    }
+    /// Remember what Claude Code says about the sign-in's limits: in a `rate_limit_event`, sent
+    /// when that changes, and in `api_error_params` of the error that a limit caused.
+    fn rate_limit(&mut self, value: &Value) {
+        let info = if value.get("type").and_then(Value::as_str) == Some("rate_limit_event") {
+            &value["rate_limit_info"]
+        } else if value.get("api_error").and_then(Value::as_str) == Some("usage_limit_reached") {
+            &value["api_error_params"]["rate_limit_info"]
+        } else {
+            return;
+        };
+        if !info.is_object() {
+            return;
+        }
+        self.rejected_limit = (info["status"] == "rejected").then(|| {
+            HarnessUsageLimit::new(info["resetsAt"].as_u64(), info["rateLimitType"].as_str())
+        });
+        self.limit_is_new = true;
+    }
+    /// The usage limit that ended the turn of the result frame `value`, if one did.
+    ///
+    /// Claude Code names the reason in `api_error`. The limit may be known from an earlier turn,
+    /// since nothing is sent while it stays the same. Versions without that field are recognized
+    /// by a limit that they reported in this turn; a server that is merely busy names no limit.
+    fn usage_limit(&mut self, value: &Value) -> Option<HarnessUsageLimit> {
+        self.rate_limit(value);
+        let is_new = std::mem::take(&mut self.limit_is_new);
+        if value["is_error"] != true {
+            self.rejected_limit = None;
+            return None;
+        }
+        let limit = self.rejected_limit.clone();
+        match value.get("api_error").and_then(Value::as_str) {
+            Some("usage_limit_reached") => Some(limit.unwrap_or_default()),
+            Some(_) => None,
+            None => limit
+                .filter(|limit| is_new && (limit.resets_at_ms.is_some() || limit.window.is_some())),
+        }
     }
     /// A diagnostic for a native frame the transport skipped, the first time that kind of
     /// frame is skipped. Informational notices (progress, keep-alive) report nothing.
