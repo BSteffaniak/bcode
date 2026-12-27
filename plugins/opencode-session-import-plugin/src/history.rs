@@ -505,7 +505,7 @@ impl History {
 
     /// Import a compaction request and its summary as one compaction.
     ///
-    /// A summary that failed or never finished replaced nothing, so nothing is imported.
+    /// A summary that failed or never finished replaced nothing, so only its usage is imported.
     fn compaction_v1(&mut self, message: &MessageV1, request: &Value, summary: &MessageV1) {
         self.compaction_usage_v1(summary);
         if summary.data.as_ref().is_none_or(|data| {

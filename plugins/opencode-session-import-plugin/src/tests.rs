@@ -821,7 +821,7 @@ fn add_v2(path: &Path, migration: &str, messages: &[(&str, Value)], parts: &[(&s
     });
 }
 
-/// Add a version 2 conversation with one message of every kind.
+/// Add a version 2 conversation with messages of most kinds.
 fn add_every_kind_of_message(path: &Path) {
     let opus = json!({"id": "opus", "providerID": "anthropic", "variant": "default"});
     add_v2(
