@@ -520,3 +520,22 @@ async fn a_new_machine_that_is_never_right_is_given_up_with_the_reason() {
     let one = providers.of("plugin.one").await.expect("provider");
     assert_eq!(follow(&providers, one, &old).await, Err(last));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_is_saved_in_time_while_the_new_machine_hangs() {
+    let there = There::new("sign_ins.agent-key.ways = []\n", Typed::default());
+    is_ready(&there, "sleep 60\n").await;
+    there.fakes.changes();
+    // It is asked just before the last minutes begin.
+    let began = std::time::Instant::now();
+    let error = there.hands_over(there.ends - 4 * 60 - 2).await;
+    let error = error.expect_err("it is not right");
+    assert!(began.elapsed().as_secs() < 50, "nobody waited for it");
+    assert!(error.contains("not brought up to date within"), "{error}");
+    assert!(!there.goes_on() && !there.has_work("web-m2"));
+    let saved = there.fleet.home("a").join("saved");
+    assert!(saved.exists(), "its work is saved");
+    assert_eq!(there.fakes.changes(), NOTHING, "both machines are there");
+    let old = record::load("one", &machine("a", "web")).expect("record");
+    assert!(old.moving.is_some() && old.refused.is_some());
+}

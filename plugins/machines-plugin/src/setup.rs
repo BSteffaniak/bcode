@@ -186,6 +186,8 @@ async fn broker(broker: &BrokerConfig, arguments: &[&str]) -> Result<(), String>
             .arg(config::local_path(&broker.owner_device)?)
             .args(arguments)
             .stdin(Stdio::null())
+            // Whoever waits for it may give up.
+            .kill_on_drop(true)
             .output()
             .await
             .map_err(|error| error.to_string())?;

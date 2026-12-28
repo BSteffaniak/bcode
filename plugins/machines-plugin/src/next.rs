@@ -12,7 +12,7 @@ use crate::{
         going::For,
         starts::{Moves, Next, Start, Starts, State},
     },
-    providers::{Provider, Providers},
+    providers::{Provider, Providers, seconds},
     record::{self, Known, Record, Refused, TookOver},
     rest, setup, stores,
     work::{self, InUse, Work},
@@ -32,6 +32,8 @@ const CHOOSE: u64 = 15 * 60;
 const EARLY: u64 = 4 * 60;
 /// How many times in a row the next machine may not be right for the work, which takes over an hour.
 const MOST_REFUSED: u32 = 10;
+/// How long it may take to bring the next machine up to date. One that hangs is tried again.
+const UP_TO_DATE_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 10 * 60 });
 
 /// When there is something to do for work that moves on.
 pub fn moves_at(work: &Work, record: &Record, next: &Next, clock: u64) -> u64 {
@@ -308,7 +310,7 @@ async fn look_at(
     if let Some(machine) = &old {
         let there = (owner, machine);
         if !is_right && let Some(next) = moving.next_to_check(&record, rests.as_ref(), now) {
-            return moving.check(there, record, &next, now).await;
+            return moving.check(there, &record, &next, now).await;
         }
         let done = moving.before_its_end(there, record, rests, now);
         return Box::pin(done).await.map(|()| Look::Over);
@@ -373,42 +375,41 @@ impl Moving<'_, '_> {
     }
 
     /// The new machine, if the work would move there now and nobody was interrupted for that yet.
+    /// In the last minutes the work is saved first.
     fn next_to_check(&self, record: &Record, rests: Option<&InUse>, now: u64) -> Option<Start> {
+        let ends = self.work.ends;
+        let is_time = now + CHOOSE + 60 >= ends && now + EARLY < ends;
         let moves = rests.is_none() && record.moving.is_none();
         match self.next() {
-            Next::Ready(next) if moves && now + CHOOSE + 60 >= self.work.ends => Some(*next),
+            Next::Ready(next) if moves && is_time => Some(*next),
             _ => None,
         }
     }
 
-    /// Bring the new machine up to date while everything goes on. When that fails, the work stays,
-    /// and is only saved where there is no time left.
+    /// Bring the new machine up to date while everything goes on. When that fails, the work stays.
+    /// Whatever hangs there, this is over when the work has to be saved.
     async fn check(
         &self,
         there: (&Provider<'_>, &Machine),
-        record: Record,
+        record: &Record,
         next: &Start,
         now: u64,
     ) -> Result<Look, String> {
         let (owner, machine) = there;
-        let in_use = in_use_there(owner, machine, &record, None).await?;
-        let Some(in_use) = in_use.filter(|in_use| rest::until_reset(in_use, now).is_none()) else {
-            // It does not move there.
-            return Ok(Look::Again);
-        };
         let checked = async {
+            let in_use = in_use_there(owner, machine, record, None).await?;
+            if in_use.is_none_or(|in_use| rest::until_reset(&in_use, now).is_some()) {
+                // It does not move there.
+                return Ok(());
+            }
             let (provider, machine) = self.new_machine(next).await?;
             let (_used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
-            self.bring_up_to_date(&record, provider, &machine).await
+            self.bring_up_to_date(record, provider, &machine).await
         };
-        let Err(error) = Box::pin(checked).await else {
-            return Ok(Look::Again);
-        };
-        if now + EARLY >= self.work.ends {
-            let mut record = self.recorded().unwrap_or(record);
-            leave(there, &mut record, in_use, false, now).await?;
-        }
-        Err(error)
+        let left = Duration::from_secs(self.work.ends.saturating_sub(now + EARLY));
+        let checked = tokio::time::timeout(left, Box::pin(checked)).await;
+        // Without an answer by then, no time is left to find out more.
+        checked.unwrap_or(Ok(())).map(|()| Look::Again)
     }
 
     /// What is noted of the old machine now.
@@ -560,7 +561,13 @@ impl Moving<'_, '_> {
         }
         let harnesses = old.harnesses.iter().map(String::as_str);
         let refreshed = refresh_unused(self.client, self.settings, provider, machine, harnesses);
-        if let Err(error) = Box::pin(refreshed).await {
+        let done = tokio::time::timeout(UP_TO_DATE_WITHIN, Box::pin(refreshed)).await;
+        let done = done.unwrap_or_else(|_| {
+            let limit = seconds(UP_TO_DATE_WITHIN);
+            let name = &machine.name;
+            Err(format!("{name} was not brought up to date within {limit}"))
+        });
+        if let Err(error) = done {
             return Err(self.refused(error).await?);
         }
         if let Some(mut record) = self.recorded().filter(|it| it.refused.is_some()) {
