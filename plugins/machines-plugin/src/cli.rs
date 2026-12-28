@@ -1717,13 +1717,18 @@ pub(crate) async fn able_to_replace(
     if copies { Err(refused) } else { Ok(()) }
 }
 
-/// The profile for a copy when none is named: that of its source, which may have none. The usual one
-/// when this computer did not set the source up as a machine, as with a prepared one.
-async fn profile_of_copy(
+/// The profile for a new machine: the named one, else that of the machine it copies, which may have
+/// none. The usual one without a source, or when this computer did not set that up as a machine, as
+/// with a prepared one.
+async fn profile_for(
     providers: &Providers<'_>,
     settings: &Settings,
-    source: &str,
+    named: Option<&str>,
+    copy_of: Option<&str>,
 ) -> Result<Option<String>, String> {
+    let (None, Some(source)) = (named, copy_of) else {
+        return settings.profile(named);
+    };
     let (owner, machine) = find(providers, source).await?;
     match record::load(&owner.info.provider_id, &machine) {
         Some(Record { profile: None, .. }) => Ok(None),
@@ -1763,10 +1768,7 @@ async fn make<'a, 'b>(
     check_name(&name)?;
     let (snapshot, chosen) = from_snapshot(providers, snapshot, chosen).await?;
     let plain = plain || snapshot.is_some();
-    let profile = match (&copy_of, profile) {
-        (Some(source), None) => profile_of_copy(providers, settings, source).await?,
-        (_, profile) => settings.profile(profile.as_deref())?,
-    };
+    let profile = profile_for(providers, settings, profile.as_deref(), copy_of.as_deref()).await?;
     let (wanted, layers) = wanted_layers(settings, profile.as_deref(), with.clone())?;
     let usual = settings.unplaced(profile.as_deref())?;
     let named = chosen.as_deref().or(usual.provider.as_deref());

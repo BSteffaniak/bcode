@@ -733,7 +733,7 @@ async fn a_copy_has_the_profile_of_its_source_unless_one_is_named() {
         record::save(provider, &machine(name, name), &record).expect("saved");
     }
     let settings = Settings::of("profile = \"usual\"\n[profiles.usual]\n[profiles.web]\n");
-    let profile = |source| profile_of_copy(&providers, &settings, source);
+    let profile = |source| profile_for(&providers, &settings, None, Some(source));
     assert_eq!(profile("copy-web").await, Ok(Some("web".to_owned())));
     assert_eq!(profile("copy-bare").await, Ok(None));
     assert_eq!(profile("copy-unknown").await, Ok(Some("usual".to_owned())));
