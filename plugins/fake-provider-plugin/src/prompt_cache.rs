@@ -364,12 +364,46 @@ pub fn validate(
     PromptCacheSimulator::validate(profile, request)
 }
 
+/// The next call of a `read-files` loop over `paths` after `completed` calls.
+fn read_call(request: &ModelTurnRequest, paths: &str, completed: usize) -> Option<ToolCall> {
+    const READ: &str = "filesystem.read";
+    let offered = |name: &str| request.tools.iter().any(|tool| tool.name == name);
+    let id = format!("fake-cache-read-{}-{completed}", request.turn_id);
+    let on_demand = !offered(READ) && offered("tool.find") && offered("tool.call");
+    if on_demand && completed == 0 {
+        return Some(ToolCall {
+            id,
+            name: "tool.find".to_owned(),
+            arguments: serde_json::json!({ "query": "read a file" }),
+        });
+    }
+    let path = paths
+        .split_whitespace()
+        .nth(completed - usize::from(on_demand))?;
+    let arguments = serde_json::json!({ "path": path });
+    let (name, arguments) = if on_demand {
+        let envelope = serde_json::json!({ "name": READ, "arguments": arguments });
+        ("tool.call".to_owned(), envelope)
+    } else if offered(READ) {
+        (READ.to_owned(), arguments)
+    } else {
+        (request.tools[0].name.clone(), arguments)
+    };
+    Some(ToolCall {
+        id,
+        name,
+        arguments,
+    })
+}
+
 /// Serve one turn through the simulator, passing its events to `push`.
 ///
 /// `TurnStarted` is left to the caller. The response is deterministic. A user prompt beginning
 /// with `read-files` followed by whitespace-separated paths drives a real tool loop: each round
-/// calls the first offered tool (normally `filesystem.read`) on the next unread path until every
-/// path has been called for, then replies with text. Otherwise, when the last message is the
+/// calls `filesystem.read` on the next unread path until every path has been called for, then
+/// replies with text. When the host loads tools on demand and did not send `filesystem.read`, the
+/// first round searches for it and the others call it through the host's envelope; when it is not
+/// offered at all, the first offered tool is called. Otherwise, when the last message is the
 /// user's, a required/named tool choice produces one call and an `Auto` prompt mentioning `probe`
 /// calls the first offered tool. Everything else, including any request without tools or
 /// with tool choice `None`, is a short text reply. Usage always comes from the simulator so cache
@@ -392,14 +426,7 @@ pub fn serve_turn(
     {
         None
     } else if let Some(paths) = user_text.strip_prefix("read-files") {
-        paths
-            .split_whitespace()
-            .nth(completed_calls)
-            .map(|path| ToolCall {
-                id: format!("fake-cache-read-{}-{completed_calls}", request.turn_id),
-                name: request.tools[0].name.clone(),
-                arguments: serde_json::json!({ "path": path }),
-            })
+        read_call(request, paths, completed_calls)
     } else {
         let last_role = request.messages.last().map(|message| message.role);
         let wants_tool_call = last_role == Some(MessageRole::User)

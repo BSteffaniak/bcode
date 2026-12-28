@@ -151,6 +151,9 @@ provider would. Live runs use the same suite against a credentialed model:
 bcode eval run fixtures/evals/prompt-cache/suite.toml
 ```
 
+The same script runs `fixtures/evals/prompt-cache/tool-loading.toml`, which compares the modes of
+[tool loading](tool-loading.md).
+
 ## Adding a cache-capable model
 
 1. Declare `prompt_cache`, `explicit_prompt_cache`, `prompt_cache_ttl_seconds`, and

@@ -107,6 +107,7 @@ Start with the [plugin guide](docs/plugins.md) and the [dynamic plugin example](
 ### Work with Bcode
 
 * [Permissions](docs/permissions.md)
+* [Loading tools on demand](docs/tool-loading.md) (experimental)
 * [Inbox: permissions, questions and workflow gates waiting on you](docs/inbox.md)
 * [Worktrees](docs/worktrees.md)
 * [BMUX integration](plugins/bmux-plugin/README.md)

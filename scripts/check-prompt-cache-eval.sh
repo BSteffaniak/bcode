@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Run the prompt-cache eval suite offline against the fake provider's simulated cache models.
-# Exercises host cache planning, per-round cache telemetry, cross-variant comparisons, and
-# session resume after daemon restart without credentials.
+# Exercises host cache planning, per-round cache telemetry, cross-variant comparisons, session
+# resume after daemon restart and what tools loaded on demand save, without credentials.
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_root="${TMPDIR:-/tmp}"
@@ -104,6 +104,15 @@ if run eval run "${suite}" \
         --run-id ci-prompt-cache-compaction \
         --fail-under-pass-rate 1.0; then
         echo "compaction cache eval failed (${model})" >&2
+        exit 1
+    fi
+    tool_loading_suite="${root}/fixtures/evals/prompt-cache/tool-loading.toml"
+    run eval validate "${tool_loading_suite}"
+    if ! run eval run "${tool_loading_suite}" \
+        --output-root "${workdir}/runs" \
+        --run-id ci-tool-loading \
+        --fail-under-pass-rate 1.0; then
+        echo "tool loading eval failed (${model})" >&2
         exit 1
     fi
     echo "prompt cache eval passed (${model})"

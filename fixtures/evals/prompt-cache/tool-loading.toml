@@ -1,0 +1,122 @@
+schema_version = 1
+id = "tool-loading"
+name = "Tool Loading"
+description = """
+Compare what the two modes of `tools.loading` send for the same twelve-file read loop, with every
+tool that the agent `build` has. `on-demand` has `filesystem.read` from the start, as by default;
+`on-demand-found` must search for it first and calls it through `tool.call`.
+
+The model is scripted, so this measures the input and whether the provider's cache stays warm, not
+whether a model finds the right tool. The fake provider counts words, not tokens.
+"""
+
+[run]
+repetitions = 1
+timeout_ms = 300000
+isolation = "temp_copy"
+randomize_case_order = false
+fail_fast = false
+
+[score]
+correctness = 1.0
+efficiency = 0.0
+speed = 0.0
+cost = 0.0
+stability = 0.0
+correctness_required = true
+
+[[variants]]
+id = "eager"
+name = "All definitions"
+executor = "agent"
+config_toml = """
+[tools.loading]
+mode = "eager"
+"""
+metadata = { agent_id = "build", permission_mode = "approve" }
+
+[variants.follow_up]
+prompt = "Reply with exactly: follow-up complete."
+restart_daemon = true
+
+[[variants]]
+id = "on-demand"
+name = "Definitions on demand"
+executor = "agent"
+config_toml = """
+[tools.loading]
+mode = "on-demand"
+"""
+metadata = { agent_id = "build", permission_mode = "approve" }
+
+[variants.follow_up]
+prompt = "Reply with exactly: follow-up complete."
+restart_daemon = true
+
+[[variants]]
+id = "on-demand-found"
+name = "Definitions on demand, the tool has to be found"
+executor = "agent"
+config_toml = """
+[tools.loading]
+mode = "on-demand"
+always = ["shell.run"]
+"""
+metadata = { agent_id = "build", permission_mode = "approve" }
+
+[variants.follow_up]
+prompt = "Reply with exactly: follow-up complete."
+restart_daemon = true
+
+[[comparisons]]
+id = "on-demand-input-below-eager"
+metric = "prompt_cache.input_tokens"
+variant = "on-demand"
+baseline_variant = "eager"
+max_ratio = 0.7
+
+[[comparisons]]
+id = "found-input-below-eager"
+metric = "prompt_cache.input_tokens"
+variant = "on-demand-found"
+baseline_variant = "eager"
+max_ratio = 0.7
+
+[[cases]]
+id = "read-loop-12"
+name = "Twelve-file read loop"
+fixture = "workspace"
+prompt = "read-files probe-00.txt probe-01.txt probe-02.txt probe-03.txt probe-04.txt probe-05.txt probe-06.txt probe-07.txt probe-08.txt probe-09.txt probe-10.txt probe-11.txt"
+timeout_ms = 300000
+
+[[cases.judges]]
+type = "metric_threshold"
+metric = "tool_call_count"
+min = 12
+required = true
+
+[[cases.judges]]
+type = "metric_threshold"
+metric = "tool_error_count"
+max = 0
+required = true
+
+# The start of the request stays the same, so every round after the first reads from the cache.
+[[cases.judges]]
+type = "metric_threshold"
+metric = "prompt_cache.hit_round_ratio"
+min = 0.9
+required = true
+
+[[cases.judges]]
+type = "metric_threshold"
+metric = "prompt_cache.late_uncached_ratio"
+max = 0.15
+required = true
+
+# Also after the daemon restarted.
+[[cases.judges]]
+type = "metric_threshold"
+metric = "follow_up.prompt_cache.first_request_read_ratio"
+min = 0.5
+required = true
