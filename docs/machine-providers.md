@@ -138,6 +138,7 @@ a name that the service keeps with the machine, such as a label, and `find-attem
 * Return promptly. A machine may be `starting`; it is asked for with `get` until it is ready.
 * A service that puts a project on its machines tells that in `machine-projects/v1`. Bcode links to it from the home
   directory, where layers, tasks and saved work look for projects. When nothing is there after all, it is cloned.
+  List only checkouts that are finished, and no address with a password or token in it.
 * `stopped` means that `start` works. While that is not so yet, the machine is `stopping`, for which Bcode waits. Where
   the service cannot tell the two apart, `start` waits itself.
 * A machine that sleeps is `stopped` in `machine-provider/v1`, and `asleep` of `machine-sleep/v1` names it. No

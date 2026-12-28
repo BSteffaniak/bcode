@@ -776,12 +776,14 @@ interface machine-looks {
     command may-look(request: machine-provider.machine-request) -> look-answer;
 }
 
-/// Projects that the service itself puts on a machine, so that nobody clones them again.
+/// Projects that the service itself puts on a machine, so that nobody clones them again. Only finished
+/// checkouts are listed: one that is still being cloned would be taken for the whole project.
 @capability(MACHINES)
 @interface-version(1)
 interface machine-projects {
     record project {
-        /// Address of its Git remote, such as `https://example.com/me/web`.
+        /// Address of its Git remote, such as `https://example.com/me/web`. It is shown and
+        /// kept, so it never has a password or token in it.
         repository: string,
         /// Where its checkout is there, as an absolute path.
         directory: string,
@@ -833,7 +835,7 @@ interface machine-spending-limit {
         /// Where the user sets the limit after a yes. Absent when `answer` sets it.
         @default page: string?,
         /// What the page is, to read after `Open`. It is there with `page`.
-        @default page-about: string?,
+        @default page_about: string?,
         /// What to do there, in this order, one line each.
         @default steps: list<string>,
     }

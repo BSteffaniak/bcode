@@ -203,7 +203,7 @@ mod tests {
             (
                 "machine-spending-limit",
                 crate::spending_limit::SERVICE_CONTRACT,
-                "350d0dc44551ee7dd3168ea676b55cc628286ee84f5d74e8262bcb31692b029d",
+                "c84513452ef1b764fb2c0973145bc892316dc8e63da839d079def325f9b2c0c8",
             ),
         ] {
             let identity = identity.iter().fold(String::new(), |mut text, byte| {
