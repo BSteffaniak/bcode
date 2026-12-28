@@ -209,13 +209,19 @@ impl Codespace {
         !matches!(state, MachineState::Stopped | MachineState::Failed)
     }
 
+    /// When it was started, if it runs and GitHub tells it.
+    pub fn runs_since(&self) -> Option<DateTime<Utc>> {
+        let started = self.last_used_at.as_deref().and_then(time);
+        started.filter(|_| self.state == "Available")
+    }
+
     /// Minutes that it may stay on at most from now, whoever uses it.
     pub fn most_minutes(&self, now: DateTime<Utc>) -> u64 {
-        let started = self.last_used_at.as_deref().and_then(time);
         // While it starts, that is still the time before. One that runs for longer than it can was
         // not started then either.
-        let started = started.filter(|_| self.state == "Available");
-        let on = started.and_then(|started| u64::try_from((now - started).num_minutes()).ok());
+        let on = self
+            .runs_since()
+            .and_then(|started| u64::try_from((now - started).num_minutes()).ok());
         let on = on.filter(|on| *on < MOST_ON);
         MOST_ON - on.unwrap_or(0)
     }
@@ -342,6 +348,7 @@ impl Codespaces {
                 break;
             }
         }
+        self.see(&all);
         Ok(all)
     }
 
@@ -539,7 +546,9 @@ impl Codespaces {
     }
 
     pub async fn stop(&self, id: &str) -> Result<Machine, Failure> {
-        let machine = self.get(id).await?;
+        let one = self.find(id).await?;
+        self.see(std::slice::from_ref(&one));
+        let machine = one.machine();
         if matches!(
             machine.state,
             MachineState::Stopped | MachineState::Stopping
@@ -563,7 +572,10 @@ impl Codespaces {
                      leaves it alone; delete it at https://github.com/codespaces",
                 ));
             }
-            Ok(_) => self.gh.call("DELETE", &path, None, LIMIT).await.map(drop),
+            Ok(one) => {
+                self.see(std::slice::from_ref(&one));
+                self.gh.call("DELETE", &path, None, LIMIT).await.map(drop)
+            }
             Err(failure) => Err(failure),
         };
         match deleted {

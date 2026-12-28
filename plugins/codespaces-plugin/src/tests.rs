@@ -6,6 +6,7 @@ use crate::{
 };
 use bcode_machine_contract_tests::{Given, Lost, Provider, check, check_lost};
 use bcode_machine_models::{LimitFound, MachineState};
+use chrono::{Datelike as _, Utc};
 use std::{
     io::Write as _,
     os::unix::fs::PermissionsExt as _,
@@ -824,6 +825,37 @@ async fn the_repository_is_where_github_put_it() {
     fake.put("repository", BLANK);
     let projects = fake.codespaces().projects("runs-1").await.expect("told");
     assert_eq!(projects, []);
+}
+
+#[tokio::test]
+async fn what_was_seen_counts_until_github_tells_it() {
+    let fake = Fake::new();
+    let codespaces = fake.codespaces();
+    fake.uses(10.0);
+    let before = codespaces.allowance().await.expect("told").left;
+    assert!((before - 110.0).abs() < 0.1, "{before}");
+    let started = Utc::now() - chrono::Duration::minutes(20);
+    // The month may have begun since.
+    let month = Utc::now().date_naive().with_day(1).expect("day");
+    let since = started.max(month.and_time(chrono::NaiveTime::MIN).and_utc());
+    let hours = (Utc::now() - since).as_seconds_f64() / 3600.0;
+    let started = started.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    fake.put(
+        "spaces/runs-1",
+        &format!("web [bcode]|Available|8|120|me|{started}\n"),
+    );
+    fake.put(
+        "spaces/mine-1",
+        &format!("their own|Available|32|30|org|{started}\n"),
+    );
+    codespaces.list().await.expect("listed");
+    codespaces.delete("runs-1").await.expect("deleted");
+    let used = 110.0 - codespaces.allowance().await.expect("told").left;
+    assert!(8.0f64.mul_add(-hours, used).abs() < 0.1, "{used}");
+    // It is the same use, and not more, once GitHub tells it.
+    fake.uses(20.0);
+    let left = codespaces.allowance().await.expect("told").left;
+    assert!((left - 100.0).abs() < 0.1, "{left}");
 }
 
 #[tokio::test]

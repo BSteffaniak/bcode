@@ -11,6 +11,7 @@ mod notices;
 mod offers;
 mod place;
 mod placing;
+mod seen;
 mod spending;
 
 use bcode_machine_models::{

@@ -336,8 +336,22 @@ impl Codespaces {
         Err(Failure::new(NOT_SIGNED_IN, what))
     }
 
-    /// The account with what it used, where GitHub tells that.
+    /// The account with what it used, where GitHub tells that, or more where more was seen here.
     pub async fn account(&self) -> Result<Account, Failure> {
+        let mut account = self.told_account().await?;
+        account.used.0 = account.used.0.max(self.seen(&account.login, Utc::now()));
+        Ok(account)
+    }
+
+    /// Core-hours that GitHub told last for an account, if that was this month.
+    pub fn told_last(&self, login: Option<&str>, now: DateTime<Utc>) -> Option<f64> {
+        let known = remembered::<Account>(&self.home.join("account.json"))?;
+        let at = DateTime::from_timestamp(known.at, 0)?;
+        let is_same = login.is_none_or(|login| login.eq_ignore_ascii_case(&known.login));
+        (is_same && (at.year(), at.month()) == (now.year(), now.month())).then_some(known.used.0)
+    }
+
+    async fn told_account(&self) -> Result<Account, Failure> {
         let file = self.home.join("account.json");
         let now = Utc::now();
         let of = name_of(&self.gh.token().await?);
@@ -387,8 +401,9 @@ impl Codespaces {
     }
 
     pub async fn allowance(&self) -> Result<MachineAllowance, Failure> {
-        let account = self.account().await?;
+        // Those that run are counted until now by this.
         let codespaces = self.all().await?;
+        let account = self.account().await?;
         let active = codespaces.iter().filter(|one| one.is_active());
         let active = active.filter(|one| account.pays(one));
         Ok(MachineAllowance {
