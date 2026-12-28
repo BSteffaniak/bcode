@@ -1121,6 +1121,31 @@ async fn a_larger_machine_with_only_a_part_of_the_work_does_not_stay() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn agents_that_wait_for_a_word_get_it_when_a_larger_machine_costs_more() {
+    let mut there = There::new("", at("one"));
+    costs(&mut there, "one", 0.9);
+    is_to_grow("large", 0.8);
+    changes(|record| {
+        let doing = record.sizing.doing.as_mut().expect("doing");
+        doing.untold = vec![WORKS.parse().expect("session")];
+    });
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    assert!(its_sizing().asks.is_some());
+    let client = BcodeClient::default_endpoint_without_runtime_context();
+    let providers = there.fakes.providers();
+    let sizer = sizing::Sizer {
+        client: &client,
+        settings: &there.settings,
+        provider: providers.of("plugin.one").await.expect("provider"),
+    };
+    let done = Box::pin(sizer.go_on(machine("a", "web"), now())).await;
+    assert!(done.is_ok(), "{done:?}");
+    assert_eq!(there.sent("a"), format!("{WORKS}\n"));
+    let sizing = its_sizing();
+    assert!(sizing.doing.is_none() && sizing.asks.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn work_moves_on_when_its_machine_ends_before_a_larger_one_is_there() {
     // Its place takes only one, so that the larger one waits.
     let there = There::new(NEAR, at("near"));

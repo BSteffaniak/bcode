@@ -281,6 +281,7 @@ pub fn answer(
     }
     let said = if agrees {
         let is_off = !is_starting(machine);
+        let before = record.sizing.doing.take();
         let to = &asked.to;
         let said = match (asked.moves, is_off) {
             (false, false) => format!("it gets the size {to}"),
@@ -290,7 +291,7 @@ pub fn answer(
                 format!("its work moves on to a machine of the size {to} once it runs again")
             }
         };
-        record.sizing.doing = Some(Doing {
+        let doing = Doing {
             to: asked.to,
             moves: asked.moves,
             place: asked.place,
@@ -301,7 +302,8 @@ pub fn answer(
             since: now,
             why: Some(asked.why).filter(|why| !why.is_empty()),
             ..Doing::default()
-        });
+        };
+        record.sizing.doing = Some(doing.after(before));
         said
     } else {
         record.sizing.quiet_until = now + QUIET;
@@ -666,7 +668,7 @@ impl Sizer<'_, '_> {
         if let Some(before) = &doing.before {
             Starts::here().has_as_before(self.id(), &machine.id, before)?;
         }
-        let why = doing.why.unwrap_or_default();
+        let why = doing.why.clone().unwrap_or_default();
         let wanted = (&*doing.to, doing.moves);
         let mut asked = sizes.question(self.provider, &machine.name, wanted, &why);
         asked.text = format!("{} It was to be another price or place before.", asked.text);
@@ -679,6 +681,7 @@ impl Sizer<'_, '_> {
         );
         eprintln!("{}", asked.text);
         record.sizing.asks = Some(asked);
+        record.sizing.doing = doing.stays("its price or place changed");
         record::save(self.provider, machine, &record)?;
         Ok(said)
     }
@@ -1276,7 +1279,8 @@ impl Sizer<'_, '_> {
             (Some(failed), asks) => {
                 let problem = format!("it could not get the size {}: {failed}", doing.to);
                 eprintln!("{name}: {problem}");
-                record.sizing.asks = asks.map(|ask| Asked {
+                let asked = record.sizing.asks.take();
+                let again = asks.map(|ask| Asked {
                     id: new_id(),
                     text: printable(&format!(
                         "{name}: give it the size {}, {}? {ask} {IN_PLACE}",
@@ -1290,6 +1294,7 @@ impl Sizer<'_, '_> {
                     tells_all: doing.knows,
                     why: doing.why.unwrap_or_default(),
                 });
+                record.sizing.asks = again.or(asked);
                 record.sizing.problem = Some(printable(&problem));
                 record.sizing.quiet_until = now + QUIET;
                 Err(problem)
@@ -1326,6 +1331,13 @@ impl Sizer<'_, '_> {
             }
             Err(error) => {
                 let problem = format!("its work cannot move on to a larger machine: {error}");
+                let mut record = self.record(machine);
+                let doing = record.sizing.moves().cloned();
+                if let Some(doing) = doing.and_then(|doing| doing.stays(&problem)) {
+                    record.sizing.doing = Some(doing);
+                    record::save(self.provider, machine, &record)?;
+                    return Ok(Stand::Waits);
+                }
                 self.gives_up(machine, &problem, false, now)
             }
         }
@@ -1340,6 +1352,25 @@ const fn is_starting(machine: &Machine) -> bool {
 }
 
 impl Doing {
+    /// The same after another change, of which its agents may still have to hear.
+    pub fn after(self, before: Option<Self>) -> Self {
+        let before = before.unwrap_or_default();
+        Self {
+            untold: before.untold,
+            cut: before.cut,
+            ended: before.ended,
+            limited: before.limited,
+            ..self
+        }
+    }
+
+    /// Its work does not move on, which agents who wait for a word are told next.
+    fn stays(mut self, why: &str) -> Option<Self> {
+        self.moves = false;
+        self.fails(why.to_owned(), None);
+        Some(self).filter(|doing| !doing.untold.is_empty())
+    }
+
     /// When nobody waits any longer for a machine that nobody knows of.
     pub const fn is_given_up(&self) -> u64 {
         self.since + TRIED

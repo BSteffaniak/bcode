@@ -607,6 +607,31 @@ async fn what_a_look_found_does_not_replace_what_the_user_did_meanwhile() {
 }
 
 #[tokio::test]
+async fn an_answer_forgets_no_agent_that_still_waits_for_a_word() {
+    let sized = Sized::new(0.3);
+    sized.is_short(NOBODY_IDLE).await;
+    // An earlier size stopped it for good, in the middle of what an agent did.
+    Sized::remembers(|record| {
+        record.sizing.doing = Some(sizing::Doing {
+            to: "large".to_owned(),
+            step: Step::Returns,
+            is_off: true,
+            ended: true,
+            failed: Some("no place for it".to_owned()),
+            untold: vec![WAITS.parse().expect("session")],
+            ..sizing::Doing::default()
+        });
+    });
+    sized.fakes.set("a", MachineState::Stopped);
+    assert!(sized.answers(true, NOW + HOUR).is_ok());
+    assert!(sized.starts().await.is_ok());
+    assert_eq!(sized.fakes.changes(), ["start a as large"]);
+    let sent = sized.sent();
+    assert!(sent.starts_with(&format!("> {WAITS} ")), "{sent}");
+    assert!(sent.contains("has the size large now"), "{sent}");
+}
+
+#[tokio::test]
 async fn what_it_cost_before_is_known_also_to_the_next_process() {
     let mut sized = Sized::new(0.3);
     sized.fake().resize_fails = Some(("no place for it", MachineState::Stopped));

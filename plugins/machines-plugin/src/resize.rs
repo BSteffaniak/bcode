@@ -256,7 +256,6 @@ pub async fn change(
     }
     provider.has_no_broker(&machine.id).await?;
     let now = crate::cli::now();
-    let before = record.sizing.doing.clone().unwrap_or_default();
     let doing = Doing {
         to: to.to_owned(),
         step: Step::Waits,
@@ -270,17 +269,12 @@ pub async fn change(
         moves: !in_place,
         since: now,
         hours: how.hours,
-        // Its agents may still have to hear of an earlier attempt.
-        untold: before.untold,
-        cut: before.cut,
-        ended: before.ended,
-        limited: before.limited,
         ..Doing::default()
     };
     let is_noted = sizer.found(&machine, &record, |sizing| {
         sizing.asks = None;
         sizing.problem = None;
-        sizing.doing = Some(doing);
+        sizing.doing = Some(doing.after(sizing.doing.take()));
     })?;
     if !is_noted {
         return Err(changed(name));
