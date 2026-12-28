@@ -29,8 +29,10 @@ const HARNESS: &str = "opencode";
 /// The sign-ins: accounts with a key, also of `OpenCode` Go, and those that are renewed.
 const KEYS: &str = "opencode-keys";
 const ACCOUNTS: &str = "opencode-accounts";
-/// How long its program may take.
-const LIMIT: Duration = Duration::from_secs(12);
+/// How long its program may take. Whoever asks for the sign-ins waits for 10 seconds.
+const LIMIT: Duration = Duration::from_secs(8);
+/// Reads, imports and signs out the accounts of a machine.
+const ACCOUNTS_THERE: &str = include_str!("machine_accounts.sh");
 /// Settings that say how an agent works and name nothing of this computer.
 const SHARED: [&str; 3] = ["model", "small_model", "default_agent"];
 
@@ -121,7 +123,11 @@ impl Here {
             let mark = if is_key {
                 digest(&account.to_string())
             } else {
-                name.clone()
+                // The rest changes when it is renewed.
+                format!(
+                    "{name} {}",
+                    account["accountId"].as_str().unwrap_or_default()
+                )
             };
             (name, Account { is_key, mark })
         });
@@ -155,15 +161,25 @@ fn listed(answer: &Value) -> Option<Accounts> {
         let name = integration["id"].as_str()?;
         let of = |key: &str| integration[key].as_array().map(Vec::as_slice);
         let connected = of("connections").or_else(|| of("credentials"))?;
+        // A variable of the environment is no account.
+        let connected =
+            (connected.iter()).filter(|one| one["type"].as_str() != Some("environment"));
+        let connected: Vec<_> = connected.collect();
         if connected.is_empty() {
             continue;
         }
-        let is_key = connected.iter().all(is_key);
+        let is_key = connected.iter().all(|one| is_key(one));
         // The list has no secrets, and names each account.
         let mark = if is_key {
             digest(&integration.to_string())
         } else {
-            name.to_owned()
+            // The rest may change when they are renewed.
+            let of = |one: &&Value| {
+                let part = |key: &str| one[key].as_str().unwrap_or_default().to_owned();
+                format!("{} {}", part("id"), part("label"))
+            };
+            let each: Vec<_> = connected.iter().map(of).collect();
+            format!("{name} {}", each.join(" "))
         };
         accounts.insert(name.to_owned(), Account { is_key, mark });
     }
@@ -176,7 +192,9 @@ fn is_plain(name: &str) -> bool {
     !name.is_empty() && !name.starts_with(['-', '.']) && name.bytes().all(plain)
 }
 
-fn found(accounts: Option<&Accounts>, keys: bool) -> FoundSignIn {
+/// The sign-in of the accounts with a key, or of the others. `is_missed` tells that an agent without
+/// it may lack something, and `in_file` that `OpenCode` here has no database.
+fn found(accounts: Option<&Accounts>, keys: bool, is_missed: bool, in_file: bool) -> FoundSignIn {
     let chosen = || {
         let all = accounts.into_iter().flatten();
         all.filter(|(_, account)| account.is_key == keys)
@@ -202,7 +220,7 @@ fn found(accounts: Option<&Accounts>, keys: bool) -> FoundSignIn {
         } else {
             "Accounts of OpenCode that it renews".to_owned()
         },
-        harnesses: vec![HARNESS.to_owned()],
+        harnesses: is_missed.then(|| HARNESS.to_owned()).into_iter().collect(),
         state,
         reason: accounts
             .is_none()
@@ -216,25 +234,34 @@ fn found(accounts: Option<&Accounts>, keys: bool) -> FoundSignIn {
             way: SignInWay::Copy,
             risk: Some(risk.to_owned()),
             exclusive: !keys,
-            missing: None,
+            // One file cannot be placed twice, and taking one back would take both.
+            missing: (in_file && !keys && has(accounts, true) && has(accounts, false)).then(|| {
+                "OpenCode on this computer keeps them in one file with its keys; a newer version \
+                 does not"
+                    .to_owned()
+            }),
             fix: None,
             credential: None,
         }],
     }
 }
 
-/// What the user expects to hear of: keys always, and the others when there are any.
-fn find(accounts: Option<&Accounts>) -> FoundSignIns {
-    let keys = found(accounts, true);
-    let renewed = found(accounts, false);
-    let has_renewed = renewed.state == SignInState::SignedIn;
-    let mut sign_ins = vec![keys];
-    if has_renewed {
-        // With those, nobody misses a key.
-        sign_ins.retain(|keys| keys.state == SignInState::SignedIn);
-        sign_ins.push(renewed);
+/// Whether there are any with a key, or any of the others.
+fn has(accounts: Option<&Accounts>, keys: bool) -> bool {
+    let mut all = accounts.into_iter().flatten();
+    all.any(|(_, account)| account.is_key == keys)
+}
+
+/// Both are always told, so that a machine loses one that is gone here. With one of them, nobody
+/// misses the other, and without any, only a key.
+fn find(accounts: Option<&Accounts>, in_file: bool) -> FoundSignIns {
+    let (keys, renewed) = (has(accounts, true), has(accounts, false));
+    FoundSignIns {
+        sign_ins: vec![
+            found(accounts, true, keys || !renewed, in_file),
+            found(accounts, false, renewed, in_file),
+        ],
     }
-    FoundSignIns { sign_ins }
 }
 
 const CHECK: &str = "command -v opencode >/dev/null || exit 3\n\
@@ -243,16 +270,13 @@ const CHECK: &str = "command -v opencode >/dev/null || exit 3\n\
 /// Where a machine has it.
 const THERE: &str = "d=\"${XDG_DATA_HOME:-$HOME/.local/share}/opencode\"\n";
 
-/// Signs these out of the database there. It fails when one may still be in it.
+/// Signs out of the database there what was imported into it, or taken over from a file, and nothing
+/// that the user connected. It fails when one may still be in it.
 fn sign_out(names: &[String]) -> String {
-    let mut script = format!("{THERE}[ -e \"$d/opencode.db\" ] || exit 0\nbad=0\n");
+    let mut script =
+        format!("{THERE}[ -e \"$d/opencode.db\" ] || exit 0\n{ACCOUNTS_THERE}\nbad=0\n");
     for name in names {
-        let _ = writeln!(
-            script,
-            "[ ! -e \"$SIGN_IN_DIRECTORY/{name}.placed\" ] || {{ \
-             opencode --standalone auth logout {name} >/dev/null 2>&1 && \
-             rm -f \"$SIGN_IN_DIRECTORY/{name}.placed\"; }} || bad=1"
-        );
+        let _ = writeln!(script, "sign_out {name} || bad=1");
     }
     script.push_str("exit $bad\n");
     script
@@ -292,16 +316,11 @@ async fn pack(here: &Here, request: &PackRequest) -> author::Result<PackedSignIn
 
 /// The accounts of a database, moved as `OpenCode` documents it.
 async fn exported(here: &Here, names: &[String], directory: &Path) -> author::Result<PackedSignIn> {
-    let mut place = String::from("set -e\ncommand -v opencode >/dev/null\n");
+    let mut place = format!("set -e\ncommand -v opencode >/dev/null\n{ACCOUNTS_THERE}\n");
     for name in names {
         let account = here.ask(&["auth", "export", name]).await?;
         std::fs::write(directory.join(format!("{name}.json")), account).map_err(failed)?;
-        let _ = writeln!(
-            place,
-            "f=\"$SIGN_IN_DIRECTORY/{name}\"\n\
-             if [ -e \"$f.json\" ]; then : >\"$f.placed\"; \
-             opencode --standalone auth import \"$f.json\" >/dev/null; rm -f \"$f.json\"; fi"
-        );
+        let _ = writeln!(place, "import {name}");
     }
     Ok(PackedSignIn {
         place,
@@ -433,7 +452,8 @@ impl agent::v1::AgentSignIn for OpenCodeHarnessPlugin {
     }
 
     async fn find(&self, _cx: &Call) -> author::Result<FoundSignIns> {
-        Ok(find(Here::of_user()?.accounts().await.as_ref()))
+        let here = Here::of_user()?;
+        Ok(find(here.accounts().await.as_ref(), !here.has_database()))
     }
 
     async fn pack(&self, _cx: &Call, request: PackRequest) -> author::Result<PackedSignIn> {

@@ -3,15 +3,30 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt as _;
 
-/// Keeps one file for each account beside its database.
+/// Keeps one file for each account beside its database, `account-INTEGRATION@ID`. An import adds one,
+/// and signing out needs both names.
 const OPENCODE: &str = r#"#!/bin/sh
 [ "$1" = --standalone ] && shift
 d="$XDG_DATA_HOME/opencode"
 case "$1 $2" in
-"auth list") cat "$d/list.json" ;;
-"auth export") cat "$d/account-$3" ;;
-"auth import") name=${3##*/}; cat "$3" >"$d/account-${name%.json}" ;;
-"auth logout") rm "$d/account-$3" ;;
+"auth list")
+    [ ! -e "$d/list.json" ] || { cat "$d/list.json"; exit; }
+    echo '{ "data": ['
+    echo '  {"name": "Odd \"[{ one", "id": "from-env", "connections": [{"type": "environment", "id": "e"}], "more": {"id": "x"}}'
+    for one in "$d"/account-*; do
+        [ -e "$one" ] || continue
+        one=${one##*/account-}
+        echo "  , {\"connections\": [{\"id\": \"${one##*@}\", \"label\": \"Work, mine\", \"active\": true, \"type\": \"api\"}],"
+        echo "     \"methods\": [{\"id\": \"key\"}], \"id\": \"${one%@*}\"}"
+    done
+    echo '] }' ;;
+"auth export") cat "$d/account-$3@"* ;;
+"auth import")
+    [ ! -e "$d/refuses" ] || exit 1
+    name=${3##*/}
+    echo x >>"$d/count"
+    cat "$3" >"$d/account-${name%.json}@new$(wc -l <"$d/count" | tr -d ' ')" ;;
+"auth logout") [ -n "$4" ] && rm "$d/account-$3@$4" ;;
 *) exit 1 ;;
 esac
 "#;
@@ -41,6 +56,25 @@ impl Computer {
 
     fn read(&self, path: &str) -> Option<String> {
         std::fs::read_to_string(self.path(path)).ok()
+    }
+
+    /// The accounts in its database, with what they hold.
+    fn accounts(&self) -> Vec<(String, String)> {
+        let all = std::fs::read_dir(self.path("data/opencode")).expect("directory");
+        let names = all.map(|one| one.expect("file").file_name().into_string().expect("name"));
+        let mut accounts: Vec<_> = names
+            .filter_map(|name| {
+                let secret = self.read(&format!("data/opencode/{name}"))?;
+                Some((name.strip_prefix("account-")?.to_owned(), secret))
+            })
+            .collect();
+        accounts.sort();
+        accounts
+    }
+
+    async fn told(&self) -> Vec<FoundSignIn> {
+        let here = self.here();
+        find(here.accounts().await.as_ref(), !here.has_database()).sign_ins
     }
 
     fn here(&self) -> Here {
@@ -82,17 +116,23 @@ const FILE: &str = r#"{"opencode-go":{"type":"api","key":"secret-go"},
 #[tokio::test]
 async fn keys_of_a_file_go_to_a_machine_without_the_accounts_that_are_renewed() {
     let (here, machine) = (Computer::new(), Computer::new());
-    let told = find(here.here().accounts().await.as_ref());
-    assert_eq!(told.sign_ins.len(), 1);
-    assert_eq!(told.sign_ins[0].state, SignInState::SignedOut);
+    let told = here.told().await;
+    let states: Vec<_> = (told.iter())
+        .map(|one| (one.state, one.harnesses.len()))
+        .collect();
+    // Only a key is missed.
+    let signed_out = SignInState::SignedOut;
+    assert_eq!(states, [(signed_out, 1), (signed_out, 0)]);
 
     here.write("data/opencode/auth.json", FILE);
-    let told = find(here.here().accounts().await.as_ref()).sign_ins;
+    let told = here.told().await;
     let names: Vec<_> = told
         .iter()
         .map(|one| (&*one.name, one.ways[0].exclusive))
         .collect();
     assert_eq!(names, [(KEYS, false), (ACCOUNTS, true)]);
+    // One file cannot hold what is placed and taken back by itself twice.
+    assert!(told[0].ways[0].missing.is_none() && told[1].ways[0].missing.is_some());
     assert!(
         !serde_json::to_string(&told)
             .expect("json")
@@ -102,7 +142,7 @@ async fn keys_of_a_file_go_to_a_machine_without_the_accounts_that_are_renewed() 
         "data/opencode/auth.json",
         &FILE.replace("secret-go", "secret-new"),
     );
-    let newer = find(here.here().accounts().await.as_ref()).sign_ins;
+    let newer = here.told().await;
     assert_ne!(newer[0].fingerprint, told[0].fingerprint);
     assert_eq!(newer[1].fingerprint, told[1].fingerprint);
 
@@ -119,36 +159,108 @@ async fn keys_of_a_file_go_to_a_machine_without_the_accounts_that_are_renewed() 
     // The version there took the file over into its database.
     assert!(machine.run(&packed.place));
     machine.write("data/opencode/opencode.db", "");
-    machine.write("data/opencode/account-opencode-go", "secret");
+    machine.write("data/opencode/account-opencode-go@1", "secret");
+    machine.write("data/opencode/account-mine@2", "mine");
     assert!(machine.run(&packed.remove));
-    assert_eq!(machine.read("data/opencode/account-opencode-go"), None);
+    assert_eq!(machine.accounts(), [("mine@2".into(), "mine".into())]);
     assert!(!machine.run(&packed.place), "it would not be read");
+
+    // Alone in the file, the others can be copied, and another account is another one.
+    let alone = |id: &str| {
+        let account = format!(r#"{{"type":"oauth","refresh":"r","accountId":"{id}"}}"#);
+        here.write(
+            "data/opencode/auth.json",
+            &format!(r#"{{"someone":{account}}}"#),
+        );
+    };
+    alone("a");
+    let one = here.told().await.remove(1);
+    assert!(one.ways[0].missing.is_none());
+    alone("b");
+    assert_ne!(here.told().await[1].fingerprint, one.fingerprint);
+}
+
+const GONE: [(String, String); 0] = [];
+
+/// A computer with two accounts in its database, and a machine with a database.
+fn with_databases() -> (Computer, Computer) {
+    let (here, machine) = (Computer::new(), Computer::new());
+    for one in [&here, &machine] {
+        one.write("data/opencode/opencode.db", "");
+    }
+    let list = r#"[{"id":"opencode-go","connections":[{"type":"api"}]},
+        {"id":"someone","connections":[{"type":"oauth"}]},{"id":"none","connections":[]},
+        {"id":"variable","connections":[{"type":"environment"}]}]"#;
+    here.write("data/opencode/list.json", list);
+    here.write("data/opencode/account-opencode-go@1", "secret-go");
+    (here, machine)
 }
 
 #[tokio::test]
 async fn accounts_of_a_database_are_moved_by_the_program() {
-    let (here, machine) = (Computer::new(), Computer::new());
-    here.write("data/opencode/opencode.db", "");
-    assert_eq!(
-        found(here.here().accounts().await.as_ref(), true).state,
-        SignInState::Unknown
-    );
-    let list = r#"[{"id":"opencode-go","connections":[{"type":"api"}]},
-        {"id":"someone","connections":[{"type":"oauth"}]},{"id":"none","connections":[]}]"#;
-    here.write("data/opencode/list.json", list);
-    here.write("data/opencode/account-opencode-go", "secret-go");
-    machine.write("data/opencode/opencode.db", "");
+    let (here, machine) = with_databases();
+    let told = here.told().await;
+    let accounts: Vec<_> = told.iter().map(|one| one.account.as_deref()).collect();
+    assert_eq!(accounts, [Some("opencode-go"), Some("someone")]);
     let packed = pack(&here.here(), &request(KEYS, &machine))
         .await
         .expect("packed");
     assert!(machine.run(&packed.place));
-    let account = || machine.read("data/opencode/account-opencode-go");
-    assert_eq!(account().as_deref(), Some("secret-go"));
+    let placed = [("opencode-go@new1".to_owned(), "secret-go".to_owned())];
+    assert_eq!(machine.accounts(), placed);
     // It is in the database now, and nowhere else.
     assert_eq!(machine.read("pack/opencode-go.json"), None);
     assert!(machine.run(&packed.place));
+    assert_eq!(machine.accounts(), placed);
+    // The user connected another one of the same integration meanwhile.
+    machine.write("data/opencode/account-opencode-go@own", "mine");
     assert!(machine.run(&packed.remove) && machine.run(&packed.remove));
-    assert_eq!(account(), None);
+    let own = [("opencode-go@own".to_owned(), "mine".to_owned())];
+    assert_eq!(machine.accounts(), own);
+}
+
+#[tokio::test]
+async fn an_account_that_the_user_connected_on_a_machine_stays() {
+    let (here, machine) = with_databases();
+    machine.write("data/opencode/account-opencode-go@own", "mine");
+    let own = [("opencode-go@own".to_owned(), "mine".to_owned())];
+    // Also when a key changes here, for which the earlier one is taken back first.
+    for key in ["secret-go", "secret-new"] {
+        here.write("data/opencode/account-opencode-go@1", key);
+        let packed = pack(&here.here(), &request(KEYS, &machine)).await;
+        let packed = packed.expect("packed");
+        assert!(machine.run(&packed.place));
+        assert_eq!(machine.accounts(), own);
+        assert_eq!(machine.read("pack/opencode-go.json"), None);
+        assert!(machine.run(&packed.remove));
+        assert_eq!(machine.accounts(), own);
+    }
+}
+
+#[tokio::test]
+async fn an_import_that_was_interrupted_is_taken_back_when_it_is_known_which_it_is() {
+    let (here, machine) = with_databases();
+    let packed = pack(&here.here(), &request(KEYS, &machine)).await;
+    let packed = packed.expect("packed");
+    machine.write("data/opencode/refuses", "");
+    assert!(!machine.run(&packed.place));
+    // The program had done it all the same, and nobody noted which one it was.
+    machine.write("data/opencode/account-opencode-go@1", "secret-go");
+    machine.write("data/opencode/account-opencode-go@2", "secret-go");
+    assert!(!machine.run(&packed.remove), "one may still be there");
+    assert_eq!(machine.accounts().len(), 2);
+    std::fs::remove_file(machine.path("data/opencode/account-opencode-go@2")).expect("removed");
+    assert!(machine.run(&packed.remove));
+    assert_eq!(machine.accounts(), GONE);
+
+    // A list that is none tells nothing, and changes nothing.
+    let packed = pack(&here.here(), &request(KEYS, &machine)).await;
+    let packed = packed.expect("packed");
+    for list in ["", "{}", "[{", "[]]", "no"] {
+        machine.write("data/opencode/list.json", list);
+        assert!(!machine.run(&packed.place), "{list}");
+    }
+    assert_eq!(machine.accounts(), GONE);
 }
 
 #[test]
