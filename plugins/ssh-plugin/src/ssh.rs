@@ -3,6 +3,7 @@ use bcode_machine_models::{
     Ability, AccountCheck, Machine, MachineAbility, MachineCommand, MachineCreateRequest,
     MachineProviderInfo, MachineState, Offers,
 };
+use bcode_machine_ssh::{Answer, Connection};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -14,13 +15,6 @@ use std::{
 const NOT_FOUND: &str = "machine_not_found";
 /// Keeps these identifiers apart from other providers'.
 const ID_PREFIX: &str = "ssh-";
-
-/// Runs as `sh -c REACH ssh -t|-T ADDRESS [COMMAND]`. The command arrives as Base64 text
-/// inside quotes that every login shell reads alike, and a POSIX shell runs it. Where it cannot be
-/// written or read as such, nothing runs and that is a failure.
-const REACH: &str = r#"if [ $# -lt 3 ]; then exec "$0" "$1" -- "$2"; fi
-command=$(printf %s "$3" | base64) && command=$(printf %s "$command" | tr -d '\n') || exit
-exec "$0" "$1" -- "$2" "exec sh -c 'bcode_command=\$(echo $command | base64 -d) && eval \"\$bcode_command\"'""#;
 
 /// Why an operation failed.
 #[derive(Debug)]
@@ -183,35 +177,22 @@ impl Ssh {
     pub fn reach(&self, saved: &Path, id: &str, terminal: bool) -> Result<MachineCommand, Failure> {
         let computers = load(saved)?;
         let computer = find(&computers, id)?;
-        Ok(MachineCommand {
-            program: "sh".to_owned(),
-            args: vec![
-                "-c".to_owned(),
-                REACH.to_owned(),
-                self.program.display().to_string(),
-                if terminal { "-t" } else { "-T" }.to_owned(),
-                computer.address.clone(),
-            ],
-        })
+        Ok(self.connection(computer).command(terminal))
+    }
+
+    fn connection(&self, computer: &Computer) -> Connection {
+        Connection::new(&self.program, &computer.address)
     }
 
     /// The computer as it is now, which takes one connection.
     fn machine(&self, computer: &Computer) -> Machine {
-        let output = Command::new(&self.program)
-            .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "--"])
-            .args([&computer.address, "exit 0"])
-            .stdin(Stdio::null())
-            .output();
-        let (state, detail) = match output {
-            // Every other status is the remote shell's.
-            Ok(output) if output.status.code() == Some(255) => {
-                refusal(&String::from_utf8_lossy(&output.stderr))
-            }
-            Ok(_) => (MachineState::Running, None),
-            Err(error) => (
-                MachineState::Failed,
-                Some(format!("could not run ssh: {error}")),
-            ),
+        let asks = "asks for a password or confirmation";
+        let (state, detail) = match self.connection(computer).ask("exit 0") {
+            Answer::Ran(_) => (MachineState::Running, None),
+            // It answered. A terminal can give it what it asks for.
+            Answer::Asks | Answer::OtherHostKey => (MachineState::Running, Some(asks.to_owned())),
+            Answer::Silent(reason) => (MachineState::Stopped, Some(reason)),
+            Answer::NoProgram(reason) => (MachineState::Failed, Some(reason)),
         };
         Machine {
             id: computer.id(),
@@ -307,27 +288,6 @@ pub fn offers() -> Offers {
         places: Vec::new(),
         actions: Vec::new(),
     }
-}
-
-/// What a connection that was not made says about the computer.
-fn refusal(error: &str) -> (MachineState, Option<String>) {
-    let asks = [
-        "Permission denied",
-        "Host key verification failed",
-        "Too many authentication failures",
-    ];
-    if asks.iter().any(|words| error.contains(words)) {
-        // It answered. A terminal can give it what it asks for.
-        return (
-            MachineState::Running,
-            Some("asks for a password or confirmation".to_owned()),
-        );
-    }
-    let reason = error.lines().map(str::trim).rfind(|line| !line.is_empty());
-    (
-        MachineState::Stopped,
-        Some(reason.unwrap_or("it cannot be reached").to_owned()),
-    )
 }
 
 fn find<'a>(computers: &'a [Computer], id: &str) -> Result<&'a Computer, Failure> {

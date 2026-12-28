@@ -1,0 +1,21 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Reaching remote machines with the installed ssh command"
+edition     = { workspace = true }
+keywords    = ["bcode", "cloud-init", "machine", "remote", "ssh"]
+license     = { workspace = true }
+name        = "bcode_machine_ssh"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bcode_confined_fs    = { workspace = true }
+bcode_machine_models = { workspace = true }
+ssh-key              = { workspace = true }
+tempfile             = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = []

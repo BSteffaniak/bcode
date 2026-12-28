@@ -3261,6 +3261,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcode_machine_ssh"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_confined_fs",
+ "bcode_machine_models",
+ "ssh-key",
+ "tempfile",
+]
+
+[[package]]
 name = "bcode_machines_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
@@ -4636,6 +4646,7 @@ dependencies = [
  "bcode_confined_fs",
  "bcode_machine_contract_tests",
  "bcode_machine_models",
+ "bcode_machine_ssh",
  "bcode_plugin_sdk",
  "bmux_plugin_sdk",
  "serde",

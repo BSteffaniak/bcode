@@ -16,6 +16,7 @@ crate-type = ["rlib"]
 [dependencies]
 bcode_confined_fs    = { workspace = true }
 bcode_machine_models = { workspace = true }
+bcode_machine_ssh    = { workspace = true }
 bcode_plugin_sdk     = { workspace = true }
 bmux_plugin_sdk      = { workspace = true }
 serde                = { workspace = true, features = ["derive", "std"] }
@@ -23,8 +24,8 @@ serde_json           = { workspace = true }
 
 [dev-dependencies]
 bcode_machine_contract_tests = { workspace = true }
-tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt"] }
+tempfile                     = { workspace = true }
+tokio                        = { workspace = true, features = ["macros", "rt"] }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
