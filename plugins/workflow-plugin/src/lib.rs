@@ -90,28 +90,74 @@ fn daemon_sessions() -> Result<Arc<dyn AgentSessions>, String> {
     ])))
 }
 
-/// The daemon's enabled plugins as the engine reaches them: through the first daemon client
-/// that lists them. When none does, no plugin is enabled and a diagnostic says why.
-async fn daemon_plugin_services() -> (Arc<dyn PluginServices>, Vec<Diagnostic>) {
+/// Why no client listed the daemon's plugins.
+struct Unlisted {
+    /// Every client connected to a daemon that did not answer: it is starting, or overloaded.
+    unanswered: bool,
+    reason: String,
+}
+
+/// The daemon's enabled plugins, through the first daemon client that lists them.
+async fn list_plugin_services() -> Result<Arc<dyn PluginServices>, Unlisted> {
+    let clients = daemon_clients().map_err(|reason| Unlisted {
+        unanswered: false,
+        reason,
+    })?;
+    let mut unanswered = true;
     let mut failures = Vec::new();
-    match daemon_clients() {
-        Ok(clients) => {
-            for client in clients {
-                let listed = client.plugin_services().await;
-                client.release_idle_connections();
-                match listed {
-                    Ok(listing) => {
-                        let release = releasing(&client);
-                        let services =
-                            ApplicationPluginServices::new(client, listing).with_release(release);
-                        return (Arc::new(services), Vec::new());
-                    }
-                    Err(error) => failures.push(error.to_string()),
-                }
+    for client in clients {
+        let listed = client.plugin_services().await;
+        client.release_idle_connections();
+        match listed {
+            Ok(listing) => {
+                let release = releasing(&client);
+                return Ok(Arc::new(
+                    ApplicationPluginServices::new(client, listing).with_release(release),
+                ));
+            }
+            Err(error) => {
+                unanswered &= matches!(error, bcode_client::ClientError::ConnectTimeout { .. });
+                failures.push(error.to_string());
             }
         }
-        Err(error) => failures.push(error),
     }
+    Err(Unlisted {
+        unanswered,
+        reason: failures.join("; "),
+    })
+}
+
+/// What `list` finds, once the daemon answers.
+///
+/// A daemon registers itself and binds its endpoint before it accepts clients, so the engine
+/// can ask it while it still starts, for as long as that takes. An engine built then would
+/// have no plugin's kinds until the daemon restarts. In the daemon's own process
+/// (`in_daemon`), no answer therefore means "not yet".
+async fn once_answered<T>(
+    in_daemon: bool,
+    mut list: impl AsyncFnMut() -> Result<T, Unlisted>,
+) -> Result<T, String> {
+    loop {
+        match list().await {
+            Ok(listed) => return Ok(listed),
+            Err(unlisted) if in_daemon && unlisted.unanswered => {
+                tracing::debug!(reason = %unlisted.reason, "workflow: the daemon is still starting");
+            }
+            Err(unlisted) => return Err(unlisted.reason),
+        }
+    }
+}
+
+/// The daemon's enabled plugins as the engine reaches them. When they cannot be listed, no
+/// plugin is enabled and a diagnostic says why.
+async fn daemon_plugin_services() -> (Arc<dyn PluginServices>, Vec<Diagnostic>) {
+    let in_daemon = tokio::task::spawn_blocking(host::is_registered_daemon)
+        .await
+        .unwrap_or(false);
+    let reason = match once_answered(in_daemon, list_plugin_services).await {
+        Ok(services) => return (services, Vec::new()),
+        Err(reason) => reason,
+    };
     let services = ApplicationPluginServices::new(
         bcode_client::BcodeClient::new(bcode_ipc::default_endpoint()),
         Vec::new(),
@@ -119,8 +165,7 @@ async fn daemon_plugin_services() -> (Arc<dyn PluginServices>, Vec<Diagnostic>) 
     let diagnostic = Diagnostic::warning(
         "plugin_services_unavailable",
         format!(
-            "the daemon's plugins could not be listed, so no plugin contributes to workflows: {}",
-            failures.join("; ")
+            "the daemon's plugins could not be listed, so no plugin contributes to workflows: {reason}"
         ),
     );
     (Arc::new(services), vec![diagnostic])
@@ -268,3 +313,39 @@ bcode_plugin_sdk::declared_plugin!(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod starting_daemon_tests {
+    use super::{Unlisted, once_answered};
+
+    fn unlisted(unanswered: bool) -> Unlisted {
+        Unlisted {
+            unanswered,
+            reason: "no answer".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_daemons_own_engine_waits_until_the_daemon_answers() {
+        let mut asked = 0;
+        let listed = once_answered(true, async || {
+            asked += 1;
+            if asked < 5 {
+                Err(unlisted(true))
+            } else {
+                Ok("plugins")
+            }
+        })
+        .await;
+        assert_eq!(listed, Ok("plugins"));
+        assert_eq!(asked, 5);
+    }
+
+    #[tokio::test]
+    async fn another_failure_or_another_process_does_not_wait() {
+        for (in_daemon, unanswered) in [(true, false), (false, true)] {
+            let listed = once_answered::<()>(in_daemon, async || Err(unlisted(unanswered))).await;
+            assert_eq!(listed, Err("no answer".to_owned()));
+        }
+    }
+}

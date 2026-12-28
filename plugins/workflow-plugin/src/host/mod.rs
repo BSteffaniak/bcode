@@ -98,7 +98,7 @@ pub enum Autostart {
 const DAEMON_RECORD_WAIT: Duration = Duration::from_secs(60);
 
 /// Whether this process is a registered bcode daemon.
-fn is_registered_daemon() -> bool {
+pub(crate) fn is_registered_daemon() -> bool {
     let pid = std::process::id();
     bcode_daemon_lifecycle::read_records(&bcode_config::default_state_dir())
         .into_iter()
@@ -617,7 +617,11 @@ async fn run_host(shared: Arc<Shared>, options: HostOptions) {
             }
         }
     };
-    let registrations = (options.registrations)().await;
+    // They wait for a starting daemon to answer, which a stopping one never does.
+    let registrations = tokio::select! {
+        registrations = (options.registrations)() => registrations,
+        () = shutdown_signal(&shared) => return,
+    };
     let templates = registrations.templates().to_vec();
     let plugin_services = registrations.services();
     let (registry, runtimes, triggers, registration_diagnostics) = registrations.into_parts();
