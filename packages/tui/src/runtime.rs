@@ -759,6 +759,7 @@ impl super::TerminalShell {
             else {
                 return Ok(());
             };
+            notes.carried.add_typed(self.take_typed());
             if retained_instance
                 .as_ref()
                 .is_some_and(|instance| instance != &binding.instance)
@@ -966,9 +967,17 @@ pub struct LeftBehind {
     stored: bool,
     /// The message on its way, of which nobody knows whether the daemon got it.
     doubtful: Option<bcode_session_models::ExternalHarnessRequest>,
+    /// What was typed since, while no view was there to take it.
+    typed: Vec<bmux_tui::event::Event>,
 }
 
 impl LeftBehind {
+    /// What was typed while no view was there to take it.
+    #[must_use]
+    pub fn take_typed(&mut self) -> Vec<bmux_tui::event::Event> {
+        std::mem::take(&mut self.typed)
+    }
+
     /// Go on in the view of `attached`, whose agent runs as `generation`, or does not run. Returns
     /// the message of which has to be found out what became of it.
     pub fn go_on(
@@ -996,6 +1005,7 @@ impl Carried {
                 draft,
                 stored: false,
                 doubtful: None,
+                typed: Vec::new(),
             });
         }
         carried
@@ -1005,6 +1015,16 @@ impl Carried {
     pub fn put(&self, left: LeftBehind) {
         if let Ok(mut slot) = self.0.lock() {
             *slot = Some(left);
+        }
+    }
+
+    /// `typed` was typed after the view ended. Without a view before, nobody typed it for this
+    /// conversation.
+    pub fn add_typed(&self, typed: Vec<bmux_tui::event::Event>) {
+        if let Ok(mut slot) = self.0.lock()
+            && let Some(left) = slot.as_mut()
+        {
+            left.typed.extend(typed);
         }
     }
 
@@ -1415,7 +1435,7 @@ async fn run_managed_chat_bound<W: Write + Send>(
         change,
         carried,
     } = notes;
-    let left = carried.take();
+    let mut left = carried.take();
     let session_id = connection.session_id();
     if attached.session.id != session_id {
         return Err(TuiError::Client(bcode_client::ClientError::Protocol(
@@ -1498,7 +1518,7 @@ async fn run_managed_chat_bound<W: Write + Send>(
             connection,
             event_sender,
         ));
-        let reentered = left.is_some();
+        let typed = left.as_mut().map(LeftBehind::take_typed);
         let running = resume_unavailable.is_none().then_some(generation);
         let doubtful = left.and_then(|left| left.go_on(&mut attached, running));
         session_flow::complete_switch_session(&mut chat, session_id, Ok((attached, task)));
@@ -1548,7 +1568,7 @@ async fn run_managed_chat_bound<W: Write + Send>(
         if let Some(change) = change {
             change.request(&mut chat, &mut loop_state);
         }
-        run_managed_root_runtime(terminal, chat, settings, loop_state, reentered, carried)
+        run_managed_root_runtime(terminal, chat, settings, loop_state, typed, carried)
     };
     let outcome = finish_managed_attachment(run.await, commands.detach_commands()).await?;
     Ok(match outcome {
@@ -1595,19 +1615,26 @@ async fn finish_managed_attachment(
     result
 }
 
-fn managed_root_model(
+pub fn managed_root_model(
     chat: session_flow::ActiveChat,
     settings: chat_loop::TuiRuntimeSettings,
     loop_state: chat_loop::ChatLoopState,
-    reentered: bool,
+    typed: Option<Vec<bmux_tui::event::Event>>,
 ) -> root_program::BcodeRuntimeModel {
     // An earlier view may have ended before it could store its text.
     let handed_over =
-        reentered || chat.app.has_waiting_messages() || !chat.app.composer().is_empty();
+        typed.is_some() || chat.app.has_waiting_messages() || !chat.app.composer().is_empty();
     let mut model = root_program::BcodeRuntimeModel::new(chat, settings, loop_state);
     if handed_over {
         // What was written before the session existed is not stored with it yet.
         model.draft_autosave.mark_dirty_now();
+    }
+    // As if it was typed now: what was sent goes out, and the rest is in the composer.
+    for event in typed.into_iter().flatten() {
+        let event = bmux_tui_runtime::RuntimeEvent::Terminal(event);
+        if let Err(error) = bmux_tui_runtime::Program::update(&mut model, event) {
+            tracing::warn!(target: "bcode_tui", %error, "a key typed between two views was not taken");
+        }
     }
     model
 }
@@ -1623,6 +1650,7 @@ pub fn leave_behind(model: &mut root_program::BcodeRuntimeModel) -> LeftBehind {
             .take_doubtful()
             .map(|doubtful| doubtful.request)
             .or_else(|| app.take_dispatched()),
+        typed: Vec::new(),
     }
 }
 
@@ -1633,7 +1661,7 @@ fn run_managed_root_runtime<'a, 'b, W: Write + Send + 'b>(
     chat: session_flow::ActiveChat,
     settings: chat_loop::TuiRuntimeSettings,
     loop_state: chat_loop::ChatLoopState,
-    reentered: bool,
+    typed: Option<Vec<bmux_tui::event::Event>>,
     carried: Carried,
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<ManagedRootOutcome, TuiError>> + Send + 'a>,
@@ -1645,7 +1673,7 @@ where
         let input_gate = loop_state.input_gate.clone();
         let (runtime, handle) = root_program::runtime(
             terminal,
-            managed_root_model(chat, settings, loop_state, reentered),
+            managed_root_model(chat, settings, loop_state, typed),
         );
         Box::pin(root_program::run(runtime, handle, input_gate))
     };
