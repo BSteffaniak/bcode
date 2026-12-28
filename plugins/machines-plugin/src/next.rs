@@ -68,7 +68,11 @@ fn free_name(name: &str, is_taken: impl Fn(&str) -> bool) -> String {
 }
 
 /// Ask for a machine that this work moves on to. The background makes it.
-fn ask_for(settings: &Settings, work: &Work, record: &Record, now: u64) -> Result<(), String> {
+fn ask_for(settings: &Settings, work: &Work, record: &mut Record, now: u64) -> Result<(), String> {
+    // What was wrong with one before is not held against this one.
+    if record.refused.take().is_some() {
+        record::save_for(work, record)?;
+    }
     let starts = Starts::here();
     let ledger = starts.read();
     let old = ledger.of(&work.provider, &work.machine);
@@ -542,7 +546,7 @@ impl Moving<'_, '_> {
             end(settings, there).await?;
             return match resting {
                 Some(resting) => self.rest(&mut record, resting).await,
-                None => ask_for(settings, work, &record, now),
+                None => ask_for(settings, work, &mut record, now),
             };
         }
         let name = &work.name;
@@ -552,7 +556,7 @@ impl Moving<'_, '_> {
             ))
         };
         match next {
-            Next::Unasked => ask_for(self.settings, work, &record, now),
+            Next::Unasked => ask_for(self.settings, work, &mut record, now),
             Next::Ready(next) => {
                 leave(there, &mut record, in_use, false, now).await?;
                 Box::pin(self.onto(record, Some(there), &next)).await
@@ -580,7 +584,7 @@ impl Moving<'_, '_> {
             return self.rest(&mut record, resting).await;
         }
         match self.next() {
-            Next::Unasked => ask_for(self.settings, self.work, &record, now),
+            Next::Unasked => ask_for(self.settings, self.work, &mut record, now),
             Next::Ready(next) => Box::pin(self.onto(record, None, &next)).await,
             Next::Gone => self.stops(record),
             Next::Waits(_) | Next::Starting | Next::Unclear(_) | Next::NeedsUser(_) => Ok(()),

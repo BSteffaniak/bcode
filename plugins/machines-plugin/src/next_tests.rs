@@ -589,3 +589,23 @@ async fn a_new_machine_that_somebody_uses_is_never_deleted() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_new_machine_is_not_blamed_for_the_one_before() {
+    let there = There::new("sign_ins.agent-key.ways = []\n", Typed::default());
+    is_ready(&there, "exit 1\n").await;
+    changes(|record| {
+        record.refused = Some(record::Refused {
+            tries: 9,
+            why: "it was not right".to_owned(),
+        });
+    });
+    there.hands_over(now()).await.expect_err("the last one");
+    assert!(there.fakes.changes().contains(&"delete web-m2".to_owned()));
+    // The user wants it to go on by itself after all.
+    changes(|record| record.moves_on = true);
+    there.hands_over(now()).await.expect("asked for");
+    assert_eq!(start("web-m2").state, State::Waiting);
+    let record = || record::load("one", &machine("a", "web")).expect("record");
+    assert_eq!(record().refused, None);
+}
