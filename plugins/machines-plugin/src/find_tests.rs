@@ -54,6 +54,8 @@ pub struct Fake {
     pub allowance: Option<(f64, f64)>,
     /// Those that sleep, of the machines that are stopped.
     pub asleep: Vec<&'static str>,
+    /// How long it takes to answer anything.
+    pub delay: Duration,
     /// How long it takes to list its machines.
     pub slow: Duration,
     /// So many first questions about itself fail.
@@ -694,6 +696,7 @@ impl Host for Fakes {
             "list-machines" => self.plugins[id].slow,
             _ => Duration::ZERO,
         };
+        let slow = slow + self.plugins[id].delay;
         let answer = self.answer(&plugin_id, &request);
         Box::pin(async move {
             if !slow.is_zero() {

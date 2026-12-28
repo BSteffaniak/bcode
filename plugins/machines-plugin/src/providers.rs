@@ -472,7 +472,7 @@ impl Provider<'_> {
     /// End the connection to one of its machines after a look, when that would keep it awake.
     pub fn leave(&self, id: &str) {
         if self.lets_sleep() {
-            drop(self.channels.take(id));
+            self.channels.end(id);
         }
     }
 
@@ -907,7 +907,7 @@ impl Provider<'_> {
 
     pub async fn stop(&self, id: &str) -> Result<Machine, String> {
         self.may(Ability::Stop, None)?;
-        drop(self.channels.take(id));
+        self.channels.end(id);
         let request = MachineRequest { id: id.to_owned() };
         let machine = self
             .call::<api::StopEndpoint>(&api::StopRequest { request })
@@ -918,7 +918,7 @@ impl Provider<'_> {
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), String> {
-        drop(self.channels.take(id));
+        self.channels.end(id);
         let request = MachineRequest { id: id.to_owned() };
         self.call::<api::DeleteEndpoint>(&api::DeleteRequest { request })
             .await?;
@@ -966,7 +966,7 @@ impl Provider<'_> {
     /// The machine may have another identifier then.
     pub async fn rename(&self, id: &str, name: &str) -> Result<Machine, String> {
         self.may(Ability::Rename, None)?;
-        drop(self.channels.take(id));
+        self.channels.end(id);
         let request = RenameRequest {
             id: id.to_owned(),
             name: name.to_owned(),
@@ -983,7 +983,7 @@ impl Provider<'_> {
 
     pub async fn recover(&self, id: &str) -> Result<Machine, String> {
         self.may(Ability::Recover, None)?;
-        drop(self.channels.take(id));
+        self.channels.end(id);
         let request = MachineRequest { id: id.to_owned() };
         self.call::<care_api::RecoverEndpoint>(&care_api::RecoverRequest { request })
             .await

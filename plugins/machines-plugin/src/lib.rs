@@ -46,6 +46,7 @@ mod share;
 mod stores;
 mod talk;
 mod task;
+mod timing;
 mod unsaved;
 mod work;
 mod written;

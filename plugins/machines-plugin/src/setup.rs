@@ -198,10 +198,9 @@ async fn broker(config: &MachinesConfig, arguments: &[&str]) -> Result<(), Strin
     ))
 }
 
-/// Prepare a machine that has Bcode as configured. Repeating it gives the machine a new identity at the broker
-/// and ends the access of its earlier one, which is also how a copied machine gets its own. A
-/// computer the user already had only gets what is set for it.
-pub async fn prepare(
+/// Send a machine the user's files, settings and sign-ins, which needs no Bcode there. A computer the
+/// user already had only gets what is set for it.
+pub async fn send(
     provider: &Provider<'_>,
     machine: &Machine,
     config: &MachinesConfig,
@@ -223,6 +222,18 @@ pub async fn prepare(
     if let Some(sign_in) = sign_in {
         claude::apply(provider, machine, sign_in).await?;
     }
+    Ok(())
+}
+
+/// Finish a machine that has Bcode, and what [`send`] sends. Repeating it gives the machine a new
+/// identity at the broker and ends the access of its earlier one, which is also how a copied machine
+/// gets its own.
+pub async fn finish(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    config: &MachinesConfig,
+    sign_in: Option<&SignIn>,
+) -> Result<(), String> {
     if let Some(settings) = &config.broker
         && [&settings.claude, &settings.codex, &settings.github]
             .iter()
