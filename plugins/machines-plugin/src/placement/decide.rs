@@ -46,6 +46,10 @@ pub struct Told {
     pub sizes: Option<SizeList>,
     pub allowance: Option<MachineAllowance>,
     pub room: Option<Room>,
+    /// When it told that. What was asked for since then takes from it too.
+    pub room_at: u64,
+    /// When it told the oldest of this, where it does not tell anew.
+    pub old_since: Option<u64>,
     /// It tells sizes, but did not in time.
     pub is_late: bool,
     /// It was tried, and there is no machine.
@@ -129,6 +133,8 @@ pub struct Candidate {
     pub about_an_hour: Option<f64>,
     /// It is taken because a free place is full.
     pub instead_of_free: bool,
+    /// Its provider does not answer, and this is when it told what this goes by.
+    pub old_since: Option<u64>,
     /// Rules that do not hold for it.
     pub warnings: Vec<String>,
     /// What is promised with it.
@@ -406,6 +412,10 @@ fn candidate(facts: &Facts<'_>, target: &Target, told: &Told, size: Size) -> Can
         plan_per_hour: plan_per_hour.unwrap_or_default(),
         about_an_hour,
         available: Vec::new(),
+        takes: (told.room.iter().flat_map(|room| &room.pools))
+            .map(|pool| (pool.id.clone(), pool.takes))
+            .collect(),
+        is_open: false,
     };
     let list = told.sizes.as_ref();
     Candidate {
@@ -414,6 +424,7 @@ fn candidate(facts: &Facts<'_>, target: &Target, told: &Told, size: Size) -> Can
         about,
         about_an_hour,
         instead_of_free: false,
+        old_since: told.old_since,
         at_most: commitment.hour.map(|hour| hour * lasts),
         planned_hours,
         hours: lasts,
@@ -663,7 +674,13 @@ fn full(facts: &Facts<'_>, target: &Target, told: &Told) -> Option<String> {
         } else {
             &*pool.unit
         };
-        if let (Some(most), Some(used)) = (most, pool.used) {
+        // It told that before these were asked for.
+        let since: f64 = (facts.commitments.iter())
+            .filter(|one| one.provider == target.settings.provider)
+            .filter(|one| one.is_new(told.room_at, facts.question.now))
+            .filter_map(|one| one.takes.get(&pool.id))
+            .sum();
+        if let (Some(most), Some(used)) = (most, pool.used.map(|used| used + since)) {
             if used + pool.takes + keep_free > most {
                 let least = if pool.complete { "" } else { "at least " };
                 return Some(format!(
@@ -674,7 +691,7 @@ fn full(facts: &Facts<'_>, target: &Target, told: &Told) -> Option<String> {
                     kept()
                 ));
             }
-        } else if let Some(free) = pool.free
+        } else if let Some(free) = pool.free.map(|free| (free - since).max(0.0))
             && free < pool.takes + keep_free
         {
             return Some(format!(
@@ -1109,6 +1126,54 @@ mod tests {
         assert_eq!(
             full.removed[0].reason.text,
             "at least 15 of 20 places are taken (jobs all), and 5 stay free for CI"
+        );
+    }
+
+    #[test]
+    fn what_was_asked_for_since_a_provider_told_its_room_takes_from_it() {
+        let room = Room {
+            pools: vec![Pool {
+                id: "all".to_owned(),
+                title: "machines of me".to_owned(),
+                unit: "machines".to_owned(),
+                takes: 1.0,
+                most: Some(4.0),
+                used: Some(2.0),
+                complete: true,
+                free: None,
+                others: Vec::new(),
+            }],
+            wait_seconds: None,
+        };
+        let places = [(
+            Target::of_provider("a"),
+            Told {
+                room: Some(room),
+                room_at: NOW - 10,
+                ..told(vec![size("s", 4, 8, None)])
+            },
+        )];
+        let begun = |ago: u64, is_open: bool| Commitment {
+            provider: "a".to_owned(),
+            awake: vec![(NOW - ago, NOW + HOUR)],
+            takes: [("all".to_owned(), 1.0)].into(),
+            is_open,
+            ..Commitment::default()
+        };
+        let is_full = |commitments: &[Commitment]| {
+            let config = PlacementConfig::default();
+            let decision = decided(&question(1.0), &config, commitments, &places, true);
+            decision.ranked.is_empty()
+        };
+        assert!(!is_full(&[]));
+        assert!(
+            !is_full(&[begun(60, false), begun(5, false)]),
+            "it told of the first"
+        );
+        assert!(is_full(&[begun(6, false), begun(5, false)]));
+        assert!(
+            is_full(&[begun(60, true), begun(5, false)]),
+            "it is not made yet"
         );
     }
 

@@ -657,6 +657,9 @@ need = { processors = 4, memory_gb = 8 }
 * **What you type wins:** a target or provider that you name for one start is used, and rules against it are warnings.
   With a group, the limits hold. They also hold for a `provider` or `target` in the settings, and for what an agent
   of Bcode types, as do `repositories` and `within_plan`. A plan of which nothing is known pays for nothing.
+* **What providers tell is kept for a moment:** sizes and prices for an hour, what is left of a plan for a minute, and
+  room for 20 seconds. When one is slow or fails, what it told last counts for ten more minutes, and the line says
+  so. After that it is not known. Signing in and a change of your settings end that at once.
 * **Not yet:** `extend`, `start`, `prepare` and work that moves on count for limits but are never refused by them.
   `prepare` counts for the configured target too, when that is at the same provider. Machines that are there already
   are not used again for a new task.
