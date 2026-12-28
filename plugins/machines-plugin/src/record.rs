@@ -181,16 +181,18 @@ pub fn use_file(provider: &str, id: &str) -> PathBuf {
 /// Held by the start that a machine is for, until an agent has its task. Nobody else takes it for as
 /// long, and the system releases it when that process ends.
 pub struct Claim {
-    _file: std::fs::File,
+    _file: Locked,
 }
 
 /// Claim a machine, unless another start has it.
 pub fn claim(provider: &str, id: &str) -> Option<Claim> {
     let path = directory().join(format!("{}-{id}.claim", safe(provider)));
     std::fs::create_dir_all(directory()).ok()?;
-    let file = std::fs::File::create(path).ok()?;
+    let file = File::create(path).ok()?;
     file.try_lock().ok()?;
-    Some(Claim { _file: file })
+    Some(Claim {
+        _file: Locked::new(file),
+    })
 }
 
 /// What looks at a machine told about its use. Apart from its record, as each look writes it.

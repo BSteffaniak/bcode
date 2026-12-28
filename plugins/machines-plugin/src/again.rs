@@ -498,13 +498,16 @@ async fn try_one<'b, 'a>(
         let reserved = going::reserve_within(config, provider, &one.machine, until);
         Some(reserved.await.map_err(Against::from)?)
     };
+    let mut has_time = false;
     let done = async {
         look_at(one).await?;
         let machine = if lasts {
             one.machine.clone()
         } else if can_extend {
             let given = provider.extend(&one.machine.id, seconds).await;
-            given.map_err(Against::from)?
+            let given = given.map_err(Against::from)?;
+            has_time = true;
+            given
         } else {
             one.machine.clone()
         };
@@ -521,7 +524,8 @@ async fn try_one<'b, 'a>(
     let machine = match done.await {
         Ok(machine) => machine,
         Err(against) => {
-            if let Some(reserved) = reserved {
+            // What the service gave it costs what it costs, whatever failed after that.
+            if let Some(reserved) = reserved.filter(|_| !has_time) {
                 reserved.take_back();
             }
             // A connection could keep it awake.

@@ -329,6 +329,7 @@ async fn go_on_with(
     }
     let refused = Arc::new(Notify::new());
     let renews = tokio::spawn(renew(
+        Starts::here(),
         settings.placement,
         told,
         on.to_owned(),
@@ -346,6 +347,7 @@ async fn go_on_with(
 
 /// Reserve the next minutes before the last are over, until a rule forbids it.
 async fn renew(
+    starts: Starts,
     config: PlacementConfig,
     told: Option<Told>,
     provider: String,
@@ -353,7 +355,6 @@ async fn renew(
     name: String,
     refused: Arc<Notify>,
 ) {
-    let starts = Starts::here();
     let mut was_told = false;
     loop {
         tokio::time::sleep(Duration::from_secs(MOMENT - AHEAD)).await;
