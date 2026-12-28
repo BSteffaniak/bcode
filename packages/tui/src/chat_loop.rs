@@ -5576,6 +5576,10 @@ fn apply_root_slash_command_outcome(
             expected_native_turn_id,
             retry_submission_id,
         } => {
+            // The request would overtake what is being sent, and the placement would apply to that.
+            if chat.app.defers_command(Some(message)) {
+                return;
+            }
             if let Some(identity) = retry_submission_id {
                 if !resend_retained_native(chat, &identity, settings.launch_working_directory()) {
                     chat.app.set_status(
@@ -5583,6 +5587,10 @@ fn apply_root_slash_command_outcome(
                     );
                     return;
                 }
+                chat.app.release_submission(
+                    &bcode_session_models::SubmissionId(identity),
+                    bcode_ipc::PromptPlacement::FollowUp,
+                );
                 chat.app
                     .set_status("Retrying exact retained native request; no new attempt".into());
             } else {
@@ -5807,6 +5815,10 @@ fn apply_root_slash_command_outcome(
             skill_id,
             arguments,
         } => {
+            if chat.app.defers_command(Some(message)) {
+                return;
+            }
+            chat.app.begin_skill_action(&skill_id);
             chat.start_effect(TuiEffect::SkillAction {
                 request: Box::new(super::effects::SkillActionRequest {
                     session_id: chat.attached_session_id(),
@@ -6367,6 +6379,7 @@ fn apply_skill_action_result(
     skill_id: &bcode_skill_models::SkillId,
     result: Result<super::effects::SkillActionResult, ClientError>,
 ) {
+    chat.app.settle_skill_action(skill_id);
     match result {
         Ok(result) => {
             chat.mark_attached(result.session_id);

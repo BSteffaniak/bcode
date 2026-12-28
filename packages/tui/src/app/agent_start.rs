@@ -156,9 +156,36 @@ impl BmuxApp {
         self.pending_submissions.released().is_some()
     }
 
-    /// The agent answered for `id`, or never will: a later message may go out.
+    /// The agent answered for `id`, or never will: a later message may go out. The conversation that
+    /// comes back if another one does not open learns it too.
     pub fn settle_released(&mut self, id: &bcode_session_models::SubmissionId) {
         self.pending_submissions.settle_released(id);
+        if let Some(origin) = self.workspace.origin_mut() {
+            origin.settle_released(id);
+        }
+    }
+
+    /// Whether `command` has to be given again later, because messages are on their way that it must
+    /// not overtake. It then is back in the composer.
+    pub fn defers_command(&mut self, command: Option<&str>) -> bool {
+        if !self.awaits_receipt() && !self.has_waiting_messages() {
+            return false;
+        }
+        if let Some(command) = command {
+            self.return_to_composer(command);
+        }
+        self.set_status("Something is still being sent. Try again in a moment.".to_owned());
+        true
+    }
+
+    /// An action with `skill_id` goes out; messages wait until it is settled, as after a message.
+    pub fn begin_skill_action(&mut self, skill_id: &bcode_skill_models::SkillId) {
+        self.pending_submissions.reserve(skill_action_id(skill_id));
+    }
+
+    /// The action with `skill_id` ended.
+    pub fn settle_skill_action(&mut self, skill_id: &bcode_skill_models::SkillId) {
+        self.settle_released(&skill_action_id(skill_id));
     }
 
     /// Whether something was sent here that certainly nobody received.
@@ -233,4 +260,9 @@ impl BmuxApp {
         }
         texts.join("\n\n").into()
     }
+}
+
+/// What stands for an action with a skill among the messages, whose identities are UUIDs.
+fn skill_action_id(skill_id: &bcode_skill_models::SkillId) -> bcode_session_models::SubmissionId {
+    bcode_session_models::SubmissionId(format!("skill:{skill_id}"))
 }

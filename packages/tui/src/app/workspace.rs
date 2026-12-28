@@ -20,6 +20,13 @@ pub(super) struct Workspace {
     origin: Option<(ChatSessionAttachment, Box<BmuxApp>)>,
 }
 
+impl Workspace {
+    /// The view that comes back if the conversation being opened does not open.
+    pub(super) fn origin_mut(&mut self) -> Option<&mut BmuxApp> {
+        self.origin.as_mut().map(|(_, origin)| origin.as_mut())
+    }
+}
+
 #[derive(Clone, Debug)]
 struct LocalView {
     editor: TextEditBuffer,
