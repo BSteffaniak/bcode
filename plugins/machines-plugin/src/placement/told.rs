@@ -123,7 +123,7 @@ pub fn forget_room(provider: &str) {
 
 /// When the user last changed the settings, which may change what providers tell.
 pub fn settings_changed() -> u64 {
-    let files = crate::config::user_files().into_iter();
+    let files = bcode_config::user_config_paths().into_iter();
     let changed = files.filter_map(|file| std::fs::metadata(file).ok()?.modified().ok());
     let changed = changed.filter_map(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok());
     changed.max().unwrap_or_default().as_secs()
