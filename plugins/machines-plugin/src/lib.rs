@@ -46,6 +46,7 @@ mod run;
 mod service;
 mod setup;
 mod share;
+mod sign_ins;
 mod stores;
 mod talk;
 mod task;

@@ -18,8 +18,8 @@ use bcode_broker_models::{
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
     Ability, AccountCheck, ActionRequest, ActionResult, AttemptName, AttemptRequest, AttemptResult,
-    EntryRequest, KeptMachine, LimitAnswer, LimitCheck, LimitRequest, LimitResult, LimitState,
-    LogRequest, Machine, MachineAllowance, MachineCommand, MachineCommandRequest,
+    EntryRequest, KeptMachine, KindOfMachines, LimitAnswer, LimitCheck, LimitRequest, LimitResult,
+    LimitState, LogRequest, Machine, MachineAllowance, MachineCommand, MachineCommandRequest,
     MachineCreateRequest, MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest,
     MachineState, MachineUsage, NoticeRequest, Offered, Offers, Project, Refused, RenameRequest,
     Room, RoomRequest, SignInPage, SignInRequest, SizeList, SizesRequest, Snapshot,
@@ -288,13 +288,14 @@ impl<'a> Providers<'a> {
         };
         let describe = async || {
             let info = in_time(call::<api::DescribeEndpoint>(self.host, plugin_id, &()));
-            let concern = concern_of(self.host, plugin_id, serves);
-            let ((info, offers), concern) = join(join(info, declare()), concern).await;
+            let of_kind = kind_of(self.host, plugin_id, serves);
+            let ((info, offers), (kind, concern)) = join(join(info, declare()), of_kind).await;
             let mut provider = Provider {
                 serves: serves.clone(),
                 broker: self.broker.clone(),
                 undeclared: offers.as_ref().err().map(|error| error.message.clone()),
                 offers: offers.unwrap_or(NOTHING),
+                kind,
                 is_described: info.is_ok(),
                 host: self.host,
                 plugin_id: plugin_id.to_owned(),
@@ -331,32 +332,38 @@ impl<'a> Providers<'a> {
     }
 }
 
-/// What speaks against credentials on the machines of a plugin. When it has an answer and cannot give
-/// it now, that does.
-async fn concern_of(
+/// The kind of a plugin's machines, and what speaks against credentials on them. When it has an answer
+/// and cannot give it now, that does.
+async fn kind_of(
     host: &dyn Host,
     plugin_id: &str,
     serves: &BTreeSet<String>,
-) -> Option<Concern> {
+) -> (KindOfMachines, Option<Concern>) {
     if !serves.contains(kind::INTERFACE_ID_STR) {
-        return None;
+        return (UNKNOWN_KIND, None);
     }
     match in_time(call::<kind::client::KindEndpoint>(host, plugin_id, &())).await {
-        Ok(told) => told.against_credentials.map(|concern| {
-            let link = concern.link.filter(|link| link.starts_with("https://"));
-            let why = [Some(concern.why), link].into_iter().flatten();
-            Concern {
-                why: printable(&why.collect::<Vec<_>>().join(" ")),
-                is_unsure: false,
-            }
-        }),
-        Err(error) => Some(Concern {
-            why: format!(
-                "Its plugin could not say whether credentials may go there: {}.",
-                printable(error.message.trim_end_matches('.'))
-            ),
-            is_unsure: true,
-        }),
+        Ok(told) => {
+            let concern = told.against_credentials.clone().map(|concern| {
+                let link = concern.link.filter(|link| link.starts_with("https://"));
+                let why = [Some(concern.why), link].into_iter().flatten();
+                Concern {
+                    why: printable(&why.collect::<Vec<_>>().join(" ")),
+                    is_unsure: false,
+                }
+            });
+            (told, concern)
+        }
+        Err(error) => {
+            let concern = Concern {
+                why: format!(
+                    "Its plugin could not say whether credentials may go there: {}.",
+                    printable(error.message.trim_end_matches('.'))
+                ),
+                is_unsure: true,
+            };
+            (UNKNOWN_KIND, Some(concern))
+        }
     }
 }
 
@@ -379,6 +386,12 @@ const NOTHING: Offers = Offers {
     sizes: Vec::new(),
     places: Vec::new(),
     actions: Vec::new(),
+};
+
+/// The kind of machines of which nobody says that they are private: what is not known is not trusted.
+const UNKNOWN_KIND: KindOfMachines = KindOfMachines {
+    private: false,
+    kept: false,
 };
 
 /// What became of a machine that was asked for.
@@ -408,6 +421,8 @@ pub struct Provider<'a> {
     pub is_described: bool,
     pub info: MachineProviderInfo,
     pub offers: Offers,
+    /// What kind its machines are, which decides what they may get.
+    pub kind: KindOfMachines,
     /// Why it could not say what it offers.
     pub undeclared: Option<String>,
     pub channels: Arc<Channels>,

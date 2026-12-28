@@ -5,6 +5,7 @@
 use crate::{
     claude::ClaudeSignIn,
     placement::config::{NeedConfig, PlacementConfig},
+    sign_ins::rules::Rule,
 };
 use bcode_config::{BcodeConfig, ConfigLoadOverrides};
 use clap::Args;
@@ -17,7 +18,7 @@ use toml::{Table, Value};
 
 const PLUGIN_ID: &str = "bcode.machines";
 /// What a machine gets from this computer. `inherit = false` clears these of every earlier level.
-const SHARED: [&str; 9] = [
+const SHARED: [&str; 10] = [
     "claude",
     "config",
     "credentials",
@@ -27,6 +28,7 @@ const SHARED: [&str; 9] = [
     "github",
     "instructions",
     "setup",
+    "sign_ins",
 ];
 /// Lists that every level adds to, the later ones after the earlier.
 const ADDED: [&str; 2] = ["config", "instructions"];
@@ -71,6 +73,8 @@ pub struct MachinesConfig {
     pub github: Option<GithubSignIn>,
     /// What Claude Code signs in with. A saved subscription token comes before the broker otherwise.
     pub claude: Option<ClaudeSignIn>,
+    /// How machines may use this computer's sign-ins, by their names. `*` is for all.
+    pub sign_ins: BTreeMap<String, Rule>,
     /// Other credentials, by name.
     pub credentials: BTreeMap<String, CredentialConfig>,
     /// Local script to run on each new machine, after the rest of its setup and before its layers.
@@ -255,6 +259,9 @@ pub struct BrokerConfig {
     pub codex: Option<String>,
     /// Credential for Git on github.com.
     pub github: Option<String>,
+    /// Credentials for other sign-ins, by the names of those.
+    #[serde(default)]
+    pub credentials: BTreeMap<String, String>,
     /// Tokens each machine may use per UTC day.
     pub daily_tokens: Option<u64>,
     /// It is the one of `bcode broker`, whose plugin admits machines.
@@ -274,6 +281,20 @@ impl BrokerConfig {
             daily_tokens: None,
             is_own: true,
         }
+    }
+}
+
+impl BrokerConfig {
+    /// The broker's credential for a sign-in. Those that had a setting of their own keep it.
+    pub fn credential(&self, sign_in: &str) -> Option<&str> {
+        let own = match sign_in {
+            "claude" => &self.claude,
+            "codex" => &self.codex,
+            "github" => &self.github,
+            _ => &None,
+        };
+        let named = self.credentials.get(sign_in).or(own.as_ref());
+        named.map(String::as_str)
     }
 }
 
