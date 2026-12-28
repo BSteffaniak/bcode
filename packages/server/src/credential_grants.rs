@@ -1,7 +1,7 @@
 //! Credentials the owner's configuration grants to one plugin.
 //!
 //! `plugins.config.<plugin>.credential_grants.<name>` names an exact sign-in and one credential
-//! of it, or a variable of the host's environment. The host looks the grant up under the calling plugin's own configuration, so a plugin
+//! of it, a variable of the host's environment, or a private file. The host looks the grant up under the calling plugin's own configuration, so a plugin
 //! can read only what the owner listed for it, and never learns of other sign-ins.
 use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
 use bcode_provider_auth_models::{
@@ -24,6 +24,7 @@ static RENEWALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 enum Source {
     SignIn(Grant),
     Variable(Variable),
+    File(PrivateFile),
 }
 
 /// A credential from the host's environment, for services Bcode has no sign-in for.
@@ -32,6 +33,33 @@ enum Source {
 struct Variable {
     /// Name of the variable.
     env: String,
+}
+
+/// A credential in a file of its own that only the host's user can read. It is read each time, so a
+/// new one is used at once.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateFile {
+    file: std::path::PathBuf,
+}
+
+impl PrivateFile {
+    const MOST_BYTES: u64 = 64 * 1024;
+
+    fn read(&self) -> Option<String> {
+        use std::io::Read as _;
+        let options = bcode_confined_fs::OpenOptions::new().read(true);
+        let file = bcode_confined_fs::open_file_path(&self.file, options).ok()?;
+        if !bcode_confined_fs::is_private(&file).unwrap_or(false) {
+            tracing::error!(file = %self.file.display(), "a granted credential's file can be read by others, so it is not used");
+            return None;
+        }
+        let mut value = String::new();
+        (file.take(Self::MOST_BYTES + 1).read_to_string(&mut value)).ok()?;
+        let value_fits = value.len() as u64 <= Self::MOST_BYTES;
+        let value = value.trim();
+        (value_fits && !value.is_empty()).then(|| value.to_owned())
+    }
 }
 
 /// One credential of a sign-in. It holds only locators, never the credential.
@@ -238,6 +266,11 @@ async fn resolve_with(
             return std::env::var(variable.env)
                 .ok()
                 .filter(|value| !value.trim().is_empty())
+                .map_or_else(sign_in_required, |value| responded(value, None));
+        }
+        Some(Source::File(file)) => {
+            let value = tokio::task::spawn_blocking(move || file.read()).await;
+            return (value.ok().flatten())
                 .map_or_else(sign_in_required, |value| responded(value, None));
         }
         None => {
@@ -526,6 +559,44 @@ mod tests {
                 "credential_unavailable",
                 "{grant}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_granted_file_is_read_each_time_and_only_when_it_is_private() {
+        let directory = tempfile::tempdir().expect("directory");
+        let file = directory.path().join("key");
+        let config = format!(
+            "[plugins.config.\"bcode.auth-broker\".credential_grants.key]\nfile = {file:?}"
+        );
+        let read = async || {
+            resolve_with(
+                toml::from_str(&config).expect("config"),
+                "bcode.auth-broker",
+                request("key", None),
+                NOW,
+                |_, _| Vec::new(),
+                async |_, _| panic!("a stored key is never renewed"),
+            )
+            .await
+        };
+        assert_eq!(code(&read().await), "credential_unavailable");
+        for key in ["first", "second"] {
+            let _ = std::fs::remove_file(&file);
+            let options = bcode_confined_fs::OpenOptions::new()
+                .write(true)
+                .private(true)
+                .creation(bcode_confined_fs::Creation::New);
+            let mut created = bcode_confined_fs::open_file_path(&file, options).expect("file");
+            std::io::Write::write_all(&mut created, format!("{key}\n").as_bytes()).expect("key");
+            assert_eq!(value(&read().await), key);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let shared = std::fs::Permissions::from_mode(0o644);
+            std::fs::set_permissions(&file, shared).expect("permissions");
+            assert_eq!(code(&read().await), "credential_unavailable");
         }
     }
 
