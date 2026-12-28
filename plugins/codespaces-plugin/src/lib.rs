@@ -1,0 +1,261 @@
+#![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
+#![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
+#![allow(clippy::multiple_crate_versions)]
+//! Remote machines on [GitHub Codespaces](https://docs.github.com/codespaces), through the `gh`
+//! command and the sign-in that it has.
+
+mod account;
+mod codespaces;
+mod gh;
+mod offers;
+mod place;
+mod placing;
+
+use bcode_machine_models::{
+    Ability, AccountCheck, AttemptName, AttemptRequest, AttemptResult, KeptMachines, LogRequest,
+    Machine, MachineAllowance, MachineCommand, MachineCommandRequest, MachineCreateRequest,
+    MachineDeleted, MachineExtendRequest, MachineList, MachineLog, MachineProviderInfo,
+    MachineRequest, MachineUsage, Offers, RenameRequest, Room, RoomRequest, SignInRequest,
+    SignInState, SignedOut, SizeList, SizesRequest, account as account_api, allowances, attempts,
+    bpdl::SERVICE_PACKAGES, care, contract, offers as offers_api, room, sign_in, sizes,
+};
+use bcode_model_provider_runtime::RetainedRuntime;
+use bmux_plugin_sdk::author::{self, Call, Deactivation, Declarations, Plugin};
+use codespaces::Codespaces;
+use gh::{Failure, NOT_SIGNED_IN, UNSUPPORTED};
+use std::{future::ready, sync::Arc, time::Duration};
+
+/// The provider of GitHub Codespaces.
+#[derive(Default)]
+pub struct CodespacesPlugin {
+    codespaces: Arc<Codespaces>,
+    /// Other programs need a runtime, which the host does not lend.
+    runtime: RetainedRuntime,
+}
+
+impl CodespacesPlugin {
+    /// Work with the service.
+    async fn work<T, W>(&self, work: impl FnOnce(Arc<Codespaces>) -> W) -> author::Result<T>
+    where
+        T: Send + 'static,
+        W: Future<Output = Result<T, Failure>> + Send + 'static,
+    {
+        let failed = |error: bcode_model_provider_runtime::ProviderRuntimeError| {
+            author::Error::failed(error.to_string())
+        };
+        let runtime = self.runtime.get().map_err(failed)?;
+        let done = runtime.execute(work(self.codespaces.clone())).await;
+        done.map_err(failed)?
+            .map_err(|failure| author::Error::service(failure.code, failure.message))
+    }
+}
+
+/// Refuse what [`offers::offers`] declares as missing.
+fn missing<T>(ability: Ability) -> author::Result<T> {
+    let told = offers::offers().abilities.remove(ability.id());
+    let reason = told.and_then(|told| told.missing).unwrap_or_default();
+    Err(author::Error::service(UNSUPPORTED, reason))
+}
+
+impl Plugin for CodespacesPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn contract::v1::MachineProvider>();
+        d.provide::<dyn offers_api::v1::MachineOffers>();
+        d.provide::<dyn account_api::v1::MachineAccount>();
+        d.provide::<dyn sign_in::v1::MachineSignIn>();
+        d.provide::<dyn allowances::v1::MachineAllowances>();
+        d.provide::<dyn care::v1::MachineCare>();
+        d.provide::<dyn sizes::v1::MachineSizes>();
+        d.provide::<dyn room::v1::MachineRoom>();
+        d.provide::<dyn attempts::v1::MachineAttempts>();
+    }
+
+    async fn deactivate(&self, _cx: &mut Deactivation) -> author::Result<()> {
+        let released = self.runtime.release(Duration::from_secs(5)).await;
+        released.map_err(|error| author::Error::failed(error.to_string()))
+    }
+}
+
+impl contract::v1::MachineProvider for CodespacesPlugin {
+    async fn describe(&self, _cx: &Call) -> author::Result<MachineProviderInfo> {
+        self.work(|it| async move { Ok(it.describe().await) }).await
+    }
+
+    async fn list_machines(&self, _cx: &Call) -> author::Result<MachineList> {
+        let machines = self.work(|it| async move { it.list().await }).await?;
+        Ok(MachineList {
+            machines,
+            problems: Vec::new(),
+        })
+    }
+
+    async fn get(&self, _cx: &Call, request: MachineRequest) -> author::Result<Machine> {
+        self.work(|it| async move { it.get(&request.id).await })
+            .await
+    }
+
+    async fn create(&self, _cx: &Call, request: MachineCreateRequest) -> author::Result<Machine> {
+        self.work(|it| async move { it.create(&request).await })
+            .await
+    }
+
+    fn extend(
+        &self,
+        _cx: &Call,
+        _request: MachineExtendRequest,
+    ) -> impl Future<Output = author::Result<Machine>> + Send {
+        ready(missing(Ability::Extend))
+    }
+
+    async fn start(&self, _cx: &Call, request: MachineExtendRequest) -> author::Result<Machine> {
+        self.work(|it| async move { it.start(&request.id).await })
+            .await
+    }
+
+    async fn stop(&self, _cx: &Call, request: MachineRequest) -> author::Result<Machine> {
+        self.work(|it| async move { it.stop(&request.id).await })
+            .await
+    }
+
+    async fn delete(&self, _cx: &Call, request: MachineRequest) -> author::Result<MachineDeleted> {
+        self.work(|it| async move {
+            it.delete(&request.id).await?;
+            Ok(MachineDeleted { id: request.id })
+        })
+        .await
+    }
+
+    async fn reach(
+        &self,
+        _cx: &Call,
+        request: MachineCommandRequest,
+    ) -> author::Result<MachineCommand> {
+        self.work(|it| async move { it.reach(&request.id, request.terminal).await })
+            .await
+    }
+}
+
+impl offers_api::v1::MachineOffers for CodespacesPlugin {
+    fn declare(&self, _cx: &Call) -> impl Future<Output = author::Result<Offers>> + Send {
+        ready(Ok(offers::offers()))
+    }
+}
+
+impl account_api::v1::MachineAccount for CodespacesPlugin {
+    async fn check(&self, _cx: &Call) -> author::Result<AccountCheck> {
+        self.work(|it| async move { it.check().await }).await
+    }
+
+    async fn sign_in(&self, _cx: &Call, request: SignInRequest) -> author::Result<MachineCommand> {
+        self.work(|it| async move { Ok(it.sign_in(request.token).await) })
+            .await
+    }
+
+    fn sign_out(&self, _cx: &Call) -> impl Future<Output = author::Result<SignedOut>> + Send {
+        ready(missing(Ability::SignOut))
+    }
+}
+
+impl sign_in::v1::MachineSignIn for CodespacesPlugin {
+    async fn state(&self, _cx: &Call) -> author::Result<SignInState> {
+        self.work(|it| async move {
+            let failure = it.ready(false).await.err();
+            let missing = failure.is_some_and(|failure| failure.code == NOT_SIGNED_IN);
+            Ok(SignInState { missing })
+        })
+        .await
+    }
+}
+
+impl allowances::v1::MachineAllowances for CodespacesPlugin {
+    async fn allowance(&self, _cx: &Call) -> author::Result<MachineAllowance> {
+        self.work(|it| async move { it.allowance().await }).await
+    }
+}
+
+impl care::v1::MachineCare for CodespacesPlugin {
+    async fn rename(&self, _cx: &Call, request: RenameRequest) -> author::Result<Machine> {
+        self.work(|it| async move { it.rename(&request.id, &request.name).await })
+            .await
+    }
+
+    fn recover(
+        &self,
+        _cx: &Call,
+        _request: MachineRequest,
+    ) -> impl Future<Output = author::Result<Machine>> + Send {
+        ready(missing(Ability::Recover))
+    }
+
+    fn usage(
+        &self,
+        _cx: &Call,
+        _request: MachineRequest,
+    ) -> impl Future<Output = author::Result<MachineUsage>> + Send {
+        ready(missing(Ability::Usage))
+    }
+
+    async fn logs(&self, _cx: &Call, request: LogRequest) -> author::Result<MachineLog> {
+        let lines = self.work(|it| async move { it.logs(&request.id, request.lines).await });
+        Ok(MachineLog {
+            lines: lines.await?,
+        })
+    }
+
+    async fn kept(&self, _cx: &Call) -> author::Result<KeptMachines> {
+        let machines = self.work(|it| async move { it.kept().await }).await?;
+        Ok(KeptMachines { machines })
+    }
+}
+
+impl sizes::v1::MachineSizes for CodespacesPlugin {
+    async fn sizes(&self, _cx: &Call, request: SizesRequest) -> author::Result<SizeList> {
+        self.work(|it| async move { it.sizes(&request).await })
+            .await
+    }
+}
+
+impl room::v1::MachineRoom for CodespacesPlugin {
+    async fn room(&self, _cx: &Call, request: RoomRequest) -> author::Result<Room> {
+        self.work(|it| async move { it.room(&request).await }).await
+    }
+}
+
+impl attempts::v1::MachineAttempts for CodespacesPlugin {
+    async fn create_once(
+        &self,
+        _cx: &Call,
+        request: AttemptRequest,
+    ) -> author::Result<AttemptResult> {
+        self.work(|it| async move { it.create_once(&request).await })
+            .await
+    }
+
+    async fn find_attempt(
+        &self,
+        _cx: &Call,
+        request: AttemptName,
+    ) -> author::Result<AttemptResult> {
+        self.work(|it| async move { it.find_attempt(&request).await })
+            .await
+    }
+}
+
+bcode_plugin_sdk::declared_plugin!(
+    CodespacesPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (contract::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
+        (offers_api::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
+        (account_api::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
+        (sign_in::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
+        (allowances::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
+        (care::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
+        (sizes::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
+        (room::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
+        (attempts::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
+    ],
+);
+
+#[cfg(all(test, unix))]
+mod tests;

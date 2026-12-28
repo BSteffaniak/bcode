@@ -57,6 +57,7 @@ members = [
     "plugins/auth-broker-plugin",
     "plugins/auth-broker-provider-plugin",
     "plugins/boat-plugin",
+    "plugins/codespaces-plugin",
     "plugins/sprites-plugin",
     "plugins/ssh-plugin",
     "plugins/github-agents-plugin",
@@ -236,6 +237,7 @@ version    = "0.0.1-alpha.1"
 bcode_antigravity_harness_plugin = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/antigravity-harness-plugin" }
 bcode_claude_code = { version = "0.0.1-alpha.1", default-features = false, path = "packages/claude-code" }
 bcode_claude_code_plugin = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/claude-code-plugin" }
+bcode_codespaces_plugin = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/codespaces-plugin" }
 bcode_codex_harness_plugin = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/codex-harness-plugin" }
 bcode_harness_mcp_bridge = { version = "0.0.1-alpha.1", default-features = false, path = "packages/harness/mcp-bridge" }
 bcode_harness_models = { version = "0.0.1-alpha.1", default-features = false, path = "packages/harness/models" }
@@ -281,13 +283,13 @@ rubato = { version = "5.0.1", default-features = false, features = [
 ] }
 rustix = { version = "1.1.5", default-features = false }
 # The library refuses to run with a native part of another version, so pin both.
-transcribe-cpp = { version = "=0.4.2", default-features = false }
-transcribe-cpp-sys = { version = "=0.4.2", default-features = false }
-wayland-client = { version = "0.31.15", default-features = false }
-wayland-protocols = { version = "0.32.13", default-features = false }
+transcribe-cpp         = { version = "=0.4.2", default-features = false }
+transcribe-cpp-sys     = { version = "=0.4.2", default-features = false }
+wayland-client         = { version = "0.31.15", default-features = false }
+wayland-protocols      = { version = "0.32.13", default-features = false }
 wayland-protocols-misc = { version = "0.3.12", default-features = false }
-x11rb = { version = "0.14.0", default-features = false }
-xkeysym = { version = "0.2.1", default-features = false }
+x11rb                  = { version = "0.14.0", default-features = false }
+xkeysym                = { version = "0.2.1", default-features = false }
 
 # Internal bcode packages
 bcode_agent_permissions                 = { version = "0.0.1-alpha.1", default-features = false, path = "packages/agent-permissions" }
@@ -307,6 +309,7 @@ bcode_boat_plugin                       = { version = "0.0.1-alpha.1", default-f
 bcode_bpdl_build                        = { version = "0.0.1-alpha.1", default-features = false, path = "packages/bpdl-build" }
 bcode_build_info                        = { version = "0.0.1-alpha.1", default-features = false, path = "packages/build-info" }
 bcode_bundled_plugins                   = { version = "0.0.1-alpha.1", default-features = false, path = "packages/bundled-plugins" }
+bcode_claude_code_session_import_plugin = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/claude-code-session-import-plugin" }
 bcode_cli                               = { version = "0.0.1-alpha.1", default-features = false, path = "packages/cli" }
 bcode_client                            = { version = "0.0.1-alpha.1", default-features = false, path = "packages/client" }
 bcode_code_review                       = { version = "0.0.1-alpha.1", default-features = false, path = "packages/code-review" }
@@ -317,6 +320,7 @@ bcode_code_review_plugin                = { version = "0.0.1-alpha.1", default-f
 bcode_code_review_provider              = { version = "0.0.1-alpha.1", default-features = false, path = "packages/code-review/provider" }
 bcode_code_review_ui                    = { version = "0.0.1-alpha.1", default-features = false, path = "packages/code-review-ui" }
 bcode_code_review_ui_cli                = { version = "0.0.1-alpha.1", default-features = false, path = "packages/code-review-ui/cli" }
+bcode_codex_session_import_plugin       = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/codex-session-import-plugin" }
 bcode_command                           = { version = "0.0.1-alpha.1", default-features = false, path = "packages/command" }
 bcode_compressed_session_search_plugin  = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/compressed-session-search-plugin" }
 bcode_config                            = { version = "0.0.1-alpha.1", default-features = false, path = "packages/config" }
@@ -389,9 +393,6 @@ bcode_page_engine                       = { version = "0.0.1-alpha.1", default-f
 bcode_page_models                       = { version = "0.0.1-alpha.1", default-features = false, path = "packages/page/models" }
 bcode_page_plugin                       = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/page-plugin" }
 bcode_path_display                      = { version = "0.0.1-alpha.1", default-features = false, path = "packages/path-display" }
-bcode_claude_code_session_import_plugin = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/claude-code-session-import-plugin" }
-bcode_codex_session_import_plugin       = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/codex-session-import-plugin" }
-bcode_session_import_jsonl              = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session-import/jsonl" }
 bcode_pi_session_import_plugin          = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/pi-session-import-plugin" }
 bcode_plugin                            = { version = "0.0.1-alpha.1", default-features = false, path = "packages/plugin" }
 bcode_plugin_config                     = { version = "0.0.1-alpha.1", default-features = false, path = "packages/plugin-config" }
@@ -422,6 +423,7 @@ bcode_session_bridge_server             = { version = "0.0.1-alpha.1", default-f
 bcode_session_derivation_plugin         = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/session-derivation-plugin" }
 bcode_session_feed                      = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session/feed" }
 bcode_session_import                    = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session-import" }
+bcode_session_import_jsonl              = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session-import/jsonl" }
 bcode_session_migration                 = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session-migration" }
 bcode_session_migration_target          = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session-migration-target" }
 bcode_session_milestones_plugin         = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/session-milestones-plugin" }
@@ -606,8 +608,8 @@ libloading = { version = "0.9.0", default-features = false }
 mimalloc = { version = "0.1.52", default-features = false }
 # mlua's Lua version features are mutually exclusive: each dependent selects exactly one, and
 # the workspace is never built with --all-features.
-mlua = { version = "0.12.3", default-features = false }
-notify = { version = "8.2.1", default-features = false }
+mlua    = { version = "0.12.3", default-features = false }
+notify  = { version = "8.2.1", default-features = false }
 nvim-rs = { version = "0.9.2", default-features = false }
 # On Windows, `ShellExecuteExW` opens the target; without the feature, a PowerShell process does.
 open = { version = "5.4.5", default-features = false, features = [

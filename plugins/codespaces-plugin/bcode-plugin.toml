@@ -1,0 +1,66 @@
+id      = "bcode.codespaces"
+name    = "Bcode GitHub Codespaces Machines"
+version = "0.0.1"
+
+[[services]]
+class        = "service"
+description  = "Remote machines on GitHub Codespaces"
+interface_id = "machine-provider/v1"
+name         = "Codespaces Machines"
+
+[[services]]
+class        = "service"
+description  = "What GitHub Codespaces can do"
+interface_id = "machine-offers/v1"
+name         = "Codespaces Abilities"
+
+[[services]]
+class        = "service"
+description  = "The sign-in of gh for Codespaces"
+interface_id = "machine-account/v1"
+name         = "Codespaces Account"
+
+[[services]]
+class        = "service"
+description  = "Whether gh lacks a right for Codespaces"
+interface_id = "machine-sign-in/v1"
+name         = "Codespaces Sign-in"
+
+[[services]]
+class        = "service"
+description  = "What is left of the free amount of Codespaces"
+interface_id = "machine-allowances/v1"
+name         = "Codespaces Allowance"
+
+[[services]]
+class        = "service"
+description  = "Names and logs of codespaces, and how long they are kept"
+interface_id = "machine-care/v1"
+name         = "Codespaces Care"
+
+[[services]]
+class        = "service"
+description  = "What the sizes of codespaces have and cost"
+interface_id = "machine-sizes/v1"
+name         = "Codespaces Sizes"
+
+[[services]]
+class        = "service"
+description  = "Whether another codespace can run"
+interface_id = "machine-room/v1"
+name         = "Codespaces Room"
+
+[[services]]
+class        = "service"
+description  = "Codespaces that are made at most once"
+interface_id = "machine-attempts/v1"
+name         = "Codespaces Attempts"
+
+[concurrency]
+max  = 8
+type = "limited"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_codespaces_plugin.dylib"
+type        = "native"

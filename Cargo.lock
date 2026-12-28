@@ -2295,6 +2295,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcode_codespaces_plugin"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_config",
+ "bcode_confined_fs",
+ "bcode_machine_contract_tests",
+ "bcode_machine_models",
+ "bcode_model_provider_runtime",
+ "bcode_plugin_sdk",
+ "bmux_plugin_sdk",
+ "chrono",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "tokio",
+ "toml 1.2.2+spec-1.1.0",
+]
+
+[[package]]
 name = "bcode_codex_harness_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
