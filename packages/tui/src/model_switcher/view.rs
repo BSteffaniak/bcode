@@ -108,7 +108,9 @@ impl SwitcherTheme {
     fn readiness(&self, readiness: &Readiness) -> Span {
         match readiness {
             Readiness::Confirmed => Span::styled("Confirmed", self.component.success),
-            Readiness::Available => Span::styled("On use", self.component.muted),
+            Readiness::Available | Readiness::Listed => {
+                Span::styled("On use", self.component.muted)
+            }
             Readiness::Action { fix, .. } => Span::styled(
                 match fix {
                     Fix::Connect => "Connect ›",
@@ -442,12 +444,16 @@ fn readiness_text(entry: &Entry) -> Option<(String, bool)> {
     match &entry.readiness {
         Readiness::Confirmed => None,
         Readiness::Available => Some(("Model access is checked on first use.".to_owned(), false)),
+        Readiness::Listed => Some((
+            "Listed last time. Checked when it starts.".to_owned(),
+            false,
+        )),
         Readiness::Action { reason, .. } => Some((reason.clone(), false)),
         Readiness::Unavailable(reason) => Some((reason.clone(), true)),
     }
 }
 
-const fn use_label(entry: &Entry) -> &'static str {
+fn use_label(switcher: &ModelSwitcher, entry: &Entry) -> &'static str {
     match (&entry.access, &entry.readiness) {
         (Access::Connect(_), _) => "Connect",
         (Access::Setup { .. }, _)
@@ -465,6 +471,7 @@ const fn use_label(entry: &Entry) -> &'static str {
             },
         ) => "Approve again",
         (_, Readiness::Unavailable(_)) => "Show reason",
+        _ if switcher.opens_conversation(entry) => "New conversation",
         _ => "Use model",
     }
 }
@@ -636,8 +643,11 @@ fn hints(switcher: &ModelSwitcher) -> Vec<(String, String)> {
     if let Some(entry) = switcher.active_entry() {
         hints.push((
             switcher.hint("tui.control.submit"),
-            use_label(entry).to_lowercase(),
+            use_label(switcher, entry).to_lowercase(),
         ));
+        if ModelSwitcher::can_remember(entry) {
+            hints.push((switcher.hint("tui.model.remember"), "open with it".into()));
+        }
     }
     if switcher
         .active_entry()
@@ -763,7 +773,7 @@ fn details_pane<'a>(
     let mut buttons =
         BoxRow::new()
             .gap(2)
-            .child(button(Action::Use, use_label(entry), true, theme));
+            .child(button(Action::Use, use_label(switcher, entry), true, theme));
     if !matches!(entry.access, Access::Connect(_) | Access::Setup { .. }) {
         let favorite = switcher.choices.favorites.contains(&entry.key);
         buttons = buttons.child(button(

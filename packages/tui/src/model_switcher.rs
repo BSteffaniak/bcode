@@ -10,6 +10,7 @@
 
 pub mod discovery;
 pub mod inventory;
+pub mod remember;
 mod view;
 pub use view::SwitcherTheme;
 
@@ -44,6 +45,8 @@ pub enum Outcome {
     Connect(Box<bcode_provider_auth_models::external::ExternalAuthCandidate>),
     /// Open native tool setup.
     Setup,
+    /// Open new conversations with this model from now on, or no longer.
+    Remember(Box<Entry>),
     /// Persist changed recent or favorite choices.
     SaveChoices(ModelChoices),
 }
@@ -99,7 +102,8 @@ pub struct ModelSwitcher {
     current_effort: Option<String>,
     layout: Layout,
     notice: Option<Notice>,
-    pending_handoff: Option<Box<Choice>>,
+    /// A conversation is open; another agent opens a new one.
+    in_conversation: bool,
     painted: Option<Painted>,
     started: std::time::Instant,
     compare: view::CompareState,
@@ -147,7 +151,7 @@ impl ModelSwitcher {
             current_effort: None,
             layout: Layout::Browse,
             notice: None,
-            pending_handoff: None,
+            in_conversation: false,
             painted: None,
             started: std::time::Instant::now(),
             compare: view::CompareState::default(),
@@ -159,11 +163,27 @@ impl ModelSwitcher {
 
     /// Populate a newly opened picker without invoking any provider or remote client.
     pub(crate) fn seed_local(&mut self) {
-        let cache = bcode_model_catalog::inventory::InventoryCache::load(
-            &bcode_config::default_state_dir(),
+        let directory = bcode_config::default_state_dir();
+        self.seed(
+            &bcode_model_catalog::inventory::InventoryCache::load(&directory),
+            bcode_model_catalog::agent_models::load(&directory),
         );
-        self.inventory = Inventory::local(&cache);
+    }
+
+    /// Show what is known before anything is asked. A row that can already be used stays selected
+    /// while its source is asked again, so that Enter means what the first frame showed.
+    fn seed(
+        &mut self,
+        cache: &bcode_model_catalog::inventory::InventoryCache,
+        agents: Vec<bcode_model_catalog::agent_models::AgentModelList>,
+    ) {
+        self.inventory = Inventory::local(cache, agents);
         self.refresh();
+        self.placed = self.active.is_some_and(|index| {
+            matches!(&self.rows[index], Row::Choice { entry, current, .. }
+                if self.inventory.entries()[*entry].readiness.selectable()
+                    && (*current || self.current.model_id.is_none()))
+        });
     }
 
     /// Effort the conversation currently uses; preselected for the current model.
@@ -177,44 +197,35 @@ impl ModelSwitcher {
         let previous_key = self.selected_key();
         self.inventory.apply(update);
         self.rebuild_rows(previous_key);
-        if self
-            .pending_handoff
-            .as_ref()
-            .is_some_and(|pending| self.active_entry() != Some(&pending.entry))
-        {
-            self.cancel_handoff();
-        }
     }
 
     /// Show a message about the last action.
     pub fn notify(&mut self, notice: Notice) {
-        self.pending_handoff = None;
         self.notice = Some(notice);
     }
 
-    /// Require a second activation of the exact route before leaving the conversation.
-    pub(crate) fn confirm_handoff(&mut self, choice: &Choice) -> bool {
-        if self.pending_handoff.take().as_deref() == Some(choice) {
-            self.notice = None;
-            return true;
-        }
-        self.notice = Some(Notice {
-            text: format!(
-                "New conversation · {} again to confirm · {}",
-                self.hint("tui.control.submit"),
-                choice.entry.title()
-            ),
-            error: false,
-        });
-        self.pending_handoff = Some(Box::new(choice.clone()));
-        false
+    /// Tell whether a conversation is open, so that a choice can say that it opens another one.
+    pub const fn set_in_conversation(&mut self, open: bool) {
+        self.in_conversation = open;
     }
 
-    /// Disarm a handoff when focus or the selected route changes.
-    pub(crate) fn cancel_handoff(&mut self) {
-        if self.pending_handoff.take().is_some() {
-            self.notice = None;
-        }
+    /// Whether using `entry` leaves the open conversation for a new one: a conversation stays
+    /// with the agent that it began with.
+    #[must_use]
+    pub fn opens_conversation(&self, entry: &Entry) -> bool {
+        use bcode_model::execution::ExecutionRoute as Route;
+        self.in_conversation
+            && match (&self.current.route, &entry.model.route) {
+                (
+                    Some(Route::ManagedHarness { instance_id, .. }),
+                    Route::ManagedHarness {
+                        instance_id: other, ..
+                    },
+                ) => instance_id != other,
+                (Some(Route::ManagedHarness { .. }), Route::ModelProvider { .. })
+                | (_, Route::ManagedHarness { .. }) => true,
+                (_, Route::ModelProvider { .. }) => false,
+            }
     }
 
     /// Whether any source is still being checked.
@@ -517,6 +528,23 @@ impl ModelSwitcher {
         Outcome::SaveChoices(self.choices.clone())
     }
 
+    /// Whether `entry` can be what new conversations open with.
+    const fn can_remember(entry: &Entry) -> bool {
+        matches!(entry.access, Access::Direct) && entry.readiness.selectable()
+    }
+
+    fn remember(&mut self) -> Outcome {
+        let Some(entry) = self
+            .active_entry()
+            .filter(|entry| Self::can_remember(entry))
+            .cloned()
+        else {
+            return Outcome::Ignored;
+        };
+        self.placed = true;
+        Outcome::Remember(Box::new(entry))
+    }
+
     /// Keys bound to `action`, for hints.
     fn hint(&self, action: &str) -> String {
         self.keymap.hint(KEYMAP_SCOPE, action)
@@ -545,6 +573,7 @@ impl ModelSwitcher {
             Some("tui.control.left") => return self.step_effort(false),
             Some("tui.control.right") => return self.step_effort(true),
             Some("tui.model.favorite") => return self.toggle_favorite(),
+            Some("tui.model.remember") => return self.remember(),
             Some("tui.model.sort") if self.layout == Layout::Compare => {
                 self.compare.cycle(false);
                 self.resort();

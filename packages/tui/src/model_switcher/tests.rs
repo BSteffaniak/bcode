@@ -274,7 +274,7 @@ fn local_inventory_is_searchable_but_only_discovery_can_make_it_selectable() {
     );
     let mut switcher =
         ModelSwitcher::new(CurrentChoice::default(), ModelChoices::default(), keymap());
-    switcher.inventory = super::inventory::Inventory::local(&cache);
+    switcher.inventory = super::inventory::Inventory::local(&cache, Vec::new());
     switcher.refresh();
     assert!(
         switcher
@@ -334,6 +334,124 @@ fn local_inventory_is_searchable_but_only_discovery_can_make_it_selectable() {
         entries: Vec::new(),
     });
     assert!(switcher.inventory().entry(key).is_none());
+}
+
+/// What the agent of [`native_update`] listed last, as the host stored it.
+fn listed(names: &[&str]) -> Vec<bcode_model_catalog::agent_models::AgentModelList> {
+    use bcode_model_catalog::agent_models::{AgentIdentity, AgentModel, load, record};
+    let directory = tempfile::tempdir().unwrap();
+    let program = std::env::current_exe().unwrap();
+    let instance: bcode_harness_models::HarnessInstance =
+        serde_json::from_value(serde_json::json!({
+            "instance_id": "claude",
+            "plugin_id": "bcode.claude-code",
+            "executable": program,
+            "config_namespace": "native-default",
+            "auth": {
+                "provider_id": "bcode.claude-code",
+                "profile": "native",
+                "credential_namespace": "native-default",
+                "custody": "native_managed",
+            },
+        }))
+        .unwrap();
+    let models = names.iter().map(|name| AgentModel {
+        model_id: (*name).to_owned(),
+        display_name: (*name).to_owned(),
+    });
+    record(
+        directory.path(),
+        &AgentIdentity::of(&instance),
+        "1.0.0",
+        models,
+    )
+    .unwrap();
+    load(directory.path())
+}
+
+fn seeded(names: &[&str]) -> ModelSwitcher {
+    let mut switcher =
+        ModelSwitcher::new(CurrentChoice::default(), ModelChoices::default(), keymap());
+    switcher.seed(
+        &bcode_model_catalog::inventory::InventoryCache::default(),
+        listed(names),
+    );
+    switcher
+}
+
+fn active_model(switcher: &ModelSwitcher) -> &str {
+    &switcher.active_entry().unwrap().model.model.model_id
+}
+
+#[test]
+fn the_first_frame_offers_what_an_agent_listed_last() {
+    let mut switcher = seeded(&["opus", "haiku"]);
+    let Outcome::Choose(choice) = switcher.key(key(KeyCode::Enter)) else {
+        panic!("a listed model can be used before the agent answers");
+    };
+    assert_eq!(choice.entry.model.route, native_route());
+    assert_eq!(choice.entry.model.model.model_id, "opus");
+    // It is told as what it is, not as access that was checked.
+    assert_eq!(choice.entry.readiness, Readiness::Listed);
+    assert!(switcher.loading());
+}
+
+#[test]
+fn a_refresh_moves_neither_the_default_nor_a_placed_selection() {
+    let mut switcher = seeded(&["haiku", "opus"]);
+    assert_eq!(active_model(&switcher), "haiku");
+    // The agent now lists another model first.
+    switcher.apply(native_update());
+    assert_eq!(active_model(&switcher), "haiku");
+    assert_eq!(
+        switcher.active_entry().unwrap().readiness,
+        Readiness::Available
+    );
+
+    let mut switcher = seeded(&["opus", "haiku"]);
+    switcher.key(key(KeyCode::Down));
+    switcher.apply(native_update());
+    switcher.apply(provider_update());
+    assert_eq!(active_model(&switcher), "haiku");
+}
+
+#[test]
+fn listed_models_stay_when_the_agent_does_not_answer_and_go_with_the_agent() {
+    let report = |state, entries| SourceUpdate {
+        source: Source {
+            state,
+            ..source(native_key(), "Claude Code")
+        },
+        entries,
+    };
+    // Models that ship with Bcode are listed besides those of the agent.
+    let of_agent = |switcher: &ModelSwitcher| {
+        switcher
+            .inventory()
+            .entries()
+            .iter()
+            .filter(|entry| entry.model.route == native_route())
+            .count()
+    };
+    let mut switcher = seeded(&["opus"]);
+    switcher.apply(report(SourceState::Failed("offline".into()), Vec::new()));
+    assert_eq!(active_model(&switcher), "opus");
+    assert!(!switcher.loading());
+
+    // Another account is set up by now: the source says that it has listed nothing yet.
+    let mut switcher = seeded(&["opus"]);
+    switcher.apply(report(SourceState::Loading, Vec::new()));
+    assert_eq!(of_agent(&switcher), 0);
+
+    let mut switcher = seeded(&["opus"]);
+    switcher.apply(report(SourceState::Gone, Vec::new()));
+    assert_eq!(of_agent(&switcher), 0);
+    assert!(
+        switcher
+            .inventory()
+            .sources()
+            .all(|source| source.key != native_key())
+    );
 }
 
 #[test]

@@ -39,6 +39,7 @@ enum Message {
     Source(Box<SourceUpdate>),
     Discovered,
     Approved(Result<(), String>),
+    Remembered(Notice),
     Tick,
     InputFailed(io::Error),
 }
@@ -106,6 +107,13 @@ impl SwitcherScreen {
                     Some(Message::Approved(result))
                 }))
             }
+            Outcome::Remember(entry) => {
+                Update::none().with_command(Command::concurrent(async move {
+                    Some(Message::Remembered(
+                        crate::model_switcher::remember::toggle(*entry).await,
+                    ))
+                }))
+            }
             Outcome::SaveChoices(choices) => {
                 save_choices(choices, None);
                 Update::redraw()
@@ -167,6 +175,10 @@ impl Program for SwitcherScreen {
                 Update::redraw()
                     .with_subscription(discovery())
                     .with_subscription(animation())
+            }
+            RuntimeEvent::Message(Message::Remembered(notice)) => {
+                self.switcher.notify(notice);
+                Update::redraw()
             }
             RuntimeEvent::Message(Message::Tick) => {
                 if self.switcher.loading() {

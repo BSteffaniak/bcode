@@ -9,12 +9,14 @@ use bcode_command::completion::{
     CompletionMatchMode, CompletionMatchRank, completion_match_rank, normalize_completion,
 };
 use bcode_model::execution::{
-    ExecutionBillingRoute, ExecutionModel, ExecutionModelAccess, ExecutionModelReadiness,
-    ExecutionRoute,
+    ExecutionBillingRoute, ExecutionModel, ExecutionModelAccess, ExecutionModelProvenance,
+    ExecutionModelReadiness, ExecutionRoute,
 };
 use bcode_model::{ModelCapability, ModelInfo, ModelTokenPrice};
+use bcode_model_catalog::agent_models::AgentModelList;
 use bcode_model_catalog::inventory::InventoryCache;
 use bcode_provider_auth_models::external::ExternalAuthCandidate;
+use bcode_session_view::external_projection::harness_display_label;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Where a row's model runs, ordered as the switcher lists sources.
@@ -44,6 +46,8 @@ pub enum SourceState {
     Ready,
     /// Could not be checked; the text says why in user terms.
     Failed(String),
+    /// No longer set up here; what it listed before is dropped.
+    Gone,
 }
 
 /// A source heading: what it is and how it is billed or reached.
@@ -102,6 +106,8 @@ pub enum Readiness {
     Confirmed,
     /// The route is ready; the model itself is checked on first use.
     Available,
+    /// The source listed it last time. Whether it still does is told when it starts.
+    Listed,
     /// Usable after the user acts.
     Action {
         /// What to do.
@@ -117,7 +123,7 @@ impl Readiness {
     /// Whether choosing the row selects its model directly.
     #[must_use]
     pub const fn selectable(&self) -> bool {
-        matches!(self, Self::Confirmed | Self::Available)
+        matches!(self, Self::Confirmed | Self::Available | Self::Listed)
     }
 
     /// Readiness reported by a route's adapter.
@@ -348,6 +354,90 @@ impl CurrentChoice {
     }
 }
 
+/// What an agent listed last, as rows to show while the agent is asked again.
+#[must_use]
+pub fn listed_entries(list: AgentModelList) -> Vec<Entry> {
+    let AgentModelList {
+        plugin_id,
+        instance_id,
+        account_reference,
+        models,
+        ..
+    } = list;
+    let source = SourceKey::Native {
+        instance_id: instance_id.clone(),
+    };
+    let route = ExecutionRoute::ManagedHarness {
+        instance_id,
+        plugin_id,
+    };
+    models
+        .into_iter()
+        .map(|listed| {
+            let mut model = placeholder(route.clone(), &listed.model_id);
+            model.model.display_name = listed.display_name;
+            model.account_reference = Some(account_reference.clone());
+            model.provenance = ExecutionModelProvenance::HarnessDiscovery;
+            Entry::new(source.clone(), model, Access::Direct, Readiness::Listed)
+        })
+        .collect()
+}
+
+/// A row for something not known beyond its name: a recommended model missing from its
+/// provider's listing, a connect or setup offer, or a model listed earlier.
+#[must_use]
+pub fn placeholder(route: ExecutionRoute, model_id: &str) -> ExecutionModel {
+    ExecutionModel {
+        model: ModelInfo {
+            model_id: model_id.to_owned(),
+            display_name: model_id.to_owned(),
+            is_default: false,
+            context_window: None,
+            max_output_tokens: None,
+            max_image_input_base64_bytes: None,
+            capabilities: Vec::new(),
+            feature_support: bcode_model::ModelFeatureSupport::default(),
+            reasoning: None,
+            cache: bcode_model::ModelCacheInfo::default(),
+            metadata_source: None,
+            pricing: None,
+            api_surface: None,
+            visibility: bcode_model::ModelVisibility::Visible,
+        },
+        route,
+        account_reference: None,
+        billing_route: ExecutionBillingRoute::Unknown,
+        native_model_id: model_id.to_owned(),
+        confirmed_model_id: None,
+        provenance: ExecutionModelProvenance::Configuration,
+        readiness: ExecutionModelReadiness::Unknown,
+    }
+}
+
+/// Heading of a native tool.
+#[must_use]
+pub fn native_source(
+    instance_id: &str,
+    plugin_id: &str,
+    billing: Option<ExecutionBillingRoute>,
+    state: SourceState,
+) -> Source {
+    Source {
+        key: SourceKey::Native {
+            instance_id: instance_id.to_owned(),
+        },
+        title: harness_display_label(plugin_id),
+        detail: match billing {
+            Some(ExecutionBillingRoute::NativeSubscription) => "subscription".into(),
+            Some(ExecutionBillingRoute::Api | ExecutionBillingRoute::ProviderApi) => {
+                "API key".into()
+            }
+            Some(ExecutionBillingRoute::Unknown) | None => "runs the tool".into(),
+        },
+        state,
+    }
+}
+
 /// A heading in the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SectionKind {
@@ -402,9 +492,9 @@ impl Inventory {
     pub(super) fn source(&self, key: &SourceKey) -> Option<&Source> {
         self.sources.get(key)
     }
-    /// Seed non-executable previews before any discovery reports arrive.
-    pub(super) fn local(cache: &InventoryCache) -> Self {
-        use bcode_model::execution::ExecutionModelProvenance;
+    /// What is known before anything is asked: provider previews that cannot run yet, and the
+    /// models that each agent listed last.
+    pub(super) fn local(cache: &InventoryCache, agents: Vec<AgentModelList>) -> Self {
         let mut inventory = Self::default();
         for (plugin_id, models) in cache.with_bundled() {
             let key = SourceKey::Provider {
@@ -443,22 +533,42 @@ impl Inventory {
             }));
             inventory.previews.insert(key);
         }
+        for list in agents {
+            let source = native_source(
+                &list.instance_id,
+                &list.plugin_id,
+                None,
+                SourceState::Loading,
+            );
+            inventory.apply(SourceUpdate {
+                source,
+                entries: listed_entries(list),
+            });
+        }
         inventory
     }
 
-    /// Replace one source's report. Loading and failed checks may retain only
-    /// display-only previews, never earlier executable choices.
+    /// Replace one source's report. Until a source answers, only what was known beforehand stays,
+    /// never what it answered earlier. A source that starts to be checked says itself what it
+    /// listed last, because its account may be another one by now.
     pub fn apply(&mut self, update: SourceUpdate) {
         let key = update.source.key.clone();
-        if update.entries.is_empty()
-            && self.previews.contains(&key)
-            && update.source.state != SourceState::Ready
-        {
+        let answered = matches!(update.source.state, SourceState::Ready | SourceState::Gone);
+        let tells_listed =
+            matches!(key, SourceKey::Native { .. }) && update.source.state == SourceState::Loading;
+        if update.entries.is_empty() && self.previews.contains(&key) && !answered && !tells_listed {
             self.sources.insert(key, update.source);
             return;
         }
         self.previews.remove(&key);
         self.entries.retain(|entry| entry.source != key);
+        if update.source.state == SourceState::Gone {
+            self.sources.remove(&key);
+            return;
+        }
+        if !answered && !update.entries.is_empty() {
+            self.previews.insert(key.clone());
+        }
         self.entries.extend(update.entries);
         self.sources.insert(key, update.source);
     }

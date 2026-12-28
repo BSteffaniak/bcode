@@ -734,6 +734,11 @@ fn register_model_actions(
             vec!["ctrl+f"],
         ),
         (
+            "tui.model.remember",
+            "Open Bcode with the selected model from now on, or no longer",
+            vec!["f3"],
+        ),
+        (
             "tui.model.compare",
             "Switch between the grouped list and the comparison table",
             vec!["tab"],
