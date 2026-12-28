@@ -3640,7 +3640,7 @@ pub(crate) async fn give_task(
             ..Create::default()
         };
         let begun = Box::pin(begin(client, providers, settings, new)).await?;
-        let Some(Begun { mut made, agent }) = begun else {
+        let Some(Beginning { mut made, agent }) = begun else {
             return Ok(WAITS);
         };
         let given = made.give(settings, agent, &task, file.as_deref());
