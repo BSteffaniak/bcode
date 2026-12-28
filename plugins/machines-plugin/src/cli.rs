@@ -711,7 +711,10 @@ async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> 
     let client = client.with_request_timeout(patience);
     let mut providers = providers::enabled(&client).await?;
     providers.mean_only(machine);
-    providers.lets_sign_in = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    providers.lets_sign_in = may_sign_in(
+        std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+        placement::is_agent(),
+    );
     if let Operation::Queue(Queue::Release { name }) = &command {
         let told = stop_counting(&providers, name).await?;
         println!("{}", printable_lines(&told));
@@ -727,6 +730,12 @@ async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> 
     run_with(&client, &providers, &settings, command)
         .await
         .map(|()| 0)
+}
+
+/// Whether a command that lacks only a sign-in may begin one. An agent's commands also run in a
+/// terminal, but nobody asked for that sign-in, which may make lasting tokens.
+const fn may_sign_in(has_terminal: bool, is_agent: bool) -> bool {
+    has_terminal && !is_agent
 }
 
 /// The settings for a command. One that uses none also goes on when they cannot be used, and says so:
@@ -1866,6 +1875,7 @@ async fn make_to_prepare(
         }
     };
     let candidate = decision.ranked.swap_remove(0);
+    eprintln!("{name} on {}", held.start.why);
     for warning in &candidate.warnings {
         eprintln!("{name}: that is against a rule: {warning}");
     }
@@ -2120,6 +2130,11 @@ async fn seek<'s>(
     let repository = origin.and_then(placement::repository);
     let usual_place = settings.usual_place(profile, repository.as_deref());
     let leads_to = settings.providers_of(&usual_place);
+    let provider = match (&fresh.copy_of, provider) {
+        // A copy is made where its source is, whatever is usual for its profile.
+        (Some(source), None) => Some(find(providers, source).await?.0.info.provider_id.clone()),
+        (_, provider) => provider,
+    };
     let is_there = (provider.as_deref()).is_some_and(|owner| leads_to.contains(owner));
     let wish = Wish {
         on: fresh.on.clone(),

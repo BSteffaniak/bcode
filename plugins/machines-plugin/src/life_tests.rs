@@ -309,6 +309,13 @@ async fn a_machine_that_sleeps_is_prepared_without_being_turned_on_or_off() {
     assert_eq!(endless(provider, &ends), None);
 }
 
+#[test]
+fn an_agent_begins_no_sign_in() {
+    assert!(may_sign_in(true, false));
+    assert!(!may_sign_in(true, true));
+    assert!(!may_sign_in(false, false));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_has_the_profile_of_its_source_unless_one_is_named() {
     let fakes = able(["copy-web", "copy-bare", "copy-gone", "copy-unknown"]).fakes();
@@ -340,6 +347,11 @@ async fn a_copy_has_the_profile_of_its_source_unless_one_is_named() {
     assert_eq!(create(&[]).await, Err(gone));
     assert_eq!(create(&["--profile", "web"]).await, Ok(()));
     assert_eq!(fakes.changes(), ["create copy-new"]);
+    // The place of its profile is for new machines, not for copies of what is elsewhere.
+    let settings = Settings::of("[profiles.web]\nprovider = \"two\"\n");
+    let words = ["create", "copy-more", "--no-setup", "--copy-of", "copy-web"];
+    assert_eq!(does_with(&settings, &fakes, &words).await, Ok(()));
+    assert_eq!(fakes.changes().last().unwrap(), "create copy-more");
     for name in ["copy-web", "copy-bare", "copy-gone"] {
         record::forget("one", name).expect("forgotten");
     }
