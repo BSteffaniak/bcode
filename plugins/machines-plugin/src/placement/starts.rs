@@ -12,7 +12,7 @@ use super::{
 use crate::{
     cli::Create,
     providers::{LIST_LIMIT, Provider, Providers, Tried},
-    record::{Named, Record},
+    record::{Locked, Named, Record},
 };
 use bcode_machine_models::{LATE_SECONDS, Machine, MachineCreateRequest, Refused};
 use serde::{Deserialize, Serialize};
@@ -712,7 +712,7 @@ pub struct Held {
     starts: Starts,
     pub start: Start,
     /// The system releases it when the process ends.
-    lock: File,
+    lock: Option<Locked>,
 }
 
 impl Held {
@@ -792,19 +792,26 @@ impl Held {
 
     /// Reserve for one that waits, or note again what it waits for, with what is reserved now. Nobody
     /// else can decide meanwhile.
+    ///
+    /// # Errors
+    /// When it does not wait any more, or nothing can be written.
     pub fn decide<T>(
         &mut self,
         decide: impl FnOnce(&Ledger, &Start) -> (T, Option<Start>),
     ) -> Result<T, String> {
         let alone = self.starts.alone()?;
+        let now = self.starts.load(&self.start.id);
+        let now = now.filter(|now| now.state == self.start.state && !now.cancels);
+        let now = now.ok_or(CANCELLED)?;
+        // Others may have changed these since.
+        self.start.moves = now.moves;
+        if let (Some(mine), Some(now)) = (&mut self.start.waits, &now.waits) {
+            mine.first = now.first;
+        }
         let ledger = self.starts.read();
         let (decision, start) = decide(&ledger, &self.start);
         drop(ledger);
         if let Some(start) = start {
-            let now = self.starts.load(&self.start.id);
-            if now.is_some_and(|now| now.cancels) {
-                return Err(CANCELLED.to_owned());
-            }
             self.start = start;
             self.starts.write(&self.start)?;
         }
@@ -820,11 +827,15 @@ impl Held {
     /// Note that the task is about to be given, which happens once.
     ///
     /// # Errors
-    /// When the user gave the start up, or nothing can be written.
+    /// When the user gave the start up, or nothing can be written. It is as before then.
     pub fn gives(&mut self) -> Result<(), String> {
-        self.turn(State::Giving)?;
+        let before = self.start.state;
+        if let Err(error) = self.turn(State::Giving) {
+            self.start.state = before;
+            return Err(error);
+        }
         if self.start.cancels {
-            self.turn(State::Made)?;
+            self.turn(before)?;
             return Err(CANCELLED.to_owned());
         }
         Ok(())
@@ -942,9 +953,12 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        // The file would stay behind otherwise. Who waits for it looks at the start again.
-        let _ = std::fs::remove_file(self.starts.lock_file(&self.start.id));
-        let _ = self.lock.unlock();
+        // The file would stay behind otherwise. Nobody may open it between these two, as they would
+        // then lock a file that the next one no longer finds.
+        if let Ok(_alone) = self.starts.alone() {
+            let _ = std::fs::remove_file(self.starts.lock_file(&self.start.id));
+            self.lock = None;
+        }
     }
 }
 
@@ -1064,12 +1078,12 @@ impl Starts {
         };
         let path = self.lock_file(&start.id);
         let lock = File::create(&path).and_then(|file| file.lock().map(|()| file));
-        let lock = lock.map_err(|error| failed(&path, &error))?;
+        let lock = Locked::new(lock.map_err(|error| failed(&path, &error))?);
         self.write(&start)?;
         let held = Held {
             starts: self.clone(),
             start,
-            lock,
+            lock: Some(lock),
         };
         Ok((decision, Some(held)))
     }
@@ -1079,7 +1093,11 @@ impl Starts {
         let _alone = self.alone().ok()?;
         let lock = File::create(self.lock_file(id)).ok()?;
         lock.try_lock().ok()?;
-        let start = self.load(id)?;
+        let lock = Some(Locked::new(lock));
+        let Some(start) = self.load(id) else {
+            let _ = std::fs::remove_file(self.lock_file(id));
+            return None;
+        };
         Some(Held {
             starts: self.clone(),
             start,
@@ -1208,10 +1226,10 @@ impl Starts {
     }
 
     /// Only one process decides about those that wait. Nothing when another one does.
-    pub fn deciding(&self) -> Option<File> {
+    pub fn deciding(&self) -> Option<Locked> {
         let file = File::create(self.directory.join("queue.lock")).ok()?;
         file.try_lock().ok()?;
-        Some(file)
+        Some(Locked::new(file))
     }
 
     /// Whether one that comes before this may be possible now, and somebody will see to it.
@@ -1768,6 +1786,79 @@ mod tests {
         assert_eq!(held.settle(&full), Ok(true));
         assert_eq!(starts.read().commitments(), []);
         assert!(!starts.need_care(now), "it said so itself");
+    }
+
+    #[test]
+    fn only_one_holds_a_start_however_often_it_changes_hands() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let directory = tempfile::tempdir().expect("directory");
+        let starts = starts(&directory);
+        let id = reserve(&starts, one("web", 1000)).start.id.clone();
+        let (holders, times) = (AtomicU32::new(0), AtomicU32::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        let Some(held) = starts.take(&id) else {
+                            continue;
+                        };
+                        assert_eq!(holders.fetch_add(1, Ordering::SeqCst), 0);
+                        times.fetch_add(1, Ordering::SeqCst);
+                        std::thread::yield_now();
+                        holders.fetch_sub(1, Ordering::SeqCst);
+                        drop(held);
+                    }
+                });
+            }
+        });
+        assert!(times.into_inner() > 0);
+        assert!(!starts.lock_file(&id).exists());
+    }
+
+    #[test]
+    fn what_is_decided_of_a_start_goes_by_what_it_is_now() {
+        let directory = tempfile::tempdir().expect("directory");
+        let starts = starts(&directory);
+        let waits = Start {
+            state: State::Waiting,
+            waits: Some(Waits::default()),
+            ..one("web", 1000)
+        };
+        let mut held = reserve(&starts, waits);
+        let choose = |_: &Ledger, start: &Start| {
+            let first = start.waits.as_ref().and_then(|waits| waits.first);
+            let start = Start {
+                state: State::Chosen,
+                ..start.clone()
+            };
+            (first, Some(start))
+        };
+        starts.move_first("web", 2000).expect("moved");
+        let mut done = starts.read().starts.remove(0);
+        done.state = State::Done;
+        let waits = std::fs::read(starts.file(&done.id)).expect("start");
+        starts.write(&done).expect("written");
+        assert!(held.decide(choose).is_err(), "it does not wait any more");
+        assert_eq!(starts.read().starts[0].state, State::Done);
+        std::fs::write(starts.file(&done.id), waits).expect("written");
+        assert_eq!(held.decide(choose), Ok(Some(2000)));
+    }
+
+    #[test]
+    fn a_task_that_cannot_be_noted_as_given_gives_nothing_up() {
+        let directory = tempfile::tempdir().expect("directory");
+        let starts = starts(&directory);
+        let mut held = reserve(&starts, one("web", 1000));
+        held.turn(State::Made).expect("saved");
+        // Nothing can be written there.
+        let file = starts.file(&held.start.id);
+        std::fs::remove_file(&file).expect("removed");
+        std::fs::create_dir_all(file.join("in the way")).expect("directory");
+        assert!(held.gives().is_err());
+        assert_eq!(
+            (held.start.state, held.is_cancelled()),
+            (State::Made, false)
+        );
     }
 
     #[test]

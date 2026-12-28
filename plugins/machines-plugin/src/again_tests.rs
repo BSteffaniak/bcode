@@ -389,6 +389,25 @@ async fn a_machine_gets_the_time_that_the_task_needs_where_limits_allow_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn time_that_a_machine_got_counts_though_it_is_not_used_after_all() {
+    let idle = Idle::new(["web-1"]);
+    Idle::known("web-1", |_, start| {
+        start.commitment.awake = vec![(now() - 60, now() + 600)];
+        start.ends = Some("sleeps".to_owned());
+    });
+    // It cannot be told its end.
+    let in_the_way = ".local/state/bcode/ends.new/file";
+    let home = idle.fleet.home("web-1");
+    std::fs::create_dir_all(home.join(in_the_way)).expect("directory");
+    let fakes = idle.fakes();
+    let got = gets("", &fakes, &[]).await.expect("new");
+    assert_eq!(got.again(), None);
+    assert!(fakes.changes()[0].starts_with("extend web-1"));
+    let ends = Starts::here().of_machine("one", "web-1").expect("start");
+    assert!(ends.commitment.ends() > now() + 3000, "it costs that");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn one_that_sleeps_is_woken_only_when_no_other_will_do() {
     let mut idle = Idle::new(["s1", "s2", "s3", "s4", "awake"]);
     let names = ["s1", "s2", "s3", "s4"];

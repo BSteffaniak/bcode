@@ -244,9 +244,12 @@ async fn hand_over(
         held.start.note = Some("it is ready, though its command had ended".to_owned());
         return Ok(held.finish()?);
     };
-    if held.gives().is_err() {
-        held.clear_up(Some(provider)).await?;
-        return Err(CANCELLED.to_owned().into());
+    if let Err(error) = held.gives() {
+        // Only the user has a machine deleted, and not a file that cannot be written.
+        if held.is_cancelled() {
+            held.clear_up(Some(provider)).await?;
+        }
+        return Err(error.into());
     }
     let file = wanted.task_file.as_deref();
     start_task(settings, provider, &made.machine, agent, task, file).await?;
