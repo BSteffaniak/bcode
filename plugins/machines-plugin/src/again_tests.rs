@@ -573,3 +573,25 @@ async fn one_that_sleeps_is_woken_only_when_no_other_will_do() {
             .contains(&"plugin.free create-once".to_owned())
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_with_other_sign_ins_is_not_used_again() {
+    let idle = Idle::new(["web-1"]);
+    let fakes = idle.fakes();
+    let none = ["--sign-in", "claude=none"];
+    let new = gets("", &fakes, &none).await.expect("new");
+    assert_eq!(new.again(), None, "it may have what the task must not have");
+    drop(new);
+    Idle::known("web-1", |record, _| {
+        record.ways = [("claude".to_owned(), Vec::new())].into();
+    });
+    let usual = gets("", &fakes, &[]).await.expect("usual");
+    assert_ne!(
+        usual.again(),
+        Some("web-1"),
+        "it may lack what the task needs"
+    );
+    drop(usual);
+    let same = gets("", &fakes, &none).await.expect("same");
+    assert_eq!(same.again(), Some("web-1"));
+}

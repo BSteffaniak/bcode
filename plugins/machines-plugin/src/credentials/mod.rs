@@ -30,7 +30,7 @@ use futures_util::future::BoxFuture;
 use ledger::{Entry, How};
 pub use placed::Secret;
 use placed::{Has, Holder, Standing, Swapped, survey, swap};
-pub use placed::{Slot, given, giving};
+pub use placed::{Slot, given, giving, has_copy};
 use serde::Serialize;
 use std::{
     collections::BTreeSet,

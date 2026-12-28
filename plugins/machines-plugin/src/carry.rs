@@ -6,6 +6,7 @@
 use crate::{
     cli::{Continue, Create, Fresh, Typed, create, now, settings_of},
     config::{MachinesConfig, Settings},
+    credentials::{self, Slot},
     find::{Answers, Looked, Purpose, find, look_up},
     next,
     placement::{
@@ -438,11 +439,15 @@ pub fn like(
 
 /// The sign-ins of which a machine was allowed a copy. The one that goes on with its work may have
 /// them too.
-fn allowed_copies(record: &Record) -> BTreeSet<String> {
+pub fn allowed_copies(record: &Record) -> BTreeSet<String> {
     let placed = record.sign_ins.iter();
     let copied = placed.filter(|(_, placed)| placed.way == Some(Way::Copy));
     let copied = copied.map(|(name, _)| name.clone());
-    copied.chain(record.may_copy.iter().cloned()).collect()
+    let github = credentials::has_copy(record, Slot::Github);
+    let github = github.then(|| Slot::Github.kind().to_owned());
+    let mut all: BTreeSet<_> = copied.chain(record.may_copy.iter().cloned()).collect();
+    all.extend(github);
+    all
 }
 
 /// Whether work waits that moves on by itself.
@@ -797,6 +802,32 @@ mod tests {
         assert_eq!(continued("one/web", None, None), "one/web");
         assert_eq!(continued("one/web", None, Some("two")), "two/web");
         assert_eq!(continued("one/web", Some("api"), Some("two")), "api");
+    }
+
+    #[test]
+    fn the_copy_for_github_that_a_machine_has_is_allowed_for_the_next_one() {
+        let holds = |tokens: &[&str]| {
+            let tokens = tokens
+                .iter()
+                .map(|it| credentials::Secret::new(it).fingerprint());
+            Record {
+                sent: Some("x".to_owned()),
+                holds: [("github".to_owned(), tokens.collect())].into(),
+                ..Record::default()
+            }
+        };
+        let is_allowed = |record: &Record| allowed_copies(record).contains("github");
+        let made = credentials::Secret::new("gho_made_for_machines");
+        Slot::Github.save(&made).expect("saved");
+        assert!(is_allowed(&holds(&["gho_here"])));
+        assert!(!is_allowed(&holds(&["gho_made_for_machines"])));
+        assert!(!is_allowed(&holds(&[])));
+        // An earlier version did not note which it had.
+        let earlier = Record {
+            sent: Some("x".to_owned()),
+            ..Record::default()
+        };
+        assert!(is_allowed(&earlier) && !is_allowed(&Record::default()));
     }
 
     #[test]

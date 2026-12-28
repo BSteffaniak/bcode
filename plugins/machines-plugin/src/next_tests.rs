@@ -386,3 +386,21 @@ async fn work_stays_when_its_new_machine_is_given_up_or_cannot_be_made() {
     assert!(there.goes_on(), "it is better there than nowhere");
     assert_eq!(there.fakes.changes(), NOTHING);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_new_machine_has_the_sign_ins_that_were_chosen_since_it_was_made() {
+    let there = There::new("", Typed::default());
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    there.settles().await;
+    let old = machine("a", "web");
+    let mut record = record::load("one", &old).expect("record");
+    record.ways = [("claude".to_owned(), Vec::new())].into();
+    record.may_copy = ["codex".to_owned()].into();
+    let work = record.work.clone().expect("work");
+    record::save_for(&work, &record).expect("saved");
+
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    let new = record::load("two", &machine("web-m2", "web")).expect("record");
+    assert_eq!(new.ways, record.ways);
+    assert!(new.may_copy.contains("codex"));
+}

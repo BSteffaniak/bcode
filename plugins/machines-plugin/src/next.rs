@@ -4,8 +4,8 @@
 //! written of it survives a restart, and one that waits for a place is before all others. Only then
 //! is the work saved and put there. The old machine has its name until the new one has the work.
 use crate::{
-    carry::{all_saved, forget_work, lacking, like, put_back},
-    cli::{Continue, able_to_replace, settings_of},
+    carry::{all_saved, allowed_copies, forget_work, lacking, like, put_back},
+    cli::{Continue, able_to_replace, refresh_one, settings_of},
     config::Settings,
     find::find,
     placement::{
@@ -95,6 +95,14 @@ fn ask_for(settings: &Settings, work: &Work, record: &Record, now: u64) -> Resul
         work.name
     );
     Ok(())
+}
+
+/// What the user chose for the sign-ins of the old machine holds for the new one.
+fn take_choices(new: &mut Record, old: &Record) {
+    new.claude = old.claude;
+    new.ways.clone_from(&old.ways);
+    new.may_copy.extend(allowed_copies(old));
+    new.no_copy.extend(old.no_copy.iter().cloned());
 }
 
 /// The work of a machine does not move on, so that nobody needs the one after it.
@@ -405,6 +413,25 @@ impl Moving<'_, '_> {
         record::save_for(self.work, &record)
     }
 
+    /// The new machine was made while the old one was in use. Since then the user may have chosen other
+    /// sign-ins for that one or in the settings, or used another agent there.
+    async fn bring_up_to_date(
+        &self,
+        old: &Record,
+        provider: &Provider<'_>,
+        machine: &Machine,
+    ) -> Result<(), String> {
+        let own = &provider.info.provider_id;
+        if let Some(mut new) = record::load(own, machine) {
+            take_choices(&mut new, old);
+            record::save(provider, machine, &new)?;
+        }
+        let harnesses = old.harnesses.iter().map(String::as_str);
+        let refreshed = refresh_one(self.client, self.settings, provider, machine, harnesses);
+        Box::pin(refreshed).await;
+        Ok(())
+    }
+
     /// Put the work onto the new machine, which has the name of the old one from then on.
     async fn onto(
         &self,
@@ -425,9 +452,11 @@ impl Moving<'_, '_> {
             .await?
             .ok_or("saved work is in a store, and none is ready")?;
         let (_used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
+        self.bring_up_to_date(&record, provider, &machine).await?;
         let failed = put_back(&store, work, (provider, &machine), &work.name).await?;
         let in_use = record.moving.clone().unwrap_or_default();
         let mut new = record::load(own, &machine).unwrap_or_default();
+        take_choices(&mut new, &record);
         new.there = Some(machine.name.clone());
         new.called = Some(work.name.clone());
         if let Some(its) = &mut new.work {

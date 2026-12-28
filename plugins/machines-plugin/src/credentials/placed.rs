@@ -2,7 +2,7 @@
 //!
 //! What a machine does with one is not up to the service: Claude Code reads it from its settings,
 //! and Git and `gh` from files. So each kind that machines can get has a place here.
-use super::ledger::Entry;
+use super::ledger::{self, Entry};
 use crate::{
     choose::{LOOKS_AT_ONCE, One, at_once},
     claude::{self, SignIn},
@@ -229,6 +229,23 @@ pub async fn swap(
     }
     record::note_holds(provider, machine, fingerprints(&there))?;
     Ok(swapped)
+}
+
+/// Whether a machine has the sign-in of this computer itself, and not one that was made for machines.
+/// Earlier versions copied it without a note of that, or of anything that they sent.
+pub fn has_copy(record: &Record, slot: Slot) -> bool {
+    let Some(holds) = record.holds.get(slot.kind()) else {
+        return record.sent.is_some();
+    };
+    let Ok(made) = ledger::read() else {
+        return false;
+    };
+    let saved = slot.saved().ok().flatten();
+    let saved = saved.map(|saved| saved.fingerprint());
+    let is_made = |one: &String| {
+        saved.as_ref() == Some(one) || made.iter().any(|entry| entry.fingerprint == *one)
+    };
+    holds.iter().any(|one| !is_made(one))
 }
 
 /// Note that a machine is about to get these, before it does: what is under way may be interrupted.

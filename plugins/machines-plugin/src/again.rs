@@ -239,6 +239,7 @@ impl There<'_, '_> {
             && self.record.instructions.is_empty()
             && !self.record.plain
             && fresh.claude.is_none_or(|it| self.record.claude == Some(it))
+            && self.record.ways == fresh.sign_in.iter().cloned().collect()
             && self.record.layer.as_deref().unwrap_or_default().is_empty();
         if !is_alike {
             return Err("it was set up in another way".into());
