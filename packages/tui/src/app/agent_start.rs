@@ -303,13 +303,23 @@ impl BmuxApp {
     }
 
     /// Whether `command` has to be given again later, because messages are on their way that it must
-    /// not overtake. It then is back in the composer.
+    /// not overtake. It then is back in the composer, unless something else was written there: that
+    /// must not become a part of it.
     pub fn defers_command(&mut self, command: Option<&str>) -> bool {
         if !self.awaits_receipt() && !self.has_waiting_messages() {
             return false;
         }
-        if let Some(command) = command {
-            self.return_to_composer(command);
+        match command {
+            Some(command) if !self.composer().text().trim().is_empty() => {
+                let message = format!(
+                    "Something is still being sent. Give this again in a moment: {command}"
+                );
+                self.set_status(message.clone());
+                self.push_ephemeral_system_plain(message);
+                return true;
+            }
+            Some(command) => self.return_to_composer(command),
+            None => {}
         }
         self.set_status("Something is still being sent. Try again in a moment.".to_owned());
         true

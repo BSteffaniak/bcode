@@ -1570,6 +1570,27 @@ async fn a_message_on_its_way_still_holds_back_later_ones_after_a_visit_elsewher
 }
 
 #[tokio::test]
+async fn a_command_that_has_to_wait_does_not_swallow_what_was_typed_meanwhile() {
+    let mut model = own_agent(Some(SessionId::new()));
+    send(&mut model, "one");
+    send(&mut model, "/skill example now");
+    model
+        .update(RuntimeEvent::Terminal(Event::Paste("next".into())))
+        .unwrap();
+    carried_out(
+        &mut model,
+        "/skill example now",
+        crate::slash_commands::SlashCommandOutcome::InvokeSkill {
+            skill_id: bcode_skill_models::SkillId::new("example"),
+            arguments: "now".into(),
+        },
+    );
+    assert_eq!(model.chat.app.composer().text(), "next");
+    assert!(model.chat.app.status().contains("/skill example now"));
+    drop(model);
+}
+
+#[tokio::test]
 async fn the_draft_is_read_also_while_another_conversation_opens_that_then_fails() {
     let b = SessionId::new();
     let mut model = starting(None);
