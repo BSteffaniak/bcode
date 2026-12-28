@@ -1692,11 +1692,41 @@ impl Cli {
         self.await_mark(&format!("{name}.effect"));
     }
 
+    /// What the daemon noted about waits for usage limits: the stored waits, and its log.
+    fn limit_waits(&self) -> String {
+        let mut noted = String::new();
+        let mut directories = vec![self.root.path().to_path_buf()];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    directories.push(path);
+                } else if path
+                    .extension()
+                    .is_some_and(|kind| kind == "log" || kind == "json")
+                {
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    for line in text.lines().filter(|line| {
+                        line.contains("usage limit") || line.contains("\"continue_at_ms\"")
+                    }) {
+                        noted.push_str(line);
+                        noted.push('\n');
+                    }
+                }
+            }
+        }
+        noted
+    }
+
     fn await_mark(&self, name: &str) {
         // An agent that says nothing is asked after a minute, and has some time to answer.
         let deadline = Instant::now() + Duration::from_secs(150);
         while !self.native.join(name).exists() {
-            assert!(Instant::now() < deadline, "{name} never happened");
+            assert!(
+                Instant::now() < deadline,
+                "{name} never happened\n{}",
+                self.limit_waits()
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -2353,7 +2383,10 @@ fn a_text_to_go_on_with_replaces_the_queued_words_of_bcode() {
 fn a_limit_that_is_reached_again_before_a_queued_message_to_go_on_leaves_one_message() {
     let one_message = |refuses: bool| {
         let cli = Cli::registered("multi_turn");
-        let session = queued_go_on(&cli, "40", &["--text", "turn-3"]);
+        // Reached again after its reset, a limit is waited for much longer. The first one is far
+        // away, so that however long this takes, the second is reached before it.
+        let session = queued_go_on(&cli, "7200", &["--text", "turn-3"]);
+        std::fs::write(cli.native.join("usage-limit"), "20").unwrap();
         if refuses {
             std::fs::write(cli.native.join("asks-after-turn-2"), "").unwrap();
         }
