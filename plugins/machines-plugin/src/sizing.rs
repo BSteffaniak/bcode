@@ -833,11 +833,21 @@ impl Sizer<'_, '_> {
         let sizes = Sizes::of(self.settings, self.provider, machine, record);
         if !doing.is_reserved {
             let sizes = sizes.await?;
+            // It may have gone off after its agents were told, who still wait for a word.
+            let is_awaited = !doing.untold.is_empty();
             if !sizes.holds(doing) {
+                if is_awaited {
+                    self.turn(machine, |doing| doing.is_dearer(sizes.costs(&doing.to)))?;
+                    return Ok(None);
+                }
                 let why = self.asks_anew(machine, &sizes)?;
                 return Ok(Some(Stand::Done(Err(why))));
             }
             if let Err(error) = self.reserve(machine, doing, &sizes).await {
+                if is_awaited {
+                    self.turn(machine, |doing| doing.fails(error, None))?;
+                    return Ok(None);
+                }
                 let problem = format!("it keeps its size: {error}");
                 return self.gives_up(machine, &problem, false, now).map(Some);
             }
@@ -851,29 +861,27 @@ impl Sizer<'_, '_> {
             return Ok(Some(Stand::Waits));
         };
         let sizes = sizes.await?;
-        let (holds, new) = (sizes.holds(doing), sizes.costs(&doing.to));
-        let mut record = self.record(machine);
         // This computer may have been off since it was reserved.
-        let failed = if !holds {
-            Some((
-                "its price changed".to_owned(),
-                Some("That is another price."),
-            ))
-        } else if record.work.is_some() {
+        if !sizes.holds(doing) {
+            self.turn(machine, |doing| {
+                doing.note(&in_use, Vec::new());
+                doing.is_dearer(sizes.costs(&doing.to));
+            })?;
+            return Ok(None);
+        }
+        let mut record = self.record(machine);
+        let saved = if record.work.is_some() {
             // What cannot be saved stays on the disk all the same.
-            let saved = all_saved(self.provider, machine, &mut record).await;
-            let told = |error| (format!("its work could not be saved: {error}"), None);
-            saved.err().map(told)
+            all_saved(self.provider, machine, &mut record).await
         } else {
-            None
+            Ok(true)
         };
-        self.turn(machine, |doing| match failed {
-            None => doing.step = Step::Stops,
-            Some((why, asks)) => {
+        self.turn(machine, |doing| match saved {
+            Ok(_) => doing.step = Step::Stops,
+            Err(error) => {
                 // Its agents may know already, and have ended what they did.
                 doing.note(&in_use, Vec::new());
-                doing.costs = new;
-                doing.fails(why, asks.map(str::to_owned));
+                doing.fails(format!("its work could not be saved: {error}"), None);
             }
         })?;
         Ok(None)
@@ -1382,6 +1390,15 @@ impl Doing {
         self.step = Step::Tells;
     }
 
+    /// It costs something else than what was agreed to, which is asked again.
+    fn is_dearer(&mut self, costs: Costs) {
+        self.costs = costs;
+        self.fails(
+            "its price changed".to_owned(),
+            Some("That is another price than before.".to_owned()),
+        );
+    }
+
     /// Nothing is begun, and it is off until somebody starts it.
     fn waits_off(&mut self) {
         // Those that were told to end what they do wait for a word.
@@ -1416,7 +1433,7 @@ impl Doing {
 
     /// What ran for this agent, or for one that nobody knows.
     fn cut_off(&self, session: SessionId) -> String {
-        if !self.ended && !self.moves && self.cut.is_empty() {
+        if !self.ended && !self.moves {
             return "Programs that ran there run on.".to_owned();
         }
         let is_its = |runs: &&Runs| runs.session.is_none_or(|id| id == session);

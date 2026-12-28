@@ -395,7 +395,8 @@ async fn a_limit_of_the_user_holds_also_after_a_yes() {
     sized.is_short(NOBODY_IDLE).await;
     sized.works();
     assert!(sized.answers(true, NOW + LOOK).is_ok());
-    let limits = "[placement]\nlimits = [{ most = 0.4, unit = \"USD\", per = \"day\" }]\n";
+    // Its two hours may be on two days, and one of these has half of what they cost.
+    let limits = "[placement]\nlimits = [{ most = 0.25, unit = \"USD\", per = \"day\" }]\n";
     // As in the background. A person who types a command may pass a limit.
     crate::placement::going::MAY_PASS.set(Some(false));
     assert_eq!(sized.looks(limits, NOW + 2 * LOOK).await, Ok(vec![]));
@@ -508,6 +509,32 @@ async fn one_that_was_started_elsewhere_gets_the_size_that_was_kept() {
     sized.fakes.set("a", MachineState::Running);
     let changes = sized.looks("", NOW + 2 * HOUR).await.expect("looked");
     assert_eq!(changes, ["stop a", "start a as large"]);
+}
+
+#[tokio::test]
+async fn agents_hear_that_it_goes_on_as_before_also_after_it_was_off() {
+    let mut sized = Sized::new(0.3);
+    sized.is_short(NOBODY_IDLE).await;
+    sized.works();
+    assert!(sized.answers(true, NOW + LOOK).is_ok());
+    assert_eq!(sized.looks("", NOW + 2 * LOOK).await, Ok(vec![]));
+    assert!(sized.sent().contains("end your turn"));
+    // It went off before its time was over, and the size is dearer when it runs again.
+    sized.fakes.set("a", MachineState::Stopped);
+    assert_eq!(sized.looks("", NOW + 3 * LOOK).await, Ok(vec![]));
+    assert_eq!(Sized::start().commitment.hour, Some(0.1));
+    sized.large_costs(Some(0.4));
+    sized.fakes.set("a", MachineState::Running);
+    assert_eq!(sized.looks("", NOW + 4 * LOOK).await, Ok(vec![]));
+    let sent = sized.sent();
+    assert!(sent.contains("its price changed"), "{sent}");
+    assert!(
+        sent.ends_with("Go on with what you were doing.\n"),
+        "{sent}"
+    );
+    is_as_before(&sized, "its price changed");
+    let asked = record().sizing.asks.expect("asked").text;
+    assert!(asked.contains("0.40 USD"), "{asked}");
 }
 
 #[tokio::test]
