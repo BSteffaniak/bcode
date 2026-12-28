@@ -586,7 +586,7 @@ async fn one_that_a_command_sets_up_now_is_not_asked() {
     start.machine = Some("new".to_owned());
     start.state = State::Made;
     let ((), held) = Starts::here()
-        .reserve(|_| ((), Some(start)))
+        .reserve(0, |_| ((), Some(start)))
         .expect("reserved");
     let fleet = Fleet::new(["new", "web"]);
     fleet.agents("web", &[finished("Tabs")]);
