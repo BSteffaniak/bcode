@@ -56,6 +56,18 @@ description  = "Codespaces that are made at most once"
 interface_id = "machine-attempts/v1"
 name         = "Codespaces Attempts"
 
+[[services]]
+class        = "service"
+description  = "Which Codespaces secrets a new codespace gets"
+interface_id = "machine-notices/v1"
+name         = "Codespaces Notices"
+
+[[services]]
+class        = "service"
+description  = "Whether looking at a codespace may cost something"
+interface_id = "machine-looks/v1"
+name         = "Codespaces Looks"
+
 [concurrency]
 max  = 8
 type = "limited"

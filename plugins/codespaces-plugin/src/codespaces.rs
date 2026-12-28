@@ -1,15 +1,19 @@
 //! The codespaces that this plugin made, and what can be done with them.
 use crate::{
-    account::Settings,
-    gh::{Failure, Gh, LIMIT, MISSING, NOT_FOUND, NOT_PAID, NOT_SIGNED_IN, UNSUPPORTED, parsed},
-    place::Place,
+    account::{Settings, Use},
+    gh::{
+        Failure, Gh, LIMIT, MISSING, NOT_FOUND, NOT_PAID, NOT_SIGNED_IN, UNSUPPORTED, parsed, run,
+    },
+    place::{BLANK, Place},
 };
 use bcode_machine_models::{
     KeptMachine, Machine, MachineCommand, MachineCreateRequest, MachineProviderInfo, MachineState,
 };
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::{
+    fs::File,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -19,6 +23,8 @@ use std::{
 const IDLE: (u64, u64) = (5, 240);
 /// The longest time that a new machine can be given, in seconds.
 pub const LONGEST: u64 = IDLE.1 * 60;
+/// Minutes after its start at which GitHub stops every codespace, however much it is used.
+pub const MOST_ON: u64 = 12 * 60;
 /// How long GitHub may take to begin a codespace.
 const CREATING: Duration = Duration::from_mins(2);
 /// How many characters GitHub allows for a name.
@@ -33,6 +39,8 @@ const LOG: &str = "/workspaces/.codespaces/.persistedshare/creation.log";
 /// The codespaces of the account that `gh` is signed in to.
 pub struct Codespaces {
     pub gh: Gh,
+    /// OpenSSH, which `gh` connects to the machines.
+    pub ssh: PathBuf,
     /// Has the key that opens the machines, and what GitHub told last.
     pub home: PathBuf,
     pub settings: Box<dyn Fn() -> Result<Settings, Failure> + Send + Sync>,
@@ -49,6 +57,7 @@ impl Default for Codespaces {
             gh: Gh {
                 program: "gh".into(),
             },
+            ssh: "ssh".into(),
             home: data.join("codespaces-machines"),
             settings: Box::new(Settings::load),
         }
@@ -56,7 +65,7 @@ impl Default for Codespaces {
 }
 
 /// What a codespace can run on.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Kind {
     pub name: String,
     pub cpus: u32,
@@ -64,13 +73,13 @@ pub struct Kind {
     pub storage_in_bytes: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Owner {
     pub login: String,
 }
 
 /// A codespace as GitHub tells it.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Codespace {
     pub name: String,
     #[serde(default)]
@@ -84,6 +93,11 @@ pub struct Codespace {
     idle_timeout_minutes: Option<u64>,
     #[serde(default)]
     retention_expires_at: Option<String>,
+    #[serde(default)]
+    retention_period_minutes: Option<u64>,
+    /// When it was started last, as GitHub describes this.
+    #[serde(default)]
+    last_used_at: Option<String>,
     #[serde(default)]
     last_known_stop_notice: Option<String>,
 }
@@ -152,6 +166,10 @@ pub fn cores_of(size: &str) -> Option<u32> {
     size.strip_suffix("-core")?.parse().ok()
 }
 
+fn time(text: &str) -> Option<DateTime<Utc>> {
+    Some(DateTime::parse_from_rfc3339(text).ok()?.to_utc())
+}
+
 /// Minutes in words, such as `90 minutes` or `2 hours`.
 fn long(minutes: u64) -> String {
     match minutes {
@@ -177,10 +195,28 @@ impl Codespace {
 
     /// Whether its time is counted.
     pub fn is_active(&self) -> bool {
-        !matches!(
-            &*self.state,
-            "Shutdown" | "Archived" | "Deleted" | "Failed" | "Moved"
-        )
+        let state = self.machine().state;
+        !matches!(state, MachineState::Stopped | MachineState::Failed)
+    }
+
+    /// Minutes that it may stay on at most from now, whoever uses it.
+    pub fn most_minutes(&self, now: DateTime<Utc>) -> u64 {
+        let started = self.last_used_at.as_deref().and_then(time);
+        // While it starts, that is still the time before. One that runs for longer than it can was
+        // not started then either.
+        let started = started.filter(|_| self.state == "Available");
+        let on = started.and_then(|started| u64::try_from((now - started).num_minutes()).ok());
+        let on = on.filter(|on| *on < MOST_ON);
+        MOST_ON - on.unwrap_or(0)
+    }
+
+    /// Until when it takes storage at most, where that is known.
+    pub fn kept_until(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        if !self.is_active() {
+            return self.retention_expires_at.as_deref().and_then(time);
+        }
+        let minutes = self.most_minutes(now) + self.retention_period_minutes?;
+        now.checked_add_signed(chrono::Duration::minutes(minutes.try_into().ok()?))
     }
 
     pub fn cores(&self) -> Option<u32> {
@@ -201,10 +237,11 @@ impl Codespace {
                     long(self.idle_minutes())
                 )),
             ),
-            "Shutdown" | "Archived" => {
+            "Shutdown" | "Archived" | "Deleted" | "Moved" => {
                 let notice = self.last_known_stop_notice.as_deref();
                 let notice = notice.and_then(|notice| notice.lines().next());
-                (MachineState::Stopped, notice.map(str::to_owned))
+                let moved = (self.state == "Moved").then_some("GitHub says that it was moved");
+                (MachineState::Stopped, notice.or(moved).map(str::to_owned))
             }
             "ShuttingDown" => (MachineState::Stopping, None),
             "Failed" => (
@@ -236,6 +273,13 @@ impl Codespace {
 pub struct Start {
     path: String,
     body: serde_json::Value,
+    /// Held until GitHub has answered. See [`Codespaces::alone`].
+    _alone: Option<File>,
+}
+
+/// A word in the command that OpenSSH gives to a shell. It replaces what follows a `%` itself.
+fn in_command(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''").replace('%', "%%"))
 }
 
 /// An identifier becomes part of a path and of arguments.
@@ -340,7 +384,12 @@ impl Codespaces {
             devcontainer,
             payer,
         } = (self.place(request.project.as_deref(), request.origin.as_deref())).await?;
-        self.is_own_cost(payer.as_deref()).await?;
+        match payer.as_deref() {
+            // The template is nobody's, so it is the account itself.
+            None if repository == BLANK => {}
+            None => self.payer_unknown()?,
+            payer => self.is_own_cost(payer).await?,
+        }
         let kinds = self.kinds(&repository).await?;
         let kind = request.size.as_deref().map_or_else(
             || kinds.first(),
@@ -363,10 +412,11 @@ impl Codespaces {
                 ),
             )
         })?;
-        let all = self.all().await?;
-        self.pays(kind.cpus, minutes, None, &all).await?;
         // Before there is something that costs money and cannot be reached.
         self.key().await?;
+        let alone = self.alone().await?;
+        let all = self.all().await?;
+        self.pays(kind.cpus, Use::Create, None, &all).await?;
         let mut body = serde_json::json!({
             "display_name": title,
             "machine": kind.name,
@@ -381,6 +431,7 @@ impl Codespaces {
         Ok(Start {
             path: format!("repos/{repository}/codespaces"),
             body,
+            _alone: alone,
         })
     }
 
@@ -395,6 +446,26 @@ impl Codespaces {
         self.begin(&start, CREATING).await
     }
 
+    /// Wait until no other process on this computer checks what is left and then uses it, and keep
+    /// them out while the file is open. Two could count on the same hours otherwise.
+    async fn alone(&self) -> Result<Option<File>, Failure> {
+        if (self.settings)()?.allow_paid {
+            return Ok(None);
+        }
+        let home = self.home.clone();
+        let lock = move || {
+            bcode_confined_fs::create_private_dir_all(&home)?;
+            let file = File::create(home.join("lock"))?;
+            file.lock()?;
+            Ok(file)
+        };
+        let locked = tokio::task::spawn_blocking(lock).await;
+        let locked = locked.map_err(std::io::Error::other).flatten();
+        let failed =
+            |error: std::io::Error| Failure::failed(format!("{}: {error}", self.home.display()));
+        locked.map(Some).map_err(failed)
+    }
+
     async fn turn(&self, id: &str, how: &str) -> Result<Machine, Failure> {
         let path = format!("user/codespaces/{id}/{how}");
         let turned = self.gh.call("POST", &path, None, CREATING).await?;
@@ -403,6 +474,7 @@ impl Codespaces {
 
     /// The time without use after which it stops stays as it was when it was made.
     pub async fn start(&self, id: &str) -> Result<Machine, Failure> {
+        let _alone = self.alone().await?;
         let all = self.all().await?;
         let one = found(&all, id)?;
         let machine = one.machine();
@@ -412,8 +484,7 @@ impl Codespaces {
         ) {
             return Ok(machine);
         }
-        let cores = one.cores().unwrap_or(32);
-        self.pays_if_own(cores, one, &all).await?;
+        self.pays_if_own(one, Use::Start, &all).await?;
         self.turn(id, "start").await
     }
 
@@ -429,15 +500,29 @@ impl Codespaces {
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), Failure> {
-        let gone = |result: Result<(), Failure>| match result {
-            Err(failure) if failure.code == NOT_FOUND => Ok(()),
-            result => result,
+        // What cannot be an identifier is none of GitHub's.
+        let Ok(id) = checked_id(id) else {
+            return Ok(());
         };
-        if let Err(failure) = self.find(id).await {
-            return gone(Err(failure));
-        }
         let path = format!("user/codespaces/{id}");
-        gone(self.gh.call("DELETE", &path, None, LIMIT).await.map(drop))
+        let deleted = match self.gh.get::<Codespace>(&path).await {
+            Ok(one) if one.state == "Deleted" => Ok(()),
+            Ok(one) if !one.is_machine() => {
+                return Err(Failure::failed(
+                    "it is still there, but its name at GitHub no longer has Bcode's mark, so Bcode \
+                     leaves it alone; delete it at https://github.com/codespaces",
+                ));
+            }
+            Ok(_) => self.gh.call("DELETE", &path, None, LIMIT).await.map(drop),
+            Err(failure) => Err(failure),
+        };
+        match deleted {
+            Err(failure) if failure.code != NOT_FOUND => Err(failure),
+            _ => {
+                let _ = std::fs::remove_file(self.home.join("users").join(id));
+                Ok(())
+            }
+        }
     }
 
     pub async fn rename(&self, id: &str, name: &str) -> Result<Machine, Failure> {
@@ -456,17 +541,59 @@ impl Codespaces {
     /// somebody else pays for was allowed when it was made.
     async fn pays_if_own(
         &self,
-        cores: u32,
         one: &Codespace,
+        how: Use,
         all: &[Codespace],
     ) -> Result<(), Failure> {
+        let payer = one.billable_owner.as_ref().map(|owner| &*owner.login);
+        let Some(payer) = payer else {
+            return self.payer_unknown();
+        };
         if let Ok(account) = self.account().await
             && !account.pays(one)
         {
-            let payer = one.billable_owner.as_ref().map(|owner| &*owner.login);
-            return self.is_own_cost(payer).await;
+            return self.is_own_cost(Some(payer)).await;
         }
-        self.pays(cores, one.idle_minutes(), Some(one), all).await
+        // One that does not tell counts as the largest there is.
+        self.pays(one.cores().unwrap_or(32), how, Some(one), all)
+            .await
+    }
+
+    /// Whether a machine that runs may be used, which can keep it on.
+    async fn may_use(&self, one: &Codespace, all: &[Codespace]) -> Result<(), Failure> {
+        self.pays_if_own(one, Use::Reach, all).await
+    }
+
+    /// Why a machine is not looked at while nobody asks for it: each connection keeps it on.
+    pub async fn left_alone(&self, id: &str) -> Result<Option<String>, Failure> {
+        let all = self.all().await?;
+        let one = found(&all, id)?;
+        Ok(self.may_use(one, &all).await.err().map(|why| why.message))
+    }
+
+    /// The name of the user that commands run as there, which only `gh` finds out. It stays the
+    /// same, so it is asked for once.
+    async fn user_on(&self, id: &str) -> Result<String, Failure> {
+        let file = self.home.join("users").join(id);
+        let is_name = |name: &str| {
+            !name.is_empty()
+                && !name.starts_with('-')
+                && (name.bytes()).all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        };
+        if let Ok(name) = std::fs::read_to_string(&file)
+            && is_name(&name)
+        {
+            return Ok(name);
+        }
+        let args = ["codespace", "ssh", "--codespace", id, "--config"];
+        let config = self.gh.run(&args, None, CREATING).await?;
+        let mut lines = config.lines();
+        let name = lines.find_map(|line| line.trim().strip_prefix("User "));
+        let name = name.map(str::trim).filter(|name| is_name(name));
+        let name = name.ok_or_else(Failure::unexpected)?;
+        // Without it, it is only asked for again.
+        crate::account::remember(&file, name.as_bytes());
+        Ok(name.to_owned())
     }
 
     /// How to run commands there. `gh` turns on a codespace that is off, so that is refused here.
@@ -479,36 +606,48 @@ impl Codespaces {
             ));
         }
         // Each use keeps it on for its whole time again.
-        let pays = self.pays_if_own(one.cores().unwrap_or(32), one, &all).await;
-        match pays {
+        match self.may_use(one, &all).await {
             // What it does there is not cut off because GitHub cannot be asked now.
             Err(failure) if failure.code == NOT_PAID => return Err(failure),
             _ => {}
         }
         let key = self.key().await?.display().to_string();
+        let to = format!("{}@codespace", self.user_on(id).await?);
         let terminal = if terminal { "-t" } else { "-T" };
-        // `gh` tells the codespace of this key's public half. The user's settings are for others.
+        // `gh` tells the codespace of this key's public half, and is only the connection: it would
+        // end with 1 whatever a command ended with. What `gh codespace ssh --config` writes for
+        // OpenSSH is the same. The connection itself tells that it is the right machine.
+        let connection = format!(
+            "ProxyCommand={} codespace ssh --codespace {id} --stdio -- -i {}",
+            in_command(&self.gh.program.display().to_string()),
+            in_command(&key)
+        );
+        // OpenSSH replaces what follows a `%` in this one too, but not where `-i` looks for it.
+        let key = key.replace('\\', r"\\").replace('"', "\\\"");
+        let key = format!("IdentityFile=\"{}\"", key.replace('%', "%%"));
+        // The user's settings are for others.
         let args = [
-            &["codespace", "ssh", "--codespace", id, "--"][..],
-            &["-F", "none", "-i", &key],
+            &["-F", "none", "-o", &key, "-o", &connection][..],
             &["-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none"],
             &["-o", "BatchMode=yes", "-o", "LogLevel=ERROR"],
-            &["-o", "ServerAliveInterval=15", terminal],
+            &["-o", "StrictHostKeyChecking=no"],
+            &["-o", "UserKnownHostsFile=/dev/null"],
+            &["-o", "ServerAliveInterval=15", terminal, &to],
         ];
         Ok(MachineCommand {
-            program: self.gh.program.display().to_string(),
+            program: self.ssh.display().to_string(),
             args: args.concat().into_iter().map(str::to_owned).collect(),
         })
     }
 
     /// What happened as it was made: the last so many lines.
     pub async fn logs(&self, id: &str, lines: u32) -> Result<Vec<String>, Failure> {
-        let MachineCommand { args, .. } = self.reach(id, false).await?;
+        let MachineCommand { program, args } = self.reach(id, false).await?;
         let command = format!("tail -n {lines} {LOG}");
         let args: Vec<_> = (args.iter().map(String::as_str))
             .chain([&*command])
             .collect();
-        let log = self.gh.run(&args, None, LIMIT).await?;
+        let log = run(Path::new(&program), &args, None, LIMIT).await?;
         let log: Vec<_> = log.lines().map(str::to_owned).collect();
         let most = usize::try_from(lines).unwrap_or(usize::MAX);
         Ok(log[log.len().saturating_sub(most)..].to_vec())
@@ -521,8 +660,7 @@ impl Codespaces {
             .iter()
             .filter(|one| one.is_machine() && one.machine().state == MachineState::Stopped);
         let kept = off.filter_map(|one| {
-            let until = one.retention_expires_at.as_deref()?;
-            let until = chrono::DateTime::parse_from_rfc3339(until).ok()?;
+            let until = one.retention_expires_at.as_deref().and_then(time)?;
             Some(KeptMachine {
                 id: one.name.clone(),
                 until: u64::try_from(until.timestamp()).ok()?,

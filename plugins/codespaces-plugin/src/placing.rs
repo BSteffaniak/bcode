@@ -4,7 +4,7 @@ use crate::{
     codespaces::{Codespace, Codespaces, cores_of, mark, shortened, size_of},
     gh::{Failure, MISSING, NOT_PAID, NOT_SIGNED_IN, UNSUPPORTED},
     offers::CORES,
-    place::Place,
+    place::{BLANK, Place},
 };
 use bcode_machine_models::{
     AttemptName, AttemptRequest, AttemptResult, MachineCreateRequest, OtherUse, Pool, Price, Rate,
@@ -50,7 +50,7 @@ impl Codespaces {
         let kinds = self.kinds(&repository).await?;
         // The free amount is only for what the user's own account pays.
         let is_free = match payer {
-            None => true,
+            None => repository == BLANK,
             Some(payer) => (self.account().await)
                 .is_ok_and(|account| account.login.eq_ignore_ascii_case(&payer)),
         };
@@ -101,22 +101,28 @@ impl Codespaces {
         };
         let mut pools = vec![machines];
         if !(self.settings)()?.allow_paid {
-            let mut cores = request.size.as_deref().and_then(cores_of);
-            if cores.is_none() {
+            let cores = if let Some(size) = request.size.as_deref() {
+                cores_of(size)
+            } else {
                 let origin = request.origin.as_deref();
                 let place = self.place(request.project.as_deref(), origin).await?;
                 let kinds = self.kinds(&place.repository).await?;
-                cores = kinds.first().map(|kind| kind.cpus);
-            }
+                kinds.first().map(|kind| kind.cpus)
+            };
+            let cores = cores.ok_or_else(|| {
+                Failure::new(UNSUPPORTED, "GitHub offers no codespace of that size there")
+            })?;
             // Without an answer, nothing of it is known.
             let account = self.account().await.ok();
+            let now = chrono::Utc::now();
+            let promised = |account: &Account| account.used.0 + account.promised(all.iter(), now);
             pools.push(Pool {
                 id: "core-hours".to_owned(),
-                title: "free this month, for an hour of this size".to_owned(),
+                title: "free this month, until those that run are 12 hours old".to_owned(),
                 unit: "core-hours".to_owned(),
-                takes: f64::from(cores.unwrap_or(2)),
+                takes: f64::from(cores) * 12.0,
                 most: account.as_ref().map(Account::core_hours),
-                used: account.as_ref().map(|account| account.used.0),
+                used: account.as_ref().map(promised),
                 // GitHub counts them an hour late.
                 complete: false,
                 free: None,

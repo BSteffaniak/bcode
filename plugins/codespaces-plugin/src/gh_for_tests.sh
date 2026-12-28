@@ -1,6 +1,6 @@
 #!/bin/sh
 # A `gh` for tests. Each codespace is a file beside it, in `spaces`: display name, state, cores, minutes
-# without use, who pays. What a test wants to go wrong is a file too.
+# without use, who pays, when it was started. What a test wants to go wrong is a file too.
 input=$(cat)
 here=$(dirname "$0")
 echo "$* $input" >>"$here/log"
@@ -8,15 +8,16 @@ fail() { echo "gh: $1" >&2; exit 1; }
 missing() { fail "Not Found (HTTP 404)"; }
 one() {
     [ -e "$here/spaces/$1" ] || missing
-    IFS='|' read -r title state cores idle payer <"$here/spaces/$1"
+    IFS='|' read -r title state cores idle payer started <"$here/spaces/$1"
     printf '{"name":"%s","display_name":"%s","state":"%s","idle_timeout_minutes":%s,"billable_owner":{"login":"%s"},' \
         "$1" "$title" "$state" "$idle" "$payer"
+    printf '"last_used_at":"%s",' "${started:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
     [ "$state" != Shutdown ] || printf '"retention_expires_at":"2027-01-20T00:00:00Z","last_known_stop_notice":null,'
     printf '"machine":{"name":"kind%s","cpus":%s,"memory_in_bytes":8589934592,"storage_in_bytes":34359738368}}\n' "$cores" "$cores"
     # What begins is done when it is asked for again.
     case "$state" in
-    Starting | Provisioning) echo "$title|Available|$cores|$idle|$payer" >"$here/spaces/$1" ;;
-    ShuttingDown) echo "$title|Shutdown|$cores|$idle|$payer" >"$here/spaces/$1" ;;
+    Starting | Provisioning) echo "$title|Available|$cores|$idle|$payer|$started" >"$here/spaces/$1" ;;
+    ShuttingDown) echo "$title|Shutdown|$cores|$idle|$payer|$started" >"$here/spaces/$1" ;;
     esac
 }
 set_state() {
@@ -31,20 +32,11 @@ case "$1 $2" in
 "auth token") echo "gho_secret"; exit ;;
 "codespace ssh")
     one "$4" >/dev/null
-    shift 5
-    while [ $# -gt 0 ]; do
-        case $1 in
-        -F | -o) shift 2 ;;
-        -i) [ -s "$2" ] && [ -s "$2.pub" ] || fail "no key"; shift 2 ;;
-        -t | -T) shift ;;
-        *) break ;;
-        esac
-    done
-    case "$1" in
-    "tail -n "*) seq 1 "$(echo "$1" | cut -d ' ' -f 3)"; exit ;;
+    case "$5" in
+    --config) printf 'Host cs.%s.main\n\tUser vscode\n\tLogLevel quiet\n' "$4" ;;
+    --stdio) [ "$6 $7" = "-- -i" ] && [ -s "$8" ] && [ -s "$8.pub" ] || fail "no key"; echo connected ;;
+    *) missing ;;
     esac
-    # `gh` tells the exit status in words and ends with 1.
-    sh -c "$1" || fail "shell closed: exit status $?"
     exit ;;
 "api --hostname") ;;
 *) missing ;;
@@ -63,6 +55,9 @@ done
 case "$method $path" in
 "GET user")
     printf 'HTTP/2.0 200 OK\r\nX-Oauth-Scopes: %s\r\n\r\n{"login":"me"%s}' "$(cat "$here/scopes")" "$(cat "$here/plan")" ;;
+"GET users/me/settings/billing/usage?"*"&day="*)
+    [ ! -e "$here/usage-day" ] || { cat "$here/usage-day"; exit; }
+    echo '{"usageItems":[]}' ;;
 "GET users/me/settings/billing/usage?"*) [ ! -e "$here/no-usage" ] || missing; cat "$here/usage" ;;
 "GET user/codespaces?per_page=100&page=1")
     printf '{"codespaces":['
@@ -74,6 +69,13 @@ case "$method $path" in
         comma=,
     done
     printf ']}' ;;
+"GET user/codespaces/secrets?"*)
+    [ ! -e "$here/no-secrets" ] || fail "Forbidden (HTTP 403)"
+    if [ -e "$here/secrets" ]; then cat "$here/secrets"; else echo '{"total_count":0,"secrets":[]}'; fi ;;
+"GET user/codespaces/secrets/OURS/repositories?"*) echo '{"total_count":1,"repositories":[{"full_name":"Me/Ready"}]}' ;;
+"GET user/codespaces/secrets/"*) echo '{"total_count":1,"repositories":[{"full_name":"me/other"}]}' ;;
+"GET repos/me/ready") echo '{"private":true}' ;;
+"GET repos/me/plain") echo '{"private":false}' ;;
 "GET user/codespaces/"*) one "${path##*/}" ;;
 "PATCH user/codespaces/"*)
     name=${path##*/}
@@ -93,6 +95,7 @@ case "$method $path" in
 "GET repos/me/plain/codespaces/new") echo '{"billable_owner":{"login":"me"},"defaults":{"location":"EastUs","devcontainer_path":null}}' ;;
 "GET repos/me/ready/codespaces/new" | "GET repos/me/bare/codespaces/new")
     echo '{"billable_owner":{"login":"me"},"defaults":{"location":"EastUs","devcontainer_path":".devcontainer/devcontainer.json"}}' ;;
+"GET repos/me/unpaid/codespaces/new") echo '{"billable_owner":null,"defaults":{"location":"EastUs"}}' ;;
 "GET repos/org/app/codespaces/new") echo '{"billable_owner":{"login":"org"},"defaults":{"location":"EastUs","devcontainer_path":null}}' ;;
 "GET repos/me/ready/contents/.devcontainer/devcontainer.json")
     echo '{"image":"debian", // any
@@ -103,6 +106,7 @@ case "$method $path" in
         mkdir -p "$here/spaces"
         echo "$(field display_name)|Provisioning|$(field machine | tr -dc 0-9)|$(field idle_timeout_minutes)|me" >"$here/spaces/new-$$"
     }
+    [ ! -e "$here/slow" ] || sleep 0.3
     case "$(cat "$here/fails" 2>/dev/null)" in
     "") new; one "new-$$" ;;
     answer) new; fail "Server Error (HTTP 502)" ;;

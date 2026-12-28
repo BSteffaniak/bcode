@@ -15,6 +15,7 @@ use std::{
 };
 
 const GH: &str = include_str!("gh_for_tests.sh");
+const SSH: &str = include_str!("ssh_for_tests.sh");
 const GIVEN: Given<'_> = Given {
     running: "runs-1",
     stopped: Some("off-1"),
@@ -30,19 +31,23 @@ struct Fake {
 impl Fake {
     /// Two machines and a codespace that the user made. Little of the free amount is used.
     fn new() -> Self {
-        let directory = tempfile::tempdir().expect("directory");
-        // Another process writes it. A program this one is still writing cannot run, and programs
-        // started by other tests meanwhile would keep it open.
-        let mut writer = Command::new("sh")
-            .args(["-c", r#"cat >"$0" && chmod 755 "$0""#])
-            .arg(directory.path().join("gh"))
-            .stdin(Stdio::piped())
-            .spawn()
-            .expect("shell");
-        let mut input = writer.stdin.take().expect("input");
-        input.write_all(GH.as_bytes()).expect("script");
-        drop(input);
-        assert!(writer.wait().expect("shell").success());
+        // As a home directory can be called.
+        let directory = tempfile::Builder::new().prefix("it's 100%d ").tempdir();
+        let directory = directory.expect("directory");
+        for (name, text) in [("gh", GH), ("ssh", SSH)] {
+            // Another process writes it. A program this one is still writing cannot run, and
+            // programs started by other tests meanwhile would keep it open.
+            let mut writer = Command::new("sh")
+                .args(["-c", r#"cat >"$0" && chmod 755 "$0""#])
+                .arg(directory.path().join(name))
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("shell");
+            let mut input = writer.stdin.take().expect("input");
+            input.write_all(text.as_bytes()).expect("script");
+            drop(input);
+            assert!(writer.wait().expect("shell").success());
+        }
         std::fs::create_dir(directory.path().join("spaces")).expect("spaces");
         let fake = Self { directory };
         fake.put("scopes", "codespace, gist, repo, user");
@@ -80,6 +85,7 @@ impl Fake {
             gh: Gh {
                 program: self.at("gh"),
             },
+            ssh: self.at("ssh"),
             home: self.at("home"),
             settings: Box::new(move || Ok(settings)),
         }
@@ -123,6 +129,8 @@ fn provider(plugin: &Arc<CodespacesPlugin>) -> Provider {
         .with_sizes(plugin)
         .with_room(plugin)
         .with_attempts(plugin)
+        .with_notices(plugin)
+        .with_looks(plugin)
 }
 
 fn wanted() -> MachineCreateRequest {
@@ -157,6 +165,8 @@ fn attempt(name: &str) -> AttemptRequest {
 #[tokio::test(flavor = "multi_thread")]
 async fn it_does_what_it_declares() {
     let fake = Fake::new();
+    // Several machines may run there at once.
+    fake.put("plan", r#","plan":{"name":"pro"}"#);
     let plugin = fake.plugin();
     check(&provider(&plugin), GIVEN).await;
 }
@@ -197,7 +207,13 @@ async fn codespaces_that_others_made_are_neither_shown_nor_changed() {
     ] {
         assert_eq!(refused.expect("refused").code, NOT_FOUND);
     }
-    codespaces.delete(id).await.expect("nothing to delete");
+    // It is still there, so it is not said to be deleted.
+    let kept = codespaces.delete(id).await.expect_err("not Bcode's");
+    assert!(kept.message.contains("still there"), "{}", kept.message);
+    codespaces
+        .delete("gone-1")
+        .await
+        .expect("nothing to delete");
     let mine = std::fs::read_to_string(fake.at("spaces/mine-1")).expect("still there");
     assert_eq!(mine, "my own|Available|2|30|me\n");
 }
@@ -220,7 +236,7 @@ async fn a_new_machine_lasts_as_asked_and_loses_nothing_when_it_stops() {
             "display_name": "work [bcode]",
             "machine": "kind2",
             "idle_timeout_minutes": 120,
-            "retention_period_minutes": 43200,
+            "retention_period_minutes": 7 * 24 * 60,
             "multi_repo_permissions_opt_out": true,
         })
     );
@@ -293,8 +309,8 @@ async fn a_machine_is_of_the_repository_that_is_worked_on_when_it_can_be_reached
 #[tokio::test]
 async fn nothing_goes_beyond_the_free_amount_unless_the_user_allows_it() {
     let fake = Fake::new();
-    // The two that run may use 2 x 3 and 2 x 1.5 more, and the new one 2 x 3.
-    fake.uses(120.0 - 15.1);
+    // Somebody may stay connected to each of the three, until GitHub stops them after 12 hours.
+    fake.uses(120.0 - 72.1);
     let made = fake.codespaces().create(&wanted()).await.expect("enough");
     // What could be made can be used, with nothing counted yet.
     fake.codespaces().get(&made.id).await.expect("made");
@@ -302,7 +318,7 @@ async fn nothing_goes_beyond_the_free_amount_unless_the_user_allows_it() {
     used.expect("still enough");
     fake.codespaces().delete(&made.id).await.expect("deleted");
     let made = fake.asked().len();
-    fake.uses(120.0 - 14.9);
+    fake.uses(120.0 - 71.9);
     let codespaces = fake.codespaces();
     let refused = codespaces.create(&wanted()).await.expect_err("too little");
     assert_eq!(refused.code, NOT_PAID);
@@ -314,6 +330,17 @@ async fn nothing_goes_beyond_the_free_amount_unless_the_user_allows_it() {
     let refused = codespaces.create_once(&attempt("work")).await;
     let refused = refused.expect("certain").refused.expect("refused");
     assert_eq!(refused.reason, "limit");
+    // The room says the same.
+    let nothing = RoomRequest {
+        size: None,
+        project: None,
+        origin: None,
+    };
+    let room = codespaces.room(&nothing).await.expect("told");
+    let pool = room.pools.iter().find(|pool| pool.id == "core-hours");
+    let pool = pool.expect("core-hours");
+    let left = pool.most.expect("known") - pool.used.expect("known");
+    assert!(left < pool.takes && left + 0.2 > pool.takes, "{left}");
 
     // Nor is one started or used, which would keep it on.
     fake.uses(118.0);
@@ -337,6 +364,58 @@ async fn nothing_goes_beyond_the_free_amount_unless_the_user_allows_it() {
 }
 
 #[tokio::test]
+async fn a_machine_that_ran_for_long_takes_less_of_what_is_left() {
+    let fake = Fake::new();
+    let started = |hours: u64| {
+        let at = chrono::DateTime::from_timestamp((now() - hours * 3600).cast_signed(), 0);
+        let at = at.expect("time").to_rfc3339();
+        fake.put("spaces/mine-1", &format!("my own|Available|2|30|me|{at}\n"));
+    };
+    std::fs::remove_file(fake.at("spaces/runs-1")).expect("removed");
+    // The new one takes 24. The other has 2 of its 12 hours left, and 70 minutes may be uncounted.
+    fake.uses(120.0 - 30.5);
+    let codespaces = fake.codespaces();
+    started(1);
+    codespaces.create(&wanted()).await.expect_err("too little");
+    started(10);
+    codespaces.create(&wanted()).await.expect("enough");
+    // GitHub stops all of them after 12 hours, so this was not its start.
+    std::fs::remove_dir_all(fake.at("spaces")).expect("removed");
+    std::fs::create_dir(fake.at("spaces")).expect("made");
+    fake.put(
+        "spaces/mine-1",
+        "my own|Available|2|30|me|2020-01-01T00:00:00Z\n",
+    );
+    let refused = codespaces.create(&wanted()).await;
+    assert_eq!(refused.expect_err("too little").code, NOT_PAID);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_at_once_do_not_count_on_the_same_hours() {
+    let fake = Fake::new();
+    fake.put("slow", "");
+    fake.put("spaces/off-1", "old [bcode]|Shutdown|2|60|me\n");
+    // Enough for the two that run and for one more.
+    fake.uses(120.0 - 80.0);
+    let (one, other) = (fake.codespaces(), fake.codespaces());
+    let new = wanted();
+    let (one, other) = tokio::join!(one.create(&new), other.create(&new));
+    assert_ne!(one.is_ok(), other.is_ok());
+    assert_eq!(fake.asked().len(), 1);
+    let refused = one.err().or_else(|| other.err()).expect("refused");
+    assert_eq!(refused.code, NOT_PAID);
+
+    // Starting one is the same.
+    let fake = Fake::new();
+    fake.put("slow", "");
+    fake.put("spaces/off-1", "old [bcode]|Shutdown|2|60|me\n");
+    fake.uses(120.0 - 80.0);
+    let (one, other) = (fake.codespaces(), fake.codespaces());
+    let (made, started) = tokio::join!(one.create(&new), other.start("off-1"));
+    assert_ne!(made.is_ok(), started.is_ok());
+}
+
+#[tokio::test]
 async fn used_up_storage_and_what_others_pay_are_refused() {
     let fake = Fake::new();
     fake.put(
@@ -345,6 +424,21 @@ async fn used_up_storage_and_what_others_pay_are_refused() {
     );
     let refused = fake.codespaces().create(&wanted()).await;
     assert!(refused.expect_err("full").message.contains("storage"));
+
+    // What is kept goes on taking as much as yesterday.
+    let fake = Fake::new();
+    fake.put(
+        "usage-day",
+        r#"{"usageItems":[{"product":"Codespaces","sku":"codespaces_storage","quantity":9,"grossAmount":70000}]}"#,
+    );
+    let codespaces = fake.codespaces();
+    let refused = codespaces.create(&wanted()).await.expect_err("too much");
+    assert!(refused.message.contains("GB-months"), "{}", refused.message);
+    codespaces.start("off-1").await.expect_err("too much");
+    // That takes no more storage.
+    codespaces.reach("runs-1", false).await.expect("reached");
+    std::fs::remove_dir_all(fake.at("spaces")).expect("deleted");
+    codespaces.create(&wanted()).await.expect("nothing is kept");
 
     let fake = Fake::new();
     let request = MachineCreateRequest {
@@ -359,7 +453,20 @@ async fn used_up_storage_and_what_others_pay_are_refused() {
         "{}",
         refused.message
     );
+    // Nobody knows who pays for this one.
+    let request = MachineCreateRequest {
+        project: Some("me/unpaid".to_owned()),
+        ..wanted()
+    };
+    let refused = fake.codespaces().create(&request).await;
+    assert_eq!(refused.expect_err("not known").code, COST_UNKNOWN);
     assert_eq!(fake.asked().len(), 0);
+    let paid = Settings {
+        allow_paid: true,
+        ..Settings::default()
+    };
+    let made = fake.codespaces_with(paid).create(&request).await;
+    made.expect("allowed");
 }
 
 #[tokio::test]
@@ -382,9 +489,26 @@ async fn what_github_does_not_tell_is_not_known_rather_than_free() {
         let pools = room.await.expect("told").pools;
         let told: Vec<_> = pools.iter().map(|it| (it.used, it.most)).collect();
         assert_eq!(told, [(Some(2.0), None), (None, None)]);
+        // Nor is it guessed what a size takes that there is not.
+        let huge = RoomRequest {
+            size: Some("huge".to_owned()),
+            project: None,
+            origin: None,
+        };
+        let room = codespaces.room(&huge);
+        assert_eq!(room.await.expect_err("no such size").code, UNSUPPORTED);
         // A machine that was allowed is not cut off by that.
         codespaces.reach("runs-1", false).await.expect("reached");
         assert_eq!(fake.asked().len(), 0);
+        // But only the user keeps it on.
+        let left = codespaces.left_alone("runs-1").await.expect("told");
+        assert!(left.expect("left alone").contains("not known"));
+        let paid = Settings {
+            allow_paid: true,
+            ..Settings::default()
+        };
+        let left = fake.codespaces_with(paid).left_alone("runs-1").await;
+        assert_eq!(left.expect("told"), None);
     }
 }
 
@@ -404,6 +528,57 @@ async fn what_is_left_and_its_rate_are_those_of_the_whole_account() {
 }
 
 #[tokio::test]
+async fn the_user_hears_which_secrets_a_machine_gets() {
+    let fake = Fake::new();
+    let codespaces = fake.codespaces();
+    let told = |project: &str| {
+        let request = NoticeRequest {
+            project: Some(project.to_owned()),
+            origin: None,
+        };
+        let codespaces = &codespaces;
+        async move { codespaces.notices(&request).await.expect("told") }
+    };
+    assert_eq!(told("me/ready").await, [""; 0]);
+    let secret = |name: &str, visibility: &str| {
+        format!(r#"{{"name":"{name}","visibility":"{visibility}"}}"#)
+    };
+    let secrets = [
+        secret("OURS", "selected"),
+        secret("OTHERS", "selected"),
+        secret("SECLUDED", "private"),
+        secret("COMMON", "all"),
+    ];
+    let secrets = secrets.join(",");
+    fake.put(
+        "secrets",
+        &format!(r#"{{"total_count":4,"secrets":[{secrets}]}}"#),
+    );
+    for (project, names) in [
+        ("me/ready", "OURS, SECLUDED, COMMON;"),
+        ("me/plain", ": COMMON;"),
+        (BLANK, ": COMMON;"),
+    ] {
+        let lines = told(project).await;
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains(names), "{project}: {}", lines[0]);
+    }
+    fake.put("no-secrets", "");
+    assert!(told("me/ready").await[0].contains("not known"));
+}
+
+#[tokio::test]
+async fn one_that_moved_is_off_wherever_it_is_asked_about() {
+    let fake = Fake::new();
+    fake.put("spaces/runs-1", "web [bcode]|Moved|2|120|me\n");
+    let codespaces = fake.codespaces();
+    let machine = codespaces.get("runs-1").await.expect("found");
+    assert_eq!(machine.state, MachineState::Stopped);
+    let left = codespaces.allowance().await.expect("told");
+    assert_eq!(left.used_per_hour, Some(2.0));
+}
+
+#[tokio::test]
 async fn commands_run_there_and_no_secret_is_in_an_argument() {
     let fake = Fake::new();
     let codespaces = fake.codespaces();
@@ -417,7 +592,24 @@ async fn commands_run_there_and_no_secret_is_in_an_argument() {
     let output = run("echo 'a  b' | tr a c");
     assert!(output.status.success());
     assert_eq!(output.stdout, b"c  b\n");
-    assert!(!run("exit 3").status.success());
+    for status in [3, 0, 141] {
+        let output = run(&format!("exit {status}"));
+        assert_eq!(output.status.code(), Some(status));
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    }
+    // Every byte goes there and comes back, and the end of the input arrives.
+    let bytes: Vec<u8> = (0..=u8::MAX).cycle().take(1 << 20).collect();
+    let mut copy = Command::new(&reach.program);
+    copy.args(&reach.args).arg("cat; exit 3");
+    copy.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut copy = copy.spawn().expect("began");
+    let mut input = copy.stdin.take().expect("input");
+    let sent = bytes.clone();
+    let sends = std::thread::spawn(move || input.write_all(&sent));
+    let output = copy.wait_with_output().expect("ran");
+    sends.join().expect("sent").expect("sent");
+    assert!(output.stdout == bytes, "not what was sent");
+    assert_eq!(output.status.code(), Some(3));
     assert_eq!(codespaces.logs("runs-1", 3).await.expect("log").len(), 3);
     // `gh` would turn it on, and nobody would know.
     codespaces.reach("off-1", false).await.expect_err("off");

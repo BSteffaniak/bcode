@@ -7,17 +7,19 @@
 mod account;
 mod codespaces;
 mod gh;
+mod notices;
 mod offers;
 mod place;
 mod placing;
 
 use bcode_machine_models::{
     Ability, AccountCheck, AttemptName, AttemptRequest, AttemptResult, KeptMachines, LogRequest,
-    Machine, MachineAllowance, MachineCommand, MachineCommandRequest, MachineCreateRequest,
-    MachineDeleted, MachineExtendRequest, MachineList, MachineLog, MachineProviderInfo,
-    MachineRequest, MachineUsage, Offers, RenameRequest, Room, RoomRequest, SignInRequest,
-    SignInState, SignedOut, SizeList, SizesRequest, account as account_api, allowances, attempts,
-    bpdl::SERVICE_PACKAGES, care, contract, offers as offers_api, room, sign_in, sizes,
+    LookAnswer, Machine, MachineAllowance, MachineCommand, MachineCommandRequest,
+    MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList, MachineLog,
+    MachineProviderInfo, MachineRequest, MachineUsage, NoticeRequest, Notices, Offers,
+    RenameRequest, Room, RoomRequest, SignInRequest, SignInState, SignedOut, SizeList,
+    SizesRequest, account as account_api, allowances, attempts, bpdl::SERVICE_PACKAGES, care,
+    contract, looks, notices as notices_api, offers as offers_api, room, sign_in, sizes,
 };
 use bcode_model_provider_runtime::RetainedRuntime;
 use bmux_plugin_sdk::author::{self, Call, Deactivation, Declarations, Plugin};
@@ -68,6 +70,8 @@ impl Plugin for CodespacesPlugin {
         d.provide::<dyn sizes::v1::MachineSizes>();
         d.provide::<dyn room::v1::MachineRoom>();
         d.provide::<dyn attempts::v1::MachineAttempts>();
+        d.provide::<dyn notices_api::v1::MachineNotices>();
+        d.provide::<dyn looks::v1::MachineLooks>();
     }
 
     async fn deactivate(&self, _cx: &mut Deactivation) -> author::Result<()> {
@@ -241,6 +245,24 @@ impl attempts::v1::MachineAttempts for CodespacesPlugin {
     }
 }
 
+impl notices_api::v1::MachineNotices for CodespacesPlugin {
+    async fn before_create(&self, _cx: &Call, request: NoticeRequest) -> author::Result<Notices> {
+        let lines = self.work(|it| async move { it.notices(&request).await });
+        Ok(Notices {
+            lines: lines.await?,
+        })
+    }
+}
+
+impl looks::v1::MachineLooks for CodespacesPlugin {
+    async fn may_look(&self, _cx: &Call, request: MachineRequest) -> author::Result<LookAnswer> {
+        let leave = self.work(|it| async move { it.left_alone(&request.id).await });
+        Ok(LookAnswer {
+            leave: leave.await?,
+        })
+    }
+}
+
 bcode_plugin_sdk::declared_plugin!(
     CodespacesPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
@@ -254,6 +276,8 @@ bcode_plugin_sdk::declared_plugin!(
         (sizes::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (room::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (attempts::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
+        (notices_api::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
+        (looks::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
     ],
 );
 

@@ -1,6 +1,6 @@
 //! Who is signed in, what is left of the free amount, and whether a machine stays within it.
 use crate::{
-    codespaces::{Codespace, Codespaces},
+    codespaces::{Codespace, Codespaces, MOST_ON},
     gh::{Failure, LIMIT, MISSING, NOT_PAID, NOT_SIGNED_IN, parsed},
 };
 use bcode_machine_models::{AccountCheck, MachineAllowance, MachineCommand};
@@ -19,8 +19,11 @@ pub const CORE_HOUR: f64 = 0.09;
 pub const GB_MONTH: f64 = 0.07;
 /// Seconds for which what GitHub told is used again. It counts once an hour itself.
 const FRESH: i64 = 600;
-/// Minutes that a machine may have used without GitHub having counted them.
-const UNCOUNTED: u64 = 60;
+/// Minutes that a machine may have used without this knowing: GitHub counts once an hour, and what
+/// it told is used again for a while.
+const UNCOUNTED: u64 = 60 + FRESH.unsigned_abs() / 60;
+/// Days for which a machine that is off is kept, unless the user says otherwise.
+const KEEP_DAYS: u8 = 7;
 /// How long the check of the rights may hold up a command.
 const MOMENT: Duration = Duration::from_secs(10);
 
@@ -30,7 +33,7 @@ const MOMENT: Duration = Duration::from_secs(10);
 pub struct Settings {
     /// Whether machines may cost money.
     pub allow_paid: bool,
-    /// Days for which GitHub keeps one that is off, 30 at most.
+    /// Days for which GitHub keeps one that is off, 30 at most and 7 without it.
     pub keep_days: Option<u8>,
 }
 
@@ -64,7 +67,7 @@ impl Settings {
     }
 
     pub fn keep_minutes(self) -> u64 {
-        u64::from(self.keep_days.unwrap_or(30)) * 24 * 60
+        u64::from(self.keep_days.unwrap_or(KEEP_DAYS)) * 24 * 60
     }
 }
 
@@ -88,6 +91,28 @@ pub struct Account {
     included: (f64, f64),
     /// What was used of them this month.
     pub used: (f64, f64),
+    /// GB-months that all codespaces took yesterday.
+    stored: f64,
+}
+
+/// What a machine is about to be used for.
+#[derive(Clone, Copy, Debug)]
+pub enum Use {
+    Create,
+    Start,
+    /// It runs, and each connection keeps it on.
+    Reach,
+}
+
+#[allow(clippy::cast_precision_loss)] // They are minutes of at most days.
+fn hours(minutes: u64) -> f64 {
+    minutes as f64 / 60.0
+}
+
+/// Minutes that a machine still takes from what is left, when it may stay on for so many. Those that
+/// GitHub has not counted belong to them, but no more than it can have run for.
+fn counted(most: u64) -> u64 {
+    (most + UNCOUNTED).min(MOST_ON)
 }
 
 impl Account {
@@ -98,6 +123,32 @@ impl Account {
     /// Core-hours that are left, as GitHub counted them last.
     pub fn left(&self) -> f64 {
         (self.included.0 - self.used.0).max(0.0)
+    }
+
+    /// Core-hours that these may use until GitHub stops the last of them.
+    pub fn promised<'a>(
+        &self,
+        codespaces: impl Iterator<Item = &'a Codespace>,
+        now: DateTime<Utc>,
+    ) -> f64 {
+        codespaces
+            .filter(|one| one.is_active() && self.pays(one))
+            // One that does not tell counts as the largest there is.
+            .map(|one| f64::from(one.cores().unwrap_or(32)) * hours(counted(one.most_minutes(now))))
+            .sum()
+    }
+
+    /// GB-months that the codespaces there are will still take this month. GitHub does not tell the
+    /// size of one, only what all took on a day. So that goes on until the last of them is gone.
+    fn storage_needed(&self, all: &[Codespace], now: DateTime<Utc>) -> f64 {
+        let Some(month) = renews(now).and_then(|at| DateTime::from_timestamp(at.cast_signed(), 0))
+        else {
+            return self.stored * 31.0;
+        };
+        let own = all.iter().filter(|one| self.pays(one));
+        let ends = own.map(|one| one.kept_until(now).map_or(month, |until| until.min(month)));
+        let minutes = ends.max().map_or(0, |end| (end - now).num_minutes().max(0));
+        self.stored * hours(minutes.unsigned_abs()) / 24.0
     }
 
     /// Whether a codespace takes from this account.
@@ -187,15 +238,21 @@ fn remembered<T: DeserializeOwned>(path: &Path) -> Option<T> {
 }
 
 /// Remember something at once. Without that, it is only asked for again.
-fn remember<T: Serialize>(path: &Path, value: &T) {
+pub fn remember(path: &Path, value: &[u8]) {
     let write = || {
         let directory = path.parent()?;
         bcode_confined_fs::create_private_dir_all(directory).ok()?;
         let mut file = tempfile::NamedTempFile::new_in(directory).ok()?;
-        file.write_all(&serde_json::to_vec(value).ok()?).ok()?;
+        file.write_all(value).ok()?;
         file.persist(path).ok()
     };
     let _ = write();
+}
+
+fn remember_json<T: Serialize>(path: &Path, value: &T) {
+    if let Ok(value) = serde_json::to_vec(value) {
+        remember(path, &value);
+    }
 }
 
 fn name_of(token: &str) -> String {
@@ -249,7 +306,7 @@ impl Codespaces {
             scopes,
             at: now,
         };
-        remember(&file, &rights);
+        remember_json(&file, &rights);
         missing(&rights)
     }
 
@@ -307,14 +364,25 @@ impl Codespaces {
             now.year(),
             now.month()
         );
+        // The time before today is counted for the most part.
+        let day = now - chrono::Duration::days(1);
+        let yesterday = format!(
+            "users/{}/settings/billing/usage?year={}&month={}&day={}",
+            user.login,
+            day.year(),
+            day.month(),
+            day.day()
+        );
+        let (_, stored) = used(&self.gh.call("GET", &yesterday, None, LIMIT).await?)?;
         let account = Account {
+            stored,
             of,
             at: now.timestamp(),
             included,
             used: used(&self.gh.call("GET", &path, None, LIMIT).await?)?,
             login: user.login,
         };
-        remember(&file, &account);
+        remember_json(&file, &account);
         Ok(account)
     }
 
@@ -333,15 +401,14 @@ impl Codespaces {
     }
 
     /// Refuse a machine that would cost money, unless the user allows it. `one` is where it exists
-    /// already, else it is about to be made. `minutes` is how long it goes on when nobody uses it.
+    /// already.
     ///
-    /// Only use from outside keeps a machine on for longer than that, and each connection of Bcode
-    /// passes here first. So what is left lasts until all machines are off, unless one connection
-    /// stays open for long or somebody uses them in another way.
+    /// Whoever is connected keeps a machine on, and nothing tells how long that will be. So what is
+    /// left has to last until GitHub stops every machine, 12 hours after its start.
     pub async fn pays(
         &self,
         cores: u32,
-        minutes: u64,
+        how: Use,
         one: Option<&Codespace>,
         all: &[Codespace],
     ) -> Result<(), Failure> {
@@ -349,7 +416,8 @@ impl Codespaces {
             return Ok(());
         }
         let allow = "or set `allow_paid = true` in [plugins.config.\"bcode.codespaces\"]";
-        let account = self.account().await.map_err(|failure| {
+        let account = self.account().await;
+        let account = account.map_err(|failure| {
             let what = "it is not known what is left of the free amount of Codespaces";
             Failure {
                 status: failure.status,
@@ -365,29 +433,33 @@ impl Codespaces {
                 )
             }
         })?;
-        if account.used.1 >= account.included.1 {
-            return Err(Failure::new(
-                NOT_PAID,
-                format!(
-                    "the free storage of this month is used up; delete codespaces that you do not \
-                     need, wait for the next month, {allow}"
-                ),
-            ));
+        let now = Utc::now();
+        // Using one that runs changes nothing about what is stored.
+        if !matches!(how, Use::Reach) {
+            let needs = account.storage_needed(all, now);
+            if account.used.1 + needs >= account.included.1 {
+                return Err(Failure::new(
+                    NOT_PAID,
+                    format!(
+                        "{:.1} of {:.0} free GB-months of storage are used this month, and what is \
+                         kept now needs {needs:.1} more; delete codespaces that you do not need, \
+                         which counts from tomorrow, wait for the next month, {allow}",
+                        account.used.1, account.included.1
+                    ),
+                ));
+            }
         }
-        #[allow(clippy::cast_precision_loss)] // They are minutes of at most days.
-        let hours = |minutes: u64| minutes as f64 / 60.0;
         let others = all
             .iter()
-            .filter(|other| other.is_active() && account.pays(other))
             .filter(|other| one.is_none_or(|one| one.name != other.name));
-        let promised: f64 = others
-            // One that does not tell counts as the largest there is.
-            .map(|other| {
-                f64::from(other.cores().unwrap_or(32)) * hours(other.idle_minutes() + UNCOUNTED)
-            })
-            .sum();
-        // The same for one that does not run yet, or it could be made and then not be used.
-        let needed = f64::from(cores) * hours(minutes + UNCOUNTED);
+        let promised = account.promised(others, now);
+        let minutes = match (how, one) {
+            (Use::Reach, Some(one)) => counted(one.most_minutes(now)),
+            // It may have run until just now.
+            (Use::Start, _) => MOST_ON + UNCOUNTED,
+            _ => MOST_ON,
+        };
+        let needed = f64::from(cores) * hours(minutes);
         if promised + needed <= account.left() {
             return Ok(());
         }
@@ -395,8 +467,8 @@ impl Codespaces {
             NOT_PAID,
             format!(
                 "{:.0} of {:.0} free core-hours are left this month; this machine may use {:.0} \
-                 until it is off{}. Take less time or a smaller size, stop others, wait for the next \
-                 month, {allow}",
+                 until GitHub stops it, 12 hours after its start{}. Take a smaller size, stop \
+                 others, wait for the next month, {allow}",
                 account.left().floor(),
                 account.core_hours(),
                 needed.ceil(),
@@ -406,6 +478,18 @@ impl Codespaces {
                     String::new()
                 },
             ),
+        ))
+    }
+
+    /// Refuse what somebody pays for of whom GitHub does not tell, unless the user allows costs.
+    pub fn payer_unknown(&self) -> Result<(), Failure> {
+        if (self.settings)()?.allow_paid {
+            return Ok(());
+        }
+        Err(Failure::new(
+            COST_UNKNOWN,
+            "GitHub does not tell who would pay for this codespace; set `allow_paid = true` in \
+             [plugins.config.\"bcode.codespaces\"] to allow any costs",
         ))
     }
 
@@ -516,12 +600,49 @@ mod tests {
     }
 
     #[test]
+    fn what_is_kept_takes_storage_until_it_is_gone_or_the_month_ends() {
+        let account = Account {
+            of: String::new(),
+            at: 0,
+            login: "me".to_owned(),
+            included: (120.0, 15.0),
+            used: (0.0, 0.0),
+            stored: 0.5,
+        };
+        let one = |rest: &str| -> Codespace {
+            let text = format!(r#"{{"name":"a","billable_owner":{{"login":"me"}},{rest}}}"#);
+            serde_json::from_str(&text).expect("codespace")
+        };
+        let off = one(r#""state":"Shutdown","retention_expires_at":"2026-11-05T00:00:00Z""#);
+        // It may run for 2 more hours and is kept for a day then.
+        let on = one(
+            r#""state":"Available","last_used_at":"2026-10-31T14:00:00Z","retention_period_minutes":1440"#,
+        );
+        let unknown = one(r#""state":"Shutdown""#);
+        let mut other = one(r#""state":"Shutdown""#);
+        other.billable_owner = serde_json::from_str(r#"{"login":"org"}"#).expect("owner");
+        for (all, now, days) in [
+            (vec![], "2026-11-01T00:00:00Z", 0.0),
+            (vec![&other], "2026-11-01T00:00:00Z", 0.0),
+            (vec![&off, &other], "2026-11-01T00:00:00Z", 4.0),
+            (vec![&on], "2026-11-01T00:00:00Z", 1.0 + 2.0 / 24.0),
+            (vec![&on, &off], "2026-11-01T00:00:00Z", 4.0),
+            (vec![&unknown], "2026-11-01T00:00:00Z", 30.0),
+            (vec![&off], "2026-10-31T12:00:00Z", 0.5),
+        ] {
+            let all: Vec<Codespace> = all.into_iter().cloned().collect();
+            let needed = account.storage_needed(&all, at(now));
+            assert!((needed / 0.5 - days).abs() < 1e-9, "{now}: {needed}");
+        }
+    }
+
+    #[test]
     fn settings_that_would_delete_work_or_are_misspelled_are_refused() {
         let read = |text: &str| Settings::read(toml::from_str::<toml::Value>(text).expect("toml"));
         let settings = read("allow_paid = true\nkeep_days = 7").expect("settings");
         assert!(settings.allow_paid);
         assert_eq!(settings.keep_minutes(), 7 * 24 * 60);
-        assert_eq!(Settings::default().keep_minutes(), 43_200);
+        assert_eq!(Settings::default().keep_minutes(), 7 * 24 * 60);
         for wrong in ["keep_days = 0", "keep_days = 31", "allow_payed = true"] {
             read(wrong).expect_err(wrong);
         }

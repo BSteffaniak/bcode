@@ -1,6 +1,11 @@
 //! Asking GitHub with the `gh` command and the sign-in that it has.
 use serde::de::DeserializeOwned;
-use std::{io::ErrorKind, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{io::AsyncWriteExt as _, process::Command};
 
 pub const NOT_FOUND: &str = "machine_not_found";
@@ -92,36 +97,46 @@ impl Gh {
         input: Option<&str>,
         limit: Duration,
     ) -> Result<String, Failure> {
-        let missing = |error: std::io::Error| match error.kind() {
-            ErrorKind::NotFound => Failure::new(
-                MISSING,
-                "install GitHub's `gh` command, see https://cli.github.com",
-            ),
-            _ => Failure::failed(format!("could not run {}: {error}", self.program.display())),
-        };
-        let mut child = Command::new(&self.program)
-            .args(args)
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("GH_NO_UPDATE_NOTIFIER", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(missing)?;
-        if let Some(mut stdin) = child.stdin.take() {
-            // A command that ends without reading its input reports its own failure.
-            let _ = stdin.write_all(input.unwrap_or_default().as_bytes()).await;
-        }
-        let output = tokio::time::timeout(limit, child.wait_with_output())
-            .await
-            .map_err(|_| Failure::failed("GitHub took too long to answer"))?
-            .map_err(missing)?;
-        if output.status.success() {
-            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-        }
-        Err(failure(&String::from_utf8_lossy(&output.stderr)))
+        run(&self.program, args, input, limit).await
     }
+}
+
+/// Run `gh`, or what uses it to connect, and stop it when it takes longer than `limit`.
+pub async fn run(
+    program: &Path,
+    args: &[&str],
+    input: Option<&str>,
+    limit: Duration,
+) -> Result<String, Failure> {
+    let missing = |error: std::io::Error| match error.kind() {
+        ErrorKind::NotFound => Failure::new(
+            MISSING,
+            "install GitHub's `gh` command, see https://cli.github.com",
+        ),
+        _ => Failure::failed(format!("could not run {}: {error}", program.display())),
+    };
+    let mut child = Command::new(program)
+        .args(args)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(missing)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A command that ends without reading its input reports its own failure.
+        let _ = stdin.write_all(input.unwrap_or_default().as_bytes()).await;
+    }
+    let output = tokio::time::timeout(limit, child.wait_with_output())
+        .await
+        .map_err(|_| Failure::failed("GitHub took too long to answer"))?
+        .map_err(missing)?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    Err(failure(&String::from_utf8_lossy(&output.stderr)))
 }
 
 /// What `gh` says when it fails.

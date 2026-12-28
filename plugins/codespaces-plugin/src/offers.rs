@@ -72,8 +72,8 @@ pub fn offers() -> Offers {
         (
             Ability::Kept,
             with(
-                "GitHub deletes a codespace that was off for 30 days, or fewer where `keep_days` or \
-                 an organization says so",
+                "GitHub deletes a codespace that was off for 7 days; `keep_days` allows up to 30, and \
+                 an organization may allow fewer",
             ),
         ),
         (
