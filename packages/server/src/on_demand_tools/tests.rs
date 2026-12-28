@@ -232,7 +232,6 @@ fn a_search_result_keeps_its_bound_and_names_what_is_left_out() {
         let description = "big ".repeat(500);
         all.push(definition(&format!("big.tool{index}"), &description));
     }
-    all.push(definition("huge.tool", &"huge ".repeat(3_100)));
     let (_, tools) = split(all);
     let answer = find(&tools, json!({"query": "big", "limit": 10})).output;
     assert!(answer.len() <= 16_000, "{}", answer.len());
@@ -241,9 +240,19 @@ fn a_search_result_keeps_its_bound_and_names_what_is_left_out() {
     for index in 0..10 {
         assert!(answer.contains(&format!("big.tool{index}")));
     }
-    // A definition that nearly fills a result is still shown to a search for its name.
-    let one = find(&tools, json!({"query": "huge.tool"})).output;
-    assert!(one.len() <= 16_000 && one.contains("\"input_schema\""));
+}
+
+#[test]
+fn a_definition_that_fits_is_shown_to_a_search_for_its_name() {
+    for size in [15_000, 15_600, 15_700, 15_800, 16_000] {
+        let mut all = definitions();
+        all.push(definition("huge.tool", &"h".repeat(size)));
+        let shown = fits(all.last().expect("a tool"), 16_000);
+        let (_, tools) = split(all);
+        let one = find(&tools, json!({"query": "huge.tool"})).output;
+        assert!(one.len() <= 16_000);
+        assert_eq!(one.contains("\"input_schema\""), shown, "{size}");
+    }
 }
 
 #[test]

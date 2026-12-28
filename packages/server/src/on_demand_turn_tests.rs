@@ -508,3 +508,63 @@ async fn questions_need_no_search_unless_the_turn_may_not_ask() {
     let found = &results[0].model_output;
     assert!(!found.contains("question.manage"), "{found}");
 }
+
+/// Whatever a search result may hold, the model can read the definition of every tool.
+#[tokio::test]
+async fn a_definition_too_large_for_a_search_result_is_sent() {
+    let config = format!(
+        "{ON_DEMAND}always = [\"filesystem.read\"]\n[model.tool_output]\ncontext_chars = 1200\n"
+    );
+    let fixture = fixture_with_options(true, &config, true);
+    let session_id = session(&fixture).await;
+    turn(&fixture, session_id, "hello").await;
+    let sent = requests(&fixture, session_id).await.remove(0).tools;
+    let sent_names = sent.iter().map(|tool| tool.name.as_str());
+    assert_eq!(
+        sent_names.collect::<Vec<_>>(),
+        ["filesystem.grep", "filesystem.read", FIND_TOOL, CALL_TOOL]
+    );
+
+    let catalog = fixture
+        .state
+        .tool_catalog
+        .get(&fixture.state.plugins, false, Duration::from_secs(5))
+        .await;
+    let held = catalog
+        .discovery()
+        .into_iter()
+        .map(|(tool, _)| tool)
+        .filter(|tool| sent.iter().all(|sent| sent.name != tool.name))
+        .collect::<Vec<_>>();
+    assert!(held.len() > 3, "{held:?}");
+    let searches = held
+        .iter()
+        .map(|tool| format!("tool-call {FIND_TOOL} {}", json!({"query": tool.name})))
+        .collect::<Vec<_>>();
+    turn(&fixture, session_id, &searches.join("\n")).await;
+
+    // What the model reads, after the bound of `context_chars`.
+    let requests = requests(&fixture, session_id).await;
+    let read = serde_json::to_value(&requests.last().expect("a request").messages);
+    let mut texts = Vec::new();
+    collect_texts(&read.expect("messages"), &mut texts);
+    for tool in held {
+        let schema = tool.input_schema.to_string();
+        assert!(
+            texts.iter().any(|text| text.contains(&schema)),
+            "{}",
+            tool.name
+        );
+    }
+}
+
+fn collect_texts(value: &Value, texts: &mut Vec<String>) {
+    match value {
+        Value::String(text) => texts.push(text.clone()),
+        Value::Array(values) => values.iter().for_each(|value| collect_texts(value, texts)),
+        Value::Object(members) => members
+            .values()
+            .for_each(|value| collect_texts(value, texts)),
+        _ => {}
+    }
+}

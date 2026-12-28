@@ -19,6 +19,7 @@ The mode `eager` sends what Bcode sent before this setting existed, byte for byt
 * The tools that ask the user, whatever `always` says: `question` and `question.manage`, and any
   other tool that declares the capability `ask_user`. A turn can always ask without a search. No
   other tool is needed to end a turn, because a turn ends when the model answers without a call.
+* Tools whose definition is too large for a search result, because no search could show it.
 * `tool.find`, which returns the name, description and input schema of the best matches, and the
   names of further ones. An empty query lists all names.
 * `tool.call`, which calls a tool by its name: `{"name": "...", "arguments": {...}}`. The model can
@@ -64,7 +65,9 @@ daemon that restarts names them again.
 
 A search result is at most as long as `model.tool_output.context_chars` allows, and never over
 48 KiB. A definition that does not fit beside the others is named, and a search for its exact name
-returns it. The default of 16,000 characters is enough for every bundled tool.
+returns it. One that does not even fit alone is sent from the start. The default of 16,000 characters
+is enough for every bundled tool; a much lower limit sends more definitions. If a tool with such a
+large definition comes or goes during a session, the start of the request changes.
 
 ## Changing the mode
 

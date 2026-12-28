@@ -67,6 +67,7 @@ pub fn fixture_at(
     state.startup_config.agent = overrides.agent;
     state.startup_config.tools = overrides.tools;
     state.startup_config.permissions = overrides.permissions;
+    state.startup_config.model.tool_output = overrides.model.tool_output;
     state.observability = overrides.observability;
     state.trace_store = crate::TraceStore::new(workspace.path().join("traces"));
     let mut enabled = std::collections::BTreeSet::from([
