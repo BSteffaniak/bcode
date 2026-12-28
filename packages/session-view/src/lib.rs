@@ -15904,7 +15904,7 @@ impl SessionView {
         } = &event.kind
         {
             self.apply_ordered_stream_bounded(event, retained, limits)?;
-            if self.external.label.is_some() {
+            if self.external.label.is_some() && !self.is_own_turn(turn_id) {
                 let id = TranscriptViewItemId::new(format!(
                     "assistant-turn:{turn_id}:segment:{segment_id}"
                 ));
@@ -16462,7 +16462,9 @@ impl SessionView {
                 ));
                 self.apply_ordered_assistant_update(id.clone(), turn_id, update, received_at);
                 self.assign_output_location(&id, turn_id, *output_position);
-                self.label_external_live_item(&id);
+                if !self.is_own_turn(turn_id) {
+                    self.label_external_live_item(&id);
+                }
             }
             SessionLiveEventKind::AssistantTextDelta {
                 turn_id,

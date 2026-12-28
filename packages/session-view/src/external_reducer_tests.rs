@@ -758,6 +758,25 @@ fn diagnostics_failures_and_preparation_are_compact_friendly_notices() {
 }
 
 #[test]
+fn an_answer_of_bcodes_own_agent_after_an_external_one_is_not_labelled_as_its() {
+    let mut fixture = Fixture::new();
+    let mut pair = Pair::new();
+    pair.durable(&fixture.configured());
+    let live = fixture.live_text("own", 1, 0, "Hello");
+    let SessionLiveEventKind::AssistantTextStreamUpdated { turn_id, .. } = &live.kind else {
+        panic!("a text stream");
+    };
+    let mut started = fixture.configured();
+    started.kind = SessionEventKind::ModelTurnStarted {
+        turn_id: turn_id.clone(),
+    };
+    pair.durable(&started);
+    pair.live(&live);
+    let answers: Vec<_> = pair.items().iter().filter_map(assistant_text).collect();
+    assert_eq!(answers, [("Hello", None)]);
+}
+
+#[test]
 fn durable_text_supersedes_the_live_stream_with_the_shared_identity() {
     let mut fixture = Fixture::new();
     let mut pair = Pair::new();
