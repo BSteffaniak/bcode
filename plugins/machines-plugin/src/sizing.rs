@@ -208,7 +208,15 @@ pub fn noted(
 ) -> Option<String> {
     let sizing = &record.sizing;
     if let Some(doing) = &sizing.doing {
-        return Some(doing.noted(&format!("{provider}/{name}")));
+        let noted = doing.noted(&format!("{provider}/{name}"));
+        let refused = record.refused.as_ref().filter(|_| doing.moves);
+        return Some(match refused {
+            Some(refused) => format!(
+                "{noted}; that fails so far, and is tried again: {}",
+                printable(&refused.why)
+            ),
+            None => noted,
+        });
     }
     let told = short.told(now).filter(|_| !off);
     if let Some(asked) = &sizing.asks {
@@ -1619,6 +1627,7 @@ pub async fn moves(
                 return Ok(Look::Over);
             }
             sizer.turn(machine, |doing| doing.since = now)?;
+            record.refused = None;
             match next::ask_for(moving.settings, moving.work, &mut record, now) {
                 Ok(()) => return Ok(Look::Over),
                 Err(error) => error,
@@ -1635,22 +1644,24 @@ pub async fn moves(
                 // Nobody is told or interrupted for a machine that is not right for the work.
                 let is_time = if doing.was_right || is_right {
                     sizer.turn(machine, |doing| doing.was_right = true)?;
-                    sizer.is_time(machine, now).await?
+                    sizer.is_time(machine, now).await
                 } else {
-                    Some(InUse::default())
+                    Ok(Some(InUse::default()))
                 };
-                let Some(in_use) = is_time else {
-                    return Ok(Look::Over);
+                let looked = match is_time {
+                    Ok(None) => return Ok(Look::Over),
+                    Ok(Some(in_use)) if is_right => Ok(in_use),
+                    Ok(Some(_)) => Err(moving.check(there, &record, &next, now).await),
+                    Err(error) => Err(Err(moving.not_yet(&record, error, now)?)),
                 };
-                if !is_right {
-                    let checked = moving.check(there, &record, &next, now).await;
-                    return match checked {
-                        Err(error) if moving.is_refused() => {
-                            stays(moving, there, &error, now).await.map(|()| Look::Over)
-                        }
-                        checked => checked,
-                    };
-                }
+                let in_use = match looked {
+                    Ok(in_use) => in_use,
+                    // Nobody pays for two machines without an end.
+                    Err(Err(error)) if moving.is_refused() => {
+                        return stays(moving, there, &error, now).await.map(|()| Look::Over);
+                    }
+                    Err(checked) => return checked,
+                };
                 let cut = sizer.runs_there(machine).await;
                 let doing = sizer.turn(machine, |doing| doing.note(&in_use, cut))?;
                 record.sizing.doing = Some(doing.clone());

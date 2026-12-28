@@ -1121,6 +1121,42 @@ async fn a_larger_machine_with_only_a_part_of_the_work_does_not_stay() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_larger_machine_that_nobody_reaches_is_not_waited_for_without_end() {
+    for state in [
+        MachineState::Stopped,
+        MachineState::Failed,
+        MachineState::Running,
+    ] {
+        let _ = std::fs::remove_dir_all(record::directory());
+        let there = grows("");
+        assert_eq!(there.hands_over(now()).await, Ok(()));
+        there.settles().await;
+        there.fakes.changes();
+        there.fakes.set("web-m2", state);
+        there.fleet.write("web-m2", "unreachable", "");
+        let mut tries = 0;
+        while its_sizing().doing.is_some() {
+            if tries > 0 {
+                let record = record::load("one", &machine("a", "web")).expect("record");
+                let short = crate::short::Short::default();
+                let noted = sizing::noted(("one", "web"), &record, &short, false, now());
+                let noted = noted.expect("noted");
+                assert!(noted.contains("that fails so far"), "{noted}");
+            }
+            let _ = there.hands_over(now()).await;
+            tries += 1;
+            assert!(tries < 50, "{state:?}: it is tried for ever");
+        }
+        // One that failed never comes, so that is not tried again.
+        assert_eq!(tries > 5, state != MachineState::Failed, "{state:?}");
+        assert!(there.goes_on(), "nobody was interrupted");
+        assert_eq!(there.sent("a"), "", "nobody was told");
+        let problem = its_sizing().problem.expect("told");
+        assert!(problem.contains("could not get the size"), "{problem}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn agents_that_wait_for_a_word_get_it_when_a_larger_machine_costs_more() {
     let mut there = There::new("", at("one"));
     costs(&mut there, "one", 0.9);

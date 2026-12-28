@@ -649,8 +649,23 @@ impl Moving<'_, '_> {
                 // It does not move there.
                 return Ok(());
             }
-            let (provider, machine) = self.new_machine(next).await?;
-            let (used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
+            let reached = async {
+                let (provider, machine) = self.new_machine(next).await?;
+                let (used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
+                if record.sizing.moves().is_some() {
+                    // When nothing changed since it was made, nobody else would find out that it does
+                    // not answer before the agents are interrupted.
+                    let look = Box::pin(work::look_over(provider, &machine, None));
+                    tokio::time::timeout(LOOK_WITHIN, look)
+                        .await
+                        .map_err(|_| format!("{} does not answer", machine.name))??;
+                }
+                Ok((provider, machine, used))
+            };
+            let (provider, machine, used) = match reached.await {
+                Ok(reached) => reached,
+                Err(error) => return Err(self.not_yet(record, error, now)?),
+            };
             (self
                 .bring_up_to_date(record, provider, &machine, used)
                 .await)
@@ -663,19 +678,39 @@ impl Moving<'_, '_> {
             UP_TO_DATE_WITHIN * 2
         };
         let checked = tokio::time::timeout(left, Box::pin(checked)).await;
-        let hurries = self.hurries(record, now);
-        // Without an answer by then, no time is left to find out more.
-        (checked.unwrap_or_else(|_| {
-            if hurries {
-                Ok(())
-            } else {
-                Err(format!(
-                    "the new machine of {} does not answer",
-                    self.work.name
-                ))
+        let done = match checked {
+            Ok(done) => done,
+            // Without an answer by then, no time is left to find out more.
+            Err(_) if self.hurries(record, now) => Ok(()),
+            Err(_) => {
+                let why = format!("the new machine of {} does not answer", self.work.name);
+                Err(self.not_yet(record, why, now)?)
             }
-        }))
-        .map(|()| Look::Again)
+        };
+        done.map(|()| Look::Again)
+    }
+
+    /// The new machine cannot have the work now, whatever it is that fails. While the old one goes on,
+    /// that is counted, as both cost until one of them ends. Otherwise the end of the old one is near,
+    /// and it is tried until then.
+    pub fn not_yet(&self, record: &Record, why: String, now: u64) -> Result<String, String> {
+        if record.sizing.moves().is_some() && !self.hurries(record, now) {
+            self.count(&why)?;
+        }
+        Ok(why)
+    }
+
+    /// Note once more that the new machine is not right for the work, and why.
+    fn count(&self, why: &str) -> Result<(), String> {
+        let Some(mut record) = self.recorded() else {
+            return Ok(());
+        };
+        let tries = record.refused.as_ref().map_or(0, |it| it.tries) + 1;
+        record.refused = Some(Refused {
+            tries,
+            why: why.to_owned(),
+        });
+        record::save_for(self.work, &record)
     }
 
     /// Whether the new machine was not right for the work too many times.
@@ -702,12 +737,7 @@ impl Moving<'_, '_> {
         let is_last = tries >= MOST_REFUSED;
         if record.sizing.moves().is_some() && !self.hurries(&record, crate::cli::now()) {
             // The machine goes on, and whoever wants the other size gives that up.
-            record.refused = Some(Refused {
-                tries,
-                why: why.clone(),
-            });
-            record::save_for(self.work, &record)?;
-            return Ok(why);
+            return self.count(&why).map(|()| why);
         }
         let why = if is_last {
             let name = &self.work.name;
