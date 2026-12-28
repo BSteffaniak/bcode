@@ -51,6 +51,9 @@ tools. Any other name gets the answer that there is no such tool.
   denies can therefore be found, and the call is denied.
 * Tools of plugins and applications that come or go during a session can be found from the next turn
   on, or no longer.
+* When a plugin did not list its tools at the start of a turn, a call of an unknown name asks it once
+  more, and runs the tool if it appears and the turn may use it. If the plugin still does not answer,
+  the answer to the call says that a plugin is missing.
 
 A wrong name gets similar names as its answer. Wrong arguments get the tool's own error and its input
 schema.

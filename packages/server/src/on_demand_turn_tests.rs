@@ -20,6 +20,7 @@ use crate::client_tools_tests::{
     pending_permission_ids, provider, tool_results,
 };
 use crate::on_demand_tools::{CALL_TOOL, FIND_TOOL};
+use crate::tool_host_retry::{PreparationFailure, ToolBatchOutcome};
 use crate::{ServerState, SubmittedModelTurn};
 
 const EAGER: &str = "[observability]\npersist_model_requests = true\n";
@@ -606,4 +607,163 @@ async fn cancelling_does_not_wait_for_a_plugin_that_a_search_waits_for() {
     let results = tool_results(&fixture.state, session_id).await;
     assert_eq!(results.len(), 1);
     assert!(results[0].is_error);
+}
+
+/// Run `calls` as a batch of a turn whose discovery got only `filesystem.list`.
+async fn batch_after_incomplete_discovery(
+    fixture: &Fixture,
+    execution: &TurnExecutionOptions,
+    failure: PreparationFailure,
+    calls: Vec<ToolCall>,
+) -> Vec<bcode_session_models::ToolInvocationResultRecord> {
+    let state = &fixture.state;
+    let session_id = session(fixture).await;
+    let complete = state
+        .tool_catalog
+        .get(&state.plugins, true, Duration::from_secs(10))
+        .await;
+    let mut partial = (*complete).clone();
+    let list = partial.lists.get_mut("bcode.filesystem").expect("tools");
+    list.tools.retain(|tool| tool.name == "filesystem.list");
+    partial.failures.insert("bcode.filesystem".into(), failure);
+    let listed = partial.discovery().into_iter().map(|(tool, _)| tool);
+    let listed = listed
+        .map(|tool| bcode_model::ToolDefinition {
+            name: tool.name,
+            description: tool.description,
+            input_schema: tool.input_schema,
+        })
+        .collect();
+    let mut config = state.startup_config.clone();
+    config.tools.loading.always.clear();
+    let (_, snapshot) = crate::on_demand_tools::hold_back(
+        state,
+        session_id,
+        execution.agent_profile.as_deref().expect("an agent"),
+        execution,
+        &config,
+        listed,
+        Arc::new(partial),
+    );
+    assert!(snapshot.on_demand.is_some());
+
+    let (_followups, followups) = tokio::sync::mpsc::channel(1);
+    let mut followups = crate::FollowupQueue::new(followups);
+    let (_steering, mut steering) = tokio::sync::mpsc::channel(1);
+    let (_cancels, mut cancels) = tokio::sync::mpsc::channel(1);
+    let queued = crate::ActivityCounter::new(0);
+    let mut context = crate::RuntimeCommandContext::new(
+        &mut followups,
+        &mut steering,
+        &mut cancels,
+        &queued,
+        Arc::new(tokio::sync::Mutex::new(None)),
+    );
+    let outcome = crate::execute_model_tool_batch(
+        state,
+        session_id,
+        calls,
+        &std::collections::BTreeMap::new(),
+        Arc::new(crate::TurnCancelState::default()),
+        &mut context,
+        execution,
+        bcode_tool::ToolExecutionOptions::default(),
+        Some(snapshot),
+    )
+    .await;
+    assert_eq!(outcome, ToolBatchOutcome::Completed);
+    tool_results(state, session_id).await
+}
+
+/// As in the mode `eager`, a tool of a plugin that was unavailable at the start of the turn can be
+/// called once the plugin answers, but only if this turn may use it.
+#[tokio::test]
+async fn a_tool_missing_from_an_incomplete_discovery_is_looked_for_again() {
+    // Nobody is there to answer a question.
+    let allowed = format!(
+        "{ON_DEMAND}[agent.build.permission.tools]\n\"filesystem.multi_edit\" = \"allow\"\n"
+    );
+    let switched_off = format!("{allowed}[agent.build.tools]\n\"filesystem.multi_edit\" = false\n");
+    let allowlisted = TurnExecutionOptions {
+        tool_allowlist: Some(vec!["filesystem.list".into(), "filesystem.exists".into()]),
+        ..execution("build")
+    };
+    let read_only = TurnExecutionOptions {
+        tools: TurnToolPolicy::ReadOnly,
+        ..execution("build")
+    };
+    let unavailable = PreparationFailure::Unavailable;
+    for (case, config, execution, failure, runs) in [
+        (
+            "build",
+            allowed.as_str(),
+            execution("build"),
+            unavailable,
+            [true, true],
+        ),
+        (
+            "plan",
+            allowed.as_str(),
+            execution("plan"),
+            unavailable,
+            [true, false],
+        ),
+        (
+            "switched off",
+            switched_off.as_str(),
+            execution("build"),
+            unavailable,
+            [true, false],
+        ),
+        (
+            "allowlist",
+            allowed.as_str(),
+            allowlisted,
+            unavailable,
+            [true, false],
+        ),
+        (
+            "read-only",
+            allowed.as_str(),
+            read_only,
+            unavailable,
+            [true, false],
+        ),
+        (
+            "permanent",
+            allowed.as_str(),
+            execution("build"),
+            PreparationFailure::Permanent,
+            [false, false],
+        ),
+    ] {
+        let fixture = fixture_with_options(true, config, true);
+        let file = fixture.workspace.path().join("kept.txt");
+        std::fs::write(&file, "before\n").expect("file");
+        let call = |id: &str, name: &str, arguments| ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments,
+        };
+        let calls = vec![
+            call("exists", "filesystem.exists", json!({"path": "kept.txt"})),
+            call("edit", "filesystem.multi_edit", edit()),
+            call("typo", "filesystem.exist", json!({})),
+        ];
+        let results = batch_after_incomplete_discovery(&fixture, &execution, failure, calls).await;
+        let missing = results
+            .iter()
+            .map(|result| result.model_output.contains("There is no tool"))
+            .collect::<Vec<_>>();
+        assert_eq!(missing, [!runs[0], !runs[1], true], "{case}: {results:?}");
+        assert_eq!(results[0].is_error, !runs[0], "{case}: {results:?}");
+        let text = std::fs::read_to_string(&file).expect("file");
+        assert_eq!(text == "after\n", runs[1], "{case}: {results:?}");
+        // Only a plugin that is still missing makes the answer uncertain.
+        assert_eq!(
+            results[2].model_output.contains("did not list their tools"),
+            failure == PreparationFailure::Permanent,
+            "{case}: {results:?}"
+        );
+    }
 }

@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bcode_agent_runtime::{
     RuntimeError, ToolBatchExecutionOutput, ToolCallSettlement, ToolExecutionOutput,
@@ -24,6 +25,7 @@ use bcode_session_models::{SessionId, TurnExecutionOptions, TurnPermissionMode};
 use bcode_tool::ToolInvocationResponse;
 use serde_json::{Value, json};
 
+use super::tool_host_retry::PreparationFailure;
 use super::{ServerState, skill_tool_policy, tool_catalog::Snapshot};
 
 mod stream;
@@ -52,7 +54,7 @@ const MAX_GROUPS: usize = 64;
 const MAX_PINNED_GROUPS: usize = 1024;
 
 /// The tools of one turn whose model gets definitions on demand.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct OnDemandTools {
     /// Tools the turn may use whose definitions were not sent.
     held: BTreeMap<String, ToolDefinition>,
@@ -60,6 +62,8 @@ pub struct OnDemandTools {
     sent: BTreeSet<String>,
     /// Bound of one search result. A longer one would reach the model with its middle cut out.
     result_bytes: usize,
+    /// Whether some plugins did not list their tools.
+    incomplete: bool,
 }
 
 /// Hold back the definitions of `tools` that the model can search for, if tools load on demand.
@@ -110,8 +114,70 @@ pub fn hold_back(
     );
     let (sent, on_demand) = OnDemandTools::split(tools, &always, &groups, result_bytes);
     let mut catalog = Arc::unwrap_or_clone(catalog);
-    catalog.on_demand = on_demand.map(Arc::new);
+    catalog.on_demand = on_demand.map(|tools| {
+        Arc::new(OnDemandTools {
+            incomplete: !catalog.failures.is_empty(),
+            ..tools
+        })
+    });
     (sent, Arc::new(catalog))
+}
+
+/// The on-demand tools of the turn with `snapshot`, for a batch of `calls`.
+///
+/// When a call names a tool that `snapshot` does not have, and a plugin was unavailable while it
+/// was taken, the plugins are asked once more, as in the mode `eager`. A tool that appears can be
+/// called if it passes every restriction of the turn. When the plugin is still unavailable, the
+/// host answers the call and says so, because the name may also be wrong.
+pub async fn recover(
+    state: &ServerState,
+    session_id: SessionId,
+    execution: &TurnExecutionOptions,
+    snapshot: &Snapshot,
+    calls: &[ToolCall],
+    timeout: Duration,
+) -> Option<Arc<OnDemandTools>> {
+    let tools = snapshot.on_demand.as_ref()?;
+    let listed = snapshot
+        .discovery()
+        .into_iter()
+        .map(|(tool, _)| tool.name)
+        .collect::<BTreeSet<_>>();
+    let missing = calls
+        .iter()
+        .map(|call| call.name.as_str())
+        .filter(|name| *name != FIND_TOOL && *name != CALL_TOOL && !listed.contains(*name))
+        .collect::<BTreeSet<_>>();
+    if missing.is_empty() || snapshot.failure() != Some(PreparationFailure::Unavailable) {
+        return Some(Arc::clone(tools));
+    }
+    let refreshed = state.tool_catalog.get(&state.plugins, true, timeout).await;
+    let mut tools = OnDemandTools::clone(tools);
+    tools.incomplete = !refreshed.failures.is_empty();
+    let mut appeared = refreshed.discovery();
+    appeared.retain(|(tool, _)| missing.contains(tool.name.as_str()));
+    if !appeared.is_empty() {
+        let agent_id = match &execution.agent_profile {
+            Some(profile) => profile.clone(),
+            None => crate::session_agent_selection(state, session_id).await,
+        };
+        let available = appeared.iter().map(|(tool, _)| tool.clone()).collect();
+        let enabled =
+            crate::agent_context_with_tools(state, session_id, &agent_id, available).await;
+        let usable = crate::filter_model_tools(
+            appeared,
+            crate::intersect_tool_allowlists(
+                enabled.and_then(|context| context.enabled_tools),
+                execution.tool_allowlist.as_ref(),
+            ),
+            execution.tools,
+            execution.allow_user_questions,
+        );
+        tools
+            .held
+            .extend(usable.into_iter().map(|tool| (tool.name.clone(), tool)));
+    }
+    Some(Arc::new(tools))
 }
 
 /// Whether a tool asks the user or manages such questions. A turn must be able to ask without a
@@ -274,6 +340,7 @@ impl OnDemandTools {
                 .collect(),
             sent: sent.iter().map(|tool| tool.name.clone()).collect(),
             result_bytes,
+            incomplete: false,
         };
         sent.extend(host_definitions(groups));
         (sent, Some(on_demand))
@@ -348,6 +415,11 @@ impl OnDemandTools {
             _ => {
                 let shown = &name[..name.floor_char_boundary(128)];
                 let mut message = format!("There is no tool {shown:?} now; nothing was called.");
+                if self.incomplete {
+                    message.push_str(
+                        " Some plugins did not list their tools, and one of them may have it.",
+                    );
+                }
                 let similar = self.search(name, denied);
                 if !similar.is_empty() {
                     let _ = write!(

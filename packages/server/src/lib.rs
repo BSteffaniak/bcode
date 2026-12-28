@@ -32314,42 +32314,58 @@ fn execute_model_tool_batch<'a>(
     tool_execution: bcode_tool::ToolExecutionOptions,
     tool_catalog: Option<Arc<tool_catalog::Snapshot>>,
 ) -> ProviderCallFuture<'a, tool_host_retry::ToolBatchOutcome> {
-    let on_demand = tool_catalog
-        .as_ref()
-        .and_then(|catalog| catalog.on_demand.clone());
-    // Calls that the host answers have no tool to prepare.
-    let pending_calls = calls
-        .iter()
-        .filter(|call| on_demand.as_ref().is_none_or(|tools| tools.runs(call)))
-        .cloned()
-        .collect::<Vec<_>>();
-    execute_model_tool_batch_with_catalog(
-        (
-            state,
-            session_id,
-            calls,
-            output_positions,
-            cancel_state,
-            command_context,
-            execution,
-            tool_execution,
-        ),
-        on_demand,
-        move || {
-            let snapshot = tool_catalog.clone();
-            let pending_calls = pending_calls.clone();
-            Box::pin(async move {
-                let timeout = Duration::from_millis(tool_execution.preparation_timeout_ms.get());
-                let snapshot = match snapshot {
-                    Some(snapshot) => snapshot,
-                    None => state.tool_catalog.get(&state.plugins, false, timeout).await,
-                };
-                snapshot
-                    .prepare_calls(&state.tool_catalog, &state.plugins, &pending_calls, timeout)
-                    .await
-            })
-        },
-    )
+    Box::pin(async move {
+        let timeout = Duration::from_millis(tool_execution.preparation_timeout_ms.get());
+        let on_demand = if let Some(snapshot) = tool_catalog.as_ref()
+            && snapshot.on_demand.is_some()
+        {
+            let recovery =
+                on_demand_tools::recover(state, session_id, execution, snapshot, &calls, timeout);
+            match wait_for_provider_call(
+                state,
+                session_id,
+                command_context,
+                cancel_state.as_ref(),
+                Box::pin(recovery),
+            )
+            .await
+            {
+                ProviderCallWait::Completed(tools) => tools,
+                ProviderCallWait::Cancelled => return tool_host_retry::ToolBatchOutcome::Cancelled,
+            }
+        } else {
+            None
+        };
+        // Calls that the host answers have no tool to prepare.
+        let pending_calls = on_demand_tools::runnable(on_demand.as_deref(), &calls);
+        execute_model_tool_batch_with_catalog(
+            (
+                state,
+                session_id,
+                calls,
+                output_positions,
+                cancel_state,
+                command_context,
+                execution,
+                tool_execution,
+            ),
+            on_demand,
+            move || {
+                let snapshot = tool_catalog.clone();
+                let pending_calls = pending_calls.clone();
+                Box::pin(async move {
+                    let snapshot = match snapshot {
+                        Some(snapshot) => snapshot,
+                        None => state.tool_catalog.get(&state.plugins, false, timeout).await,
+                    };
+                    snapshot
+                        .prepare_calls(&state.tool_catalog, &state.plugins, &pending_calls, timeout)
+                        .await
+                })
+            },
+        )
+        .await
+    })
 }
 
 type ModelToolBatchInput<'a, 'context> = (
