@@ -79,8 +79,8 @@ fn left(name: &str, state: State, change: impl FnOnce(&mut Start)) -> String {
 pub(super) fn start(name: &str) -> Start {
     let mut starts = Starts::here().read().starts;
     starts.retain(|start| start.name == name);
-    // Those that made nothing stay as records.
-    starts.sort_by_key(|start| start.state != State::Refused);
+    // Those that made nothing stay as records, or were tried once more.
+    starts.sort_by_key(|start| (start.state != State::Refused, start.again.is_none()));
     starts.pop().expect("start")
 }
 
@@ -341,6 +341,125 @@ async fn a_start_that_waited_begins_once_whenever_its_process_ends() {
     let mut made = fakes.changes();
     made.sort();
     assert_eq!(made, ["create chosen None", "create lost None"]);
+}
+
+/// So much time went by that a machine would be in the list of its provider.
+pub(super) fn is_shown_by_now(name: &str) {
+    change(name, |start| {
+        start.since.steady -= 2000;
+        start.since.wall -= 2000;
+    });
+}
+
+/// How a start is shown, with what is said of it.
+fn shown(name: &str) -> (QueuedState, String) {
+    let queue = queue::view(&Starts::here().read(), now());
+    let mut starts = queue.starts.into_iter();
+    let one = starts.rfind(|one| one.name == name).expect("start");
+    (one.state, one.problem.unwrap_or_default())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_start_whose_machine_is_unclear_is_tried_once_more() {
+    let fleet = homes(["web", "api"]);
+    let mut fakes = fleet.fakes();
+    let settings = near("");
+    has_room(&mut fakes, false);
+    for name in ["web", "api"] {
+        waits(&settings, &fakes, &[name]).await;
+        change(name, |start| {
+            start.wanted.as_mut().expect("wanted").task = Some("Do it.".to_owned());
+        });
+        later(name, 70);
+    }
+    has_room(&mut fakes, true);
+    let one = fakes.plugins.get_mut("one").expect("one");
+    one.attempts = Attempts::Unknown;
+    one.create_fails = 3;
+    looks(&settings, &fakes).await;
+    for name in ["web", "api"] {
+        let (state, why) = shown(name);
+        assert_eq!(state, QueuedState::Unclear);
+        assert!(why.contains("tried once more"), "{why}");
+        assert_eq!(start(name).state, State::Asked);
+    }
+    assert!(Starts::here().need_care(now()), "somebody has to try it");
+    // Too early: it may still show up.
+    looks(&settings, &fakes).await;
+    assert_eq!(fakes.changes(), Vec::<String>::new());
+    let ids = ["web", "api"].map(|name| start(name).id);
+    for name in ["web", "api"] {
+        is_shown_by_now(name);
+    }
+    looks(&settings, &fakes).await;
+    // One is made now, and the other one failed again.
+    let given = ["web", "api"].map(|name| tasks(&fleet, name));
+    assert_eq!(given.concat(), "Do it.\n");
+    assert_eq!(fakes.changes().len(), 1);
+    let starts = Starts::here().read().starts;
+    assert_eq!(starts.len(), 4);
+    let of = |id: &String| starts.iter().find(|start| start.id == *id).expect("start");
+    assert!(
+        ids.iter()
+            .all(|id| of(id).wanted.is_none() && of(id).counts()),
+        "limits still count what may be there"
+    );
+    // That one is left to the user, however long it takes.
+    let left = if given[0].is_empty() { "web" } else { "api" };
+    let is_left = |start: &&Start| start.name == left && start.may_try_again();
+    let id = starts.iter().find(is_left).expect("left").id.clone();
+    let file = Starts::here().directory().join(format!("{id}.json"));
+    let mut second = of(&id).clone();
+    second.since.steady -= 2000;
+    std::fs::write(file, serde_json::to_string(&second).expect("start")).expect("written");
+    looks(&settings, &fakes).await;
+    assert_eq!(fakes.changes(), Vec::<String>::new());
+    assert!(!Starts::here().need_care(now()));
+    let words = ["queue", "start", &id];
+    assert_eq!(exits_with(&settings, &fakes, &words).await, Ok(0));
+    assert_eq!(tasks(&fleet, left), "Do it.\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_whose_machine_may_be_there_is_not_tried_again_and_can_be_given_up() {
+    let mut fake = seller(vec![size("a", 4, 0.1)]);
+    fake.attempts = Attempts::Unknown;
+    fake.create_fails = 9;
+    let mut fakes = Fakes::new([("one", fake)]);
+    let settings = Settings::default();
+    // Whoever is told at once decides, so that nothing begins by itself.
+    let words = ["create", "--no-setup", "told"];
+    let error = exits_with(&settings, &fakes, &words).await;
+    assert!(error.expect_err("unclear").contains("Nobody knows"));
+    assert!(!Starts::here().need_care(now()));
+    let unclear = |start: &mut Start| {
+        start.attempt = None;
+        start.waits = Some(Waits::default());
+    };
+    for name in ["there", "none", "free"] {
+        left(name, State::Asked, unclear);
+    }
+    fakes.changes();
+    let words = ["queue", "start", "there"];
+    let error = exits_with(&settings, &fakes, &words).await;
+    assert!(error.expect_err("early").contains("tried once more"));
+    let one = fakes.plugins.get_mut("one").expect("one");
+    one.machines = vec![machine("m1", "there")];
+    is_shown_by_now("there");
+    looks(&settings, &fakes).await;
+    assert_eq!(fakes.changes(), Vec::<String>::new());
+    let (state, why) = shown("there");
+    assert!(state == QueuedState::Unclear && why.contains("which may be the one"));
+    for name in ["there", "none"] {
+        let words = ["queue", "cancel", name];
+        assert_eq!(does_with(&settings, &fakes, &words).await, Ok(()));
+        let start = start(name);
+        assert!(start.wanted.is_none() && start.counts());
+        assert!(does_with(&settings, &fakes, &words).await.is_err());
+    }
+    // The user looked, and says that there is none.
+    assert_eq!(release("free"), Ok(true));
+    assert_eq!(queue_now(), ["free"], "its task is not lost");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -361,7 +361,8 @@ impl Moving<'_, '_> {
             }
             Next::Gone => self.stops(record),
             _ if has_time => Ok(()),
-            Next::Waits(Some(why)) | Next::NeedsUser(why) => stays(&why),
+            // It may never be made, and then this would be all there is.
+            Next::Waits(Some(why)) | Next::Unclear(why) | Next::NeedsUser(why) => stays(&why),
             Next::Waits(None) | Next::Starting => {
                 leave(there, &mut record, in_use, false, now).await?;
                 end(self.settings, there).await?;
@@ -384,7 +385,7 @@ impl Moving<'_, '_> {
             Next::Unasked => ask_for(self.settings, self.work, &record, now),
             Next::Ready(next) => self.onto(record, None, &next).await,
             Next::Gone => self.stops(record),
-            Next::Waits(_) | Next::Starting | Next::NeedsUser(_) => Ok(()),
+            Next::Waits(_) | Next::Starting | Next::Unclear(_) | Next::NeedsUser(_) => Ok(()),
         }
     }
 
@@ -577,9 +578,15 @@ pub async fn follow(
     }
 }
 
-/// What the new machine waits for, if it does, one line each.
+/// What the new machine waits for, if it does, one line each, or what is unclear about it.
 fn waits_for(provider: &str, id: &str) -> String {
-    let starts = Starts::here().read().starts;
+    let ledger = Starts::here().read();
+    if let Next::Unclear(why) = ledger.next_of(provider, id) {
+        return format!(
+            "\nNobody knows yet whether that was made: {why}. See `bcode machine queue`"
+        );
+    }
+    let starts = ledger.starts;
     let waits = starts.iter().filter(|start| {
         let moves = start.moves.as_ref();
         start.state == State::Waiting && moves.is_some_and(|moves| moves.is_from(provider, id))

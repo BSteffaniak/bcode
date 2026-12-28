@@ -199,6 +199,8 @@ pub enum Next {
     /// It waits for a place, unless there is none at all, for this reason.
     Waits(Option<String>),
     Starting,
+    /// Nobody knows whether it was made, for this reason, or not yet.
+    Unclear(String),
     /// It could not be set up in the background, for this reason.
     NeedsUser(String),
     /// It is set up, and nothing else uses it.
@@ -210,7 +212,10 @@ pub enum Next {
 impl Next {
     /// Whether it is asked for and not there yet.
     pub const fn is_coming(&self) -> bool {
-        matches!(self, Self::Waits(_) | Self::Starting | Self::NeedsUser(_))
+        matches!(
+            self,
+            Self::Waits(_) | Self::Starting | Self::Unclear(_) | Self::NeedsUser(_)
+        )
     }
 }
 
@@ -275,6 +280,12 @@ pub struct Start {
     pub removed: Vec<(String, String)>,
     pub commitment: Commitment,
     pub attempt: Option<Attempt>,
+    /// Why nobody can find out whether its machine was made.
+    pub unclear: Option<String>,
+    /// The start that tries it once more, written before that is.
+    pub again: Option<String>,
+    /// The start that it tries again, after which nothing is tried by itself.
+    pub again_for: Option<String>,
     /// The machine's identifier.
     pub machine: Option<String>,
     /// The provider's name for its size.
@@ -342,6 +353,7 @@ impl Start {
     pub fn ask(&mut self, clock: Clock, project: Option<String>, is_attempt: bool) {
         self.state = State::Asked;
         self.since = clock;
+        self.unclear = None;
         // One that waited may have been asked for before, and that name is used up.
         let name = if self.waits.is_some() {
             Self::new("", 0).id
@@ -421,6 +433,29 @@ impl Start {
         self.state == State::Made && self.wanted.is_some() && self.tries < MOST_TRIES
     }
 
+    /// Whether nobody can ask what became of it.
+    fn is_unclear(&self) -> bool {
+        self.state == State::Asked && self.attempt.is_none()
+    }
+
+    /// Whether it still has something to do though it is unclear whether it has a machine.
+    pub fn may_try_again(&self) -> bool {
+        self.is_unclear() && self.wanted.is_some()
+    }
+
+    /// Whether that is tried by itself, once: a queued start has no user who does.
+    pub fn tries_again(&self) -> bool {
+        self.may_try_again()
+            && self.again_for.is_none()
+            && !self.is_given_up()
+            && (self.waits.is_some() || self.moves.is_some())
+    }
+
+    /// Whether nobody wants it any more. Only for one that no process works on.
+    fn is_given_up(&self) -> bool {
+        self.cancels || self.is_attended()
+    }
+
     /// Whether its provider's list must show the machine by now, if there is one.
     const fn is_shown(&self, clock: Clock) -> bool {
         clock.at_least_since(self.since) >= SHOWN_AFTER
@@ -435,7 +470,15 @@ impl Start {
             State::Made if self.tries >= MOST_TRIES => {
                 Next::NeedsUser(self.note.clone().unwrap_or_default())
             }
-            State::Chosen | State::Asked | State::Made | State::Giving => Next::Starting,
+            State::Asked if self.cancels => Next::Gone,
+            State::Asked => {
+                let why = self.unclear.clone();
+                Next::Unclear(why.unwrap_or_else(|| {
+                    let provider = &self.commitment.provider;
+                    format!("{provider} has not said yet whether it was made")
+                }))
+            }
+            State::Chosen | State::Made | State::Giving => Next::Starting,
             State::Done if self.machine.is_some() && self.commitment.gone.is_none() => {
                 Next::Ready(Box::new(self.clone()))
             }
@@ -758,13 +801,72 @@ impl Held {
         let is_made = self.start.machine.is_some();
         let state = match self.start.state {
             State::Chosen | State::Waiting => State::Refused,
-            State::Asked if !is_made => return Ok(()),
+            State::Asked if !is_made => {
+                // Whoever was told decides whether to try it again.
+                return if self.start.is_unclear() {
+                    self.give_up()
+                } else {
+                    Ok(())
+                };
+            }
             State::Refused | State::Done | State::Cancelled => return Ok(()),
             State::Asked | State::Made | State::Giving => State::Done,
         };
         self.start.wanted = None;
         self.start.set_up = None;
         self.turn(state)
+    }
+
+    /// Nothing is done any more for one of which nobody knows whether it has a machine. It goes on to
+    /// count for limits.
+    fn give_up(&mut self) -> Result<(), String> {
+        self.start.wanted = None;
+        self.start.set_up = None;
+        self.save()
+    }
+
+    /// Leave what one was to do to a new one that waits, as nobody can find out whether it has a
+    /// machine. Doing so twice changes nothing.
+    ///
+    /// # Errors
+    /// When the user gave it up, or nothing can be written.
+    pub fn try_again(&mut self) -> Result<String, String> {
+        let id = (self.start.again).get_or_insert_with(|| Start::new("", 0).id);
+        let id = id.clone();
+        self.save()?;
+        if self.start.cancels {
+            return Err(CANCELLED.to_owned());
+        }
+        let alone = self.starts.alone()?;
+        if self.starts.load(&id).is_none() {
+            let old = &self.start;
+            let before = old.waits.as_ref();
+            let waits = Waits {
+                number: before
+                    .map_or_else(|| self.starts.read().next_number(), |waits| waits.number),
+                first: before.and_then(|waits| waits.first),
+                urgent: before.is_some_and(|waits| waits.urgent),
+                is_for_work: before.is_some_and(|waits| waits.is_for_work),
+                ..Waits::default()
+            };
+            self.starts.write(&Start {
+                id: id.clone(),
+                state: State::Waiting,
+                again_for: Some(old.id.clone()),
+                need: old.need.clone(),
+                repository: old.repository.clone(),
+                profile: old.profile.clone(),
+                is_unnamed: old.is_unnamed,
+                wanted: old.wanted.clone(),
+                moves: old.moves.clone(),
+                waits: Some(waits),
+                ..Start::new(&old.name, old.at)
+            })?;
+        }
+        drop(alone);
+        self.start.moves = None;
+        self.give_up()?;
+        Ok(id)
     }
 
     /// Put one that was in the queue back into it, for it certainly has no machine.
@@ -898,6 +1000,9 @@ impl Held {
                 Ok(machine) => Tried::Made(machine),
                 Err(error) => Tried::Unclear(None, error),
             };
+            if let Tried::Unclear(_, error) = &tried {
+                self.start.unclear = Some(error.clone());
+            }
         }
         if !self.settle(&tried)? {
             if self.start.attempt.is_none() {
@@ -1147,6 +1252,9 @@ impl Starts {
                 (State::Chosen | State::Giving | State::Waiting, _) | (State::Asked, Some(_)) => {
                     true
                 }
+                (State::Asked, None) => {
+                    start.tries_again() || start.may_try_again() && start.is_given_up()
+                }
                 (State::Made, _) => start.is_left() || start.cancels,
                 (State::Done, _) => start.moves.is_some(),
                 (State::Refused, Some(attempt)) => {
@@ -1374,6 +1482,7 @@ impl Starts {
         starts.retain(|start| {
             matches!(start.state, State::Waiting | State::Chosen | State::Made)
                 || start.state == State::Asked && start.attempt.is_some()
+                || start.may_try_again()
         });
         if starts.is_empty() {
             return Err(format!("nothing called {name} waits or is being started"));
@@ -1386,6 +1495,14 @@ impl Starts {
             }
         }
         Ok(())
+    }
+
+    /// One of which nobody knows whether it has a machine, and that still has something to do.
+    pub fn unclear_one(&self, name: &str) -> Option<Held> {
+        let mut starts = self.read().starts.into_iter();
+        let start = starts.find(|start| start.may_try_again() && start.is_called(name))?;
+        self.take(&start.id)
+            .filter(|held| held.start.may_try_again())
     }
 
     /// A machine of this name that is not ready and that no process works on.
@@ -1593,8 +1710,13 @@ impl Starts {
             let mut held = self
                 .take(&start.id)
                 .ok_or_else(|| format!("{name} is being made just now"))?;
-            held.start.state = State::Refused;
-            held.save()?;
+            if held.start.tries_again() {
+                // The user knows that there is none, so it goes on at once.
+                held.begin_again()?;
+            } else {
+                held.start.state = State::Refused;
+                held.save()?;
+            }
             released += 1;
         }
         Ok(released)
@@ -1613,7 +1735,7 @@ impl Starts {
 
 /// Let another machine have the name of a start that nobody can look for, once its provider lists
 /// none of that name. It may still have made one, so that what is reserved stays.
-async fn free_name(providers: &Providers<'_>, mut held: Held) -> Result<(), String> {
+pub async fn free_name(providers: &Providers<'_>, held: &mut Held) -> Result<(), String> {
     let start = &held.start;
     if start.name_is_free || !start.is_shown(Clock::now()) {
         return Ok(());
@@ -1621,7 +1743,14 @@ async fn free_name(providers: &Providers<'_>, mut held: Held) -> Result<(), Stri
     let provider = providers.named(&start.commitment.provider).await?;
     let list = tokio::time::timeout(LIST_LIMIT, provider.machines()).await;
     let list = list.map_err(|_| provider.says("did not list its machines in time"))??;
-    if list.problems.is_empty() && list.machines.iter().all(|one| one.name != start.name) {
+    if list.machines.iter().any(|one| one.name == start.name) {
+        let its = &provider.info.display_name;
+        let told = format!("{its} lists a machine of this name now, which may be the one");
+        if start.unclear.as_ref() != Some(&told) {
+            held.start.unclear = Some(told);
+            held.save()?;
+        }
+    } else if list.problems.is_empty() {
         held.start.name_is_free = true;
         held.save()?;
     }
@@ -1641,6 +1770,27 @@ async fn left_halfway(providers: &Providers<'_>, held: &Held) -> Result<bool, St
         (held.starts).is_gone(&commitment.provider, id, crate::cli::now())?;
     }
     Ok(!is_gone)
+}
+
+/// See to one of which nobody can ask whether it has a machine, and whose process is gone.
+async fn settle_unclear(providers: &Providers<'_>, mut held: Held) -> Result<(), String> {
+    if held.start.unclear.is_none() {
+        let why = "the command that asked for it ended before the answer";
+        held.start.unclear = Some(why.to_owned());
+        held.save()?;
+    }
+    if held.start.may_try_again() && held.start.is_given_up() {
+        held.give_up()?;
+    }
+    free_name(providers, &mut held).await?;
+    if held.start.name_is_free && held.start.tries_again() {
+        eprintln!(
+            "{}: {} lists no such machine, so it is tried once more",
+            held.start.name, held.start.commitment.provider
+        );
+        held.try_again()?;
+    }
+    Ok(())
 }
 
 async fn settle_one(
@@ -1676,7 +1826,7 @@ async fn settle_one(
     }
     if was != State::Made {
         let Some(attempt) = held.start.attempt.clone() else {
-            return free_name(providers, held).await;
+            return settle_unclear(providers, held).await;
         };
         let provider = providers.named(&held.start.commitment.provider).await?;
         let tried = look(provider, &attempt, &held.start.name).await;

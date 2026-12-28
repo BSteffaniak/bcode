@@ -2273,10 +2273,10 @@ async fn look_back(providers: &Providers<'_>) {
     }
     for start in starts.unclear(now()) {
         eprintln!(
-            "{0}: a command that ended asked for it on {1}, and nobody knows yet whether it was \
-             made. Look for it with `bcode machine list`. Limits count it until `bcode machine \
-             queue release {0}`.",
-            start.name, start.commitment.provider
+            "{0}: {1} was asked for it, and nobody knows whether it was made. {2}",
+            start.name,
+            start.commitment.provider,
+            printable_lines(&queue::what_then(&start))
         );
     }
 }
@@ -2652,6 +2652,9 @@ fn release(name: &str) -> Result<bool, String> {
         "{name}: limits no longer count it. There may be a machine: look at `bcode machine list`, \
          and delete it there if so."
     );
+    if Starts::here().waiting(name).is_some() {
+        println!("It is tried again now. `bcode machine queue cancel {name}` gives it up instead.");
+    }
     Ok(true)
 }
 
