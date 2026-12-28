@@ -10,6 +10,7 @@ mod terminal_shell;
 pub use terminal_shell::{TerminalRecoveryAction, TerminalShell};
 
 pub(crate) mod activity;
+mod agent_start;
 pub(crate) mod app;
 pub(crate) mod appearance_picker;
 mod appearance_picker_axes;
@@ -39,7 +40,8 @@ mod execution_picker;
 pub mod model_switcher;
 mod model_switcher_host;
 mod native_setup;
-pub use execution_flow::{ExecutionPickerRequest, run_native_setup_in_shell};
+pub use agent_start::{AgentStart, StartedAgent};
+pub use execution_flow::{ExecutionPickerRequest, run_native_setup_in_shell, start_failure};
 pub use native_setup::{NativeSetupOutcome, harness_instance};
 pub(crate) mod exit_state;
 pub(crate) mod filtered_list;

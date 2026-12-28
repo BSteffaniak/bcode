@@ -1,5 +1,6 @@
 //! TUI app state.
 
+mod agent_start;
 mod monitor;
 mod workspace;
 /// Read-only previews of child sessions.
@@ -407,6 +408,8 @@ pub struct BmuxApp {
     transcript_selection_pinned: bool,
     latest_history_sequence: Option<u64>,
     pending_submissions: PendingSubmissions,
+    /// The external agent that starts for this conversation, until it has its session.
+    starting_agent: Option<agent_start::StartingAgent>,
     /// Answers of page tools since [`Self::take_page_result`].
     page_results: u32,
     /// Text of this client's accepted steering still waiting for its turn, returned to the
@@ -622,6 +625,7 @@ impl BmuxApp {
             transcript_selection_pinned: false,
             latest_history_sequence: None,
             pending_submissions: PendingSubmissions::default(),
+            starting_agent: None,
             page_results: 0,
             own_pending_steering: std::collections::BTreeMap::new(),
             carried_steering: std::collections::BTreeSet::new(),
@@ -3020,6 +3024,9 @@ impl BmuxApp {
                 .as_ref()
                 .map(|model| model.model_id.clone());
         }
+        if let Some(agent) = &self.starting_agent {
+            return Some(agent.model.clone());
+        }
         let model = self
             .session_view
             .snapshot()
@@ -4000,6 +4007,12 @@ impl BmuxApp {
         self.composer_input.buffer_mut().clear();
     }
 
+    /// The submission that was staged last and is not received yet.
+    #[must_use]
+    pub fn staged_submission(&self) -> Option<&PendingSubmission> {
+        self.pending_submissions.sending()
+    }
+
     /// Return the currently pending submission.
     pub fn take_pending_submission(&mut self) -> String {
         self.pending_submissions.take_staged()
@@ -4845,7 +4858,7 @@ impl BmuxApp {
         self.pending_submissions
             .items()
             .iter()
-            .find(|pending| pending.text() == text)
+            .find(|pending| !pending.is_waiting() && pending.text() == text)
     }
 
     /// Whether the committed user message at `sequence` accepts one of this client's pending
@@ -5101,6 +5114,11 @@ impl BmuxApp {
             .execution
             .session_id
             .and(self.managed_composer.label.as_deref())
+            .or_else(|| {
+                self.starting_agent
+                    .as_ref()
+                    .map(|agent| agent.label.as_str())
+            })
     }
 
     /// Explicit managed entry remains managed even when transport/binding is unavailable.

@@ -23,6 +23,8 @@ const MAX_CONFIGURATION_REQUEST: usize = 4096;
 const MAX_SETUP_REQUEST: usize = 256 * 1024;
 /// Upper bound on a configuration response read back from the daemon.
 const MAX_CONFIGURATION_RESPONSE: usize = 1024 * 1024;
+/// Longer than the daemon lets all steps of one start take: listing, sign-in check, and opening.
+const START_ANSWER: std::time::Duration = std::time::Duration::from_mins(2);
 
 /// Managed-only client retaining the normal config, endpoint, state-root and handshake pipeline.
 ///
@@ -82,6 +84,17 @@ impl ManagedSessionClient {
     pub fn with_request_timeout(mut self, request_timeout: std::time::Duration) -> Self {
         self.inner = self.inner.with_request_timeout(request_timeout);
         self
+    }
+
+    /// Wait for the start of an agent until the daemon itself tells how it went.
+    ///
+    /// The daemon gives an agent a limited time for each step of a start and always answers.
+    /// Giving up before that would call a start uncertain that merely goes on. A longer configured
+    /// wait stays, and a lost connection is noticed at once as ever.
+    #[must_use]
+    pub fn waiting_for_start(self) -> Self {
+        let wait = self.request_timeout().max(START_ANSWER);
+        self.with_request_timeout(wait)
     }
 
     /// Return the maximum wait for one application IPC response.

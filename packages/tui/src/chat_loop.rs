@@ -65,11 +65,11 @@ impl DraftAutosave {
     }
 
     pub(super) fn observe(&mut self, chat: &ActiveChat, now: Instant) {
-        let text = chat.app.composer().text();
+        let text = chat.app.unsent_text();
         if text == self.last_seen_text {
             return;
         }
-        text.clone_into(&mut self.last_seen_text);
+        self.last_seen_text = text.into_owned();
         self.dirty = true;
         self.save_at = Some(now + DRAFT_SAVE_DEBOUNCE);
     }
@@ -94,10 +94,11 @@ impl DraftAutosave {
     }
 
     fn pending_save(&self, chat: &ActiveChat) -> Option<(ComposerDraftScope, String)> {
-        if !self.dirty && self.last_saved_text.as_deref() == Some(chat.app.composer().text()) {
+        let text = chat.app.unsent_text();
+        if !self.dirty && self.last_saved_text.as_deref() == Some(&*text) {
             return None;
         }
-        Some((self.scope(chat), chat.app.composer().text().to_owned()))
+        Some((self.scope(chat), text.into_owned()))
     }
 
     pub(super) fn mark_dirty_now(&mut self) {
@@ -419,6 +420,12 @@ pub struct ChatLoopState {
     pub(super) managed_interactions: super::managed_controls::ManagedInteractionTracker,
     pub(super) managed_configure_in_flight: Option<String>,
     managed_open: Option<ManagedOpenRequest>,
+    /// The agent that starts behind this conversation, until the root listens to it.
+    pub(crate) agent_start: Option<crate::AgentStart>,
+    /// The agent has its session; the conversation goes over to it.
+    pub(crate) started_agent: Option<crate::StartedAgent>,
+    /// Asks the root's runner to stop reading the terminal and to say when all is read.
+    pub(crate) input_stop: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) execution_picker: Option<crate::ExecutionPickerRequest>,
     viewport_input_task: Option<tokio::task::JoinHandle<()>>,
     viewport_input_connection:
@@ -544,6 +551,9 @@ impl ChatLoopState {
             managed_interactions: super::managed_controls::ManagedInteractionTracker::default(),
             managed_configure_in_flight: None,
             managed_open: None,
+            agent_start: None,
+            started_agent: None,
+            input_stop: std::sync::Arc::default(),
             execution_picker: None,
             foreground_client,
             passive_client: passive_client.cloned(),
@@ -998,6 +1008,13 @@ impl ChatLoopState {
     #[cfg(test)]
     pub(crate) const fn set_managed_generation_for_test(&mut self, generation: u64) {
         self.managed_generation = Some(generation);
+    }
+
+    /// Commands of the attached external agent.
+    pub(crate) const fn managed_commands(
+        &self,
+    ) -> Option<&bcode_client::ManagedSessionCommandHandle> {
+        self.managed_commands.as_ref()
     }
 
     /// Request from an ordinary root to hand off a session to the managed reattach route.
@@ -5098,13 +5115,14 @@ pub fn apply_config_result(
             }
             loop_state.declarative_streaming_policy = config.presentation.streaming;
             apply_streaming_config(chat, loop_state, streaming_presentation);
-            if chat.app.managed_execution_session().is_none() {
+            if !chat.app.external_agent_only() {
                 chat.replace_effect(TuiEffect::ReconcileAuthSecurity {
                     config: Box::new(config),
                 });
             }
             if chat.viewing_session_id().is_none() {
                 chat.replace_effect(TuiEffect::LoadDraftStatus {
+                    model: !chat.app.external_agent_only(),
                     launch_working_directory: settings.launch_working_directory().to_path_buf(),
                 });
             }
@@ -6118,13 +6136,8 @@ fn recover_managed_preparation(
         return;
     }
     chat.app.acknowledge_managed_composer(submission_id);
-    let newer = chat.app.composer().text();
-    let draft = if newer.is_empty() {
-        message.to_owned()
-    } else {
-        format!("{message}\n{newer}")
-    };
-    chat.app.replace_composer_with(&draft);
+    // Later messages must not overtake this one.
+    chat.app.return_waiting_to_composer(Some(message));
     if let ClientError::Protocol(reason) = error {
         chat.app.set_status(format!("Not sent: {reason}"));
     } else {
@@ -6218,9 +6231,7 @@ fn apply_submit_message_result(
                     chat.app.managed_composer.requests.remove(&submission_id.0);
                     chat.app.forget_native_resends(&submission_id.0);
                     chat.app.acknowledge_managed_composer(submission_id);
-                    if chat.app.composer().text().trim().is_empty() {
-                        chat.app.replace_composer_with(message);
-                    }
+                    chat.app.return_waiting_to_composer(Some(message));
                     chat.app.forget_native_agent_announcement();
                     chat.app.set_status(format!(
                         "Could not confirm delivery ({error}); the message is back in the composer"
@@ -10375,6 +10386,20 @@ mod appearance_picker_flow_tests;
 /// Open the model switcher, or only ask the user to wait while a turn is running, a managed
 /// conversation is not ready for input, or an external interaction is pending.
 pub fn request_execution_picker(chat: &mut ActiveChat, state: &mut ChatLoopState) {
+    if let Some(agent) = chat.app.starting_agent().filter(|agent| !agent.failed) {
+        // A second choice now could leave two sessions for what was meant as one.
+        let status = format!(
+            "{} is still starting. You can choose another model when it is ready.",
+            agent.label
+        );
+        chat.app.set_status(status);
+        return;
+    }
+    if chat.app.has_waiting_messages() {
+        chat.app
+            .set_status("Your messages are being sent. Try again in a moment.".into());
+        return;
+    }
     if !matches!(chat.app.activity(), super::activity::ActivityState::Idle)
         || (chat.app.managed_execution_session().is_some() && !chat.app.managed_input_ready())
         || !chat.app.pending_external_interactions().is_empty()

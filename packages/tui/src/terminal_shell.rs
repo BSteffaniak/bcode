@@ -12,6 +12,7 @@ use bmux_tui::prelude::{Style, TextBlock, TextWrap};
 use bmux_tui::terminal::Terminal;
 use bmux_tui::terminal_io::TerminalGuard;
 
+use crate::runtime::ChatEnd;
 use crate::{TuiError, TuiLaunchOptions};
 
 /// Caller-owned recovery choice after a normalized error is shown.
@@ -72,6 +73,49 @@ impl Drop for YieldedTerminal<'_> {
     fn drop(&mut self) {
         let _ = self.restore();
     }
+}
+
+/// What a conversation screen opens.
+pub enum Opening {
+    /// An existing session, or a new one of Bcode's own agent for `None`.
+    Session(Option<bcode_session_models::SessionId>),
+    /// An external agent that is starting.
+    Agent(crate::AgentStart),
+}
+
+impl Opening {
+    const fn session(&self) -> Option<bcode_session_models::SessionId> {
+        match self {
+            Self::Session(session_id) => *session_id,
+            Self::Agent(_) => None,
+        }
+    }
+}
+
+/// An attached managed session, with the messages written while its agent started.
+struct ManagedEntry {
+    connection: bcode_client::ManagedSessionConnection,
+    attached: bcode_client::AttachedSessionHistory,
+    waiting: Vec<String>,
+}
+
+/// Attach exactly the session that the start acknowledged.
+async fn attach_started(
+    started: &crate::StartedAgent,
+    request: bcode_session_models::ProjectionWindowRequest,
+) -> Result<
+    (
+        bcode_client::ManagedSessionConnection,
+        bcode_client::AttachedSessionHistory,
+    ),
+    TuiError,
+> {
+    let (connection, attached) = bcode_client::ManagedSessionClient::default_endpoint()
+        .attach_session_projection_window(started.session_id, request)
+        .await?;
+    let binding = connection.binding().await?;
+    validate_selected_target(started.target.as_ref(), &binding.target)?;
+    Ok((connection, attached))
 }
 
 fn validate_selected_attachment(
@@ -213,48 +257,58 @@ impl TerminalShell {
         plugins: &[bcode_plugin::StaticBundledPlugin],
         options: TuiLaunchOptions,
     ) -> Result<(), TuiError> {
-        Box::pin(self.run_chat_with_draft(session_id, plugins, options, None)).await
+        Box::pin(self.run_opening(Opening::Session(session_id), plugins, options, None)).await
     }
 
+    /// Open the conversation of an agent that is starting, at once. It takes text meanwhile and
+    /// goes over to the agent's session when that is there.
+    ///
+    /// # Errors
+    /// Returns client, configuration, plugin, or terminal errors. A start that fails is told in
+    /// the conversation instead.
     #[allow(clippy::future_not_send)]
-    pub(crate) async fn run_chat_with_draft(
+    pub async fn run_agent_start(
         &mut self,
-        session_id: Option<bcode_session_models::SessionId>,
+        start: crate::AgentStart,
+        plugins: &[bcode_plugin::StaticBundledPlugin],
+        options: TuiLaunchOptions,
+    ) -> Result<(), TuiError> {
+        Box::pin(self.run_opening(Opening::Agent(start), plugins, options, None)).await
+    }
+
+    /// Load what the conversation is drawn with in the background, so that it opens at once later.
+    /// This starts no agent and changes nothing.
+    pub fn preload_chat(&self, plugins: &[bcode_plugin::StaticBundledPlugin]) {
+        if self.selected_frontend.is_none() {
+            let plugins = plugins.to_vec();
+            tokio::spawn(async move {
+                let _ = crate::runtime::prepare_presentation(&plugins).await;
+            });
+        }
+    }
+
+    /// Run conversations until the user closes one, going from one to the next as they choose.
+    #[allow(clippy::future_not_send)]
+    pub(crate) async fn run_opening(
+        &mut self,
+        mut opening: Opening,
         plugins: &[bcode_plugin::StaticBundledPlugin],
         options: TuiLaunchOptions,
         mut draft: Option<String>,
     ) -> Result<(), TuiError> {
-        let mut session_id = session_id;
         loop {
             let result =
-                Box::pin(self.run_chat_screen(session_id, plugins, options, draft.take())).await;
-            let request = complete_runtime_screen(&mut self.handoff_blocked, result)?;
-            let Some(request) = request else {
-                return Ok(());
-            };
-            session_id = match Box::pin(self.select_execution(&request)).await {
-                Ok(target) => target,
-                Err(error) => {
-                    // Protocol messages are already written for the user; skip the wrapper text.
-                    let reason = match &error {
-                        crate::TuiError::Client(bcode_client::ClientError::Protocol(message)) => {
-                            message.clone()
-                        }
-                        other => other.to_string(),
-                    };
-                    let reason = if reason.ends_with('.') {
-                        reason
-                    } else {
-                        format!("{reason}.")
-                    };
-                    self.show_error_without_retry(&format!(
-                        "Could not switch: {reason} You are back in your conversation; nothing else changed."
-                    ))
-                    .await?;
-                    request.session_id
+                Box::pin(self.run_chat_screen(opening, plugins, options, draft.take())).await;
+            let request = match complete_runtime_screen(&mut self.handoff_blocked, result)? {
+                ChatEnd::Closed => return Ok(()),
+                ChatEnd::Started(opened) => {
+                    return Box::pin(self.run_started_agent(opened, plugins, options)).await;
                 }
+                ChatEnd::ExecutionPicker(request) => request,
             };
-            if session_id == request.session_id {
+            opening = Box::pin(self.select_or_return(&request)).await?;
+            // Text that belongs to no conversation yet goes along with the choice.
+            if request.session_id.is_none() || opening.session() == request.session_id {
                 draft = Some(request.draft);
             }
             if self.stop_requested() {
@@ -263,14 +317,99 @@ impl TerminalShell {
         }
     }
 
+    /// What to open for `request`; its own conversation if the choice could not be carried out.
+    #[allow(clippy::future_not_send)]
+    pub(crate) async fn select_or_return(
+        &mut self,
+        request: &crate::ExecutionPickerRequest,
+    ) -> Result<Opening, TuiError> {
+        let error = match Box::pin(self.select_execution(request)).await {
+            Ok(opening) => return Ok(opening),
+            Err(error) => error,
+        };
+        // Protocol messages are already written for the user; skip the wrapper text.
+        let reason = match &error {
+            crate::TuiError::Client(bcode_client::ClientError::Protocol(message)) => {
+                message.clone()
+            }
+            other => other.to_string(),
+        };
+        let reason = if reason.ends_with('.') {
+            reason
+        } else {
+            format!("{reason}.")
+        };
+        self.show_error_without_retry(&format!(
+            "Could not switch: {reason} You are back in your conversation; nothing else changed."
+        ))
+        .await?;
+        Ok(Opening::Session(request.session_id))
+    }
+
+    /// Go over to the session of an agent that started behind its conversation.
+    #[allow(clippy::future_not_send)]
+    async fn run_started_agent(
+        &mut self,
+        opened: crate::agent_start::OpenedAgent,
+        plugins: &[bcode_plugin::StaticBundledPlugin],
+        options: TuiLaunchOptions,
+    ) -> Result<(), TuiError> {
+        let crate::agent_start::OpenedAgent {
+            started,
+            draft,
+            waiting,
+        } = opened;
+        let mut texts = waiting.clone();
+        texts.extend((!draft.trim().is_empty()).then(|| draft.clone()));
+        let request =
+            crate::history_flow::initial_transcript_window_request(self.terminal()?.area());
+        // The terminal is not read meanwhile: keys stay in it for the session's own screen.
+        let attached = attach_started(&started, request).await;
+        let error = match attached {
+            Ok((connection, mut attached)) => {
+                if !draft.is_empty() {
+                    attached.draft = Some(draft);
+                }
+                return Box::pin(self.run_managed_chat_bound(
+                    bcode_client::ManagedSessionClient::default_endpoint(),
+                    started.session_id,
+                    started.target,
+                    plugins,
+                    options,
+                    Some(ManagedEntry {
+                        connection,
+                        attached,
+                        waiting,
+                    }),
+                ))
+                .await;
+            }
+            Err(error) => error,
+        };
+        self.show_error_without_retry(&format!(
+            "The agent has started, but its conversation could not be opened: {error}. Open it from Sessions. Nothing was sent; your text is kept in a new conversation."
+        ))
+        .await?;
+        if self.stop_requested() {
+            return Ok(());
+        }
+        Box::pin(self.run_opening(
+            Opening::Session(None),
+            plugins,
+            options,
+            (!texts.is_empty()).then(|| texts.join("\n\n")),
+        ))
+        .await
+    }
+
     #[allow(clippy::future_not_send)]
     async fn run_chat_screen(
         &mut self,
-        session_id: Option<bcode_session_models::SessionId>,
+        opening: Opening,
         plugins: &[bcode_plugin::StaticBundledPlugin],
         options: TuiLaunchOptions,
         draft: Option<String>,
-    ) -> Result<Option<crate::ExecutionPickerRequest>, TuiError> {
+    ) -> Result<ChatEnd, TuiError> {
         self.chat_opened = true;
         // An explicit selection is one launch's executable authority; a later chat
         // screen in this shell (for example after switching sessions) must not
@@ -292,6 +431,21 @@ impl TerminalShell {
                 }
             }
         };
+        let session_id = match opening {
+            Opening::Session(session_id) => session_id,
+            Opening::Agent(start) => {
+                // No progress screen here: it would take the keys that are meant for the composer.
+                return Box::pin(crate::runtime::run_starting_chat(
+                    &mut self.terminal()?,
+                    start,
+                    Box::pin(preparation).await?,
+                    plugins,
+                    options,
+                    draft.unwrap_or_default(),
+                ))
+                .await;
+            }
+        };
         // Connecting and loading the presentation are independent; neither waits on the other.
         let Some((connection, presentation)) = Box::pin(self.wait(
             "Opening the conversation…",
@@ -304,10 +458,10 @@ impl TerminalShell {
         ))
         .await?
         else {
-            return Ok(None);
+            return Ok(ChatEnd::Closed);
         };
         if self.stop_requested() {
-            return Ok(None);
+            return Ok(ChatEnd::Closed);
         }
         Box::pin(crate::runtime::run_prepared_chat_with_presentation(
             &mut self.terminal()?,
@@ -358,7 +512,7 @@ impl TerminalShell {
         plugins: &[bcode_plugin::StaticBundledPlugin],
         options: TuiLaunchOptions,
     ) -> Result<(), TuiError> {
-        self.run_managed_chat_bound(client, session_id, None, plugins, options)
+        self.run_managed_chat_bound(client, session_id, None, plugins, options, None)
             .await
     }
 
@@ -381,38 +535,61 @@ impl TerminalShell {
             .session_id()
             .parse()
             .map_err(|_| io::Error::other("Invalid selected session identity"))?;
-        self.run_managed_chat_bound(client, session_id, Some(target), plugins, options)
+        self.run_managed_chat_bound(client, session_id, Some(target), plugins, options, None)
             .await
+    }
+
+    /// Attach a managed session; `None` when the user closed Bcode meanwhile.
+    #[allow(clippy::future_not_send)]
+    async fn managed_entry(
+        &mut self,
+        client: bcode_client::ManagedSessionClient,
+        session_id: bcode_session_models::SessionId,
+    ) -> Result<Option<ManagedEntry>, TuiError> {
+        let request =
+            crate::history_flow::initial_transcript_window_request(self.terminal()?.area());
+        let prepared = Box::pin(self.prepare_managed_chat(client, session_id, request)).await?;
+        if self.stop_requested() {
+            return Ok(None);
+        }
+        Ok(prepared.map(|(connection, attached)| ManagedEntry {
+            connection,
+            attached,
+            waiting: Vec::new(),
+        }))
     }
 
     #[allow(clippy::future_not_send)]
     async fn run_managed_chat_bound(
         &mut self,
-        client: bcode_client::ManagedSessionClient,
+        mut client: bcode_client::ManagedSessionClient,
         session_id: bcode_session_models::SessionId,
-        selected_target: Option<bcode_harness_models::HarnessSessionTarget>,
+        mut selected_target: Option<bcode_harness_models::HarnessSessionTarget>,
         plugins: &[bcode_plugin::StaticBundledPlugin],
         options: TuiLaunchOptions,
+        mut started: Option<ManagedEntry>,
     ) -> Result<(), TuiError> {
         self.chat_opened = true;
         let expected_config = bcode_config::encode_effective_config(&bcode_config::load_config()?)?;
         let mut expected_binding = None;
-        let mut client = client;
-        let mut selected_target = selected_target;
         let mut budget = crate::runtime::ManagedReentryBudget::default();
         let mut status = None;
         loop {
             require_unchanged_config(&expected_config)?;
-            let request =
-                crate::history_flow::initial_transcript_window_request(self.terminal()?.area());
-            let Some((connection, attached)) =
-                Box::pin(self.prepare_managed_chat(client, session_id, request)).await?
-            else {
-                return Ok(());
+            let entry = if let Some(entry) = started.take() {
+                status = Some("Ready".to_owned());
+                entry
+            } else {
+                let Some(entry) = Box::pin(self.managed_entry(client, session_id)).await? else {
+                    return Ok(());
+                };
+                entry
             };
-            if self.stop_requested() {
-                return Ok(());
-            }
+            let ManagedEntry {
+                connection,
+                attached,
+                waiting,
+            } = entry;
             let binding = connection.binding().await?;
             validate_selected_target(selected_target.as_ref(), &binding.target)?;
             let claim = (binding.instance, binding.target.generation());
@@ -435,6 +612,7 @@ impl TerminalShell {
                 plugins,
                 options,
                 status.take(),
+                waiting,
             ))
             .await?;
             let target = crate::runtime::ManagedJourneyTarget {

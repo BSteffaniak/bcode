@@ -22,6 +22,57 @@ impl PendingSubmissions {
         self.items.push(PendingSubmission::new(text));
     }
 
+    /// Keep `text` until the agent can take it.
+    pub fn hold(&mut self, text: String) {
+        self.items.push(PendingSubmission::waiting(text));
+    }
+
+    /// Texts that wait for the agent, oldest first.
+    pub fn waiting(&self) -> impl Iterator<Item = &str> {
+        self.items
+            .iter()
+            .filter(|item| item.is_waiting())
+            .map(PendingSubmission::text)
+    }
+
+    /// Stage the oldest waiting text, unless a submission is in flight: one after the other keeps
+    /// their order.
+    pub fn stage_waiting(&mut self) -> bool {
+        if self.sending().is_some() {
+            return false;
+        }
+        let Some(next) = self.items.iter_mut().find(|item| item.is_waiting()) else {
+            return false;
+        };
+        next.mark_sending();
+        self.staged = Some(next.text().to_owned());
+        true
+    }
+
+    /// The newest submission in flight, which is the staged one if any is staged.
+    #[must_use]
+    pub fn sending(&self) -> Option<&PendingSubmission> {
+        self.items.iter().rev().find(|item| {
+            matches!(
+                item.state(),
+                super::pending_submission::PendingSubmissionState::Sending
+            )
+        })
+    }
+
+    /// Take all waiting texts out, oldest first.
+    pub fn take_waiting(&mut self) -> Vec<String> {
+        let texts = self.waiting().map(str::to_owned).collect();
+        self.items.retain(|item| !item.is_waiting());
+        texts
+    }
+
+    /// Take the newest waiting text out.
+    pub fn take_newest_waiting(&mut self) -> Option<String> {
+        let index = self.items.iter().rposition(PendingSubmission::is_waiting)?;
+        Some(self.items.remove(index).text().to_owned())
+    }
+
     /// Take the currently staged submission.
     pub fn take_staged(&mut self) -> String {
         self.staged.take().unwrap_or_default()
@@ -64,10 +115,40 @@ impl PendingSubmissions {
         self.items.retain(|item| item.id() != id);
     }
 
-    /// Remove a pending submission by text.
+    /// Remove a sent submission by text. A waiting one with the same text was not sent.
     pub fn remove(&mut self, text: &str) {
-        if let Some(index) = self.items.iter().position(|pending| pending.text() == text) {
+        if let Some(index) = self
+            .items
+            .iter()
+            .position(|pending| !pending.is_waiting() && pending.text() == text)
+        {
             self.items.remove(index);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PendingSubmissions;
+
+    #[test]
+    fn waiting_messages_go_out_one_after_the_other_in_order() {
+        let mut pending = PendingSubmissions::default();
+        for text in ["same", "same", "last"] {
+            pending.hold(text.to_owned());
+        }
+        assert!(pending.stage_waiting());
+        assert_eq!(pending.take_staged(), "same");
+        assert!(!pending.stage_waiting(), "one is on its way");
+        // The first is confirmed by its text; the equal one still waits.
+        pending.remove("same");
+        assert_eq!(pending.waiting().collect::<Vec<_>>(), ["same", "last"]);
+        assert!(pending.stage_waiting());
+        let id = pending.sending().unwrap().id().clone();
+        pending.mark_queued_id(&id);
+        assert!(pending.stage_waiting(), "the agent's queue has the second");
+        assert_eq!(pending.take_staged(), "last");
+        assert_eq!(pending.waiting().count(), 0);
+        assert!(!pending.stage_waiting() && pending.take_waiting().is_empty());
     }
 }

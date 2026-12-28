@@ -17,12 +17,23 @@ use super::app::{BmuxApp, ManagedExitRequest};
 use super::effects::{TuiEffect, TuiEffectQueue};
 use super::{TuiError, chat_loop, history_flow, root_program, session_flow};
 
+/// Why the conversation gave the terminal back.
+#[derive(Debug)]
+pub enum ChatEnd {
+    /// The user closed it.
+    Closed,
+    /// A choice needs the shell to carry it out.
+    ExecutionPicker(crate::ExecutionPickerRequest),
+    /// The agent that started behind the conversation has its session.
+    Started(crate::agent_start::OpenedAgent),
+}
+
 /// Attach to a session and run the active chat loop.
 #[allow(clippy::future_not_send, dead_code)]
 pub async fn run_event_loop<W: Write + Send>(
     terminal: &mut Terminal<&mut W>,
     session_id: Option<SessionId>,
-) -> Result<Option<crate::ExecutionPickerRequest>, TuiError> {
+) -> Result<ChatEnd, TuiError> {
     Box::pin(run_event_loop_with_static_bundled(
         terminal,
         session_id,
@@ -49,7 +60,8 @@ pub async fn run_prepared_plugin_surface<W: Write>(
             prepare_plugin_surface_model(terminal, plugin_id.clone(), surface, presentation);
         root_program::runtime(terminal, model)
     };
-    let mut model = Box::pin(root_program::run(runtime, handle)).await?;
+    let input_stop = std::sync::Arc::default();
+    let mut model = Box::pin(root_program::run(runtime, handle, input_stop)).await?;
     let outcome = model
         .take_plugin_surface_result()
         .filter(|(closed_plugin_id, _)| closed_plugin_id == &plugin_id)
@@ -75,6 +87,7 @@ fn prepare_plugin_surface_model<W: Write>(
         &super::static_bundled_plugins(),
         super::TuiLaunchOptions::default(),
         presentation,
+        None,
     );
     let passive_client = client
         .clone()
@@ -95,7 +108,7 @@ pub async fn run_event_loop_with_static_bundled<W: Write + Send>(
     session_id: Option<SessionId>,
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
     launch_options: super::TuiLaunchOptions,
-) -> Result<Option<crate::ExecutionPickerRequest>, TuiError> {
+) -> Result<ChatEnd, TuiError> {
     let connection = prepare_connection(session_id).await?;
     Box::pin(run_prepared_chat(
         terminal,
@@ -135,7 +148,7 @@ pub async fn run_prepared_chat<W: Write + Send>(
     connection: PreparedConnection,
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
     launch_options: super::TuiLaunchOptions,
-) -> Result<Option<crate::ExecutionPickerRequest>, TuiError> {
+) -> Result<ChatEnd, TuiError> {
     let PreparedConnection {
         session_id,
         publisher,
@@ -146,7 +159,7 @@ pub async fn run_prepared_chat<W: Write + Send>(
     if let Some(warning) = warning {
         initialized.chat.app.set_status(warning);
     }
-    Box::pin(run_root(terminal, initialized, publisher)).await
+    Box::pin(run_root(terminal, initialized, publisher, None)).await
 }
 
 /// Configuration and plugin resources prepared without constructing terminal or session state.
@@ -396,13 +409,14 @@ pub async fn run_prepared_chat_with_presentation<W: Write + Send>(
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
     launch_options: super::TuiLaunchOptions,
     draft: Option<String>,
-) -> Result<Option<crate::ExecutionPickerRequest>, TuiError> {
+) -> Result<ChatEnd, TuiError> {
     let mut initialized = initialize_tui_with_presentation(
         terminal.area(),
         connection.session_id,
         static_plugins,
         launch_options,
         presentation,
+        None,
     );
     if let Some(draft) = draft {
         initialized.chat.app.replace_composer_with(&draft);
@@ -410,7 +424,32 @@ pub async fn run_prepared_chat_with_presentation<W: Write + Send>(
     if let Some(warning) = connection.warning {
         initialized.chat.app.set_status(warning);
     }
-    Box::pin(run_root(terminal, initialized, connection.publisher)).await
+    Box::pin(run_root(terminal, initialized, connection.publisher, None)).await
+}
+
+/// Open the conversation of an agent that is still starting, with `draft` in the composer.
+///
+/// Nothing is waited for: the daemon is not needed to write, and the start runs already.
+pub async fn run_starting_chat<W: Write + Send>(
+    terminal: &mut Terminal<&mut W>,
+    start: crate::AgentStart,
+    presentation: PreparedPresentation,
+    static_plugins: &[bcode_plugin::StaticBundledPlugin],
+    launch_options: super::TuiLaunchOptions,
+    draft: String,
+) -> Result<ChatEnd, TuiError> {
+    let mut initialized = initialize_tui_with_presentation(
+        terminal.area(),
+        None,
+        static_plugins,
+        launch_options,
+        presentation,
+        Some(&start),
+    );
+    if !draft.is_empty() {
+        initialized.chat.app.replace_composer_with(&draft);
+    }
+    Box::pin(run_root(terminal, initialized, None, Some(start))).await
 }
 
 struct InitializedTui {
@@ -433,6 +472,7 @@ fn initialize_tui(
         static_plugins,
         launch_options,
         load_presentation(static_plugins, None),
+        None,
     )
 }
 
@@ -460,6 +500,7 @@ fn initialize_tui_with_presentation(
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
     launch_options: super::TuiLaunchOptions,
     presentation: PreparedPresentation,
+    start: Option<&crate::AgentStart>,
 ) -> InitializedTui {
     let PreparedPresentation {
         config,
@@ -489,6 +530,9 @@ fn initialize_tui_with_presentation(
     match presentation {
         Ok(presentation) => app.set_plugin_presentation(presentation),
         Err(error) => app.set_status(format!("plugin presentation unavailable: {error}")),
+    }
+    if let Some(start) = start {
+        app.begin_agent_start(start.label.clone(), start.model.clone());
     }
     let agents = session_flow::AgentCatalog::default();
     agents.refresh_app_agent_metadata(&mut app);
@@ -532,7 +576,7 @@ fn initialize_tui_with_presentation(
             super::render::transcript_area_for_frame(&chat.app, terminal_area),
         );
         session_flow::start_switch_session(&mut chat, session_id, initial_window_request);
-    } else {
+    } else if start.is_none() {
         chat.app.set_status("New draft".to_owned());
     }
     // Last, because opening a session replaces the app that holds the message. If the open fails,
@@ -569,7 +613,8 @@ fn apply_initial_config(
         chat.start_effect(TuiEffect::LoadConfig);
         return (bcode_config::PresentationStreamingConfig::default(), None);
     };
-    if chat.app.managed_execution_session().is_none() {
+    // An external agent runs under its own account; Bcode's providers are not looked at for it.
+    if !chat.app.external_agent_only() {
         chat.app.interactive_history = config.startup_snapshot.clone().map(|selection| {
             crate::interactive_history::InteractiveHistory::new(
                 selection,
@@ -633,7 +678,7 @@ fn apply_initial_config(
     {
         chat.start_effect(TuiEffect::AnnounceExternalConnections);
     }
-    if chat.app.managed_execution_session().is_none() {
+    if !chat.app.external_agent_only() {
         chat.start_effect(TuiEffect::ReconcileAuthSecurity {
             config: Box::new(config),
         });
@@ -641,6 +686,7 @@ fn apply_initial_config(
     if session_id.is_none() {
         chat.start_effect(TuiEffect::LoadDraftStatus {
             launch_working_directory: launch_working_directory.to_path_buf(),
+            model: !chat.app.external_agent_only(),
         });
     }
     (declarative, effective_override)
@@ -875,6 +921,8 @@ struct ManagedEntryNotes {
     /// Why resuming the native agent failed: the conversation opens read-only with this
     /// reason, and is not resumed again in this journey.
     resume_unavailable: Option<String>,
+    /// Messages written while the agent started, oldest first; sent by the first entry.
+    waiting: Vec<String>,
 }
 
 impl ManagedEntryNotes {
@@ -883,6 +931,7 @@ impl ManagedEntryNotes {
         Self {
             status: self.status.take(),
             resume_unavailable: self.resume_unavailable.clone(),
+            waiting: std::mem::take(&mut self.waiting),
         }
     }
 
@@ -1112,6 +1161,7 @@ pub async fn run_managed_chat<W: Write + Send>(
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
     launch_options: super::TuiLaunchOptions,
     status: Option<String>,
+    waiting: Vec<String>,
 ) -> Result<ManagedChatExit, TuiError> {
     Box::pin(run_managed_chat_bound(
         terminal,
@@ -1123,6 +1173,7 @@ pub async fn run_managed_chat<W: Write + Send>(
         ManagedEntryNotes {
             status,
             resume_unavailable: None,
+            waiting,
         },
     ))
     .await
@@ -1141,6 +1192,7 @@ async fn run_managed_chat_bound<W: Write + Send>(
     let ManagedEntryNotes {
         status,
         resume_unavailable,
+        waiting,
     } = notes;
     let session_id = connection.session_id();
     if attached.session.id != session_id {
@@ -1232,7 +1284,10 @@ async fn run_managed_chat_bound<W: Write + Send>(
         // Agent selection maps a read-only agent to the native plan mode, which needs the
         // catalog: without it `/plan` would change only Bcode's agent.
         chat.start_effect(TuiEffect::LoadAgentCatalog);
-        match commands.auth_flow().await {
+        // A given status says already what matters, and sending checks the sign-in itself. Asking
+        // the agent here would hold up the first frame.
+        if status.is_none() {
+            match commands.auth_flow().await {
         Ok(mut auth) => match auth.readiness().await {
             Ok(status) if matches!(status.readiness, bcode_provider_auth_models::managed::AuthReadiness::Ready | bcode_provider_auth_models::managed::AuthReadiness::Verified) => {
                 chat.app.set_status("Managed conversation attached; native authentication is ready".into());
@@ -1242,8 +1297,12 @@ async fn run_managed_chat_bound<W: Write + Send>(
         },
         Err(_) => chat.app.set_status("Managed conversation attached; native authentication channel is unavailable".into()),
     }
+        }
         if let Some(status) = status {
             chat.app.set_status(status);
+        }
+        for message in waiting {
+            chat.app.hold_message(message);
         }
         if let Some(reason) = resume_unavailable {
             chat.app.mark_managed_resume_unavailable(reason);
@@ -1298,6 +1357,20 @@ async fn finish_managed_attachment(
     result
 }
 
+fn managed_root_model(
+    chat: session_flow::ActiveChat,
+    settings: chat_loop::TuiRuntimeSettings,
+    loop_state: chat_loop::ChatLoopState,
+) -> root_program::BcodeRuntimeModel {
+    let handed_over = chat.app.has_waiting_messages() || !chat.app.composer().is_empty();
+    let mut model = root_program::BcodeRuntimeModel::new(chat, settings, loop_state);
+    if handed_over {
+        // What was written before the session existed is not stored with it yet.
+        model.draft_autosave.mark_dirty_now();
+    }
+    model
+}
+
 // Keep root construction and the returned model in a separate poll frame from
 // presentation/configuration/attachment setup. This is still the same root UI.
 fn run_managed_root_runtime<'a, 'b, W: Write + Send + 'b>(
@@ -1312,15 +1385,22 @@ where
     'b: 'a,
 {
     let run = {
-        let (runtime, handle) = root_program::runtime(
-            terminal,
-            root_program::BcodeRuntimeModel::new(chat, settings, loop_state),
-        );
-        Box::pin(root_program::run(runtime, handle))
+        let input_stop = loop_state.input_stop.clone();
+        let (runtime, handle) =
+            root_program::runtime(terminal, managed_root_model(chat, settings, loop_state));
+        Box::pin(root_program::run(runtime, handle, input_stop))
     };
     Box::pin(async move {
         // run owns the model and drains input/accepted operations before reentry.
         let mut model = run.await?;
+        if model.chat.app.has_waiting_messages() {
+            // Nobody received them: they are this conversation's draft now.
+            let text = model.chat.app.unsent_text().into_owned();
+            if let Some(commands) = model.loop_state.managed_commands() {
+                let save = commands.set_composer_draft(text);
+                let _ = tokio::time::timeout(Duration::from_secs(2), save).await;
+            }
+        }
         let outcome = if let Some(request) = model.loop_state.execution_picker.take() {
             ManagedRootOutcome::ExecutionPicker(request)
         } else if model.chat.app.managed_auth_requested() {
@@ -1362,7 +1442,9 @@ async fn run_root<W: Write + Send>(
     terminal: &mut Terminal<&mut W>,
     initialized: InitializedTui,
     publisher: Option<super::resurrection::Publisher>,
-) -> Result<Option<crate::ExecutionPickerRequest>, TuiError> {
+    start: Option<crate::AgentStart>,
+) -> Result<ChatEnd, TuiError> {
+    let mut start = start;
     let static_plugins = initialized.settings.static_plugins().to_vec();
     let launch_options = initialized.settings.launch_options();
     let mut initialized = initialized;
@@ -1380,12 +1462,24 @@ async fn run_root<W: Write + Send>(
             drop(initialized);
             RootNavigation::Managed(Some(request))
         } else {
-            run_root_runtime(terminal, build_root_model(initialized, publisher.take())).await?
+            let drafts = LaunchDrafts::of(&initialized);
+            let (navigation, unsent) = run_root_runtime(
+                terminal,
+                build_root_model(initialized, publisher.take(), start.take()),
+            )
+            .await?;
+            if let Some(unsent) = unsent {
+                drafts.keep(&navigation, unsent).await;
+            }
+            navigation
         };
         let request = match navigation {
-            RootNavigation::ExecutionPicker(request) => return Ok(Some(request)),
+            RootNavigation::ExecutionPicker(request) => {
+                return Ok(ChatEnd::ExecutionPicker(request));
+            }
+            RootNavigation::Started(opened) => return Ok(ChatEnd::Started(opened)),
             RootNavigation::Managed(Some(request)) => request,
-            RootNavigation::Managed(None) => return Ok(None),
+            RootNavigation::Managed(None) => return Ok(ChatEnd::Closed),
         };
         // The ordinary root found a managed binding: continue in the sealed managed route.
         let end = Box::pin(run_managed_reopen(
@@ -1396,8 +1490,12 @@ async fn run_root<W: Write + Send>(
         ))
         .await?;
         let next_session = match end {
-            ManagedJourneyEnd::Closed | ManagedJourneyEnd::Auth(_) => return Ok(None),
-            ManagedJourneyEnd::ExecutionPicker(request) => return Ok(Some(request)),
+            ManagedJourneyEnd::Closed | ManagedJourneyEnd::Auth(_) => {
+                return Ok(ChatEnd::Closed);
+            }
+            ManagedJourneyEnd::ExecutionPicker(request) => {
+                return Ok(ChatEnd::ExecutionPicker(request));
+            }
             ManagedJourneyEnd::Navigate(target) => target,
             ManagedJourneyEnd::Failed(message) => {
                 initialized =
@@ -1416,9 +1514,50 @@ async fn run_root<W: Write + Send>(
     }
 }
 
+/// The draft of the launch directory, which holds what is written before there is a session.
+struct LaunchDrafts {
+    client: BcodeClient,
+    scope: bcode_session_models::ComposerDraftScope,
+}
+
+impl LaunchDrafts {
+    fn of(initialized: &InitializedTui) -> Self {
+        Self {
+            client: initialized.client.clone(),
+            scope: bcode_session_models::ComposerDraftScope::DraftSession {
+                launch_working_directory: initialized
+                    .settings
+                    .launch_working_directory()
+                    .to_path_buf(),
+            },
+        }
+    }
+
+    /// Settle what was written while an agent started: it goes on with the conversation, or it
+    /// stays for the next time if the conversation was closed.
+    async fn keep(self, navigation: &RootNavigation, unsent: String) {
+        let text = match navigation {
+            RootNavigation::Managed(None) => unsent,
+            _ => String::new(),
+        };
+        let save = async move {
+            if let Err(error) = self.client.set_composer_draft(self.scope, text).await {
+                tracing::debug!(target: "bcode_tui", %error, "could not settle the launch draft");
+            }
+        };
+        if matches!(navigation, RootNavigation::Managed(None)) {
+            // The program ends after this.
+            let _ = tokio::time::timeout(Duration::from_secs(2), save).await;
+        } else {
+            tokio::spawn(save);
+        }
+    }
+}
+
 fn build_root_model(
     initialized: InitializedTui,
     publisher: Option<super::resurrection::Publisher>,
+    start: Option<crate::AgentStart>,
 ) -> root_program::BcodeRuntimeModel {
     let passive_client = initialized
         .client
@@ -1431,6 +1570,7 @@ fn build_root_model(
     );
     loop_state.declarative_streaming_policy = initialized.declarative_streaming_policy;
     loop_state.streaming_presentation_override = initialized.streaming_presentation_override;
+    loop_state.agent_start = start;
     let mut model =
         root_program::BcodeRuntimeModel::new(initialized.chat, initialized.settings, loop_state);
     model.resurrection = publisher;
@@ -1438,6 +1578,7 @@ fn build_root_model(
 }
 
 enum RootNavigation {
+    Started(crate::agent_start::OpenedAgent),
     Managed(Option<chat_loop::ManagedOpenRequest>),
     ExecutionPicker(crate::ExecutionPickerRequest),
 }
@@ -1447,18 +1588,31 @@ enum RootNavigation {
 fn run_root_runtime<W: Write>(
     terminal: &mut Terminal<&mut W>,
     model: root_program::BcodeRuntimeModel,
-) -> impl std::future::Future<Output = Result<RootNavigation, TuiError>> {
+) -> impl std::future::Future<Output = Result<(RootNavigation, Option<String>), TuiError>> {
+    let input_stop = model.loop_state.input_stop.clone();
     let (runtime, handle) = root_program::runtime(terminal, model);
-    let run = Box::pin(root_program::run(runtime, handle));
+    let run = Box::pin(root_program::run(runtime, handle, input_stop));
     async move {
         let mut model = run.await?;
-        Ok(
-            if let Some(request) = model.loop_state.execution_picker.take() {
-                RootNavigation::ExecutionPicker(request)
-            } else {
-                RootNavigation::Managed(model.loop_state.take_managed_open())
-            },
-        )
+        // Read before the conversation's parts are taken out of it.
+        let unsent = model
+            .chat
+            .app
+            .starting_agent()
+            .is_some()
+            .then(|| model.chat.app.unsent_text().into_owned());
+        let navigation = if let Some(request) = model.loop_state.execution_picker.take() {
+            RootNavigation::ExecutionPicker(request)
+        } else if let Some(started) = model.loop_state.started_agent.take() {
+            RootNavigation::Started(crate::agent_start::OpenedAgent {
+                started,
+                waiting: model.chat.app.take_waiting_messages(),
+                draft: model.chat.app.composer().text().to_owned(),
+            })
+        } else {
+            RootNavigation::Managed(model.loop_state.take_managed_open())
+        };
+        Ok((navigation, unsent))
     }
 }
 
@@ -2295,6 +2449,7 @@ mod saved_appearance_tests {
                     contrast: Ok(std::collections::BTreeMap::new()),
                 },
             },
+            None,
         )
     }
 
@@ -2356,7 +2511,7 @@ mod saved_appearance_tests {
         use bmux_tui_runtime::{Program as _, RuntimeEvent};
         for replaced in [false, true] {
             let first = bcode_session_models::SessionId::new();
-            let mut model = super::build_root_model(start_with_mistyped_binding(first), None);
+            let mut model = super::build_root_model(start_with_mistyped_binding(first), None, None);
             let mut opening = first;
             if replaced {
                 opening = bcode_session_models::SessionId::new();

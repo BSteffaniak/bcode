@@ -33,6 +33,26 @@ impl PendingSubmission {
         }
     }
 
+    /// A message kept until the agent that starts can take it.
+    #[must_use]
+    pub fn waiting(text: String) -> Self {
+        Self {
+            state: PendingSubmissionState::Waiting,
+            ..Self::new(text)
+        }
+    }
+
+    /// Whether this message was not sent yet.
+    #[must_use]
+    pub const fn is_waiting(&self) -> bool {
+        matches!(self.state, PendingSubmissionState::Waiting)
+    }
+
+    /// The waiting message goes out now.
+    pub(super) const fn mark_sending(&mut self) {
+        self.state = PendingSubmissionState::Sending;
+    }
+
     /// Stable submission identity.
     #[must_use]
     pub const fn id(&self) -> &bcode_session_models::SubmissionId {
@@ -60,6 +80,8 @@ impl PendingSubmission {
 /// Pending user message state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingSubmissionState {
+    /// Kept here until the agent has started; nobody has received it.
+    Waiting,
     /// Client request is in flight.
     Sending,
     /// Native harness input the daemon holds until the running native turn ends.
@@ -73,6 +95,7 @@ pub enum PendingSubmissionState {
 #[must_use]
 pub fn pending_label(state: PendingSubmissionState) -> String {
     match state {
+        PendingSubmissionState::Waiting => "sent when the agent is ready".to_owned(),
         PendingSubmissionState::Sending => "sending".to_owned(),
         PendingSubmissionState::Queued { queue_position } => queue_position.map_or_else(
             || "Follow-up · queued".to_owned(),

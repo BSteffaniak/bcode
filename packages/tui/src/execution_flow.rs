@@ -4,7 +4,8 @@
 mod tests;
 
 use crate::model_switcher::inventory::Access;
-use crate::{TerminalShell, TuiError};
+use crate::terminal_shell::Opening;
+use crate::{StartedAgent, TerminalShell, TuiError};
 use bcode_harness_models::{HarnessInstance, HarnessOpenRequest};
 use bcode_model::execution::{ExecutionModelSelection, ExecutionRoute};
 use bcode_session_models::SessionId;
@@ -130,24 +131,19 @@ impl TerminalShell {
         plugins: &[bcode_plugin::StaticBundledPlugin],
         options: crate::TuiLaunchOptions,
     ) -> Result<(), TuiError> {
-        let target = match Box::pin(self.select_execution(&request)).await {
-            Ok(target) => target,
-            Err(error) => {
-                self.show_error_without_retry(&format!(
-                    "Execution selection failed: {error}. No fallback was selected."
-                ))
-                .await?;
-                request.session_id
-            }
+        let opening = Box::pin(self.select_or_return(&request)).await?;
+        let keep = match &opening {
+            Opening::Session(session_id) => *session_id == request.session_id,
+            Opening::Agent(_) => request.session_id.is_none(),
         };
-        let draft = (target == request.session_id).then_some(request.draft);
-        Box::pin(self.run_chat_with_draft(target, plugins, options, draft)).await
+        let draft = keep.then_some(request.draft);
+        Box::pin(self.run_opening(opening, plugins, options, draft)).await
     }
 
     pub(crate) async fn select_execution(
         &mut self,
         request: &ExecutionPickerRequest,
-    ) -> Result<Option<SessionId>, TuiError> {
+    ) -> Result<Opening, TuiError> {
         let mut pending = request.pending.clone();
         let mut revision = None;
         loop {
@@ -171,43 +167,37 @@ impl TerminalShell {
                 }
             };
             match exit {
-                crate::SwitcherExit::Close => return Ok(request.session_id),
+                crate::SwitcherExit::Close => return Ok(Opening::Session(request.session_id)),
                 crate::SwitcherExit::Setup => {
                     // The conversation goes on, so that the setup offers no other start.
                     run_native_setup_in_shell(self, false, None).await?;
                 }
                 crate::SwitcherExit::Chose(choice) => {
-                    let label = switching_label(&choice);
-                    let area = self.terminal()?.area();
+                    if let ExecutionRoute::ManagedHarness { plugin_id, .. } =
+                        &choice.entry.model.route
+                    {
+                        let label = bcode_session_view::external_projection::harness_display_label(
+                            plugin_id,
+                        );
+                        let model = choice.entry.title().to_owned();
+                        let area = self.terminal()?.area();
+                        let start = start_agent(request.clone(), *choice, area);
+                        return Ok(Opening::Agent(crate::AgentStart::begin(
+                            label, model, start,
+                        )));
+                    }
                     let applied = Box::pin(self.wait(
-                        &label,
-                        Box::pin(async {
-                            let instances = configured_instances().await?;
-                            Box::pin(apply_execution(
-                                request, &choice, &instances, area, revision,
-                            ))
-                            .await
-                        }),
+                        "Switching model…",
+                        Box::pin(apply_provider(request, &choice, revision)),
                     ))
                     .await?;
-                    return Ok(applied.flatten());
+                    return Ok(Opening::Session(applied));
                 }
             }
             if self.stop_requested() {
-                return Ok(request.session_id);
+                return Ok(Opening::Session(request.session_id));
             }
         }
-    }
-}
-
-/// Progress label shown while a chosen execution is applied.
-fn switching_label(choice: &crate::model_switcher::Choice) -> String {
-    match &choice.entry.model.route {
-        ExecutionRoute::ManagedHarness { plugin_id, .. } => format!(
-            "Starting {}…",
-            bcode_session_view::external_projection::harness_display_label(plugin_id)
-        ),
-        ExecutionRoute::ModelProvider { .. } => "Switching model…".to_owned(),
     }
 }
 
@@ -229,99 +219,153 @@ async fn provider_session(
     Ok((id, client.session_model_revision(id).await?))
 }
 
-async fn apply_execution(
+/// Use a model of Bcode's own agent; returns the session that uses it.
+async fn apply_provider(
     request: &ExecutionPickerRequest,
     choice: &crate::model_switcher::Choice,
-    instances: &BTreeMap<String, HarnessInstance>,
-    area: bmux_tui::geometry::Rect,
     revision: Option<u64>,
-) -> Result<Option<SessionId>, TuiError> {
+) -> Result<SessionId, TuiError> {
     let model = &choice.entry.model;
-    let native_model_id = model.native_model_id.clone();
+    let ExecutionRoute::ModelProvider { provider_plugin_id } = &model.route else {
+        return Err(unavailable("Exact execution route required"));
+    };
+    let client = bcode_client::BcodeClient::default_endpoint();
+    let managed = if let Some(id) = request.session_id {
+        client.managed_session_binding(id).await?.is_some()
+    } else {
+        false
+    };
+    let (account, binding) = match &choice.entry.access {
+        Access::Account { account_reference } => (Some(account_reference.clone()), None),
+        Access::Connection { binding_id, .. } => (None, Some(binding_id.clone())),
+        Access::Direct => (None, None),
+        Access::Connect(_) | Access::Setup { .. } => {
+            return Err(unavailable("Complete setup before choosing this model"));
+        }
+    };
+    let (session_id, expected_revision) =
+        provider_session(&client, request, revision, managed).await?;
+    client
+        .set_session_model_checked(
+            session_id,
+            expected_revision,
+            Some(provider_plugin_id.clone()),
+            model.model.model_id.clone(),
+            account,
+            binding,
+        )
+        .await?;
+    if choice.effort.is_some() {
+        client
+            .set_session_reasoning(session_id, choice.effort.clone(), None)
+            .await?;
+    }
+    Ok(session_id)
+}
+
+/// Start the agent of `choice`, or give the conversation's own agent the chosen model.
+async fn start_agent(
+    request: ExecutionPickerRequest,
+    choice: crate::model_switcher::Choice,
+    area: bmux_tui::geometry::Rect,
+) -> Result<StartedAgent, String> {
+    match Box::pin(open_agent(&request, &choice, area)).await {
+        Ok(started) => Ok(started),
+        Err(error) => {
+            let mut reason = start_failure(&error);
+            if request.session_id.is_some() {
+                reason.push_str(". Your earlier conversation is unchanged in Sessions");
+            }
+            Err(reason)
+        }
+    }
+}
+
+/// Why an agent did not start, in words for the user. After an answer that does not tell, a
+/// session may exist, so that the user looks before choosing again.
+#[must_use]
+pub fn start_failure(error: &TuiError) -> String {
+    use bcode_client::ClientError;
+    match error {
+        TuiError::Client(ClientError::Server { code, .. })
+            if code == "managed_session_unavailable" =>
+        {
+            "it did not answer, is not signed in, or no longer offers this model. Setup in the model list signs in".into()
+        }
+        TuiError::Client(ClientError::Server { code, .. })
+            if code == "managed_session_uncertain" || code == "managed_session_deadline" =>
+        {
+            UNKNOWN_START.into()
+        }
+        TuiError::Client(ClientError::Protocol(message)) => message.clone(),
+        TuiError::Client(ClientError::Server { .. }) | TuiError::Io(_) => {
+            crate::failure_reason(error)
+        }
+        error => format!("{}; {UNKNOWN_START}", crate::failure_reason(error)),
+    }
+}
+
+/// Told when nobody can say whether a session was created.
+const UNKNOWN_START: &str =
+    "it is not known whether it started. Look in Sessions before choosing again";
+
+async fn open_agent(
+    request: &ExecutionPickerRequest,
+    choice: &crate::model_switcher::Choice,
+    area: bmux_tui::geometry::Rect,
+) -> Result<StartedAgent, TuiError> {
+    let model = &choice.entry.model;
+    let ExecutionRoute::ManagedHarness { instance_id, .. } = &model.route else {
+        return Err(unavailable("Exact execution route required"));
+    };
+    let instance = configured_instances()
+        .await?
+        .remove(instance_id)
+        .ok_or_else(|| unavailable("Selected instance is no longer configured"))?;
+    let client = bcode_client::ManagedSessionClient::default_endpoint().waiting_for_start();
+    if let Some(id) = request.session_id {
+        // Reuse canonical attachment and configuration for same-instance model changes.
+        if let Some(binding) = client.session_binding(id).await?
+            && binding.instance == instance
+        {
+            let (connection, _) = client
+                .attach_session_projection_window(
+                    id,
+                    crate::history_flow::initial_transcript_window_request(area),
+                )
+                .await?;
+            let commands = connection.command_handle();
+            let result = commands
+                .managed_session_configure(
+                    binding.target.generation(),
+                    uuid::Uuid::new_v4().to_string(),
+                    bcode_harness_models::HarnessSessionSetting::Model {
+                        model_id: model.native_model_id.clone(),
+                    },
+                )
+                .await;
+            commands.detach_commands().await;
+            let response = result?;
+            if !matches!(
+                response.kind,
+                bcode_harness_models::HarnessServiceResponseKind::Acknowledged { .. }
+            ) {
+                return Err(unavailable(
+                    "Native model change was not acknowledged; no fallback",
+                ));
+            }
+            return Ok(StartedAgent {
+                session_id: id,
+                target: None,
+            });
+        }
+    }
     let selection = ExecutionModelSelection {
         model_id: model.model.model_id.clone(),
         route: Some(model.route.clone()),
         account_reference: model.account_reference.clone(),
     };
-    match &selection.route {
-        Some(ExecutionRoute::ModelProvider { provider_plugin_id }) => {
-            let client = bcode_client::BcodeClient::default_endpoint();
-            let managed = if let Some(id) = request.session_id {
-                client.managed_session_binding(id).await?.is_some()
-            } else {
-                false
-            };
-            let (account, binding) = match &choice.entry.access {
-                Access::Account { account_reference } => (Some(account_reference.clone()), None),
-                Access::Connection { binding_id, .. } => (None, Some(binding_id.clone())),
-                Access::Direct => (None, None),
-                Access::Connect(_) | Access::Setup { .. } => {
-                    return Err(unavailable("Complete setup before choosing this model"));
-                }
-            };
-            let (session_id, expected_revision) =
-                provider_session(&client, request, revision, managed).await?;
-            client
-                .set_session_model_checked(
-                    session_id,
-                    expected_revision,
-                    Some(provider_plugin_id.clone()),
-                    selection.model_id.clone(),
-                    account,
-                    binding,
-                )
-                .await?;
-            if choice.effort.is_some() {
-                client
-                    .set_session_reasoning(session_id, choice.effort.clone(), None)
-                    .await?;
-            }
-            Ok(Some(session_id))
-        }
-        Some(ExecutionRoute::ManagedHarness { instance_id, .. }) => {
-            let instance = instances
-                .get(instance_id)
-                .ok_or_else(|| unavailable("Selected instance is no longer configured"))?
-                .clone();
-            let client = bcode_client::ManagedSessionClient::default_endpoint();
-            if let Some(id) = request.session_id {
-                // Reuse canonical attachment and configuration for same-instance model changes.
-                if let Some(binding) = client.session_binding(id).await?
-                    && binding.instance == instance
-                {
-                    let (connection, _) = client
-                        .attach_session_projection_window(
-                            id,
-                            crate::history_flow::initial_transcript_window_request(area),
-                        )
-                        .await?;
-                    let commands = connection.command_handle();
-                    let result = commands
-                        .managed_session_configure(
-                            binding.target.generation(),
-                            uuid::Uuid::new_v4().to_string(),
-                            bcode_harness_models::HarnessSessionSetting::Model {
-                                model_id: native_model_id,
-                            },
-                        )
-                        .await;
-                    commands.detach_commands().await;
-                    let response = result?;
-                    if !matches!(
-                        response.kind,
-                        bcode_harness_models::HarnessServiceResponseKind::Acknowledged { .. }
-                    ) {
-                        return Err(unavailable(
-                            "Native model change was not acknowledged; no fallback",
-                        ));
-                    }
-                    return Ok(Some(id));
-                }
-            }
-            start_managed(request, selection, instance, &client).await
-        }
-        None => Err(unavailable("Exact execution route required")),
-    }
+    start_managed(request, selection, instance, &client).await
 }
 
 async fn start_managed(
@@ -329,7 +373,7 @@ async fn start_managed(
     selection: ExecutionModelSelection,
     instance: HarnessInstance,
     client: &bcode_client::ManagedSessionClient,
-) -> Result<Option<SessionId>, TuiError> {
+) -> Result<StartedAgent, TuiError> {
     let id = SessionId::new();
     let call = managed_start_call(
         instance.clone(),
@@ -360,7 +404,10 @@ async fn start_managed(
     target
         .validate_owner(&id.to_string(), 1)
         .map_err(|_| unavailable("Foreign selected session"))?;
-    Ok(Some(id))
+    Ok(StartedAgent {
+        session_id: id,
+        target: Some(target),
+    })
 }
 
 pub async fn configured_instances() -> Result<BTreeMap<String, HarnessInstance>, TuiError> {
