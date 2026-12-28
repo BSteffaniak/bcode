@@ -32559,15 +32559,7 @@ fn dispatch_prepared_model_tool_batch<'a>(
             &cancel_state.round,
         )
         .await;
-        let answered = on_demand_tools::AnsweredBatch::new(
-            state,
-            session_id,
-            permission_mode,
-            on_demand.as_deref(),
-            &calls,
-        )
-        .await;
-        let runnable = answered.runnable(&calls);
+        let runnable = on_demand_tools::runnable(on_demand.as_deref(), &calls);
         let (sink, sink_receiver, scope) = tool_batch_scope(session_id, calls.len());
         let sink_drain = drain_session_invocation_sink(state, session_id, sink_receiver);
         let invoker =
@@ -32590,19 +32582,32 @@ fn dispatch_prepared_model_tool_batch<'a>(
             agent_id: agent_id.clone(),
         };
         let mut rounds = ToolRoundState::new(1);
-        let runtime = AgentRuntime::new();
         let batch_flow = async {
-            let execution = runtime.execute_prepared_tool_batch_with_host_context(
-                &catalog,
-                &coordinator,
-                &invoker,
-                &runnable,
-                &mut rounds,
-                &permission_context,
-                &host_context,
-                tool_execution,
-                &scope,
-            );
+            let execution = async {
+                let answered = on_demand_tools::AnsweredBatch::new(
+                    state,
+                    session_id,
+                    permission_mode,
+                    on_demand.as_deref(),
+                    &calls,
+                    &scope,
+                )
+                .await;
+                let ran = AgentRuntime::new()
+                    .execute_prepared_tool_batch_with_host_context(
+                        &catalog,
+                        &coordinator,
+                        &invoker,
+                        &runnable,
+                        &mut rounds,
+                        &permission_context,
+                        &host_context,
+                        tool_execution,
+                        &scope,
+                    )
+                    .await?;
+                Ok::<_, RuntimeError>(answered.complete(&calls, ran))
+            };
             let completed = wait_for_server_tool_batch(
                 state,
                 session_id,
@@ -32616,11 +32621,9 @@ fn dispatch_prepared_model_tool_batch<'a>(
             if batch.is_none() {
                 let _ = scope.control().begin_cancellation();
             }
-            let flush = sink.flush().await;
-            (batch, flush)
+            (batch, sink.flush().await)
         };
         let ((batch, flush), ()) = tokio::join!(batch_flow, sink_drain);
-        let batch = batch.map(|batch| answered.complete(&calls, batch));
         settle_model_tool_batch_results(
             state,
             session_id,

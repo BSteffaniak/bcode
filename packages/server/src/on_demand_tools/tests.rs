@@ -29,7 +29,7 @@ fn names_of(names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|name| (*name).to_owned()).collect()
 }
 
-fn split(tools: Vec<ToolDefinition>) -> (Vec<ToolDefinition>, Arc<OnDemandTools>) {
+fn split(tools: Vec<ToolDefinition>) -> (Vec<ToolDefinition>, OnDemandTools) {
     let (sent, held) = OnDemandTools::split(
         tools,
         &names_of(&["shell.run"]),
@@ -299,13 +299,16 @@ fn results_keep_the_order_of_the_calls() {
         call("worktree.make", json!({})),
         call("shell.run", json!({"path": "a"})),
     ];
-    let host = || Some(crate::tool_error("host"));
+    let host = || Some(Ok(crate::tool_error("host")));
     let batch = || AnsweredBatch {
         tools: Some(&tools),
         answers: vec![host(), None, host(), None],
     };
-    let runnable = batch().runnable(&calls);
-    assert_eq!(runnable, [calls[1].clone(), calls[3].clone()]);
+    assert_eq!(
+        runnable(Some(&tools), &calls),
+        [calls[1].clone(), calls[3].clone()]
+    );
+    assert_eq!(runnable(None, &calls), calls);
 
     let ran = |texts: &[&str], settlement| ToolBatchExecutionOutput {
         results: texts

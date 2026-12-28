@@ -387,9 +387,8 @@ async fn a_deny_rule_holds_for_a_tool_called_on_demand() {
     assert_eq!(std::fs::read_to_string(&file).expect("file"), "before\n");
 }
 
-#[tokio::test]
-async fn a_strict_skill_hides_and_refuses_what_it_does_not_name() {
-    let fixture = on_demand();
+/// A session with a strict skill that names only `filesystem.exists`.
+async fn session_with_strict_skill(fixture: &Fixture) -> SessionId {
     let skill = fixture.workspace.path().join(".bcode/skills/rules");
     std::fs::create_dir_all(&skill).expect("skill directory");
     std::fs::write(
@@ -398,7 +397,7 @@ async fn a_strict_skill_hides_and_refuses_what_it_does_not_name() {
          filesystem.exists\n---\nFollow the rules.\n",
     )
     .expect("skill");
-    let session_id = session(&fixture).await;
+    let session_id = session(fixture).await;
     crate::session_operations::activate_skill(
         &fixture.state,
         session_id,
@@ -406,6 +405,13 @@ async fn a_strict_skill_hides_and_refuses_what_it_does_not_name() {
     )
     .await
     .expect("activate");
+    session_id
+}
+
+#[tokio::test]
+async fn a_strict_skill_hides_and_refuses_what_it_does_not_name() {
+    let fixture = on_demand();
+    let session_id = session_with_strict_skill(&fixture).await;
     let prompt = [
         format!(r#"tool-call {FIND_TOOL} {{"query":"filesystem"}}"#),
         envelope("filesystem.exists", &json!({"path": "a"})),
@@ -567,4 +573,37 @@ fn collect_texts(value: &Value, texts: &mut Vec<String>) {
             .for_each(|value| collect_texts(value, texts)),
         _ => {}
     }
+}
+
+#[tokio::test]
+async fn cancelling_does_not_wait_for_a_plugin_that_a_search_waits_for() {
+    let fixture = on_demand();
+    let session_id = session_with_strict_skill(&fixture).await;
+    let stalled = fixture.state.skill_tool_targets.stall().await;
+    let search = format!(r#"tool-call {FIND_TOOL} {{"query":"filesystem"}}"#);
+    let running = start(&fixture.state, session_id, &search, execution("build")).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while recorded_calls(&fixture.state, session_id).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the call is recorded");
+    assert!(
+        fixture
+            .client
+            .cancel_session_turn(session_id)
+            .await
+            .expect("cancel")
+    );
+    let completion = tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("the turn ends while the plugin is still busy")
+        .expect("completion");
+    assert_eq!(completion.outcome, crate::ModelTurnOutcome::Cancelled);
+    drop(stalled);
+    // The call has a result, so the session can go on.
+    let results = tool_results(&fixture.state, session_id).await;
+    assert_eq!(results.len(), 1);
+    assert!(results[0].is_error);
 }

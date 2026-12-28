@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use bcode_agent_runtime::{
     RuntimeError, ToolBatchExecutionOutput, ToolCallSettlement, ToolExecutionOutput,
-    ToolResultTransform,
+    ToolResultTransform, TurnScope,
 };
 use bcode_config::{BcodeConfig, ToolLoadingMode};
 use bcode_model::{ContentBlock, ModelMessage, ToolCall, ToolDefinition, ToolResult};
@@ -110,7 +110,7 @@ pub fn hold_back(
     );
     let (sent, on_demand) = OnDemandTools::split(tools, &always, &groups, result_bytes);
     let mut catalog = Arc::unwrap_or_clone(catalog);
-    catalog.on_demand = on_demand;
+    catalog.on_demand = on_demand.map(Arc::new);
     (sent, Arc::new(catalog))
 }
 
@@ -120,42 +120,48 @@ fn asks_user(policy: &bcode_tool::ToolDiscoveryPolicy) -> bool {
     policy.allows(false, true) && !policy.allows(false, false)
 }
 
+/// Those of `calls` that a tool has to run. Without `tools`, that is every call.
+pub fn runnable(tools: Option<&OnDemandTools>, calls: &[ToolCall]) -> Vec<ToolCall> {
+    calls
+        .iter()
+        .filter(|call| tools.is_none_or(|tools| tools.runs(call)))
+        .cloned()
+        .collect()
+}
+
 /// The calls of one batch that the host answers itself, next to those that have to run.
 pub struct AnsweredBatch<'a> {
     tools: Option<&'a OnDemandTools>,
     /// The host's answer to each call, in the order of the calls.
-    answers: Vec<Option<ToolInvocationResponse>>,
+    answers: Vec<Option<Result<ToolInvocationResponse, RuntimeError>>>,
 }
 
 impl<'a> AnsweredBatch<'a> {
-    /// Answer those of `calls` that no tool runs. Without `tools`, every call has to run.
+    /// Answer those of `calls` that are not [`runnable`].
+    ///
+    /// Skill rules may have to wait for a slow plugin. A cancellation ends that at once, and the
+    /// calls without an answer are cancelled.
     pub async fn new(
         state: &ServerState,
         session_id: SessionId,
         permission_mode: TurnPermissionMode,
         tools: Option<&'a OnDemandTools>,
         calls: &[ToolCall],
+        scope: &TurnScope,
     ) -> Self {
+        let cancellation = scope.control().cancellation();
         let mut answers = Vec::with_capacity(calls.len());
         for call in calls {
             answers.push(match tools {
-                Some(tools) if !tools.runs(call) => {
-                    Some(answer(state, session_id, permission_mode, tools, call).await)
-                }
+                Some(tools) if !tools.runs(call) => Some(tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => Err(RuntimeError::Cancelled),
+                    answer = answer(state, session_id, permission_mode, tools, call) => Ok(answer),
+                }),
                 _ => None,
             });
         }
         Self { tools, answers }
-    }
-
-    /// The calls that have to run.
-    pub fn runnable(&self, calls: &[ToolCall]) -> Vec<ToolCall> {
-        calls
-            .iter()
-            .zip(&self.answers)
-            .filter(|(_, answer)| answer.is_none())
-            .map(|(call, _)| call.clone())
-            .collect()
     }
 
     /// The results of all `calls`, from those of the runnable ones.
@@ -178,7 +184,7 @@ impl<'a> AnsweredBatch<'a> {
         for (call, answer) in calls.iter().zip(self.answers) {
             let (result, settlement) = if let Some(answer) = answer {
                 (
-                    Ok(output(call, answer)),
+                    answer.map(|answer| output(call, answer)),
                     ToolCallSettlement::NeverDispatched,
                 )
             } else {
@@ -251,7 +257,7 @@ impl OnDemandTools {
         always: &BTreeSet<String>,
         groups: &[String],
         result_bytes: usize,
-    ) -> (Vec<ToolDefinition>, Option<Arc<Self>>) {
+    ) -> (Vec<ToolDefinition>, Option<Self>) {
         // These names belong to the host here, and a request must not define a name twice.
         tools.retain(|tool| tool.name != FIND_TOOL && tool.name != CALL_TOOL);
         tools.sort_by(|left, right| left.name.cmp(&right.name));
@@ -270,7 +276,7 @@ impl OnDemandTools {
             result_bytes,
         };
         sent.extend(host_definitions(groups));
-        (sent, Some(Arc::new(on_demand)))
+        (sent, Some(on_demand))
     }
 
     /// The tool of this turn that `name` means: its exact name, or the only one that differs just

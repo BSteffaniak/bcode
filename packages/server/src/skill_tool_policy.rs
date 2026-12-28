@@ -74,6 +74,12 @@ impl CachedTargets {
 }
 
 impl ToolTargetCache {
+    /// Let every question about tool identities wait, as a slow plugin does.
+    #[cfg(test)]
+    pub(super) async fn stall(&self) -> impl Drop + '_ {
+        self.cached.lock().await
+    }
+
     /// The targets for the `published` catalog revision, or those `load` returns with the
     /// revision it discovered.
     async fn get<F>(
