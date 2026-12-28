@@ -41,6 +41,7 @@ pub use bpdl::machine_attempts::{AttemptName, AttemptRequest, AttemptResult, Ref
 pub use bpdl::machine_care::{
     KeptMachine, KeptMachines, LogRequest, MachineAmount, MachineLog, MachineUsage, RenameRequest,
 };
+pub use bpdl::machine_entries::{Entry, EntryAnswer, EntryList, EntryRequest};
 pub use bpdl::machine_kind::{CredentialsConcern, KindOfMachines};
 pub use bpdl::machine_looks::LookAnswer;
 pub use bpdl::machine_notices::{NoticeRequest, Notices};
@@ -71,11 +72,11 @@ pub use bpdl::machine_spending_limit::{
 pub use bpdl::machine_start::{StartRequest, StartResult};
 pub use bpdl::{
     machine_account as account, machine_actions as actions, machine_allowances as allowances,
-    machine_attempts as attempts, machine_care as care, machine_kind as kind,
-    machine_looks as looks, machine_notices as notices, machine_offers as offers,
-    machine_projects as projects, machine_reclaim as reclaim, machine_room as room,
-    machine_sign_in as sign_in, machine_sign_in_page as sign_in_page, machine_sizes as sizes,
-    machine_sleep as sleep, machine_snapshots as snapshots,
+    machine_attempts as attempts, machine_care as care, machine_entries as entries,
+    machine_kind as kind, machine_looks as looks, machine_notices as notices,
+    machine_offers as offers, machine_projects as projects, machine_reclaim as reclaim,
+    machine_room as room, machine_sign_in as sign_in, machine_sign_in_page as sign_in_page,
+    machine_sizes as sizes, machine_sleep as sleep, machine_snapshots as snapshots,
     machine_spending_limit as spending_limit, machine_start as starting,
 };
 
@@ -217,6 +218,11 @@ mod tests {
             "machine-reclaim",
             crate::reclaim::SERVICE_CONTRACT,
             "87edf8884597de40a388f439743a25affe57239b1a8ef20b8042f54c84df7b58",
+        ),
+        (
+            "machine-entries",
+            crate::entries::SERVICE_CONTRACT,
+            "1a68b144d40f416bd9401950be852eb28e15db9b870f1ad56d63d62866730498",
         ),
     ];
 

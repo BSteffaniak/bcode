@@ -18,16 +18,16 @@ use bcode_broker_models::{
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
     Ability, AccountCheck, ActionRequest, ActionResult, AttemptName, AttemptRequest, AttemptResult,
-    KeptMachine, LimitAnswer, LimitCheck, LimitRequest, LimitResult, LimitState, LogRequest,
-    Machine, MachineAllowance, MachineCommand, MachineCommandRequest, MachineCreateRequest,
-    MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, MachineState,
-    MachineUsage, NoticeRequest, Offered, Offers, Project, Refused, RenameRequest, Room,
-    RoomRequest, SignInPage, SignInRequest, SizeList, SizesRequest, Snapshot,
+    EntryRequest, KeptMachine, LimitAnswer, LimitCheck, LimitRequest, LimitResult, LimitState,
+    LogRequest, Machine, MachineAllowance, MachineCommand, MachineCommandRequest,
+    MachineCreateRequest, MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest,
+    MachineState, MachineUsage, NoticeRequest, Offered, Offers, Project, Refused, RenameRequest,
+    Room, RoomRequest, SignInPage, SignInRequest, SizeList, SizesRequest, Snapshot,
     SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest, StartRequest, StartResult,
     account::client as account_api, actions::client as actions_api, allowances, attempts,
-    care::client as care_api, contract, contract::client as api, credential, kind, looks, notices,
-    offers, offers::client as offers_api, projects, reclaim, room, sign_in, sign_in_page, sizes,
-    sleep, snapshots::client as snapshots_api, spending_limit, starting,
+    care::client as care_api, contract, contract::client as api, credential, entries, kind, looks,
+    notices, offers, offers::client as offers_api, projects, reclaim, room, sign_in, sign_in_page,
+    sizes, sleep, snapshots::client as snapshots_api, spending_limit, starting,
 };
 use bcode_plugin_sdk::{ServiceError, ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::TypedServiceEndpoint;
@@ -326,7 +326,8 @@ impl<'a> Providers<'a> {
             provider.see_sign_in().await;
             provider
         };
-        provider.get_or_init(describe).await
+        // Several questions at once are large, and everything here waits for them.
+        provider.get_or_init(|| Box::pin(describe())).await
     }
 }
 
@@ -1191,6 +1192,75 @@ impl Provider<'_> {
     }
 }
 
+/// Between a plugin's identifier, which never has it, and that of one of its entries.
+const ENTRY: char = '/';
+
+/// Ask a plugin, or one of its entries.
+async fn invoke(host: &dyn Host, plugin_id: &str, request: ServiceRequest) -> ServiceResponse {
+    let Some((plugin_id, entry)) = plugin_id.split_once(ENTRY) else {
+        return host.invoke(plugin_id.to_owned(), request).await;
+    };
+    // Every question passes here, and most have no use for the room that this takes.
+    Box::pin(ask_entry(host, plugin_id, entry, request)).await
+}
+
+async fn ask_entry(
+    host: &dyn Host,
+    plugin_id: &str,
+    entry: &str,
+    request: ServiceRequest,
+) -> ServiceResponse {
+    let request = entries::client::AskRequest {
+        request: EntryRequest {
+            entry: entry.to_owned(),
+            interface_id: request.interface_id,
+            operation: request.operation,
+            request: request.payload,
+        },
+    };
+    let answer = bcode_plugin_sdk::call_endpoint::<entries::client::AskEndpoint, _, _>(
+        |request: ServiceRequest| host.invoke(plugin_id.to_owned(), request),
+        &request,
+    );
+    match answer.await {
+        Ok(answer) => ServiceResponse {
+            payload: answer.response,
+            error: None,
+        },
+        Err(error) => ServiceResponse {
+            payload: Vec::new(),
+            error: Some(error),
+        },
+    }
+}
+
+/// Each entry of a plugin that has several, in place of the plugin. One that cannot name them is
+/// asked as if it had none, and then tells what is wrong.
+async fn with_entries(host: &dyn Host, mut plugin: Plugin) -> Vec<Plugin> {
+    let (plugin_id, serves) = &plugin;
+    if !serves.contains(entries::INTERFACE_ID_STR) {
+        return vec![plugin];
+    }
+    let told = call::<entries::client::EntriesEndpoint>(host, plugin_id, &());
+    let Ok(list) = in_time(told).await else {
+        plugin.1.insert(contract::INTERFACE_ID_STR.to_owned());
+        return vec![plugin];
+    };
+    let fits = |id: &str| {
+        let word = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
+        (1..=64).contains(&id.len()) && id.bytes().all(word)
+    };
+    let named = list.entries.into_iter().filter(|entry| fits(&entry.id));
+    let entries = named.map(|entry| {
+        let key = format!("{plugin_id}{ENTRY}{}", entry.id);
+        (key, entry.interfaces.into_iter().collect())
+    });
+    // What it serves for other things than machines stays the plugin's own.
+    let mut own = serves.clone();
+    own.remove(contract::INTERFACE_ID_STR);
+    entries.chain([(plugin_id.clone(), own)]).collect()
+}
+
 /// Call one operation of a selected plugin.
 pub async fn call<E: TypedServiceEndpoint>(
     host: &dyn Host,
@@ -1198,7 +1268,7 @@ pub async fn call<E: TypedServiceEndpoint>(
     request: &E::Request,
 ) -> Result<E::Response, ServiceError> {
     bcode_plugin_sdk::call_endpoint::<E, _, _>(
-        |request: ServiceRequest| host.invoke(plugin_id.to_owned(), request),
+        |request: ServiceRequest| invoke(host, plugin_id, request),
         request,
     )
     .await
@@ -1215,7 +1285,10 @@ pub async fn enabled(client: &BcodeClient) -> Result<Providers<'_>, String> {
         let serves = plugins.entry(service.plugin_id).or_default();
         serves.insert(service.interface_id);
     }
-    Ok(Providers::new(client, plugins))
+    let plugins = plugins
+        .into_iter()
+        .map(|plugin| with_entries(client, plugin));
+    Ok(Providers::new(client, join_all(plugins).await.concat()))
 }
 
 /// The provider to make a machine with, or with `existing` to add a computer with: the named one,
@@ -1343,3 +1416,7 @@ mod tests {
         assert!(choose_index(&[&service], None, true).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "entries_tests.rs"]
+mod entries_tests;

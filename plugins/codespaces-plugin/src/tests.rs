@@ -22,6 +22,7 @@ const GIVEN: Given<'_> = Given {
     running: "runs-1",
     stopped: Some("off-1"),
     gone: "gone-1",
+    may_be_hidden: false,
     address: None,
 };
 

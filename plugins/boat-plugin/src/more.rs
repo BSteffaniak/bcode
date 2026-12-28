@@ -564,6 +564,7 @@ esac"#;
         running: "bx_runs",
         stopped: Some("bx_off"),
         gone: "bx_gone",
+        may_be_hidden: false,
         address: None,
     };
 

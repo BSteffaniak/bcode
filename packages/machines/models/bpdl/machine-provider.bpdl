@@ -933,3 +933,44 @@ interface machine-reclaim {
     /// When a machine may be taken back. It asks no service.
     command rule() -> reclaim-rule;
 }
+
+/// Several providers in one plugin, such as one for each address of the same protocol. Each is shown
+/// as a provider of its own.
+///
+/// It may serve the other interfaces also itself, as one of them, for clients that do not know this
+/// one. Those that do ask only the entries.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-entries {
+    record entry {
+        /// Tells it from the others, and never changes: at most 64 small letters, digits and `-`.
+        id: string,
+        /// What it serves of the other interfaces here, such as `machine-provider/v1`.
+        interfaces: list<string>,
+    }
+
+    record entry-list {
+        entries: list<entry>,
+    }
+
+    @strict
+    record entry-request {
+        /// Which of them.
+        entry: string,
+        interface_id: string,
+        operation: string,
+        /// The request, as the interface has it when it is asked without this one.
+        request: bytes,
+    }
+
+    record entry-answer {
+        /// The answer, as the interface has it.
+        response: bytes,
+    }
+
+    /// It asks no service, and says the same until the settings change.
+    command entries() -> entry-list;
+
+    /// Ask one of them. An error is that of the operation.
+    command ask(request: entry-request) -> entry-answer;
+}

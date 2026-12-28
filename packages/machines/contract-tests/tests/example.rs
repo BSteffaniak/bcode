@@ -166,6 +166,7 @@ async fn it_does_what_the_contract_says() {
         running: "shelf-web",
         stopped: None,
         gone: "shelf-none",
+        may_be_hidden: false,
         address: None,
     };
     check(&Provider::new(&shelf, MANIFEST).with_offers(&shelf), given).await;

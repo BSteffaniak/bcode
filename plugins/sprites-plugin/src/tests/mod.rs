@@ -107,6 +107,7 @@ async fn the_contract_is_kept() {
         running: &running,
         stopped: Some(&stopped),
         gone: "bcode-gone--0191d3a4-0000-7000-8000-000000000099",
+        may_be_hidden: false,
         address: None,
     };
     check(&provider, given).await;

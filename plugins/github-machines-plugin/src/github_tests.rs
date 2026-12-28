@@ -655,6 +655,7 @@ const GIVEN: Given<'_> = Given {
     running: "gh-2",
     stopped: None,
     gone: "gh-99",
+    may_be_hidden: false,
     address: None,
 };
 

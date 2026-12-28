@@ -454,6 +454,7 @@ const GIVEN: Given<'_> = Given {
     running: "on",
     stopped: Some("off"),
     gone: "nowhere",
+    may_be_hidden: false,
     address: None,
 };
 

@@ -213,6 +213,7 @@ const GIVEN: Given<'_> = Given {
     running: RUNS,
     stopped: Some(OFF),
     gone: "ocid1.instance.oc1.eu-frankfurt-1.gone",
+    may_be_hidden: false,
     address: None,
 };
 

@@ -377,7 +377,7 @@ pub async fn look(
     };
     if let Some(resting) = &record.resting {
         if resting.until <= now {
-            return wake_up(client, settings, provider, machine, record, now).await;
+            return Box::pin(wake_up(client, settings, provider, machine, record, now)).await;
         }
         if !resting.unconfirmed {
             return Ok(());

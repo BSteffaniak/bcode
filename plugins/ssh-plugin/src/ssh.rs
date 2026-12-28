@@ -442,6 +442,7 @@ esac
             running: "ssh-one",
             stopped: None,
             gone: "ssh-gone",
+            may_be_hidden: false,
             address: Some("me@other"),
         };
         check(&provider, given).await;

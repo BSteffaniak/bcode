@@ -9,13 +9,13 @@
 //! it cannot do has to be refused with a reason.
 
 use bcode_machine_models::{
-    Ability, ActionRequest, LimitAnswer, LimitFound, LimitRequest, LogRequest, Machine,
-    MachineChoice, MachineCommandRequest, MachineCreateRequest, MachineExtendRequest,
+    Ability, ActionRequest, EntryRequest, LimitAnswer, LimitFound, LimitRequest, LogRequest,
+    Machine, MachineChoice, MachineCommandRequest, MachineCreateRequest, MachineExtendRequest,
     MachineProviderInfo, MachineRequest, MachineState, NoticeRequest, Offered, Offers,
     RenameRequest, SignInRequest, SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest,
-    StartRequest, account, actions, allowances, attempts, care, contract, credential, kind, looks,
-    notices, offers, projects, reclaim, room, sign_in, sign_in_page, sizes, sleep, snapshots,
-    spending_limit, starting,
+    StartRequest, account, actions, allowances, attempts, care, contract, credential, entries,
+    kind, looks, notices, offers, projects, reclaim, room, sign_in, sign_in_page, sizes, sleep,
+    snapshots, spending_limit, starting,
 };
 use bmux_plugin_sdk::author::Error;
 use std::{collections::BTreeSet, fmt::Debug, sync::Arc};
@@ -231,6 +231,9 @@ pub struct Given<'a> {
     pub stopped: Option<&'a str>,
     /// Identifier as the provider writes them, of a machine that does not exist.
     pub gone: &'a str,
+    /// Whether the provider cannot tell a machine that does not exist from one that it is not shown,
+    /// such as one that was made with another key. It may then fail to delete either.
+    pub may_be_hidden: bool,
     /// Address of a computer to add, for a provider of existing ones.
     pub address: Option<&'a str>,
 }
@@ -317,6 +320,40 @@ pub async fn check(provider: &Provider, given: Given<'_>) {
     }
     // The last one, because it signs out.
     account_works(provider, offered).await;
+}
+
+/// Check a plugin that has several providers, each of which has a [`check`] of its own.
+///
+/// # Panics
+///
+/// Panics at the first thing that is not as the contract says.
+pub async fn check_entries<P: entries::v1::MachineEntries>(plugin: &Arc<P>) {
+    let client: entries::v1::Client = entries::v1::Client::direct(plugin.clone());
+    let ask = |entry: &str, interface: &str| {
+        let request = EntryRequest {
+            entry: entry.to_owned(),
+            interface_id: interface.to_owned(),
+            operation: "no-such-operation".to_owned(),
+            request: Vec::new(),
+        };
+        client.ask(request)
+    };
+    let list = client.entries().await.expect("told the entries").entries;
+    let ids: BTreeSet<_> = list.iter().map(|entry| &entry.id).collect();
+    assert_eq!(ids.len(), list.len(), "an entry is there twice");
+    for entry in &list {
+        let word = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
+        assert!((1..=64).contains(&entry.id.len()) && entry.id.bytes().all(word));
+        let serves = |id: &str| entry.interfaces.iter().any(|interface| interface == id);
+        assert!(serves(contract::INTERFACE_ID_STR), "it is no provider");
+        assert!(!serves(entries::INTERFACE_ID_STR), "entries have none");
+        let odd = ask(&entry.id, contract::INTERFACE_ID_STR).await;
+        odd.expect_err("nobody knows that operation");
+        let odd = ask(&entry.id, "machine-nothing/v1").await;
+        odd.expect_err("nobody serves that");
+    }
+    let odd = ask("no-such-entry", contract::INTERFACE_ID_STR).await;
+    odd.expect_err("nobody is called that");
 }
 
 const fn is_word_byte(byte: u8) -> bool {
@@ -472,10 +509,13 @@ async fn first_interface(provider: &Provider, offered: Offered<'_>, given: Given
 
     let error = client.get(request(given.gone)).await.expect_err("gone");
     assert_eq!(error.service_code(), Some("machine_not_found"));
-    client
-        .delete(request(given.gone))
-        .await
-        .expect("what is gone is deleted");
+    match client.delete(request(given.gone)).await {
+        Ok(deleted) => assert_eq!(deleted.id, given.gone),
+        Err(error) if given.may_be_hidden => {
+            assert_eq!(error.service_code(), Some("machine_not_found"));
+        }
+        Err(error) => panic!("one that is gone is deleted: {error}"),
+    }
     let reach = |id: &str, terminal| MachineCommandRequest {
         id: id.to_owned(),
         terminal,
