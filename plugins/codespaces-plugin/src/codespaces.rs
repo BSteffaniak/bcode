@@ -106,8 +106,7 @@ pub struct Codespace {
     retention_expires_at: Option<String>,
     #[serde(default)]
     retention_period_minutes: Option<u64>,
-    /// The "last known time this codespace was started", as GitHub describes it. It was seen to stay
-    /// while a codespace is used. Whether every start moves it is not certain.
+    /// When it was started last. In spite of its name it stays while a codespace is used.
     #[serde(default)]
     last_used_at: Option<String>,
     #[serde(default)]
@@ -219,16 +218,16 @@ impl Codespace {
         self.state == "Available"
     }
 
-    /// When GitHub says that it was started or used, if that can be so: it stops all of them after
+    /// When GitHub says that it was started, if that can be so: it stops all of them after
     /// 12 hours.
-    pub fn last_used(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    pub fn started(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         let at = self.last_used_at.as_deref().and_then(time)?.min(now);
         ((now - at).num_minutes().unsigned_abs() < MOST_ON).then_some(at)
     }
 
     /// Since when it runs, if it does and that is known.
     fn runs_since(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let since = self.since.or_else(|| self.last_used(now));
+        let since = self.since.or_else(|| self.started(now));
         since.filter(|_| self.is_on())
     }
 

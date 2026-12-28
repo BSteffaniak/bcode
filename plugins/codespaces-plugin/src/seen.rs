@@ -3,9 +3,7 @@
 //! GitHub's report of what was used comes late, also hours after a codespace is gone. An empty one says
 //! nothing. So what was seen here counts as long as GitHub tells less.
 //!
-//! GitHub describes `last_used_at` as the time of the last start. Nothing here relies on that alone. One
-//! that was seen running before runs since then, unless it may have been off meanwhile. When that is not
-//! certain, or it was never seen, it may still run for all of its 12 hours.
+//! `last_used_at` is when the present run began: each start moves it, and use does not.
 use crate::{
     account::{remember_json, remembered},
     codespaces::{Codespace, Codespaces, MOST_ON},
@@ -24,9 +22,6 @@ struct Run {
     until: i64,
     /// Core-hours that GitHub told as it was new, so that what ran since comes on top of them.
     told: f64,
-    /// When it was started, at the latest, where that is not `from`. It ends 12 hours after that.
-    #[serde(default)]
-    since: Option<i64>,
     /// It was seen off after that.
     #[serde(default)]
     ended: bool,
@@ -34,9 +29,6 @@ struct Run {
 
 /// Seconds for which one counts as new.
 const NEW: i64 = 1800;
-/// Seconds after it was seen last in which nobody can have stopped and started it without this
-/// computer noticing, or hardly so. Bcode looks every five minutes.
-const SAME: i64 = 600;
 
 /// By the name of the codespace and its start.
 type Runs = BTreeMap<String, Run>;
@@ -62,32 +54,19 @@ fn note(
         }
         return;
     }
-    let used = one.last_used(now).map(|at| at.timestamp());
+    let started = one.started(now).map(|at| at.timestamp());
     let at = now.timestamp();
-    let idle = one.idle_minutes().cast_signed() * 60;
-    let since = match last {
-        Some(run)
-            if !run.ended
-                && at - run.since.unwrap_or(run.from) < MOST_ON.cast_signed() * 60
-                // It may have stopped by itself and been started elsewhere, with the same time told.
-                && at - run.until <= idle.max(SAME)
-                && used.is_none_or(|used| used <= run.until + SAME) =>
-        {
+    let begins = last
+        .as_ref()
+        .is_none_or(|last| started.is_some_and(|started| started > last.from));
+    let from = match last {
+        Some(run) if !run.ended && !begins && at - run.from < MOST_ON.cast_signed() * 60 => {
             run.until = run.until.max(at);
-            run.since.unwrap_or(run.from)
+            run.from
         }
-        last => {
-            let is_first = last.is_none();
-            // GitHub may still tell the time of the start before.
-            let from = used.filter(|used| last.as_ref().is_none_or(|last| *used > last.until));
-            let from = from.unwrap_or(at);
-            if let Some(last) = last.filter(|last| !last.ended) {
-                // It went on for so long by itself, unless somebody stopped it.
-                last.until = (last.until + idle).min(from);
-                last.ended = true;
-            }
-            // Of one that is new here, a later start may not be told.
-            let since = (is_first && at - from >= NEW).then_some(at);
+        _ => {
+            // Right after a start, GitHub may still tell the time of the one before.
+            let from = started.filter(|_| begins).unwrap_or(at);
             let payer = one.billable_owner.as_ref().map(|owner| owner.login.clone());
             let is_new = at - from < NEW && from >= month_begins(now);
             let run = Run {
@@ -99,15 +78,14 @@ fn note(
                 // One that does not tell counts as the largest there is.
                 cores: one.cores().unwrap_or(32),
                 from,
-                since,
                 until: at,
                 ended: false,
             };
             runs.insert(format!("{name}{from}"), run);
-            since.unwrap_or(from)
+            from
         }
     };
-    one.since = DateTime::from_timestamp(since, 0);
+    one.since = DateTime::from_timestamp(from, 0);
 }
 
 impl Codespaces {
@@ -198,12 +176,11 @@ mod tests {
 
     #[test]
     fn one_that_was_allowed_to_start_stays_within_what_was_left() {
-        // Whether GitHub's time stays at the start, moves with each use, or is not told at all.
-        let moves: [fn(i64) -> i64; 3] = [|_| 0, |minute| minute, |_| -100_000];
-        for moves in moves {
+        // Also when GitHub does not tell its start.
+        for started in [0, -100_000] {
             let mut runs = Runs::new();
             for minute in (0..720).step_by(5) {
-                let mut web = one("Available", at(moves(minute)));
+                let mut web = one("Available", at(started));
                 let (needs, used) = see(&mut runs, &mut web, at(minute));
                 assert!(
                     (needs + used - 119.0).abs() < 0.01,
@@ -215,16 +192,16 @@ mod tests {
     }
 
     #[test]
-    fn what_is_not_certain_leaves_all_of_its_time() {
-        // Made elsewhere, and maybe started again since.
+    fn a_start_elsewhere_begins_its_time_again() {
         let mut runs = Runs::new();
+        // Made elsewhere.
         let (needs, used) = see(&mut runs, &mut one("Available", at(0)), at(300));
-        assert!((needs - 24.0).abs() < 0.01 && (used - 10.0).abs() < 0.01);
-        let (needs, _) = see(&mut runs, &mut one("Available", at(0)), at(330));
-        assert!((needs - 23.0).abs() < 0.01, "{needs}");
-        // Nobody looked for longer than it stays on without use, and GitHub tells no other start.
-        let (needs, _) = see(&mut runs, &mut one("Available", at(0)), at(400));
-        assert!((needs - 24.0).abs() < 0.01, "{needs}");
+        assert!((needs - 14.0).abs() < 0.01 && (used - 10.0).abs() < 0.01);
+        // Nobody here saw that it was off for a moment.
+        let (needs, used) = see(&mut runs, &mut one("Available", at(303)), at(305));
+        assert!((needs - 24.0 + 4.0 / 60.0).abs() < 0.01, "{needs}");
+        assert!((used - 95.0 - 4.0 / 60.0).abs() < 0.01, "{used}");
+        assert_eq!(runs.len(), 2);
     }
 
     #[test]
@@ -242,8 +219,8 @@ mod tests {
         // It was off and on again while nobody looked.
         let (needs, used) = see(&mut runs, &mut one("Available", at(300)), at(330));
         assert!((needs - 23.0).abs() < 0.01, "{needs}");
-        // An hour, half of one and the half until it stopped by itself, and half of one.
-        assert!((used - 100.0).abs() < 0.01, "{used}");
+        // An hour, half of one, and half of one.
+        assert!((used - 99.0).abs() < 0.01, "{used}");
         // It cannot run for longer than 12 hours, so this is another start.
         let (needs, _) = see(&mut runs, &mut one("Available", at(300)), at(1030));
         assert!((needs - 24.0).abs() < 0.01, "{needs}");

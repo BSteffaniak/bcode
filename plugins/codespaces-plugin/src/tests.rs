@@ -387,14 +387,6 @@ async fn a_machine_that_ran_for_long_takes_less_of_what_is_left() {
     let unseen = || std::fs::remove_file(fake.at("home/seen.json")).expect("removed");
     unseen();
     started(10);
-    // Nobody knows whether that is its last start.
-    codespaces.create(&wanted()).await.expect_err("too little");
-    unseen();
-    let (from, until) = (now() - 10 * 3600, now() - 60);
-    let run =
-        serde_json::json!({"payer": "me", "cores": 2, "from": from, "until": until, "told": 0.0});
-    let runs = serde_json::json!({ format!("mine-1 {from}"): run });
-    fake.put("home/seen.json", &runs.to_string());
     codespaces.create(&wanted()).await.expect("enough");
     // GitHub stops all of them after 12 hours, so this was not its start.
     unseen();
@@ -886,13 +878,13 @@ async fn one_that_was_allowed_to_start_stays_reachable() {
         "home/seen.json",
         &serde_json::json!({ key: run }).to_string(),
     );
-    // GitHub has told nothing of it yet. Its time moved as it was used.
+    // GitHub has told nothing of its use yet.
     fake.uses(95.0);
-    let used = chrono::DateTime::from_timestamp(now().cast_signed() - 60, 0).expect("time");
-    let used = used.to_rfc3339();
+    let at = chrono::DateTime::from_timestamp(started.cast_signed(), 0).expect("time");
+    let at = at.to_rfc3339();
     fake.put(
         "spaces/runs-1",
-        &format!("web [bcode]|Available|2|120|me|{used}\n"),
+        &format!("web [bcode]|Available|2|120|me|{at}\n"),
     );
     codespaces.reach("runs-1", false).await.expect("reached");
     assert_eq!(codespaces.left_alone("runs-1").await.expect("told"), None);
