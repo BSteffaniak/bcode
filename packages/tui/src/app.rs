@@ -390,7 +390,8 @@ pub struct BmuxApp {
     pub(crate) interactive_history: Option<crate::interactive_history::InteractiveHistory>,
     pub(crate) managed_composer: ManagedComposerState,
     /// Native input the daemon holds for this conversation, oldest first.
-    managed_queue: Vec<bcode_session_models::external_harness::QueuedNativeInput>,
+    /// `None` while the daemon's queue was not read yet, so that it may hold anything.
+    managed_queue: Option<Vec<bcode_session_models::external_harness::QueuedNativeInput>>,
     /// The usage limit this conversation waits for.
     limit_wait: Option<bcode_plugin_sdk::managed_session::ManagedLimitWait>,
     /// Bcode agent last announced to the native agent, with the native compaction count then.
@@ -613,7 +614,7 @@ impl BmuxApp {
             composer_submit: super::composer_submit::ComposerSubmit::default(),
             interactive_history: None,
             managed_composer: ManagedComposerState::default(),
-            managed_queue: Vec::new(),
+            managed_queue: Some(Vec::new()),
             limit_wait: None,
             native_agent_announced: None,
             native_resends: std::collections::BTreeMap::new(),
@@ -5202,7 +5203,7 @@ impl BmuxApp {
             })
             .collect();
         self.pending_submissions.sync_held(&rows);
-        self.managed_queue.clone_from(&held.to_vec());
+        self.managed_queue = Some(held.to_vec());
     }
 
     /// The agent the next message runs with (a staged selection or the current agent), when
@@ -5244,7 +5245,7 @@ impl BmuxApp {
     /// Native input the daemon holds for this conversation, oldest first.
     #[must_use]
     pub fn managed_queue(&self) -> &[bcode_session_models::external_harness::QueuedNativeInput] {
-        &self.managed_queue
+        self.managed_queue.as_deref().unwrap_or_default()
     }
 
     /// Show, or stop showing, that this conversation waits for a usage limit.

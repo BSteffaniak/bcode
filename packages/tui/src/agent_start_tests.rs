@@ -1222,6 +1222,27 @@ fn summary(session_id: SessionId) -> bcode_session_models::SessionSummary {
     .unwrap()
 }
 
+/// The daemon tells what it holds, or that it cannot.
+fn queue_read(model: &mut BcodeRuntimeModel, held: Result<&[&str], ()>) {
+    let result = held
+        .map(
+            |held| bcode_plugin_sdk::managed_session::ManagedQueuedInput {
+                queued: held.iter().map(|id| queued(id).into()).collect(),
+                withdrawn: false,
+            },
+        )
+        .map_err(|()| bcode_client::ClientError::Protocol("unavailable".into()));
+    model
+        .update(RuntimeEvent::Message(BcodeRuntimeMessage::EffectCompleted(
+            Box::new(TuiEffectResult::ManagedQueueLoaded {
+                withdrawal: None,
+                result,
+                limit_wait: crate::effects::LimitWaitRead::Unknown,
+            }),
+        )))
+        .unwrap();
+}
+
 fn queued(id: &str) -> bcode_session_models::external_harness::QueuedNativeInput {
     bcode_session_models::external_harness::QueuedNativeInput {
         submission_id: id.into(),
@@ -1240,6 +1261,46 @@ fn prepared_again(model: &mut BcodeRuntimeModel) -> SubmitMessageRequest {
             _ => None,
         })
         .unwrap()
+}
+
+/// Send `text` as steering while a turn runs, and tell how it goes out.
+fn steer(model: &mut BcodeRuntimeModel, text: &str) -> bcode_ipc::PromptPlacement {
+    model.chat.app.managed_composer.turn =
+        crate::composer_flow::NativeComposerTurn::Exact("turn".into());
+    model.chat.app.replace_composer_with(text);
+    model.chat.app.stage_submission();
+    model.stage_root_submission(bcode_ipc::PromptPlacement::Steering);
+    prepared_again(model).placement
+}
+
+#[tokio::test]
+async fn nothing_steers_while_the_daemons_queue_is_not_known() {
+    use bcode_ipc::PromptPlacement::{FollowUp, Steering};
+    for (read, expected) in [
+        (None, FollowUp),
+        (Some(Err(())), FollowUp),
+        (Some(Ok(&[][..])), Steering),
+    ] {
+        let mut model = started(&[]);
+        model.chat.app.mark_queue_unread();
+        if let Some(read) = read {
+            queue_read(&mut model, read);
+        }
+        assert_eq!(steer(&mut model, "later"), expected);
+        drop(model);
+    }
+}
+
+#[tokio::test]
+async fn nothing_steers_past_a_queued_message_that_is_just_being_delivered() {
+    use bcode_ipc::PromptPlacement::FollowUp;
+    let mut model = started(&[]);
+    queue_read(&mut model, Ok(&["held"]));
+    // The record comes before the agent's answer, which may be that it is busy.
+    let id = bcode_session_models::SubmissionId("held".into());
+    claimed(&mut model, &id, "held");
+    assert_eq!(steer(&mut model, "later"), FollowUp);
+    drop(model);
 }
 
 /// The answer that a message arrived in `session_id`, which it created if `created`.

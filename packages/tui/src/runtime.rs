@@ -1417,6 +1417,7 @@ async fn run_managed_chat_bound<W: Write + Send>(
         chat.app.set_managed_execution(session_id);
         settings.announce_configuration_notices(&mut chat);
         // Input held for this conversation (also across restarts) shows as queued rows.
+        chat.app.mark_queue_unread();
         chat.start_effect(TuiEffect::LoadManagedQueue);
         // Agent selection maps a read-only agent to the native plan mode, which needs the
         // catalog: without it `/plan` would change only Bcode's agent.

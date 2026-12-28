@@ -135,13 +135,19 @@ impl BmuxApp {
         self.pending_submissions.release(id, placement);
     }
 
-    /// Whether the agent's queue holds a message that a later one must not go before.
+    /// Whether the agent's queue holds, or may hold, a message that a later one must not go before.
+    /// One without a row is just being given to the agent, which may be busy and send it back.
     #[must_use]
     pub fn queue_keeps_order(&self) -> bool {
-        self.pending_submissions
-            .items()
-            .iter()
-            .any(super::PendingSubmission::keeps_its_place)
+        let rows = self.pending_submissions.items();
+        self.queue_is_unread()
+            || rows.iter().any(super::PendingSubmission::keeps_its_place)
+            || self.managed_queue().iter().any(|held| {
+                let id = bcode_session_view::external_projection::original_submission_id(
+                    &held.submission_id,
+                );
+                !rows.iter().any(|row| row.id().0 == id)
+            })
     }
 
     /// Whether a message waits for the agent.
@@ -167,6 +173,17 @@ impl BmuxApp {
     #[must_use]
     pub fn awaits(&self, id: &bcode_session_models::SubmissionId) -> bool {
         self.pending_submissions.released() == Some(id)
+    }
+
+    /// The daemon's queue may hold messages that are not shown yet.
+    pub fn mark_queue_unread(&mut self) {
+        self.managed_queue = None;
+    }
+
+    /// Whether the daemon's queue still has to be read.
+    #[must_use]
+    pub const fn queue_is_unread(&self) -> bool {
+        self.managed_queue.is_none()
     }
 
     /// Whether `command` has to be given again later, because messages are on their way that it must
