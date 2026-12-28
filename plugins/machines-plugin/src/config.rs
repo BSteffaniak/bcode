@@ -282,6 +282,7 @@ impl BrokerConfig {
             claude: None,
             codex: None,
             github: None,
+            credentials: BTreeMap::new(),
             daily_tokens: None,
             is_own: true,
         }
