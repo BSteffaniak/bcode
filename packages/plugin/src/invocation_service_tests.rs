@@ -4,7 +4,9 @@ use bcode_hello_plugin::contract::{self, client};
 use bcode_plugin_sdk::definition::invocation_services::{Artifact, Exchange, HostAnswer};
 use bcode_plugin_sdk::{
     InvocationHost, NestedCall, SensitiveCredential, ServiceCancellation, ServiceOutcome,
+    read_admission,
 };
+use bcode_tool::admission::read_admission::client::SelectEndpoint;
 use bcode_tool::{ToolArtifactWriteResolution, ToolExchangeResolution};
 use bmux_plugin_sdk::TypedServiceEndpoint;
 use std::sync::Mutex;
@@ -14,7 +16,8 @@ use tokio::sync::oneshot;
 const SECRET: &str = "granted-secret";
 const PROMPT: Duration = Duration::from_secs(5);
 
-/// A host that answers every exchange alike, stores every artifact and has no input.
+/// A host that answers every exchange alike, lets every path be read, stores every artifact, and has
+/// no input and no other service.
 pub struct TestHost {
     answer: Mutex<ExchangeAnswer>,
     exchanges: Mutex<Vec<(String, String)>>,
@@ -67,6 +70,18 @@ impl TestHost {
 }
 
 impl InvocationHost for TestHost {
+    fn call_service(&self, call: NestedCall) -> HostAnswer<ServiceOutcome> {
+        let answer = if call.names::<SelectEndpoint>() {
+            read_admission::requested(&call).map_or_else(
+                |refusal| refusal,
+                |paths| read_admission::answer(paths.len(), Some(vec![true; paths.len()])),
+            )
+        } else {
+            ServiceOutcome::Unsupported
+        };
+        Box::pin(std::future::ready(answer))
+    }
+
     fn write_artifact(&self, artifact: Artifact) -> HostAnswer<ToolArtifactWriteResolution> {
         let byte_len = artifact.content.len();
         self.artifacts
@@ -114,10 +129,6 @@ pub fn invoke_with_host(
     (interface, operation): (&str, &str),
     payload: Vec<u8>,
     host: Arc<dyn InvocationHost>,
-    on_bridge: impl FnMut(
-        ServiceBridgeRequest,
-        ServiceCancellation,
-    ) -> Result<ServiceBridgeResponse, String>,
     cancellation: &ServiceCancellation,
 ) -> Result<ServiceResponse, PluginLoadError> {
     plugin.invoke_service_with_config(
@@ -131,7 +142,7 @@ pub fn invoke_with_host(
         payload,
         None,
         |_| {},
-        on_bridge,
+        |_, _| Err("no bridge operation is expected".to_owned()),
         cancellation,
     )
 }
@@ -148,7 +159,6 @@ fn call_hosted<E: TypedServiceEndpoint>(
         (contract::INTERFACE_ID_STR, E::OPERATION.as_str()),
         bcode_plugin_sdk::endpoint_request_payload::<E>(request).expect("request encodes"),
         host,
-        |_, _| Err("no bridge operation is expected".to_owned()),
         cancellation,
     )
     .expect("the invocation settles");
@@ -528,21 +538,28 @@ fn assert_live_invocations_do_not_share_a_host(plugin: &LoadedPlugin) {
 }
 
 /// A host with one typed service, `echo`, which answers as `answer` says.
-struct Echo {
+pub struct Echo {
     answer: Box<dyn Fn(String) -> HostAnswer<ServiceOutcome> + Send + Sync>,
     asked: AtomicUsize,
 }
 
 impl Echo {
-    fn new(answer: impl Fn(String) -> HostAnswer<ServiceOutcome> + Send + Sync + 'static) -> Self {
+    pub fn new(
+        answer: impl Fn(String) -> HostAnswer<ServiceOutcome> + Send + Sync + 'static,
+    ) -> Self {
         Self {
             answer: Box::new(answer),
             asked: AtomicUsize::new(0),
         }
     }
 
+    /// How often it was asked.
+    pub fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+
     /// Answers with `prefix` before the message.
-    fn prefixing(prefix: &'static str) -> Self {
+    pub fn prefixing(prefix: &'static str) -> Self {
         Self::new(move |message| {
             Box::pin(async move {
                 tokio::task::yield_now().await;
@@ -581,7 +598,7 @@ fn assert_typed_services_are_checked_and_bounded(plugin: &LoadedPlugin) {
     let ask = |host: Echo, message: String| {
         let host = Arc::new(host);
         let answer = call_service_of(plugin, &host, message, &live);
-        (answer, host.asked.load(Ordering::SeqCst))
+        (answer, host.asked())
     };
     let (answer, asked) = ask(Echo::prefixing("host "), "hello".to_owned());
     assert_eq!(
@@ -630,7 +647,7 @@ fn assert_typed_services_are_checked_and_bounded(plugin: &LoadedPlugin) {
         &live,
     );
     assert!(answer["error"].is_string());
-    assert_eq!(host.asked.load(Ordering::SeqCst), 0);
+    assert_eq!(host.asked(), 0);
     // An invocation nobody hosts has no typed services.
     let answer = call_with::<client::CallTypedServiceEndpoint>(
         plugin,

@@ -30,9 +30,6 @@ interface example-hello {
     /// exchange, input, nested service, artifact.
     command use-host-services() -> list<json>;
 
-    /// Call one nested service of the host and answer its response.
-    command call-nested-service() -> json;
-
     /// Call `echo` with `message`, said `times` times, as a typed service of the host. Answers
     /// its response as `answer`, or as `error` why there is none.
     command call-typed-service(message: string, times: u32) -> json;

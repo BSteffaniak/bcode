@@ -451,21 +451,6 @@ impl ServiceEventEmitter {
         }
     }
 
-    /// This emitter as the typed event sink of a tool call.
-    #[must_use]
-    pub fn tool_sink(&self) -> ToolEventSink {
-        let ready = self.clone();
-        let emitter = self.clone();
-        let failed = |details| bmux_plugin_sdk::PluginError::ServiceProtocol { details };
-        ToolEventSink::with_credit(
-            move |event| {
-                let frame = bmux_plugin_sdk::encode_service_message(&event)?;
-                emitter.emit_now(&frame).map_err(failed)
-            },
-            move |cx| ready.poll_ready(cx).map_err(failed),
-        )
-    }
-
     /// Bound a callback emitter by its consumer's credit window.
     #[must_use]
     pub fn with_readiness(mut self, readiness: EventReadiness) -> Self {

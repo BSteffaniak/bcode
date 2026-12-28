@@ -34,14 +34,17 @@ use bcode_plugin_sdk::definition::invocation_services::{Artifact, Exchange, Resp
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::tui_visual::{self, contract as visual};
 use bcode_plugin_sdk::{
-    InvocationHostPort, PluginCredentialError, PluginCredentialSelection, activation, tool_service,
+    InvocationHostPort, NestedServiceError, PluginCredentialError, PluginCredentialSelection,
+    activation,
 };
+use bcode_tool::admission::read_admission::client::{SelectEndpoint, SelectRequest};
 use bcode_tool::{
     ToolInvocationRequest, ToolInvocationResponse, ToolList, ToolPreparationRequest,
     ToolPreparationResponse,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
+use serde_json::json;
 
 const PLUGIN_ID: &str = "example.hello";
 
@@ -55,7 +58,7 @@ const CANCELLATION_WAIT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub struct HelloPlugin {
     event_count: AtomicU64,
-    /// Runs the calls that block on the host's answer.
+    /// Runs the calls that block.
     runtime: RetainedRuntime,
     /// Host services that outlived the call they belong to.
     kept_host: Mutex<Option<InvocationHostPort>>,
@@ -100,46 +103,26 @@ impl HelloPlugin {
         };
         std::future::ready(counted)
     }
+}
 
-    /// Use an exchange, an input, a nested service and an artifact of the host, in order.
-    async fn use_every_host_service(
-        &self,
-        context: NativeServiceContext,
-        invocation_id: String,
-    ) -> author::Result<Vec<serde_json::Value>> {
-        let host = &context.host;
-        let exchange = ask(host).await?;
-        let input = host.receive_input(None).await.map_err(host_failed)?;
-        let nested = self
-            .nested_service(context.bridge.clone(), invocation_id)
-            .await?;
-        let artifact = store(host, b"hello".to_vec()).await?;
-        Ok(vec![exchange, outcome_json(&input)?, nested, artifact])
-    }
+/// Use an exchange, an input, a nested service and an artifact of the host, in order.
+async fn use_every_host_service(
+    host: &InvocationHostPort,
+) -> author::Result<Vec<serde_json::Value>> {
+    let exchange = ask(host).await?;
+    let input = host.receive_input(None).await.map_err(host_failed)?;
+    // Of no paths: the question changes nothing, whoever answers it.
+    let paths = SelectRequest { paths: Vec::new() };
+    let nested = answered(host.invoke::<SelectEndpoint>(&paths).await);
+    let artifact = store(host, b"hello".to_vec()).await?;
+    Ok(vec![exchange, outcome_json(&input)?, nested, artifact])
+}
 
-    /// Call a service of the host. The call blocks until the host answers, so it runs on the
-    /// plugin's own runtime, never on the thread that polls this plugin.
-    async fn nested_service(
-        &self,
-        bridge: ServiceBridge,
-        invocation_id: String,
-    ) -> author::Result<serde_json::Value> {
-        let request =
-            ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
-                invocation_id,
-                request_id: "hello-service".to_owned(),
-                route_id: None,
-                interface_id: "example.nested/v1".to_owned(),
-                operation: "run".to_owned(),
-                payload: serde_json::Value::Null,
-            });
-        let response = self
-            .runtime
-            .run_blocking(move || bridge.request(&request))
-            .await
-            .map_err(|error| author::Error::service("unavailable", error.to_string()))?
-            .map_err(|error| author::Error::service("bridge_failed", error.to_string()))?;
-        outcome_json(&response)
+/// The response of a nested service as `answer`, or as `error` why there is none.
+fn answered(response: Result<impl serde::Serialize, NestedServiceError>) -> serde_json::Value {
+    match response {
+        Ok(answer) => json!({ "answer": answer }),
+        Err(error) => json!({ "error": error.to_string() }),
     }
 }
 
@@ -178,20 +161,6 @@ fn host_failed(error: impl std::fmt::Display) -> author::Error {
     author::Error::service("host_failed", error.to_string())
 }
 
-/// The product service context of the example operation `cx` serves.
-fn service_context(
-    cx: &Call,
-    operation: &bmux_plugin_sdk::OperationId,
-) -> author::Result<NativeServiceContext> {
-    bcode_plugin_sdk::definition::product_service_context(
-        cx,
-        PLUGIN_ID,
-        contract::INTERFACE_ID_STR,
-        operation.as_str(),
-        ServiceEventEmitter::default(),
-    )
-}
-
 /// Whether the host delivers the example credential through `host`.
 async fn credential_delivered(host: &InvocationHostPort) -> bool {
     let selection = PluginCredentialSelection {
@@ -220,19 +189,11 @@ impl contract::v1::ExampleHello for HelloPlugin {
     }
 
     async fn ask_host(&self, cx: &Call) -> author::Result<serde_json::Value> {
-        ask(&service_context(cx, &contract::OP_ASK_HOST)?.host).await
+        ask(&product_invocation(cx)?.host).await
     }
 
     async fn use_host_services(&self, cx: &Call) -> author::Result<Vec<serde_json::Value>> {
-        let context = service_context(cx, &contract::OP_USE_HOST_SERVICES)?;
-        self.use_every_host_service(context, "hello-invocation".to_owned())
-            .await
-    }
-
-    async fn call_nested_service(&self, cx: &Call) -> author::Result<serde_json::Value> {
-        let context = service_context(cx, &contract::OP_CALL_NESTED_SERVICE)?;
-        self.nested_service(context.bridge, "hello-invocation".to_owned())
-            .await
+        use_every_host_service(&product_invocation(cx)?.host).await
     }
 
     async fn call_typed_service(
@@ -241,22 +202,19 @@ impl contract::v1::ExampleHello for HelloPlugin {
         message: String,
         times: u32,
     ) -> author::Result<serde_json::Value> {
-        let context = service_context(cx, &contract::OP_CALL_TYPED_SERVICE)?;
+        let host = product_invocation(cx)?.host;
         let message = message.repeat(usize::try_from(times).map_err(host_failed)?);
-        let answered = context
-            .host
-            .invoke::<contract::client::EchoEndpoint>(&contract::client::EchoRequest { message })
-            .await;
-        Ok(match answered {
-            Ok(answer) => serde_json::json!({ "answer": answer }),
-            Err(error) => serde_json::json!({ "error": error.to_string() }),
-        })
+        let request = contract::client::EchoRequest { message };
+        Ok(answered(
+            host.invoke::<contract::client::EchoEndpoint>(&request)
+                .await,
+        ))
     }
 
     async fn store_artifact(&self, cx: &Call, byte_len: u64) -> author::Result<serde_json::Value> {
-        let context = service_context(cx, &contract::OP_STORE_ARTIFACT)?;
+        let host = product_invocation(cx)?.host;
         let length = usize::try_from(byte_len).map_err(host_failed)?;
-        store(&context.host, vec![0; length]).await
+        store(&host, vec![0; length]).await
     }
 
     async fn emit_event(
@@ -300,7 +258,7 @@ impl contract::v1::ExampleHello for HelloPlugin {
     }
 
     async fn read_credentials(&self, cx: &Call, count: u32) -> author::Result<Vec<bool>> {
-        let host = service_context(cx, &contract::OP_READ_CREDENTIALS)?.host;
+        let host = product_invocation(cx)?.host;
         let mut delivered = Vec::new();
         for _ in 0..count {
             delivered.push(credential_delivered(&host).await);
@@ -309,7 +267,7 @@ impl contract::v1::ExampleHello for HelloPlugin {
     }
 
     async fn read_credential_cancelled(&self, cx: &Call) -> author::Result<bool> {
-        let host = service_context(cx, &contract::OP_READ_CREDENTIAL_CANCELLED)?.host;
+        let host = product_invocation(cx)?.host;
         self.wait_cancelled(cx).await?;
         Ok(credential_delivered(&host).await)
     }
@@ -320,7 +278,7 @@ impl contract::v1::ExampleHello for HelloPlugin {
         provider: String,
         expected: String,
     ) -> author::Result<String> {
-        let host = service_context(cx, &contract::OP_CHECK_CONFIGURED_CREDENTIAL)?.host;
+        let host = product_invocation(cx)?.host;
         let read = host
             .configured_credentials([(provider.as_str(), "api_key")])
             .await;
@@ -336,7 +294,7 @@ impl contract::v1::ExampleHello for HelloPlugin {
     }
 
     fn keep_host(&self, cx: &Call) -> impl Future<Output = author::Result<()>> + Send {
-        std::future::ready(service_context(cx, &contract::OP_KEEP_HOST).map(|context| {
+        std::future::ready(product_invocation(cx).map(|context| {
             *self
                 .kept_host
                 .lock()
@@ -391,19 +349,13 @@ impl bcode_tool::contract::v2::Tool for HelloPlugin {
         &self,
         cx: &Call,
         request: ToolInvocationRequest,
-        events: TypedServiceEventSink<bcode_tool::ToolEvent>,
+        _events: ToolEventSink,
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
     ) -> author::Result<ToolInvocationResponse> {
         if request.name != "hello_bridge" {
             return Err(author::Error::service("unsupported_tool", request.name));
         }
-        let context = tool_service::invocation_context(
-            cx,
-            PLUGIN_ID,
-            ServiceEventEmitter::from_tool_events(events),
-        )?;
-        self.use_every_host_service(context, request.tool_call_id.clone())
-            .await?;
+        use_every_host_service(&product_invocation(cx)?.host).await?;
         Ok(ToolInvocationResponse {
             output: request.tool_call_id,
             is_error: false,

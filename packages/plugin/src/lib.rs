@@ -6831,11 +6831,10 @@ mod service_config_view_tests;
 mod tests {
     use super::*;
     use bcode_hello_plugin::contract::client::{
-        AbortProcessEndpoint, CallNestedServiceEndpoint, EmitEventEndpoint, EmitFloodEndpoint,
-        UseHostServicesEndpoint, WaitCancelledEndpoint,
+        AbortProcessEndpoint, CallTypedServiceEndpoint, CallTypedServiceRequest, EmitEventEndpoint,
+        EmitFloodEndpoint, UseHostServicesEndpoint, WaitCancelledEndpoint,
     };
     use bcode_hello_plugin::contract::{FloodEvent, HelloEvent};
-    static BLOCKED_BRIDGE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use semver::Version;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
@@ -8318,18 +8317,6 @@ library = "libexample_plugin.dylib"
         }
     }
 
-    #[allow(clippy::unnecessary_wraps)]
-    fn hello_bridge_response(
-        _: ServiceBridgeRequest,
-        _: bcode_plugin_sdk::ServiceCancellation,
-    ) -> Result<ServiceBridgeResponse, String> {
-        Ok(ServiceBridgeResponse::Service(
-            bcode_tool::ToolInvocationServiceResolution::Responded {
-                payload: serde_json::json!({"nested": true}),
-            },
-        ))
-    }
-
     fn assert_hello_plugin_bridge_and_cancellation(plugin: &Arc<LoadedPlugin>) {
         let mut events = Vec::new();
         let event_response = plugin
@@ -8366,7 +8353,6 @@ library = "libexample_plugin.dylib"
             ("example-hello/v1", "use-host-services"),
             hello_request::<UseHostServicesEndpoint>(),
             Arc::clone(&host) as Arc<dyn bcode_plugin_sdk::InvocationHost>,
-            hello_bridge_response,
             &bcode_plugin_sdk::ServiceCancellation::default(),
         )
         .expect("host service invocation should complete");
@@ -8377,10 +8363,7 @@ library = "libexample_plugin.dylib"
             serde_json::json!({"status": "responded", "payload": {"answer": true}})
         );
         assert_eq!(outcomes[1], serde_json::json!({"status": "closed"}));
-        assert!(matches!(
-            serde_json::from_value(outcomes[2].clone()).unwrap(),
-            ServiceBridgeResponse::Service(_)
-        ));
+        assert_eq!(outcomes[2], serde_json::json!({"answer": {"readable": []}}));
         assert_eq!(outcomes[3]["status"], "written");
         assert_eq!(outcomes[3]["byte_len"], 5);
         assert_eq!(host.artifacts(), [("hello-artifact".to_owned(), 5)]);
@@ -8408,53 +8391,6 @@ library = "libexample_plugin.dylib"
 
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(decode_endpoint_service_response::<WaitCancelledEndpoint>(&response).unwrap());
-    }
-
-    fn assert_blocked_plugin_bridge_wakes_on_cancellation(plugin: &Arc<LoadedPlugin>) {
-        let _blocked_bridge_guard = BLOCKED_BRIDGE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
-        let task_plugin = Arc::clone(plugin);
-        let task_cancellation = cancellation.clone();
-        let started = std::sync::mpsc::sync_channel(1);
-        let (started_tx, started_rx) = started;
-        let (woke_tx, woke_rx) = std::sync::mpsc::sync_channel(1);
-        let task = std::thread::spawn(move || {
-            task_plugin.invoke_service_with_bridge(
-                "example-hello/v1",
-                "call-nested-service",
-                hello_request::<CallNestedServiceEndpoint>(),
-                |_| {},
-                |_, callback_cancellation| {
-                    let _ = started_tx.send(());
-                    if callback_cancellation.wait_cancelled(Duration::from_secs(5)) {
-                        let _ = woke_tx.send(());
-                        Err("cancelled".to_string())
-                    } else {
-                        panic!("ABI bridge callback did not wake on cancellation")
-                    }
-                },
-                &task_cancellation,
-            )
-        });
-        started_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("ABI bridge callback did not start");
-
-        cancellation.cancel();
-        woke_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("ABI bridge callback did not wake promptly on cancellation");
-        let response = task
-            .join()
-            .expect("bridge invocation thread should join")
-            .expect("bridge invocation should return a plugin response");
-
-        assert_eq!(
-            response.error.as_ref().map(|error| error.code.as_str()),
-            Some("bridge_failed")
-        );
     }
 
     #[tokio::test]
@@ -8558,28 +8494,18 @@ library = "libexample_plugin.dylib"
     }
 
     #[tokio::test]
-    async fn cancellable_json_response_round_trips_host_bridge() {
+    async fn a_cancellable_response_reaches_the_service_of_its_host() {
         let host = load_bundled_host(&[bundled_hello_registration()]).unwrap();
         let runtime = PluginRuntimeHost::from(host);
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let observed = Arc::clone(&calls);
-        let bridge = PluginInvocationBridge::new(move |request, cancellation| {
-            assert!(!cancellation.is_cancelled());
-            let ServiceBridgeRequest::InvokeService(request) = request;
-            assert_eq!(request.invocation_id, "hello-invocation");
-            observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(ServiceBridgeResponse::Service(
-                bcode_tool::ToolInvocationServiceResolution::Responded {
-                    payload: serde_json::json!({"authorized": true}),
-                },
-            ))
-        });
+        let echo = Arc::new(invocation_service_tests::Echo::prefixing("host "));
+        let bridge = PluginInvocationBridge::new(|_, _| Err("unused".to_owned()))
+            .with_host(Arc::clone(&echo) as Arc<dyn bcode_plugin_sdk::InvocationHost>);
         let response = runtime
             .invoke_service_response_with_bridge_scoped_cancellable(
                 "example.hello",
                 "example-hello/v1",
-                "call-nested-service",
-                hello_request::<CallNestedServiceEndpoint>(),
+                "call-typed-service",
+                echo_request(),
                 PluginInvocationScope::Global,
                 Some(bridge),
                 Duration::from_secs(5),
@@ -8588,46 +8514,48 @@ library = "libexample_plugin.dylib"
             .await
             .unwrap();
         drop(runtime);
-        let decoded: ServiceBridgeResponse = serde_json::from_value(
-            decode_endpoint_service_response::<CallNestedServiceEndpoint>(&response).unwrap(),
+        assert_eq!(
+            decode_endpoint_service_response::<CallTypedServiceEndpoint>(&response).unwrap(),
+            serde_json::json!({"answer": "host hello"})
+        );
+        assert_eq!(echo.asked(), 1);
+    }
+
+    /// A request that calls the host's `echo` once.
+    fn echo_request() -> Vec<u8> {
+        bcode_plugin_sdk::endpoint_request_payload::<CallTypedServiceEndpoint>(
+            &CallTypedServiceRequest {
+                message: "hello".to_owned(),
+                times: 1,
+            },
         )
-        .unwrap();
-        assert!(matches!(
-            decoded,
-            ServiceBridgeResponse::Service(
-                bcode_tool::ToolInvocationServiceResolution::Responded { payload },
-            ) if payload == serde_json::json!({"authorized": true})
-        ));
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        .expect("request encodes")
     }
 
     #[tokio::test]
-    async fn cancelling_json_response_reaches_blocked_host_bridge() {
+    async fn cancelling_a_response_ends_the_work_of_its_host() {
         let host = load_bundled_host(&[bundled_hello_registration()]).unwrap();
         let runtime = PluginRuntimeHost::from(host);
         let entered = Arc::new(tokio::sync::Notify::new());
         let started = Arc::clone(&entered);
-        let (settled, settlement) = tokio::sync::oneshot::channel();
-        let settled = std::sync::Mutex::new(Some(settled));
-        let bridge = PluginInvocationBridge::new(move |_, cancellation| {
+        let (held, released) = tokio::sync::oneshot::channel::<()>();
+        let held = std::sync::Mutex::new(Some(held));
+        let echo = invocation_service_tests::Echo::new(move |_| {
+            let held = held.lock().unwrap().take().expect("one call");
             started.notify_one();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !cancellation.is_cancelled() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let observed = cancellation.is_cancelled();
-            let sender = settled.lock().unwrap().take();
-            if let Some(sender) = sender {
-                let _ = sender.send(observed);
-            }
-            Err("bridge cancelled".into())
+            Box::pin(async move {
+                let _held = held;
+                std::future::pending().await
+            })
         });
+        let bridge =
+            PluginInvocationBridge::new(|_, _| Err("unused".to_owned())).with_host(Arc::new(echo));
         let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
         let call = runtime.invoke_service_response_with_bridge_scoped_cancellable(
             "example.hello",
             "example-hello/v1",
-            "call-nested-service",
-            hello_request::<CallNestedServiceEndpoint>(),
+            "call-typed-service",
+            echo_request(),
             PluginInvocationScope::Global,
             Some(bridge),
             Duration::from_secs(5),
@@ -8636,7 +8564,7 @@ library = "libexample_plugin.dylib"
         let cancel = async {
             tokio::time::timeout(Duration::from_secs(2), entered.notified())
                 .await
-                .expect("bridge should start before cancellation");
+                .expect("the host is asked before the cancellation");
             cancellation.cancel();
         };
         let (result, ()) = tokio::join!(call, cancel);
@@ -8645,10 +8573,10 @@ library = "libexample_plugin.dylib"
             Err(PluginServiceCallError::Service { code, .. }) if code == "cancelled"
         ));
         assert!(
-            tokio::time::timeout(Duration::from_secs(2), settlement)
+            tokio::time::timeout(Duration::from_secs(2), released)
                 .await
-                .expect("bridge should settle after caller cancellation")
-                .expect("bridge should report cancellation")
+                .expect("the host's work ends after the cancellation")
+                .is_err()
         );
         drop(runtime);
     }
@@ -9309,16 +9237,6 @@ library = "libexample_plugin.dylib"
         assert!(host.auth_provider_registry().is_empty());
     }
 
-    #[test]
-    fn dynamic_blocked_abi_bridge_wakes_on_cancellation() {
-        let plugin = load_dynamic_hello_plugin();
-        assert_blocked_plugin_bridge_wakes_on_cancellation(&plugin.0);
-    }
-
-    #[test]
-    fn static_blocked_abi_bridge_wakes_on_cancellation() {
-        assert_blocked_plugin_bridge_wakes_on_cancellation(&load_static_hello_plugin().0);
-    }
     fn load_dynamic_question_plugin() -> ActivatedNativeTestPlugin {
         let manifest = toml::from_str::<PluginManifest>(include_str!(
             "../../../plugins/question-plugin/bcode-plugin.toml"
@@ -9368,19 +9286,6 @@ library = "libexample_plugin.dylib"
         ActivatedNativeTestPlugin(Arc::new(plugin))
     }
 
-    /// Answer as a host that cannot leave a question open, so the tool asks and waits instead.
-    fn without_background_interactions() -> impl FnMut(
-        ServiceBridgeRequest,
-        bcode_plugin_sdk::ServiceCancellation,
-    ) -> Result<ServiceBridgeResponse, String>
-    + Send {
-        |_, _| {
-            Ok(ServiceBridgeResponse::Service(
-                bcode_tool::ToolInvocationServiceResolution::Unsupported,
-            ))
-        }
-    }
-
     /// The answer to the example question.
     fn answered_yes() -> serde_json::Value {
         serde_json::json!({
@@ -9410,7 +9315,6 @@ library = "libexample_plugin.dylib"
             (&request.interface_id, &request.operation),
             request.payload,
             Arc::clone(&host) as Arc<dyn bcode_plugin_sdk::InvocationHost>,
-            without_background_interactions(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
         )
         .expect("question service should invoke");
@@ -9452,7 +9356,6 @@ library = "libexample_plugin.dylib"
                 (&request.interface_id, &request.operation),
                 request.payload,
                 Arc::new(host),
-                without_background_interactions(),
                 &bcode_plugin_sdk::ServiceCancellation::default(),
             )
         });

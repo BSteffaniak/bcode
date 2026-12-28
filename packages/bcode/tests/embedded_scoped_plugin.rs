@@ -71,7 +71,7 @@ impl InvocationServiceRouter for Capabilities {
         self.record(request.invocation_id);
         Box::pin(async {
             ToolInvocationServiceResolution::Responded {
-                payload: serde_json::Value::Null,
+                payload: serde_json::json!({"readable": []}),
             }
         })
     }
@@ -130,6 +130,8 @@ async fn embedded_plugin_uses_same_scope_and_capabilities_as_direct_tools() {
         .input_router(capabilities.clone())
         .service_router(capabilities.clone())
         .artifact_sink(capabilities.clone())
+        // An application that authorizes calls itself also says which paths they may read.
+        .authorization_coordinator(Arc::new(AllowAuthorization))
         .build();
     let call = ToolCall {
         id: "call-plugin".to_string(),
