@@ -80,6 +80,7 @@ read_clock() {
 
 # Have the sprite stay awake for so many seconds. Each lease replaces the one before.
 lease() {
+    touch "$state/leased"
     sprite-env keep-awake --for "$1s" >/dev/null 2>&1 </dev/null 9>&- && held=$((now + $1))
 }
 
@@ -91,8 +92,9 @@ while [ -e "$state/used" ]; do
     # Only now, as asking takes a while.
     read_clock
     if [ -n "$busy" ] && [ "$want" -gt "$now" ]; then
-        # Once a minute, and at once when the end was moved.
-        if [ "$held" -gt "$want" ] || [ $((want - held)) -ge 60 ] ||
+        # Once a minute, and at once when the end was moved or the sprite was used: it may have been
+        # stopped before that, which ends a lease.
+        if [ "$state/used" -nt "$state/leased" ] || [ "$held" -gt "$want" ] || [ $((want - held)) -ge 60 ] ||
             { [ "$want" -gt "$held" ] && [ $((held - now)) -lt 60 ]; }; then
             lease $((want - now))
         fi

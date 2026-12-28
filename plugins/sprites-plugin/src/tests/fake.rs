@@ -26,6 +26,8 @@ pub enum Fault {
     Say(u16, Option<u64>, Value),
     /// It is done, but the connection ends without an answer.
     Lose,
+    /// None, so that the next one is for a later request.
+    Spare,
 }
 
 #[derive(Clone, Debug)]
@@ -447,7 +449,7 @@ fn serve(stream: TcpStream, world: &Mutex<World>) {
             world.answer(method, path, token, &body);
             return;
         }
-        None => world.answer(method, path, token, &body),
+        None | Some((_, Fault::Spare)) => world.answer(method, path, token, &body),
     };
     let now = date(world.now).to_rfc2822();
     drop(world);

@@ -21,7 +21,8 @@ The first command that names this provider signs in, and so does `bcode machine 
 * You choose the organization when you have several. `FLY_ORG=NAME` says it before.
 * Without `flyctl`, or when it makes no token, `login` says why, and where you create one to paste. It must have
   no expiry and no other limits, because Fly.io lets only such a token make another.
-* Without a terminal, only an explicit `login` signs in: with a token from standard input, or with `flyctl` when
+* An agent's command never begins a sign-in by itself, and neither does one without a terminal. There, only an
+  explicit `login` signs in: with a token from standard input, or with `flyctl` when
   nothing comes from there: `bcode machine login sprites </dev/null`.
 
 With that token, Bcode has Fly.io make two of its own. Only these are saved, in `~/.config/bcode`, where only you can

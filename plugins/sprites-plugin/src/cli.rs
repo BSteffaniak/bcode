@@ -2,7 +2,7 @@
 use crate::{
     flyctl::{self, Flyctl, Instead},
     reach::Ssh,
-    service::{Failure, Service},
+    service::{Failure, REVOKED, Service},
     sprites::ADDRESS,
     token,
 };
@@ -252,10 +252,18 @@ impl SignIn {
             match other {
                 Ok(None) => {}
                 Ok(Some(other)) => self.replaces(&other, name).map_err(Refused::Decided)?,
-                Err(failure) => self.user.tell(&format!(
+                // It is of no use any more, whatever it was for.
+                Err(failure) if failure.code == REVOKED => self.user.tell(&format!(
                     "It is not known which organization you were signed in to: {}",
                     failure.message
                 )),
+                Err(failure) => {
+                    return Err(Refused::Decided(format!(
+                        "it cannot be told now which organization you are signed in to, so nothing \
+                         was changed; try again, or use `bcode machine logout sprites` first: {}",
+                        failure.message
+                    )));
+                }
             }
         }
         token::narrow(&service, &self.saved).await?;

@@ -7,6 +7,8 @@ use sha2::{Digest as _, Sha256};
 use std::time::{Duration, Instant};
 
 pub const NOT_FOUND: &str = "machine_not_found";
+/// The token is not valid any more.
+pub const REVOKED: &str = "sprites_signed_out";
 pub const UNSUPPORTED: &str = "machine_unsupported";
 const FAILED: &str = "sprites_failed";
 
@@ -117,7 +119,11 @@ impl Failure {
         // Waiting does not help there: somebody has to stop one.
         let is_busy = is_busy && reason != "org_limit_exceeded";
         Self {
-            code: if is_gone { NOT_FOUND } else { FAILED },
+            code: match status {
+                _ if is_gone => NOT_FOUND,
+                Some(StatusCode::UNAUTHORIZED) => REVOKED,
+                _ => FAILED,
+            },
             message,
             is_unsure: status.is_some_and(|status| status.is_server_error())
                 || reason == "operation_timeout",

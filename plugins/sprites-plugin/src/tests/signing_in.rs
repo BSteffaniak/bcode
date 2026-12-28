@@ -340,6 +340,19 @@ async fn another_organization_is_replaced_only_after_a_question() {
     );
     assert_eq!(nobody.saved().as_deref(), Some(BOUND));
     assert!(unused(&nobody));
+    // Which one it is cannot be told just now.
+    let mut unknown = desk();
+    unknown.it.fake.fail("GET", Fault::Spare);
+    let told = json!({ "error": "not now" });
+    unknown.it.fake.fail("GET", Fault::Say(403, None, told));
+    let refused = unknown.run().await.expect_err("not known");
+    assert!(refused.contains("nothing was changed"), "{refused}");
+    assert_eq!(unknown.saved().as_deref(), Some(BOUND));
+    // One that has ended is of no use, so it is replaced.
+    let mut ended = desk();
+    ended.it.fake.world().tokens.remove(BOUND);
+    assert_eq!(ended.run().await, Ok(()));
+    assert_eq!(ended.saved().as_deref(), Some(NARROW));
 }
 
 #[tokio::test]
