@@ -2,10 +2,6 @@
 
 fn main() {
     bcode_bpdl_build::generate("bpdl/host-failure.bpdl", "host_failure.rs");
-    bcode_bpdl_build::generate(
-        "bpdl/interaction-resources.bpdl",
-        "interaction_resources.rs",
-    );
     bcode_bpdl_build::generate("bpdl/cli-extension.bpdl", "cli_extension.rs");
     bcode_bpdl_build::generate("bpdl/invocation-host.bpdl", "invocation_host.rs");
     bcode_bpdl_build::generate("bpdl/managed-session.bpdl", "managed_session.rs");

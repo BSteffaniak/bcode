@@ -5074,7 +5074,7 @@ impl PluginModelProviderInvoker {
 
     /// Use caller-resolved configuration and subscriptions for provider credential updates.
     ///
-    /// These snapshots replace ambient input discovery for this invoker's service bridge.
+    /// These snapshots replace ambient input discovery for this invoker's host services.
     /// Native credential storage and ownership checks still run in the provider-auth domain;
     /// this is not a simulated vault. Provider request credentials are configured separately.
     #[cfg(feature = "config")]

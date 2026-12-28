@@ -333,7 +333,7 @@ mod shared_definition_tests {
     }
 
     #[test]
-    fn shared_factory_creates_distinct_question_instances_and_frontend() {
+    fn shared_factory_creates_distinct_instances_and_the_terminal_frontend() {
         let definition = plugin_definition();
         let context: bcode_plugin_sdk::definition::PluginCreateContext =
             serde_json::from_value(serde_json::json!({
@@ -351,7 +351,8 @@ mod shared_definition_tests {
         assert!(!std::sync::Arc::ptr_eq(&first, &second));
         let mut frontend = context;
         frontend.role = bcode_plugin_sdk::definition::ComponentRole::Frontend;
-        assert!(definition.create(frontend).is_ok());
+        // Only a terminal frontend has registrations of its own.
+        assert_eq!(definition.create(frontend).is_ok(), cfg!(feature = "tui"));
     }
 
     #[test]
@@ -359,13 +360,11 @@ mod shared_definition_tests {
         let metadata = plugin_definition().metadata;
         assert_eq!(metadata.plugin_id, "bcode.question");
         assert_eq!(metadata.version, "0.0.1");
-        assert_eq!(
-            metadata.roles,
-            vec![
-                bcode_plugin_sdk::definition::ComponentRole::Backend,
-                bcode_plugin_sdk::definition::ComponentRole::Frontend,
-            ]
-        );
+        let mut roles = vec![bcode_plugin_sdk::definition::ComponentRole::Backend];
+        if cfg!(feature = "tui") {
+            roles.push(bcode_plugin_sdk::definition::ComponentRole::Frontend);
+        }
+        assert_eq!(metadata.roles, roles);
         for interface in [
             bcode_tool::contract::INTERFACE_ID_STR,
             controller_contract::INTERFACE_ID_STR,
@@ -385,12 +384,10 @@ mod shared_definition_tests {
 /// Component capabilities retained by the same shared plugin instance.
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    bcode_plugin_sdk::definition::ProductRegistrations {
-        interactions: Some(question_interaction_registry),
-        #[cfg(feature = "tui")]
-        frontend: Some(question_tui_registry),
-        ..bcode_plugin_sdk::definition::ProductRegistrations::default()
-    }
+    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
+    #[cfg(feature = "tui")]
+    let registrations = registrations.with_frontend(question_tui_registry);
+    registrations
 }
 
 bcode_plugin_sdk::declared_plugin!(

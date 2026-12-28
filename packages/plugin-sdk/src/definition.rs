@@ -13,7 +13,6 @@ pub mod invocation_host;
 pub mod invocation_services;
 mod manifest;
 pub mod nested_service;
-pub mod resources;
 pub use activation_resources::{ActivationResource, ActivationResources};
 #[cfg(feature = "tui")]
 pub use extensions::{
@@ -34,32 +33,12 @@ pub use bmux_plugin_sdk::definition::{
 use bmux_plugin_sdk::{PluginCommandError, TypedServiceRegistry};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    NativeServiceContext, PluginConfigContext, ServiceCancellation, ServiceEventEmitter,
-    TransientProgressLimits,
-};
+use crate::{PluginConfigContext, ServiceCancellation, TransientProgressLimits};
 
 /// Rust-native Bcode operations registered on the shared instance, not an ABI.
 ///
 /// All existing product service payloads and live capabilities remain unchanged.
 pub trait BcodePluginService: Send + Sync {
-    /// Execute the same controller resource operation without encoding on native calls.
-    ///
-    /// # Errors
-    /// Returns unavailable, stale-resource or controller failures.
-    fn interaction_operation(
-        &self,
-        _call: &PluginCallContext,
-        _request: resources::InteractionResourceRequest,
-    ) -> PluginResult<resources::InteractionResourceResponse> {
-        Err(PluginCommandError::unavailable(
-            "interaction resources not registered",
-        ))
-    }
-    /// Fresh renderer-neutral controller factory registry for this frontend.
-    fn interaction_registry(&self) -> Option<crate::interaction::PluginInteractionRegistry> {
-        None
-    }
     /// Fresh composer factory registry for this frontend.
     fn composer_registry(&self) -> Option<crate::composer::PluginComposerRegistry> {
         None
@@ -156,76 +135,6 @@ impl ProductInvocationContext {
     }
 }
 
-/// Outcome of one dispatched product host bridge operation.
-///
-/// A bridge that fails after dispatch reports a product result, carried in the
-/// payload, not a transport failure of the invocation port: the shared port
-/// treats a failed host call as fatal to the whole operation, while the author
-/// must observe a bridge failure (including cancellation during the bridge) as
-/// an ordinary error it can report.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ProductHostOutcome {
-    /// The host bridge resolved the request.
-    Responded {
-        /// Resolution of the requested operation.
-        response: crate::ServiceBridgeResponse,
-    },
-    /// The bridge observed cancellation of the invocation.
-    Cancelled,
-    /// The host bridge failed with a bridge status after dispatch.
-    Failed {
-        /// Bridge status reported by the host.
-        status: i32,
-    },
-}
-
-impl ProductHostOutcome {
-    /// Classify a host bridge result for transport to the author.
-    #[must_use]
-    pub fn from_result(
-        result: Result<crate::ServiceBridgeResponse, crate::ServiceBridgeError>,
-    ) -> Self {
-        match result {
-            Ok(response) => Self::Responded { response },
-            Err(crate::ServiceBridgeError::Cancelled) => Self::Cancelled,
-            Err(crate::ServiceBridgeError::Host { status }) => Self::Failed { status },
-            Err(_) => Self::Failed {
-                status: crate::SERVICE_BRIDGE_STATUS_FAILED,
-            },
-        }
-    }
-
-    /// The author-visible bridge result.
-    ///
-    /// # Errors
-    /// Returns the host's cancellation or failure.
-    pub fn into_result(self) -> Result<crate::ServiceBridgeResponse, crate::ServiceBridgeError> {
-        match self {
-            Self::Responded { response } => Ok(response),
-            Self::Cancelled => Err(crate::ServiceBridgeError::Cancelled),
-            Self::Failed { status } => Err(crate::ServiceBridgeError::Host { status }),
-        }
-    }
-}
-
-/// Adapter from the shared host port to Bcode's existing product operation sum.
-///
-/// The shared port supplies provenance/admission; product host dispatch owns the
-/// operation's authorization and behavior. No native pointer or TLS is involved.
-#[derive(Debug, Clone)]
-pub struct SharedProductHostBridge(pub bmux_plugin_sdk::definition::PluginHostServices);
-
-impl SharedProductHostBridge {
-    /// Adapt M6's retained invocation port without reconstructing authority.
-    #[must_use]
-    pub fn from_bound(port: bmux_plugin_sdk::BoundHostServicePort) -> Self {
-        Self(bmux_plugin_sdk::definition::PluginHostServices::from_bound(
-            port,
-        ))
-    }
-}
-
 /// Host-resolved configuration for the admitted invocation. This response is
 /// secret-bearing internal invocation data, not discovery or public diagnostics.
 #[derive(Serialize, Deserialize)]
@@ -278,75 +187,6 @@ pub fn product_invocation(
     })
 }
 
-/// The product service context of the operation `cx` serves.
-///
-/// For a plugin on the shared author API whose handlers take one: its host-resolved
-/// settings, credentials and bridge ([`product_invocation`]), its `events` and the
-/// invocation's live cancellation. The request carries `interface_id` and `operation` and
-/// no payload (the generated provider already decoded it).
-///
-/// # Errors
-/// Returns the `unavailable` service error when `cx` did not arrive through the host or the host refuses it.
-pub fn product_service_context(
-    cx: &bmux_plugin_sdk::author::Call,
-    plugin_id: &str,
-    interface_id: &str,
-    operation: &str,
-    events: ServiceEventEmitter,
-) -> bmux_plugin_sdk::author::Result<NativeServiceContext> {
-    let invocation = product_invocation(cx)?;
-    let bridge = cx.host().cloned().map_or_default(|services| {
-        crate::ServiceBridge::from_owned(
-            Arc::new(SharedProductHostBridge(services)),
-            invocation.cancellation.clone(),
-        )
-    });
-    Ok(NativeServiceContext {
-        plugin_id: plugin_id.to_owned(),
-        request: crate::ServiceRequest {
-            interface_id: interface_id.to_owned(),
-            operation: operation.to_owned(),
-            payload: Vec::new(),
-        },
-        config: invocation.config,
-        events,
-        cancellation: invocation.cancellation,
-        bridge,
-        host: invocation.host,
-        transient_progress_limits: invocation.transient_progress_limits,
-    })
-}
-
-impl crate::ProductHostBridge for SharedProductHostBridge {
-    fn request(
-        &self,
-        request: &crate::ServiceBridgeRequest,
-    ) -> Result<crate::ServiceBridgeResponse, crate::ServiceBridgeError> {
-        let payload = invocation_host::service_call(request)?;
-        let response = self
-            .0
-            .invoke(bmux_plugin_sdk::HostServiceRequest::new(
-                invocation_host::CAPABILITY,
-                bmux_plugin_sdk::ServiceKind::Command,
-                invocation_host::contract::INTERFACE_ID_STR,
-                invocation_host::contract::OP_INVOKE_SERVICE.as_str(),
-                &payload,
-            ))
-            .map_err(|error| match error {
-                // Typed rejection before dispatch: no effects occurred.
-                bmux_plugin_sdk::PluginError::InvocationCancelled => {
-                    crate::ServiceBridgeError::Cancelled
-                }
-                _ => crate::ServiceBridgeError::Unavailable,
-            })?;
-        invocation_host::decode_outcome(&response)
-            .map_err(|_| {
-                crate::ServiceBridgeError::Decode("invalid product host response".to_owned())
-            })?
-            .into_result()
-    }
-}
-
 /// Structured-output CLI author entrypoint. Parsing stays at the author-local
 /// boundary; only argv and product result data cross the extension contract.
 ///
@@ -362,9 +202,6 @@ pub type PortableCliInvoke = fn(
     >,
 >;
 
-/// Factory for a fresh scoped product extension.
-pub type ProductExtensionFactory = fn(PluginCreateContext) -> Arc<dyn ProductComponentExtension>;
-
 /// Component-local author registrations. Factories remain Rust-native; only
 /// versioned extension operations/values are transported by the shared ABI.
 #[derive(Clone, Default)]
@@ -377,12 +214,6 @@ pub struct ProductRegistrations {
     /// A fresh native frontend registry per selected frontend instance.
     #[cfg(feature = "tui")]
     pub frontend: Option<fn() -> crate::tui::PluginTuiRegistry>,
-    /// Portable frontend adapters owned by the product presentation layer.
-    pub extensions: std::collections::BTreeMap<String, ProductExtensionFactory>,
-    /// Existing renderer-neutral interaction factory declarations.
-    pub interactions: Option<fn() -> crate::interaction::PluginInteractionRegistry>,
-    /// Configurable bound for the portable interaction resource adapter.
-    pub interaction_policy: resources::InteractionResourcePolicy,
     /// Existing local composer contributor factories.
     pub composer: Option<fn() -> crate::composer::PluginComposerRegistry>,
 }
@@ -403,43 +234,24 @@ struct ServedContract {
 }
 
 impl ProductRegistrations {
+    /// The presentation extensions of one instance: the portable adapter of its frontend.
+    #[cfg(feature = "tui")]
     fn instance_extensions(
         &self,
         scope: &PluginCreateContext,
     ) -> std::collections::BTreeMap<String, Arc<dyn ProductComponentExtension>> {
-        let extensions: std::collections::BTreeMap<_, _> = self
-            .extensions
-            .iter()
-            .map(|(contract, factory)| (contract.clone(), factory(scope.clone())))
-            .collect();
-        #[cfg(feature = "tui")]
+        let mut extensions = std::collections::BTreeMap::new();
+        if scope.role == ComponentRole::Frontend
+            && let Some(factory) = self.frontend
         {
-            let mut extensions = extensions;
-            if scope.role == ComponentRole::Frontend
-                && let Some(factory) = self.frontend
-            {
-                extensions.insert(
-                    crate::tui::portable::TUI_FRONTEND_CONTRACT.to_owned(),
-                    crate::tui::portable::extension(factory, scope.clone()),
-                );
-            }
-            extensions
+            extensions.insert(
+                crate::tui::portable::TUI_FRONTEND_CONTRACT.to_owned(),
+                crate::tui::portable::extension(factory, scope.clone()),
+            );
         }
-        #[cfg(not(feature = "tui"))]
-        {
-            extensions
-        }
+        extensions
     }
 
-    /// Attach renderer-neutral interaction controllers for native and portable dispatch.
-    #[must_use]
-    pub fn with_interactions(
-        mut self,
-        factory: fn() -> crate::interaction::PluginInteractionRegistry,
-    ) -> Self {
-        self.interactions = Some(factory);
-        self
-    }
     /// Attach composer contributors to this selected local frontend.
     #[must_use]
     pub const fn with_composer(
@@ -465,8 +277,8 @@ impl ProductRegistrations {
     }
     /// Attach a fresh frontend registry factory independent of static packaging.
     ///
-    /// Each frontend instance installs B3's portable adapter with this same factory
-    /// and creation context. The frontend operation contract carries BMUX embedded
+    /// Each frontend instance installs the portable adapter with this same factory and
+    /// creation context. The frontend operation contract carries BMUX embedded
     /// plugin surfaces; it is not wire-compatible with earlier frontend versions.
     /// Backend instances do not install or advertise either frontend contract.
     #[cfg(feature = "tui")]
@@ -474,40 +286,6 @@ impl ProductRegistrations {
     pub fn with_frontend(mut self, frontend: fn() -> crate::tui::PluginTuiRegistry) -> Self {
         self.frontend = Some(frontend);
         self
-    }
-    /// Attach a negotiated product extension adapter, rejecting duplicate names.
-    ///
-    /// # Errors
-    /// Returns an error when a name is invalid, reserved or already registered.
-    pub fn register_extension(
-        &mut self,
-        contract: String,
-        extension: fn(PluginCreateContext) -> Arc<dyn ProductComponentExtension>,
-    ) -> PluginResult<()> {
-        #[cfg(feature = "tui")]
-        if contract == crate::tui::portable::TUI_FRONTEND_CONTRACT
-            || contract == bmux_plugin::surface::embedded::EMBEDDED_SURFACE_CONTRACT_ID
-        {
-            return Err(PluginCommandError::invalid_arguments(
-                "frontend contracts are installed by with_frontend",
-            ));
-        }
-        if contract.is_empty()
-            || contract.len() > 256
-            || contract.chars().any(char::is_control)
-            || crate::cli_extension::is_cli_contract(&contract)
-            || contract == bcode_plugin_models::activation::EXTENSION_POINT
-            || contract == resources::INTERACTION_RESOURCE_CONTRACT
-            || contract == composer::COMPOSER_ACTIVATE_CONTRACT
-            || contract == extensions::PRODUCT_EXTENSIONS_CONTRACT
-            || self.extensions.contains_key(&contract)
-        {
-            return Err(PluginCommandError::invalid_arguments(
-                "invalid or duplicate component contract",
-            ));
-        }
-        self.extensions.insert(contract, extension);
-        Ok(())
     }
 }
 
@@ -546,19 +324,8 @@ pub trait ProductComponentExtension: Send + Sync {
 
 struct NativeProductService {
     registrations: ProductRegistrations,
-    interaction_resources: Arc<resources::InteractionResources>,
 }
 impl BcodePluginService for NativeProductService {
-    fn interaction_operation(
-        &self,
-        call: &PluginCallContext,
-        request: resources::InteractionResourceRequest,
-    ) -> PluginResult<resources::InteractionResourceResponse> {
-        self.interaction_resources.execute(call, request)
-    }
-    fn interaction_registry(&self) -> Option<crate::interaction::PluginInteractionRegistry> {
-        self.registrations.interactions.map(|factory| factory())
-    }
     fn composer_registry(&self) -> Option<crate::composer::PluginComposerRegistry> {
         self.registrations.composer.map(|factory| factory())
     }
@@ -583,7 +350,6 @@ struct FrontendComponent {
     registrations: ProductRegistrations,
     extensions: std::collections::BTreeMap<String, Arc<dyn ProductComponentExtension>>,
     composer_registry: Option<crate::composer::PluginComposerRegistry>,
-    interaction_resources: Arc<resources::InteractionResources>,
 }
 
 impl FrontendComponent {
@@ -594,11 +360,10 @@ impl FrontendComponent {
     ) -> Self {
         Self {
             composer_registry: registrations.composer.map(|factory| factory()),
+            #[cfg(feature = "tui")]
             extensions: registrations.instance_extensions(&scope),
-            interaction_resources: Arc::new(resources::InteractionResources::new(
-                registrations.interactions,
-                registrations.interaction_policy,
-            )),
+            #[cfg(not(feature = "tui"))]
+            extensions: std::collections::BTreeMap::new(),
             scope,
             plugin_id,
             registrations,
@@ -734,7 +499,6 @@ where
 impl PluginInstance for FrontendComponent {
     fn deactivate(&self, _context: PluginLifecycleContext) -> PluginFuture<'_, PluginResult<()>> {
         Box::pin(async move {
-            self.interaction_resources.clear()?;
             for extension in self.extensions.values() {
                 extension.close()?;
             }
@@ -794,9 +558,6 @@ impl PluginInstance for FrontendComponent {
                     })?;
                 return encode_extension(&activation);
             }
-            if contract == resources::INTERACTION_RESOURCE_CONTRACT {
-                return self.interaction_resources.invoke(&call, &payload);
-            }
             let Some(extension) = self.extensions.get(&contract) else {
                 return Err(PluginCommandError::invalid_arguments(
                     "unsupported product extension",
@@ -818,9 +579,6 @@ impl PluginInstance for FrontendComponent {
         }
         if self.registrations.composer.is_some() {
             interfaces.push(composer::COMPOSER_ACTIVATE_CONTRACT.to_owned());
-        }
-        if self.registrations.interactions.is_some() {
-            interfaces.push(resources::INTERACTION_RESOURCE_CONTRACT.to_owned());
         }
         interfaces.extend(self.extensions.keys().cloned());
         #[cfg(feature = "tui")]
@@ -861,7 +619,6 @@ impl PluginInstance for FrontendComponent {
     fn register_typed_services(&self, registry: &mut TypedServiceRegistry) -> PluginResult<()> {
         let provider: Arc<dyn BcodePluginService> = Arc::new(NativeProductService {
             registrations: self.registrations.clone(),
-            interaction_resources: self.interaction_resources.clone(),
         });
         registry.insert_typed(
             bmux_plugin_sdk::HostScope::new("bcode.product")
@@ -909,12 +666,7 @@ fn metadata_from_manifest(
             false
         }
     };
-    if registrations.cli.is_some()
-        || native_frontend
-        || registrations.interactions.is_some()
-        || registrations.composer.is_some()
-        || !registrations.extensions.is_empty()
-    {
+    if registrations.cli.is_some() || native_frontend || registrations.composer.is_some() {
         roles.push(ComponentRole::Frontend);
     }
     let mut interfaces = std::collections::BTreeSet::new();
@@ -1006,7 +758,7 @@ where
 /// [`declared_plugin_definition`] for a plugin that also has a frontend component.
 ///
 /// Its backend is the declared plugin, and its frontend serves `frontend`'s registrations
-/// (TUI, CLI, interactions, composer, presentation extensions) as product registries.
+/// (TUI, CLI, composer) as product registries.
 ///
 /// # Errors
 /// As [`declared_plugin_definition`].

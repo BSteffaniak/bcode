@@ -2,7 +2,7 @@
 
 Bcode uses plugins for domain behavior rather than treating extensibility as a thin callback layer. Model providers, tools, authentication methods, commands, skills, session importers, visual adapters, and complete TUI surfaces can all be plugin-owned.
 
-The initial plugin runtime loads native Rust dynamic libraries. Plugins are trusted native code, not sandboxed extensions. Invocation callback lifetime, unsafe-boundary, and performance migration requirements are defined in [Native plugin invocation safety and performance architecture](native-plugin-invocation-safety.md).
+The initial plugin runtime loads native Rust dynamic libraries. Plugins are trusted native code, not sandboxed extensions. How a call ends, and what a plugin can still reach then, is described in [Plugin invocation safety](native-plugin-invocation-safety.md).
 
 ## Tool catalog freshness
 

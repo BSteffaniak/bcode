@@ -24,7 +24,7 @@ pub use contracts::{
     TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA, TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA_VERSION,
     TOOL_WORKSPACE_CONTEXT_SCHEMA, TOOL_WORKSPACE_CONTEXT_SCHEMA_VERSION, ToolArtifactWriteRequest,
     ToolArtifactWriteResolution, ToolBcodeRuntimeContext, ToolExecutionOptions,
-    ToolInvocationServiceRequest, ToolInvocationServiceResolution, ToolSessionRuntimeContext,
+    ToolSessionRuntimeContext,
 };
 
 pub use interaction::{
@@ -128,18 +128,6 @@ impl TypedToolEvent {
     }
 }
 
-/// Encode `event` as the `invoke_tool` operation's typed event frame.
-///
-/// # Errors
-///
-/// Returns an error when the event cannot be encoded.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn encode_tool_event(event: &TypedToolEvent) -> Result<Vec<u8>, String> {
-    let event = event.to_event().map_err(|error| error.to_string())?;
-    bmux_plugin_sdk::encode_service_message::<contract::client::InvokeToolEvent>(&event)
-        .map_err(|error| error.to_string())
-}
-
 /// Decode one `invoke_tool` event frame into its owning model.
 ///
 /// # Errors
@@ -151,68 +139,6 @@ pub fn decode_tool_event(payload: &[u8]) -> Result<TypedToolEvent, String> {
         bmux_plugin_sdk::decode_service_message::<contract::client::InvokeToolEvent>(payload)
             .map_err(|error| error.to_string())?;
     TypedToolEvent::from_event(event).map_err(|error| error.to_string())
-}
-
-/// Decode one `invoke_tool` event frame expected to carry a presentation revision.
-///
-/// # Errors
-///
-/// Returns an error when `payload` is not an event frame, its value is not its case's model, or it
-/// carries another event.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn decode_presentation_update(payload: &[u8]) -> Result<ToolPresentationUpdate, String> {
-    match decode_tool_event(payload)? {
-        TypedToolEvent::Presentation(update) => Ok(update),
-        other => Err(format!("not a presentation update: {other:?}")),
-    }
-}
-
-/// Decode one `invoke_tool` event frame expected to carry a lifecycle event.
-///
-/// # Errors
-///
-/// Returns an error when `payload` is not an event frame, its value is not its case's model, or it
-/// carries another event.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn decode_lifecycle_event(payload: &[u8]) -> Result<ToolInvocationLifecycleEvent, String> {
-    match decode_tool_event(payload)? {
-        TypedToolEvent::Lifecycle(event) => Ok(event),
-        other => Err(format!("not a lifecycle event: {other:?}")),
-    }
-}
-
-/// Decode one `invoke_tool` event frame expected to carry a contribution envelope.
-///
-/// # Errors
-///
-/// Returns an error when `payload` is not an event frame, its value is not its case's model, or it
-/// carries another event.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn decode_contribution_envelope(payload: &[u8]) -> Result<ToolContributionEnvelope, String> {
-    match decode_tool_event(payload)? {
-        TypedToolEvent::ContributionEnvelope(envelope) => Ok(envelope),
-        other => Err(format!("not a contribution envelope: {other:?}")),
-    }
-}
-
-/// Decode one `invoke_tool` event frame and read the model its case carries as `T`.
-///
-/// # Errors
-///
-/// Returns an error when `payload` is not an event frame or its value is not a `T`.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn decode_tool_event_value<T: serde::de::DeserializeOwned>(
-    payload: &[u8],
-) -> Result<T, String> {
-    let event =
-        bmux_plugin_sdk::decode_service_message::<contract::client::InvokeToolEvent>(payload)
-            .map_err(|error| error.to_string())?;
-    let value = match event {
-        ToolEvent::Lifecycle { event } | ToolEvent::Contribution { event } => event,
-        ToolEvent::Presentation { update } => update,
-        ToolEvent::ContributionEnvelope { envelope } => envelope,
-    };
-    serde_json::from_value(value).map_err(|error| error.to_string())
 }
 
 impl ToolList {

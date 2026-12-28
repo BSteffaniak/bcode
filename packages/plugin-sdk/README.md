@@ -34,12 +34,12 @@ alike.
 ## Host binding
 
 Configuration, credentials, workspace grants and the host's callbacks are **not** accepted
-from a request's payload. `definition::product_invocation(&Call)` (or
-`tool_service::invocation_context` for a tool) asks the host that made the call for them
-through the invocation's own host port. A call without one fails closed. Every service is
-declared in `bpdl/invocation-host.bpdl` (`definition::invocation_host`), and none of the
-asynchronous ones takes an invocation id: the host answers for the invocation the call
-arrived through.
+from a request's payload. `definition::product_invocation(&Call)` asks the host that made
+the call for them through the invocation's own host port, and answers with the
+`ProductInvocationContext` that the table calls `context`. A call without a host fails
+closed. Every service is declared in `bpdl/invocation-host.bpdl`
+(`definition::invocation_host`), and none of them takes an invocation id: the host answers
+for the invocation the call arrived through.
 
 | Interface | Author's side | Answered |
 | --- | --- | --- |
@@ -49,7 +49,6 @@ arrived through.
 | `invocation-input/v1` | `context.host.receive_input` | asynchronously |
 | `invocation-exchange/v1` | `context.host.exchange` | asynchronously |
 | `nested-services/v1` | `context.host.invoke::<Endpoint>` | asynchronously, by the services the host admits this kind of invocation to |
-| `invocation-host/v1` | `context.bridge` | blocking; nested host services that have no typed route yet |
 
 A host implements `InvocationHost`; an operation it leaves out has the answer of a host
 without that service (no artifact store, closed input, no compatible consumer, no nested
@@ -59,17 +58,17 @@ outcome `cancelled`; whether an artifact was stored or a question shown by then 
 A cancelled credential read instead fails with `PluginCredentialError::Unavailable`, as a refused
 one does.
 
-`ServiceBridge::request` blocks its caller until the host answers, so call it from a thread of
-your own. A response exceeding its bound never causes the side effect to be retried. One call
-of any service carries at most 1 MiB.
+One call of any service carries at most 1 MiB each way. No call is repeated by the SDK: one
+whose answer is lost, too large or malformed fails, and may have had effects.
 
-`ServiceCancellation::from_shared` retains live cancellation. Blocking compatibility
-waiters poll shared cancellation at bounded intervals because the shared SDK's
-current cancellation state exposes no wake subscription. Local cancellation still
-notifies local waiters. `ServiceEventEmitter::from_shared` retains the live event
-sink and exact invocation identity. `try_emit` reports rejection; compatibility
-`emit` cannot report failure. Presentation/progress publishers use `try_emit` and
-do not advance their authority on rejected events.
+An operation that streams gets its contract's typed event sink; a tool's is `ToolEventSink`,
+which the presentation and progress publishers use. `emit` waits for the consumer's credit
+and reports a rejected event, and the publishers do not advance past one. Code on a thread
+of its own drives such a future with `on_this_thread`.
+
+`ServiceCancellation::from_shared` retains the invocation's live cancellation. Its blocking
+waiters poll the shared state at bounded intervals, because that state exposes no wake
+subscription; a local cancellation notifies its waiters at once.
 
 ## Activation and events
 
@@ -130,62 +129,44 @@ handler, portable invocation fails unavailable. This avoids corrupting stdout or
 capturing process-global output in another host. Parsing/help results are explicit
 values; conflicting host action/output/failure combinations are rejected.
 
-Controllers and composer contributors can be attached to this same registration
-value with `with_interactions(factory)` / `with_composer(factory)`. The selected
-native `BcodePluginService` exposes these registries plus
-`frontend_registry_factory()` for B3's existing local frontend loader.
-`interaction_operation` and the portable `interaction-resources/v1` operation
-share one per-instance controller map, with typed requests/responses, UUID handles,
-expected-revision checks, terminal-state rejection, explicit destruction and a
-configurable open-controller policy. Response failure never allows replaying an
-already-applied input. Submitted controller output remains a proposal requiring
-authoritative application commit. `bcode.composer-activate/v1` executes the existing
-validated local grammar adapter; composer search remains its existing service.
+Composer contributors are attached with `with_composer(factory)`. The selected native
+`BcodePluginService` exposes that registry and `frontend_registry_factory()`, for a host in
+the same process. `bcode.composer-activate/v1` executes the same validated grammar for one
+in another process; composer search remains its own service.
 
-Custom extension registration takes a factory
-`fn(PluginCreateContext) -> Arc<dyn ProductComponentExtension>` so implementations
-cannot accidentally be shared between loaded hosts. `close()` is invoked during
-deactivation; failure retains cleanup-required state for the shared lifecycle owner.
-Rich native paint/selection/image resources must be supplied by the presentation
-owner through these factories, not serialized as Rust layout.
-
-Presentation owners attach negotiated `ProductComponentExtension` implementations
-using `register_extension`. They retain existing resource/geometry/revision/commit
-ownership. The shared runtime invokes these through its normal extension operation;
-no second resource manager or Rust paint layout is introduced. Shared registration
-contracts advertise attached CLI and presentation extensions for that component.
+A frontend instance installs its portable adapter (`ProductComponentExtension`) itself.
+Its `close()` is invoked during deactivation, and a failure retains the cleanup-required
+state for the shared lifecycle owner. The registration contracts advertise the attached CLI,
+composer and frontend of that component.
 
 ## Selected frontend and common extension port
 
-B2 binds `ProductExtensionPort` to its actual `SharedInstance`/native execution:
-`ensure_active()` checks the current activation; `invoke(contract, payload)` runs
-exactly once with normal shared admission, caller-bound ports, cancellation and
-outcome acknowledgment. The port retains the owner/artifact for its lifetime.
-`ProductExtensions::new(port, same_instance_provider)` is the common selected
-extension registry for static and dynamic components. Descriptor discovery uses
+`packages/plugin` binds `ProductExtensionPort` to the plugin's actual `SharedInstance` or
+native execution: `ensure_active()` checks the current activation; `invoke(contract,
+payload)` runs exactly once with normal shared admission, caller-bound ports, cancellation
+and outcome acknowledgment. The port retains the owner/artifact for its lifetime.
+`ProductExtensions::new(port, same_instance_provider)` is the common selected extension
+registry for static and dynamic components. Descriptor discovery uses
 `bcode.component-extensions/v1`; calls negotiate exact registered contracts.
 
-B3 consumes `resolve_frontend(Some(portable_adapter)).await`, retaining the returned
-`SelectedProductFrontend` alongside all surfaces/controllers. Native resolution
-uses the selected provider's factory. Dynamic resolution requires B3's
-`PortableFrontendAdapter`, receiving the same retained owner and actual contract
-descriptor; it builds embedded surface resource/ack/input/full-replay/local-hit
-proxies, each retaining that owner. Missing portable adapters fail explicitly rather than
-falling back to bundled discovery or silently dropping rich resources. Reading
-`SelectedProductFrontend::registry()` checks owner admission. This lease is not an
-execution fence by itself: B3 must use owner admission for subsequent native input
-and painting/resource operations as well. Owner drop alone never authorizes unload.
+A frontend host consumes `resolve_frontend(Some(portable_adapter)).await`, retaining the
+returned `SelectedProductFrontend` alongside all surfaces/controllers. Native resolution
+uses the selected provider's factory. Dynamic resolution requires the host's
+`PortableFrontendAdapter` (the terminal's is in `packages/tui`), receiving the same retained
+owner and actual contract descriptor; it builds embedded surface
+resource/ack/input/full-replay/local-hit proxies, each retaining that owner. A missing
+portable adapter fails explicitly rather than falling back to bundled discovery or silently
+dropping rich resources. Reading `SelectedProductFrontend::registry()` checks owner
+admission. This lease is not an execution fence by itself: the host uses owner admission for
+subsequent native input and painting/resource operations as well. Owner drop alone never
+authorizes unload.
 
-B4 uses `cli_descriptor`, `classify_cli`, `invoke_cli` on the same registry (or the
-selected native CLI registration). These paths do not depend on SDK TLS.
-
-The SDK defines these ports/contracts. B2's host-side execution adapter is in
-`packages/plugin` and B3's embedded surface frontend proxies are in `packages/tui`;
-merely supplying an empty adapter is not rich frontend support.
+A command line host uses `cli_descriptor`, `classify_cli`, `invoke_cli` on the same registry
+(or the selected native CLI registration).
 
 ## Frontend wire compatibility
 
-`with_frontend(factory)` automatically installs exactly one B3 portable adapter
+`with_frontend(factory)` automatically installs exactly one portable adapter
 per selected frontend instance using that same factory and `PluginCreateContext`.
 Backend components do not install or advertise it. The current contract is **`tui-frontend/v7`, version 7**,
 declared in `bpdl/tui-frontend.bpdl` and generated into `tui::portable::contract`. A
@@ -196,7 +177,7 @@ cross as declared types, BMUX's terminal input contract (`bmux.tui_input`) impor
 schema; each projected `EmbeddedSurface` crosses as its JSON. There is no fallback or
 reinterpretation as an earlier version: a host leaves out a frontend of another version, and only
 that one (`ProductExtensionDescriptor::left_out_frontend`). Registration and both shared invocation paths use
-B3's `TUI_FRONTEND_CONTRACT` / `TUI_FRONTEND_VERSION` constants. The optional correlated
+the `TUI_FRONTEND_CONTRACT` / `TUI_FRONTEND_VERSION` constants. The optional correlated
 settlement contract, `tui-frontend-settlement/v1` (`bpdl/tui-frontend-settlement.bpdl`),
 carries the unchanged frontend call it executes and the frontend response frame it
 retains as base64.
@@ -219,7 +200,7 @@ Version 4 carries each projection as a BMUX embedded plugin surface
 (`bmux_plugin::surface::embedded::EmbeddedSurface`): a `PluginSurface` targeting the
 host's box, plus the frame state beyond its cells, regions and selection. The paired
 `bmux.surface.embedded.v1` advertisement identifies that schema, not a second product
-RPC handler. B3 captures projections through `EmbeddedSurface::from_prepared` and
+RPC handler. The adapter captures projections through `EmbeddedSurface::from_prepared` and
 validates them against the embedded surface limits. Native factory access and portable author dispatch
 therefore start from the same declared factory; no `bcode_tui` dependency is required
 in the producer. This source wiring is not proof of rich-resource parity: parent
@@ -235,13 +216,13 @@ Version 6 carries terminal input, the resolved bindings and an input's event out
 BMUX's terminal input contract types instead of JSON. Every version 5 operation keeps its
 meaning; version 5 peers are not accepted.
 
-## Retained product host sessions (source-stage contract)
+## Retained product host sessions
 
 `definition::host_session_models` owns the `product-host-session/v1` routing models and
 closed diagnostic codes. `definition::host_session` owns the same typed author
 client for static/native use. This is not another executor/ledger or ABI:
 `ProductHostSessionPort` must be bound to the actual retained session owner
-(`packages/plugin` does this); the native adapter uses M1's separate generic retained
+(`packages/plugin` does this); the native adapter uses BMUX's separate generic retained
 async host port.
 Invocation-local `host_services` cannot be used as a deferred session transport.
 
@@ -254,7 +235,7 @@ lookup keys within that bound port. There is no global resolver or fallback.
 
 Begin/Start IDs are retained for idempotency and conflicting-duplicate checks;
 acknowledgement reclaims outcome bytes but retains tombstones until session release.
-The B4 ledger must charge request retention, outcome reservation, identity metadata,
+The session's ledger in `packages/plugin` charges request retention, outcome reservation, identity metadata,
 failure records and tombstones before effects. Capacity rejection precedes dispatch.
 The client validates bounded fields/envelopes and response families, makes one call,
 and never retries automatically. Unknown/oversized responses are Uncertain, not
@@ -264,14 +245,11 @@ allocation as well; post-allocation client checks do not establish that guarante
 Close means AdmissionsClosed, not cancellation or settlement. Join may remain
 Pending. Release requires actual joined producers/callbacks and acknowledged
 outcomes. Observer/client drop does not cancel, join, acknowledge or authorize
-unload; unresolved cleanup remains with the retained runtime owner. The approved
-exact schema does not yet name a cancel request, so no cancel operation is invented
-here. B4/M1 must finalize that separately. `packages/plugin` creates and injects
-sessions and serves the generic retained native port. No source-stage schema test proves
-reservation/execution/cleanup behavior of end-to-end deferred TUI integration.
+unload; unresolved cleanup remains with the retained runtime owner. The contract has no
+cancel request. `packages/plugin` creates and injects sessions and serves the generic
+retained native port.
 
-`definition::host_session::retained` now adapts the actual generic M1 retained
-port. `ProductAuthorContext::capture(scope, &call)` opens while the invocation is
+`definition::host_session::retained` adapts BMUX's generic retained port. `ProductAuthorContext::capture(scope, &call)` opens while the invocation is
 live, retaining only the independent port and exact scope. Its cached
 `retained_session(wait)` creates one transport namespace shared by context clones.
 Every call is a Command on capability `bcode.product.host-session` and interface
@@ -303,9 +281,9 @@ base64 expansion) is what counts against the request budget. Both retained
 request copies, worst-case outcome/header and metadata are charged before
 `begin`; exhaustion admits no host call. Original caller-owned input allocations
 remain subject to caller input bounds, not magically bounded by this adapter.
-The generic16-byte header is included in outcome capacity. Conflicting known
-BeginJob/Start request identities reject before a new transport admission; actual
-B4 ledger identity/policy checks remain authoritative. A publishing record makes
+The generic 16-byte header is included in outcome capacity. Conflicting known
+BeginJob/Start request identities reject before a new transport admission; the
+session ledger's identity/policy checks remain authoritative. A publishing record makes
 concurrent readers sleep asynchronously rather than invent an unknown outcome.
 
 Only typed missing `open_retained_host` capability maps to Unsupported. Typed
@@ -323,19 +301,17 @@ unsupported or finds nothing, the outcome remains explicit uncertainty.
 
 `ProductComponentExtension::invoke_scoped` supplies the exact host creation scope
 to opt-in author extensions; existing synchronous extension behavior remains the
-default. B3 can capture/store the independent context while that method's call is
-live. `ProductExtensions::with_product_host_session(client)` attaches the same
+default. An extension can capture and store the independent context while that method's
+call is live. `ProductExtensions::with_product_host_session(client)` attaches the same
 negotiated author capability. Without it, `product_host_session()` returns the session
 `packages/plugin` binds to the selected component. No automatic opener, global
 resolver, pointer encoding, or expired-invocation fallback is installed.
 
-Runtime reservation authority remains B4's existing ledger, including conflicting
-IDs, producer/image pins, wakeups and cleanup after observers disappear. The new
-adapter tests use fake generic dispatch and do not prove real native callback
-lifetime/denial/parity. B3 capture plus executor timer has no caller outside this crate
-yet; an unrecovered ambiguous begin is never a request to replay effects.
+Runtime reservation authority remains the ledger in `packages/plugin`, including conflicting
+IDs, producer/image pins, wakeups and cleanup after observers disappear. An unrecovered
+ambiguous begin is never a request to replay effects.
 
-## Boundary and migration limits
+## Boundary
 
 Clap commands/matches and native TUI/controller/paint traits remain Rust-local.
 The portable CLI carries `bcode_command::cli::CliOutcome` and its `CliHostAction`, not

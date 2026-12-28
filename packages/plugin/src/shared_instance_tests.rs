@@ -565,7 +565,10 @@ mod tests {
             '_,
             bmux_plugin_sdk::definition::PluginResult<()>,
         > {
-            assert!(services.is_some(), "rollback keeps active host bridge");
+            assert!(
+                services.is_some(),
+                "rollback keeps the active host services"
+            );
             self.deactivated
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async { Ok(()) })

@@ -1,6 +1,5 @@
 use super::*;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use crate::ServiceOutcome;
 
 const MANIFEST: &str = "id = \"bcode.adapter-test\"\nversion = \"1.0.0\"\n";
 
@@ -56,34 +55,6 @@ fn shared_cancellation_remains_live_and_wait_observes_remote_cancel() {
     assert!(shared.is_cancelled());
 }
 
-#[derive(Default)]
-struct Events(Mutex<Vec<bmux_plugin_sdk::ServiceEvent>>);
-impl bmux_plugin_sdk::ServiceEventSink for Events {
-    fn emit_event(&self, event: bmux_plugin_sdk::ServiceEvent) -> bmux_plugin_sdk::Result<()> {
-        self.0.lock().unwrap().push(event);
-        Ok(())
-    }
-}
-
-#[test]
-fn streaming_adapter_retains_sink_and_exact_invocation_identity() {
-    let sink = Arc::new(Events::default());
-    let invocation = bmux_plugin_sdk::PluginInvocationId::new();
-    let emitter = ServiceEventEmitter::from_shared(
-        invocation.clone(),
-        bmux_plugin_sdk::ServiceEventSinkHandle::from_arc(sink.clone()),
-    );
-    let cloned = emitter.clone();
-    emitter.emit(&[0, 255]);
-    drop(emitter);
-    cloned.emit(&[128]);
-    let events = sink.0.lock().unwrap();
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[0].invocation_id, invocation);
-    assert_eq!(events[0].payload, vec![0, 255]);
-    assert_eq!(events[1].payload, vec![128]);
-}
-
 #[test]
 fn portable_dispatch_without_bound_product_host_fails_closed() {
     let call = bmux_plugin_sdk::author::Call::from_invocation(PluginCallContext {
@@ -95,102 +66,35 @@ fn portable_dispatch_without_bound_product_host_fails_closed() {
     assert!(product_invocation(&call).is_err());
 }
 
-fn nested_request() -> crate::ServiceBridgeRequest {
-    crate::ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
-        invocation_id: "call".to_owned(),
-        request_id: "nested".to_owned(),
-        route_id: None,
-        interface_id: "example/v1".to_owned(),
-        operation: "read".to_owned(),
-        payload: serde_json::Value::Null,
-    })
-}
-
-#[derive(Debug, Default)]
-struct HostCalls(AtomicUsize);
-impl crate::ProductHostBridge for HostCalls {
-    fn request(
-        &self,
-        _request: &crate::ServiceBridgeRequest,
-    ) -> Result<crate::ServiceBridgeResponse, crate::ServiceBridgeError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(crate::ServiceBridgeResponse::Service(
-            bcode_tool::ToolInvocationServiceResolution::Unsupported,
-        ))
-    }
-}
-
-#[test]
-fn owned_bridge_checks_cancellation_and_invokes_host_once() {
-    let calls = Arc::new(HostCalls::default());
-    let cancellation = ServiceCancellation::default();
-    let bridge = crate::ServiceBridge::from_owned(calls.clone(), cancellation.clone());
-    let request = nested_request();
-    assert!(bridge.request(&request).is_ok());
-    assert_eq!(calls.0.load(Ordering::SeqCst), 1);
-    cancellation.cancel();
-    assert_eq!(
-        bridge.request(&request),
-        Err(crate::ServiceBridgeError::Cancelled)
-    );
-    assert_eq!(calls.0.load(Ordering::SeqCst), 1);
-}
-
-#[derive(Debug, Default)]
-struct LargeHostReply(AtomicUsize);
-impl crate::ProductHostBridge for LargeHostReply {
-    fn request(
-        &self,
-        _request: &crate::ServiceBridgeRequest,
-    ) -> Result<crate::ServiceBridgeResponse, crate::ServiceBridgeError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(crate::ServiceBridgeResponse::Service(
-            bcode_tool::ToolInvocationServiceResolution::Failed {
-                code: "large".to_owned(),
-                message: "x".repeat(crate::MAX_SERVICE_RESPONSE_BYTES + 1),
-            },
-        ))
-    }
-}
-
-#[test]
-fn oversized_owned_response_does_not_reexecute_effects() {
-    let calls = Arc::new(LargeHostReply::default());
-    let bridge = crate::ServiceBridge::from_owned(calls.clone(), ServiceCancellation::default());
-    let request = nested_request();
-    assert!(matches!(
-        bridge.request(&request),
-        Err(crate::ServiceBridgeError::ResponseTooLarge { .. })
-    ));
-    assert_eq!(calls.0.load(Ordering::SeqCst), 1);
-}
-
-#[test]
+#[tokio::test]
 #[allow(clippy::result_large_err)] // Shared SDK host callback fixes its external error type.
-fn injected_shared_host_resolves_context_and_preserves_live_ports() {
+async fn an_invocation_has_its_hosts_settings_services_and_cancellation() {
+    use bcode_tool::admission::read_admission::ReadSelection;
+    use bcode_tool::admission::read_admission::client::{SelectEndpoint, SelectRequest};
     let services = bmux_plugin_sdk::definition::PluginHostServices::new(|request| {
-        if request.interface == invocation_host::settings_contract::INTERFACE_ID_STR {
-            assert!(invocation_host::is_settings_request(request.payload));
-            return Ok(
-                invocation_host::settings_response(&ProductInvocationSettings {
-                    config: PluginConfigContext::default(),
-                    transient_progress_limits: TransientProgressLimits::default(),
-                })
-                .unwrap(),
-            );
-        }
         assert_eq!(
-            request.operation,
-            invocation_host::contract::OP_INVOKE_SERVICE.as_str()
+            request.interface,
+            invocation_host::settings_contract::INTERFACE_ID_STR
         );
-        Ok(
-            invocation_host::outcome_response(&ProductHostOutcome::Responded {
-                response: crate::ServiceBridgeResponse::Service(
-                    bcode_tool::ToolInvocationServiceResolution::Unsupported,
-                ),
-            })
-            .unwrap(),
-        )
+        assert!(invocation_host::is_settings_request(request.payload));
+        invocation_host::settings_response(&ProductInvocationSettings {
+            config: PluginConfigContext {
+                config: serde_json::json!({"selected": true}),
+                ..PluginConfigContext::default()
+            },
+            transient_progress_limits: TransientProgressLimits::default(),
+        })
+    })
+    .with_async(|request| {
+        Box::pin(async move {
+            assert_eq!(
+                request.interface,
+                invocation_host::nested_contract::INTERFACE_ID_STR
+            );
+            invocation_host::response_frame(&ServiceOutcome::answer::<SelectEndpoint>(
+                &ReadSelection { readable: vec![] },
+            ))
+        })
     });
     let cancellation = bmux_plugin_sdk::ServiceCancellation::new();
     let call = bmux_plugin_sdk::author::Call::from_invocation(PluginCallContext {
@@ -199,19 +103,16 @@ fn injected_shared_host_resolves_context_and_preserves_live_ports() {
         host_services: Some(services),
         callback_execution: None,
     });
-    let resolved = product_service_context(
-        &call,
-        "plugin",
-        "test/v1",
-        "read",
-        ServiceEventEmitter::default(),
-    )
-    .unwrap();
-    assert!(resolved.bridge.request(&nested_request()).is_ok());
+    let invocation = product_invocation(&call).unwrap();
+    assert_eq!(invocation.config.config["selected"], true);
+    let request = SelectRequest { paths: vec![] };
+    let answer = invocation.host.invoke::<SelectEndpoint>(&request).await;
+    assert_eq!(answer.unwrap().readable, Vec::<bool>::new());
     cancellation.cancel();
+    assert!(invocation.cancellation.is_cancelled());
     assert_eq!(
-        resolved.bridge.request(&nested_request()),
-        Err(crate::ServiceBridgeError::Cancelled)
+        invocation.host.invoke::<SelectEndpoint>(&request).await,
+        Err(nested_service::NestedServiceError::Cancelled)
     );
 }
 
@@ -435,31 +336,4 @@ fn selected_descriptor_advertises_frontend_contract_from_declared_factory() {
     assert!(reply.contracts.iter().any(|entry| entry.interface
         == bmux_plugin::surface::embedded::EMBEDDED_SURFACE_CONTRACT_ID
         && entry.version == bmux_plugin::surface::embedded::EMBEDDED_SURFACE_VERSION));
-}
-
-#[test]
-#[allow(clippy::result_large_err)] // Shared SDK host callback fixes its external error type.
-fn dispatched_bridge_failure_reaches_the_author_as_a_bridge_error() {
-    let answered = |answer: Result<ProductHostOutcome, bmux_plugin_sdk::PluginError>| {
-        let answer = std::sync::Mutex::new(Some(answer));
-        let bridge = SharedProductHostBridge(bmux_plugin_sdk::definition::PluginHostServices::new(
-            move |_| {
-                let answer = answer.lock().unwrap().take().expect("one call");
-                answer.map(|outcome| invocation_host::outcome_response(&outcome).unwrap())
-            },
-        ));
-        crate::ProductHostBridge::request(&bridge, &nested_request())
-    };
-    let failed = crate::ServiceBridgeError::Host {
-        status: crate::SERVICE_BRIDGE_STATUS_FAILED,
-    };
-    for error in [failed, crate::ServiceBridgeError::Cancelled] {
-        let outcome = ProductHostOutcome::from_result(Err(error.clone()));
-        assert_eq!(answered(Ok(outcome)), Err(error));
-    }
-    // A typed rejection before dispatch stays an author-visible cancellation.
-    assert_eq!(
-        answered(Err(bmux_plugin_sdk::PluginError::InvocationCancelled)),
-        Err(crate::ServiceBridgeError::Cancelled)
-    );
 }

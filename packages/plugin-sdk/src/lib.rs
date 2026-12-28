@@ -64,7 +64,6 @@ pub use bmux_plugin_sdk::TypedServiceEndpoint;
 
 pub use bcode_agent_profile::{ToolPolicyIdentity, ToolPolicyOperation, ToolPolicyPreparation};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::ffi::c_void;
 use std::sync::{
     Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -109,42 +108,14 @@ pub use session_status::session_status::{
     SessionStatusContribution, SessionStatusRequest, SessionStatusResponse,
 };
 
-/// ABI-safe callback used by plugins to emit incremental service events.
-pub type ServiceEventCallback = extern "C" fn(*const u8, usize, *mut c_void);
-
-/// Whether an invocation's consumer holds credit for its next event: `Pending` (waking the
-/// context later) while its window is full, an error once the stream ended.
-pub type EventReadiness =
-    Arc<dyn Fn(&mut std::task::Context<'_>) -> std::task::Poll<Result<(), String>> + Send + Sync>;
-
-/// ABI-safe callback used by plugins for one bounded invocation request/reply operation.
-pub type ServiceBridgeCallback =
-    extern "C" fn(*const u8, usize, *mut u8, usize, *mut usize, *mut c_void) -> i32;
-
-/// ABI-safe callback used to wait for host cancellation for at most `timeout_ms`.
-pub type ServiceCancellationWaitCallback = extern "C" fn(u64, *mut c_void) -> bool;
-
 /// Largest encoded request of one service or extension call between a host and a plugin.
 pub const MAX_SERVICE_REQUEST_BYTES: usize = 1024 * 1024;
 /// Largest encoded response of one service or extension call between a host and a plugin.
 pub const MAX_SERVICE_RESPONSE_BYTES: usize = 1024 * 1024;
-/// Bridge request completed successfully.
-pub const SERVICE_BRIDGE_STATUS_OK: i32 = 0;
-/// Bridge request or output pointers were invalid.
-pub const SERVICE_BRIDGE_STATUS_INVALID_ARGUMENT: i32 = 2;
-/// Bridge response exceeded the supplied output buffer.
-pub const SERVICE_BRIDGE_STATUS_RESPONSE_TOO_LARGE: i32 = 4;
-/// Bridge request was cancelled.
-pub const SERVICE_BRIDGE_STATUS_CANCELLED: i32 = 6;
-/// Host bridge operation failed.
-pub const SERVICE_BRIDGE_STATUS_FAILED: i32 = 70;
-
 /// Cloneable cancellation state scoped to one service invocation.
 #[derive(Debug, Clone)]
 pub struct ServiceCancellation {
     state: Arc<ServiceCancellationState>,
-    wait_callback: Option<ServiceCancellationWaitCallback>,
-    wait_user_data: usize,
     shared: Option<bmux_plugin_sdk::ServiceCancellation>,
 }
 
@@ -179,22 +150,7 @@ impl ServiceCancellation {
                 wakers: Mutex::new(Vec::new()),
                 linked: Mutex::new(Vec::new()),
             }),
-            wait_callback: None,
-            wait_user_data: 0,
             shared: None,
-        }
-    }
-
-    /// Create cancellation state backed by an ABI wait callback.
-    #[must_use]
-    pub fn from_wait_callback(
-        callback: Option<ServiceCancellationWaitCallback>,
-        user_data: *mut c_void,
-    ) -> Self {
-        Self {
-            wait_callback: callback,
-            wait_user_data: user_data as usize,
-            ..Self::default()
         }
     }
 
@@ -232,9 +188,6 @@ impl ServiceCancellation {
     }
 
     /// Request cancellation and wake threads blocked on this state.
-    ///
-    /// A thread blocked in [`Self::wait_cancelled`] on a handle backed by an ABI wait callback
-    /// waits in that callback and is not woken by this.
     pub fn cancel(&self) {
         if let Some(shared) = &self.shared {
             shared.cancel();
@@ -273,9 +226,8 @@ impl ServiceCancellation {
 
     /// Resolve once cancellation is requested, without a timer.
     ///
-    /// `cancel` on this handle or any clone wakes the future. Flags shared with
-    /// an external source (a shared runtime token or an ABI wait callback)
-    /// expose no wake, so their state is observed whenever the future is polled.
+    /// `cancel` on this handle or any clone wakes the future. A shared runtime token exposes no
+    /// wake, so its state is observed whenever the future is polled.
     pub fn cancelled(&self) -> impl std::future::Future<Output = ()> + Send + '_ {
         std::future::poll_fn(move |context| {
             if self.is_cancelled() {
@@ -306,26 +258,18 @@ impl ServiceCancellation {
             .as_ref()
             .is_some_and(bmux_plugin_sdk::ServiceCancellation::is_cancelled)
             || self.state.cancelled.load(Ordering::SeqCst)
-            || self
-                .wait_callback
-                .is_some_and(|callback| callback(0, self.wait_user_data as *mut c_void))
     }
 
     /// Block until cancellation is requested or `timeout` elapses.
     ///
-    /// Returns `true` when cancellation was requested. With an ABI wait callback, the wait and
-    /// its result are the callback's alone.
+    /// Returns `true` when cancellation was requested.
     ///
     /// # Panics
     ///
-    /// Without a wait callback, panics if cancellation is not yet requested and `timeout` is too
+    /// Panics if cancellation is not yet requested and `timeout` is too
     /// large to add to the current [`Instant`].
     #[must_use]
     pub fn wait_cancelled(&self, timeout: Duration) -> bool {
-        if let Some(callback) = self.wait_callback {
-            let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-            return callback(timeout_ms, self.wait_user_data as *mut c_void);
-        }
         if self.is_cancelled() {
             return true;
         }
@@ -366,37 +310,6 @@ impl ServiceCancellation {
     }
 }
 
-/// Cloneable event emitter scoped to one service invocation.
-///
-/// Events flow under the consumer's credit window: [`Self::try_emit`] waits (parking the
-/// calling thread) until the consumer holds credit for the next event, so a slow consumer
-/// suspends the producer instead of queueing without a bound, and nothing is dropped.
-#[derive(Clone, Default)]
-pub struct ServiceEventEmitter {
-    callback: Option<ServiceEventCallback>,
-    user_data: usize,
-    readiness: Option<EventReadiness>,
-    shared: Option<(
-        bmux_plugin_sdk::PluginInvocationId,
-        bmux_plugin_sdk::ServiceEventSinkHandle,
-    )>,
-    // The typed `invoke_tool` event sink a generated provider receives.
-    tool_events:
-        Option<bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>>,
-}
-
-impl std::fmt::Debug for ServiceEventEmitter {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ServiceEventEmitter")
-            .field("callback", &self.callback.is_some())
-            .field("credit", &self.readiness.is_some())
-            .field("shared", &self.shared)
-            .field("tool_events", &self.tool_events.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
 /// Wait on the calling thread for `future` to finish.
 ///
 /// For a producer with a thread of its own, such as one reading a process's output, that sends
@@ -424,410 +337,6 @@ pub fn on_this_thread<T>(future: impl Future<Output = T>) -> T {
         }
     }
 }
-
-impl ServiceEventEmitter {
-    /// Create an emitter from raw ABI callback parts.
-    #[must_use]
-    pub fn new(callback: Option<ServiceEventCallback>, user_data: *mut c_void) -> Self {
-        Self {
-            callback,
-            user_data: user_data as usize,
-            readiness: None,
-            shared: None,
-            tool_events: None,
-        }
-    }
-
-    /// Emit through the typed `invoke_tool` event sink a generated tool provider receives.
-    /// Payloads are the contract's event frames ([`bcode_tool::encode_tool_event`]); the
-    /// sink's credit window bounds emission.
-    #[must_use]
-    pub fn from_tool_events(
-        sink: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
-    ) -> Self {
-        Self {
-            tool_events: Some(sink),
-            ..Self::default()
-        }
-    }
-
-    /// Bound a callback emitter by its consumer's credit window.
-    #[must_use]
-    pub fn with_readiness(mut self, readiness: EventReadiness) -> Self {
-        self.readiness = Some(readiness);
-        self
-    }
-
-    /// Retain an invocation-scoped event sink without pointer-backed identity.
-    ///
-    /// The sink's own readiness is the credit window.
-    #[must_use]
-    pub fn from_shared(
-        invocation: bmux_plugin_sdk::PluginInvocationId,
-        sink: bmux_plugin_sdk::ServiceEventSinkHandle,
-    ) -> Self {
-        Self {
-            shared: Some((invocation, sink)),
-            ..Self::default()
-        }
-    }
-
-    /// Return whether this invocation supports incremental events.
-    #[must_use]
-    pub fn is_available(&self) -> bool {
-        self.callback.is_some() || self.shared.is_some() || self.tool_events.is_some()
-    }
-
-    /// Whether the consumer holds credit for the next event.
-    ///
-    /// # Errors
-    /// Returns an error once the stream ended (a consumer that finished or went away).
-    pub fn poll_ready(
-        &self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), String>> {
-        if let Some((_, sink)) = &self.shared {
-            return sink
-                .poll_ready(cx)
-                .map_err(|_| "invocation event stream ended".to_owned());
-        }
-        if let Some(sink) = &self.tool_events {
-            return sink
-                .poll_ready(cx)
-                .map_err(|_| "invocation event stream ended".to_owned());
-        }
-        self.readiness
-            .as_ref()
-            .map_or(std::task::Poll::Ready(Ok(())), |ready| ready(cx))
-    }
-
-    /// Park the calling thread until the consumer holds credit for the next event.
-    fn wait_ready(&self) -> Result<(), String> {
-        on_this_thread(std::future::poll_fn(|cx| self.poll_ready(cx)))
-    }
-
-    /// Emit an incremental service event payload.
-    ///
-    /// This is the low-level escape hatch for advanced service event schemas. Tool execution
-    /// progress should normally use [`TransientProgressPublisher`], which fixes transient
-    /// persistence and progress placement while enforcing host limits.
-    ///
-    /// Failures are discarded; use [`Self::try_emit`] to learn of them.
-    pub fn emit(&self, payload: &[u8]) {
-        // Compatibility entrypoint cannot expose sink rejection. New callers
-        // and publishers use try_emit so rejected commits do not advance state.
-        let _ = self.try_emit(payload);
-    }
-
-    /// Emit once the consumer holds credit, surfacing rejection by the invocation sink.
-    ///
-    /// # Errors
-    /// Returns an error when unavailable, when the stream ended while waiting, when a tool event
-    /// sink is given a payload that is not a tool event frame, or when the sink rejects the event.
-    pub fn try_emit(&self, payload: &[u8]) -> Result<(), String> {
-        if !self.is_available() {
-            return Err("invocation event sink is unavailable".to_owned());
-        }
-        self.wait_ready()?;
-        self.emit_now(payload)
-    }
-
-    /// Deliver one event without waiting for credit: the hand-off of an adapter whose caller
-    /// already waited (see [`Self::poll_ready`]).
-    ///
-    /// # Errors
-    /// Returns an error when unavailable, when a tool event sink is given a payload that is not a
-    /// tool event frame, or when the sink rejects the event.
-    pub fn emit_now(&self, payload: &[u8]) -> Result<(), String> {
-        if let Some(sink) = &self.tool_events {
-            let event = bmux_plugin_sdk::decode_service_message::<
-                bcode_tool::contract::client::InvokeToolEvent,
-            >(payload)
-            .map_err(|_| "invocation event is not a tool event frame".to_owned())?;
-            return sink
-                .try_emit(event)
-                .map_err(|_| "invocation event was rejected".to_owned());
-        }
-        if let Some((invocation_id, sink)) = &self.shared {
-            return sink
-                .emit_event(bmux_plugin_sdk::ServiceEvent {
-                    invocation_id: invocation_id.clone(),
-                    payload: payload.to_vec(),
-                })
-                .map_err(|_| "invocation event was rejected".to_owned());
-        }
-        self.callback.map_or_else(
-            || Err("invocation event sink is unavailable".to_owned()),
-            |callback| {
-                callback(
-                    payload.as_ptr(),
-                    payload.len(),
-                    self.user_data as *mut c_void,
-                );
-                Ok(())
-            },
-        )
-    }
-}
-
-unsafe impl Send for ServiceEventEmitter {}
-unsafe impl Sync for ServiceEventEmitter {}
-
-/// Renderer- and transport-neutral request routed through the native invocation bridge.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ServiceBridgeRequest {
-    /// Invoke a nested host service.
-    InvokeService(bcode_tool::ToolInvocationServiceRequest),
-}
-
-/// Renderer- and transport-neutral response returned through the native invocation bridge.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ServiceBridgeResponse {
-    /// Resolution of a nested service request.
-    Service(bcode_tool::ToolInvocationServiceResolution),
-}
-
-/// Error returned by a native invocation bridge request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ServiceBridgeError {
-    /// This invocation has no host bridge.
-    Unavailable,
-    /// The invocation was cancelled before or during the bridge operation.
-    Cancelled,
-    /// Request encoding failed.
-    Encode(String),
-    /// Request exceeded the ABI bound.
-    RequestTooLarge { actual: usize, maximum: usize },
-    /// Host bridge failed.
-    Host { status: i32 },
-    /// Response exceeded the ABI bound.
-    ResponseTooLarge { required: usize, maximum: usize },
-    /// Response decoding failed.
-    Decode(String),
-}
-
-impl std::fmt::Display for ServiceBridgeError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unavailable => formatter.write_str("invocation bridge is unavailable"),
-            Self::Cancelled => formatter.write_str("invocation bridge request was cancelled"),
-            Self::Encode(error) => write!(formatter, "bridge request encoding failed: {error}"),
-            Self::RequestTooLarge { actual, maximum } => write!(
-                formatter,
-                "bridge request contains {actual} bytes but maximum is {maximum}"
-            ),
-            Self::Host { status } => write!(formatter, "host bridge failed with status {status}"),
-            Self::ResponseTooLarge { required, maximum } => write!(
-                formatter,
-                "bridge response requires {required} bytes but maximum is {maximum}"
-            ),
-            Self::Decode(error) => write!(formatter, "bridge response decoding failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for ServiceBridgeError {}
-
-// Count encoded bytes without allocating a second copy of an untrusted payload.
-// Stop serialization at the limit; an oversized result is a lower bound, not an exact size.
-fn bounded_bridge_size(
-    value: &impl Serialize,
-    maximum: usize,
-) -> Result<usize, ServiceBridgeError> {
-    struct Counter {
-        bytes: usize,
-        maximum: usize,
-    }
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.bytes = self.bytes.saturating_add(bytes.len()).min(self.maximum + 1);
-            if self.bytes > self.maximum {
-                return Err(std::io::Error::other("bridge size limit exceeded"));
-            }
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = Counter { bytes: 0, maximum };
-    let result = serde_json::to_writer(&mut counter, value);
-    if counter.bytes > maximum {
-        return Ok(counter.bytes);
-    }
-    result.map_err(|error| ServiceBridgeError::Encode(error.to_string()))?;
-    Ok(counter.bytes)
-}
-
-#[cfg(test)]
-mod bridge_size_tests {
-    #[test]
-    fn encoded_size_respects_exact_limits_and_escaping() {
-        for value in ["", "hello", "\"\\\n", "界🙂"] {
-            let expected = serde_json::to_vec(value).unwrap().len();
-            assert_eq!(
-                super::bounded_bridge_size(&value, expected).unwrap(),
-                expected
-            );
-            assert_eq!(
-                super::bounded_bridge_size(&value, expected - 1).unwrap(),
-                expected
-            );
-            assert_eq!(super::bounded_bridge_size(&value, 0).unwrap(), 1);
-        }
-        assert_eq!(
-            super::bounded_bridge_size(&"x".repeat(100_000), 16).unwrap(),
-            17
-        );
-    }
-}
-
-/// Host-owned product operation port.
-///
-/// Implementations preserve the same policy,
-/// authorization, workspace grants and operation correlation as the dynamic path.
-/// No raw pointer or Rust layout is transported over the ABI.
-pub trait ProductHostBridge: std::fmt::Debug + Send + Sync {
-    /// Execute one invocation-scoped operation.
-    ///
-    /// # Errors
-    /// Returns policy, cancellation, host availability or protocol failures.
-    fn request(
-        &self,
-        request: &ServiceBridgeRequest,
-    ) -> Result<ServiceBridgeResponse, ServiceBridgeError>;
-}
-
-/// Cloneable bounded request/reply bridge scoped to one native service invocation.
-#[derive(Debug, Clone, Default)]
-pub struct ServiceBridge {
-    owned: Option<Arc<dyn ProductHostBridge>>,
-    callback: Option<ServiceBridgeCallback>,
-    user_data: usize,
-    cancellation: ServiceCancellation,
-}
-
-impl ServiceBridge {
-    /// Create a bridge from raw ABI callback parts.
-    #[must_use]
-    pub fn new(
-        callback: Option<ServiceBridgeCallback>,
-        user_data: *mut c_void,
-        cancellation: ServiceCancellation,
-    ) -> Self {
-        Self {
-            owned: None,
-            callback,
-            user_data: user_data as usize,
-            cancellation,
-        }
-    }
-
-    /// Create a retained Rust-native bridge. This capability is not serialized.
-    #[must_use]
-    pub fn from_owned(
-        bridge: Arc<dyn ProductHostBridge>,
-        cancellation: ServiceCancellation,
-    ) -> Self {
-        Self {
-            owned: Some(bridge),
-            cancellation,
-            ..Self::default()
-        }
-    }
-
-    /// Return whether this invocation provides a request/reply bridge.
-    #[must_use]
-    pub fn is_available(&self) -> bool {
-        self.callback.is_some() || self.owned.is_some()
-    }
-
-    /// Execute one bounded request/reply bridge operation.
-    ///
-    /// Each call is its own correlation scope: the callback must return exactly one matching
-    /// response synchronously. Encoded requests are limited to
-    /// [`MAX_SERVICE_REQUEST_BYTES`] and responses to
-    /// [`MAX_SERVICE_RESPONSE_BYTES`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when no bridge exists, cancellation wins, encoding/decoding fails, the
-    /// host reports failure, the request or response exceeds its bound, or the response is from
-    /// a different operation family.
-    pub fn request(
-        &self,
-        request: &ServiceBridgeRequest,
-    ) -> Result<ServiceBridgeResponse, ServiceBridgeError> {
-        if self.cancellation.is_cancelled() {
-            return Err(ServiceBridgeError::Cancelled);
-        }
-        if let Some(owned) = &self.owned {
-            let maximum = MAX_SERVICE_REQUEST_BYTES;
-            let request_bytes = bounded_bridge_size(request, maximum)?;
-            if request_bytes > maximum {
-                return Err(ServiceBridgeError::RequestTooLarge {
-                    actual: request_bytes,
-                    maximum,
-                });
-            }
-            // Exactly one call, even if the result exceeds the response bound.
-            let response = owned.request(request);
-            if self.cancellation.is_cancelled() {
-                return Err(ServiceBridgeError::Cancelled);
-            }
-            let response = response?;
-            let required = bounded_bridge_size(&response, MAX_SERVICE_RESPONSE_BYTES)?;
-            if required > MAX_SERVICE_RESPONSE_BYTES {
-                return Err(ServiceBridgeError::ResponseTooLarge {
-                    required,
-                    maximum: MAX_SERVICE_RESPONSE_BYTES,
-                });
-            }
-            return Ok(response);
-        }
-        let callback = self.callback.ok_or(ServiceBridgeError::Unavailable)?;
-        let encoded = serde_json::to_vec(request)
-            .map_err(|error| ServiceBridgeError::Encode(error.to_string()))?;
-        if encoded.len() > MAX_SERVICE_REQUEST_BYTES {
-            return Err(ServiceBridgeError::RequestTooLarge {
-                actual: encoded.len(),
-                maximum: MAX_SERVICE_REQUEST_BYTES,
-            });
-        }
-        let mut output = vec![0; MAX_SERVICE_RESPONSE_BYTES];
-        let mut output_len = 0;
-        let status = callback(
-            encoded.as_ptr(),
-            encoded.len(),
-            output.as_mut_ptr(),
-            output.len(),
-            &raw mut output_len,
-            self.user_data as *mut c_void,
-        );
-        if self.cancellation.is_cancelled() || status == SERVICE_BRIDGE_STATUS_CANCELLED {
-            return Err(ServiceBridgeError::Cancelled);
-        }
-        if status == SERVICE_BRIDGE_STATUS_RESPONSE_TOO_LARGE
-            || output_len > MAX_SERVICE_RESPONSE_BYTES
-        {
-            return Err(ServiceBridgeError::ResponseTooLarge {
-                required: output_len,
-                maximum: MAX_SERVICE_RESPONSE_BYTES,
-            });
-        }
-        if status != SERVICE_BRIDGE_STATUS_OK {
-            return Err(ServiceBridgeError::Host { status });
-        }
-        output.truncate(output_len);
-        serde_json::from_slice(&output)
-            .map_err(|error| ServiceBridgeError::Decode(error.to_string()))
-    }
-}
-
-unsafe impl Send for ServiceBridge {}
-unsafe impl Sync for ServiceBridge {}
 
 /// Current stable native plugin ABI version.
 pub const CURRENT_PLUGIN_ABI_VERSION: u16 = 5;
@@ -889,27 +398,6 @@ impl From<&str> for PluginError {
     fn from(message: &str) -> Self {
         Self::failed(message)
     }
-}
-
-/// Host request delivered to a native plugin service.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NativeServiceContext {
-    pub plugin_id: String,
-    pub request: ServiceRequest,
-    #[serde(default)]
-    pub config: PluginConfigContext,
-    #[serde(skip)]
-    pub events: ServiceEventEmitter,
-    #[serde(skip)]
-    pub cancellation: ServiceCancellation,
-    #[serde(skip)]
-    pub bridge: ServiceBridge,
-    /// The invocation's asynchronous host services.
-    #[serde(skip)]
-    pub host: InvocationHostPort,
-    /// Host-advertised limits for transient progress produced by this invocation.
-    #[serde(default)]
-    pub transient_progress_limits: TransientProgressLimits,
 }
 
 /// Secret-safe semantic credential lookup failure.
@@ -1086,37 +574,6 @@ impl SensitiveCredential {
     pub const fn expose(&self) -> &str {
         self.0.as_str()
     }
-}
-
-impl NativeServiceContext {
-    /// Decode the resolved plugin config into a typed value.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the config cannot deserialize into `T`.
-    pub fn config<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
-        self.config.typed()
-    }
-
-    /// Decode the resolved plugin config into a typed value, falling back to
-    /// `T::default()` when the host did not provide config.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when non-null config cannot deserialize into `T`.
-    pub fn config_or_default<T>(&self) -> Result<T, serde_json::Error>
-    where
-        T: Default + DeserializeOwned,
-    {
-        self.config.typed_or_default()
-    }
-}
-
-/// Host event delivered to a native plugin.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NativeEventContext {
-    pub plugin_id: String,
-    pub event: PluginEvent,
 }
 
 /// Plugin event payload.
@@ -1627,11 +1084,9 @@ impl std::fmt::Debug for StaticCliRegistration {
 
 /// Common imports for plugin authors.
 pub mod prelude {
-    pub use crate::ProductHostBridge;
     pub use crate::definition::{
         BcodePluginService, PluginDefinition, PluginMetadata, ProductComponentExtension,
-        ProductInvocationContext, ProductRegistrations, SharedProductHostBridge,
-        product_invocation,
+        ProductInvocationContext, ProductRegistrations, product_invocation,
     };
     #[cfg(feature = "tui")]
     pub use crate::tui::{
@@ -1646,93 +1101,23 @@ pub mod prelude {
     };
     pub use crate::{
         CURRENT_PLUGIN_ABI_VERSION, DEFAULT_TRANSIENT_PROGRESS_MAX_ENCODED_BYTES,
-        DEFAULT_TRANSIENT_PROGRESS_MIN_INTERVAL_MS, EXIT_ERROR, NativeEventContext,
-        NativeServiceContext, PluginError, PluginEvent, PresentationUpdateError,
-        PrimaryPresentationPublisher, ServiceBridge, ServiceBridgeCallback, ServiceBridgeError,
-        ServiceBridgeRequest, ServiceBridgeResponse, ServiceError, ServiceEventCallback,
-        ServiceEventEmitter, ServiceRequest, ServiceResponse, ToolEventSink,
-        TransientProgressError, TransientProgressLimits, TransientProgressPublisher, call_endpoint,
-        command_service, decode_endpoint_request, decode_endpoint_request_payload,
-        decode_endpoint_response, decode_endpoint_response_payload, endpoint_request,
-        endpoint_request_payload, endpoint_response, on_this_thread, prepare_tool,
-        prepare_tool_from_definitions, tool_events, tool_service,
+        DEFAULT_TRANSIENT_PROGRESS_MIN_INTERVAL_MS, EXIT_ERROR, PluginError, PluginEvent,
+        PresentationUpdateError, PrimaryPresentationPublisher, ServiceError, ServiceRequest,
+        ServiceResponse, ToolEventSink, TransientProgressError, TransientProgressLimits,
+        TransientProgressPublisher, call_endpoint, command_service, decode_endpoint_request,
+        decode_endpoint_request_payload, decode_endpoint_response,
+        decode_endpoint_response_payload, endpoint_request, endpoint_request_payload,
+        endpoint_response, on_this_thread, prepare_tool, prepare_tool_from_definitions,
+        tool_events, tool_service,
     };
 }
 
 #[cfg(test)]
 mod tests {
 
-    /// The window `emitter_waits_for_credit_and_stops_when_the_stream_ends` controls.
-    #[derive(Default)]
-    struct TestWindow {
-        state: std::sync::Mutex<(bool, bool, Option<std::task::Waker>)>,
-    }
-
-    impl TestWindow {
-        fn set(&self, ready: bool, closed: bool) {
-            let waker = {
-                let mut state = self.state.lock().unwrap();
-                state.0 = ready;
-                state.1 = closed;
-                state.2.take()
-            };
-            if let Some(waker) = waker {
-                waker.wake();
-            }
-        }
-    }
-
-    extern "C" fn count_event(_: *const u8, _: usize, user_data: *mut c_void) {
-        // SAFETY: the test keeps the counter alive for every emit.
-        unsafe { &*user_data.cast::<std::sync::atomic::AtomicUsize>() }
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    #[test]
-    fn emitter_waits_for_credit_and_stops_when_the_stream_ends() {
-        let window = Arc::new(TestWindow::default());
-        let readiness: super::EventReadiness = {
-            let window = Arc::clone(&window);
-            Arc::new(move |cx| {
-                let mut state = window.state.lock().unwrap();
-                if state.1 {
-                    std::task::Poll::Ready(Err("closed".to_owned()))
-                } else if state.0 {
-                    std::task::Poll::Ready(Ok(()))
-                } else {
-                    state.2 = Some(cx.waker().clone());
-                    std::task::Poll::Pending
-                }
-            })
-        };
-        let delivered = std::sync::atomic::AtomicUsize::new(0);
-        let emitter = ServiceEventEmitter::new(
-            Some(count_event),
-            std::ptr::from_ref(&delivered).cast_mut().cast(),
-        )
-        .with_readiness(readiness);
-        std::thread::scope(|scope| {
-            let waiting = scope.spawn(|| emitter.try_emit(b"first"));
-            // The emit parks while the window is full.
-            while window.state.lock().unwrap().2.is_none() {
-                std::thread::yield_now();
-            }
-            assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 0);
-            window.set(true, false);
-            assert_eq!(waiting.join().unwrap(), Ok(()));
-        });
-        assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 1);
-        window.set(false, true);
-        assert!(emitter.try_emit(b"second").is_err());
-        assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 1);
-    }
-    use super::{
-        SERVICE_BRIDGE_STATUS_OK, ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse,
-        ServiceCancellation, ServiceEventEmitter, ServiceRequest, ServiceResponse,
-    };
+    use super::{ServiceCancellation, ServiceRequest, ServiceResponse};
     use serde::{Deserialize, Serialize};
-    use std::ffi::c_void;
-    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+    use std::sync::Arc;
 
     #[test]
     fn async_cancellation_wakes_registered_observer_without_a_timer() {
@@ -1846,119 +1231,6 @@ mod tests {
             ExamplePayload {
                 value: "hello".to_string()
             }
-        );
-    }
-
-    extern "C" fn bridge_callback(
-        request_ptr: *const u8,
-        request_len: usize,
-        output_ptr: *mut u8,
-        output_capacity: usize,
-        output_len: *mut usize,
-        user_data: *mut c_void,
-    ) -> i32 {
-        let request = unsafe { std::slice::from_raw_parts(request_ptr, request_len) };
-        let request = serde_json::from_slice::<ServiceBridgeRequest>(request)
-            .expect("bridge request should decode");
-        let requests = unsafe { &*user_data.cast::<Mutex<Vec<ServiceBridgeRequest>>>() };
-        requests
-            .lock()
-            .expect("request lock should not be poisoned")
-            .push(request);
-        let response = ServiceBridgeResponse::Service(
-            bcode_tool::ToolInvocationServiceResolution::Responded {
-                payload: serde_json::json!({"answer": true}),
-            },
-        );
-        let encoded = serde_json::to_vec(&response).expect("response should encode");
-        assert!(encoded.len() <= output_capacity);
-        unsafe {
-            *output_len = encoded.len();
-            std::ptr::copy_nonoverlapping(encoded.as_ptr(), output_ptr, encoded.len());
-        }
-        SERVICE_BRIDGE_STATUS_OK
-    }
-
-    fn nested_request(invocation_id: &str) -> ServiceBridgeRequest {
-        ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
-            invocation_id: invocation_id.to_string(),
-            request_id: "service".to_string(),
-            route_id: None,
-            interface_id: "example/v1".to_string(),
-            operation: "run".to_string(),
-            payload: serde_json::Value::Null,
-        })
-    }
-
-    #[test]
-    fn service_bridge_round_trips_neutral_service_payload() {
-        let requests = Mutex::new(Vec::<ServiceBridgeRequest>::new());
-        let bridge = ServiceBridge::new(
-            Some(bridge_callback),
-            (&raw const requests).cast_mut().cast::<c_void>(),
-            ServiceCancellation::default(),
-        );
-        let request = nested_request("invoke");
-
-        let response = bridge.request(&request).expect("bridge should respond");
-
-        assert!(matches!(
-            response,
-            ServiceBridgeResponse::Service(
-                bcode_tool::ToolInvocationServiceResolution::Responded { .. }
-            )
-        ));
-        assert_eq!(
-            requests
-                .lock()
-                .expect("request lock should not be poisoned")
-                .as_slice(),
-            &[request]
-        );
-    }
-
-    #[test]
-    fn service_bridge_rejects_cancelled_invocation_before_callback() {
-        let requests = Mutex::new(Vec::<ServiceBridgeRequest>::new());
-        let cancelled = Arc::new(AtomicBool::new(true));
-        let bridge = ServiceBridge::new(
-            Some(bridge_callback),
-            (&raw const requests).cast_mut().cast::<c_void>(),
-            ServiceCancellation::new(cancelled),
-        );
-        let request = nested_request("invoke");
-
-        assert_eq!(
-            bridge.request(&request),
-            Err(super::ServiceBridgeError::Cancelled)
-        );
-        assert!(
-            requests
-                .lock()
-                .expect("request lock should not be poisoned")
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn service_bridge_rejects_request_over_fixed_bound() {
-        let requests = Mutex::new(Vec::<ServiceBridgeRequest>::new());
-        let bridge = ServiceBridge::new(
-            Some(bridge_callback),
-            (&raw const requests).cast_mut().cast::<c_void>(),
-            ServiceCancellation::default(),
-        );
-        let request = nested_request(&"x".repeat(super::MAX_SERVICE_REQUEST_BYTES));
-
-        assert!(matches!(
-            bridge.request(&request),
-            Err(super::ServiceBridgeError::RequestTooLarge { .. })
-        ));
-        assert!(
-            requests
-                .lock()
-                .expect("request lock should not be poisoned")
-                .is_empty()
         );
     }
 

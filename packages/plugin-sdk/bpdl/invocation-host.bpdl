@@ -8,32 +8,6 @@ import auth = bcode.provider_auth_managed;
 
 capability PRODUCT = bcode.product;
 
-/// Nested host services: a call blocks until the host answers it.
-@capability(PRODUCT)
-@interface-version(1)
-interface invocation-host {
-    /// The outcome of one dispatched call. A bridge that fails after
-    /// dispatch is a product outcome the author observes, not a port failure.
-    @tag("outcome")
-    variant host-outcome {
-        /// The bridge resolved the request (a `ServiceBridgeResponse`).
-        responded {
-            /// The resolution.
-            response: json,
-        },
-        /// The bridge observed cancellation of the invocation.
-        cancelled,
-        /// The bridge failed with a status after dispatch.
-        failed {
-            /// Bridge status reported by the host.
-            status: i32,
-        },
-    }
-
-    /// Invoke a nested host service (a `ToolInvocationServiceRequest`).
-    command invoke-service(request: json) -> host-outcome;
-}
-
 /// Typed services the host offers the admitted invocation beside its own, such as model
 /// turns or workspace access. Which ones depends on what the host admitted the invocation
 /// for. Answered on the asynchronous route only.

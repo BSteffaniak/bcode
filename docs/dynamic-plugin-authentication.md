@@ -140,7 +140,7 @@ Credential values are accepted only through hidden host prompts or successful te
 
 Plaintext values must not be copied into TOML, runtime JSON, diagnostics, flow state, command arguments, snapshots, or logs. Runtime metadata stores storage keys and profile locations only. Device sealing is host-owned policy and is enforced during mutation.
 
-At invocation time, the host resolves the selected profile and supplies only the credentials declared by the owning method. Normalized application/provider contexts receive canonical credential IDs; unrelated plugins and providers do not receive those values. Plugin code asks for them when it needs them, with `NativeServiceContext::host.configured_credentials([(provider_id, credential_id)])`, and never constructs host storage keys. The plugin's settings carry no secret.
+At invocation time, the host resolves the selected profile and supplies only the credentials declared by the owning method. Normalized application/provider contexts receive canonical credential IDs; unrelated plugins and providers do not receive those values. Plugin code asks for them when it needs them, with `product_invocation(cx)?.host.configured_credentials([(provider_id, credential_id)])`, and never constructs host storage keys. The plugin's settings carry no secret.
 
 A plugin whose manifest declares `credential_delivery = "invocation"` (the default is
 `"configuration"`) never receives the configuration secret map. It reads credentials only through
@@ -239,7 +239,7 @@ the client/server boundary; frontends do not read auth state files directly.
 1. Depend on `bcode_provider_auth_models` and `bcode_plugin_sdk`; ordinary plugins must not add vault dependencies.
 2. Register every provider and method during plugin activation.
 3. Use stable, bounded IDs and declare every credential the host may store or deliver.
-4. Read invocation credentials through `NativeServiceContext::credentials()` using provider and credential IDs.
+4. Read credentials through the invocation's host (`definition::product_invocation(cx)?.host`): `configured_credentials` with provider and credential IDs, or `credential` with the exact selection when the manifest declares `credential_delivery = "invocation"`.
 5. Keep endpoints, token exchange, refresh, and provider-native errors inside the plugin, but persist refreshed credentials through the typed host operation.
 6. Return only normalized effects and non-secret diagnostics.
 7. Validate cancellation and terminal-state behavior.

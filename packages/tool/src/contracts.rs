@@ -137,44 +137,6 @@ pub struct PreparedToolInvocation {
     pub preparation: ToolPreparationResponse,
 }
 
-/// Opaque nested service request issued by an active invocation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolInvocationServiceRequest {
-    /// Invocation that owns the request.
-    pub invocation_id: String,
-    /// Producer-assigned request identifier.
-    pub request_id: String,
-    /// Opaque host-issued route identifier obtained during preparation.
-    ///
-    /// A routed service is unsupported without it. Use `None` for host interfaces that are not
-    /// routed, such as those in [`crate::admission`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route_id: Option<String>,
-    /// Versioned service interface identifier.
-    pub interface_id: String,
-    /// Operation within `interface_id`.
-    pub operation: String,
-    /// Opaque service request payload.
-    ///
-    /// A routed service requires a JSON object, and the host silently overwrites any keys its
-    /// route fixes, such as `provider_context`.
-    pub payload: serde_json::Value,
-}
-
-/// Terminal result of one nested invocation service request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum ToolInvocationServiceResolution {
-    /// The routed service returned an opaque response payload.
-    Responded { payload: serde_json::Value },
-    /// The owning invocation or turn was cancelled.
-    Cancelled,
-    /// No host service supports the interface and operation.
-    Unsupported,
-    /// The service failed, or the host refused the request.
-    Failed { code: String, message: String },
-}
-
 /// Bounded artifact write requested by an active invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolArtifactWriteRequest {
