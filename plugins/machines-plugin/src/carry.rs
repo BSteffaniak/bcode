@@ -806,10 +806,9 @@ mod tests {
             ends: 10_000,
             ..Work::default()
         };
-        let mut record = Record::default();
+        // Nothing is noted when the provider did not answer.
+        let record = Record::default();
         let ready = Next::Ready(Box::new(Start::new("web-m2", 0)));
-        assert_eq!(next::moves_at(&work, &record, &ready, 9_999), 0);
-        record.refused = Some(record::Refused::default());
         let due = |clock| next::moves_at(&work, &record, &ready, clock);
         let task = || ["hand-over".to_owned(), "one".to_owned(), "a".to_owned()];
         let mut running = Running::default();

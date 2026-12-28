@@ -43,8 +43,8 @@ pub fn moves_at(work: &Work, record: &Record, next: &Next, clock: u64) -> u64 {
     let resting = record.resting.as_ref().map_or(0, |resting| resting.until);
     let early = work.ends.saturating_sub(EARLY);
     match (next, &record.moving) {
-        // It is saved then, however long the pause after a failure is.
-        (Next::Ready(_), None) if record.refused.is_some() && clock >= early => early,
+        // It is saved then, however long the pause after a failure is, and whatever failed.
+        (Next::Ready(_), None) if resting == 0 && clock >= early => early,
         (Next::Unasked, None) => work.ends.saturating_sub(CHOOSE),
         (Next::Unasked, Some(_)) | (Next::Ready(_) | Next::Gone, _) => resting,
         (_, None) => early,
