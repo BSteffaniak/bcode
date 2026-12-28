@@ -878,3 +878,18 @@ async fn a_machine_that_was_used_elsewhere_is_not_deleted_after_a_failed_deletio
     assert_eq!(did(&there), ["start web-m2"]);
     assert!(start("web-m2").kept.expect("shown").contains("sessions"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_hangs_after_its_start_is_off_again() {
+    let there = unneeded_and_off().await;
+    // Whatever it is told takes longer than anybody waits.
+    there.fleet.write("web-m2", "slow", "");
+    let error = there.hands_over(there.ends - 200).await;
+    let error = error.expect_err("nobody can tell");
+    assert!(error.contains("was not ready within"), "{error}");
+    assert_eq!(did(&there), ["start web-m2", "stop web-m2"]);
+    assert!(rest::unused("two", "web-m2").is_some(), "nothing holds it");
+    // The user is told.
+    let kept = start("web-m2").kept.expect("shown");
+    assert!(kept.contains("was not ready within"), "{kept}");
+}

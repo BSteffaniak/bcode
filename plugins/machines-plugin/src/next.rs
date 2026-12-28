@@ -34,6 +34,9 @@ const EARLY: u64 = 4 * 60;
 const MOST_REFUSED: u32 = 10;
 /// How long it may take to find out whether somebody uses the next machine.
 const LOOK_WITHIN: Duration = Duration::from_mins(2);
+/// How long the start of one that is off may take with all that follows it, such as sending it what
+/// changed. That is longer than any machine is waited for, so that only what hangs ends with it.
+const START_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 30 * 60 });
 /// How many tries to delete one that is off may fail.
 const MOST_DELETIONS: u32 = 10;
 /// How long it may take to bring the next machine up to date. One that hangs is tried again.
@@ -236,8 +239,12 @@ async fn delete_unless_used(
     let Some(since) = rest::unused_since(owner, machine) else {
         return delete_if_unused(client, settings, owner, ready, true).await;
     };
-    // For as long as any start may take, since one that is left alone may still come up.
-    let started = Box::pin(rest::keep_running(owner, machine, For::Moment)).await;
+    let starts = Box::pin(rest::keep_running(owner, machine, For::Moment));
+    let started = tokio::time::timeout(START_WITHIN, starts).await;
+    let started = started.unwrap_or_else(|_| {
+        let limit = seconds(START_WITHIN);
+        Err(format!("{name} was not ready within {limit}"))
+    });
     let done = match started.map(drop) {
         Ok(()) => delete_if_unused(client, settings, owner, ready, true).await,
         Err(error) => Err(error),
