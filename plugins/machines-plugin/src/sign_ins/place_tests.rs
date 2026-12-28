@@ -525,7 +525,7 @@ async fn a_runner_gets_exactly_what_the_rules_say() {
     let directory = tempfile::tempdir().expect("directory");
     crate::record::use_directory(directory.path().join("machines"));
     let mut fleet = Fleet::new(["web"]);
-    fleet.fake.shared = true;
+    fleet.fake.access = crate::find::tests::Access::Shared;
     for (text, expected) in [
         ("", false),
         ("sign_ins.agent-key.ways = [\"copy\"]", false),

@@ -48,7 +48,7 @@ pub struct Limits {
     concern: Option<Concern>,
     kind: KindOfMachines,
     /// What the settings of the provider name by themselves.
-    named: MachinesConfig,
+    named: Box<MachinesConfig>,
     provider_id: String,
     called: String,
     /// Whether what came with the disk or was sent earlier has to go as well.
@@ -66,7 +66,7 @@ impl Limits {
             } else {
                 provider.kind.clone()
             },
-            named: settings.of_provider(&info.provider_id)?,
+            named: Box::new(settings.of_provider(&info.provider_id)?),
             provider_id: info.provider_id.clone(),
             called: info.display_name.clone(),
             // Not from the user's own computer, or while nobody can say whether it has to.
@@ -80,7 +80,7 @@ impl Limits {
         Self {
             concern: None,
             kind,
-            named: MachinesConfig::default(),
+            named: Box::default(),
             provider_id: String::new(),
             called: String::new(),
             clears: false,

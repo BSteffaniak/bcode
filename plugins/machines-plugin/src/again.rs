@@ -357,7 +357,16 @@ impl<'b, 'a> Again<'b, 'a> {
                     }
                     self.woken += 1;
                 }
-                match try_one(client, settings, search, one, &target).await {
+                match try_one(
+                    client,
+                    settings,
+                    search,
+                    one,
+                    &target,
+                    fresh.agent.harness(),
+                )
+                .await
+                {
                     Ok(taken) => return Some(taken),
                     Err(against) => self.note(at, against),
                 }
@@ -502,6 +511,7 @@ async fn try_one<'b, 'a>(
     search: &Search<'_>,
     one: &There<'b, 'a>,
     target: &Target,
+    harness: Option<&str>,
 ) -> Result<Taken<'b, 'a>, Against> {
     let provider = one.provider;
     let id = &*provider.info.provider_id;
@@ -597,7 +607,7 @@ async fn try_one<'b, 'a>(
         machine.name,
         printable(&format!("{whose}{size}"))
     );
-    refresh_one(client, settings, provider, &machine).await;
+    refresh_one(client, settings, provider, &machine, harness).await;
     Ok(Taken {
         provider,
         machine,

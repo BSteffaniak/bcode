@@ -378,8 +378,8 @@ async fn rules_send_the_older_two_only_when_the_place_names_them() {
     }
     // Neither do rules of a profile name the place, nor does the place when it says none.
     let profile = "[profiles.web.sign_ins]\nclaude.ways = [\"token\"]\ngithub.ways = [\"token\"]\n";
-    let none = format!("{rule}[providers.one]\nclaude = \"none\"\ngithub = \"none\"\n");
-    for text in [profile.to_owned(), format!("{none}{profile}")] {
+    let refused = format!("{rule}[providers.one]\nclaude = \"none\"\ngithub = \"none\"\n");
+    for text in [profile.to_owned(), format!("{refused}{profile}")] {
         let kept = given(&fakes, &text, None).await;
         assert_eq!(kept.claude, Some(SignIn::None), "{text}");
         assert_eq!(kept.config.github, Some(GithubSignIn::None), "{text}");

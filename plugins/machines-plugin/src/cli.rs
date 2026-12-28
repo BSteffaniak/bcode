@@ -3641,6 +3641,30 @@ impl Plan<'_, '_> {
         }
     }
 
+    /// What stays with the machine of what was said for it. `usual_hours` are those of the settings.
+    fn noted(&self, candidate: &Candidate, usual_hours: Option<f64>) -> Record {
+        let (fresh, target) = (&self.arguments.fresh, &candidate.target);
+        Record {
+            profile: self.profile.clone(),
+            claude: fresh.claude,
+            with: fresh.with.clone(),
+            instructions: self.arguments.told.clone(),
+            layer: self.arguments.layer.clone(),
+            agent: fresh.agent.clone(),
+            ways: fresh.sign_in.iter().cloned().collect(),
+            harnesses: self.arguments.harnesses.clone(),
+            may_copy: self.arguments.may_copy.clone(),
+            plain: fresh.plain || self.sought.snapshot.is_some(),
+            hours: fresh.hours.or(usual_hours),
+            stays_on: fresh.idle.stay_on == Some(true),
+            project: target.settings.project.clone(),
+            target: target.is_configured.then(|| target.name.clone()),
+            typed: Some(self.typed()),
+            origin: self.arguments.origin.clone(),
+            ..Record::default()
+        }
+    }
+
     /// Make the machine at one place. With `has_others`, another one is tried when it does not start.
     async fn make_on<'a, 'b>(
         &self,
@@ -3666,25 +3690,7 @@ impl Plan<'_, '_> {
             }
             _ => self.sought.source.clone(),
         };
-        let record = Record {
-            profile: self.profile.clone(),
-            claude: fresh.claude,
-            with: fresh.with.clone(),
-            instructions: self.arguments.told.clone(),
-            layer: self.arguments.layer.clone(),
-            agent: fresh.agent.clone(),
-            ways: fresh.sign_in.iter().cloned().collect(),
-            harnesses: self.arguments.harnesses.clone(),
-            may_copy: self.arguments.may_copy.clone(),
-            plain: fresh.plain || self.sought.snapshot.is_some(),
-            hours: fresh.hours.or(placed.hours),
-            stays_on: fresh.idle.stay_on == Some(true),
-            project: target.settings.project.clone(),
-            target: target.is_configured.then(|| target.name.clone()),
-            typed: Some(self.typed()),
-            origin: self.arguments.origin.clone(),
-            ..Record::default()
-        };
+        let record = self.noted(candidate, placed.hours);
         // A missing credential shows before there is a machine.
         let wares = Box::pin(async {
             if self.arguments.no_setup {

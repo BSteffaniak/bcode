@@ -27,6 +27,16 @@ pub enum Attempts {
     Lost,
 }
 
+/// Who can get at the machines of a provider.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Access {
+    /// Only the user, and they are kept.
+    #[default]
+    Private,
+    /// Others too, and they keep nothing, as runners.
+    Shared,
+}
+
 /// One provider plugin that is not there.
 #[derive(Clone, Default)]
 pub struct Fake {
@@ -83,8 +93,8 @@ pub struct Fake {
     pub stays: Option<MachineState>,
     /// Stopping fails, though the machine may have stopped.
     pub stops: Option<bool>,
-    /// Others can get at its machines, and they keep nothing. Told where `against` is.
-    pub shared: bool,
+    /// Whose its machines are. Told where `against` is.
+    pub access: Access,
     /// What it says before it makes a machine.
     pub notice: Option<&'static str>,
     /// The machine that it wants to be left alone.
@@ -114,8 +124,8 @@ impl Fake {
     fn answer_kind(&self) -> ServiceResponse {
         match self.against.clone().expect("kind") {
             Ok(against_credentials) => said(&KindOfMachines {
-                private: !self.shared,
-                kept: !self.shared,
+                private: self.access == Access::Private,
+                kept: self.access == Access::Private,
                 against_credentials,
             }),
             Err(error) => ServiceResponse::error("failed", error.to_owned()),
