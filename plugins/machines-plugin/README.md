@@ -695,8 +695,10 @@ need = { processors = 4, memory_gb = 8 }
   forbids it, you get a warning and it goes on; an agent and the process in the background are refused.
 * **Not yet:** `prepare` and work that moves on count for limits but are never refused by them. `prepare` counts for
   the configured target too, when that is at the same provider.
-* **When a command is interrupted**, what it reserved is given back once it is certain that no machine was made. Until
-  then its name is taken, and the next start names it. Where nobody can tell, the name is free again after ten minutes,
+* **When a command is interrupted** after it asked for a machine, the background goes on: it sets the machine up and
+  gives the task, which is never sent twice. When that fails twice, the next command says what is missing, and `bcode
+  machine queue start NAME` goes on in your terminal. `bcode machine queue cancel NAME` gives it up and deletes a machine
+  that was made. What is reserved is given back once it is certain that no machine was made. Until then its name is taken, and the next start names it. Where nobody can tell, the name is free again after ten minutes,
   when the provider lists no such machine, and `bcode machine queue release NAME` gives up what is reserved.
 * **A machine that is deleted elsewhere** no longer counts once its provider lists all its machines without it, and
   counts again when it is listed again. Where a provider cannot list all, `queue release NAME` stops counting it

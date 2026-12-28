@@ -414,12 +414,14 @@ impl Search<'_> {
     }
 
     /// Decide, and reserve the first place, unless that has [to be asked again](Self::ask_again).
-    /// `name` gives the new machine one that is free.
+    /// `wanted` is kept with it until all of it is done, and `name` gives the new machine one that is
+    /// free.
     ///
     /// # Errors
     /// When nothing can be written, or there is no name.
     pub fn reserve(
         &self,
+        wanted: Option<Box<crate::cli::Create>>,
         name: impl FnOnce(&Ledger) -> Result<String, String>,
     ) -> Result<(Decision, Option<Held>), String> {
         let remember = self.config.shares_count_for();
@@ -443,6 +445,7 @@ impl Search<'_> {
                 profile: self.profile.clone(),
                 size: Some(first.size.value.clone()),
                 is_unnamed: self.is_unnamed,
+                wanted,
                 until: Some(first.commitment.ends()),
                 // Nobody has to do anything where it is not known, but it is said.
                 ends: Some(first.ends.clone().unwrap_or_default()),
