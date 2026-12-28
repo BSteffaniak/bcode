@@ -52,13 +52,12 @@ async fn read(
         &client.list_permissions().await?,
         &client.list_pending_tool_exchanges().await?,
     );
-    let mut directories = BTreeMap::new();
+    let mut summaries = BTreeMap::new();
     let ids = if named.is_empty() {
         let newest = newest(client, limit, &mut issues).await?;
         let mut ids: Vec<_> = newest.iter().map(|session| session.id).collect();
-        directories
-            .extend((newest.into_iter()).map(|session| (session.id, session.working_directory)));
-        ids.extend(asks.keys().filter(|id| !directories.contains_key(*id)));
+        summaries.extend((newest.into_iter()).map(|session| (session.id, session)));
+        ids.extend(asks.keys().filter(|id| !summaries.contains_key(*id)));
         ids
     } else {
         let mut ids = named;
@@ -72,15 +71,14 @@ async fn read(
             match entry.glance {
                 Ok(glance) => {
                     let id = entry.session_id;
-                    if let std::collections::btree_map::Entry::Vacant(directory) =
-                        directories.entry(id)
-                        && let Ok(summary) = client.session_summary(id).await
-                    {
-                        directory.insert(summary.working_directory);
-                    }
+                    let summary = match summaries.remove(&id) {
+                        Some(summary) => Some(summary),
+                        None => client.session_summary(id).await.ok(),
+                    };
                     sessions.push(SessionStatus {
                         glance,
-                        working_directory: directories.remove(&id),
+                        created_at_ms: summary.as_ref().map(|summary| summary.created_at_ms),
+                        working_directory: summary.map(|summary| summary.working_directory),
                         asks: asks.remove(&id).unwrap_or_default(),
                     });
                 }

@@ -52,6 +52,7 @@ fn session(states: &[&str], outcome: &serde_json::Value) -> SessionStatus {
     SessionStatus {
         glance,
         working_directory: None,
+        created_at_ms: None,
         asks: Vec::new(),
     }
 }

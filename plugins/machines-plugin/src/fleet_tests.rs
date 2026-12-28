@@ -125,7 +125,7 @@ impl Fleet {
     }
 }
 
-/// A session that began to be quiet so many minutes ago.
+/// A session that did all it did half a minute before it began to be quiet, so many minutes ago.
 pub fn session(
     title: &str,
     states: &[SessionActivityState],
@@ -165,6 +165,7 @@ pub fn session(
             issues: Vec::new(),
         },
         working_directory: None,
+        created_at_ms: Some(at - 30_000),
         asks: Vec::new(),
     }
 }

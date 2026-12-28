@@ -29,6 +29,9 @@ pub struct SessionStatus {
     /// The directory it works in, when known.
     #[serde(default)]
     pub working_directory: Option<PathBuf>,
+    /// When it was created, in milliseconds since the Unix epoch, when known.
+    #[serde(default)]
+    pub created_at_ms: Option<u64>,
     /// What it asked and waits for.
     #[serde(default)]
     pub asks: Vec<SessionAsk>,
