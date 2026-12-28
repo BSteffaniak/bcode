@@ -331,7 +331,7 @@ pub(super) async fn wait_for_turn(settings: &Settings, held: &mut Held) -> Resul
             // The clock was set back since.
             held.start.waits.get_or_insert_default().from = now;
             held.save()?;
-        } else if own.waits_since() + settings.placement.waits_for() <= now {
+        } else if (own.waits_since()).saturating_add(settings.placement.waits_for()) <= now {
             held.clear_up(None).await?;
             return Err(format!(
                 "{}: it waited for {} hours, which is the most (`wait_hours`), and is given up",
