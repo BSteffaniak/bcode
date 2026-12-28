@@ -20,13 +20,16 @@ const OTHER: &str = "6e1d0c1a-0a55-4a52-8a3c-0d9f6f3b7a11";
 /// Stands in for a machine's Bcode, which tells what the files `states` and `limits` say.
 const BCODE: &str = r#"#!/bin/sh
 echo "$*" >>"$HOME/asked"
-case "$1 $2" in
-"session list")
+case "$1 $2 $4" in
+"session list --with-status")
+    [ -e "$HOME/status" ] || echo '"loaded"' >"$HOME/status"
+    printf '{"catalog_status":%s,"sessions":[]}\n' "$(cat "$HOME/status")" ;;
+"session list "*)
     while read -r id state parent; do
         if [ -n "$parent" ]; then parent="\"$parent\""; else parent=null; fi
         printf '{"parent_id":%s,"id":"%s","updated_at_ms":1}\n' "$parent" "$id"
     done <"$HOME/states" ;;
-"session activity")
+"session activity "*)
     sed -n "s/^$3 \([a-z_]*\).*/$3\t[\"\1\"]/p" "$HOME/states"
     [ "${4:-}" = --children ] || exit 0
     # One on each page.
@@ -36,8 +39,8 @@ case "$1 $2" in
     printf '%s\t["%s"]\n' "$id" "$state"
     if [ "$(wc -l <"$HOME/children")" -gt 1 ]; then next=$id; else next=none; fi
     echo "coverage=\"complete\" next_after=$next observed_at_ms=1" ;;
-"session limits") cat "$HOME/limits" ;;
-"session start")
+"session limits "*) cat "$HOME/limits" ;;
+"session start "*)
     # The agent takes its time.
     touch "$HOME/starting"
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
@@ -72,6 +75,7 @@ impl There {
         );
         there.write("programs", "?\n");
         there.write("unsaved", "");
+        there.worked(0);
         there.waits_until(Some(NOW + HOUR));
         record::use_directory(there.home().join("records"));
         there
@@ -106,6 +110,13 @@ impl There {
         );
     }
 
+    /// Its processors have worked for so many seconds.
+    fn worked(&self, seconds: u64) {
+        // Every system that Bcode runs on counts 100 in a second.
+        let text = format!("cpu {seconds}00 0 0 999 0 0 0 0 0 0\ncpu0 1 1 1 1 1 1 1 1 1 1\n");
+        self.write("proc/stat", &text);
+    }
+
     /// What Bcode there was asked since the last time, apart from what it only tells.
     fn asked(&self) -> Vec<String> {
         let path = self.home().join("asked");
@@ -126,7 +137,8 @@ impl There {
                 reach: vec![
                     "-c".to_owned(),
                     format!(
-                        "HOME='{home}' SHELL='{home}/shell'; export HOME SHELL; \
+                        "HOME='{home}' SHELL='{home}/shell' BCODE_PROC='{home}/proc'; \
+                         export HOME SHELL BCODE_PROC; \
                          unset XDG_STATE_HOME; eval \"$0\""
                     ),
                 ],
@@ -543,4 +555,191 @@ async fn a_machine_that_would_lose_something_is_not_stopped_unasked() {
     let fake = fakes.plugins.get_mut("one").expect("fake");
     fake.told(Ability::Stop).loses = None;
     assert_eq!(look_at(&fakes, NOW).await, ["plugin.one stop"]);
+}
+
+/// Look every few minutes until this time, and tell what was done and when.
+async fn look_until(
+    fakes: &Fakes,
+    settings: &Settings,
+    from: u64,
+    until: u64,
+) -> Vec<(u64, String)> {
+    let mut done = Vec::new();
+    let mut now = from;
+    while now <= until {
+        let (looked, asked) = look_with(fakes, settings, now).await;
+        looked.expect("looked");
+        done.extend(asked.into_iter().map(|asked| (now - from, asked)));
+        now += LOOK;
+    }
+    done
+}
+
+/// A machine on which no agent does anything.
+async fn calm(there: &There, fakes: &Fakes, settings: &Settings, record: &Record) -> bool {
+    there.write("states", &format!("{OTHER} idle\n"));
+    there.write("limits", "[]");
+    let providers = fakes.providers();
+    let provider = providers.all().await[0];
+    let web = machine("a", "web");
+    record::save(provider, &web, record).expect("saved");
+    note(settings, provider, &web, NOW).expect("noted")
+}
+
+#[tokio::test]
+async fn a_machine_that_nobody_uses_is_off_until_it_is_used() {
+    let there = There::new();
+    let fakes = there.fakes(false);
+    let settings = Settings::default();
+    assert!(calm(&there, &fakes, &settings, &Record::default()).await);
+    let stopped = [(30 * 60, "plugin.one stop".to_owned())];
+    let done = look_until(&fakes, &settings, NOW, NOW + 40 * 60).await;
+    assert_eq!(done, stopped);
+    assert_eq!(record().unused_since, Some(NOW));
+
+    // A script that comes back uses it, without a question.
+    let providers = fakes.providers();
+    let provider = providers.all().await[0];
+    let web = provider.look_up("a").await.expect("asked").expect("there");
+    assert_eq!(unused_since(provider, &web), Some(NOW));
+    fakes.asked();
+    let (used, web) = keep_running(provider, &web).await.expect("started");
+    assert_eq!(web.state, MachineState::Running);
+    let asked = fakes.asked();
+    assert!(asked.contains(&"plugin.one start".to_owned()), "{asked:?}");
+    assert_eq!(record().unused_since, None);
+    drop(used);
+
+    // One that the user stops stays off.
+    let mut record = record();
+    record.unused_since = Some(NOW);
+    record::save(provider, &web, &record).expect("saved");
+    stays_off(provider, &web).expect("noted");
+    fakes.set("a", MachineState::Stopped);
+    let web = provider.look_up("a").await.expect("asked").expect("there");
+    assert!(keep_running(provider, &web).await.is_err());
+}
+
+/// What tells that a machine may be used, and how that begins.
+type Sign = (&'static str, fn(&There));
+
+#[tokio::test]
+async fn a_machine_that_is_used_stays_on() {
+    let settings = Settings::default();
+    let signs: [Sign; 8] = [
+        ("an agent works", |there| {
+            there.write("states", &format!("{OTHER} running\n"));
+        }),
+        ("somebody has a terminal", |there| {
+            there.write("programs", "?\npts/0\n");
+        }),
+        ("nobody knows what an agent does", |there| {
+            there.write("states", &format!("{OTHER} unknown\n"));
+        }),
+        ("nor what one that it began does", |there| {
+            there.write(
+                "states",
+                &format!("{WAITS} idle\n{OTHER} unknown {WAITS}\n"),
+            );
+        }),
+        ("nobody knows whether there are terminals", |there| {
+            there.program("bin/ps", "#!/bin/sh\nexit 127\n");
+        }),
+        ("sessions may be missing in the list", |there| {
+            there.write("status", r#"{"degraded":"maintenance required"}"#);
+        }),
+        ("Bcode there does not answer", |there| {
+            there.program("bin/bcode", "#!/bin/sh\nexit 1\n");
+        }),
+        ("nobody knows whether it works", |there| {
+            std::fs::remove_file(there.home().join("proc/stat")).expect("removed");
+        }),
+    ];
+    for (what, begin) in signs {
+        let there = There::new();
+        let fakes = there.fakes(false);
+        calm(&there, &fakes, &settings, &Record::default()).await;
+        begin(&there);
+        let done = look_until(&fakes, &settings, NOW, NOW + 35 * 60).await;
+        assert_eq!(done, [], "{what}");
+    }
+
+    // A command of this computer, for a while after it ended too.
+    let there = There::new();
+    let fakes = there.fakes(false);
+    calm(&there, &fakes, &settings, &Record::default()).await;
+    let used = using("one", "a").expect("used");
+    let done = look_until(&fakes, &settings, NOW, NOW + HOUR).await;
+    assert_eq!(done, []);
+    drop(used);
+    let done = look_until(&fakes, &settings, NOW + HOUR, NOW + 2 * HOUR).await;
+    assert_eq!(done, [(30 * 60, "plugin.one stop".to_owned())]);
+
+    // A build that no agent waits for.
+    let there = There::new();
+    let fakes = there.fakes(false);
+    calm(&there, &fakes, &settings, &Record::default()).await;
+    for look in 0..12 {
+        there.worked(look * LOOK);
+        assert_eq!(look_at(&fakes, NOW + look * LOOK).await, NOTHING);
+    }
+}
+
+#[tokio::test]
+async fn whether_an_unused_machine_stops_is_up_to_the_user_and_the_provider() {
+    let there = There::new();
+    let stays = Record {
+        stays_on: true,
+        ..Record::default()
+    };
+    let limits_off = "stop_for_limits = false";
+    let never = Settings::of(&format!("{limits_off}\nidle_minutes = 0"));
+    let soon = Settings::of(&format!("{limits_off}\nidle_minutes = 10"));
+    for (settings, record, disposable, stops) in [
+        (&never, &Record::default(), false, None),
+        (&soon, &stays, false, None),
+        (&soon, &Record::default(), true, None),
+        (&soon, &Record::default(), false, Some(10 * 60)),
+    ] {
+        let fakes = there.fakes(disposable);
+        assert_eq!(
+            calm(&there, &fakes, settings, record).await,
+            stops.is_some()
+        );
+        let done = look_until(&fakes, settings, NOW, NOW + 20 * 60).await;
+        assert_eq!(done.first().map(|done| done.0), stops);
+    }
+}
+
+#[tokio::test]
+async fn a_machine_that_did_not_stop_is_off_for_its_own_reason_later() {
+    let there = There::new();
+    let mut fakes = there.fakes(false);
+    let settings = Settings::default();
+    calm(&there, &fakes, &settings, &Record::default()).await;
+    fakes.plugins.get_mut("one").expect("one").stops = Some(false);
+    look_until(&fakes, &settings, NOW, NOW + 25 * 60).await;
+    let (looked, asked) = look_with(&fakes, &settings, NOW + 30 * 60).await;
+    assert!(looked.is_err() && asked == ["plugin.one stop"], "{asked:?}");
+    assert_eq!(record().unused_since, Some(NOW));
+
+    // Somebody uses it, and it stops when its hours are over.
+    there.write("programs", "?\npts/0\n");
+    look_with(&fakes, &settings, NOW + 35 * 60)
+        .await
+        .0
+        .expect("looked");
+    assert_eq!(record().unused_since, None);
+}
+
+#[tokio::test]
+async fn a_machine_that_never_had_a_session_stops_too() {
+    let there = There::new();
+    let fakes = there.fakes(false);
+    let settings = Settings::default();
+    calm(&there, &fakes, &settings, &Record::default()).await;
+    there.write("states", "");
+    there.write("status", r#"{"degraded":"maintenance required"}"#);
+    let done = look_until(&fakes, &settings, NOW, NOW + 30 * 60).await;
+    assert_eq!(done, [(30 * 60, "plugin.one stop".to_owned())]);
 }

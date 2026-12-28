@@ -868,6 +868,38 @@ at each running machine that it may stop every five minutes. When this computer 
 reset, the machine starts as soon as Bcode runs again, within a day. The computers you `add` are
 never stopped. `stop_for_limits = false` leaves machines running.
 
+## Machines that nobody uses
+
+A machine that is on costs money, also when its agent finished long ago. One that nobody has used for 30
+minutes stops, and its disk is kept. It starts again as soon as you use it: `open`, `run`, `copy`, `task`,
+a task from the control panel and every other command that needs it on start it when you name it. `list`,
+`status` and the control panel tell which machines are off for that. That takes seconds soon after it stopped, but a
+provider may need minutes for one that was off for hours.
+
+These count as use, and begin the 30 minutes again:
+
+* an agent that works, waits for you or waits for a usage limit, and a session that changed
+* an open terminal, also a detached one of `tmux`
+* a command of this computer that is connected, such as `bcode machine run`
+* a program that keeps a quarter of a processor or more busy, such as a build
+* anything that cannot be told, such as when Bcode there does not answer, or does not know what a session does
+
+What only waits does not count, such as a server without requests, or an editor that is connected without
+a terminal. For those, and for longer pauses:
+
+```sh
+bcode machine create web --stay-on               # this one stays on, until its hours are over
+bcode machine extend web --hours 8 --stay-on     # one that runs; `--stay-on=false` takes it back
+```
+
+`idle_minutes = 60` in the [configuration](#configuration) or a profile changes the time, and `0` turns it
+off. It works with every provider that can stop and start a machine without losing anything. Machines that
+keep nothing when they are off, and those you `add`, are left alone, and those that sleep by themselves do
+not need it. The process in the background does this too, so it happens only while this computer runs; without
+it, a machine stops when its hours are over. Each time it starts on use, those begin again. Only the computer
+that stopped a machine starts it on use, others say that it is stopped. One that you `stop` yourself stays
+off until you `start` it.
+
 ## Configuration
 
 Everything is optional, and comes from your own configuration only: a repository's `bcode.toml` could
@@ -896,6 +928,7 @@ setup = "/home/me/machine-setup.sh"   # local script, run on each new machine
 save_work = true      # or `false`; by default for machines that keep nothing
 auto_continue = true  # work in progress there moves on to a new machine by itself
 stop_for_limits = true   # off while every agent there waits for a usage limit; see above
+idle_minutes = 30     # without use, then it stops until you use it again; 0 for never; see above
 delete_for_limits = false   # the same for machines that keep nothing: `true` saves and deletes them
 
 [plugins.config."bcode.machines".broker]

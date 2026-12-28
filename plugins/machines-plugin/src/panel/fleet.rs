@@ -11,7 +11,7 @@ use bcode_machine_models::{
 };
 use bcode_machines_ui::models::{
     Abilities, Ability, AgentStatus, Allowance, Checkout, Choice, Doing, Fleet, Life, MachineKey,
-    MachineStatus, OwnAction, Parameter, ProviderState, ProviderStatus, Reach, Usage,
+    MachineStatus, OffUntil, OwnAction, Parameter, ProviderState, ProviderStatus, Reach, Usage,
 };
 use std::time::Duration;
 
@@ -160,6 +160,20 @@ fn own(told: &MachineAction) -> OwnAction {
     }
 }
 
+/// What a machine that is off waits for, if it starts by itself.
+fn off_until(one: &One) -> Option<OffUntil> {
+    let record = one.record.as_ref()?;
+    match one.machine.state {
+        MachineState::Stopping | MachineState::Stopped if record.resting.is_some() => {
+            Some(OffUntil::LimitReset)
+        }
+        MachineState::Stopped if !one.asleep && record.unused_since.is_some() => {
+            Some(OffUntil::Used)
+        }
+        _ => None,
+    }
+}
+
 fn machine(key: &MachineKey, one: &One, existing: bool, now: u64) -> MachineStatus {
     let machine = &one.machine;
     let look = one.found.look.as_ref();
@@ -192,10 +206,7 @@ fn machine(key: &MachineKey, one: &One, existing: bool, now: u64) -> MachineStat
         detail: detail.map(|detail| brief(&detail, MOST_SAID)),
         stops_at: machine.stops_at,
         kept_until: one.kept_until,
-        rests: matches!(
-            machine.state,
-            MachineState::Stopping | MachineState::Stopped
-        ) && record.is_some_and(|record| record.resting.is_some()),
+        off_until: off_until(one),
         size: machine.size.clone(),
         project: record.and_then(|record| record.project.clone()),
         repository: record

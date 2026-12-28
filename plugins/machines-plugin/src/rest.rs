@@ -1,23 +1,28 @@
-//! Machines on which every agent waits for a usage limit. Nothing happens there until the limit is
-//! reset, so such a machine stops meanwhile and starts again after it. One that keeps nothing when
-//! it is off saves its work, which moves on to a new machine after the reset.
+//! Machines on which nothing happens, which are off meanwhile.
+//!
+//! While every agent there waits for a usage limit, that is until the limit is reset: then the
+//! machine starts again. One that keeps nothing when it is off saves its work, which moves on to a
+//! new machine after the reset. A machine that nobody has used for a while (see `idle`) is off until
+//! somebody does.
 //!
 //! The process that moves work on (see `carry`) looks at each machine now and then. What the
 //! sessions wait for is known to the Bcode there, which also goes on with them.
 use crate::{
     carry,
-    cli::{settings_of, start_again, stopped},
+    cli::{settings_of, start_again, stopped, wait},
     config::{MachinesConfig, Settings},
+    idle::{self, Idle},
     providers::{Provider, Providers},
     record::{self, Known, Record},
-    work::{self, InUse, Limited, USUAL_LIFE},
+    work::{self, InUse, Limited, LookedOver, USUAL_LIFE},
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::{Ability, Machine, MachineState};
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// Seconds between two looks at a machine that runs.
@@ -28,6 +33,8 @@ const WORTH_IT: u64 = 10 * 60;
 const LATE: u64 = 24 * 60 * 60;
 /// How long something may take to stop using a machine.
 const MOMENT: Duration = Duration::from_millis(200);
+/// Seconds for which a machine that nobody uses is watched once more before it stops.
+const PAUSE: u64 = if cfg!(test) { 0 } else { 5 };
 
 /// A machine that is off until a usage limit is reset.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -102,6 +109,18 @@ fn rests(provider: &Provider<'_>, record: &Record, config: &MachinesConfig) -> b
     }
 }
 
+/// Seconds without use after which a machine stops, as the user has it now. Nothing when it does not.
+fn unused_limit(provider: &Provider<'_>, record: &Record, config: &MachinesConfig) -> Option<u64> {
+    // One that keeps nothing would lose what is only there.
+    let keeps_nothing = provider.info.disposable;
+    // One that sleeps by itself does so sooner.
+    if provider.info.existing || keeps_nothing || provider.lets_sleep() || record.stays_on {
+        return None;
+    }
+    let minutes = config.idle_minutes.unwrap_or(idle::USUAL_MINUTES);
+    (minutes != 0).then(|| minutes.saturating_mul(60))
+}
+
 /// Whether nothing is lost when a machine is off and on again without anybody being asked.
 fn is_harmless(provider: &Provider<'_>) -> bool {
     let harmless =
@@ -109,8 +128,8 @@ fn is_harmless(provider: &Provider<'_>) -> bool {
     provider.info.disposable || harmless(Ability::Stop) && harmless(Ability::Start)
 }
 
-/// Remember whether a machine that was just started, or got more time, stops for usage limits.
-/// Returns whether it does.
+/// Remember whether a machine that was just started, or got more time, stops when nothing happens
+/// there. Returns whether it does.
 pub fn note(
     settings: &Settings,
     provider: &Provider<'_>,
@@ -121,10 +140,13 @@ pub fn note(
     let Some(mut record) = record else {
         return Ok(false);
     };
-    let rests = rests(provider, &record, &config);
+    let rests =
+        rests(provider, &record, &config) || unused_limit(provider, &record, &config).is_some();
     record.may_rest_until = rests.then(|| ends(machine, now));
     record.resting = None;
+    record.unused_since = None;
     record::save(provider, machine, &record)?;
+    Idle::forget(&provider.info.provider_id, &machine.id);
     Ok(rests)
 }
 
@@ -133,23 +155,51 @@ pub fn stays_off(provider: &Provider<'_>, machine: &Machine) -> Result<(), Strin
     let Some(mut record) = record::load(&provider.info.provider_id, machine) else {
         return Ok(());
     };
-    if record.resting.is_none() && record.may_rest_until.is_none() {
+    if record.resting.is_none() && record.may_rest_until.is_none() && record.unused_since.is_none()
+    {
         return Ok(());
     }
     record.resting = None;
+    record.unused_since = None;
     record.may_rest_until = None;
     record::save(provider, machine, &record)
 }
 
-/// Why a machine is off, when that is for a usage limit.
-pub fn of(provider: &Provider<'_>, machine: &Machine) -> Option<Resting> {
-    if !matches!(
+/// Note whether the user wants a machine to stay on without being used, if they said so.
+pub fn stay_on(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    stays_on: Option<bool>,
+) -> Result<(), String> {
+    let Some(stays_on) = stays_on else {
+        return Ok(());
+    };
+    let mut record = record::load(&provider.info.provider_id, machine).unwrap_or_default();
+    record.stays_on = stays_on;
+    record::save(provider, machine, &record)
+}
+
+const fn is_off(machine: &Machine) -> bool {
+    matches!(
         machine.state,
         MachineState::Stopped | MachineState::Stopping
-    ) {
+    )
+}
+
+/// Why a machine is off, when that is for a usage limit.
+pub fn of(provider: &Provider<'_>, machine: &Machine) -> Option<Resting> {
+    if !is_off(machine) {
         return None;
     }
     record::load(&provider.info.provider_id, machine)?.resting
+}
+
+/// Since when nobody has used a machine that is off for that, in UNIX seconds.
+pub fn unused_since(provider: &Provider<'_>, machine: &Machine) -> Option<u64> {
+    if !is_off(machine) || provider.is_asleep(machine) {
+        return None;
+    }
+    record::load(&provider.info.provider_id, machine)?.unused_since
 }
 
 /// Held while this computer uses a machine, which must not stop meanwhile.
@@ -170,11 +220,22 @@ fn use_file(provider: &str, id: &str) -> std::io::Result<File> {
 pub fn using(provider: &str, id: &str) -> Option<Used> {
     let file = use_file(provider, id).ok()?;
     file.lock_shared().ok()?;
+    let _ = file.set_modified(SystemTime::now());
     Some(Used { _file: file })
 }
 
-/// Use a machine that runs, or that wakes when it is used, for as long as the first value lives: it does not stop for a usage limit
-/// meanwhile. It is looked up again, since it may have just done so.
+/// When this computer last began to use a machine, in UNIX seconds, or 0.
+fn used_at(provider: &str, id: &str) -> u64 {
+    std::fs::metadata(record::use_file(provider, id))
+        .and_then(|file| file.modified())
+        .ok()
+        .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |at| at.as_secs())
+}
+
+/// Use a machine that runs, or that wakes when it is used, for as long as the first value lives: it
+/// does not stop by itself meanwhile. It is looked up again, since it may have just done so. One that
+/// is off because nobody used it starts again.
 pub async fn keep_running(
     provider: &Provider<'_>,
     machine: &Machine,
@@ -183,7 +244,48 @@ pub async fn keep_running(
     let name = &machine.name;
     let machine =
         (provider.look_up(&machine.id).await?).ok_or_else(|| format!("{name} is gone"))?;
+    let machine = if unused_since(provider, &machine).is_some() {
+        start_unused(provider, machine).await?
+    } else {
+        machine
+    };
     Ok((used, provider.usable(machine)?))
+}
+
+/// Start a machine that is off because nobody used it, unless somebody is faster.
+fn start_unused<'a>(
+    provider: &'a Provider<'_>,
+    machine: Machine,
+) -> BoxFuture<'a, Result<Machine, String>> {
+    Box::pin(async move {
+        let machine = stopped(provider, machine).await?;
+        if machine.state != MachineState::Stopped {
+            return wait(provider, machine).await;
+        }
+        eprintln!(
+            "{}: starting it, as it was off while nobody used it",
+            machine.name
+        );
+        let client = BcodeClient::default_endpoint_without_runtime_context();
+        let settings = Settings::load()?;
+        let hours =
+            record::load(&provider.info.provider_id, &machine).and_then(|record| record.hours);
+        let started = start_again(&client, &settings, provider, &machine, hours).await;
+        let Err(error) = started else {
+            return started;
+        };
+        match provider.look_up(&machine.id).await? {
+            Some(machine)
+                if matches!(
+                    machine.state,
+                    MachineState::Starting | MachineState::Running
+                ) =>
+            {
+                wait(provider, machine).await
+            }
+            _ => Err(error),
+        }
+    })
 }
 
 /// Whether nothing on this computer uses the machine. Held, nothing begins to.
@@ -193,8 +295,8 @@ fn unused(provider: &str, id: &str) -> Option<Used> {
     Some(Used { _file: file })
 }
 
-/// Look at one machine: stop it if every agent there waits for a usage limit, or start it again
-/// after the reset.
+/// Look at one machine: stop it if every agent there waits for a usage limit or if nobody has used it
+/// for a while, or start it again after the reset.
 pub async fn look(
     client: &BcodeClient,
     providers: &Providers<'_>,
@@ -231,21 +333,85 @@ pub async fn look(
         return Ok(());
     }
     // It may run for longer than was known, or without an end.
-    if record
+    let lasts = record
         .may_rest_until
-        .is_some_and(|end| end + LOOK < ends(&machine, now))
-    {
-        record.may_rest_until = Some(ends(&machine, now));
+        .is_some_and(|end| end + LOOK < ends(&machine, now));
+    // It was to stop as nobody used it, but runs.
+    if lasts || record.unused_since.is_some() {
+        // The user may have changed something meanwhile.
+        record = record::load(&provider.info.provider_id, &machine).unwrap_or(record);
+        record.unused_since = None;
+        if lasts {
+            record.may_rest_until = Some(ends(&machine, now));
+        }
         record::save(provider, &machine, &record)?;
     }
     let (_, config) = settings_of(settings, provider, &machine)?;
-    if !rests(provider, &record, &config) || !is_harmless(provider) {
+    let rests = rests(provider, &record, &config);
+    let limit = unused_limit(provider, &record, &config);
+    if !rests && limit.is_none() || !is_harmless(provider) {
         return Ok(());
     }
-    let resting = stop_for_limit(client, providers, settings, provider, &machine, now).await;
+    let does = async {
+        let looked = work::look_over(provider, &machine, None).await?;
+        if rests && may_rest(&looked, now) {
+            return stop_for_limit(client, providers, settings, provider, &machine, now).await;
+        }
+        match limit {
+            Some(limit) => stop_unused(provider, &machine, &looked, limit, now).await,
+            None => Ok(()),
+        }
+    };
+    let done = does.await;
     // The connection could keep it awake.
     provider.leave(id);
-    resting
+    done
+}
+
+/// Note what a look told, and stop the machine if nobody has used it for so many seconds.
+async fn stop_unused(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    looked: &LookedOver,
+    limit: u64,
+    now: u64,
+) -> Result<(), String> {
+    let (on, id) = (&provider.info.provider_id, &machine.id);
+    // A command of this computer that is still connected uses it now, whenever it began.
+    let used = if unused(on, id).is_some() {
+        used_at(on, id)
+    } else {
+        now
+    };
+    let idle = Idle::after(Idle::load(on, id).as_ref(), looked, used, now);
+    idle.save(on, id)?;
+    if now - idle.since < limit {
+        return Ok(());
+    }
+    let Some(_unused) = unused(on, id) else {
+        return Ok(());
+    };
+    // Somebody may have come since, also from another computer.
+    let looked = work::look_over(provider, machine, Some(PAUSE)).await?;
+    if !idle.goes_on(&looked, PAUSE) || used_at(on, id) != used {
+        return Ok(());
+    }
+    eprintln!(
+        "{}: stopping, as nobody has used it for {} minutes",
+        machine.name,
+        (now - idle.since) / 60
+    );
+    let mut record = record::load(on, machine).unwrap_or_default();
+    if record.stays_on {
+        return Ok(());
+    }
+    // Noted before it stops, so that it starts when it is used whatever happens here. If it runs on,
+    // the next look forgets that and tries again.
+    record.unused_since = Some(idle.since);
+    record::save(provider, machine, &record)?;
+    provider.stop(id).await?;
+    Idle::forget(on, id);
+    Ok(())
 }
 
 async fn stop_for_limit(
@@ -256,17 +422,16 @@ async fn stop_for_limit(
     machine: &Machine,
     now: u64,
 ) -> Result<(), String> {
-    if may_rest(provider, machine, now).await?.is_none() {
-        return Ok(());
-    }
     let Some(_unused) = unused(&provider.info.provider_id, &machine.id) else {
         return Ok(());
     };
     // Somebody may have come since.
     tokio::time::sleep(MOMENT).await;
-    let Some(in_use) = may_rest(provider, machine, now).await? else {
+    let looked = work::look_over(provider, machine, None).await?;
+    if !may_rest(&looked, now) {
         return Ok(());
-    };
+    }
+    let in_use = looked.in_use;
     if provider.info.disposable {
         let id = &provider.info.provider_id;
         let rests = Some(in_use);
@@ -283,15 +448,9 @@ fn gone(known: &Known, record: &Record) -> Result<(), String> {
     record::forget(&known.provider, &known.id)
 }
 
-/// What waits on a machine that can rest now, because nobody uses it either.
-async fn may_rest(
-    provider: &Provider<'_>,
-    machine: &Machine,
-    now: u64,
-) -> Result<Option<InUse>, String> {
-    let (in_use, has_terminal) = work::in_use_and_terminals(provider, machine).await?;
-    let rests = !has_terminal && rest_of(&in_use, now).is_some();
-    Ok(rests.then_some(in_use))
+/// Whether all that happens on a machine waits for a usage limit, and nobody uses it either.
+fn may_rest(looked: &LookedOver, now: u64) -> bool {
+    !looked.has_terminal && rest_of(&looked.in_use, now).is_some()
 }
 
 async fn rest(

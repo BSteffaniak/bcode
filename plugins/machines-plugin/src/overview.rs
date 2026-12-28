@@ -302,6 +302,9 @@ pub async fn look_at(one: One<'_, '_>, limit: Duration) -> MachineStatus {
                 "it is {state} until {}, for a usage limit",
                 work::local_time(resting.until)
             ),
+            None if rest::unused_since(one.provider, &one.machine).is_some() => {
+                format!("it is {state}, as nobody used it, and starts when you use it")
+            }
             None => format!("it is {state}"),
         })
     };

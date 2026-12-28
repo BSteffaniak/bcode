@@ -2,7 +2,7 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use bcode_machines_ui_models::{
-    Ability, AgentStatus, AskKind, Life, MachineStatus, Reach, Speaker, Standing,
+    Ability, AgentStatus, AskKind, Life, MachineStatus, OffUntil, Reach, Speaker, Standing,
 };
 use bmux_tui::{
     chrome::Border,
@@ -796,6 +796,9 @@ fn facts(ui: &MachinesUi, machine: &MachineStatus, agent: Option<&AgentStatus>) 
         Life::Running => "running",
         Life::Stopping => "stopping",
         Life::Asleep => "asleep, and wakes when it is used",
+        Life::Stopped if machine.off_until == Some(OffUntil::Used) => {
+            "stopped as nobody used it, and starts when you use it"
+        }
         Life::Stopped => "stopped, its disk is kept",
         Life::Failed => "failed",
     };

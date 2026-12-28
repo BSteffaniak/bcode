@@ -65,8 +65,12 @@ pub struct Record {
     pub holds: BTreeMap<String, BTreeSet<String>>,
     /// It is off until a usage limit is reset.
     pub resting: Option<Resting>,
-    /// UNIX-seconds time until which it is looked at for that, when it should be.
+    /// UNIX-seconds time until which it is looked at for that, or for its use, when it should be.
     pub may_rest_until: Option<u64>,
+    /// It is off because nobody had used it since this UNIX-seconds time. It starts when it is used.
+    pub unused_since: Option<u64>,
+    /// The user wants it to stay on without being used.
+    pub stays_on: bool,
 }
 
 impl Record {
@@ -119,6 +123,11 @@ pub fn file_in(directory: &Path, provider: &str, id: &str) -> PathBuf {
 /// Locked by whoever uses the machine from this computer.
 pub fn use_file(provider: &str, id: &str) -> PathBuf {
     directory().join(format!("{}-{id}.use", safe(provider)))
+}
+
+/// What looks at a machine told about its use. Apart from its record, as each look writes it.
+pub fn idle_file(provider: &str, id: &str) -> PathBuf {
+    directory().join(format!("{}-{id}.idle", safe(provider)))
 }
 
 /// How the user names a machine: its name, which may follow its provider, as in `boat/web`.
@@ -415,6 +424,7 @@ pub fn forget(provider: &str, id: &str) -> Result<(), String> {
     crate::look::forget(provider, id);
     // Whoever holds it keeps it.
     let _ = std::fs::remove_file(use_file(provider, id));
+    let _ = std::fs::remove_file(idle_file(provider, id));
     match std::fs::remove_file(file(provider, id)) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(error.to_string()),
         _ => Ok(()),

@@ -242,15 +242,71 @@ pub async fn in_use(provider: &Provider<'_>, machine: &Machine) -> Result<InUse,
     Ok(InUse::read(&output))
 }
 
-/// The sessions in use on a running machine, and whether somebody has a terminal open there.
-pub async fn in_use_and_terminals(
+/// How many sessions of a machine a look asks about. Each takes a moment.
+const MOST_SESSIONS: usize = 400;
+
+/// What one look at a running machine told about its use.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LookedOver {
+    pub in_use: InUse,
+    /// Somebody has a terminal open there.
+    pub has_terminal: bool,
+    /// Bcode there told what every session does.
+    pub is_known: bool,
+    /// UNIX-seconds time by the machine's clock at which a session last changed, or 0.
+    pub changed: u64,
+    /// The time that its processors had worked for, in hundredths of a second, when the look began.
+    pub worked_before: Option<u64>,
+    /// The same when it ended. What the look needed is between them.
+    pub worked_after: Option<u64>,
+    /// For how long they worked while the look only waited, if it did.
+    pub worked_meanwhile: Option<u64>,
+}
+
+impl LookedOver {
+    fn read(text: &str) -> Self {
+        let mut found = Self {
+            in_use: InUse::read(text),
+            ..Self::default()
+        };
+        let mut is_unsure = false;
+        let mut worked = Vec::new();
+        for line in text.lines() {
+            let (word, number) = line
+                .trim()
+                .split_once(' ')
+                .unwrap_or_else(|| (line.trim(), ""));
+            match word {
+                "terminal" => found.has_terminal = true,
+                "known" => found.is_known = true,
+                "unknown" => is_unsure = true,
+                "changed" => found.changed = number.parse().unwrap_or_default(),
+                "worked" => worked.push(number.parse::<u64>().ok()),
+                _ => {}
+            }
+        }
+        found.is_known &= !is_unsure;
+        found.worked_before = worked.first().copied().flatten();
+        found.worked_after = worked.last().copied().flatten();
+        if let [Some(before), Some(after), _] = worked[..] {
+            found.worked_meanwhile = after.checked_sub(before);
+        }
+        found
+    }
+}
+
+/// Look at how a running machine is used. With a pause, the look first waits there for so many seconds.
+pub async fn look_over(
     provider: &Provider<'_>,
     machine: &Machine,
-) -> Result<(InUse, bool), String> {
-    let command = login(&format!("{IN_USE}\nin_use; terminals"));
+    pause: Option<u64>,
+) -> Result<LookedOver, String> {
+    let pause = pause.map_or_else(String::new, |pause| format!("worked; sleep {pause}; "));
+    let command = login(&format!(
+        "{IN_USE}\n{pause}worked; in_use {MOST_SESSIONS}; terminals; sessions {MOST_SESSIONS}; worked"
+    ));
     let output = remote(provider, machine, &command, &[]).await?;
-    let has_terminal = output.lines().any(|line| line.trim() == "terminal");
-    Ok((InUse::read(&output), has_terminal))
+    Ok(LookedOver::read(&output))
 }
 
 /// Have Bcode run on a machine, so that it goes on with the sessions that wait there.
@@ -629,6 +685,7 @@ echo "$*" >>"$HOME/asked"
 list() { printf '{"parent_id":%s,"id":"%s","name":"a \\"id\\":\\"b\\"","updated_at_ms":%s,"location":{"location_id":"x"}}\n' "$@"; }
 case "$1 $2" in
 "session list")
+    if [ "$4" = --with-status ]; then echo '{"catalog_status":"loaded"}'; exit; fi
     list null 6e1d0c1a-0a55-4a52-8a3c-0d9f6f3b7a10 300
     list null 6e1d0c1a-0a55-4a52-8a3c-0d9f6f3b7a11 200
     list null 6e1d0c1a-0a55-4a52-8a3c-0d9f6f3b7a12 1000
@@ -702,6 +759,12 @@ printf '?? bcode server run\npts/0 -bash\npts/1 bcode tui 6e1d0c1a-0a55-4a52-8a3
             let script = format!("PATH=\"$HOME/bin:$PATH\"\n{IN_USE}\nterminals");
             assert_eq!(!sh(home, &script, "").is_empty(), has_terminal);
         }
+        // More sessions than were asked about may do something.
+        let many = |most: usize| {
+            let script = format!("PATH=\"$HOME/bin:$PATH\"\n{IN_USE}\nsessions {most}");
+            LookedOver::read(&sh(home, &script, ""))
+        };
+        assert!(many(MOST_SESSIONS).is_known && !many(1).is_known);
         // One that rests while another that it began works, works too.
         sh(home, "echo '?? x' >programs; echo idle >own", "");
         assert_eq!(ask("in_use").working, [working]);

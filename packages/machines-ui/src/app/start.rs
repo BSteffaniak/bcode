@@ -3,7 +3,7 @@ use std::{cell::Cell, collections::BTreeSet, time::Instant};
 
 use bcode_machines_ui_models::{
     Ability, Choice, Choices, Command, Configured, Disk, Doing, Fleet, Life, MachineKey,
-    MachineStatus, NewMachine, NewTask, ProviderState, ProviderStatus, Reach, SessionKey,
+    MachineStatus, NewMachine, NewTask, OffUntil, ProviderState, ProviderStatus, Reach, SessionKey,
 };
 
 use super::{
@@ -189,6 +189,8 @@ fn at_work(machine: &MachineStatus) -> (u8, &'static str) {
     let does = |what: fn(Doing) -> bool| machine.agents.iter().any(|agent| what(agent.doing));
     if machine.life == Life::Asleep {
         (3, "asleep")
+    } else if machine.off_until == Some(OffUntil::Used) {
+        (3, "off, starts for it")
     } else if does(Doing::is_busy) {
         (2, "an agent works there")
     } else if machine.reach == Reach::Unasked || does(|doing| doing == Doing::Unknown) {

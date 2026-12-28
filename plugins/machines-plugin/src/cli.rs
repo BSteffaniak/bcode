@@ -153,9 +153,8 @@ enum Operation {
     Start {
         #[command(flatten)]
         which: Which,
-        /// Hours until it stops by itself.
-        #[arg(long)]
-        hours: Option<f64>,
+        #[command(flatten)]
+        stays: Stays,
         /// Do not ask, should the provider say that something is lost with it.
         #[arg(long, short)]
         yes: bool,
@@ -164,8 +163,8 @@ enum Operation {
     Extend {
         #[command(flatten)]
         which: Which,
-        #[arg(long)]
-        hours: f64,
+        #[command(flatten)]
+        stays: StaysFor,
         /// Do not ask, should the provider say that something is lost with it.
         #[arg(long, short)]
         yes: bool,
@@ -467,6 +466,8 @@ pub(crate) struct Fresh {
     /// Hours until it stops by itself [default: as configured, else 2].
     #[arg(long)]
     pub hours: Option<f64>,
+    #[command(flatten)]
+    pub idle: Idle,
     /// It is urgent: also use what limits keep for that.
     #[arg(long)]
     pub urgent: bool,
@@ -603,6 +604,34 @@ pub(crate) struct Continue {
     /// Do not ask, should the provider say that something is lost with it.
     #[arg(long, short)]
     pub yes: bool,
+}
+
+/// What a machine does when nobody uses it.
+#[derive(Clone, Copy, Debug, Default, Args, PartialEq, Eq)]
+pub(crate) struct Idle {
+    /// Stay on when nobody uses it. `--stay-on=false` takes that back.
+    #[arg(long, value_name = "YES", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub stay_on: Option<bool>,
+}
+
+/// How long a machine that starts stays on.
+#[derive(Clone, Copy, Debug, Args)]
+struct Stays {
+    /// Hours until it stops by itself.
+    #[arg(long)]
+    hours: Option<f64>,
+    #[command(flatten)]
+    idle: Idle,
+}
+
+/// How long a machine stays on from now.
+#[derive(Clone, Copy, Debug, Args)]
+struct StaysFor {
+    /// Hours from now until it stops by itself.
+    #[arg(long)]
+    hours: f64,
+    #[command(flatten)]
+    idle: Idle,
 }
 
 #[derive(Debug, Args)]
@@ -851,11 +880,11 @@ async fn run_with(
             timeout,
             command,
         } => run_on(providers, all, name, timeout, command).await,
-        Operation::Start { which, hours, yes } => {
-            start(client, providers, settings, which, hours, yes).await
+        Operation::Start { which, stays, yes } => {
+            start(client, providers, settings, which, stays, yes).await
         }
-        Operation::Extend { which, hours, yes } => {
-            extend(client, providers, settings, &which, hours, yes).await
+        Operation::Extend { which, stays, yes } => {
+            extend(client, providers, settings, &which, &stays, yes).await
         }
         Operation::Stop { which, yes } => stop(providers, &which, yes).await,
         Operation::Recover { which, yes } => care::recover(providers, &which, yes).await,
@@ -943,10 +972,10 @@ async fn extend(
     providers: &Providers<'_>,
     settings: &Settings,
     which: &Which,
-    hours: f64,
+    stays: &StaysFor,
     yes: bool,
 ) -> Result<(), String> {
-    let lifetime = lifetime(Some(hours))?;
+    let lifetime = lifetime(Some(stays.hours))?;
     let chosen = choose(providers, which)
         .await
         .found()?
@@ -958,6 +987,7 @@ async fn extend(
         .each(|provider, machine| {
             Box::pin(async move {
                 let machine = provider.extend(&machine.id, lifetime).await?;
+                rest::stay_on(provider, &machine, stays.idle.stay_on)?;
                 keep_work(client, settings, provider, &machine).await;
                 Ok(status(&machine))
             })
@@ -976,7 +1006,10 @@ async fn stop(providers: &Providers<'_>, which: &Which, yes: bool) -> Result<(),
     chosen
         .each(|provider, machine| {
             Box::pin(async move {
-                if !provider.is_asleep(&machine) && rest::of(provider, &machine).is_some() {
+                if !provider.is_asleep(&machine)
+                    && (rest::of(provider, &machine).is_some()
+                        || rest::unused_since(provider, &machine).is_some())
+                {
                     rest::stays_off(provider, &machine)?;
                     return Ok(format!("{}, and stays off", status(&machine)));
                 }
@@ -994,7 +1027,7 @@ async fn start(
     providers: &Providers<'_>,
     settings: &Settings,
     which: Which,
-    hours: Option<f64>,
+    stays: Stays,
     yes: bool,
 ) -> Result<(), String> {
     let chosen = choose(providers, &which)
@@ -1011,7 +1044,9 @@ async fn start(
     chosen
         .each(|provider, machine| {
             Box::pin(async move {
-                let machine = start_again(client, settings, provider, &machine, hours).await?;
+                rest::stay_on(provider, &machine, stays.idle.stay_on)?;
+                let machine =
+                    start_again(client, settings, provider, &machine, stays.hours).await?;
                 Ok(status(&machine))
             })
         })
@@ -2360,7 +2395,7 @@ pub(crate) async fn create(
     let file = arguments.task_file.clone();
     let task = the_task(arguments.task.take(), file.as_deref())?;
     let took_over = arguments.layer.is_some();
-    let (provider, machine) = make(client, providers, settings, arguments).await?;
+    let (provider, machine) = Box::pin(make(client, providers, settings, arguments)).await?;
     // They came from the machine whose work goes on here, and not from this command.
     if took_over {
         tell_kept(provider, &machine);
@@ -2657,6 +2692,7 @@ impl Plan<'_, '_> {
             agent: fresh.agent.clone(),
             plain: fresh.plain || self.sought.snapshot.is_some(),
             hours: fresh.hours.or(placed.hours),
+            stays_on: fresh.idle.stay_on == Some(true),
             project: target.settings.project.clone(),
             target: target.is_configured.then(|| target.name.clone()),
             origin: self.arguments.origin.clone(),
@@ -2853,7 +2889,7 @@ async fn begin<'a, 'b>(
         origin: here.origin.clone(),
         ..Create::default()
     };
-    let (provider, machine) = make(client, providers, settings, new).await?;
+    let (provider, machine) = Box::pin(make(client, providers, settings, new)).await?;
     let (record, config) = settings_of(settings, provider, &machine)?;
     let agent = agent_for_task(config, record, AgentConfig::default());
     let directory = if agent.directory.is_some() {
@@ -3171,7 +3207,7 @@ pub(crate) async fn stopped(
 }
 
 /// Wait until the machine is ready to use.
-async fn wait(provider: &Provider<'_>, machine: Machine) -> Result<Machine, String> {
+pub(crate) async fn wait(provider: &Provider<'_>, machine: Machine) -> Result<Machine, String> {
     let name = machine.name.clone();
     let ready = wait_within(provider, machine, None).await?;
     ready.ok_or_else(|| format!("{name} did not start"))
@@ -3302,6 +3338,9 @@ fn noted(provider: &Provider<'_>, machine: &Machine) -> String {
     if let Some(resting) = rest::of(provider, machine) {
         let at = work::local_time(resting.until);
         let _ = write!(text, ", starts again at {at} after a usage limit");
+    } else if let Some(since) = rest::unused_since(provider, machine) {
+        let at = work::local_time(since);
+        let _ = write!(text, ", not used since {at}, starts when you use it");
     }
     let record = record::load(&provider.info.provider_id, machine).unwrap_or_default();
     if !record.unsaved.is_empty() {

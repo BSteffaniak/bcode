@@ -658,6 +658,10 @@ async fn replaced(watch: &Watch, command: Command) -> Result<Replaced, String> {
     };
     let way = watch.way_now(&key).await?;
     let (provider, machine) = (way.provider().await?, &way.machine);
+    // Only looking does not start it. The command does, and refuses what nobody agreed to.
+    if crate::rest::unused_since(provider, machine).is_some() {
+        return Ok(Replaced::default());
+    }
     let looks = async {
         match &command {
             Command::Copy {

@@ -7,7 +7,8 @@ use bcode_machines_ui::{
     FeedEvent, Focus, HostError, Outcome,
     models::{
         Abilities, Ability, Answer, Ask, AskKind, Choice, Command, Conversation, Direction, Doing,
-        Entry, Fleet, Life, MachineStatus, OwnAction, Parameter, QuestionAnswer, Replaced, Speaker,
+        Entry, Fleet, Life, MachineStatus, OffUntil, OwnAction, Parameter, QuestionAnswer,
+        Replaced, Speaker,
     },
 };
 use bmux_tui::{
@@ -1189,6 +1190,23 @@ fn a_key_does_nothing_to_the_machine_that_took_the_place_of_another() {
 }
 
 #[test]
+fn one_that_is_off_until_it_is_used_can_be_used() {
+    let mut off = machine("off");
+    off.life = Life::Stopped;
+    off.agents.clear();
+    let mut panel = Panel::with(fleet(vec![off.clone()]), WIDE);
+    panel.keys("s");
+    assert!(panel.host.opened.lock().unwrap().is_empty());
+
+    off.off_until = Some(OffUntil::Used);
+    let mut panel = Panel::with(fleet(vec![off]), WIDE);
+    let text = panel.text();
+    assert!(text.contains("nobody used it"), "{text}");
+    panel.keys("s");
+    assert_eq!(*panel.host.opened.lock().unwrap(), ["off"]);
+}
+
+#[test]
 fn agents_go_on_also_on_a_machine_that_is_off_for_the_limit() {
     for (life, rests) in [
         (Life::Stopped, true),
@@ -1196,7 +1214,7 @@ fn agents_go_on_also_on_a_machine_that_is_off_for_the_limit() {
         (Life::Stopped, false),
     ] {
         let mut off = machine("off");
-        (off.life, off.rests) = (life, rests);
+        (off.life, off.off_until) = (life, rests.then_some(OffUntil::LimitReset));
         let key = off.key.clone();
         let mut panel = Panel::with(fleet(vec![off]), WIDE);
         panel.keys("shift+u");

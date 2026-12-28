@@ -87,6 +87,9 @@ pub struct MachinesConfig {
     /// Whether a machine stops while every agent there waits for a usage limit, and starts again
     /// after the reset. They do without this.
     pub stop_for_limits: Option<bool>,
+    /// Minutes without use after which a machine stops, or 0 for never. It starts again when it is
+    /// used.
+    pub idle_minutes: Option<u64>,
     /// Whether a machine that keeps nothing once it is off is deleted meanwhile, after its work was
     /// saved. They are not without this, since not everything on them is saved.
     pub delete_for_limits: Option<bool>,

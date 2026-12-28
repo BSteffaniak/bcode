@@ -129,6 +129,16 @@ impl Life {
     }
 }
 
+/// What a machine that is off waits for, after which it starts by itself.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OffUntil {
+    /// The usage limit that its agents wait for is reset.
+    LimitReset,
+    /// Somebody uses it. It was stopped as nobody did.
+    Used,
+}
+
 /// Whether the machine itself answered.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "state", content = "reason")]
@@ -158,9 +168,9 @@ pub struct MachineStatus {
     /// Until when its disk is kept while it is off, where that ends.
     #[serde(default)]
     pub kept_until: Option<u64>,
-    /// Whether it is off only until a usage limit is reset.
+    /// What it waits for while it is off, when it starts by itself after that.
     #[serde(default)]
-    pub rests: bool,
+    pub off_until: Option<OffUntil>,
     /// The provider's name for its size.
     pub size: Option<String>,
     /// What it is part of at its provider.

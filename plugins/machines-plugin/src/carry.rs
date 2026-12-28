@@ -55,7 +55,7 @@ pub async fn keep_work(
     let watched = rests.and_then(|rests| if rests { start_watch() } else { Ok(()) });
     if let Err(error) = watched {
         eprintln!(
-            "{}: it does not stop for usage limits: {error}",
+            "{}: it does not stop by itself when nothing happens there: {error}",
             machine.name
         );
     }
@@ -330,8 +330,8 @@ async fn running(
     has_target: bool,
 ) -> Result<(Work, Record), String> {
     let (owner, machine) = find(providers, name).await?;
-    let mut record = record::load(&owner.info.provider_id, &machine).unwrap_or_default();
-    let Some(work) = record.work.clone() else {
+    let known = || record::load(&owner.info.provider_id, &machine).unwrap_or_default();
+    let Some(work) = known().work else {
         return Err(format!("{name} does not save its work"));
     };
     if !has_target {
@@ -340,6 +340,8 @@ async fn running(
         ));
     }
     let (_used, machine) = rest::keep_running(owner, &machine).await?;
+    // That may have changed it.
+    let mut record = record::load(&owner.info.provider_id, &machine).unwrap_or_default();
     all_saved(owner, &machine, &mut record).await?;
     Ok((work, record))
 }

@@ -16,7 +16,7 @@ use std::{
 
 use bcode_machines_ui_models::{
     AgentStatus, Ask, Choices, Conversation, Credential, Doing, Fleet, Life, MachineKey,
-    MachineStatus, Notes, ProviderState, Reach, Replaced, SessionKey, Standing,
+    MachineStatus, Notes, OffUntil, ProviderState, Reach, Replaced, SessionKey, Standing,
 };
 use bmux_keyboard::KeyStroke;
 use bmux_tui::{
@@ -482,15 +482,18 @@ impl MachinesUi {
         machine.life == Life::Running && !matches!(machine.reach, Reach::Unreachable(_))
     }
 
-    /// Whether something can be done on it. Unlike looking at it, that wakes one that sleeps.
+    /// Whether something can be done on it. Unlike looking at it, that wakes one that sleeps or that
+    /// is off until it is used.
     pub(crate) fn can_use(machine: &MachineStatus) -> bool {
-        machine.life == Life::Asleep || Self::can_reach(machine)
+        machine.life == Life::Asleep
+            || machine.off_until == Some(OffUntil::Used)
+            || Self::can_reach(machine)
     }
 
     /// Whether agents on it can be told to go on after a usage limit. One that is off for the limit
     /// is started for that.
     pub(crate) fn can_go_on(machine: &MachineStatus) -> bool {
-        machine.rests || Self::can_use(machine)
+        machine.off_until == Some(OffUntil::LimitReset) || Self::can_use(machine)
     }
 
     pub(crate) fn session(&self) -> Option<SessionKey> {

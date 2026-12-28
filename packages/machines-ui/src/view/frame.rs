@@ -2,8 +2,8 @@
 use std::time::Instant;
 
 use bcode_machines_ui_models::{
-    Ability, AgentStatus, AskKind, Life, MachineStatus, ProviderState, ProviderStatus, Reach,
-    Standing,
+    Ability, AgentStatus, AskKind, Life, MachineStatus, OffUntil, ProviderState, ProviderStatus,
+    Reach, Standing,
 };
 use bmux_tui::{
     geometry::Size,
@@ -530,6 +530,9 @@ fn machine_now(ui: &MachinesUi, machine: &MachineStatus, agent: Option<&AgentSta
         (Life::Starting, _) => "starts",
         (Life::Stopping, _) => "stops",
         (Life::Asleep, _) => "wakes when it is used",
+        (Life::Stopped, _) if machine.off_until == Some(OffUntil::Used) => {
+            "nobody used it, starts when it is used"
+        }
         (Life::Stopped, _) => "off, its disk is kept",
         (Life::Failed, _) => "",
     };

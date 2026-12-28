@@ -53,21 +53,24 @@ limits() {
 
 # Says "terminal" when somebody has one open there.
 terminals() {
-    # Programs without one show "?", "??" or "-".
-    [ -z "$(ps -u "$(id -u)" -o tty= | tr -d ' ?\n-')" ] || echo terminal
+    # Programs without one show "?", "??" or "-". There is always one, this.
+    shells=$(ps -u "$(id -u)" -o tty= 2>/dev/null)
+    [ -n "$shells" ] || echo unknown
+    [ -z "$(printf '%s' "$shells" | tr -d ' ?\n-')" ] || echo terminal
 }
 
 # Prints the sessions that are in use, as "STATE SHOWN ID": an agent is "working", or they are
 # just "shown", in as many terminals as the number says. One that waits for a usage limit is
 # "limited", with the time from `limits` at the end, or 0. A session works while one that it began
-# does, and those go on with it.
+# does, and those go on with it. Where Bcode cannot tell what one does, that is "unknown". Looks at the
+# newest $1 sessions, or 50.
 in_use() {
     limited=$(limits)
     parents=$(parents)
     # Bcode does not tell who looks at a session, but its programs in terminals do. One that was
     # started without a session most likely shows the newest.
     terminals=$(ps -u "$(id -u)" -o tty= -o args= | grep -v '^ *?' | sed -n 's/^ *[^ ]* *\([^ ]*\/\)*bcode\( tui \(.*\)\)*$/:\3/p')
-    newest 50 |
+    newest "${1:-50}" |
         while read -r id; do
             shown=$(printf '%s\n' "$terminals" | grep -c "^:$id")
             if [ "$terminals" = : ]; then
@@ -75,7 +78,11 @@ in_use() {
                 terminals=
             fi
             own=$(activity "$id")
-            if { printf '%s\n' "$own" && descendants "$id"; } | active >/dev/null; then
+            all=$(printf '%s\n' "$own" && descendants "$id")
+            case ${own:+$all} in
+            '' | *'"unknown"'*) echo "unknown 0 $id" ;;
+            esac
+            if printf '%s\n' "$all" | active >/dev/null; then
                 echo "working $shown $id"
                 continue
             fi
@@ -87,6 +94,36 @@ in_use() {
             *) [ "$shown" = 0 ] || echo "shown $shown $id" ;;
             esac
         done
+}
+
+# Says "worked" and how long the processors have worked, in hundredths of a second, where they tell.
+worked() {
+    stat=${BCODE_PROC:-/proc}/stat
+    [ -r "$stat" ] || return 0
+    awk -v ticks="$(getconf CLK_TCK)" \
+        '$1 == "cpu" { printf "worked %d\n", ($2 + $3 + $4 + $7 + $8) * 100 / ticks; exit }' "$stat"
+}
+
+# Says "known" when Bcode tells every session, or there is none, and "changed" with the time at which
+# one last did. When more than $1 were begun by no other, it does not say "known".
+sessions() {
+    if ! command -v bcode >/dev/null 2>&1; then
+        echo known
+        return
+    fi
+    listed=$(bcode session list --all-directories --json 2>/dev/null </dev/null) || return 0
+    [ "$(printf '%s\n' "$listed" | grep -c '"parent_id":null')" -le "$1" ] || return 0
+    # With its status, the list has another form.
+    state=$(bcode session list --all-directories --with-status --json 2>/dev/null </dev/null) || return 0
+    if ! printf '%s\n' "$state" | grep -q '"catalog_status":"loaded"' ||
+        printf '%s\n' "$state" | grep '"catalog_status"' | grep -qv '"catalog_status":"loaded"'; then
+        # Some may be missing. But before the first session, Bcode calls its list damaged.
+        set -- "${XDG_STATE_HOME:-$HOME/.local/state}"/bcode/sessions/????????-????-????-????-????????????
+        [ -z "$listed" ] && [ ! -e "$1" ] || return 0
+    fi
+    echo known
+    printf '%s\n' "$listed" | sed -n 's/.*"updated_at_ms":\([0-9]*\)[0-9]\{3\}[^0-9].*/changed \1/p' |
+        sort -k 2 -n | tail -n 1
 }
 
 # End what agents are doing, so that their sessions can go on elsewhere.
