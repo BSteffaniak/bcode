@@ -1072,8 +1072,37 @@ pub(crate) async fn start_again(
     let lifetime = usual_lifetime(settings, provider, machine, hours)?;
     // Until it is off, a service may take it for one that runs, and refuse.
     let machine = stopped(provider, machine.clone()).await?;
-    let machine = provider.start(&machine.id, lifetime).await?;
+    let machine = turn_on(provider, &machine, lifetime).await?;
     started(client, settings, provider, machine).await
+}
+
+/// Have the provider start a machine. When that takes long, say how it is.
+async fn turn_on(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    lifetime: u64,
+) -> Result<Machine, String> {
+    let tells = async {
+        let mut pause = Duration::from_secs(10);
+        loop {
+            tokio::time::sleep(pause).await;
+            pause = Duration::from_mins(1);
+            let now = provider.get(&machine.id).await.ok();
+            eprintln!("{}: {}", machine.name, not_on_yet(now.as_ref()));
+        }
+    };
+    tokio::select! {
+        started = provider.start(&machine.id, lifetime) => started,
+        () = tells => Err(format!("{} did not start", machine.name)),
+    }
+}
+
+/// How a machine is that was to be started a while ago.
+fn not_on_yet(now: Option<&Machine>) -> String {
+    match now {
+        Some(now) if now.state == MachineState::Stopping => status(now),
+        _ => "still waiting for its start".to_owned(),
+    }
 }
 
 /// How many seconds a machine runs, unless `hours` says it.
@@ -1875,7 +1904,7 @@ async fn turned_on(
         owner.extend(&machine.id, lifetime_seconds).await?
     } else {
         let machine = stopped(owner, machine).await?;
-        owner.start(&machine.id, lifetime_seconds).await?
+        turn_on(owner, &machine, lifetime_seconds).await?
     };
     wait(owner, machine).await
 }
