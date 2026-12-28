@@ -225,10 +225,17 @@ impl Codespace {
         ((now - at).num_minutes().unsigned_abs() < MOST_ON).then_some(at)
     }
 
+    /// Whether a run that was seen before is over. One that GitHub rebuilds, updates or cannot reach
+    /// goes on afterwards, with the same start.
+    pub fn is_off_or_starts(&self) -> bool {
+        let is_new = ["Created", "Queued", "Provisioning", "Starting"].contains(&&*self.state);
+        is_new || !self.is_active() || self.state == "ShuttingDown"
+    }
+
     /// Since when it runs, if it does and that is known.
     fn runs_since(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let since = self.since.or_else(|| self.started(now));
-        since.filter(|_| self.is_on())
+        let started = || self.started(now).filter(|_| self.is_on());
+        self.since.or_else(started)
     }
 
     /// Minutes that it may stay on at most from now, whoever uses it.

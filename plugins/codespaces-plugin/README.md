@@ -112,8 +112,9 @@ dev container does.
 What this cannot see either:
 
 * GitHub tells what was used late, sometimes by hours, and until then nothing at all. So Bcode notes how long it saw
-  each codespace run, and counts that when GitHub tells less. It does not know of what ran while this computer did
-  not look.
+  each codespace run, and counts that when GitHub tells less. One that is found off counts until then, but not for
+  longer than its hours without use after the last look, nor for more than 12 hours after its start. Bcode does not
+  know of what else ran while this computer did not look.
 * Two computers that make a machine in the same moment do not wait for each other.
 * When GitHub's answer is lost, a machine may appear a little later, and a second one be allowed meanwhile.
 

@@ -33,6 +33,23 @@ const NEW: i64 = 1800;
 /// By the name of the codespace and its start.
 type Runs = BTreeMap<String, Run>;
 
+impl Run {
+    /// It is not on any more. Nobody saw when it went off, so it counts until now, unless it cannot
+    /// have run for so long: GitHub stops one that nobody uses, and each after 12 hours.
+    fn end(&mut self, now: i64, idle_minutes: u64) {
+        if !self.ended {
+            let idle = self.until + idle_minutes.cast_signed() * 60;
+            self.until = now.min(idle).min(self.last()).max(self.until);
+            self.ended = true;
+        }
+    }
+
+    /// When GitHub stops it at the latest.
+    const fn last(&self) -> i64 {
+        self.from + MOST_ON.cast_signed() * 60
+    }
+}
+
 fn month_begins(now: DateTime<Utc>) -> i64 {
     let first = now.date_naive().with_day(1).unwrap_or_default();
     first.and_time(chrono::NaiveTime::MIN).and_utc().timestamp()
@@ -48,23 +65,32 @@ fn note(
     let name = format!("{} ", one.name);
     let own = runs.iter_mut().filter(|(key, _)| key.starts_with(&name));
     let last = own.max_by_key(|(_, run)| run.from).map(|(_, run)| run);
-    if !one.is_on() {
+    let at = now.timestamp();
+    if one.is_off_or_starts() {
         if let Some(run) = last {
-            run.ended = true;
+            run.end(at, one.idle_minutes());
         }
         return;
     }
     let started = one.started(now).map(|at| at.timestamp());
-    let at = now.timestamp();
     let begins = last
         .as_ref()
         .is_none_or(|last| started.is_some_and(|started| started > last.from));
     let from = match last {
-        Some(run) if !run.ended && !begins && at - run.from < MOST_ON.cast_signed() * 60 => {
+        Some(run) if !run.ended && !begins && at < run.last() => {
             run.until = run.until.max(at);
             run.from
         }
-        _ => {
+        last => {
+            if let Some(run) = last {
+                // Nobody saw it off, but it was before it started again.
+                let off = started.filter(|_| begins).unwrap_or(at);
+                run.end(off, one.idle_minutes());
+            }
+            // One that is being rebuilt, for example, may not be on.
+            if !one.is_on() {
+                return;
+            }
             // Right after a start, GitHub may still tell the time of the one before.
             let from = started.filter(|_| begins).unwrap_or(at);
             let payer = one.billable_owner.as_ref().map(|owner| owner.login.clone());
@@ -219,10 +245,52 @@ mod tests {
         // It was off and on again while nobody looked.
         let (needs, used) = see(&mut runs, &mut one("Available", at(300)), at(330));
         assert!((needs - 23.0).abs() < 0.01, "{needs}");
-        // An hour, half of one, and half of one.
-        assert!((used - 99.0).abs() < 0.01, "{used}");
+        // 61 minutes, 30 and the 30 after which GitHub stops one that nobody uses, and 30.
+        assert!((used - 100.0 - 1.0 / 30.0).abs() < 0.01, "{used}");
         // It cannot run for longer than 12 hours, so this is another start.
         let (needs, _) = see(&mut runs, &mut one("Available", at(300)), at(1030));
         assert!((needs - 24.0).abs() < 0.01, "{needs}");
+    }
+
+    #[test]
+    fn one_that_is_rebuilt_or_cannot_be_reached_still_runs() {
+        for state in ["Rebuilding", "Updating", "Unavailable"] {
+            let mut runs = Runs::new();
+            let looks = [
+                ("Available", 0),
+                (state, 50),
+                (state, 55),
+                ("Available", 60),
+            ];
+            for (state, minute) in looks {
+                let (needs, used) = see(&mut runs, &mut one(state, at(0)), at(minute));
+                assert!(
+                    (needs + used - 119.0).abs() < 0.01,
+                    "{state}, {minute}: {needs} {used}"
+                );
+            }
+            assert_eq!(runs.len(), 1);
+            // It started again, and is not on yet.
+            see(&mut runs, &mut one(state, at(70)), at(75));
+            let (needs, _) = see(&mut runs, &mut one("Available", at(70)), at(80));
+            assert!((needs - 24.0 + 1.0 / 3.0).abs() < 0.01, "{needs}");
+            assert_eq!(runs.len(), 2);
+        }
+    }
+
+    #[test]
+    fn one_that_is_found_off_ran_for_as_long_as_it_can_have() {
+        // The last look at it, when it was found off, and until when it counts.
+        for (seen, off, until) in [(60, 75, 75), (60, 600, 90), (700, 1000, 720)] {
+            let mut runs = Runs::new();
+            for minute in (0..=seen).step_by(20) {
+                see(&mut runs, &mut one("Available", at(0)), at(minute));
+            }
+            for minute in [off, off + 60] {
+                let (_, used) = see(&mut runs, &mut one("Shutdown", at(0)), at(minute));
+                let hours = f64::from(until) / 30.0;
+                assert!((used - 95.0 - hours).abs() < 0.01, "{off}: {used}");
+            }
+        }
     }
 }
