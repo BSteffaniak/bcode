@@ -32,6 +32,7 @@ bundled ones do.
 | `machine-spending-limit/v1` | A limit at the service itself, which stops what would cost money: a question that leads the user to it, and a look whether it is set. |
 | `machine-start/v1` | Start a machine of which the user may have to know something first, such as that it might cost money. |
 | `machine-reclaim/v1` | The service may take back machines that do too little. |
+| `machine-entries/v1` | Several providers in one plugin. |
 
 `machine-sizes/v1`, `machine-room/v1` and `machine-attempts/v1` are for
 [choosing where a machine runs](machine-placement.md).
@@ -119,6 +120,15 @@ identity of the whole interface, and a plugin built with another one refuses it.
 interface, or a new version beside the old one. So a plugin that was built earlier goes on working and
 offers less. Names of abilities that a client does not know are ignored.
 
+### Several providers in one plugin
+
+A plugin for a protocol that several services speak serves `machine-entries/v1`. `entries` names them with the
+interfaces of each, and `ask` passes one question on to one of them, with the bytes as they would arrive without it.
+Clients show each entry as a provider: `describe` gives its name, and nothing else differs. The plugin's manifest names
+`machine-entries/v1`, and `machine-provider/v1` only when the plugin itself is a provider for clients that
+do not know entries. A client without them shows nothing of the plugin. An error of `ask` must keep the code of the
+operation, such as `machine_not_found`.
+
 ### Attempts
 
 After a lost answer nobody knows whether there is a machine that costs money. `create-once` gives each request
@@ -161,6 +171,8 @@ a name that the service keeps with the machine, such as a label, and `find-attem
 * A machine that sleeps is `stopped` in `machine-provider/v1`, and `asleep` of `machine-sleep/v1` names it. No
   operation that reads may wake it. Clients reach it only for a command that names it.
 * `get` fails with `machine_not_found` for one that is gone. Deleting what is gone succeeds.
+  Where another key of the account could have made the machine without this one seeing it, nobody knows whether it is
+  gone: then deleting fails with `machine_not_found` too, and says what is known. Its tests set `may_be_hidden`.
 * A provider that cannot end a machine at a time leaves `stops_at` out, and says so in the `limit` of
   `create`, with what ends the costs instead. `bcode machine create` shows that text for such a machine.
 * Put no secret in the arguments that `reach` returns: every user of the computer can see them while the
@@ -198,46 +210,47 @@ needs a stand-in for the service, goes through what the plugin declares, and fai
 offered does not work or something that is not offered does.
 
 With `machine-attempts/v1`, also call `check_lost`, once with a stand-in that makes the machine and loses the
-answer, and once with one that never gets the request.
+answer, and once with one that never gets the request. With `machine-entries/v1`, call `check_entries` for the
+plugin and `check` for each entry.
 
 ## What the bundled providers do
 
 "No" means that `bcode machine` says why, in the words of the provider. The names are those of the
 abilities, or of the commands of `bcode machine`.
 
-| What a user needs | Before | boat | codespaces | github | ssh | sprites | oracle |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Sign in: `login` | with the service's tool | added | added | added | No: `ssh` uses your keys | added, with a token that makes a narrower one | added, in the browser, or by allowing the sign-in that `oci` has |
-| Sign out: `logout` | with the service's tool | added | No: other work uses the sign-in of `gh` too | No: other work uses the sign-in of `gh` too | No: there is none | added | No: it is the sign-in of `oci` |
-| Whether it works: `providers --check` | – | added | added | added, with each repository's workflow | added, asks every computer | added | added, with whether it is known what is free |
-| Create, with a size | present | present, sizes now listed | added, with what GitHub offers for the repository | present, sizes now listed | `add` instead | present, sizes listed | added, sizes listed |
-| Create in a place: `--place` | as `--project` | No: the service has one | as `--project`, else the repository of the checkout, else GitHub's blank template | present, repositories now listed | – | No: the service has one | No: the home region, where it is free |
-| State, and why it stopped | the state | the reason added | added | present | present | present, with lost memory | present |
-| Name: `rename` | – | added | added | No: set when it is created | added | No: the service takes a name once | added |
-| Time left: `list`, `status` | present | present | No: it is counted from the last use. The state says how. | present | no limit | No: looking would wake it | no limit |
-| Hours or money left, and the rate: `status` | present | present | added, as core-hours | No: GitHub does not tell | no limit | No: Fly.io does not tell | No: `providers` tells what is free |
-| Used by one machine: `usage` | – | added | No: counted for the account | No: counted for the account | No: nobody counts | added, with an estimate of the money | No: Oracle tells it late |
-| A limit at the service: `limit`, `login`, `create`, `providers --check` | – | No | added, as a question and an action. What only you can see is told as what you said | No | No | No | No: a budget there only sends mails. Oracle charges no account that was never upgraded to a paid one, and Bcode does not look at that |
-| Extend | present | present, 30 days at once | No: set when it is created, 4 hours without use at most | No: set when it is created, 6 hours at most | – | present: for how long agents keep it awake | No: there is no time limit |
-| Stop and start | present | present | added, and GitHub stops it when it is not used | No: a runner keeps nothing | No: it is yours | stops when asked, starts by itself | present |
-| Asleep, apart from off: `list`, `status` | – | No: a machine is on or off | No: a machine is on or off | No | No | added | No: a machine is on or off |
-| Bring back: `recover` | – | added | No: stop it and start it | No: create another | No: it is yours | No: nothing to bring back | added |
-| How long a disk is kept: `list`, `status` | – | added, 14 days at least | added, 7 days unless `keep_days` says otherwise | No: a runner keeps nothing | for ever | for ever | until you delete it, unless Oracle takes it back |
-| Keep it longer | – | `start` it, or `snapshot save` | `start` it | `continue` its work | – | – | – |
-| Copy a machine: `create --copy-of` | present | present | No | No | No | added, in the size of its source | No: a copy needs more disk than is free |
-| Snapshots: `snapshot`, `create --snapshot` | – | added | No | No | No | No: a copy does it | No: few are free |
-| Commands, a shell: `run`, `shell`, `open` | present | present | added | present | present | present | present |
-| Copy files: `copy` | – | added | added | added | added | added | added |
-| Logs: `logs` | – | added, commands of 24 hours | added, how it was made | added, the run's steps and log | No: `run` shows its own | No: `run` shows its own | No: Oracle keeps none |
-| Delete | present | present | added | present | takes it off the list | present | present |
+| What a user needs | Before | boat | codespaces | github | ssh | sprites | oracle | minitap, e2b |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Sign in: `login` | with the service's tool | added | added | added | No: `ssh` uses your keys | added, with a token that makes a narrower one | added, in the browser, or by allowing the sign-in that `oci` has | added, with a key |
+| Sign out: `logout` | with the service's tool | added | No: other work uses the sign-in of `gh` too | No: other work uses the sign-in of `gh` too | No: there is none | added | No: it is the sign-in of `oci` | added |
+| Whether it works: `providers --check` | – | added | added | added, with each repository's workflow | added, asks every computer | added | added, with whether it is known what is free | added |
+| Create, with a size | present | present, sizes now listed | added, with what GitHub offers for the repository | present, sizes now listed | `add` instead | present, sizes listed | added, sizes listed | present, a size is a template |
+| Create in a place: `--place` | as `--project` | No: the service has one | as `--project`, else the repository of the checkout, else GitHub's blank template | present, repositories now listed | – | No: the service has one | No: the home region, where it is free | No: the service has one |
+| State, and why it stopped | the state | the reason added | added | present | present | present, with lost memory | present | present, the reason at minitap |
+| Name: `rename` | – | added | added | No: set when it is created | added | No: the service takes a name once | added | added; e2b: No, only when it is created |
+| Time left: `list`, `status` | present | present | No: it is counted from the last use. The state says how. | present | no limit | No: looking would wake it | no limit | present |
+| Hours or money left, and the rate: `status` | present | present | added, as core-hours | No: GitHub does not tell | no limit | No: Fly.io does not tell | No: `providers` tells what is free | the credits of minitap; e2b does not tell |
+| Used by one machine: `usage` | – | added | No: counted for the account | No: counted for the account | No: nobody counts | added, with an estimate of the money | No: Oracle tells it late | added; e2b: No, it does not tell |
+| A limit at the service: `limit`, `login`, `create`, `providers --check` | – | No | added, as a question and an action. What only you can see is told as what you said | No | No | No | No: a budget there only sends mails. Oracle charges no account that was never upgraded to a paid one, and Bcode does not look at that | No: you set it at the service. Minitap is prepaid and has a monthly maximum for buying credits, 50 EUR at first; E2B can have a monthly limit for each project |
+| Extend | present | present, 30 days at once | No: set when it is created, 4 hours without use at most | No: set when it is created, 6 hours at most | – | present: for how long agents keep it awake | No: there is no time limit | present, and by itself while an agent works when `renew_hours` is set; e2b: 1 hour at once without its Pro plan |
+| Stop and start | present | present | added, and GitHub stops it when it is not used | No: a runner keeps nothing | No: it is yours | stops when asked, starts by itself | present | present, pauses with the memory |
+| Asleep, apart from off: `list`, `status` | – | No: a machine is on or off | No: a machine is on or off | No | No | added | No: a machine is on or off | No: a machine is on or paused |
+| Bring back: `recover` | – | added | No: stop it and start it | No: create another | No: it is yours | No: nothing to bring back | added | e2b: added, from the disk alone; minitap: No, create another |
+| How long a disk is kept: `list`, `status` | – | added, 14 days at least | added, 7 days unless `keep_days` says otherwise | No: a runner keeps nothing | for ever | for ever | until you delete it, unless Oracle takes it back | minitap: added, 30 days; e2b: for ever |
+| Keep it longer | – | `start` it, or `snapshot save` | `start` it | `continue` its work | – | – | – | `start` it |
+| Copy a machine: `create --copy-of` | present | present | No | No | No | added, in the size of its source | No: a copy needs more disk than is free | No: make a template |
+| Snapshots: `snapshot`, `create --snapshot` | – | added | No | No | No | No: a copy does it | No: few are free | No: make a template |
+| Commands, a shell: `run`, `shell`, `open` | present | present | added | present | present | present | present | present, through the service |
+| Copy files: `copy` | – | added | added | added | added | added | added | added |
+| Logs: `logs` | – | added, commands of 24 hours | added, how it was made | added, the run's steps and log | No: `run` shows its own | No: `run` shows its own | No: Oracle keeps none | No: the service keeps none |
+| Delete | present | present | added | present | takes it off the list | present | present | present |
 
 For the choice of a place:
 
-| Interface | boat | codespaces | github | ssh | sprites | oracle |
-| --- | --- | --- | --- | --- | --- | --- |
-| `machine-sizes/v1` | Processors, memory, disk and price of the sizes that the plan has. The price is boat's own answer. A machine stops at its end. | Processors, memory and disk as GitHub tells them for the repository, and its list prices of December 2026. Nothing about its end, as GitHub ends none at a time. Only for that repository, as GitHub's terms say. | The usual runners, which are larger in a public repository, and free there. Elsewhere the price is not known. A machine stops at its end. | No | Processors, memory, disk, and the list prices of processors, memory and disk. The most for an hour has a guess for writing to the disk. A machine sleeps at its end. | Processors, memory and disk, on ARM. Free, or with `paid` the list price where nothing free is left. Nothing happens at its end. |
-| `machine-room/v1` | Running machines of the account and the most there can be, complete | Running codespaces of the account, complete, without the most there can be, as GitHub tells none. The free core-hours of the month, unless `allow_paid` is set: each machine takes what it can use until GitHub stops it after 12 hours. | Jobs of the owner in the repositories in use, and those on macOS apart. GitHub tells no limit and no jobs of other repositories. | No | No: Fly.io does not tell | What is always free: processors, memory, disk, and the hours of this month, with everything the account uses. The hours are not complete, as the bill comes up to two days late. Where a pool cannot be read, nothing is made. |
-| `machine-attempts/v1` | By a label. A copy that boat does not rename keeps its first name | By a mark in the name. Bcode shortens a name that is too long | By the name of the run, with a workflow that has the input `attempt` | No | No: the limited token may put no mark on a sprite | By a tag, and a retry token for each part of the region |
+| Interface | boat | codespaces | github | ssh | sprites | oracle | minitap, e2b |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `machine-sizes/v1` | Processors, memory, disk and price of the sizes that the plan has. The price is boat's own answer. A machine stops at its end. | Processors, memory and disk as GitHub tells them for the repository, and its list prices of December 2026. Nothing about its end, as GitHub ends none at a time. Only for that repository, as GitHub's terms say. | The usual runners, which are larger in a public repository, and free there. Elsewhere the price is not known. A machine stops at its end. | No | Processors, memory, disk, and the list prices of processors, memory and disk. The most for an hour has a guess for writing to the disk. A machine sleeps at its end. | Processors, memory and disk, on ARM. Free, or with `paid` the list price where nothing free is left. Nothing happens at its end. | Processors, memory and disk of the templates that the settings know. Prices from the list of minitap; those of e2b are in the plugin. A machine stops at its end; with `renew_hours`, where it may go on, no end is promised. |
+| `machine-room/v1` | Running machines of the account and the most there can be, complete | Running codespaces of the account, complete, without the most there can be, as GitHub tells none. The free core-hours of the month, unless `allow_paid` is set: each machine takes what it can use until GitHub stops it after 12 hours. | Jobs of the owner in the repositories in use, and those on macOS apart. GitHub tells no limit and no jobs of other repositories. | No | No: Fly.io does not tell | What is always free: processors, memory, disk, and the hours of this month, with everything the account uses. The hours are not complete, as the bill comes up to two days late. Where a pool cannot be read, nothing is made. | Running machines of the account; at minitap not complete, as a key may see only its own. The most depends on the plan, which neither tells; `most_running` sets it. |
+| `machine-attempts/v1` | By a label. A copy that boat does not rename keeps its first name | By a mark in the name. Bcode shortens a name that is too long | By the name of the run, with a workflow that has the input `attempt` | No | No: the limited token may put no mark on a sprite | By a tag, and a retry token for each part of the region | By a label, and with an `Idempotency-Key` |
 
 **Why `ssh` has none of them.** They are about a machine that is made: which size to take, whether there is a
 place, what it costs, and whether it was made. Here `create` only adds a computer that exists. It has no sizes,
@@ -322,3 +335,17 @@ no sprite. So Bcode stops there, and tries no other place.
 | Restore a checkpoint | Left out: it replaces the disk of a machine in use. Copy the machine first instead. |
 | Services, keeping awake | Left out: the provider keeps a sprite awake while an agent works, until its time limit |
 | URLs, network policy, spend limits, billing | Left out: set them up at Fly.io. A reached limit is shown. |
+
+### Services with E2B's API
+
+| What the service offers | Here |
+| --- | --- |
+| Create, list, look at, pause, connect, delete a sandbox; its timeout | `create`, `list`, `status`, `stop`, `start`, `delete`, `extend` |
+| Metadata, `Idempotency-Key` | The marks of Bcode's machines, and attempts |
+| Processes: start, input, signals, terminals | `run`, `shell`, `open`, `copy`, by [`bcode e2b reach`](../plugins/e2b-plugin/README.md) |
+| Files over HTTP | Left out: `copy` goes through a process, as at every other provider |
+| Network rules | `network` and `allow` in the settings, for new machines |
+| Limits for money | Left out: set them on [Minitap's](https://www.minitap.ai/docs/machines/account/billing) or [E2B's](https://e2b.dev/docs/billing) page. A reached one is shown |
+| Templates | `create --size`. Left out: building them, which the service's own tools do |
+| Snapshots and forks | Left out: a template does it, and E2B's snapshots are not in all services |
+| Addresses of ports, volumes, webhooks, metrics | Left out: nothing here needs them |

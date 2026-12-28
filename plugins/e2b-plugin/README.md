@@ -23,8 +23,9 @@ bcode machine create work --provider minitap
   `bcode machine status` says so, and so does a command that you ran in a terminal, once it ends. After the pause, `start`
   lets the agent go on where it was. To have machines go on by themselves, set `renew_hours`, such as to 12: a machine
   where an agent works then gets another hour at a time, for at most so many hours after its end. The connection that
-  Bcode has to the machine does this, so it ends when your computer is off. On E2B's free plan a machine runs for one hour
-  at once whatever is set. With renewal, a [money limit](../../docs/machine-placement.md) counts these machines as estimated.
+  Bcode has to the machine does this, so it ends when your computer is off. When the service does not answer, it is asked
+  again a minute later. On E2B's free plan a machine runs for one hour at once whatever is set. With renewal, a
+  [money limit](../../docs/machine-placement.md) counts these machines as estimated.
 * **Paused machines:** Minitap deletes them after 30 days. `bcode machine list` and `status` show how long is left,
   at least: Minitap does not tell when a machine was paused, so Bcode counts from its start and the time that it ran.
   E2B keeps them until you delete them.
@@ -64,6 +65,10 @@ How many machines may run at once depends on the account, which neither service 
 500 at the next level; at [E2B](https://e2b.dev/docs/billing) 10, or 100 and more with the Pro plan. Set `most_running` to
 yours, and Bcode takes no place that is full.
 
+Both can stop at an amount of money, which you set on their pages. Minitap is prepaid: at 0 credits its machines are paused,
+and a [monthly maximum](https://www.minitap.ai/docs/machines/account/billing) of 50 EUR at first limits what can be
+bought. E2B has a [monthly limit](https://e2b.dev/docs/billing) for each project, once you set one.
+
 ## What a machine may reach
 
 Minitap closes the network to the outside, except for what the template allows. Bcode opens what an agent needs, with
@@ -94,15 +99,23 @@ Read them yourself; this is no legal advice.
   applications that interact with the Website or Services without our prior written consent." and to "Distribute, sell,
   resell, license, rent, lease or other provide access to the Services". Ask E2B whether your use needs its consent.
 
-A machine there gets the sign-ins that your settings for machines name, as everywhere. To send none:
+**Your credentials do not go to Minitap by default**, because of the sentence above: neither Claude Code's token, nor the
+GitHub sign-in, nor other [credentials](../machines-plugin/README.md#where-credentials-stay-here). `login` says so, and
+`create` names what stayed here. If you may send one, such as after an agreement with Minitap, name it for this place:
 
 ```toml
 [plugins.config."bcode.machines".providers.minitap]
-github = "none"
-claude = "none"
+claude = "subscription"
+github = "machine"
 ```
 
-Files that you name yourself in `config` and `instructions` go there as to every other machine. Keep secrets out of them.
+The terms of E2B forbid no credentials, and its machines are private: only your account reaches them. So they get what your
+settings for machines name. To send none, set `claude` and `github` to `"none"` in `providers.e2b`.
+
+Another service that you add counts as private only when you set `private = true` for it. When its terms speak against
+credentials, set `against_credentials`.
+
+Files that you name yourself in `config` and `instructions` go to every machine, also at Minitap. Keep secrets out of them.
 
 ## Settings
 
@@ -138,8 +151,11 @@ at_once_hours = 24
 | `network`, `allow`, `network_lists`, `open_needs` | What it may reach, whether the service has names for lists of addresses, and what `open` needs |
 | `keys_apart` | Whether a key may see only the machines that were made with it |
 | `kept_days` | When a paused machine is deleted |
+| `private` | Whether nobody but you can get at what is on its machines, apart from the service. Not without this, also when you change `api` of a known service |
+| `against_credentials` | `{ why = "...", link = "https://..." }`: why your credentials stay here |
 | `price`, `price_list`, `note` | What it costs, and what else to know |
 | `most_running` | How many machines the plan lets run at once |
+| `wakes` | Whether a paused machine starts again when anything asks for it, as at Minitap. In the last 90 seconds before a pause, Bcode then does not look at it by itself |
 | `renames`, `idle_pause`, `reboots`, `tells_usage`, `tells_balance` | What the service can do beside E2B's API |
 
 When you change `api` of a known service, its `key_env` no longer counts, so that a key does not go to a stranger.

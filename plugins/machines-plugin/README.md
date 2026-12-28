@@ -4,7 +4,8 @@
 serves `machine-provider/v1` adds its machines here. Bundled are
 [boat.dev](../boat-plugin/README.md), [GitHub Actions](../github-machines-plugin/README.md),
 [GitHub Codespaces](../codespaces-plugin/README.md), [Fly.io Sprites](../sprites-plugin/README.md),
-[Oracle Cloud](../oracle-plugin/README.md) and
+[Oracle Cloud](../oracle-plugin/README.md),
+[Minitap, E2B and services like them](../e2b-plugin/README.md), and
 [computers you reach over SSH](../ssh-plugin/README.md). Each plugin can be disabled, and nothing
 else depends on them.
 
