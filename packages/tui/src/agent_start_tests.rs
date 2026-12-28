@@ -190,8 +190,12 @@ async fn writing_goes_on_while_a_slow_agent_starts_and_goes_along_when_it_is_rea
         keys.send_terminal(enter()).await.unwrap();
         std::future::pending::<()>().await;
     };
-    // The last key is read at the very moment at which reading stops.
-    let reader = Keyboard::new(&handle, vec![Event::Paste("notyetsent".into())]);
+    // The last keys are read at the very moment at which reading stops.
+    let last = "notyetsent".repeat(5);
+    let typed = last
+        .chars()
+        .map(|key| Event::Key(KeyStroke::simple(KeyCode::Char(key))));
+    let reader = Keyboard::new(&handle, typed.collect());
     let read = || reader.clone();
     let run = super::run_with_input(Box::pin(runtime.run()), &handle, &gate, read);
     let output = tokio::select! {
@@ -202,7 +206,7 @@ async fn writing_goes_on_while_a_slow_agent_starts_and_goes_along_when_it_is_rea
     let mut model = output.unwrap_or_else(|_| panic!("the root ends")).program;
     assert_eq!(model.loop_state.handed_over, Some(started));
     assert_eq!(waiting(&model), ["firstmessage", "secondmessage"]);
-    assert_eq!(model.chat.app.composer().text(), "notyetsent");
+    assert_eq!(model.chat.app.composer().text(), last);
     assert_eq!(submissions(&mut model.chat), [] as [&str; 0]);
     drop(model);
 }

@@ -5440,6 +5440,10 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                 ),
                 None,
             ),
+            bmux_tui_runtime::RuntimeEvent::Terminal(Event::User(tag)) if tag == INPUT_STOPPED => (
+                bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::InputStopped),
+                None,
+            ),
             event => (event, None),
         };
         self.chat
@@ -6465,6 +6469,9 @@ impl InputGate {
     }
 }
 
+/// What follows the last key once the reading has stopped.
+const INPUT_STOPPED: &str = "bcode.input_stopped";
+
 /// Something that reads the terminal for a root until it is stopped.
 trait TerminalReader {
     /// Stop, after everything that was read is with the root.
@@ -6493,8 +6500,9 @@ async fn run_with_input<T, I: TerminalReader>(
             () = async {
                 gate.stop.notified().await;
                 input.stop().await;
-                // Admission is in order: this comes after every key that was read.
-                let _ = handle.send(BcodeRuntimeMessage::InputStopped).await;
+                // In the queue of the keys it comes after every one that was read.
+                let stopped = Event::User(INPUT_STOPPED.to_owned());
+                let _ = handle.send_terminal(stopped).await;
                 gate.resume.notified().await;
             } => None,
         };
