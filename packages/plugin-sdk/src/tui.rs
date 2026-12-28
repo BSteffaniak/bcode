@@ -5,6 +5,7 @@ pub mod focused_input;
 pub mod host;
 pub mod keymap;
 pub mod portable;
+pub mod transcript;
 
 pub use focused_input::{
     FocusedTextFieldAdapter, FocusedTextFieldEdit, FocusedTextFieldEditResult,

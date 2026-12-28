@@ -515,6 +515,7 @@ fn initialize_cli_plugin_registry(
 ) -> Result<(), CliError> {
     let ids = bcode_plugin::static_bundled_plugin_ids(&static_plugins)?;
     let defaults = bcode_plugin::static_bundled_default_plugin_ids(&static_plugins)?;
+    bcode_tui::embedded_transcript::install(static_plugins.clone());
     let _ = STATIC_BUNDLED_PLUGINS.set(static_plugins);
     let _ = STATIC_BUNDLED_PLUGIN_IDS.set(ids);
     let _ = STATIC_BUNDLED_DEFAULT_PLUGIN_IDS.set(defaults);

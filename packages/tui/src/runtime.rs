@@ -436,6 +436,24 @@ fn initialize_tui(
     )
 }
 
+/// A chat without a session, as the chat screen begins: what a transcript outside of it
+/// ([`crate::embedded_transcript`]) is presented with. Loads plugins, so it belongs on a blocking
+/// thread. Nothing that a chat screen starts at its beginning is started.
+pub fn sessionless_chat(
+    static_plugins: &[bcode_plugin::StaticBundledPlugin],
+) -> crate::embedded_transcript::Presentation {
+    let InitializedTui { settings, chat, .. } = initialize_tui(
+        Rect::default(),
+        None,
+        static_plugins,
+        super::TuiLaunchOptions::default(),
+    );
+    crate::embedded_transcript::Presentation {
+        app: chat.app,
+        settings,
+    }
+}
+
 fn initialize_tui_with_presentation(
     terminal_area: Rect,
     session_id: Option<SessionId>,

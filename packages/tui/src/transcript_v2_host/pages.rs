@@ -333,6 +333,10 @@ impl TranscriptV2Host {
         else {
             return false;
         };
+        if self.is_foreign() {
+            self.page_notice(super::markdown::ELSEWHERE);
+            return true;
+        }
         self.pages
             .resource_requests
             .push((page_id.to_owned(), digest.to_owned()));
@@ -386,7 +390,7 @@ impl TranscriptV2Host {
         std::mem::take(&mut self.pages.open_requests)
     }
 
-    fn page_notice(&mut self, notice: impl Into<String>) {
+    pub(super) fn page_notice(&mut self, notice: impl Into<String>) {
         self.pages.notice = Some(notice.into());
         self.full_damage = true;
     }
@@ -993,7 +997,17 @@ impl TranscriptV2Host {
 
     fn follow_link(&mut self, href: &str) {
         use bcode_markdown_render::{MarkdownDestination, resolve_markdown_destination};
-        let destination = match page_link_target(href) {
+        let target = page_link_target(href);
+        if self.is_foreign()
+            && matches!(
+                target,
+                PageLinkTarget::File(_) | PageLinkTarget::Cite { .. }
+            )
+        {
+            self.page_notice(super::markdown::ELSEWHERE);
+            return;
+        }
+        let destination = match target {
             PageLinkTarget::Web(url) => resolve_markdown_destination(&url, None),
             PageLinkTarget::Cite { file: None, id } => {
                 // A citation id resolves only against its review guide, which the
@@ -1065,6 +1079,10 @@ impl TranscriptV2Host {
     }
 
     fn request_open(&mut self, unit: &UnitKey, contribution_id: &str) {
+        if self.is_foreign() {
+            self.page_notice(super::markdown::ELSEWHERE);
+            return;
+        }
         if let Some((page, _)) = self.page_parts(unit, contribution_id) {
             self.pages.open_requests.push(PageOpenRequest { page });
             self.page_notice("Opening the page in a browser…");

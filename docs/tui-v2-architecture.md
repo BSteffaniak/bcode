@@ -133,6 +133,7 @@ in phase 7; the table is kept as the rationale for the rules. Rule identifiers r
 | V2 scenario support | `bcode_tui_transcript` feature `testing` (module `scenario`): deterministic engine fixtures (fixture producers, `LayoutWorkCounters` counted by the item layout cache and read with `TranscriptEngine::take_layout_work`; a scripted history source and BMUX `ProgramHarness` glue are added, together with the `bmux_tui_runtime/testing` dependency, only when a phase needs them). The V2 driver itself is `bcode_tui::transcript_scenarios::v2` (`cfg(test)`); it drives the engine façade directly in phases 2–3 and through `transcript_v2_host` from phase 4. | Keeps one scenario definition set for the host and headless drivers; the engine crate never depends on `bcode_tui`. |
 | Incremental window operations | `bcode_session_view` module `window_ops`; change types in `bcode_session_view_models` (`TranscriptChanges`, `TranscriptChange`) | Semantic, renderer-neutral (A1, A4). No terminal data. |
 | Host wiring | `bcode_tui` module `transcript_v2_host` | Host owns I/O (client calls for pages), effects and startup. |
+| Lent transcript | Contract in `bcode_plugin_sdk::tui::transcript`; implemented by `bcode_tui` module `embedded_transcript`, installed once per process by the CLI | The frontend contains the plugins, so a plugin that shows a session of another computer cannot depend on the host. It asks for a transcript and supplies recorded pages and live events; the same `transcript_v2_host` draws them. |
 | Transcript scenario suite | `bcode_tui` `cfg(test)` module `transcript_scenarios` (definitions, runner, the host driver `v2` and the headless driver `v2_headless`). Status manifest: [`tui-v2-scenarios.md`](tui-v2-scenarios.md). | Host-owned scenarios (composer typing, clipboard, configuration reload) need the host. |
 | Browser host | `bcode_tui_web` (`transcript`, `history`, `visuals`, `image`, `feed`, `surface`, `wasm`), feed routes in `bcode_hyperchad::browser_api` (`history_page`, `live`) | The browser embeds the engine like the native host and owns its I/O (section 3.7). The wire types are transport only; the payloads are the engine's canonical inputs, so no `_models` crate is involved. |
 | Plugin visual contract | `bcode_tui_components` feature `plugin-visual`, module `plugin_visual` (`canonical` adapter input, `output` rows/images/actions, `action` intents, `portable` static adapter registry) | One BMUX-boundary contract shared by the native and browser hosts and by statically linked producer adapters, independent of the transcript engine. It carries BMUX types, so it is not the `tui-visual-adapter/v1` ABI (E2) and never reaches portable model contracts. |
@@ -657,6 +658,12 @@ engine as follows:
   unit and contribution id (a revision of that unit only, L3), and Mermaid diagrams toggle a
   source view over the viewport that occludes the transcript beneath it and closes when the
   diagram leaves the view. Status messages and copy reporting are the host shell's.
+* Sessions of another computer (`TranscriptV2Host::foreign`): the lent transcript drives this
+  host without the chat screen, over a sessionless shell model that holds only configuration.
+  The content is not trusted. The host asks for no artifacts or images, reads no local path, resolves
+  no session link and gives page scripts no message, navigation or storage. Web links reach the
+  same safe activation boundary as in a session, only when the reader activates them. Everything
+  else about layout, navigation, disclosure and selection is the one implementation.
 * Frames (phase 6, F1–F7): the host shell derives only its chrome layout (header, status,
   composer, dock). The V2 frame is
   prepared once per presentation, before drawing, at the presentation clock; painting reads the

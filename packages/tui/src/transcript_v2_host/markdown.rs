@@ -63,6 +63,9 @@ pub fn resolve_markdown_key(keymap: &BmuxKeyMap, stroke: KeyStroke) -> Option<Ma
     }
 }
 
+/// What a link of another computer's session tells that leads to something there.
+pub(super) const ELSEWHERE: &str = "This is on the other computer; open the session there";
+
 /// Status message of one Markdown action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkdownNotice {
@@ -90,6 +93,8 @@ pub enum MarkdownNotice {
     },
     /// A destination was handed to the platform opener.
     Opened,
+    /// The destination is on the computer of the session, which is another one.
+    Elsewhere,
     /// The platform opener rejected a destination.
     OpenFailed(String),
     /// A `#fragment` link navigated to its section, or its target is not resident.
@@ -129,6 +134,7 @@ impl MarkdownNotice {
                 "Footnote reference is not available".to_owned()
             }
             Self::Opened => "Opened Markdown destination".to_owned(),
+            Self::Elsewhere => ELSEWHERE.to_owned(),
             Self::OpenFailed(error) => format!("Could not open Markdown destination: {error}"),
             Self::Fragment { found: true } => "Navigated to Markdown section".to_owned(),
             Self::Fragment { found: false } => "Markdown fragment target was not found".to_owned(),
@@ -250,6 +256,16 @@ impl TranscriptV2Host {
         destination: MarkdownDestination,
         at: Instant,
     ) -> bool {
+        let session_link = matches!(
+            &destination,
+            MarkdownDestination::Fragment(fragment) if fragment.starts_with("bcode-session-")
+        );
+        if self.is_foreign()
+            && (session_link || matches!(destination, MarkdownDestination::LocalPath(_)))
+        {
+            self.markdown_notify(MarkdownNotice::Elsewhere);
+            return true;
+        }
         if let MarkdownDestination::Fragment(fragment) = &destination
             && let Some(child) = fragment.strip_prefix("bcode-session-")
             && let Ok(session) = child.parse()

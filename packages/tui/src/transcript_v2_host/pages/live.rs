@@ -233,7 +233,10 @@ impl super::super::TranscriptV2Host {
     /// Reconcile live pages with the last prepared frame: pages that became visible get a
     /// tick, and nothing ticks while no scripted page is visible.
     pub(in crate::transcript_v2_host) fn reconcile_live_pages(&mut self) {
-        if let Some(worker) = self.page_worker() {
+        // Without a session a page's storage ends with its document.
+        if let Some(worker) = self.page_worker()
+            && !self.is_foreign()
+        {
             worker.set_session(self.session);
         }
         let visible = self.visible_scripted_pages();
@@ -331,7 +334,16 @@ impl super::super::TranscriptV2Host {
             }
             let mut proposed = 0;
             for activation in &activations {
-                match activation_effect(&target.page, activation) {
+                let effect = activation_effect(&target.page, activation);
+                // Scripts of another computer's page follow no links in the reader's name.
+                let link = matches!(activation, bmux_html::models::Activation::Link { .. });
+                if self.is_foreign() && !link {
+                    if effect != ActivationEffect::None {
+                        self.page_notice("Pages of another computer cannot send or navigate here");
+                    }
+                    continue;
+                }
+                match effect {
                     ActivationEffect::Follow(href) => self.follow_link(&href),
                     ActivationEffect::Propose(message) if proposed < MAX_MESSAGES_PER_JOB => {
                         proposed += 1;

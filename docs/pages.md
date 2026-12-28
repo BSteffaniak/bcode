@@ -530,6 +530,10 @@ Inline `page` fences are Markdown content and keep rendering unless `[page] inli
   behind the `client` feature); its `live` module holds the engine hooks (bridge, console, storage), live jobs and the
   `LiveScheduler` that runs one bounded job at a time for a host, keyed by the host's own names
   for its pages.
+* Pages in a session of another computer, which the machines panel shows, have stricter limits:
+  what a script proposes, submits or navigates to is refused with a notice, `localStorage` ends with the
+  document, stored libraries are not read, and nothing opens in the browser or is approved from
+  there. A link that the reader activates is followed when it leads to the web.
 * The TUI page block lives in `bcode_tui_transcript::layout::producers::page`; focus and the
   panel live in `bcode_tui::transcript_v2_host::pages`, its live state in the `live` module, and
   page surfaces in `bcode_tui::plugin_page_surface`. Guide sections run in

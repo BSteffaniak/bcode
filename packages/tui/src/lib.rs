@@ -31,6 +31,7 @@ pub(crate) mod composer_submit;
 pub(crate) mod cursor_blink;
 pub(crate) mod daemon_issue;
 pub(crate) mod effects;
+pub mod embedded_transcript;
 pub(crate) mod ephemeral_notices;
 pub mod eval_launcher;
 mod execution_flow;

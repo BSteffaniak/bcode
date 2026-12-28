@@ -303,6 +303,12 @@ impl TranscriptV2Host {
             .map(InspectorPlacement::area)
     }
 
+    /// Whether the open inspector lies over this cell.
+    pub fn inspector_covers(&self, point: bmux_tui::geometry::Point) -> bool {
+        self.inspector_area()
+            .is_some_and(|area| area.contains(point))
+    }
+
     /// Paint the open inspector over the transcript viewport of the last painted frame, after
     /// the transcript (FO6). The panel occludes what it covers and registers its hit region
     /// above transcript regions; the body geometry is recorded for scrollbar input. The
@@ -335,6 +341,10 @@ impl TranscriptV2Host {
     /// rule is queued for the host shell, which persists it to user state; refusals become
     /// notices. Returns whether the UI changed.
     pub(super) fn make_focused_default(&mut self) -> bool {
+        if self.is_foreign() {
+            self.page_notice("Defaults are chosen in a session of this computer");
+            return true;
+        }
         match self.engine.focused_default_rule() {
             Ok(rule) => {
                 self.tools

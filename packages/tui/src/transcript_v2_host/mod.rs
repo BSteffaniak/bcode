@@ -78,6 +78,15 @@ use bcode_tui_transcript::latest_bar::LatestBarState;
 use bcode_tui_transcript::navigation::MotionConfig;
 use bcode_tui_transcript::viewport::ViewportGeometry;
 
+/// Whose session a transcript shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// This computer's.
+    Here,
+    /// Another computer's, whose content is not trusted ([`TranscriptV2Host::foreign`]).
+    Elsewhere,
+}
+
 /// Host side of the V2 transcript engine: the engine façade plus the host state that the
 /// engine deliberately does not own (I/O, session attachment, effect bookkeeping, frames).
 #[derive(Debug)]
@@ -94,6 +103,8 @@ pub struct TranscriptV2Host {
     last_frame: Option<FrameSnapshot>,
     /// Data-side bookkeeping: live input held during window replacements ([`data`]).
     data: data::HostData,
+    /// Whose session it is.
+    origin: Origin,
     /// Render and structure inputs last applied to the engine ([`render_config`]).
     render: render_config::RenderInputs,
     /// Markdown images and Mermaid diagrams: worker lanes and accepted visuals ([`visuals`]).
@@ -174,6 +185,7 @@ impl TranscriptV2Host {
             invalidated: true,
             last_frame: None,
             data: data::HostData::default(),
+            origin: Origin::Here,
             render: render_config::RenderInputs::default(),
             visuals: visuals::MarkdownVisuals::default(),
             regions: paint::Regions::default(),
@@ -196,6 +208,32 @@ impl TranscriptV2Host {
             #[cfg(test)]
             scripted_now: None,
         }
+    }
+
+    /// A host for a session of another computer, whose content is not trusted
+    /// ([`crate::embedded_transcript`]).
+    ///
+    /// It draws the same, and lets content do less: only a web link that the reader activates is
+    /// opened. Nothing opens files of this computer, switches the session, opens a page in the
+    /// browser, approves a page's resources, proposes messages, keeps page storage or changes the
+    /// reader's defaults.
+    #[must_use]
+    pub fn foreign() -> Self {
+        Self {
+            origin: Origin::Elsewhere,
+            ..Self::new()
+        }
+    }
+
+    /// Whether the session is another computer's ([`Self::foreign`]).
+    const fn is_foreign(&self) -> bool {
+        matches!(self.origin, Origin::Elsewhere)
+    }
+
+    /// What the reader opened outside of Bcode, which tests only record.
+    #[cfg(test)]
+    pub fn opened_for_test(&self) -> Vec<String> {
+        [&*self.markdown.opened, &*self.pages.opened].concat()
     }
 
     /// The host clock: the time every transcript input, timer and frame is reduced at. This is
