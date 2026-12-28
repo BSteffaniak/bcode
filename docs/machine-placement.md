@@ -105,6 +105,9 @@ start. This keeps sprites, which never end, from piling up. Machines that are of
 It is claimed under the lock, so that two tasks do not take the same one. The checkout then goes to the same commit as
 on a new machine. Builds and other files that Git ignores stay, which is what makes this fast.
 
+One that grew for an earlier task (see [the size](#the-size)) gets the size that the target would take now, before the
+new task begins, when that costs no more and nothing is lost by a stop.
+
 When one is left out because of unpushed work, the line names it, so that `open NAME` goes there. `--new` skips all of
 this once, and `reuse = false` in the settings or a profile always.
 
@@ -314,6 +317,8 @@ decides:
   is when at least three of the project's last tasks with this profile are known, and none used more than half of the
   processors, memory or disk that the smaller size has. It must fit the firm need, and be cheaper.
 * When one of those tasks used over nine tenths of its memory, twice that memory is wished for.
+* **A machine that got a larger size** because it ran out of memory did well with that, so just that much is wished for,
+  until more than three later tasks there used no more than half of it.
 
 A limit never leads to a smaller size by itself. The target is removed, with that reason, as the work might not fit.
 
@@ -616,6 +621,16 @@ and the line says "at least 15 of 20". A wrong guess there costs waiting and no 
 
 A provider with only `machine-provider/v1` can be a target too. Give it a `price`, and `need` nothing firm that
 it cannot tell. Its limits are estimates, as nobody tells how its machines end.
+
+#### When a machine gets another size
+
+A machine that is short of memory or disk stops and starts with a larger size (see the README of the machines plugin).
+**What that costs is reserved first**, before its agents are told: the limits of its target judge the new size like a
+start, and in the background nobody passes them. One amount per hour holds for all hours of a machine, so that of the
+dearer size counts for those before too. When the machine keeps its size after all, the reservation is as before.
+
+Where its provider cannot do that, its work moves on as above, with the size named, long before the old machine ends.
+Nothing is taken from the old one until the new one is ready. When it cannot be made, the work stays and says why.
 
 ## What is stored
 

@@ -29,6 +29,7 @@ bcode machine list
 bcode machine extend work --hours 4
 bcode machine stop work              # keeps the disk
 bcode machine start work
+bcode machine size work large        # another size, its agents go on; see below
 bcode machine stop 'bm*'             # several at once, by a pattern; see below
 bcode machine delete work            # says what is lost and asks
 bcode machine continue work          # go on with the work of one that ended
@@ -301,6 +302,7 @@ bcode machine send web --now "Stop, use the other API."
 bcode machine answer                  # list what agents ask
 bcode machine answer web ID           # all of one request
 bcode machine answer web ID --approve # or --deny, or --payload answer.json for a question
+bcode machine answer web size-up --approve # a larger size, for which Bcode itself asks; see below
 ```
 
 `wait` returns when an agent finishes, fails, ends at a usage limit, is interrupted or asks something, and
@@ -750,6 +752,9 @@ as no:
 Of several, one that is awake comes first. One that sleeps is woken when no other of that place will do, three at most
 for a task. Machines that are off stay off. Two tasks never take the same one. The checkout goes to where the server
 is; builds and other files that Git ignores stay.
+
+One that got a [larger size](#more-memory-or-disk) for an earlier task gets the smaller one again first, when that is
+what the place would now choose for the project, and costs no more. That takes a stop and a start.
 
 `create` always makes a new machine, and so does `--new`. `reuse = false` in the settings or a profile turns this off.
 `bcode machine place --why` tells why each machine would be taken or not.
@@ -1283,6 +1288,68 @@ off until you `start` it. While it is still stopping, `start`, `run`, `open` and
 then start it again, which can take some minutes. While another command here sets a machine up, `status` says so and
 does not wait for it.
 
+## More memory or disk
+
+Begin with a small machine: a larger one costs more, and makes ordinary builds little faster. When memory or disk is
+really the limit, Bcode notices, says so and offers a larger size:
+
+```text
+web	boat	running, working, seen 1m ago, 3 programs were killed for lack of memory, of which it has 8.2 GB;
+`bcode machine answer boat/web size-up --approve` gives it the size large
+```
+
+`list`, `status` and the control panel tell it, with the memory that the machine really has, which may be more than its
+provider says. It counts as too little when
+
+* a program was killed for lack of memory within the last day
+* over nine tenths of the memory were in use while everything there waited for memory for a tenth of the last five minutes
+* less than 3 GB of the disk are free, and less than a tenth of it.
+
+Files that Linux keeps in memory do not count, nor does memory that is only in use. The looks that are made anyway tell
+this, every five minutes or when you ask for a `status`; nothing else runs on the machine for it.
+
+The size is the cheapest with at least a fifth more than there really is of what is short, and no less of anything
+else. **It costs nothing more without your word:**
+
+| `size_up` | What happens |
+| --- | --- |
+| `"ask"`, without this setting | It gets the size by itself when that is known to cost no more. Otherwise you are asked. |
+| `"automatic"` | Also by itself when it costs more, up to `size_up_memory_gb` and `size_up_hourly`, of which one has to be there. Beyond them you are asked. |
+| `"off"` | Nothing happens and nobody asks. It is still told what is short. |
+
+You are also asked whenever the provider says that stopping or starting may lose something. The limits of the
+[rules](#rules) hold for the new size too. The control panel shows the question with what the agents ask. After a no,
+or when it did not work, nobody asks again for a day.
+
+By hand it is one command for every provider:
+
+```sh
+bcode machine size web               # the size, what it really has, and which others it can have at what cost
+bcode machine size web large         # up or down; `--now` does not wait for its agents
+bcode machine start web --size large # one that is off
+bcode machine task web "Run all tests." --size large   # first the size, then the task; the same with `open`
+```
+
+What an agent on this computer types asks you first when it may cost more, also with `--yes`. It cannot approve that
+either.
+
+This is what happens then:
+
+1. Agents that work are told that the machine stops soon, and to bring what they do to a point from which it can go on.
+   It stops once none works, after 15 minutes at the latest. A machine that somebody has open is left alone unless you
+   agreed.
+2. Work is saved, where that is set up, and what the agents still run is written down.
+3. The machine stops, and starts with the new size and its old disk, for the time that it had left.
+4. The agents go on in the same sessions. One message tells each what changed and which of its commands were cut off.
+
+Each step is written down before it is done, so that another process goes on from there when this computer was off.
+**When a step fails, the machine starts with the size that it had**, and you and its agents are told why. When even
+that fails, it is tried again for a day, and the disk is there.
+
+Where the provider cannot change a machine, as with E2B, the work [moves on](#machines-that-run-out-of-time) to a new,
+larger one, which gets ready meanwhile. That needs a store, and what Git ignores does not move, so you are always asked.
+The old machine is deleted once the new one has everything. The computers you `add` keep their size.
+
 ## Configuration
 
 Everything is optional, and comes from your own configuration only: a repository's `bcode.toml` could
@@ -1314,6 +1381,9 @@ reuse = true          # a task may use an idle machine of its project again; see
 auto_continue = true  # work in progress there moves on to a new machine by itself
 stop_for_limits = true   # off while every agent there waits for a usage limit; see above
 idle_minutes = 30     # without use, then it stops until you use it again; 0 for never; see above
+size_up = "ask"       # or "automatic" or "off": a larger size when memory or disk is short; see above
+size_up_memory_gb = 32   # with "automatic": no more memory than this without a question
+size_up_hourly = 0.5  # the same for what an hour costs, in the unit of the provider
 delete_for_limits = false   # the same for machines that keep nothing: `true` saves and deletes them
 
 [plugins.config."bcode.machines".broker]
