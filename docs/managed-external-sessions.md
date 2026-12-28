@@ -984,6 +984,13 @@ sessions; native model changes on the exact attached instance use native configu
 Crossing backends creates a new conversation in the current workspace without copying
 history or changing the startup default. The previous conversation remains in Sessions.
 Selection is unavailable until the current turn and pending native interactions finish.
+
+A model change is always requested in the open conversation. Leaving a conversation releases its idle
+native process, so a choice made in a picker outside the conversation (after Setup) opens it again,
+which resumes the process, and requests the change there. A native tool may only remember a model that
+it has answered with. The terminal therefore requests an acknowledged change again after a resume if
+no answer came from that model yet. A refusal names the model that stays in use. Claude Code also takes
+full model IDs that it does not list, and checks such an ID itself with a request of one token.
 Cancellation returns to the originating conversation without provider fallback.
 
 The new conversation opens at once and its agent starts behind it, exactly once. What is sent
