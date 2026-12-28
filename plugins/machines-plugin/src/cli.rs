@@ -3882,7 +3882,9 @@ async fn equip(
                  Continue with `{}`.",
             apply_command(name, wanted)
         )
-    })
+    })?;
+    timing::of("programs", again::note_programs(provider, machine)).await;
+    Ok(())
 }
 
 async fn add(providers: &Providers<'_>, settings: &Settings, arguments: Add) -> Result<(), String> {

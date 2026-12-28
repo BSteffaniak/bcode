@@ -737,6 +737,37 @@ mod tests {
     }
 
     #[test]
+    fn worktrees_go_on_elsewhere_from_wherever_they_are() {
+        let directory = tempfile::tempdir().expect("directory");
+        let directory = directory.path().canonicalize().expect("path");
+        let [old, new] = ["old", "new"].map(|name| directory.join(name));
+        std::fs::create_dir(&old).expect("home");
+        std::fs::create_dir(&new).expect("home");
+        let set_up = "git init -q web; cd web; echo one >one; git add .
+            git -c user.name=a -c user.email=a@b commit -qm one
+            for at in .claude/worktrees/x a/b/c/d/deep ../../clean ../../outside; do
+                git worktree add -q -b \"$(basename $at)\" $at 2>/dev/null
+            done
+            for at in .claude/worktrees/x a/b/c/d/deep ../../outside; do echo $at >$at/new; done";
+        sh(&old, set_up, "");
+        let link = format!("file://{}/saved", directory.display());
+        let start = start_script(0).replace("nohup sh", ": ");
+        let links = format!("{link}\nfile://{}/in-use", directory.display());
+        sh(&old, &start, &links);
+        std::fs::write(old.join(".local/state/bcode/work/in_use"), "").expect("written");
+        let told = unsaved(&sh(&old, "sh .local/state/bcode/work/save once", ""));
+        // There may be no such place on another machine, so that this has to be known.
+        let outside = directory.join("outside").display().to_string();
+        assert_eq!(told, [outside]);
+        let restored = restored(&sh(&new, RESTORE, &format!("{link}\n")));
+        assert_eq!(restored.failed, Vec::<String>::new());
+        let there = "cd web; for at in .claude/worktrees/x a/b/c/d/deep; do
+            git -C $at symbolic-ref --short HEAD; cat $at/one $at/new; done";
+        let same = "x\none\n.claude/worktrees/x\ndeep\none\na/b/c/d/deep\n";
+        assert_eq!(sh(&new, there, ""), same);
+    }
+
+    #[test]
     fn sessions_in_use_are_told_by_the_machine() {
         let directory = tempfile::tempdir().expect("directory");
         let home = directory.path();
