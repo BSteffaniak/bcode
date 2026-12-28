@@ -437,7 +437,16 @@ fn configuration_capabilities_and_failures_are_explicit() {
         );
         value.validate().unwrap();
     }
-    // Admission refusal happens before any native write; everything else is uncertain.
+    // Admission refusal happens before any native write, and a native refusal changes nothing;
+    // everything else is uncertain.
+    assert_eq!(
+        configure_failure(&Error::Refused(bcode_claude_code::Refusal::UnknownModel)),
+        HarnessFailure::InvalidRequest
+    );
+    assert_eq!(
+        configure_failure(&Error::Refused(bcode_claude_code::Refusal::Other)),
+        HarnessFailure::Unavailable
+    );
     assert_eq!(
         configure_failure(&Error::InvalidConfiguration("active turn")),
         HarnessFailure::Conflict

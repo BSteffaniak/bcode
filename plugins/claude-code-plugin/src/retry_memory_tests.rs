@@ -140,6 +140,20 @@ impl Session {
             .map(|_| ())
     }
 
+    async fn change_model(&mut self, model_id: &str) -> Result<(), HarnessFailure> {
+        let configure = HarnessConfigureRequest {
+            target: self.target.clone(),
+            mutation_id: format!("model-{model_id}"),
+            setting: HarnessSessionSetting::Model {
+                model_id: model_id.into(),
+            },
+        };
+        self.state
+            .configure(&self.instance, &configure)
+            .await
+            .map(|_| ())
+    }
+
     async fn change_mode(&mut self, number: usize) -> Result<(), HarnessFailure> {
         let configure = HarnessConfigureRequest {
             target: self.target.clone(),
@@ -287,4 +301,20 @@ async fn the_proof_of_a_release_outlives_the_closed_process() {
         assert_eq!(prove(&mut session, close), Ok(()));
     }
     assert!(prove(&mut session, &first).is_err());
+}
+
+/// The picker offers full IDs that Claude Code takes and does not list.
+#[tokio::test]
+async fn a_conversation_changes_to_a_model_that_claude_code_does_not_list() {
+    let mut session = Session::open("configure").await;
+    assert_eq!(session.change_model("sonnet").await, Ok(()));
+    assert_eq!(session.change_model("claude-opus-4-6").await, Ok(()));
+    // Refusals are certain: the model stays.
+    for (model_id, failure) in [
+        ("claude-opus-4-1", HarnessFailure::InvalidRequest),
+        ("opus-of-tomorrow", HarnessFailure::InvalidRequest),
+        ("claude-busy-1", HarnessFailure::Unavailable),
+    ] {
+        assert_eq!(session.change_model(model_id).await, Err(failure));
+    }
 }

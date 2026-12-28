@@ -11,7 +11,7 @@ pub use discovery::{
 };
 mod launch;
 mod models;
-pub use models::{NativeModel, NativeModelSelection, available_models};
+pub use models::{NativeModel, NativeModelSelection, available_models, is_full_model_id};
 mod protocol;
 mod setup_token;
 pub use setup_token::parse_setup_token;
