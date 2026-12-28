@@ -4,6 +4,7 @@
 //! Claude Code execution backend. The host owns admission and canonical persistence.
 mod attribution;
 mod auth;
+mod broker_offers;
 mod candidates;
 mod capabilities;
 mod config;
@@ -541,6 +542,7 @@ impl Plugin for ClaudeCodePlugin {
             .provide::<dyn bcode_harness_models::tool_queue_contract::v1::HarnessToolQueue>()
             .provide::<dyn bcode_harness_models::recovery_contract::v1::HarnessRecovery>()
             .provide::<dyn bcode_machine_models::credential::v1::MachineCredential>()
+            .provide::<dyn bcode_broker_models::offers::v1::BrokerOffers>()
             .extend::<activation::point::Point>();
     }
 
@@ -2457,6 +2459,10 @@ bcode_plugin_sdk::declared_plugin!(
         (
             bcode_machine_models::credential::SERVICE_DESCRIPTOR,
             bcode_machine_models::credential_bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_broker_models::offers::SERVICE_DESCRIPTOR,
+            bcode_broker_models::bpdl::SERVICE_PACKAGES
         ),
     ],
 );

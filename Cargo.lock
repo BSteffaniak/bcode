@@ -2022,6 +2022,7 @@ dependencies = [
 name = "bcode_claude_code_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_broker_models",
  "bcode_claude_code",
  "bcode_harness_models",
  "bcode_machine_models",
@@ -3591,6 +3592,7 @@ name = "bcode_openai_compatible_provider_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
  "base64 0.22.1",
+ "bcode_broker_models",
  "bcode_config",
  "bcode_model",
  "bcode_model_catalog",

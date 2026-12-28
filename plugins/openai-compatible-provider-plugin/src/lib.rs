@@ -12,6 +12,7 @@
 /// Credential documents owned by other coding agents, usable in place after consent.
 pub mod external_auth;
 
+mod broker_offers;
 mod diagnostics;
 mod discovery;
 /// Provider-owned conversion of external conversation history.
@@ -485,6 +486,7 @@ impl Plugin for OpenAiCompatibleProviderPlugin {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn ModelProvider>()
             .provide::<dyn auth_contract::v1::Auth>()
+            .provide::<dyn bcode_broker_models::offers::v1::BrokerOffers>()
             .extend::<activation::point::Point>();
     }
 
@@ -18995,6 +18997,10 @@ bcode_plugin_sdk::declared_plugin!(
         (
             auth_contract::SERVICE_DESCRIPTOR,
             bcode_provider_auth_models::auth_bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_broker_models::offers::SERVICE_DESCRIPTOR,
+            bcode_broker_models::bpdl::SERVICE_PACKAGES
         ),
     ],
 );

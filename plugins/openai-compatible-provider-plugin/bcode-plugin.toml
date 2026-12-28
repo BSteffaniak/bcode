@@ -14,6 +14,12 @@ description  = "Interactive authentication flows and pooling compatibility (`flo
 interface_id = "auth/v1"
 name         = "OpenAI Authentication"
 
+[[services]]
+class        = "service"
+description  = "What an auth broker can use OpenAI's API with"
+interface_id = "broker-offers/v1"
+name         = "OpenAI for the auth broker"
+
 [concurrency]
 type = "concurrent"
 

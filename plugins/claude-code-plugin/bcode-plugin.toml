@@ -48,6 +48,12 @@ description  = "Make and check the subscription token of machines, and tell wher
 interface_id = "machine-credential/v1"
 name         = "Claude Code token of machines"
 
+[[services]]
+class        = "service"
+description  = "What an auth broker can use Claude Code with"
+interface_id = "broker-offers/v1"
+name         = "Claude Code for the auth broker"
+
 # Native tool rows show their main argument, as the native tool itself does.
 [[presentation.tools]]
 target_fields = ["file_path"]
