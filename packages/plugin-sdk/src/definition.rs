@@ -310,6 +310,10 @@ pub trait ProductComponentExtension: Send + Sync {
 }
 
 struct NativeProductService {
+    #[cfg_attr(
+        not(feature = "tui"),
+        expect(dead_code, reason = "only a frontend is asked for it")
+    )]
     registrations: ProductRegistrations,
 }
 impl BcodePluginService for NativeProductService {

@@ -294,6 +294,10 @@ pub trait ProductExtensionPort: Send + Sync {
 #[derive(Clone)]
 pub struct ProductExtensions {
     port: Arc<dyn ProductExtensionPort>,
+    #[cfg_attr(
+        not(feature = "tui"),
+        expect(dead_code, reason = "only a frontend is asked for it")
+    )]
     provider: Option<Arc<dyn BcodePluginService>>,
     author_session: Option<super::host_session::ProductHostSessionClient>,
 }
