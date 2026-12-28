@@ -73,10 +73,10 @@ machine and ends no access.
 
 `bcode machine` without a command opens it in a terminal, and `/machines` inside Bcode. On the left is
 every machine with its agents, those that need somebody first: what each does now, for how long, its
-branch, the time left, and its disk when that is nearly full. On the right is the selected one: what
-it asks, its conversation as it grows, checkouts with work that is only there, load, memory and disk
-over time, and what the machine is. The header counts the states and tells what is left at each
-provider.
+branch, the time left, and its disk when that is nearly full. On the right is a stack of panels about
+the selected one: its conversation as it grows, its work with checkouts that are only there, load, memory
+and disk over time, what the machine is, and what it costs. What it asks is above the one in front. The
+header counts the states and tells what is left at each provider.
 
 | Key | |
 |---|---|
@@ -93,13 +93,16 @@ provider.
 | `L` | what it used, and what its provider wrote down about it |
 | `T` | see, replace or revoke the [credentials of machines](../../docs/machine-credentials.md) |
 | `C`, `X` | keep a snapshot of its disk, delete a snapshot; `c` makes machines from one |
+| `tab`, `]`, `[` | the next panel; the next and the previous one of the stack |
+| `w` | keep this conversation in a panel of its own |
+| `0` | the panels as at first |
 | `space`, `*` | mark machines, so that one action is for all of them |
 | `/`, `b`, `n` | filter, group by state, provider, profile or repository, go to the next agent that needs somebody |
 | `p` | back to where that search began |
 | `K` | cancel what is being done with a machine |
 
-The mouse works everywhere: click a row, a tab, a button or a count in the header, use the wheel, and
-drag the line between the two sides. The line at the bottom begins with what an action is for: the
+The mouse works everywhere: click a row, a tab, a button or a count in the header, and use the wheel.
+[Panels](#arrange-the-panels) are dragged by their titles and sides. The line at the bottom begins with what an action is for: the
 selected machine, or how many marked ones, also those that a filter hides. A right click is about the
 machine under it alone, unless that is marked.
 
@@ -108,6 +111,34 @@ has changed since, nothing is done and the panel says why. A new request takes a
 Of a long one it tells how many lines are left, and the arrow keys and the wheel move it before anything
 else. One of more than 20,000 characters is cut, says so, and is whole in its session. While you write,
 nothing else gets your keys, whatever happens on the machines.
+
+### Arrange the panels
+
+Panels move, resize and stack as Bcode's others do. Drag a title beside another panel, or onto its title to
+stack them; drag a side to resize. The buttons in a title minimize, maximize and close the panel. A right click on
+one lists everything that can be done with it. With the keyboard, press `ctrl+w` and then:
+
+| Key | |
+|---|---|
+| `h` `j` `k` `l`, arrow keys, `w` | go to another panel |
+| `H` `J` `K` `L` | move this one there |
+| `<` `>` `-` `+`, `=` | resize it, back to its usual size |
+| `z`, `m`, `c` | maximize, minimize or close it; `esc` restores a maximized one |
+| `t`, `T` | the next and the previous one of the stack |
+| `1`…`6` | go to the machines, conversation, work, load, machine or costs, also when that is closed |
+| `R` | the panels as at first, as `0` does |
+
+The panels are there again the next time, without what was maximized. This computer keeps them in
+`machines/panels.toml` in its [state directory](../../docs/state-locations.md). A file of a newer Bcode is left as
+it is, until `0` replaces it. The machines cannot be closed, as everything begins there.
+
+`w` keeps the conversation of an agent in a panel of its own, while the others go on with what you select. Four
+can have one. What you write, answer or do is for the agent of the panel that you use, and the line at the
+bottom names it. When another of them asks something, its panel says so; go there to answer. Only
+conversations that are on the screen are read from their machines. A panel closes by itself at the next start when
+its agent is gone.
+
+A terminal without room for two panels shows one, with a tab for each of the others.
 
 ### Start work in the panel
 
@@ -160,7 +191,8 @@ lacks a sign-in can be chosen for a new machine: the panel signs in first, and t
 
 It looks like the rest of Bcode, in the theme you chose, and follows a change of it. Keys are bound as
 [elsewhere](../../docs/tui-keybindings.md), in the scopes `machines.answer`, `machines.machine`,
-`machines.list`, `machines.detail`, `machines.view`, `machines.global` and `machines.form`:
+`machines.list`, `machines.detail`, `machines.view`, `machines.panels`, `machines.global` and
+`machines.form`:
 
 ```toml
 [tui.keybindings.scopes."machines.global"]

@@ -205,6 +205,10 @@ async fn beside(name: &str, words: &[String], command: &str) -> Result<Option<St
 }
 
 impl MachinesHost for Host {
+    fn layout_file(&self) -> Option<std::path::PathBuf> {
+        Some(record::directory().join("panels.toml"))
+    }
+
     fn theme(&self) -> ComponentTheme {
         self.theme.lock().unwrap_or_else(PoisonError::into_inner).0
     }

@@ -63,6 +63,7 @@ State-root-owned, and therefore **not** affected by `sessions_root`:
   settings.db              interactive settings
   permissions.toml         runtime permission state
   tui.toml                 interactive TUI state
+  machines/panels.toml     where the panels of the machine control panel are
   traces/                  diagnostic traces
   derived/                 regenerable derived data, including search indexes
 ```
