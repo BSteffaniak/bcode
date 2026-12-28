@@ -546,6 +546,33 @@ async fn a_machine_that_gets_a_task_is_not_stopped() {
 }
 
 #[tokio::test]
+async fn a_task_waits_for_a_machine_that_is_starting() {
+    let there = There::new();
+    let fakes = there.fakes(false);
+    fakes.set("a", MachineState::Starting);
+    // What its agent waits for otherwise.
+    there.write("started", "");
+    let providers = fakes.providers();
+    let settings = Settings::default();
+    let client = BcodeClient::default_endpoint_without_runtime_context();
+    let task = Task {
+        words: vec!["web".to_owned(), "Do it.".to_owned()],
+        file: None,
+        wait: false,
+        fresh: Fresh::default(),
+    };
+    let giver = give_task(&client, &providers, &settings, task);
+    let provider = async {
+        tokio::time::sleep(MOMENT * 20).await;
+        let was_given = there.home().join("starting").exists();
+        fakes.set("a", MachineState::Running);
+        was_given
+    };
+    assert_eq!(tokio::join!(giver, provider), (Ok(0), false));
+    assert!(there.home().join("starting").exists());
+}
+
+#[tokio::test]
 async fn a_machine_that_would_lose_something_is_not_stopped_unasked() {
     let there = There::new();
     let mut fakes = there.fakes(false);

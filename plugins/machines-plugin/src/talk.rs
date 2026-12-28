@@ -533,7 +533,8 @@ async fn all_asked(providers: &Providers<'_>, which: &Which) -> Result<MachinesA
     } in chosen.machines
     {
         looks.push(Box::pin(async move {
-            let look = match provider.usable(machine.clone()) {
+            let ready = rest::awaited(provider, machine.clone()).await;
+            let look = match ready.and_then(|machine| provider.usable(machine)) {
                 Ok(machine) => look::look(provider, &machine, At::Agents, look::LIMIT).await,
                 Err(error) => Err(error),
             };

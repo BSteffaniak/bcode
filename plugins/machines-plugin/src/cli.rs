@@ -2279,7 +2279,7 @@ pub(crate) async fn replaced_by_sync(
     machine: Machine,
     as_given: bool,
 ) -> Result<Vec<String>, String> {
-    let machine = provider.usable(machine)?;
+    let machine = provider.usable(rest::awaited(provider, machine).await?)?;
     let mut record = record::load(&provider.info.provider_id, &machine).unwrap_or_default();
     if as_given {
         keep_given(settings, provider, &mut record, false)?;
@@ -4951,6 +4951,7 @@ async fn find_sessions(
             Err(_) if !waiting.is_empty() => (Vec::new(), Ok(())),
             found => {
                 let (provider, machine) = found?;
+                let machine = rest::awaited(provider, machine).await?;
                 let machine = provider.usable(machine.clone()).unwrap_or(machine);
                 (vec![(provider, machine)], Ok(()))
             }

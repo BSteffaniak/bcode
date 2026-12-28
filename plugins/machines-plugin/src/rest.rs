@@ -259,7 +259,8 @@ fn used_at(provider: &str, id: &str) -> u64 {
 
 /// Use a machine that runs, or that wakes when it is used, for as long as the first value lives: it
 /// does not stop by itself meanwhile. It is looked up again, since it may have just done so. One that
-/// is off because nobody used it starts again. Whatever goes on past its end reserves that here.
+/// is off because nobody used it starts again, and one that is starting is waited for, with the reason
+/// told. Whatever goes on past its end reserves that here.
 pub async fn keep_running(
     provider: &Provider<'_>,
     machine: &Machine,
@@ -277,7 +278,7 @@ pub async fn keep_running(
         )
         .await?
     } else {
-        machine
+        awaited(provider, machine).await?
     };
     let machine = provider.usable(machine)?;
     let mut used = used.unwrap_or(Used {
@@ -288,9 +289,24 @@ pub async fn keep_running(
     Ok((used, machine))
 }
 
-/// Start a machine again that the user names while it is still stopping. One that is off already is
-/// started only by `start`, and one that waits for a usage limit only for that.
+/// Wait for a machine that is starting. It may answer before its provider calls it ready, but what is
+/// used before that may still be missing. Any other is returned as it is.
+pub async fn awaited(provider: &Provider<'_>, machine: Machine) -> Result<Machine, String> {
+    if machine.state != MachineState::Starting {
+        return Ok(machine);
+    }
+    eprintln!("{}: waiting until it is ready", machine.name);
+    // This tells what it does until then.
+    wait(provider, machine).await
+}
+
+/// Start a machine again that the user names while it is still stopping, and wait for one that is
+/// starting. One that is off already is started only by `start`, and one that waits for a usage limit
+/// only for that.
 pub async fn start_if_stopping(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+    if machine.state == MachineState::Starting {
+        return awaited(provider, machine.clone()).await.map(drop);
+    }
     let is_free =
         provider.able(Ability::Start, None).is_ok() && provider.loses(Ability::Start).is_none();
     if machine.state != MachineState::Stopping
