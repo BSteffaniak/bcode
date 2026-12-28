@@ -682,6 +682,10 @@ impl BmuxApp {
         self.managed_composer
             .label
             .clone_from(&source.managed_composer.label);
+        // Without it, a change to another model of the same agent would count as another agent.
+        self.managed_composer
+            .instance
+            .clone_from(&source.managed_composer.instance);
         if self.session_id == source.session_id {
             self.managed_composer
                 .placement
