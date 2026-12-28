@@ -10,7 +10,7 @@ use crate::{
     credentials::{self, Slot},
     ending::{self, Agreed, Lost},
     find::{Looked, Purpose, all_machines, find, look_up, missing},
-    install,
+    held, install,
     layers::{self, Layer},
     look, overview,
     packs::Packs,
@@ -961,6 +961,7 @@ async fn set_up_again(
     }
     record.claude = claude.or(record.claude);
     let wares = Wares::read(settings, provider, record, false).await?;
+    wares.may_replace()?;
     wares.agree(provider, &machine, SET_UP, yes).await?;
     wares.set_up(provider, &machine).await?;
     tell_kept(provider, &machine);
@@ -1305,6 +1306,8 @@ struct Wares {
     record: Record,
     /// The settings that only this command was given.
     given: String,
+    /// Whether a machine that has something already may be sent this in place of it.
+    may_be_sent: bool,
 }
 
 /// The settings that a machine gets only because this command was given them, as TOML.
@@ -1387,8 +1390,8 @@ impl Wares {
         let profile = record.profile.as_deref();
         // It may have been removed from the settings since.
         settings.profile(profile)?;
-        let config = settings.placed(profile, &info.provider_id, info.existing, chosen)?;
-        let sign_in = claude_sign_in(record.claude, &config)?;
+        let mut config = settings.placed(profile, &info.provider_id, info.existing, chosen)?;
+        let (sign_in, held) = held::settle(settings, provider, &mut config, record.claude).await?;
         let given = given(provider, &record, &config, chosen)?;
         let mut share = Share::read(
             &config,
@@ -1396,6 +1399,10 @@ impl Wares {
             &[record.layer.as_deref().unwrap_or_default(), &given],
         )
         .await?;
+        let is_unsure = (provider.concern.as_ref()).is_some_and(|concern| concern.is_unsure);
+        let may_be_sent = !(is_unsure && held.is_some());
+        let notes: Vec<_> = held.into_iter().chain(share.note.take()).collect();
+        share.note = (!notes.is_empty()).then(|| notes.join("\n"));
         share.may_drop_settings = record.layer.is_none();
         record.sent = Some(share.fingerprint(format!("{sign_in:?}").as_bytes())?);
         Ok(Self {
@@ -1404,7 +1411,16 @@ impl Wares {
             sign_in,
             record,
             given,
+            may_be_sent,
         })
+    }
+
+    /// Nothing is taken off a machine only because its provider had no answer this time.
+    fn may_replace(&self) -> Result<(), String> {
+        if self.may_be_sent {
+            return Ok(());
+        }
+        Err("nothing was sent, and it keeps what it has. Try again later".to_owned())
     }
 
     /// Whether a machine gets more than files. A computer the user already had is left alone, unless
@@ -1498,6 +1514,7 @@ impl Wares {
         machine: &Machine,
         agreed: &Agreed,
     ) -> Result<bool, String> {
+        self.may_replace()?;
         self.share.complete().await?;
         let shares = self.shares(provider, machine);
         self.giving(provider, machine)?;
@@ -1715,7 +1732,7 @@ fn tell_kept(provider: &Provider<'_>, machine: &Machine) {
 
 /// Read the token only for machines that may use it. One that inherits nothing gets a sign-in only
 /// when one was chosen for it.
-fn claude_sign_in(
+pub(crate) fn claude_sign_in(
     choice: Option<ClaudeSignIn>,
     config: &MachinesConfig,
 ) -> Result<Option<SignIn>, String> {
@@ -4025,7 +4042,7 @@ mod life_tests;
 
 #[cfg(test)]
 #[path = "several_tests.rs"]
-mod several_tests;
+pub(crate) mod several_tests;
 
 #[cfg(test)]
 #[path = "place_tests.rs"]

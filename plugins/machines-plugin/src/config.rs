@@ -440,6 +440,12 @@ impl Settings {
         self.merged(profile, Some(provider), existing, chosen)
     }
 
+    /// What the settings of this provider name by themselves.
+    pub fn of_provider(&self, provider: &str) -> Result<MachinesConfig, String> {
+        let own = self.providers.get(provider);
+        own.map_or_else(|| Ok(MachinesConfig::default()), typed)
+    }
+
     fn merged(
         &self,
         profile: Option<&str>,

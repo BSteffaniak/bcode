@@ -2,6 +2,7 @@
 use crate::{
     channel::Channels,
     cli::{printable, printable_lines, status},
+    held::Concern,
     placement::starts::{Attempt, Clock, Starts},
     service,
 };
@@ -14,7 +15,7 @@ use bcode_machine_models::{
     SignInRequest, SizeList, SizesRequest, Snapshot, SnapshotCreateRequest, SnapshotRequest,
     SnapshotSaveRequest, account::client as account_api, actions::client as actions_api,
     allowances, attempts, care::client as care_api, contract, contract::client as api, credential,
-    offers, offers::client as offers_api, room, sign_in, sizes, sleep,
+    kind, offers, offers::client as offers_api, room, sign_in, sizes, sleep,
     snapshots::client as snapshots_api,
 };
 use bcode_plugin_sdk::{ServiceError, ServiceRequest, ServiceResponse};
@@ -156,7 +157,10 @@ impl<'a> Providers<'a> {
     /// Forget what providers told that had a problem. It may be solved by now.
     pub fn ask_again(&mut self) {
         for (_, asked) in &mut self.plugins {
-            let failed = |one: &Provider<'_>| one.problem().is_some() || one.undeclared.is_some();
+            let failed = |one: &Provider<'_>| {
+                let is_unsure = one.concern.as_ref().is_some_and(|it| it.is_unsure);
+                one.problem().is_some() || one.undeclared.is_some() || is_unsure
+            };
             if asked.now().get().is_some_and(failed) {
                 *asked = Asked::default();
             }
@@ -265,7 +269,8 @@ impl<'a> Providers<'a> {
         };
         let describe = async || {
             let info = in_time(call::<api::DescribeEndpoint>(self.host, plugin_id, &()));
-            let (info, offers) = join(info, declare()).await;
+            let concern = concern_of(self.host, plugin_id, serves);
+            let ((info, offers), concern) = join(join(info, declare()), concern).await;
             let mut provider = Provider {
                 serves: serves.clone(),
                 undeclared: offers.as_ref().err().map(|error| error.message.clone()),
@@ -294,12 +299,42 @@ impl<'a> Providers<'a> {
                 channels: self.channels.get(plugin_id).cloned().unwrap_or_default(),
                 asleep: Mutex::default(),
                 agreed: Mutex::default(),
+                concern,
                 lacks_sign_in: false,
             };
             provider.see_sign_in().await;
             provider
         };
         provider.get_or_init(describe).await
+    }
+}
+
+/// What speaks against credentials on the machines of a plugin. When it has an answer and cannot give
+/// it now, that does.
+async fn concern_of(
+    host: &dyn Host,
+    plugin_id: &str,
+    serves: &BTreeSet<String>,
+) -> Option<Concern> {
+    if !serves.contains(kind::INTERFACE_ID_STR) {
+        return None;
+    }
+    match in_time(call::<kind::client::KindEndpoint>(host, plugin_id, &())).await {
+        Ok(told) => told.against_credentials.map(|concern| {
+            let link = concern.link.filter(|link| link.starts_with("https://"));
+            let why = [Some(concern.why), link].into_iter().flatten();
+            Concern {
+                why: printable(&why.collect::<Vec<_>>().join(" ")),
+                is_unsure: false,
+            }
+        }),
+        Err(error) => Some(Concern {
+            why: format!(
+                "Its plugin could not say whether credentials may go there: {}.",
+                printable(error.message.trim_end_matches('.'))
+            ),
+            is_unsure: true,
+        }),
     }
 }
 
@@ -345,6 +380,8 @@ pub struct Provider<'a> {
     /// Why it could not say what it offers.
     pub undeclared: Option<String>,
     pub channels: Arc<Channels>,
+    /// What speaks against credentials on its machines, unless its own settings name them.
+    pub concern: Option<Concern>,
     /// Whether it could be used after a sign-in, which it offers.
     pub lacks_sign_in: bool,
     /// Those of its machines that slept when it was last asked about any.

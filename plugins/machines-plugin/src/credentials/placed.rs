@@ -8,6 +8,7 @@ use crate::{
     claude::{self, SignIn},
     find,
     github::{self, Github},
+    held,
     providers::{Provider, Providers},
     record::{self, Record},
     setup, share,
@@ -179,8 +180,18 @@ pub async fn look(provider: &Provider<'_>, machine: &Machine) -> Result<There, S
         .collect())
 }
 
-/// Have a machine use the `new` one where it has one of the `old` ones, or none. Returns whether that
-/// was so.
+/// What became of an old credential on a machine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Swapped {
+    /// It had none of them.
+    No,
+    /// It has the new one instead.
+    Given,
+    /// It has none now, because there is no new one or nothing of that kind may go there.
+    Removed,
+}
+
+/// Have a machine use the `new` one where it has one of the `old` ones, or none.
 ///
 /// # Errors
 /// When it is not known to be without the old ones now.
@@ -190,11 +201,16 @@ pub async fn swap(
     slot: Slot,
     old: &BTreeSet<String>,
     new: Option<&Secret>,
-) -> Result<bool, String> {
+) -> Result<Swapped, String> {
     let has = |there: &There| (there.get(&slot)).is_some_and(|it| old.contains(&it.fingerprint()));
     let mut there = look(provider, machine).await?;
-    let had = has(&there);
-    if had {
+    let mut swapped = Swapped::No;
+    if has(&there) {
+        let new = match new {
+            Some(_) if held::stays(provider, slot)? => None,
+            new => new,
+        };
+        swapped = new.map_or(Swapped::Removed, |_| Swapped::Given);
         match slot {
             Slot::Claude => {
                 let new = new.map(|new| SignIn::Subscription(new.token.clone()));
@@ -212,7 +228,7 @@ pub async fn swap(
         }
     }
     record::note_holds(provider, machine, fingerprints(&there))?;
-    Ok(had)
+    Ok(swapped)
 }
 
 /// Note that a machine is about to get these, before it does: what is under way may be interrupted.

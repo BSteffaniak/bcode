@@ -23,6 +23,7 @@ mod find;
 #[path = "fleet_tests.rs"]
 mod fleet;
 mod github;
+mod held;
 mod idle;
 mod install;
 mod layers;

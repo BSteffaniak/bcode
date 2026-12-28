@@ -28,7 +28,7 @@ use bcode_machine_models::{
 use clap::{Args, Subcommand};
 use futures_util::future::BoxFuture;
 use ledger::{Entry, How};
-use placed::{Has, Holder, Secret, Standing, survey, swap};
+use placed::{Has, Holder, Secret, Standing, Swapped, survey, swap};
 pub use placed::{Slot, given, giving};
 use serde::Serialize;
 use std::{
@@ -46,6 +46,9 @@ const TRIED: &str = "--- tried: ";
 /// The option for the panel, which covers what was said once the command has ended.
 #[cfg(feature = "tui")]
 pub const THEN_WAIT: &str = "--then-wait";
+/// What is said of a machine where a credential is held back.
+const NONE_THERE: &str =
+    "lost its old one and gets none, because something speaks against credentials there";
 /// From when on a machine's user is told that a credential ends.
 const SOON: u64 = 14 * 86_400;
 
@@ -966,6 +969,9 @@ async fn take_up(
     Ok(new)
 }
 
+/// Whether a new one works on a machine, where a program can tell, unless it may not go there.
+type Tried = Result<Option<bool>, String>;
+
 /// Give the new one to every running machine with an old one, and try it there. Returns the machines
 /// that get it later.
 ///
@@ -979,7 +985,7 @@ async fn deliver(
 ) -> Result<Vec<String>, String> {
     let olds: BTreeSet<_> = old.iter().map(|entry| entry.fingerprint.clone()).collect();
     let olds = &olds;
-    let mut gifts: Vec<BoxFuture<'_, (String, Result<bool, String>)>> = Vec::new();
+    let mut gifts: Vec<BoxFuture<'_, (String, Tried)>> = Vec::new();
     for holder in holders {
         let (
             Standing::Reached,
@@ -996,8 +1002,12 @@ async fn deliver(
         }
         gifts.push(Box::pin(async move {
             let given = async {
-                swap(provider, machine, kind.slot, olds, Some(new)).await?;
-                works_there(kind, provider, machine).await
+                match swap(provider, machine, kind.slot, olds, Some(new)).await? {
+                    Swapped::Removed => Ok(None),
+                    Swapped::Given | Swapped::No => {
+                        works_there(kind, provider, machine).await.map(Some)
+                    }
+                }
             };
             let result = given.await;
             provider.leave(&machine.id);
@@ -1007,8 +1017,9 @@ async fn deliver(
     let mut failures = Vec::new();
     for (name, result) in at_once(AT_ONCE, gifts).await {
         match result {
-            Ok(true) => say(&format!("{name}: has the new one, and it works there.")),
-            Ok(false) => say(&format!(
+            Ok(None) => say(&format!("{name}: {NONE_THERE}.")),
+            Ok(Some(true)) => say(&format!("{name}: has the new one, and it works there.")),
+            Ok(Some(false)) => say(&format!(
                 "{name}: has the new one. It has no program to try it with."
             )),
             Err(why) => failures.push(format!("{name}: {why}")),
@@ -1434,7 +1445,7 @@ async fn clean(
     }
     for (name, swapped) in at_once(AT_ONCE, swaps).await {
         match swapped {
-            Ok(_) if current.is_some() => {
+            Ok(Swapped::Given | Swapped::No) if current.is_some() => {
                 cleaned.push(format!("{name}: has the current one instead."));
             }
             Ok(_) => cleaned.push(format!("{name}: does not have it any more.")),
@@ -1607,8 +1618,9 @@ async fn hand_to(
             let given = swap(provider, machine, kind.slot, olds, Some(new)).await;
             provider.leave(&machine.id);
             match given {
-                Ok(true) => (true, "has it".to_owned()),
-                Ok(false) => (true, "has another sign-in now, left alone".to_owned()),
+                Ok(Swapped::Given) => (true, "has it".to_owned()),
+                Ok(Swapped::Removed) => (true, NONE_THERE.to_owned()),
+                Ok(Swapped::No) => (true, "has another sign-in now, left alone".to_owned()),
                 Err(why) => (false, format!("did not get it: {why}")),
             }
         }
@@ -1814,12 +1826,13 @@ pub async fn catch_up(
                     continue;
                 }
             };
-            if swapped {
-                let what = if current.is_some() {
-                    "got the new credential"
-                } else {
-                    "lost the credential that was ended"
-                };
+            let what = match swapped {
+                Swapped::No => None,
+                Swapped::Given => Some("got the new credential"),
+                Swapped::Removed if current.is_some() => Some("lost its old credential"),
+                Swapped::Removed => Some("lost the credential that was ended"),
+            };
+            if let Some(what) = what {
                 eprintln!("{}: {what} {}", machine.name, slot.kind());
             }
             let now = crate::record::load(&provider.info.provider_id, machine);

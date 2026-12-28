@@ -4,7 +4,7 @@ use crate::{
     fleet::{Fleet, working},
     share,
 };
-use bcode_machine_models::{MachineState, contract, credential};
+use bcode_machine_models::{CredentialsConcern, MachineState, contract, credential, kind};
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt as _, sync::Mutex};
@@ -56,12 +56,14 @@ impl Service {
 
     fn providers(&self) -> Providers<'_> {
         let one = |id: &str, interface: &str| (id.to_owned(), [interface.to_owned()].into());
+        let mut machines: (String, BTreeSet<String>) =
+            one("plugin.one", contract::INTERFACE_ID_STR);
+        if self.fakes.plugins["one"].against.is_some() {
+            machines.1.insert(kind::INTERFACE_ID_STR.to_owned());
+        }
         Providers::new(
             self,
-            [
-                one("plugin.one", contract::INTERFACE_ID_STR),
-                one("service", credential::INTERFACE_ID_STR),
-            ],
+            [machines, one("service", credential::INTERFACE_ID_STR)],
         )
     }
 
@@ -856,4 +858,29 @@ async fn the_steps_of_a_plugin_make_a_secret() {
     assert!(by_steps(&steps("exit 1", None)).await.is_err());
     let error = by_steps(&steps(":", Some("echo $MADE; exit 1"))).await;
     assert!(!error.expect_err("failed").contains("secret"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_one_does_not_go_where_something_speaks_against_it() {
+    let mut fleet = Fleet::new(["web"]);
+    fleet.fake.against = Some(Err("not now"));
+    let service = Service::new(&fleet, Slot::Github);
+    machines(&fleet, &service).await;
+    // The provider cannot say whether it may go there, so the machine is left as it is.
+    let refused = replace_with(&service, Ok(NEW)).await.expect_err("unsure");
+    assert!(refused.contains("could not say"), "{refused}");
+    assert_eq!(on(&fleet, "web"), OLD);
+    assert_eq!(service.asked_to_end(), Vec::<String>::new());
+
+    fleet.fake.against = Some(Ok(Some(CredentialsConcern {
+        why: "Its terms forbid them.".to_owned(),
+        link: None,
+    })));
+    let service = Service {
+        fakes: fleet.fakes(),
+        ..service
+    };
+    assert_eq!(go_on(&service).await, Ok(()));
+    assert_eq!(on(&fleet, "web"), "");
+    assert_eq!(service.asked_to_end(), [OLD]);
 }

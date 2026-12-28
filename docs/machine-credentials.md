@@ -56,6 +56,9 @@ whether it has it now, could not be reached, or is stopped and gets it when it s
 it, the same command goes on. Sign-ins that did not come from here stay as they are. Agents that run use the new
 one a few seconds later, without a restart. Nothing is ended by this: `replace` and `revoke` do that.
 
+Where [something speaks against credentials](../plugins/machines-plugin/README.md#where-credentials-stay-here), a machine
+with an older one loses it and gets no new one, unless the settings of its provider name that credential.
+
 A token that was used by somebody else may have made more access for them. Look at the security log and
 the keys of the account too.
 

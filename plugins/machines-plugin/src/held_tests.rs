@@ -1,0 +1,216 @@
+use super::*;
+use crate::{
+    cli::several_tests::does_with,
+    find::tests::{Fakes, machine},
+    fleet::Fleet,
+    record::{self, Record},
+};
+use bcode_machine_models::CredentialsConcern;
+
+const GENERAL: &str = r#"
+    claude = "subscription"
+    github = "machine"
+    git_author = false
+    [credentials.npm]
+    from = { command = "echo npm-secret" }
+    to = { file = "~/.npm-token" }
+"#;
+
+fn forbids() -> CredentialsConcern {
+    CredentialsConcern {
+        why: "Its terms forbid them.".to_owned(),
+        link: Some("https://example.com/terms".to_owned()),
+    }
+}
+
+fn claude_token() -> String {
+    format!("sk-ant-oat01-{}", "a".repeat(95))
+}
+
+/// The user made both credentials for machines.
+fn saved() {
+    let _ = std::fs::remove_dir_all(crate::claude::directory());
+    let write = |slot: Slot, text: &str| crate::claude::write_private(&slot.file(), text);
+    write(Slot::Claude, &claude_token()).expect("saved");
+    write(Slot::Github, r#"{"token":"gho_machines","login":null}"#).expect("saved");
+}
+
+fn place(fleet: &mut Fleet, against: Result<Option<CredentialsConcern>, &'static str>) -> Fakes {
+    fleet.fake.against = Some(against);
+    fleet.fakes()
+}
+
+struct Given {
+    claude: Option<SignIn>,
+    config: MachinesConfig,
+    note: Option<String>,
+}
+
+async fn given(fakes: &Fakes, text: &str, choice: Option<ClaudeSignIn>) -> Given {
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    let settings = Settings::of(text);
+    let placed = settings.placed(
+        text.contains("profiles.web").then_some("web"),
+        "one",
+        false,
+        false,
+    );
+    let mut config = placed.expect("settings");
+    let settled = settle(&settings, provider, &mut config, choice).await;
+    let (claude, note) = settled.expect("settled");
+    Given {
+        claude,
+        config,
+        note,
+    }
+}
+
+#[tokio::test]
+async fn nothing_goes_where_something_speaks_against_it() {
+    saved();
+    let subscription = Some(SignIn::Subscription(claude_token()));
+    let open = place(&mut Fleet::new(["web"]), Ok(None));
+    let usual = given(&open, GENERAL, None).await;
+    assert_eq!((&usual.claude, &usual.note), (&subscription, &None));
+    assert!(usual.config.credentials.contains_key("npm"));
+
+    let fakes = place(&mut Fleet::new(["web"]), Ok(Some(forbids())));
+    // Neither the general settings, nor a profile, nor a choice for one machine names the place.
+    let profile = "[profiles.web]\nclaude = \"subscription\"\ngithub = \"host\"\n";
+    for (text, choice) in [
+        (GENERAL.to_owned(), None),
+        (format!("{GENERAL}{profile}"), None),
+        (GENERAL.to_owned(), Some(ClaudeSignIn::Subscription)),
+        (String::new(), None),
+    ] {
+        let kept = given(&fakes, &text, choice).await;
+        assert_eq!(kept.claude, Some(SignIn::None), "{text}");
+        assert_eq!(kept.config.github, Some(GithubSignIn::None), "{text}");
+        assert!(kept.config.credentials.is_empty(), "{text}");
+        if text != GENERAL {
+            continue;
+        }
+        let note = kept.note.expect("told");
+        for part in [
+            "Its terms forbid them. https://example.com/terms",
+            "Claude",
+            "GitHub",
+            "npm",
+        ] {
+            assert!(note.contains(part), "{note}");
+        }
+        // What it says to add does it.
+        let (_, more) = note.split_once("settings:\n").expect("settings");
+        let more = more.replace("plugins.config.\"bcode.machines\".", "");
+        let named = given(&fakes, &format!("{GENERAL}{more}"), None).await;
+        assert_eq!((&named.claude, &named.note), (&subscription, &None));
+        assert_eq!(named.config.github, Some(GithubSignIn::Machine));
+        let npm = &named.config.credentials["npm"];
+        assert_eq!(npm.from.command.as_deref(), Some("echo npm-secret"));
+    }
+}
+
+#[tokio::test]
+async fn what_the_user_chose_is_not_filled_from_elsewhere() {
+    saved();
+    let fakes = place(&mut Fleet::new(["web"]), Ok(Some(forbids())));
+    let broker = "[broker]\nurl = \"https://broker.example\"\nowner_device = \"x\"\n\
+                  claude = \"team\"\ngithub = \"team\"\n";
+    for (choice, claude, brokered) in [
+        ("none", SignIn::None, false),
+        ("broker", SignIn::Broker, true),
+    ] {
+        let text = format!("claude = \"{choice}\"\ngithub = \"{choice}\"\n{broker}");
+        let kept = given(&fakes, &text, None).await;
+        assert_eq!((kept.claude, kept.note), (Some(claude), None), "{choice}");
+        assert_eq!(github::brokered(&kept.config), brokered, "{choice}");
+    }
+    // One that stays here is not replaced by the broker's when it was chosen.
+    let text = format!("claude = \"subscription\"\n{broker}");
+    assert_eq!(given(&fakes, &text, None).await.claude, Some(SignIn::None));
+    // Nobody chose any, and the broker comes next.
+    let usual = given(&fakes, broker, None).await;
+    assert_eq!(usual.claude, Some(SignIn::Broker));
+    assert!(github::brokered(&usual.config));
+}
+
+#[tokio::test]
+async fn another_level_sends_no_more_than_was_named_for_the_place() {
+    saved();
+    let fakes = place(&mut Fleet::new(["web"]), Ok(Some(forbids())));
+    let text = |profile: &str| {
+        format!("[providers.one]\ngithub = \"machine\"\n[profiles.web]\n{profile}\n")
+    };
+    let github = async |profile| given(&fakes, &text(profile), None).await.config.github;
+    let machine = Some(GithubSignIn::Machine);
+    assert_eq!(github("github = \"host\"").await, machine);
+    assert_eq!(github("github = \"none\"").await, Some(GithubSignIn::None));
+    assert_eq!(github("inherit = false").await, Some(GithubSignIn::None));
+}
+
+#[tokio::test]
+async fn only_what_there_is_is_told() {
+    let _ = std::fs::remove_dir_all(crate::claude::directory());
+    let fakes = place(&mut Fleet::new(["web"]), Ok(Some(forbids())));
+    let nothing = "github = \"machine\"\nclaude = \"subscription\"\n\
+                   [credentials.gone]\nfrom = { file = \"/nowhere/at/all\" }\nto = { env = \"A\" }\n\
+                   [credentials.off]\nenabled = false\nfrom = { command = \"x\" }\n";
+    let kept = given(&fakes, nothing, None).await;
+    assert_eq!(kept.note, None);
+    let more =
+        "github = \"none\"\n[credentials.npm]\nfrom = { command = \"x\" }\nto = { env = \"A\" }";
+    let note = given(&fakes, more, None).await.note.expect("told");
+    assert!(note.contains("does not get the credential npm. "), "{note}");
+    assert!(
+        !note.contains("Claude") && !note.contains("GitHub"),
+        "{note}"
+    );
+}
+
+/// What a machine has of all three.
+fn on(fleet: &Fleet, name: &str) -> [bool; 3] {
+    let has = |file: &str, secret: &str| {
+        let text = std::fs::read_to_string(fleet.home(name).join(file));
+        text.is_ok_and(|text| text.contains(secret))
+    };
+    [
+        has(".claude/settings.json", &claude_token()),
+        has(".config/bcode/machine/credentials/github", "gho_machines"),
+        has(".npm-token", "npm-secret"),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_loses_them_unless_nobody_could_say() {
+    saved();
+    let mut fleet = Fleet::new(["web"]);
+    let settings = Settings::of(GENERAL);
+    let open = place(&mut fleet, Ok(None));
+    let providers = open.providers();
+    let provider = providers.named("one").await.expect("provider");
+    record::save(provider, &machine("web", "web"), &Record::default()).expect("record");
+    let sync = ["sync", "web", "--yes"];
+    assert_eq!(does_with(&settings, &open, &sync).await, Ok(()));
+    assert_eq!(on(&fleet, "web"), [true; 3]);
+
+    // It keeps what it has, and a new one gets nothing.
+    let unsure = place(&mut fleet, Err("not now"));
+    for words in [sync, ["setup", "web", "--yes"]] {
+        assert!(does_with(&settings, &unsure, &words).await.is_err());
+    }
+    assert_eq!(on(&fleet, "web"), [true; 3]);
+    let kept = given(&unsure, GENERAL, None).await;
+    assert_eq!(kept.claude, Some(SignIn::None));
+    assert!(kept.note.expect("told").contains("could not say"));
+    let named = "github = \"none\"\nclaude = \"none\"";
+    assert_eq!(
+        does_with(&Settings::of(named), &unsure, &sync).await,
+        Ok(())
+    );
+    assert_eq!(does_with(&settings, &open, &sync).await, Ok(()));
+
+    let forbidden = place(&mut fleet, Ok(Some(forbids())));
+    assert_eq!(does_with(&settings, &forbidden, &sync).await, Ok(()));
+    assert_eq!(on(&fleet, "web"), [false; 3]);
+}

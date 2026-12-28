@@ -1,13 +1,13 @@
 use super::*;
 use crate::providers::Host;
 use bcode_machine_models::{
-    Ability, AccountCheck, ActionRequest, ActionResult, AttemptResult, KeptMachine, KeptMachines,
-    MachineAbility, MachineAllowance, MachineAmount, MachineCommand, MachineCreateRequest,
-    MachineDeleted, MachineList, MachineLog, MachineProviderInfo, MachineState, MachineUsage,
-    Offers, Refused, RenameRequest, Room, SignInState, SignedOut, SizeList, SleepingMachines,
-    Snapshot, SnapshotCreateRequest, SnapshotList, SnapshotSaveRequest, SnapshotState, account,
-    actions, allowances, attempts, care, contract, contract::client as api, offers, room, sign_in,
-    sizes, sleep, snapshots,
+    Ability, AccountCheck, ActionRequest, ActionResult, AttemptResult, CredentialsConcern,
+    KeptMachine, KeptMachines, KindOfMachines, MachineAbility, MachineAllowance, MachineAmount,
+    MachineCommand, MachineCreateRequest, MachineDeleted, MachineList, MachineLog,
+    MachineProviderInfo, MachineState, MachineUsage, Offers, Refused, RenameRequest, Room,
+    SignInState, SignedOut, SizeList, SleepingMachines, Snapshot, SnapshotCreateRequest,
+    SnapshotList, SnapshotSaveRequest, SnapshotState, account, actions, allowances, attempts, care,
+    contract, contract::client as api, kind, offers, room, sign_in, sizes, sleep, snapshots,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
@@ -41,6 +41,8 @@ pub struct Fake {
     pub problems: Vec<String>,
     /// How its machines are reached.
     pub reach: Vec<String>,
+    /// What it says that speaks against credentials when it is asked, or how that fails.
+    pub against: Option<Result<Option<CredentialsConcern>, &'static str>>,
     pub disposable: bool,
     /// How many hours are left, and how many are used in one.
     pub allowance: Option<(f64, f64)>,
@@ -91,6 +93,17 @@ impl Fake {
         }
     }
 
+    fn answer_kind(&self) -> ServiceResponse {
+        match self.against.clone().expect("kind") {
+            Ok(against_credentials) => said(&KindOfMachines {
+                private: true,
+                kept: true,
+                against_credentials,
+            }),
+            Err(error) => ServiceResponse::error("failed", error.to_owned()),
+        }
+    }
+
     fn is_signed_out(&self) -> bool {
         (self.signed_out.as_ref()).is_some_and(|(file, _)| !file.exists())
     }
@@ -121,7 +134,8 @@ impl Fake {
 }
 
 /// The interfaces beside the first, with their identities.
-const OPTIONAL: [(&str, &[u8]); 11] = [
+const OPTIONAL: [(&str, &[u8]); 12] = [
+    (kind::INTERFACE_ID_STR, kind::SERVICE_CONTRACT),
     (allowances::INTERFACE_ID_STR, allowances::SERVICE_CONTRACT),
     (sleep::INTERFACE_ID_STR, sleep::SERVICE_CONTRACT),
     (sign_in::INTERFACE_ID_STR, sign_in::SERVICE_CONTRACT),
@@ -269,6 +283,7 @@ impl Fakes {
     pub fn providers(&self) -> Providers<'_> {
         let plugins = self.plugins.iter().map(|(id, fake)| {
             let serves = OPTIONAL.iter().filter(|(interface, _)| match *interface {
+                kind::INTERFACE_ID_STR => fake.against.is_some(),
                 allowances::INTERFACE_ID_STR => fake.allowance.is_some(),
                 sleep::INTERFACE_ID_STR => !fake.asleep.is_empty(),
                 sign_in::INTERFACE_ID_STR => fake.signed_out.is_some(),
@@ -467,6 +482,7 @@ impl Fakes {
     fn answer_more(&self, fake: &Fake, operation: &str, body: &[u8]) -> ServiceResponse {
         let change = |what: String| self.changes.lock().expect("changes").push(what);
         match operation {
+            "kind" => fake.answer_kind(),
             "sizes" if self.fails_now(&format!("sizes of {}", fake.id), fake.sizes_fail) => {
                 ServiceResponse::error("failed", "sizes are not known".to_owned())
             }

@@ -527,6 +527,24 @@ user can read them, in `~/.config/bcode/machine` and the files you name. They ar
 part of a command line. Every agent and program on the machine can use them, and deleting the machine
 does not end them. The [broker](../auth-broker-plugin/README.md) avoids both where it is set up.
 
+### Where credentials stay here
+
+The terms of some services, or how they work, speak against credentials on their machines. Claude Code's token,
+the GitHub sign-in and other credentials then stay on this computer, and `create`, `setup`, `open` and `sync`
+say which, why, and what to add to your settings to send them all the same:
+
+```toml
+[plugins.config."bcode.machines".providers.NAME]
+claude = "subscription"
+github = "machine"
+credentials.npm.enabled = true
+```
+
+Only the settings of that provider do this, not the general ones, a profile or `--claude`. A machine that got one
+earlier loses it. `"none"` stays none, and the broker works as everywhere, since a machine only has access of its own
+to it. When a provider cannot say whether credentials may go there, new machines get none, and others keep what they
+have. Files that you list in `files` or `config` are sent as they are: leave out those that hold a key.
+
 ## Where machines run
 
 You never have to say where a machine is made. `create`, `task "TASK"` and `open` without a machine's name choose

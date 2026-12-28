@@ -9,11 +9,7 @@ pub(super) async fn does(fakes: &Fakes, words: &[&str]) -> Result<(), String> {
     does_with(&Settings::default(), fakes, words).await
 }
 
-pub(super) async fn does_with(
-    settings: &Settings,
-    fakes: &Fakes,
-    words: &[&str],
-) -> Result<(), String> {
+pub async fn does_with(settings: &Settings, fakes: &Fakes, words: &[&str]) -> Result<(), String> {
     let words = std::iter::once("machine").chain(words.iter().copied());
     let cli = Cli::try_parse_from(words).expect("command");
     let client = BcodeClient::default_endpoint_without_runtime_context();
@@ -235,6 +231,7 @@ async fn a_command_for_one_machine_is_done_to_no_other() {
 fn a_machine_without_a_note_gets_one_only_when_nothing_can_go_away_unseen() {
     let noted = |layer: Option<&str>, given: &str, agreed| {
         let mut wares = Wares {
+            may_be_sent: true,
             config: MachinesConfig::default(),
             share: Share::default(),
             sign_in: None,
