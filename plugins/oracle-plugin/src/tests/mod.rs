@@ -204,6 +204,7 @@ fn provider(given: &Stage) -> Provider {
         .with_sizes(&plugin)
         .with_room(&plugin)
         .with_attempts(&plugin)
+        .with_kind(&plugin)
         .with_start(&plugin)
         .with_reclaim(&plugin)
 }

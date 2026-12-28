@@ -62,6 +62,12 @@ description  = "When Oracle takes back free machines"
 interface_id = "machine-reclaim/v1"
 name         = "Oracle Reclaim"
 
+[[services]]
+class        = "service"
+description  = "Whether machines are private and kept"
+interface_id = "machine-kind/v1"
+name         = "Oracle Kind of Machines"
+
 [concurrency]
 max  = 8
 type = "limited"

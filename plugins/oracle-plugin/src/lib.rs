@@ -16,12 +16,13 @@ mod settings;
 mod tests;
 
 use bcode_machine_models::{
-    AccountCheck, AttemptName, AttemptRequest, AttemptResult, KeptMachines, LogRequest, Machine,
-    MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineDeleted,
-    MachineExtendRequest, MachineList, MachineLog, MachineProviderInfo, MachineRequest,
-    MachineUsage, Offers, ReclaimRule, RenameRequest, Room, RoomRequest, SignInRequest,
-    SignInState, SignedOut, SizeList, SizesRequest, StartRequest, StartResult, account, attempts,
-    care, contract, offers as offering, reclaim, room, sign_in, sizes, starting,
+    AccountCheck, AttemptName, AttemptRequest, AttemptResult, KeptMachines, KindOfMachines,
+    LogRequest, Machine, MachineCommand, MachineCommandRequest, MachineCreateRequest,
+    MachineDeleted, MachineExtendRequest, MachineList, MachineLog, MachineProviderInfo,
+    MachineRequest, MachineUsage, Offers, ReclaimRule, RenameRequest, Room, RoomRequest,
+    SignInRequest, SignInState, SignedOut, SizeList, SizesRequest, StartRequest, StartResult,
+    account, attempts, care, contract, kind, offers as offering, reclaim, room, sign_in, sizes,
+    starting,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use oracle::Started;
@@ -46,6 +47,7 @@ impl Plugin for OraclePlugin {
         d.provide::<dyn sizes::v1::MachineSizes>();
         d.provide::<dyn room::v1::MachineRoom>();
         d.provide::<dyn attempts::v1::MachineAttempts>();
+        d.provide::<dyn kind::v1::MachineKind>();
         d.provide::<dyn starting::v1::MachineStart>();
         d.provide::<dyn reclaim::v1::MachineReclaim>();
     }
@@ -235,6 +237,18 @@ impl attempts::v1::MachineAttempts for OraclePlugin {
     }
 }
 
+impl kind::v1::MachineKind for OraclePlugin {
+    fn kind(&self, _cx: &Call) -> impl Future<Output = author::Result<KindOfMachines>> + Send {
+        // They are in the user's own account, opened by a key of this computer alone, and a stopped one
+        // keeps its disk.
+        ready(Ok(KindOfMachines {
+            private: true,
+            kept: true,
+            against_credentials: None,
+        }))
+    }
+}
+
 impl starting::v1::MachineStart for OraclePlugin {
     fn start(
         &self,
@@ -303,6 +317,10 @@ bcode_plugin_sdk::declared_plugin!(
         ),
         (
             attempts::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            kind::SERVICE_DESCRIPTOR,
             bcode_machine_models::bpdl::SERVICE_PACKAGES
         ),
         (

@@ -40,6 +40,9 @@ Bcode reads the account and region from `~/.oci/config`, and never the key.
 * When Oracle does not tell what is used, no new machine is made. One that is there can still be started, so that you
   get at your work: `bcode machine start` says that it might cost money and asks. Where nobody can answer, it takes
   `bcode machine start NAME --yes`. What is too much for certain is never started.
+* Oracle has no limit that stops costs: a [budget](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/budgetsoverview.htm)
+  there only sends mails. An account that was never upgraded to a paid one
+  [is not charged](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier.htm). Bcode does not look which one you have.
 * Traffic is not counted. 10 TB a month out of Oracle Cloud are free.
 * Not seen are processors that other services of Oracle's take, such as container instances, until the bill has them.
   Two computers that make a machine at the same moment each count before the other.
