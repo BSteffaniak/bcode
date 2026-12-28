@@ -683,6 +683,9 @@ fn kept(machine: &MachineStatus, now: u64) -> Option<String> {
     Some(format!("kept for {} more", span(left)))
 }
 
+/// An agent that works so long before the end of its machine is told of it, in milliseconds.
+const SOON: u64 = 15 * MINUTE;
+
 fn rows_of(machine: &MachineStatus, now: u64) -> Vec<Row> {
     let look = machine.look.as_ref();
     let problems: Vec<_> = look.map_or_default(|look| {
@@ -748,6 +751,18 @@ fn rows_of(machine: &MachineStatus, now: u64) -> Vec<Row> {
         let mut what = vec![branch_of(look, Some(agent)), who.join(" "), detail(agent)];
         if is_first && !untold {
             what.extend(problems.iter().cloned());
+        }
+        if let Some(ends) = machine.machine.stops_at
+            && agent.state == AgentState::Working
+            && (ends * 1000).saturating_sub(now) <= SOON
+        {
+            what.insert(
+                0,
+                format!(
+                    "the machine ends before long; `bcode machine extend {}` gives it more time if it can",
+                    printable(&machine.machine.name)
+                ),
+            );
         }
         let state = if machine.problem.is_some() {
             what.insert(0, word(&agent.state).to_owned());

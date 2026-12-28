@@ -627,3 +627,21 @@ async fn one_that_a_command_sets_up_now_is_not_asked() {
     gather(&providers, &all(), look::LIMIT, None).await;
     assert_eq!(asked(&fakes), 1, "the connection to the other one is kept");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_end_that_comes_while_an_agent_works_is_told() {
+    for (minutes, agent, expected) in [
+        (10, working("Many"), true),
+        (60, working("Many"), false),
+        (10, finished("Many"), false),
+    ] {
+        let mut fleet = Fleet::new(["web"]);
+        fleet.agents("web", &[agent]);
+        fleet.fake.machines[0].stops_at = Some(crate::cli::now() + minutes * 60);
+        let fakes = fleet.fakes();
+        let providers = fakes.providers();
+        let text = shown(&gather(&providers, &all(), look::LIMIT, None).await);
+        let said = text.contains("bcode machine extend web");
+        assert_eq!(said, expected, "{text}");
+    }
+}
