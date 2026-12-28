@@ -529,21 +529,28 @@ async fn stop_unused(
 }
 
 /// Stop a machine again that was off as nobody had used it since then, and was started only to look at
-/// it. One that somebody uses meanwhile runs on.
+/// it. One that somebody uses meanwhile runs on. When its provider says that it is off, it may still
+/// come up after a start that took long, so it is stopped all the same, and looked at like any other.
 pub async fn stop_again(provider: &Provider<'_>, id: &str, since: u64) -> Result<(), String> {
     let on = &provider.info.provider_id;
     let Some(_unused) = unused(on, id) else {
         return Ok(());
     };
-    let Some(machine) = provider.look_up(id).await?.filter(|it| !is_off(it)) else {
+    let Some(machine) = provider.look_up(id).await? else {
         return Ok(());
     };
+    let now = crate::cli::now();
     let mut record = record::load(on, &machine).unwrap_or_default();
     record.unused_since = Some(since);
+    record.may_rest_until = Some(ends(&machine, now).max(now + USUAL_LIFE));
     record::save(provider, &machine, &record)?;
-    provider.stop(id).await?;
+    let stopped = provider.stop(id).await;
     Idle::forget(on, id);
-    Ok(())
+    // A provider may refuse to stop what is off.
+    if is_off(&machine) {
+        return Ok(());
+    }
+    stopped.map(drop)
 }
 
 /// Stop a machine whose time is over, where its provider does not say that it does so.

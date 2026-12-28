@@ -225,12 +225,8 @@ async fn delete_unless_used(
     let Some(since) = rest::unused_since(owner, machine) else {
         return delete_if_unused(client, settings, owner, ready).await;
     };
-    let starts = rest::keep_running(owner, machine, For::Moment);
-    let started = tokio::time::timeout(LOOK_WITHIN, Box::pin(starts)).await;
-    let started = started.unwrap_or_else(|_| {
-        let limit = seconds(LOOK_WITHIN);
-        Err(format!("{name} did not start within {limit}"))
-    });
+    // For as long as any start may take, since one that is left alone may still come up.
+    let started = Box::pin(rest::keep_running(owner, machine, For::Moment)).await;
     let done = match started.map(drop) {
         Ok(()) => delete_if_unused(client, settings, owner, ready).await,
         Err(error) => Err(error),

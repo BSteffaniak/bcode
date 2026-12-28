@@ -824,3 +824,35 @@ async fn whoever_waits_for_a_machine_holds_up_nothing_else() {
     drop(used);
     assert!(unused("one", "a").is_some());
 }
+
+#[tokio::test]
+async fn a_machine_that_may_still_come_up_is_stopped_and_looked_at() {
+    // Its start took long, so that its provider still says that it is off, or it runs.
+    for state in [MachineState::Stopped, MachineState::Running] {
+        let there = There::new();
+        let fakes = there.fakes(false);
+        let settings = Settings::default();
+        let now = crate::cli::now();
+        fakes.set("a", state);
+        let providers = fakes.providers();
+        let provider = providers.all().await[0];
+        let web = provider.look_up("a").await.expect("asked").expect("there");
+        let unwatched = Record {
+            plugin: Some("plugin.one".to_owned()),
+            ..Record::default()
+        };
+        record::save(provider, &web, &unwatched).expect("saved");
+        fakes.asked();
+        stop_again(provider, "a", now - HOUR)
+            .await
+            .expect("stopped");
+        assert!(fakes.asked().contains(&"plugin.one stop".to_owned()));
+        assert_eq!(record().unused_since, Some(now - HOUR));
+        assert!(is_watched(&record(), now));
+        // It came up all the same, and stops as nobody uses it.
+        fakes.set("a", MachineState::Running);
+        let done = look_until(&fakes, &settings, now, now + 40 * 60).await;
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert_eq!(done[0].1, "plugin.one stop");
+    }
+}
