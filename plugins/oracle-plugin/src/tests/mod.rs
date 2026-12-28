@@ -13,7 +13,7 @@ use bcode_machine_models::{
 };
 use bcode_machine_ssh::Access;
 use serde_json::{Value, json};
-use service::{Fake, HOME, TENANCY, instance, signed_out};
+use service::{AWAY, Fake, HOME, TENANCY, instance, signed_out};
 use std::{
     process::Command,
     sync::Arc,
@@ -42,8 +42,15 @@ fn program(path: &std::path::Path, script: &str) {
     assert!(written.expect("shell").success());
 }
 
-/// An account in which nothing is yet, and an `ssh` that reaches every machine.
+/// An account in which nothing is yet, which Bcode may use, and an `ssh` that reaches every machine.
 fn empty(settings: Settings) -> Stage {
+    stage(Settings {
+        is_written: true,
+        ..settings
+    })
+}
+
+fn stage(settings: Settings) -> Stage {
     let directory = tempfile::tempdir().expect("directory");
     let at = |name: &str| directory.path().join(name);
     program(&at("ssh"), r#"echo "$*" >>"$0.args""#);
@@ -97,6 +104,31 @@ impl Stage {
         }
     }
 
+    /// The same computer and account with other settings.
+    fn with(&self, settings: Settings) -> Arc<Oracle> {
+        let at = |name: &str| self.directory.path().join(name);
+        Arc::new(Oracle {
+            program: at("oci"),
+            ssh: at("ssh"),
+            config_file: at("config"),
+            state: at("state"),
+            access: Access::new(at("access")),
+            pause: Duration::from_millis(5),
+            settings: Some(Settings {
+                is_written: true,
+                ..settings
+            }),
+            service: Some(self.fake.clone()),
+            ..Oracle::default()
+        })
+    }
+
+    fn allow_all(&self) {
+        let mut account = self.fake.account();
+        account.broken.clear();
+        account.forbidden.clear();
+    }
+
     fn make(&self) -> Result<AttemptResult, Failure> {
         self.oracle.create_once(&request("a1", None))
     }
@@ -107,9 +139,22 @@ impl Stage {
         (refused.reason, refused.message)
     }
 
+    fn is_tidying(&self) -> bool {
+        self.oracle
+            .is_tidying
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn is_network_gone(&self) -> bool {
         let account = self.fake.account();
-        let kinds = ["vcns", "subnets", "internetGateways"];
+        let kinds = [
+            "vcns",
+            "subnets",
+            "networkSecurityGroups",
+            "securityLists",
+            "routeTables",
+            "internetGateways",
+        ];
         kinds.iter().all(|kind| account.all(kind).is_empty())
     }
 
@@ -203,25 +248,50 @@ fn a_new_machine_is_free_and_only_lets_ssh_in() {
     let made = given.make().expect("made").made.expect("machine");
     assert_eq!(
         (made.state, made.size.as_deref()),
-        (MachineState::Running, Some("default"))
+        (MachineState::Starting, Some("default"))
     );
+    let state = given.oracle.get(&made.id).expect("there").state;
+    assert_eq!(state, MachineState::Running);
     let account = given.fake.account();
     let machine = &account.all("instances")[0];
     assert_eq!(machine["shape"], "VM.Standard.A1.Flex");
     assert_eq!(machine["sourceDetails"]["bootVolumeSizeInGBs"], 50);
     assert_eq!(machine["sourceDetails"]["imageId"], "image-new");
-    let list = &account.all("securityLists")[0]["ingressSecurityRules"];
-    let list = list.as_array().expect("rules");
-    let tcp: Vec<_> = list.iter().filter(|rule| rule["protocol"] == "6").collect();
-    assert_eq!(tcp.len(), 1);
-    let ports = &tcp[0]["tcpOptions"]["destinationPortRange"];
+    let group = &account.all("networkSecurityGroups")[0];
+    assert_eq!(machine["createVnicDetails"]["nsgIds"], json!([group["id"]]));
+    let rules = group["rules"].as_array().expect("rules");
+    assert_eq!(rules.len(), 1);
+    assert_eq!(
+        (&rules[0]["protocol"], &rules[0]["source"]),
+        (&json!("6"), &json!("0.0.0.0/0"))
+    );
+    let ports = &rules[0]["tcpOptions"]["destinationPortRange"];
     assert_eq!(*ports, json!({ "min": 22, "max": 22 }));
+    // The list that Oracle makes with a network lets more in, so the subnet has another one.
+    let lists = &account.all("subnets")[0]["securityListIds"];
+    let list = account
+        .all("securityLists")
+        .iter()
+        .find(|list| *lists == json!([list["id"]]));
+    let list = list.expect("its own")["ingressSecurityRules"].as_array();
+    assert!(
+        list.expect("rules")
+            .iter()
+            .all(|rule| rule["protocol"] == "1")
+    );
     // The rules were there before anything could be reached.
     let position = |change: &str| {
         let mut changes = account.changes.iter();
         changes.position(|it| it.starts_with(change)).expect(change)
     };
-    assert!(position("PUT securityLists") < position("POST subnets"));
+    assert!(position("POST securityLists") < position("POST subnets"));
+    assert!(position("POST networkSecurityGroups/") < position("POST instances"));
+    assert!(
+        !account
+            .changes
+            .iter()
+            .any(|change| change.starts_with("PUT"))
+    );
     drop(account);
     // It is reached with the key and the host key that were made for it.
     let args = std::fs::read_to_string(given.directory.path().join("ssh.args")).expect("asked");
@@ -284,7 +354,7 @@ fn nothing_is_made_or_started_that_is_not_free_for_certain() {
             origin: None,
         };
         let room = given.oracle.room(&nothing).expect("room");
-        assert!(room.pools.iter().any(|pool| !pool.complete), "{part}");
+        assert!(room.pools.iter().any(|pool| pool.used.is_none()), "{part}");
     }
 
     let large = empty(Settings::default())
@@ -309,7 +379,7 @@ fn one_that_is_no_longer_free_when_it_is_there_goes_again() {
     let other = instance("own", "RUNNING", 1, &json!({}));
     given.fake.account().starts_meanwhile = Some(other);
     assert_eq!(given.refused().0, "limit");
-    assert_eq!(given.oracle.list().expect("list").len(), 0);
+    assert_eq!(given.oracle.list().expect("list").machines.len(), 0);
     given.wait_until("the network going", Stage::is_network_gone);
     // The other one is not touched.
     let account = given.fake.account();
@@ -342,10 +412,12 @@ fn a_region_without_a_place_is_asked_in_each_of_its_parts() {
 #[test]
 fn a_network_that_broke_off_is_finished_and_goes_with_the_last_machine() {
     for part in [
-        "PUT securityLists",
+        "POST securityLists",
         "POST internetGateways",
-        "PUT routeTables",
+        "POST routeTables",
         "POST subnets",
+        "POST networkSecurityGroups",
+        "addSecurityRules",
     ] {
         let given = empty(Settings::default());
         given.fake.account().broken = vec![
@@ -383,7 +455,7 @@ fn a_list_goes_on_with_removing_the_network() {
     account.add("vcns", json!({ "id": "own", "compartmentId": TENANCY }));
     drop(account);
     assert!(made.id.starts_with(NEW));
-    assert_eq!(given.oracle.list().expect("list").len(), 0);
+    assert_eq!(given.oracle.list().expect("list").machines.len(), 0);
     given.wait_until("the network going", |given| {
         given.fake.account().all("vcns").len() == 1
     });
@@ -396,7 +468,8 @@ fn a_machine_runs_once_it_answers_with_its_own_key() {
     let ssh = given.directory.path().join("ssh");
     program(&ssh, "exit 1");
     let made = given.make().expect("made").made.expect("machine");
-    assert_eq!(made.state, MachineState::Starting);
+    let state = given.oracle.get(&made.id).expect("there").state;
+    assert_eq!(state, MachineState::Starting);
     program(&ssh, "echo 'Host key verification failed.' >&2; exit 255");
     let machine = given.oracle.get(&made.id).expect("there");
     assert_eq!(machine.state, MachineState::Starting);
@@ -466,14 +539,329 @@ fn a_sign_in_that_is_missing_or_over_is_told() {
     let info = given.oracle.describe();
     assert!(info.problem.is_some() && !info.not_set_up);
     assert!(given.oracle.lacks_sign_in());
-    let command = given.oracle.sign_in(false).expect("command");
-    assert_eq!(command.args[..2], ["setup", "bootstrap"]);
-    assert!(!given.oracle.lacks_sign_in());
 
+    // Whoever wrote settings wants to know, and nobody else.
+    std::fs::remove_file(given.directory.path().join("config")).expect("removed");
+    let info = given.oracle.describe();
+    assert!(info.problem.is_some() && !info.not_set_up);
+    assert!(given.oracle.lacks_sign_in());
+    let given = stage(Settings::default());
     std::fs::remove_file(given.directory.path().join("config")).expect("removed");
     let info = given.oracle.describe();
     assert!(info.problem.is_some() && info.not_set_up);
-    assert!(given.oracle.lacks_sign_in());
+}
+
+/// Run the command of a sign-in with this answer to its question. Tells whether it succeeded, and what
+/// it said.
+fn sign_in(given: &Stage, token: bool, answer: &str) -> (bool, String) {
+    let command = given.oracle.sign_in(token).expect("command");
+    let mut child = Command::new(command.program)
+        .args(command.args)
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("started");
+    // One that asks nothing may have ended.
+    let _ = std::io::Write::write_all(&mut child.stdin.take().expect("input"), answer.as_bytes());
+    let output = child.wait_with_output().expect("ended");
+    let said = String::from_utf8(output.stderr).expect("text");
+    (output.status.success(), said)
+}
+
+#[test]
+fn a_sign_in_of_oci_is_only_used_once_the_user_says_so() {
+    let given = stage(Settings::default());
+    let info = given.oracle.describe();
+    // So it is no place for the automatic choice, and naming it signs in.
+    assert!(info.not_set_up && given.oracle.lacks_sign_in());
+    assert!(
+        info.problem
+            .expect("told")
+            .contains("bcode machine login oracle")
+    );
+    assert_eq!(given.refused().0, "impossible");
+    assert_eq!(
+        given.oracle.list().expect_err("not yet").code,
+        "oracle_signed_out"
+    );
+    // One that works is used as it is, without a question, also where nobody can answer.
+    given.oracle.sign_in(false).expect("command");
+    assert!(given.oracle.lacks_sign_in(), "only its end counts");
+    let (done, said) = sign_in(&given, true, "");
+    assert!(done && said.is_empty(), "{said}");
+    assert!(!given.directory.path().join("oci.args").exists());
+    let info = given.oracle.describe();
+    assert!(info.problem.is_none() && !info.not_set_up);
+    assert!(given.make().expect("made").made.is_some());
+
+    // That was for this account, and not for the next one.
+    let config = given.directory.path().join("config");
+    let other = "[DEFAULT]\ntenancy=ocid1.tenancy.oc1..employer\nregion=uk-london-1\n";
+    std::fs::write(&config, other).expect("written");
+    assert!(given.oracle.describe().not_set_up);
+}
+
+#[test]
+fn a_profile_is_only_replaced_after_a_question() {
+    let given = stage(Settings::default());
+    program(
+        &given.directory.path().join("oci"),
+        r#"echo "$*" >"$0.args""#,
+    );
+    let args = given.directory.path().join("oci.args");
+    given.fake.account().broken = vec![(String::new(), signed_out())];
+    for answer in ["", "\n", "n\n"] {
+        let (done, said) = sign_in(&given, false, answer);
+        assert!(
+            !done && said.contains("DEFAULT") && said.contains("[y/N]"),
+            "{said}"
+        );
+        assert!(!args.exists() && given.oracle.describe().not_set_up);
+    }
+    let (done, said) = sign_in(&given, true, "y\n");
+    assert!(!done && said.contains("no token"), "{said}");
+    assert!(!args.exists());
+    // When it cannot be told whether it works, it is left alone.
+    given.fake.account().broken = vec![(String::new(), Failure::failed("no answer"))];
+    given.oracle.sign_in(false).expect_err("not known");
+
+    given.fake.account().broken = vec![(String::new(), signed_out())];
+    assert!(sign_in(&given, false, "y\n").0);
+    let ran = std::fs::read_to_string(&args).expect("ran");
+    assert!(ran.starts_with("setup bootstrap --profile-name DEFAULT --config-location "));
+    given.allow_all();
+    assert!(!given.oracle.describe().not_set_up);
+
+    // Nothing is replaced where there is no such profile.
+    std::fs::remove_file(&args).expect("removed");
+    std::fs::write(given.directory.path().join("config"), "[work]\n").expect("written");
+    let (done, said) = sign_in(&given, false, "");
+    assert!(done && said.is_empty() && args.exists(), "{said}");
+    // A sign-in that broke off allows nothing.
+    program(&given.directory.path().join("oci"), "exit 1");
+    let _ = std::fs::remove_file(given.directory.path().join("state/consent"));
+    assert!(!sign_in(&given, false, "").0);
+    assert!(!given.directory.path().join("state/consent").exists());
+}
+
+#[test]
+fn a_deletion_without_the_right_to_it_is_no_deletion() {
+    let given = empty(Settings::default()).with_machines();
+    given.fake.account().forbidden = vec!["DELETE instances".to_owned()];
+    let failure = given.oracle.delete(RUNS).expect_err("still there");
+    assert!(!failure.is_gone() && failure.message.contains("may not delete"));
+    assert_eq!(given.oracle.list().expect("list").machines.len(), 2);
+    // Nor is one gone that may be listed and not looked at.
+    given.fake.account().forbidden = vec![format!("GET instances/{RUNS}")];
+    for failure in [
+        given.oracle.delete(RUNS).expect_err("hidden"),
+        given.oracle.get(RUNS).expect_err("hidden"),
+    ] {
+        assert!(!failure.is_gone(), "{}", failure.message);
+    }
+    // Where nothing may be listed either, nobody knows.
+    given.fake.account().forbidden = vec!["instances".to_owned()];
+    assert!(!given.oracle.delete(RUNS).expect_err("hidden").is_gone());
+    // Another action that lacks its right does not say that the machine is gone.
+    given.fake.account().forbidden = vec!["POST instances/".to_owned()];
+    assert!(!given.oracle.stop(RUNS).expect_err("no right").is_gone());
+
+    given.allow_all();
+    given.oracle.delete(RUNS).expect("deleted");
+    given.oracle.delete(RUNS).expect("gone already");
+    assert!(given.oracle.get(RUNS).expect_err("gone").is_gone());
+}
+
+#[test]
+fn a_new_machine_that_may_not_be_deleted_again_is_told() {
+    let given = empty(Settings::default());
+    let mut account = given.fake.account();
+    account.starts_meanwhile = Some(instance("own", "RUNNING", 1, &json!({})));
+    account.forbidden = vec!["DELETE instances".to_owned()];
+    drop(account);
+    // It is there, so this is no refusal.
+    let failure = given.make().expect_err("still there");
+    assert_eq!(failure.refused, None);
+    assert!(failure.message.contains("could not be deleted"));
+    assert_eq!(given.oracle.list().expect("list").machines.len(), 1);
+}
+
+#[test]
+fn machines_in_every_region_count() {
+    let given = empty(Settings::default());
+    let mut away = instance("away", "RUNNING", 1, &json!({}));
+    away["region"] = AWAY.into();
+    given.fake.account().add("instances", away);
+    assert_eq!(given.refused().0, "limit");
+    let small = given.oracle.create_once(&request("b1", Some("small")));
+    assert!(small.expect("made").made.is_some());
+
+    // A region that cannot be asked may have some.
+    let given = empty(Settings::default());
+    given.fake.account().is_away_silent = true;
+    let (reason, message) = given.refused();
+    assert_eq!(reason, "impossible");
+    assert!(message.contains("not known"), "{message}");
+    assert_eq!(given.fake.account().changes, [""; 0]);
+}
+
+#[test]
+fn a_new_machine_only_stays_when_all_can_be_counted_again() {
+    // Its own disk does not count twice while it is being made.
+    let given = empty(Settings::default());
+    let disk = |size: u32| json!({ "id": "v", "compartmentId": TENANCY, "sizeInGBs": size });
+    given.fake.account().add("volumes", disk(150));
+    assert!(given.make().expect("made").made.is_some());
+
+    let given = empty(Settings::default());
+    given.fake.account().disk_meanwhile = Some(disk(151));
+    assert_eq!(given.refused().0, "limit");
+    assert_eq!(given.oracle.list().expect("list").machines.len(), 0);
+
+    let given = empty(Settings::default());
+    given.fake.account().breaks_meanwhile = Some("usage".to_owned());
+    let (reason, message) = given.refused();
+    assert_eq!(reason, "impossible");
+    assert!(message.contains("deleted again"), "{message}");
+    given.allow_all();
+    assert_eq!(given.oracle.list().expect("list").machines.len(), 0);
+}
+
+#[test]
+fn the_network_stays_while_anything_else_is_in_it() {
+    let other = "ocid1.compartment.oc1..other";
+    let kinds = [
+        "instances",
+        "subnets",
+        "natGateways",
+        "securityLists",
+        "networkSecurityGroups",
+        "subnets elsewhere",
+    ];
+    for kind in kinds {
+        let given = empty(Settings::default());
+        let made = given.make().expect("made").made.expect("machine");
+        let mut account = given.fake.account();
+        let network = account.all("vcns")[0]["id"].clone();
+        let mut own = json!({ "id": "own", "compartmentId": TENANCY, "vcnId": network });
+        if kind == "instances" {
+            own = instance("own", "STOPPED", 1, &json!({}));
+            own["createVnicDetails"]["subnetId"] = account.all("subnets")[0]["id"].clone();
+        } else if kind == "subnets elsewhere" {
+            own["compartmentId"] = other.into();
+            account.add("compartments", json!({ "id": other }));
+        }
+        account.add(kind.split(' ').next().expect("kind"), own.clone());
+        drop(account);
+        given.oracle.delete(&made.id).expect("deleted");
+        given.wait_until("an end of tidying", |given| !given.is_tidying());
+        let changes = given.fake.account().changes.clone();
+        let deleted = changes.iter().filter(|it| it.starts_with("DELETE"));
+        assert_eq!(deleted.count(), 1, "{kind}: only the machine goes");
+
+        // Once it is out, the next list goes on.
+        let mut account = given.fake.account();
+        for things in account.things.values_mut() {
+            things.retain(|one| one["id"] != own["id"]);
+        }
+        drop(account);
+        given.oracle.list().expect("list");
+        given.wait_until("the network going", Stage::is_network_gone);
+    }
+}
+
+#[test]
+fn what_the_user_added_to_the_network_stays_and_nothing_comes_twice() {
+    let given = empty(Settings::default());
+    let small = |attempt| {
+        let made = given.oracle.create_once(&request(attempt, Some("small")));
+        assert!(made.expect("made").made.is_some());
+    };
+    small("a1");
+    let rule = json!({ "direction": "INGRESS", "protocol": "6", "source": "10.0.0.0/8" });
+    let mut account = given.fake.account();
+    for (kind, rules) in [
+        ("securityLists", "ingressSecurityRules"),
+        ("routeTables", "routeRules"),
+        ("networkSecurityGroups", "rules"),
+    ] {
+        for thing in account.things.get_mut(kind).expect("made") {
+            let rules = thing[rules].as_array_mut();
+            if let Some(rules) = rules {
+                rules.push(rule.clone());
+            }
+        }
+    }
+    let parts = |account: &service::Account| {
+        let mut all = account.things.clone();
+        all.remove("instances");
+        all.remove("bootVolumes");
+        all
+    };
+    let before = parts(&account);
+    drop(account);
+    small("b1");
+    assert_eq!(parts(&given.fake.account()), before);
+}
+
+#[test]
+fn another_ssh_from_changes_nothing_for_machines_that_are_there() {
+    let given = empty(Settings {
+        ssh_from: vec!["203.0.113.7/32".to_owned()],
+        ..Settings::default()
+    });
+    let small = |oracle: &Arc<Oracle>, attempt| {
+        let made = oracle.create_once(&request(attempt, Some("small")));
+        made.expect("made").made.expect("machine").id
+    };
+    let lets_in = |id: &str| {
+        let things = given.fake.account().things.clone();
+        let machine = things["instances"].iter().find(|one| one["id"] == id);
+        let groups = &machine.expect("there")["createVnicDetails"]["nsgIds"];
+        let mut all = things["networkSecurityGroups"].iter();
+        let group = all.find(|group| *groups == json!([group["id"]]));
+        let rules = group.expect("group")["rules"].as_array().expect("rules");
+        rules
+            .iter()
+            .map(|rule| rule["source"].to_string())
+            .collect::<Vec<_>>()
+    };
+    let first = small(&given.oracle, "a1");
+    let open = given.with(Settings::default());
+    let second = small(&open, "b1");
+    assert_eq!(lets_in(&first), [r#""203.0.113.7/32""#]);
+    assert_eq!(lets_in(&second), [r#""0.0.0.0/0""#]);
+    given.oracle.delete(&first).expect("deleted");
+    given.oracle.delete(&second).expect("deleted");
+    given.wait_until("the network going", Stage::is_network_gone);
+}
+
+#[test]
+fn machines_that_other_settings_hide_are_told() {
+    let given = empty(Settings::default());
+    let made = given.make().expect("made").made.expect("machine");
+    assert_eq!(given.oracle.list().expect("list").problems, [""; 0]);
+    let other = given.with(Settings {
+        compartment: Some("ocid1.compartment.oc1..other".to_owned()),
+        ..Settings::default()
+    });
+    let list = other.list().expect("list");
+    assert_eq!(list.machines.len(), 0);
+    assert!(
+        list.problems[0].contains("1 machine is not shown"),
+        "{:?}",
+        list.problems
+    );
+    // It is not gone, and it is not deleted from there.
+    for failure in [
+        other.get(&made.id).expect_err("elsewhere"),
+        other.delete(&made.id).expect_err("elsewhere"),
+    ] {
+        assert!(!failure.is_gone() && failure.message.contains("another account"));
+    }
+    // With the first settings again, it is there, and once deleted nobody misses it.
+    given.oracle.delete(&made.id).expect("deleted");
+    assert_eq!(other.list().expect("list").problems, [""; 0]);
 }
 
 #[test]

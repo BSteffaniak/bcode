@@ -55,7 +55,12 @@ impl Oracle {
         let money = if settings.paid {
             format!("it may cost money, and so may {NOT_INCLUDED}")
         } else {
-            format!("only what is always free is made; {NOT_INCLUDED} would cost money")
+            // Two days of what is free, at the list price, are 1.82 USD.
+            format!(
+                "only what is always free is made. Oracle's bill is up to two days late, so what ran in \
+                 these days and is deleted is not counted, which can cost up to 2 USD; {NOT_INCLUDED} \
+                 would cost money too"
+            )
         };
         let create = format!("{money}. It runs until you stop it. {RECLAIM}");
         let abilities = [
@@ -79,7 +84,7 @@ impl Oracle {
             (Ability::Check, can.clone()),
             (
                 Ability::SignIn,
-                with("in the browser of this computer".into()),
+                with("in the browser of this computer, unless `oci` is signed in already".into()),
             ),
             (
                 Ability::SignOut,

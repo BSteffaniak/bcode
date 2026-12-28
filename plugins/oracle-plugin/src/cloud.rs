@@ -4,6 +4,7 @@ use crate::{
     settings::{NOT_SIGNED_IN, is_region},
 };
 use bcode_machine_models::Refused;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
@@ -20,6 +21,9 @@ pub const SHAPE: &str = "VM.Standard.A1.Flex";
 /// The tag of everything that Bcode made, with what it is.
 pub const OURS: &str = "bcode";
 pub const MACHINE: &str = "machine";
+
+pub const ELSEWHERE: &str = "that is in another account or compartment of Oracle Cloud than the one \
+     that is configured now";
 
 /// Tags that the user sees at the service too.
 pub type Tags = BTreeMap<String, String>;
@@ -44,6 +48,10 @@ pub struct Instance {
     pub display_name: Option<String>,
     #[serde(default)]
     pub lifecycle_state: String,
+    #[serde(default)]
+    pub availability_domain: String,
+    #[serde(default)]
+    time_created: Option<String>,
     #[serde(default)]
     pub shape: String,
     #[serde(default)]
@@ -77,6 +85,10 @@ impl Instance {
         self.tag(OURS) == Some(MACHINE)
     }
 
+    pub fn made_at(&self) -> Option<DateTime<Utc>> {
+        self.time_created.as_ref()?.parse().ok()
+    }
+
     /// It is deleted, or about to be.
     pub fn is_gone(&self) -> bool {
         matches!(&*self.lifecycle_state, "TERMINATING" | "TERMINATED")
@@ -97,10 +109,8 @@ pub struct Thing {
 }
 
 impl Thing {
-    pub fn is_ours(&self) -> bool {
-        self.freeform_tags
-            .as_ref()
-            .is_some_and(|tags| tags.contains_key(OURS))
+    pub fn tag(&self, name: &str) -> Option<&str> {
+        self.freeform_tags.as_ref()?.get(name).map(String::as_str)
     }
 
     pub fn is_there(&self) -> bool {
@@ -115,8 +125,7 @@ pub fn parsed<T: DeserializeOwned>(value: Value) -> Result<T, Failure> {
 impl Cloud {
     /// An address of the service for machines, disks and networks.
     pub fn compute(&self, path: &str) -> String {
-        let region = &self.region;
-        format!("https://iaas.{region}.oraclecloud.com/20160918/{path}")
+        compute_in(&self.region, path)
     }
 
     /// One of the service for the account.
@@ -137,9 +146,7 @@ impl Cloud {
         if project.is_none_or(|project| project == self.project()) {
             return Ok(());
         }
-        let message = "that is in another account or compartment of Oracle Cloud than the one that \
-             is configured now";
-        Err(Failure::failed(message).because(Refused::Impossible))
+        Err(Failure::failed(ELSEWHERE).because(Refused::Impossible))
     }
 
     pub fn send(&self, request: Request<'_>) -> Result<Answer, Failure> {
@@ -177,12 +184,10 @@ impl Cloud {
         self.ask(Method::Put, address, Some(body))
     }
 
-    /// Delete something. What is gone already is as wanted.
+    /// Ask to delete something. An error with `is_missing` leaves open whether it is gone, or the
+    /// sign-in may not delete it.
     pub fn delete(&self, address: &str) -> Result<(), Failure> {
-        match self.ask(Method::Delete, address, None) {
-            Err(failure) if !failure.is_gone() => Err(failure),
-            _ => Ok(()),
-        }
+        self.ask(Method::Delete, address, None).map(drop)
     }
 
     /// A whole list, whose address has a query.
@@ -217,9 +222,56 @@ impl Cloud {
         compartment: &str,
         filter: &str,
     ) -> Result<Vec<T>, Failure> {
+        self.listed_in(&self.region, kind, compartment, filter)
+    }
+
+    /// The same in any region.
+    pub fn listed_in<T: DeserializeOwned>(
+        &self,
+        region: &str,
+        kind: &str,
+        compartment: &str,
+        filter: &str,
+    ) -> Result<Vec<T>, Failure> {
         let compartment = encoded(compartment);
         let address = format!("{kind}?compartmentId={compartment}{filter}");
-        self.all(&self.compute(&address))
+        self.all(&compute_in(region, &address))
+    }
+
+    /// A machine as it is now, unless it is gone. The service gives the same answer when it is gone and
+    /// when the sign-in may not see it, so then the list decides.
+    pub fn instance(&self, id: &str) -> Result<Option<Value>, Failure> {
+        let address = self.compute(&format!("instances/{}", encoded(id)));
+        let missing = match self.get(&address) {
+            Err(failure) if failure.is_missing() => failure,
+            told => return told.map(Some),
+        };
+        let all: Vec<Instance> = self.listed("instances", &self.compartment, "")?;
+        let is_there = all.iter().any(|one| one.id == id && !one.is_gone());
+        if is_there { Err(missing) } else { Ok(None) }
+    }
+
+    /// Delete a machine with its disk. It succeeds only when the machine is gone or ends.
+    pub fn terminate(&self, id: &str) -> Result<(), Failure> {
+        let path = format!("instances/{}?preserveBootVolume=false", encoded(id));
+        match self.delete(&self.compute(&path)) {
+            Err(failure) if failure.is_missing() => {}
+            done => return done,
+        }
+        let left = self.instance(id)?.map(parsed::<Instance>).transpose()?;
+        if left.is_none_or(|left| left.is_gone()) {
+            return Ok(());
+        }
+        Err(Failure::failed(
+            "the sign-in of oci may not delete the machine, so it is still there; it needs the right \
+             to manage instances",
+        ))
+    }
+
+    /// Every region in which the account can have something, the home region among them.
+    pub fn regions(&self) -> Result<Vec<String>, Failure> {
+        let regions = subscriptions(self, &self.tenancy, &self.region)?;
+        Ok(regions.into_iter().map(|one| one.region_name).collect())
     }
 
     /// The machines that Bcode made here and that are not deleted.
@@ -318,28 +370,41 @@ impl Cloud {
     }
 }
 
-/// The home region of an account, asked in the region that is configured.
-pub fn home_region(service: &dyn Service, tenancy: &str, region: &str) -> Result<String, Failure> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Subscription {
-        region_name: String,
-        is_home_region: bool,
-    }
+fn compute_in(region: &str, path: &str) -> String {
+    format!("https://iaas.{region}.oraclecloud.com/20160918/{path}")
+}
+
+/// A region that an account uses.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Subscription {
+    region_name: String,
+    is_home_region: bool,
+}
+
+/// The regions of an account, asked in one of them.
+fn subscriptions(cloud: &Cloud, tenancy: &str, region: &str) -> Result<Vec<Subscription>, Failure> {
     let address = format!(
         "https://identity.{region}.oci.oraclecloud.com/20160918/tenancies/{}/regionSubscriptions",
         encoded(tenancy)
     );
-    let answer = service.send(Request {
-        method: Method::Get,
-        address: &address,
-        body: None,
-        token: None,
-        end: None,
-    })?;
-    let regions: Vec<Subscription> = parsed(answer.data)?;
-    let home = regions.into_iter().find(|one| one.is_home_region);
-    home.map(|one| one.region_name)
-        .filter(|name| is_region(name))
-        .ok_or_else(Failure::unexpected)
+    let regions: Vec<Subscription> = parsed(cloud.get(&address)?)?;
+    // The names become parts of addresses.
+    if regions.is_empty() || !regions.iter().all(|one| is_region(&one.region_name)) {
+        return Err(Failure::unexpected());
+    }
+    Ok(regions)
+}
+
+impl Cloud {
+    /// The same account in its home region, which never changes.
+    pub fn at_home(self) -> Result<Self, Failure> {
+        let regions = subscriptions(&self, &self.tenancy, &self.region)?;
+        let home = regions.into_iter().find(|one| one.is_home_region);
+        let home = home.ok_or_else(Failure::unexpected)?;
+        Ok(Self {
+            region: home.region_name,
+            ..self
+        })
+    }
 }

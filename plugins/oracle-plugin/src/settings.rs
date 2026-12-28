@@ -9,11 +9,16 @@ const PLUGIN_ID: &str = "bcode.oracle";
 pub const NOT_SIGNED_IN: &str = "oracle_signed_out";
 /// GB of a disk, unless configured. It is the least that Oracle documents for every image.
 const USUAL_DISK: u32 = 50;
+/// So many fit into a tag, by which the rules for them are found again.
+const MOST_NETWORKS: usize = 12;
 
 /// `[plugins.config."bcode.oracle"]`. All of it is optional.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    /// Whether the user wrote any of this, which allows to use the account of `oci`.
+    #[serde(skip)]
+    pub is_written: bool,
     /// Whether machines may cost money.
     pub paid: bool,
     /// The profile of the `oci` command to use. Its usual one otherwise.
@@ -29,6 +34,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            is_written: false,
             paid: false,
             profile: None,
             compartment: None,
@@ -55,16 +61,22 @@ impl Settings {
             .try_into()
             .map_err(|error: toml::de::Error| wrong(error.message()))?;
         settings.check()?;
-        Ok(settings)
+        Ok(Self {
+            is_written: true,
+            ..settings
+        })
     }
 
     fn check(&self) -> Result<(), Failure> {
         if !(USUAL_DISK..=32_768).contains(&self.disk_gb) {
             return Err(wrong("disk_gb is at least 50 and at most 32768"));
         }
-        if self.ssh_from.is_empty() || !self.ssh_from.iter().all(|network| is_network(network)) {
+        if !(1..=MOST_NETWORKS).contains(&self.ssh_from.len())
+            || !self.ssh_from.iter().all(|network| is_network(network))
+        {
             return Err(wrong(
-                "ssh_from needs IPv4 networks such as \"203.0.113.7/32\"",
+                "ssh_from needs 1 to 12 IPv4 networks such as \"203.0.113.7/32\" or \
+                 \"203.0.113.0/24\"",
             ));
         }
         let compartment = self.compartment.as_deref();
@@ -84,7 +96,13 @@ fn is_network(text: &str) -> bool {
     let Some((address, bits)) = text.split_once('/') else {
         return false;
     };
-    address.parse::<std::net::Ipv4Addr>().is_ok() && bits.parse::<u8>().is_ok_and(|bits| bits <= 32)
+    let (Ok(address), Ok(bits)) = (address.parse::<std::net::Ipv4Addr>(), bits.parse::<u32>())
+    else {
+        return false;
+    };
+    // Oracle takes no address in place of its network.
+    let behind = u32::MAX.checked_shr(bits).unwrap_or_default();
+    bits <= 32 && address.to_bits() & behind == 0
 }
 
 /// Whether this is an identifier of Oracle's for such a thing, which is safe in an address.
@@ -119,6 +137,20 @@ pub fn config_file() -> PathBuf {
     )
 }
 
+/// The profile that `oci` uses: the configured one, or its usual one.
+pub fn profile_name(configured: Option<&str>) -> String {
+    let from_environment = std::env::var("OCI_CLI_PROFILE").ok();
+    let name = configured.or(from_environment.as_deref());
+    let name = name.filter(|name| !name.is_empty());
+    name.unwrap_or("DEFAULT").to_owned()
+}
+
+/// Whether the file has a profile of this name, whatever is in it.
+pub fn has_profile(file: &Path, profile: &str) -> bool {
+    let header = format!("[{profile}]");
+    std::fs::read_to_string(file).is_ok_and(|text| text.lines().any(|line| line.trim() == header))
+}
+
 impl Login {
     /// The login of a profile.
     pub fn read(file: &Path, profile: Option<&str>) -> Result<Self, Failure> {
@@ -126,11 +158,7 @@ impl Login {
             let message = format!("{what}; sign in with `bcode machine login oracle`");
             Failure::new(NOT_SIGNED_IN, message).because(Refused::Impossible)
         };
-        let from_environment = std::env::var("OCI_CLI_PROFILE").ok();
-        let profile = profile
-            .or(from_environment.as_deref())
-            .filter(|profile| !profile.is_empty())
-            .unwrap_or("DEFAULT");
+        let profile = &*profile_name(profile);
         let text = match std::fs::read_to_string(file) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -210,7 +238,15 @@ mod tests {
     #[test]
     fn nothing_costs_money_unless_it_is_configured() {
         let usual = read("").expect("settings");
-        assert_eq!(usual, Settings::default());
+        // That it is written at all allows to use the account.
+        assert!(usual.is_written && !Settings::default().is_written);
+        let written = Settings {
+            is_written: true,
+            ..Settings::default()
+        };
+        assert_eq!(usual, written);
+        let many = vec!["\"10.0.0.0/8\""; 13].join(",");
+        read(&format!("ssh_from = [{many}]")).expect_err("too many");
         assert!(!usual.paid);
         assert!(read("paid = true").expect("settings").paid);
         for odd in [
@@ -219,6 +255,9 @@ mod tests {
             "ssh_from = []",
             "ssh_from = [\"home\"]",
             "ssh_from = [\"10.0.0.0/33\"]",
+            "ssh_from = [\"10.0.0.1/24\"]",
+            "ssh_from = [\"10.0.0.1/0\"]",
+            "is_written = true",
             "compartment = \"mine\"",
             "compartment = \"ocid1.compartment.oc1..a&b\"",
         ] {

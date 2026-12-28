@@ -14,6 +14,8 @@ use std::{
 };
 
 pub const NOT_FOUND: &str = "machine_not_found";
+/// The code when the service does not tell whether something is gone or may not be seen.
+const MISSING_OR_HIDDEN: &str = "oracle_not_found";
 pub const UNSUPPORTED: &str = "machine_unsupported";
 pub const FAILED: &str = "oracle_failed";
 /// The code when the command is not installed.
@@ -60,6 +62,12 @@ impl Failure {
         Self::failed("Oracle Cloud gave an unexpected answer")
     }
 
+    /// Something is not there, or the sign-in lacks the right to it. The service does not say which.
+    pub fn is_missing(&self) -> bool {
+        self.code == MISSING_OR_HIDDEN
+    }
+
+    /// The machine does not exist, for certain.
     pub fn is_gone(&self) -> bool {
         self.code == NOT_FOUND
     }
@@ -277,8 +285,8 @@ fn refused(status: u16, code: &str, message: &str) -> Failure {
     match (status, code) {
         (401, _) => Failure::new(NOT_SIGNED_IN, SIGNED_OUT).because(Refused::Impossible),
         (404, _) => Failure::new(
-            NOT_FOUND,
-            "that is not there, or the sign-in may not see it",
+            MISSING_OR_HIDDEN,
+            "Oracle Cloud says that this is not there, or that the sign-in of oci lacks the right to it",
         )
         .because(Refused::Impossible),
         (_, "LimitExceeded" | "QuotaExceeded") | (429, _) => {
@@ -483,7 +491,8 @@ mod tests {
             assert_eq!(failure.refused, refused, "{status} {code} {message}");
             assert_eq!(failure.retry_after, Some(7));
         }
-        assert!(told("404 Not Found", "NotAuthorizedOrNotFound", "").is_gone());
+        let missing = told("404 Not Found", "NotAuthorizedOrNotFound", "");
+        assert!(missing.is_missing() && !missing.is_gone());
         assert_eq!(encoded("Canonical Ubuntu/é"), "Canonical%20Ubuntu%2F%C3%A9");
     }
 }

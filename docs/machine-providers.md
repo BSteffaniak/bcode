@@ -30,7 +30,7 @@ bundled ones do.
 | `machine-sign-in-page/v1` | The page that a sign-in leads to, so that its address is there where no browser opens. |
 | `machine-projects/v1` | The projects that the service itself puts on a machine, with their directories, so that nobody clones them again. |
 | `machine-spending-limit/v1` | A limit at the service itself, which stops what would cost money: a question that leads the user to it, and a look whether it is set. |
-| `machine-reclaim/v1` | The service takes back machines that do too little, with their disks. |
+| `machine-reclaim/v1` | The service may take back machines that do too little. |
 
 `machine-sizes/v1`, `machine-room/v1` and `machine-attempts/v1` are for
 [choosing where a machine runs](machine-placement.md).
@@ -201,7 +201,7 @@ abilities, or of the commands of `bcode machine`.
 
 | What a user needs | Before | boat | codespaces | github | ssh | sprites | oracle |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Sign in: `login` | with the service's tool | added | added | added | No: `ssh` uses your keys | added, with a token that makes a narrower one | added, in the browser |
+| Sign in: `login` | with the service's tool | added | added | added | No: `ssh` uses your keys | added, with a token that makes a narrower one | added, in the browser, or by allowing the sign-in that `oci` has |
 | Sign out: `logout` | with the service's tool | added | No: other work uses the sign-in of `gh` too | No: other work uses the sign-in of `gh` too | No: there is none | added | No: it is the sign-in of `oci` |
 | Whether it works: `providers --check` | – | added | added | added, with each repository's workflow | added, asks every computer | added | added, with whether it is known what is free |
 | Create, with a size | present | present, sizes now listed | added, with what GitHub offers for the repository | present, sizes now listed | `add` instead | present, sizes listed | added, sizes listed |
@@ -230,7 +230,7 @@ For the choice of a place:
 | Interface | boat | codespaces | github | ssh | sprites | oracle |
 | --- | --- | --- | --- | --- | --- | --- |
 | `machine-sizes/v1` | Processors, memory, disk and price of the sizes that the plan has. The price is boat's own answer. A machine stops at its end. | Processors, memory and disk as GitHub tells them for the repository, and its list prices of December 2026. Nothing about its end, as GitHub ends none at a time. Only for that repository, as GitHub's terms say. | The usual runners, which are larger in a public repository, and free there. Elsewhere the price is not known. A machine stops at its end. | No | Processors, memory, disk, and the list prices of processors, memory and disk. The most for an hour has a guess for writing to the disk. A machine sleeps at its end. | Processors, memory and disk, on ARM. Free, or with `paid` the list price where nothing free is left. Nothing happens at its end. |
-| `machine-room/v1` | Running machines of the account and the most there can be, complete | Running codespaces of the account, complete, without the most there can be, as GitHub tells none. The free core-hours of the month, unless `allow_paid` is set: each machine takes what it can use until GitHub stops it after 12 hours. | Jobs of the owner in the repositories in use, and those on macOS apart. GitHub tells no limit and no jobs of other repositories. | No | No: Fly.io does not tell | What is always free: processors, memory, disk, and the hours of this month, with everything the account uses. A pool that cannot be read is not complete, and then nothing is made. |
+| `machine-room/v1` | Running machines of the account and the most there can be, complete | Running codespaces of the account, complete, without the most there can be, as GitHub tells none. The free core-hours of the month, unless `allow_paid` is set: each machine takes what it can use until GitHub stops it after 12 hours. | Jobs of the owner in the repositories in use, and those on macOS apart. GitHub tells no limit and no jobs of other repositories. | No | No: Fly.io does not tell | What is always free: processors, memory, disk, and the hours of this month, with everything the account uses. The hours are not complete, as the bill comes up to two days late. Where a pool cannot be read, nothing is made. |
 | `machine-attempts/v1` | By a label. A copy that boat does not rename keeps its first name | By a mark in the name. Bcode shortens a name that is too long | By the name of the run, with a workflow that has the input `attempt` | No | No: the limited token may put no mark on a sprite | By a tag, and a retry token for each part of the region |
 
 **Why `ssh` has none of them.** They are about a machine that is made: which size to take, whether there is a

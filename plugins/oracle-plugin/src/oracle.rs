@@ -1,15 +1,15 @@
 //! The machines of one account, through its `oci` command.
 use crate::{
-    cloud::{Cloud, Instance, MACHINE, OURS, SHAPE, home_region, parsed},
+    cloud::{Cloud, ELSEWHERE, Instance, MACHINE, OURS, SHAPE, parsed},
     free::{self, Need},
-    network,
+    network::{self, Left, Place},
     oci::{FAILED, Failure, INSTALL, NOT_FOUND, Oci, SIGNED_OUT, Service, UNSUPPORTED, encoded},
-    settings::{Login, NOT_SIGNED_IN, Settings, config_file, is_ocid},
+    settings::{Login, NOT_SIGNED_IN, Settings, config_file, has_profile, is_ocid, profile_name},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bcode_machine_models::{
-    AccountCheck, Machine, MachineCommand, MachineCreateRequest, MachineProviderInfo, MachineState,
-    Refused,
+    AccountCheck, Machine, MachineCommand, MachineCreateRequest, MachineList, MachineProviderInfo,
+    MachineState, Refused,
 };
 use bcode_machine_ssh::{Access, Answer, HostKey, cloud_config};
 use std::{
@@ -38,6 +38,22 @@ const SET_UP: &str = "test -e /var/lib/cloud/instance/boot-finished";
 const PACKAGES: [&str; 2] = ["git", "curl"];
 /// How long to go on removing the network. Machines take a minute or two until they are gone.
 const TIDYING: Duration = Duration::from_mins(15);
+/// So many looks in a row have to find something of the user's in the network before it is left to
+/// them, as the addresses of a deleted machine go a moment after it.
+const LOOKS: usize = 20;
+/// How long a new machine may be missing in the service's list.
+const LISTED_AFTER: Duration = Duration::from_mins(10);
+const NOT_ALLOWED: &str = "`oci` is signed in to Oracle Cloud here, but Bcode only uses that account \
+     once you say so: `bcode machine login oracle`";
+/// Signs in where that is needed, and then notes that the user allowed the account. It gets a question
+/// that has to be answered first, the file to note it in, the profile, and the command.
+const SIGN_IN: &str = r#"question=$1 note=$2 profile=$3; shift 3
+if [ -n "$question" ]; then
+    printf '%s [y/N] ' "$question" >&2; read -r answer
+    case $answer in [yY] | [yY][eE][sS]) ;; *) echo 'nothing was changed' >&2; exit 1 ;; esac
+fi
+if [ "$#" -gt 0 ]; then "$@" || exit 1; fi
+printf %s "$profile" >"$note""#;
 const ONLY_THERE: &str = "only the computer that made this machine has the key for it";
 
 /// What a size has, and whether only paid ones are so large.
@@ -151,6 +167,15 @@ fn unsaved(error: &io::Error) -> Failure {
     Failure::failed(message).because(Refused::Impossible)
 }
 
+/// Write a file of what this computer remembers.
+fn note(path: &Path, text: &str) -> io::Result<()> {
+    let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    bcode_confined_fs::create_private_dir_all(directory)?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    io::Write::write_all(&mut file, text.as_bytes())?;
+    bcode_confined_fs::persist(file, path).map(drop)
+}
+
 /// Whether a program is installed.
 fn is_installed(program: &Path) -> bool {
     if program.components().count() > 1 {
@@ -165,49 +190,94 @@ impl Oracle {
         self.settings.clone().map_or_else(Settings::load, Ok)
     }
 
-    /// The sign-in, as far as it can be seen without asking the service.
+    /// The sign-in that Bcode may use, as far as it can be seen without asking the service.
     fn login(&self) -> Result<(Settings, Login), Failure> {
         let settings = self.settings()?;
         if !is_installed(&self.program) {
             return Err(Failure::new(crate::oci::MISSING, INSTALL).because(Refused::Impossible));
         }
         let login = Login::read(&self.config_file, settings.profile.as_deref())?;
+        self.take_consent(&settings, &login)
+            .map_err(|error| unsaved(&error))?;
+        if !self.may_use(&settings, &login) {
+            return Err(Failure::new(NOT_SIGNED_IN, NOT_ALLOWED).because(Refused::Impossible));
+        }
         Ok((settings, login))
     }
 
-    /// The account in its home region.
-    pub fn open(&self) -> Result<(Settings, Cloud), Failure> {
-        let (settings, login) = self.login()?;
+    /// The account of a sign-in, in its home region.
+    fn account(&self, settings: &Settings, login: &Login) -> Result<Cloud, Failure> {
         let service = self.service.clone().unwrap_or_else(|| {
             let (program, file) = (self.program.clone(), self.config_file.clone());
-            Arc::new(Oci::new(program, file, &settings, &login))
+            Arc::new(Oci::new(program, file, settings, login))
         });
-        let known = |homes: &Mutex<BTreeMap<String, String>>| {
-            let homes = homes.lock().unwrap_or_else(PoisonError::into_inner);
-            homes.get(&login.tenancy).cloned()
-        };
-        let region = if let Some(region) = known(&self.homes) {
-            region
-        } else {
-            let region = home_region(&*service, &login.tenancy, &login.region);
-            let region = region.inspect_err(|failure| {
-                if failure.code == NOT_SIGNED_IN {
-                    self.signed_out.store(true, Ordering::Relaxed);
-                }
-            })?;
-            let mut homes = self.homes.lock().unwrap_or_else(PoisonError::into_inner);
-            homes.insert(login.tenancy.clone(), region.clone());
-            region
-        };
         let compartment = settings.compartment.clone();
         let cloud = Cloud {
             service,
             compartment: compartment.unwrap_or_else(|| login.tenancy.clone()),
-            tenancy: login.tenancy,
-            region,
+            tenancy: login.tenancy.clone(),
+            region: login.region.clone(),
             signed_out: self.signed_out.clone(),
         };
+        let known = {
+            let homes = self.homes.lock().unwrap_or_else(PoisonError::into_inner);
+            homes.get(&login.tenancy).cloned()
+        };
+        if let Some(region) = known {
+            return Ok(Cloud { region, ..cloud });
+        }
+        let cloud = cloud.at_home()?;
+        let mut homes = self.homes.lock().unwrap_or_else(PoisonError::into_inner);
+        homes.insert(login.tenancy.clone(), cloud.region.clone());
+        drop(homes);
+        Ok(cloud)
+    }
+
+    /// The account that is used, in its home region.
+    pub fn open(&self) -> Result<(Settings, Cloud), Failure> {
+        let (settings, login) = self.login()?;
+        let cloud = self.account(&settings, &login)?;
         Ok((settings, cloud))
+    }
+
+    // ---- Whether the user allowed the account, which may be an employer's.
+
+    fn allowed_file(&self, tenancy: &str) -> PathBuf {
+        self.state.join("allowed").join(tenancy)
+    }
+
+    /// The file in which the sign-in notes the profile whose account is allowed from then on.
+    fn consent_file(&self) -> PathBuf {
+        self.state.join("consent")
+    }
+
+    /// Note the account that the sign-in was for.
+    fn take_consent(&self, settings: &Settings, login: &Login) -> io::Result<()> {
+        let file = self.consent_file();
+        let profile = match std::fs::read_to_string(&file) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            read => read?,
+        };
+        if profile == profile_name(settings.profile.as_deref()) {
+            note(&self.allowed_file(&login.tenancy), "")?;
+        }
+        match std::fs::remove_file(file) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    fn may_use(&self, settings: &Settings, login: &Login) -> bool {
+        settings.is_written || self.allowed_file(&login.tenancy).is_file()
+    }
+
+    /// Whether the user ever wanted this. The `oci` command alone may be there for other things.
+    fn is_set_up(&self) -> bool {
+        // Settings with a mistake were written too.
+        self.settings().map_or(true, |settings| {
+            let login = Login::read(&self.config_file, settings.profile.as_deref());
+            settings.is_written || login.is_ok_and(|login| self.may_use(&settings, &login))
+        })
     }
 
     pub fn describe(&self) -> MachineProviderInfo {
@@ -216,8 +286,7 @@ impl Oracle {
         MachineProviderInfo {
             provider_id: "oracle".to_owned(),
             display_name: "Oracle Cloud".to_owned(),
-            // Whoever has neither the command nor a sign-in never wanted this.
-            not_set_up: !self.config_file.is_file(),
+            not_set_up: !self.is_set_up(),
             problem: problem.or_else(|| was_refused.then(|| SIGNED_OUT.to_owned())),
             existing: false,
             no_copies: true,
@@ -232,45 +301,66 @@ impl Oracle {
         }
     }
 
-    /// The command that signs in, which has the user's terminal.
+    /// The command that signs in where that is needed, and notes that the account may be used. It has
+    /// the user's terminal, unless it is to take a token.
     pub fn sign_in(&self, token: bool) -> Result<MachineCommand, Failure> {
-        if token {
-            let says = "Oracle Cloud has no token to give here; use `bcode machine login oracle` in a \
-                 terminal";
-            let args = ["-c", r#"printf '%s\n' "$0" >&2; exit 1"#, says];
-            return Ok(MachineCommand {
-                program: "sh".to_owned(),
-                args: args.map(str::to_owned).to_vec(),
-            });
-        }
         let settings = self.settings()?;
         if !is_installed(&self.program) {
             return Err(Failure::new(crate::oci::MISSING, INSTALL));
         }
-        // One with a token is made anew as such.
+        let profile = profile_name(settings.profile.as_deref());
         let login = Login::read(&self.config_file, settings.profile.as_deref());
-        let mut args = match login {
-            Ok(login) if login.is_session => {
-                vec!["session", "authenticate", "--region", &login.region]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect()
+        let refused = match &login {
+            Ok(login) => {
+                let cloud = self.account(&settings, login);
+                // The home region may be known, and the service is to be asked now.
+                cloud.and_then(|cloud| cloud.regions()).err()
             }
-            _ => vec!["setup".to_owned(), "bootstrap".to_owned()],
+            Err(failure) => Some(failure.clone()),
         };
-        let profile = settings
-            .profile
-            .or_else(|| std::env::var("OCI_CLI_PROFILE").ok())
-            .filter(|profile| !profile.is_empty());
-        let profile = profile.unwrap_or_else(|| "DEFAULT".to_owned());
-        args.extend(["--profile-name".to_owned(), profile]);
-        args.push("--config-location".to_owned());
-        args.push(self.config_file.display().to_string());
+        let file = self.config_file.display().to_string();
+        let command: Vec<String> = match &refused {
+            None => Vec::new(),
+            Some(failure) if failure.code != NOT_SIGNED_IN => return Err(failure.clone()),
+            Some(_) if token => {
+                let says = "Oracle Cloud has no token to give here; use `bcode machine login oracle` \
+                     in a terminal";
+                let args = ["-c", r#"printf '%s\n' "$0" >&2; exit 1"#, says];
+                return Ok(MachineCommand {
+                    program: "sh".to_owned(),
+                    args: args.map(str::to_owned).to_vec(),
+                });
+            }
+            Some(_) => {
+                let program = self.program.display().to_string();
+                let how: &[&str] = match &login {
+                    // One with a token is made anew as such.
+                    Ok(login) if login.is_session => {
+                        &["session", "authenticate", "--region", &login.region]
+                    }
+                    _ => &["setup", "bootstrap"],
+                };
+                let of = ["--profile-name", &profile, "--config-location", &file];
+                let words = std::iter::once(&*program).chain(how.iter().copied());
+                words.chain(of).map(str::to_owned).collect()
+            }
+        };
+        let question = if !command.is_empty() && has_profile(&self.config_file, &profile) {
+            format!(
+                "The profile {profile} in {file} does not work. Replace it with a new sign-in? Other \
+                 programs that use it get the new one too."
+            )
+        } else {
+            String::new()
+        };
+        bcode_confined_fs::create_private_dir_all(&self.state).map_err(|error| unsaved(&error))?;
         // What the service said of the last one is no longer so.
         self.signed_out.store(false, Ordering::Relaxed);
+        let note = self.consent_file().display().to_string();
+        let args = ["-c", SIGN_IN, "sh", &question, &note, &profile].map(str::to_owned);
         Ok(MachineCommand {
-            program: self.program.display().to_string(),
-            args,
+            program: "sh".to_owned(),
+            args: args.into_iter().chain(command).collect(),
         })
     }
 
@@ -290,7 +380,7 @@ impl Oracle {
         problems.extend(cloud.machines().err().map(|failure| failure.message));
         if !settings.paid {
             let pools = free::pools(&free::used(&cloud), SIZES[1].need(&settings));
-            let unknown = pools.iter().filter(|pool| !pool.complete);
+            let unknown = pools.iter().filter(|pool| pool.used.is_none());
             problems.extend(unknown.map(|pool| {
                 let title = &pool.title;
                 format!("it is not known how much is used of the {title}, so no machine is made")
@@ -317,12 +407,7 @@ impl Oracle {
     }
 
     fn set_ready(&self, id: &str, address: &str) -> io::Result<()> {
-        let path = self.ready_file(id);
-        let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        bcode_confined_fs::create_private_dir_all(directory)?;
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        io::Write::write_all(&mut file, address.as_bytes())?;
-        bcode_confined_fs::persist(file, &path).map(drop)
+        note(&self.ready_file(id), address)
     }
 
     fn unready(&self, id: &str) {
@@ -345,30 +430,96 @@ impl Oracle {
         lock().map_err(|error| unsaved(&error))
     }
 
-    /// It is there as long as the network may be, in the account that it names.
-    fn network_file(&self) -> PathBuf {
-        self.state.join("network")
+    /// It is there as long as the network may be, in this account and compartment.
+    fn network_file(&self, cloud: &Cloud) -> PathBuf {
+        self.state.join("networks").join(cloud.project())
+    }
+
+    /// The file that says in which account and compartment a machine was made.
+    fn made_file(&self, id: &str) -> PathBuf {
+        self.state.join("made").join(id)
+    }
+
+    fn made_in(&self, id: &str) -> Option<String> {
+        std::fs::read_to_string(self.made_file(id)).ok()
+    }
+
+    /// Remember where machines are, so that they are still told of when another place is configured.
+    fn remember(&self, cloud: &Cloud, instances: &[Instance]) -> io::Result<()> {
+        for one in instances.iter().filter(|one| is_ocid(&one.id, "instance")) {
+            if self.made_in(&one.id).is_none() {
+                note(&self.made_file(&one.id), &cloud.project())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Forget a machine that is gone, or as good as.
+    fn forget(&self, id: &str) {
+        self.unready(id);
+        // It is of no use, and does no harm.
+        let _ = self.access.forget(id);
+        let _ = std::fs::remove_file(self.made_file(id));
+    }
+
+    /// How many machines are in another account or compartment than this one, whose machines are these.
+    fn elsewhere(&self, cloud: &Cloud, instances: &[Instance]) -> io::Result<usize> {
+        let made = match std::fs::read_dir(self.state.join("made")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            made => made?,
+        };
+        let mut count = 0;
+        for one in made {
+            let one = one?;
+            let name = one.file_name();
+            let Some(id) = name.to_str().filter(|id| is_ocid(id, "instance")) else {
+                continue;
+            };
+            let Some(project) = self.made_in(id) else {
+                continue;
+            };
+            if project != cloud.project() {
+                count += 1;
+            } else if !instances.iter().any(|instance| instance.id == id) {
+                // One that was just forgotten has none.
+                let made = one.metadata().and_then(|file| file.modified()).ok();
+                let age = made.and_then(|made| made.elapsed().ok());
+                if age.is_some_and(|age| age > LISTED_AFTER) {
+                    self.forget(id);
+                }
+            }
+        }
+        Ok(count)
     }
 
     // ---- Machines.
 
     /// One that Bcode made here, and that is not deleted.
-    fn instance(cloud: &Cloud, id: &str) -> Result<Instance, Failure> {
+    fn instance(&self, cloud: &Cloud, id: &str) -> Result<Instance, Failure> {
         let gone =
             || Failure::new(NOT_FOUND, "there is no such machine").because(Refused::Impossible);
+        let elsewhere = || Failure::failed(ELSEWHERE).because(Refused::Impossible);
         if !is_ocid(id, "instance") {
             return Err(gone());
         }
-        let address = cloud.compute(&format!("instances/{}", encoded(id)));
-        let instance = cloud
-            .get(&address)
-            .map_err(|failure| if failure.is_gone() { gone() } else { failure })?;
-        let compartment = instance["compartmentId"] == *cloud.compartment;
+        // From here it would look as if it were gone.
+        if self
+            .made_in(id)
+            .is_some_and(|project| project != cloud.project())
+        {
+            return Err(elsewhere());
+        }
+        let instance = cloud.instance(id)?.ok_or_else(gone)?;
+        let is_here = instance["compartmentId"] == *cloud.compartment;
         let instance: Instance = parsed(instance)?;
-        if !compartment || !instance.is_ours() || instance.is_gone() {
+        if !instance.is_ours() || instance.is_gone() {
             return Err(gone());
         }
-        Ok(instance)
+        if is_here {
+            Ok(instance)
+        } else {
+            Err(elsewhere())
+        }
     }
 
     /// Words of this computer's key by which a machine that it opens is recognised.
@@ -468,21 +619,39 @@ impl Oracle {
         }
     }
 
-    pub fn list(self: &Arc<Self>) -> Result<Vec<Machine>, Failure> {
+    pub fn list(self: &Arc<Self>) -> Result<MachineList, Failure> {
         let (_, cloud) = self.open()?;
         let instances = cloud.machines()?;
         if instances.is_empty() {
             self.tidy(&cloud);
         }
-        Ok(instances
-            .iter()
-            .map(|one| self.machine(&cloud, one))
-            .collect())
+        let elsewhere = self
+            .remember(&cloud, &instances)
+            .and_then(|()| self.elsewhere(&cloud, &instances))
+            .map_err(|error| unsaved(&error))?;
+        let are = match elsewhere {
+            0 => None,
+            1 => Some("1 machine is".to_owned()),
+            more => Some(format!("{more} machines are")),
+        };
+        let problems = are.map(|are| {
+            format!(
+                "{are} not shown, in another account or compartment of Oracle Cloud than the one that \
+                 is configured now; a machine there may still run"
+            )
+        });
+        Ok(MachineList {
+            machines: instances
+                .iter()
+                .map(|one| self.machine(&cloud, one))
+                .collect(),
+            problems: problems.into_iter().collect(),
+        })
     }
 
     pub fn get(&self, id: &str) -> Result<Machine, Failure> {
         let (_, cloud) = self.open()?;
-        Ok(self.machine(&cloud, &Self::instance(&cloud, id)?))
+        Ok(self.machine(&cloud, &self.instance(&cloud, id)?))
     }
 
     pub fn reach(&self, id: &str, terminal: bool) -> Result<MachineCommand, Failure> {
@@ -494,7 +663,7 @@ impl Oracle {
             return Ok(connection.command(terminal));
         }
         let (_, cloud) = self.open()?;
-        let instance = Self::instance(&cloud, id)?;
+        let instance = self.instance(&cloud, id)?;
         if !self.opens(&instance) {
             return Err(Failure::failed(ONLY_THERE));
         }
@@ -514,7 +683,7 @@ impl Oracle {
     pub fn start(&self, id: &str) -> Result<Machine, Failure> {
         let (settings, cloud) = self.open()?;
         let _lock = self.locked()?;
-        let instance = Self::instance(&cloud, id)?;
+        let instance = self.instance(&cloud, id)?;
         match &*instance.lifecycle_state {
             "STOPPED" => {}
             "STOPPING" => {
@@ -536,7 +705,7 @@ impl Oracle {
 
     pub fn stop(&self, id: &str) -> Result<Machine, Failure> {
         let (_, cloud) = self.open()?;
-        let instance = Self::instance(&cloud, id)?;
+        let instance = self.instance(&cloud, id)?;
         if matches!(&*instance.lifecycle_state, "STOPPED" | "STOPPING") {
             return Ok(self.machine(&cloud, &instance));
         }
@@ -546,7 +715,7 @@ impl Oracle {
     /// Turn it off and on at once, which its system does not notice before.
     pub fn recover(&self, id: &str) -> Result<Machine, Failure> {
         let (_, cloud) = self.open()?;
-        if Self::instance(&cloud, id)?.lifecycle_state != "RUNNING" {
+        if self.instance(&cloud, id)?.lifecycle_state != "RUNNING" {
             return self.start(id);
         }
         self.act(&cloud, id, "RESET")
@@ -554,7 +723,7 @@ impl Oracle {
 
     pub fn rename(&self, id: &str, name: &str) -> Result<Machine, Failure> {
         let (_, cloud) = self.open()?;
-        Self::instance(&cloud, id)?;
+        self.instance(&cloud, id)?;
         let address = cloud.compute(&format!("instances/{}", encoded(id)));
         let instance = cloud.put(&address, serde_json::json!({ "displayName": name }))?;
         Ok(self.machine(&cloud, &parsed(instance)?))
@@ -562,15 +731,13 @@ impl Oracle {
 
     pub fn delete(self: &Arc<Self>, id: &str) -> Result<(), Failure> {
         let (_, cloud) = self.open()?;
-        match Self::instance(&cloud, id) {
-            Ok(_) => terminate(&cloud, id)?,
+        match self.instance(&cloud, id) {
+            Ok(_) => cloud.terminate(id)?,
             Err(failure) if failure.is_gone() => {}
             Err(failure) => return Err(failure),
         }
         if is_ocid(id, "instance") {
-            self.unready(id);
-            // It is of no use, and does no harm.
-            let _ = self.access.forget(id);
+            self.forget(id);
         }
         self.tidy(&cloud);
         Ok(())
@@ -581,35 +748,45 @@ impl Oracle {
     /// Remove the network beside everything else, as that takes until the last machine is gone. When
     /// this process ends before, the next one that lists the machines goes on.
     pub fn tidy(self: &Arc<Self>, cloud: &Cloud) {
-        let place = std::fs::read_to_string(self.network_file());
-        // Another account's stays until that is signed in again.
-        if !place.is_ok_and(|place| place == cloud.project())
-            || self.is_tidying.swap(true, Ordering::AcqRel)
-        {
+        if !self.network_file(cloud).is_file() || self.is_tidying.swap(true, Ordering::AcqRel) {
             return;
         }
         let (oracle, cloud) = (self.clone(), cloud.clone());
         std::thread::spawn(move || {
             let end = Instant::now() + TIDYING;
-            // Something may still hold it, or the service does not answer. Then it is tried again.
-            while !oracle.tidied(&cloud).unwrap_or(false) && Instant::now() < end {
+            let mut others = 0;
+            while others < LOOKS && Instant::now() < end {
+                match oracle.tidied(&cloud) {
+                    Ok(Left::Nothing) => break,
+                    Ok(Left::Others) => others += 1,
+                    // The service may not have answered. Then it is tried again.
+                    Ok(Left::Some) | Err(_) => others = 0,
+                }
                 std::thread::sleep(oracle.pause);
             }
             oracle.is_tidying.store(false, Ordering::Release);
         });
     }
 
-    /// Do what can be done now, and tell whether there is nothing more to do.
-    fn tidied(&self, cloud: &Cloud) -> Result<bool, Failure> {
+    /// Do what can be done now, and tell what is left to do.
+    fn tidied(&self, cloud: &Cloud) -> Result<Left, Failure> {
         let _lock = self.locked()?;
-        if !cloud.machines()?.is_empty() {
-            return Ok(true);
+        let mut machines: Vec<Instance> = cloud.listed("instances", &cloud.compartment, "")?;
+        machines.retain(Instance::is_ours);
+        if machines.iter().any(|one| !one.is_gone()) {
+            return Ok(Left::Nothing);
         }
-        let is_gone = network::remove(cloud)?;
-        if is_gone {
-            std::fs::remove_file(self.network_file()).map_err(|error| unsaved(&error))?;
+        if machines
+            .iter()
+            .any(|one| one.lifecycle_state == "TERMINATING")
+        {
+            return Ok(Left::Some);
         }
-        Ok(is_gone)
+        let left = network::remove(cloud)?;
+        if left == Left::Nothing {
+            std::fs::remove_file(self.network_file(cloud)).map_err(|error| unsaved(&error))?;
+        }
+        Ok(left)
     }
 
     /// Make a machine for an attempt. A failure with a reason means that there is none.
@@ -655,10 +832,9 @@ impl Oracle {
         }
         let image = cloud.image().map_err(certain)?;
         let domains = cloud.domains().map_err(certain)?;
-        let noted = bcode_confined_fs::create_private_dir_all(&self.state)
-            .and_then(|()| std::fs::write(self.network_file(), cloud.project()));
-        noted.map_err(|error| unsaved(&error))?;
-        let subnet = network::ensure(cloud, &settings.ssh_from, self.pause).map_err(certain)?;
+        note(&self.network_file(cloud), "").map_err(|error| unsaved(&error))?;
+        let Place { subnet, group } =
+            network::ensure(cloud, &settings.ssh_from, self.pause).map_err(certain)?;
         let host_key = HostKey::random().map_err(|error| unsaved(&error))?;
         let key = self.access.public_key().map_err(|error| unsaved(&error))?;
         let opened_by = self.own_key().map_err(|error| unsaved(&error))?;
@@ -675,7 +851,9 @@ impl Oracle {
                     "imageId": image,
                     "bootVolumeSizeInGBs": settings.disk_gb,
                 },
-                "createVnicDetails": { "subnetId": subnet, "assignPublicIp": true },
+                "createVnicDetails": {
+                    "subnetId": subnet, "nsgIds": [group], "assignPublicIp": true,
+                },
                 "metadata": { "ssh_authorized_keys": key, "user_data": setup },
                 // Only programs that ask as they should learn what is in there.
                 "instanceOptions": { "areLegacyImdsEndpointsDisabled": true },
@@ -698,7 +876,8 @@ impl Oracle {
             let part: String = part.chars().take(24).collect();
             match cloud.launch(body(domain), &format!("{attempt}-{part}"), end) {
                 Ok(instance) => {
-                    // Without it, it is learnt from the tag.
+                    // Without these, they are learnt from the service.
+                    let _ = self.remember(cloud, std::slice::from_ref(&instance));
                     let _ = self.access.trust(&instance.id, &host_key.public);
                     return self.stays_free(cloud, settings, instance);
                 }
@@ -716,24 +895,28 @@ impl Oracle {
         settings: &Settings,
         instance: Instance,
     ) -> Result<Instance, Failure> {
-        if settings.paid || !free::is_over(&free::running(cloud)) {
+        if settings.paid {
             return Ok(instance);
         }
-        terminate(cloud, &instance.id).map_err(|failure| {
-            let message = format!(
-                "more runs now than is free, and the new machine could not be deleted: {}",
-                failure.message
-            );
+        let Err(why) = free::is_free(&free::used(cloud)) else {
+            return Ok(instance);
+        };
+        let is_over = why.refused == Some(Refused::Limit);
+        let reason = if is_over {
+            "something else was started or made meanwhile, so the machine would not be free"
+        } else {
+            "what the account uses could not be counted again, so the machine might not be free"
+        };
+        cloud.terminate(&instance.id).map_err(|failure| {
+            let message = format!("{reason}, and it could not be deleted: {}", failure.message);
             Failure::new(FAILED, message)
         })?;
-        let _ = self.access.forget(&instance.id);
-        let message = "something else was started meanwhile, so the machine would not be free";
-        Err(Failure::failed(message).because(Refused::Limit))
+        self.forget(&instance.id);
+        let refused = if is_over {
+            Refused::Limit
+        } else {
+            Refused::Impossible
+        };
+        Err(Failure::failed(format!("{reason}; it was deleted again")).because(refused))
     }
-}
-
-/// Delete a machine with its disk.
-fn terminate(cloud: &Cloud, id: &str) -> Result<(), Failure> {
-    let path = format!("instances/{}?preserveBootVolume=false", encoded(id));
-    cloud.delete(&cloud.compute(&path))
 }

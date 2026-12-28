@@ -61,10 +61,7 @@ impl contract::v1::MachineProvider for OraclePlugin {
         &self,
         _cx: &Call,
     ) -> impl Future<Output = author::Result<MachineList>> + Send {
-        ready(answer(self.oracle.list().map(|machines| MachineList {
-            machines,
-            problems: Vec::new(),
-        })))
+        ready(answer(self.oracle.list()))
     }
 
     fn get(
