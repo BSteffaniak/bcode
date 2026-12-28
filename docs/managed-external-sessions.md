@@ -1003,7 +1003,8 @@ and while a message is tried again, the next message goes out only on the receip
 that its delivery was recorded is not enough. `/native retry` and skills count as messages here; while
 something is being sent, they and `/native composer` are refused and stay in the composer. A message
 does not steer past one that had to be queued, unless the user queued that one on purpose in this view;
-after a reconnect that is no longer known, and nothing steers past it. If the conversation is paused
+after a reconnect that is no longer known, and nothing steers past it. An answer only
+changes the conversation that it was sent from, also if another one is shown or being opened. If the conversation is paused
 because its output cannot be recorded, waiting messages return to the composer. If the agent refuses one, it and all later ones
 return to the composer, before what was written since. If a delivery is uncertain, only the later ones
 return. Until the agent is ready the text is stored as the draft of the directory, so that closing

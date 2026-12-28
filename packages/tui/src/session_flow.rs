@@ -116,6 +116,64 @@ impl ActiveChat {
         self.attachment = ChatSessionAttachment::Attached { session_id };
     }
 
+    /// Where `id` was sent from, whose answer names `session_id`. Asked before `id` is settled.
+    pub fn sent_from(
+        &mut self,
+        session_id: SessionId,
+        id: &bcode_session_models::SubmissionId,
+    ) -> SentFrom {
+        // The first message creates its session, so its conversation has none yet.
+        let is_it = |viewing: Option<SessionId>, app: &BmuxApp| {
+            viewing.map_or_else(|| app.awaits(id), |viewing| viewing == session_id)
+        };
+        if is_it(self.viewing_session_id(), &self.app) {
+            return SentFrom::Shown;
+        }
+        match self.app.parked_view() {
+            Some((attachment, parked)) if is_it(attachment.viewing_session_id(), parked) => {
+                SentFrom::Parked
+            }
+            _ => SentFrom::Left,
+        }
+    }
+
+    /// Give `outcome` to the conversation it was sent from, and to no other. Returns whether that is
+    /// the one that is shown.
+    pub fn take_outcome(&mut self, sent_from: SentFrom, mut outcome: SentOutcome) -> bool {
+        let session_id = outcome.session_id;
+        match sent_from {
+            SentFrom::Shown => {
+                // One that is just being opened again is attached by that.
+                if self.opening_session_id().is_none() {
+                    self.mark_attached(session_id);
+                }
+                outcome.settle_in(&mut self.app);
+            }
+            SentFrom::Parked => {
+                if let Some((attachment, parked)) = self.app.parked_view() {
+                    *attachment = ChatSessionAttachment::Attached { session_id };
+                    outcome.settle_in(parked);
+                }
+            }
+            SentFrom::Left => {
+                // Its session is in Sessions; nobody looks at its events here.
+                if let Some(event_task) = outcome.event_task {
+                    event_task.abort();
+                }
+                return false;
+            }
+        }
+        if let Some(event_task) = outcome.event_task
+            && let Some(previous_task) = self.event_task.replace(event_task)
+        {
+            previous_task.abort();
+        }
+        if let Some(release) = outcome.event_stream_release {
+            let _released = release.send(());
+        }
+        sent_from == SentFrom::Shown
+    }
+
     /// Record that the event stream was lost while identity remains valid.
     pub const fn mark_stream_detached(&mut self, session_id: SessionId) {
         self.attachment = ChatSessionAttachment::Detached { session_id };
@@ -247,6 +305,48 @@ impl ActiveChat {
     /// Queue the latest background effect to run after in-flight work with the same key.
     pub fn queue_latest_effect(&mut self, effect: super::effects::TuiEffect) {
         self.pending_effects.queue_latest(effect);
+    }
+}
+
+/// The conversation that something was sent from, when the answer comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SentFrom {
+    /// It is the one that is shown, or just being opened again.
+    Shown,
+    /// Another one is being opened; this one comes back if that fails.
+    Parked,
+    /// The user went elsewhere.
+    Left,
+}
+
+/// What an answer changes in the conversation that it belongs to.
+pub struct SentOutcome {
+    /// The session that got it.
+    pub session_id: SessionId,
+    /// The session, if this created it.
+    pub created_session: Option<bcode_session_models::SessionSummary>,
+    /// The stream of events of a session that this created.
+    pub event_task: Option<JoinHandle<()>>,
+    /// The agent that went along.
+    pub committed_agent_id: Option<String>,
+    /// The reasoning effort that went along.
+    pub committed_reasoning_effort_generation: Option<u64>,
+    /// Lets the events of a created session flow.
+    pub event_stream_release: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl SentOutcome {
+    /// Tell `app`, the conversation that sent it, what went along.
+    fn settle_in(&mut self, app: &mut BmuxApp) {
+        if let Some(session) = self.created_session.take() {
+            app.apply_session_summary(&session);
+        }
+        if let Some(agent_id) = self.committed_agent_id.take() {
+            app.commit_submitted_agent(&agent_id);
+        }
+        if let Some(generation) = self.committed_reasoning_effort_generation.take() {
+            app.clear_pending_reasoning_effort(generation);
+        }
     }
 }
 

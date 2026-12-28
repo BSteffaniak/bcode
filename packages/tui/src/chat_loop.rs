@@ -5255,23 +5255,33 @@ fn apply_auth_security_result(chat: &mut ActiveChat, status: Option<String>) {
     }
 }
 
+/// The stored `draft` was read: `app` shows it, unless something was written there meanwhile.
+fn restore_stored_draft(app: &mut super::app::BmuxApp, draft: Option<String>) {
+    let accepted = app.accepts_stored_draft();
+    if let Some(draft) = draft
+        && accepted
+        && app.composer().is_empty()
+    {
+        app.replace_composer_with(&draft);
+        app.set_status("Draft restored".to_owned());
+    }
+}
+
 fn apply_draft_status_result(
     chat: &mut ActiveChat,
     model: Option<bcode_model::SessionModelStatus>,
     composer_draft: Option<String>,
     error: Option<String>,
 ) {
+    // If another conversation is just being opened, the one without a session comes back when that
+    // fails, and then it needs its draft.
     if chat.viewing_session_id().is_some() {
+        if let Some((session_flow::ChatSessionAttachment::Draft, parked)) = chat.app.parked_view() {
+            restore_stored_draft(parked, composer_draft);
+        }
         return;
     }
-    let accepted = chat.app.accepts_stored_draft();
-    if let Some(draft) = composer_draft
-        && accepted
-        && chat.app.composer().is_empty()
-    {
-        chat.app.replace_composer_with(&draft);
-        chat.app.set_status("Draft restored".to_owned());
-    }
+    restore_stored_draft(&mut chat.app, composer_draft);
     if let Some(error) = error {
         chat.app
             .set_status(format!("Draft status unavailable: {error}"));
@@ -6200,7 +6210,7 @@ fn recover_managed_preparation(
     message: &str,
     error: &ClientError,
 ) {
-    let waited = chat.app.awaits_receipt();
+    let waited = chat.app.awaits(submission_id);
     chat.app.settle_released(submission_id);
     if chat.app.managed_execution_session().is_none()
         || !chat
@@ -6248,6 +6258,7 @@ fn apply_submit_message_result(
                 apply_managed_composer_receipt(chat, submission_id, message, response);
                 return;
             }
+            let sent_from = chat.sent_from(result.session_id, submission_id);
             chat.app.settle_released(submission_id);
             if let Some(super::effects::ComposerReceipt::Model(receipt)) = &result.receipt
                 && receipt.submission_id != *submission_id
@@ -6256,25 +6267,22 @@ fn apply_submit_message_result(
                     .set_status("Model receipt mismatch; retained unresolved input".into());
                 return;
             }
-            chat.mark_attached(result.session_id);
             chat.app
                 .set_daemon_connection(super::app::DaemonConnectionState::Connected);
-            if let Some(session) = result.created_session {
-                chat.app.apply_session_summary(&session);
-            }
-            if let Some(event_task) = result.event_task
-                && let Some(previous_task) = chat.event_task.replace(event_task)
-            {
-                previous_task.abort();
-            }
-            if let Some(agent_id) = result.committed_agent_id.as_deref() {
-                chat.app.commit_submitted_agent(agent_id);
-            }
-            if let Some(generation) = result.committed_reasoning_effort_generation {
-                chat.app.clear_pending_reasoning_effort(generation);
-            }
-            if let Some(release) = result.event_stream_release {
-                let _released = release.send(());
+            let shown = chat.take_outcome(
+                sent_from,
+                session_flow::SentOutcome {
+                    session_id: result.session_id,
+                    created_session: result.created_session,
+                    event_task: result.event_task,
+                    committed_agent_id: result.committed_agent_id,
+                    committed_reasoning_effort_generation: result
+                        .committed_reasoning_effort_generation,
+                    event_stream_release: result.event_stream_release,
+                },
+            );
+            if !shown {
+                return;
             }
             match result.submission {
                 Ok(Some(record)) => {
@@ -6390,26 +6398,27 @@ fn apply_skill_action_result(
     skill_id: &bcode_skill_models::SkillId,
     result: Result<super::effects::SkillActionResult, ClientError>,
 ) {
+    let sent_from = result
+        .as_ref()
+        .ok()
+        .map(|result| chat.sent_from(result.session_id, &super::app::skill_action_id(skill_id)));
     chat.app.settle_skill_action(skill_id);
     match result {
         Ok(result) => {
-            chat.mark_attached(result.session_id);
-            if let Some(session) = result.created_session {
-                chat.app.apply_session_summary(&session);
-            }
-            if let Some(event_task) = result.event_task
-                && let Some(previous_task) = chat.event_task.replace(event_task)
-            {
-                previous_task.abort();
-            }
-            if let Some(agent_id) = result.committed_agent_id.as_deref() {
-                chat.app.commit_submitted_agent(agent_id);
-            }
-            if let Some(generation) = result.committed_reasoning_effort_generation {
-                chat.app.clear_pending_reasoning_effort(generation);
-            }
-            if let Some(release) = result.event_stream_release {
-                let _released = release.send(());
+            let shown = chat.take_outcome(
+                sent_from.unwrap_or(session_flow::SentFrom::Left),
+                session_flow::SentOutcome {
+                    session_id: result.session_id,
+                    created_session: result.created_session,
+                    event_task: result.event_task,
+                    committed_agent_id: result.committed_agent_id,
+                    committed_reasoning_effort_generation: result
+                        .committed_reasoning_effort_generation,
+                    event_stream_release: result.event_stream_release,
+                },
+            );
+            if !shown {
+                return;
             }
             match action {
                 super::effects::SkillActionKind::Activate => {

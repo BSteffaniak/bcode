@@ -160,9 +160,13 @@ impl BmuxApp {
     /// comes back if another one does not open learns it too.
     pub fn settle_released(&mut self, id: &bcode_session_models::SubmissionId) {
         self.pending_submissions.settle_released(id);
-        if let Some(origin) = self.workspace.origin_mut() {
-            origin.settle_released(id);
-        }
+        self.workspace.settle_released(id);
+    }
+
+    /// Whether `id` is the message on its way from here.
+    #[must_use]
+    pub fn awaits(&self, id: &bcode_session_models::SubmissionId) -> bool {
+        self.pending_submissions.released() == Some(id)
     }
 
     /// Whether `command` has to be given again later, because messages are on their way that it must
@@ -180,7 +184,8 @@ impl BmuxApp {
 
     /// An action with `skill_id` goes out; messages wait until it is settled, as after a message.
     pub fn begin_skill_action(&mut self, skill_id: &bcode_skill_models::SkillId) {
-        self.pending_submissions.reserve(skill_action_id(skill_id));
+        self.pending_submissions
+            .set_released(Some(skill_action_id(skill_id)));
     }
 
     /// The action with `skill_id` ended.
@@ -263,6 +268,8 @@ impl BmuxApp {
 }
 
 /// What stands for an action with a skill among the messages, whose identities are UUIDs.
-fn skill_action_id(skill_id: &bcode_skill_models::SkillId) -> bcode_session_models::SubmissionId {
+pub fn skill_action_id(
+    skill_id: &bcode_skill_models::SkillId,
+) -> bcode_session_models::SubmissionId {
     bcode_session_models::SubmissionId(format!("skill:{skill_id}"))
 }

@@ -21,9 +21,16 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
-    /// The view that comes back if the conversation being opened does not open.
-    pub(super) fn origin_mut(&mut self) -> Option<&mut BmuxApp> {
-        self.origin.as_mut().map(|(_, origin)| origin.as_mut())
+    /// `id` was answered for: no view that may come back waits for it any more.
+    pub(super) fn settle_released(&mut self, id: &bcode_session_models::SubmissionId) {
+        for (_, view) in &mut self.recent {
+            if view.released.as_ref() == Some(id) {
+                view.released = None;
+            }
+        }
+        if let Some((_, origin)) = &mut self.origin {
+            origin.settle_released(id);
+        }
     }
 }
 
@@ -37,6 +44,7 @@ struct LocalView {
     monitor: MonitorState,
     selected: usize,
     expanded: BTreeSet<SessionNavigationKey>,
+    released: Option<bcode_session_models::SubmissionId>,
 }
 
 impl LocalView {
@@ -50,6 +58,7 @@ impl LocalView {
             monitor: app.monitor.clone(),
             selected: app.child_panel_selected,
             expanded: app.child_expanded.clone(),
+            released: app.pending_submissions.released().cloned(),
         }
     }
 
@@ -64,6 +73,7 @@ impl LocalView {
         app.monitor = self.monitor;
         app.child_panel_selected = self.selected;
         app.child_expanded = self.expanded;
+        app.pending_submissions.set_released(self.released);
     }
 }
 
@@ -110,6 +120,14 @@ impl BmuxApp {
             .to_owned();
         }
         truncate_width(&title, 22)
+    }
+
+    /// The view that comes back if the conversation being opened does not open.
+    pub(crate) fn parked_view(&mut self) -> Option<(&mut ChatSessionAttachment, &mut Self)> {
+        self.workspace
+            .origin
+            .as_mut()
+            .map(|(attachment, origin)| (attachment, origin.as_mut()))
     }
 
     /// Superseding an open always starts from the last committed identity.
