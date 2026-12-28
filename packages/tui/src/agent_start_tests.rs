@@ -729,14 +729,7 @@ async fn a_later_message_does_not_steer_past_one_that_the_daemon_reports_as_queu
     use bcode_ipc::PromptPlacement::{FollowUp, Steering};
     let mut model = started(&[]);
     // After a reconnect, or when the agent could not take it and it was queued again.
-    model.chat.app.sync_managed_queue(&[
-        bcode_session_models::external_harness::QueuedNativeInput {
-            submission_id: "one".into(),
-            attempt_id: "attempt".into(),
-            text: "one".into(),
-            queued_at_ms: 0,
-        },
-    ]);
+    model.chat.app.sync_managed_queue(&[queued("one")]);
     model.chat.app.managed_composer.turn =
         crate::composer_flow::NativeComposerTurn::Exact("turn".into());
     model.chat.app.replace_composer_with("two");
@@ -1200,4 +1193,219 @@ async fn a_start_that_ends_without_an_answer_is_not_called_failed_for_sure() {
     });
     let reason = start.settled().await.unwrap_err();
     assert!(reason.contains("Sessions"), "{reason}");
+}
+
+/// A daemon's answer to an attach.
+fn attached(
+    session_id: SessionId,
+    history: Vec<bcode_session_models::SessionEvent>,
+) -> bcode_client::AttachedSessionHistory {
+    bcode_client::AttachedSessionHistory {
+        submissions: Vec::new(),
+        session: summary(session_id),
+        history,
+        input_history: Vec::new(),
+        input_history_older_before: None,
+        usage_summary: bcode_session_models::SessionUsageSummary::default(),
+        import_warnings: Vec::new(),
+        draft: Some("stored long ago".into()),
+        runtime_selection: bcode_session_models::SessionRuntimeSelection::default(),
+        projection_window: None,
+    }
+}
+
+fn summary(session_id: SessionId) -> bcode_session_models::SessionSummary {
+    serde_json::from_value(
+        serde_json::json!({"id": session_id, "name": null, "client_count": 1,
+        "created_at_ms": 0, "updated_at_ms": 0, "working_directory": "/workspace"}),
+    )
+    .unwrap()
+}
+
+fn queued(id: &str) -> bcode_session_models::external_harness::QueuedNativeInput {
+    bcode_session_models::external_harness::QueuedNativeInput {
+        submission_id: id.into(),
+        attempt_id: "attempt".into(),
+        text: id.into(),
+        queued_at_ms: 0,
+    }
+}
+
+fn prepared_again(model: &mut BcodeRuntimeModel) -> SubmitMessageRequest {
+    let effects = model.chat.pending_effects.drain_runtime().0;
+    effects
+        .into_iter()
+        .find_map(|entry| match entry.effect {
+            TuiEffect::SubmitMessage { request } => Some(*request),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// The answer that a message arrived in `session_id`, which it created if `created`.
+fn arrived(session_id: SessionId, created: bool) -> SubmitMessageResult {
+    let mut result = SubmitMessageResult::empty(session_id);
+    result.created_session = created.then(|| summary(session_id));
+    result
+}
+
+fn opened(model: &mut BcodeRuntimeModel, session_id: SessionId, opens: bool) {
+    let result = if opens {
+        Ok((
+            attached(session_id, Vec::new()),
+            tokio::spawn(std::future::pending()),
+        ))
+    } else {
+        Err(crate::TuiError::SessionUnavailable {
+            session_id,
+            reason: "gone".into(),
+        })
+    };
+    crate::session_flow::complete_switch_session(&mut model.chat, session_id, result);
+}
+
+#[tokio::test]
+async fn an_answer_for_another_conversation_does_not_take_over_the_shown_one() {
+    let (a, b) = (SessionId::new(), SessionId::new());
+    // The answer comes when the other one is open already, or while it still opens.
+    for while_opening in [false, true] {
+        let mut model = own_agent(Some(a));
+        send(&mut model, "for a");
+        let id = on_its_way(&model);
+        open_session(&mut model, b);
+        if while_opening {
+            settle(&mut model, &id, "for a", Ok(arrived(a, false)));
+            assert_eq!(model.chat.opening_session_id(), Some(b));
+        }
+        opened(&mut model, b, true);
+        if !while_opening {
+            settle(&mut model, &id, "for a", Ok(arrived(a, false)));
+        }
+        assert_eq!(model.chat.attached_session_id(), Some(b));
+        let _ = submissions(&mut model.chat);
+        send(&mut model, "for b");
+        assert_eq!(prepared_again(&mut model).session_id, Some(b));
+        drop(model);
+    }
+}
+
+#[tokio::test]
+async fn a_conversation_that_is_opened_again_stays_so_when_an_answer_comes() {
+    let a = SessionId::new();
+    let mut model = own_agent(Some(a));
+    send(&mut model, "one");
+    let id = on_its_way(&model);
+    open_session(&mut model, a);
+    settle(&mut model, &id, "one", Ok(arrived(a, false)));
+    assert_eq!(model.chat.opening_session_id(), Some(a));
+    opened(&mut model, a, true);
+    assert_eq!(model.chat.attached_session_id(), Some(a));
+    drop(model);
+}
+
+#[tokio::test]
+async fn a_session_that_was_created_meanwhile_belongs_to_its_own_conversation() {
+    let (a, b) = (SessionId::new(), SessionId::new());
+    for opens in [true, false] {
+        let mut model = own_agent(None);
+        send(&mut model, "one");
+        let id = on_its_way(&model);
+        open_session(&mut model, b);
+        settle(&mut model, &id, "one", Ok(arrived(a, true)));
+        opened(&mut model, b, opens);
+        // If the other one does not open, the next message goes into the session of the first.
+        let expected = if opens { b } else { a };
+        assert_eq!(model.chat.attached_session_id(), Some(expected));
+        assert_eq!(model.chat.app.session_id(), Some(expected));
+        drop(model);
+    }
+}
+
+#[tokio::test]
+async fn a_skill_for_another_conversation_does_not_take_over_the_shown_one() {
+    let (a, b) = (SessionId::new(), SessionId::new());
+    let skill = bcode_skill_models::SkillId::new("example");
+    let mut model = own_agent(Some(a));
+    model.start_root_skill_action(
+        crate::effects::SkillActionKind::Invoke,
+        skill.clone(),
+        String::new(),
+    );
+    open_session(&mut model, b);
+    opened(&mut model, b, true);
+    model
+        .update(RuntimeEvent::Message(BcodeRuntimeMessage::EffectCompleted(
+            Box::new(TuiEffectResult::SkillAction {
+                action: crate::effects::SkillActionKind::Invoke,
+                skill_id: skill,
+                result: Box::new(Ok(crate::effects::SkillActionResult {
+                    session_id: a,
+                    created_session: None,
+                    event_task: None,
+                    acceptance: None,
+                    committed_agent_id: None,
+                    committed_reasoning_effort_generation: None,
+                    event_stream_release: None,
+                })),
+            }),
+        )))
+        .unwrap();
+    assert_eq!(model.chat.attached_session_id(), Some(b));
+    drop(model);
+}
+
+#[tokio::test]
+async fn a_message_on_its_way_still_holds_back_later_ones_after_a_visit_elsewhere() {
+    let (a, b) = (SessionId::new(), SessionId::new());
+    // The answer comes after the return, or during the visit.
+    for during_the_visit in [false, true] {
+        let mut model = own_agent(Some(a));
+        send(&mut model, "one");
+        let id = on_its_way(&model);
+        open_session(&mut model, b);
+        opened(&mut model, b, true);
+        assert!(!model.chat.app.awaits_receipt());
+        if during_the_visit {
+            settle(&mut model, &id, "one", Ok(arrived(a, false)));
+        }
+        open_session(&mut model, a);
+        opened(&mut model, a, true);
+        let _ = submissions(&mut model.chat);
+        send(&mut model, "two");
+        if !during_the_visit {
+            assert_eq!(submissions(&mut model.chat), NOTHING);
+            settle(&mut model, &id, "one", Ok(arrived(a, false)));
+        }
+        assert_eq!(submissions(&mut model.chat), ["two"]);
+        drop(model);
+    }
+}
+
+#[tokio::test]
+async fn the_draft_is_read_also_while_another_conversation_opens_that_then_fails() {
+    let b = SessionId::new();
+    let mut model = starting(None);
+    open_session(&mut model, b);
+    model
+        .update(RuntimeEvent::Message(BcodeRuntimeMessage::EffectCompleted(
+            Box::new(TuiEffectResult::DraftStatusLoaded {
+                daemon_connected: true,
+                model: None,
+                composer_draft: Some("from last time".into()),
+                error: None,
+            }),
+        )))
+        .unwrap();
+    assert_eq!(model.chat.app.composer().text(), "", "not in the other one");
+    opened(&mut model, b, false);
+    assert_eq!(model.chat.app.composer().text(), "from last time");
+    model.chat.app.replace_composer_with("changed");
+    model.draft_autosave.mark_dirty_now();
+    let _ = model.chat.pending_effects.drain_runtime();
+    crate::chat_loop::start_draft_save(&mut model.chat, &mut model.draft_autosave);
+    let effects = model.chat.pending_effects.drain_runtime().0;
+    assert!(effects.iter().any(
+        |entry| matches!(&entry.effect, TuiEffect::SaveDraft { text, .. } if text == "changed")
+    ));
+    drop(model);
 }
