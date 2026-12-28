@@ -3392,3 +3392,100 @@ fn a_bundle_names_the_commit_its_lines_are_on() {
     assert_eq!(moved.head_oid, Some(read("HEAD")));
     assert!(moved.threads[0].outdated && moved.threads[0].summary_only);
 }
+
+/// Bring the migration records into the form of an earlier version, which had no order or key,
+/// without those of `pending`.
+async fn to_earlier_records(database: &dyn Database, pending: &[&str]) -> Result<(), StoreError> {
+    let rows = database
+        .select(MIGRATIONS_TABLE)
+        .columns(&["id"])
+        .execute(database)
+        .await?;
+    switchy::database::schema::drop_table(MIGRATIONS_TABLE)
+        .execute(database)
+        .await?;
+    let mut earlier = create_table(MIGRATIONS_TABLE);
+    for (name, data_type, nullable) in [
+        ("id", DataType::Text, false),
+        ("run_on", DataType::DateTime, false),
+        ("finished_on", DataType::DateTime, true),
+        ("up_checksum", DataType::VarChar(64), false),
+        ("down_checksum", DataType::VarChar(64), false),
+        ("status", DataType::Text, false),
+        ("failure_reason", DataType::Text, true),
+    ] {
+        earlier = earlier.column(Column {
+            name: name.to_string(),
+            nullable,
+            auto_increment: false,
+            data_type,
+            default: (name == "run_on").then_some(DatabaseValue::Now),
+        });
+    }
+    earlier.execute(database).await?;
+    for row in rows {
+        let id = row.get("id").expect("id");
+        if pending.contains(&id.as_str().expect("text")) {
+            continue;
+        }
+        database
+            .insert(MIGRATIONS_TABLE)
+            .value("id", id)
+            .value("finished_on", DatabaseValue::Now)
+            .value("up_checksum", "0".repeat(64))
+            .value("down_checksum", "0".repeat(64))
+            .value("status", "completed")
+            .execute(database)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Pending migrations are done together or not at all, with the change to their records, and a
+/// database without any is not written.
+#[test]
+fn an_earlier_database_is_migrated_completely_or_left_as_it_is() {
+    const FIRST: &str = "040_thread_other_blob_oid_column";
+    const SECOND: &str = "041_publish_record_thread_ids_column";
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = initialized_test_repository(temp.path());
+    let config = CodeReviewConfig {
+        state_location: CodeReviewStateLocation::User,
+        state_dir: Some(temp.path().join("state")),
+    };
+    with_database(&repo, &config, |database| {
+        Box::pin(async move {
+            let has_order = || database.column_exists(MIGRATIONS_TABLE, "run_order");
+            let has_first = || database.column_exists("draft_threads", "other_blob_oid");
+
+            to_earlier_records(database, &[]).await?;
+            run_migrations(database).await?;
+            assert!(!has_order().await?, "nothing was pending");
+
+            // The second one fails, since its column is there.
+            to_earlier_records(database, &[FIRST, SECOND]).await?;
+            alter_table("draft_threads")
+                .drop_column("other_blob_oid".to_string())
+                .execute(database)
+                .await?;
+            run_migrations(database)
+                .await
+                .expect_err("duplicate column");
+            assert!(!has_first().await?, "the first one was undone");
+            assert!(!has_order().await?);
+
+            alter_table("review_publish_records")
+                .drop_column("published_thread_ids_json".to_string())
+                .execute(database)
+                .await?;
+            run_migrations(database).await?;
+            assert!(has_first().await?);
+            assert!(has_order().await?);
+            let lock = format!("{MIGRATIONS_TABLE}_lock");
+            assert!(!database.table_exists(&lock).await?);
+            Ok(())
+        })
+    })
+    .expect("migrate");
+}

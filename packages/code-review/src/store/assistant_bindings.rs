@@ -41,8 +41,8 @@ pub fn compacted(json: &str) -> Option<String> {
     (compact.len() < json.len()).then_some(compact)
 }
 
-/// The data step of [`compact_assistant_bindings_migration`]. Each row is rewritten on its own
-/// and rewriting is idempotent, so an interrupted run is completed by the next one.
+/// The data step of [`compact_assistant_bindings_migration`]. Rewriting is idempotent, so a run
+/// that an earlier version was interrupted in is completed by the next one.
 struct CompactBindings;
 
 #[async_trait::async_trait]

@@ -1465,14 +1465,29 @@ pub fn is_database_lock_error(error: &switchy::database_connection::InitTursoErr
         || message.contains("busy")
 }
 
+/// Run the pending migrations in one transaction, so that an interruption leaves the database as it
+/// was. A database without any is not written.
 pub async fn run_migrations(database: &dyn Database) -> Result<(), StoreError> {
-    reconcile_legacy_code_review_migrations(database).await?;
     let runner = MigrationRunner::new(Box::new(code_review_migrations()))
         .with_table_name(MIGRATIONS_TABLE.to_string());
-    runner.run(database).await?;
-    Ok(())
+    if runner.plan(database).await?.is_empty() {
+        return Ok(());
+    }
+    let transaction = database.begin_transaction().await?;
+    let migrated = async {
+        reconcile_legacy_code_review_migrations(&*transaction).await?;
+        Ok(runner.run(&*transaction).await?)
+    }
+    .await;
+    if let Err(error) = migrated {
+        let _ = transaction.rollback().await;
+        return Err(error);
+    }
+    Ok(transaction.commit().await?)
 }
 
+/// Record the migrations whose changes are there already. `database` is the transaction that the
+/// other migrations run in.
 pub async fn reconcile_legacy_code_review_migrations(
     database: &dyn Database,
 ) -> Result<(), StoreError> {
