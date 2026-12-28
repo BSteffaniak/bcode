@@ -635,6 +635,17 @@ impl Starts {
         }
     }
 
+    /// Whether a command made this machine and still works on it.
+    pub fn sets_up(&self, provider: &str, id: &str) -> bool {
+        let starts = self.read().starts;
+        let made = starts.iter().find(|start| {
+            start.state == State::Made
+                && start.machine.as_deref() == Some(id)
+                && start.commitment.provider == provider
+        });
+        made.is_some_and(|start| self.take(&start.id).is_none())
+    }
+
     /// Starts of which nobody knows yet whether they made a machine, and that no process works on.
     pub fn unclear(&self, now: u64) -> Vec<Start> {
         let starts = self.read().starts.into_iter();
@@ -778,6 +789,21 @@ async fn free_name(providers: &Providers<'_>, mut held: Held) -> Result<(), Stri
     Ok(())
 }
 
+/// Whether the machine of a command that ended is still there. Without an answer it may be.
+async fn left_halfway(providers: &Providers<'_>, held: &Held) -> Result<bool, String> {
+    let (commitment, id) = (&held.start.commitment, held.start.machine.as_deref());
+    let (None, Some(id)) = (commitment.gone, id) else {
+        return Ok(false);
+    };
+    let provider = providers.named(&commitment.provider).await?;
+    let is_gone = matches!(provider.look_up(id).await, Ok(None));
+    if is_gone {
+        // It was deleted elsewhere.
+        (held.starts).is_gone(&commitment.provider, id, crate::cli::now())?;
+    }
+    Ok(!is_gone)
+}
+
 async fn settle_one(
     providers: &Providers<'_>,
     mut held: Held,
@@ -812,6 +838,9 @@ async fn settle_one(
         held.settle(&tried)?;
     }
     if held.start.state == State::Made && !in_background {
+        if !left_halfway(providers, &held).await? {
+            return held.finish();
+        }
         eprintln!(
             "{0}: it was made for a command that ended before it was set up. It costs what it \
              costs until its end. Go on with `bcode machine setup {0}`, or delete it.",
@@ -1026,6 +1055,50 @@ mod tests {
             Some((State::Asked, None)),
             "it is not certain yet"
         );
+    }
+
+    #[tokio::test]
+    async fn nothing_is_said_of_a_machine_that_is_gone() {
+        let directory = tempfile::tempdir().expect("directory");
+        let starts = starts(&directory);
+        let fake = Fake {
+            machines: vec![machine("m3", "there")],
+            ..Fake::default().offering(&[])
+        };
+        let fakes = Fakes::new([("one", fake)]);
+        let said = |id: &str, name: &str| {
+            let mut held = reserve(&starts, one(name, crate::cli::now()));
+            held.start.state = State::Made;
+            held.start.machine = Some(id.to_owned());
+            held.save().expect("saved");
+            assert!(starts.sets_up("one", id), "its command works on it");
+            drop(held);
+            assert!(!starts.sets_up("one", id));
+        };
+        said("m1", "cstry");
+        starts.is_now("one", "m1", "m1", "cstwo").expect("renamed");
+        starts.is_gone("one", "m1", 5500).expect("deleted");
+        said("m2", "elsewhere");
+        said("m3", "there");
+        let providers = fakes.providers();
+        let mut told = BTreeSet::new();
+        for start in starts.read().starts {
+            let held = starts.take(&start.id).expect("free");
+            if left_halfway(&providers, &held).await.expect("known") {
+                told.insert(start.name);
+            }
+        }
+        assert_eq!(told, BTreeSet::from(["there".to_owned()]));
+        starts.settle(&providers, false).await;
+        let read = starts.read().starts;
+        assert!(read.iter().all(|start| start.state == State::Done));
+        // The one that was deleted elsewhere costs nothing more.
+        let gone = |name: &str| {
+            let start = read.iter().find(|start| start.name == name);
+            start.expect("start").commitment.gone
+        };
+        assert_eq!(gone("cstwo"), Some(5500));
+        assert!(gone("elsewhere").is_some() && gone("there").is_none());
     }
 
     #[tokio::test]
