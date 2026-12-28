@@ -608,10 +608,13 @@ web-2 (boat, default) again: idle, everything pushed, 3 hours left
 as no:
 
 * It was made from this computer for the same project and profile, and Bcode gave it its name. One that you named is
-  only taken after `bcode machine reuse NAME`; `--never` keeps one from being taken.
+  only taken after `bcode machine reuse NAME`; `--never` keeps one from being taken. One that was given `--instructions`
+  is not taken, nor one with an `--agent` or `--model` of its own unless the new task names the same.
 * No agent works, asks or waits there, no session or terminal is open, and no `bcode machine run` goes on.
-* No checkout has uncommitted files, stashes, or commits that no remote has. When that is why one is left alone, you
-  are told where that work is.
+* No program runs there that an agent or you left running, such as a benchmark. A new machine remembers what runs on
+  it, and anything else but Bcode and its agents counts. So does a program that the system started since.
+* No checkout or worktree has uncommitted files, stashes, or commits that no remote has. When that is why one is left
+  alone, you are told where that work is.
 * It has what the work needs. When its time is too short, it gets more, if its provider can and the limits allow it.
 
 Of several, one that is awake comes first. One that sleeps is woken when no other of that place will do, three at most
@@ -631,6 +634,7 @@ target = "usual"              # a target or group, in place of `provider`; also 
 
 [plugins.config."bcode.machines".placement]
 when_full = "queue"           # wait and begin by itself; or "ask", also about going past a limit, or "fail"
+wait_hours = 24               # after that a start does not begin by itself any more
 
 [plugins.config."bcode.machines".placement.groups.usual]
 of = ["runners", "plan", "paid"]
@@ -681,7 +685,7 @@ need = { processors = 4, memory_gb = 8 }
 * **They hold for what this computer starts** and do not know other computers. Where a provider does not end its
   machines by itself, they are estimates, and `place --why` says so.
 * **What you type wins:** a target or provider that you name for one start is used, and rules against it are warnings.
-  With a group, the limits hold. They also hold for a `provider` or `target` in the settings, and for what an agent
+  With a group, the limits hold, and always when a start waited and begins in the background. They also hold for a `provider` or `target` in the settings, and for what an agent
   of Bcode types, as do `repositories` and `within_plan`. A plan of which nothing is known pays for nothing.
 * **What a project's last tasks used helps to choose the size**, with the same profile. When at least three are known
   and none used more than half of the processors, memory and disk of a cheaper size, a new machine gets that one.
@@ -700,8 +704,11 @@ need = { processors = 4, memory_gb = 8 }
   gives the task, which is never sent twice. When that fails twice, the next command says what is missing, and `bcode
   machine queue start NAME` goes on in your terminal. `bcode machine queue cancel NAME` gives it up and deletes a machine
   that was made. What is reserved is given back once it is certain that no machine was made. Until then its name is
-  taken, and the next start names it. Where nobody can tell, the name is free again after ten minutes, when the
-  provider lists no such machine, and `bcode machine queue release NAME` gives up what is reserved.
+  taken, and the next start names it.
+* **Some providers cannot tell whether a machine was made** when asking for one fails. Its name is then free again
+  after ten minutes, when the provider lists no such machine. A start from the queue is tried once more at that time,
+  and after that `bcode machine queue start NAME` tries it again, or `queue cancel NAME` drops its task. Limits count what
+  may have been made until you looked and say `bcode machine queue release NAME`.
 * **A machine that is deleted elsewhere** no longer counts once its provider lists all its machines without it, and
   counts again when it is listed again. Where a provider cannot list all, `queue release NAME` stops counting it
   in the same way.
@@ -732,6 +739,11 @@ bcode machine queue cancel web-3
   Otherwise the command fails at once and says why.
 * **`create` and `task` exit with 4 when they wait**, so that `create web && open web` does not go on. `--wait` waits
   in the terminal, as `open` always does, and ctrl+c gives the place in the queue up.
+* **So `create --on a || create --on b` can make two machines:** the first one waits, which is no success, and still
+  begins later. Use a [group](#rules) of both, or `when_full = "fail"`.
+* **After a day, a start does not begin by itself any more**, whatever it waits for. `wait_hours` changes that. The next
+  command, `queue` and `list` say so. `queue start` begins it or lets it wait for as long again, and `queue cancel` drops
+  it.
 * **Order:** work that [moves on](#machines-that-run-out-of-time), what you moved to the front, then `--urgent`, then
   as they came. One that cannot begin yet does not hold up the others. Once it has waited an hour for a place, though,
   it gets the next one there.
@@ -955,7 +967,8 @@ when something changed, and twice shortly before the end.
 * **Saved** are the Git checkouts in the home directory, up to three directories deep, with commits,
   branches and stashes that no remote has and with staged, changed and new files; and the sessions of
   Bcode, Claude Code and Codex. What Git ignores is not, nor is anything outside of checkouts.
-  Checkouts in hidden, `target` or `node_modules` directories are not looked for. When the home
+  Checkouts in hidden, `target` or `node_modules` directories are not looked for, except for worktrees of those
+  that are found. A worktree outside of the home directory is not saved, which is told when it has something. When the home
   directory is itself a checkout, new files in it are only saved once they are staged.
 * **Work in progress moves on by itself.** When an agent is working or a session is open fifteen minutes
   before the end, Bcode chooses a place for the next machine and gets it ready, while the agent works
@@ -967,8 +980,8 @@ when something changed, and twice shortly before the end.
   your rules decide again, also from free to paid. It always obeys your limits. When only the old
   machine is in the way at the best place, the new one takes over from it there.
 * **When the new one is not ready** four minutes before the end, the work is saved and goes on later.
-  It is before all else in the [queue](#when-all-is-full). When none can be made at all, the old machine
-  is used until its end, and its saved work waits. `bcode machine queue cancel web-m2` leaves the
+  It is before all else in the [queue](#when-all-is-full). When none can be made at all, or nobody knows whether
+  one was, the old machine is used until its end, and its saved work waits. `bcode machine queue cancel web-m2` leaves the
   work where it is.
 * **This computer moves it.** It has the sign-ins, so machines need no right to create others. A small
   process waits in the background for as long as there are such machines; Bcode and every
