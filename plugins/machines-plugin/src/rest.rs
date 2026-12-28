@@ -300,9 +300,8 @@ async fn reach(
     Ok((moment, machine))
 }
 
-/// Reach a machine that nothing on this computer uses, which the caller made sure of with
-/// [`unused`]. This is no use of it, so that it stops as if nobody had looked.
-pub async fn reach_unused(
+/// Reach a machine only to look at it. This is no use of it, so that it stops as if nobody had looked.
+pub async fn reach_to_look(
     provider: &Provider<'_>,
     machine: &Machine,
 ) -> Result<(Option<Moment>, Machine), String> {

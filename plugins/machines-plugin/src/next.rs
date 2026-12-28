@@ -127,14 +127,15 @@ fn take_choices(new: &mut Record, old: &Record) {
 }
 
 /// Why nobody may delete a machine that was made for work to move on to: something is there that would
-/// be lost. Fails when that cannot be found out. The caller holds [`rest::unused`].
+/// be lost. Fails when that cannot be found out. Unless the caller holds [`rest::unused`], somebody may
+/// use it right after that.
 async fn in_the_way(
     owner: &Provider<'_>,
     machine: &Machine,
     made_at: u64,
 ) -> Result<Option<&'static str>, String> {
     let look = async {
-        let (_moment, machine) = rest::reach_unused(owner, machine).await?;
+        let (_moment, machine) = rest::reach_to_look(owner, machine).await?;
         let looked = work::look_over(owner, &machine, None).await?;
         // A copy of another machine has the sessions of that one, which are older.
         let has_sessions = looked.changed >= made_at || !looked.in_use.is_empty();
@@ -258,9 +259,7 @@ async fn delete_if_unused(
     if let Some(machine) = owner.look_up(&id).await? {
         let name = &machine.name;
         // Held until it is deleted, so that no task begins there after the look.
-        let _unused = rest::unused(own, &id).ok_or_else(|| {
-            format!("{name} is not deleted, as a command of this computer uses it")
-        })?;
+        let unused = rest::unused(own, &id);
         // Whoever used it until now may have put something there.
         let now = starts.of_machine(own, &id);
         let Some(ready) = now.as_ref().filter(|now| now.moves == ready.moves) else {
@@ -269,14 +268,19 @@ async fn delete_if_unused(
         if ready.tasks > 0 {
             return stays(ready, name, GOT_TASK);
         }
-        let why = in_the_way(owner, &machine, ready.at)
-            .await
-            .map_err(|error| {
-                format!("{name} is not deleted, as nobody can tell whether it is used: {error}")
-            })?;
-        if let Some(why) = why {
+        // Also while a command uses it: once a shell is closed, nothing tells that it was there.
+        let looked = in_the_way(owner, &machine, ready.at).await;
+        if let Ok(Some(why)) = looked {
             return stays(ready, name, why);
         }
+        if unused.is_none() {
+            return Err(format!(
+                "{name} is not deleted, as a command of this computer uses it"
+            ));
+        }
+        looked.map_err(|error| {
+            format!("{name} is not deleted, as nobody can tell whether it is used: {error}")
+        })?;
         let (record, config) = settings_of(settings, owner, &machine)?;
         if let Some(note) = setup::disconnect_for_good(owner, &machine, &config).await {
             eprintln!("{}: {note}", machine.name);

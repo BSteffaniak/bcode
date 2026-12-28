@@ -792,3 +792,27 @@ async fn a_new_machine_that_is_off_is_started_once_to_give_it_up() {
     assert_eq!(did(&there), NOTHING);
     assert!(start("web-m2").kept.expect("shown").contains("task"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_machine_with_an_open_shell_is_kept_after_the_shell_is_closed() {
+    let there = There::new("", Typed::default());
+    there.hands_over(now()).await.expect("asked for");
+    there.settles().await;
+    there.fakes.changes();
+    there.fleet.write("a", "states", "");
+    // `bcode machine shell web-m2` is a terminal there, and uses the machine here.
+    let terminal = |tty: &str| {
+        let text = format!("#!/bin/sh\necho '{tty}'\n");
+        there.fleet.program("web-m2", "ps", &text);
+    };
+    let used = rest::using("two", "web-m2").expect("used");
+    terminal("pts/1");
+    there.hands_over(there.ends - 200).await.expect("it stays");
+    drop(used);
+    terminal("?");
+    there.hands_over(there.ends - 200).await.expect("over");
+    assert_eq!(there.fakes.changes(), NOTHING);
+    let new = start("web-m2");
+    assert!(new.moves.is_none());
+    assert!(new.kept.expect("shown").contains("terminal"));
+}
