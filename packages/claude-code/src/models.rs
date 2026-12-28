@@ -124,7 +124,7 @@ fn selection_response_with_contract(
         Some(Value::String(model))
             if contract == ModelSelectionContract::AdvertisedAliasResolution
                 && native_alias
-                && concrete_model_id(model) =>
+                && is_full_model_id(model) =>
         {
             Some(model.clone())
         }
@@ -156,7 +156,10 @@ pub fn refusal(body: &Value) -> Refusal {
     }
 }
 
-fn concrete_model_id(model: &str) -> bool {
+/// Whether `model` is the full ID of a model, such as `claude-haiku-5-5`, which Claude Code also takes
+/// when it does not list it.
+#[must_use]
+pub fn is_full_model_id(model: &str) -> bool {
     valid_id(model)
         && model.starts_with("claude-")
         && model
@@ -181,7 +184,7 @@ impl ClaudeClient {
     /// [`Refusal::Other`] when Claude Code could not find out, for example because of a rate limit;
     /// it may tell later.
     pub async fn takes_unlisted_model(&self, model: &str) -> Result<bool, Error> {
-        if !concrete_model_id(model) {
+        if !is_full_model_id(model) {
             return Ok(false);
         }
         if !self.is_control_ready() || !self.is_before_first_prompt() {
@@ -217,17 +220,8 @@ impl ClaudeClient {
                     "model selection requires pre-prompt custody",
                 ));
             }
-            let models = available_models(initialize)?;
-            if concrete_model_id(model) && !models.iter().any(|entry| entry.value == model) {
-                let selection = self.set_model(model, false).await?;
-                // Without its name in the answer, another model could have been chosen.
-                return if selection.effective.is_some() {
-                    Ok(selection)
-                } else {
-                    Err(Error::Protocol)
-                };
-            }
-            self.set_advertised_model(&models, model).await
+            self.set_known_model(&available_models(initialize)?, model)
+                .await
         }
         .await;
         if result.is_err() {
@@ -240,13 +234,14 @@ impl ClaudeClient {
     ///
     /// Admitted only before the first prompt or while the next foreground turn is
     /// admissible (no active turn, unanswered callback or queued send), and only for a key
-    /// in the init-advertised `models` snapshot. The acknowledgment is the correlated native
+    /// in the init-advertised `models` snapshot or the full ID of a model, which Claude Code checks
+    /// as in [`Self::select_model_before_prompt`]. The acknowledgment is the correlated native
     /// control response; it is not proof that a later turn used the model. A rejected or
     /// unanswered switch is reported, never retried, and does not terminate the session; a
     /// failed or timed-out write does.
     /// # Errors
     /// `InvalidConfiguration` when not control-ready, while a turn is active or for an
-    /// unadvertised key; native rejection as `Refused`; a mismatched effective model as
+    /// unadvertised key that is no full ID; native rejection as `Refused`; a mismatched effective model as
     /// `Protocol`; uncertain transport outcome.
     pub async fn select_model(
         &self,
@@ -263,20 +258,30 @@ impl ClaudeClient {
                 "model switching requires no active foreground turn",
             ));
         }
-        self.set_advertised_model(models, model).await
+        self.set_known_model(models, model).await
     }
 
-    async fn set_advertised_model(
+    /// Set a model of `models`, or a full ID that Claude Code itself knows.
+    async fn set_known_model(
         &self,
         models: &[NativeModel],
         model: &str,
     ) -> Result<NativeModelSelection, Error> {
-        if !valid_id(model) || !models.iter().any(|entry| entry.value == model) {
+        if valid_id(model) && models.iter().any(|entry| entry.value == model) {
+            return self.set_model(model, true).await;
+        }
+        if !is_full_model_id(model) {
             return Err(Error::InvalidConfiguration(
                 "model is not native-advertised",
             ));
         }
-        self.set_model(model, true).await
+        let selection = self.set_model(model, false).await?;
+        // Without its name in the answer, another model could have been chosen.
+        if selection.effective.is_some() {
+            Ok(selection)
+        } else {
+            Err(Error::Protocol)
+        }
     }
 
     async fn set_model(

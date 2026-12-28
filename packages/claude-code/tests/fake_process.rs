@@ -608,6 +608,12 @@ async fn model_and_permission_mode_switch_between_turns_after_native_acknowledgm
         .expect("switch");
     assert_eq!(selected.requested, "sonnet");
     assert_eq!(selected.effective.as_deref(), Some("claude-sonnet-4-6"));
+    // Neither does the list have the full ID of a model that Claude Code takes.
+    let selected = client
+        .select_model(&models, "claude-opus-4-6")
+        .await
+        .expect("switch to a full ID");
+    assert_eq!(selected.effective.as_deref(), Some("claude-opus-4-6"));
     // Native rejection is reported without terminating the session.
     assert!(matches!(
         client.select_model(&models, "claude-opus-4-1").await,

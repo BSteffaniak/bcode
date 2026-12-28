@@ -1381,7 +1381,10 @@ impl PluginState {
         }
         let result = match &configure.setting {
             HarnessSessionSetting::Model { model_id } => {
-                if !process.models.iter().any(|model| &model.value == model_id) {
+                // The picker also offers full IDs that Claude Code takes without listing them.
+                if !process.models.iter().any(|model| &model.value == model_id)
+                    && !bcode_claude_code::is_full_model_id(model_id)
+                {
                     return Err(HarnessFailure::InvalidRequest);
                 }
                 if !process.client.can_submit_next_turn() {
@@ -2316,12 +2319,17 @@ const fn outcome_known<T>(sent: &Result<T, bcode_claude_code::Error>) -> bool {
     !matches!(sent, Err(bcode_claude_code::Error::Uncertain))
 }
 
-/// Map a native control failure. Admission refusals happen before any native write; a
-/// native error or mismatched acknowledgment is reported as uncertain and never retried.
+/// Map a native control failure. Admission refusals happen before any native write, and a native
+/// refusal changes nothing; a mismatched acknowledgment is reported as uncertain. Nothing is retried.
 const fn configure_failure(error: &bcode_claude_code::Error) -> HarnessFailure {
     match error {
         bcode_claude_code::Error::InvalidConfiguration(_) => HarnessFailure::Conflict,
-        bcode_claude_code::Error::Capacity => HarnessFailure::Unavailable,
+        bcode_claude_code::Error::Refused(bcode_claude_code::Refusal::UnknownModel) => {
+            HarnessFailure::InvalidRequest
+        }
+        bcode_claude_code::Error::Capacity | bcode_claude_code::Error::Refused(_) => {
+            HarnessFailure::Unavailable
+        }
         _ => HarnessFailure::Uncertain,
     }
 }
