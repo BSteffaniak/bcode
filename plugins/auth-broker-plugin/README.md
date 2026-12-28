@@ -9,10 +9,15 @@ One sign-in, used by many machines. The broker serves two independent things:
 It stores no provider credential. Bcode's host keeps custody and gives the relay only the
 credentials the owner's configuration grants it, which the relay holds in memory.
 
+`bcode broker up` sets a broker up for your machines, on this computer or elsewhere; see
+[Your auth broker, anywhere](../broker-plugin/README.md). What follows is what it configures, and
+how to run a broker in another way.
+
 ## Machine relay
 
 Grant the broker each credential, and offer it to machines under the same name. A key comes from
-the environment of the broker's Bcode:
+the environment of the broker's Bcode, or with `file = "/path"` from a file that only its user can
+read:
 
 ```toml
 [plugins.config."bcode.auth-broker".credential_grants.openai]
@@ -127,7 +132,7 @@ under its provider's identifier.
   `auth-broker/machines.json` in the state directory unless `relay.registry_file` names another
   absolute path. A damaged list stops the relay from starting and is left unchanged.
 * **Credentials.** A key from the environment changes only when the broker's Bcode restarts. A key
-  saved in an auth profile is read again after 20 minutes and as soon as the API refuses it. A
+  in a file or saved in an auth profile is read again after 20 minutes and as soon as the API refuses it. A
   sign-in that expires is renewed ahead of time by the host, once for everyone, and stored before
   it is used. Clients meeting an expired or refused credential share that renewal. A sign-in that
   needs the owner is checked again every minute, so fixing it needs no restart.

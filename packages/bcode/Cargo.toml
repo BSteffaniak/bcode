@@ -307,6 +307,10 @@ static-bundled-s3-store-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-s3-store-plugin",
 ]
+static-bundled-broker-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-broker-plugin",
+]
 static-bundled-sprites-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-sprites-plugin",

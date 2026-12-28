@@ -176,6 +176,13 @@ echo "installed $version" >&2
     )
 }
 
+/// A POSIX shell script that installs the published release of this version, else the newest one,
+/// for the user who runs it.
+#[must_use]
+pub fn release_script() -> String {
+    install_script(&download(RELEASES))
+}
+
 const RECEIVE: &str = r#"cat >"$new/archive""#;
 
 /// Download a release and check it against its published checksum.

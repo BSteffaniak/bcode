@@ -590,6 +590,15 @@ fn message(error: &toml::de::Error) -> String {
     error.message().to_owned()
 }
 
+/// The configuration that only the user can change, and no repository.
+///
+/// # Errors
+/// It cannot be read.
+pub fn user_config() -> Result<BcodeConfig, String> {
+    bcode_config::load_config_from_paths_with_overrides(&bcode_config::user_config_paths(), &overrides())
+        .map_err(|error| error.to_string())
+}
+
 /// What the user put over those files for this invocation.
 pub fn overrides() -> ConfigLoadOverrides {
     let mut overrides = ConfigLoadOverrides::from_environment();
@@ -598,6 +607,9 @@ pub fn overrides() -> ConfigLoadOverrides {
 }
 
 /// A path in the settings, where `~` is the home directory.
+///
+/// # Errors
+/// The home directory is unknown.
 pub fn local_path(path: &std::path::Path) -> Result<PathBuf, String> {
     path.strip_prefix("~").map_or_else(
         |_| Ok(path.to_owned()),

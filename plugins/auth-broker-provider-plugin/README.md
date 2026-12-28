@@ -19,6 +19,11 @@ bcode auth-broker connect --device ~/.config/bcode/broker-device.json \
 After `connect`, Claude Code and Codex use the broker whether Bcode or the user starts them. It
 writes each tool's own settings file, naming the broker and `bcode auth-broker token` as the
 command that supplies a short-lived token. A tool keeps the settings it already has, and `connect` writes neither Claude Code's nor Codex's file when one of them conflicts. Git is set up after them, so a conflict there leaves those files written.
+A later `connect` to a broker at another address replaces what an earlier one wrote.
+
+A broker at `http://127.0.0.1:PORT` may be brought there from elsewhere, as
+[`bcode broker`](../broker-plugin/README.md) does. While the port is held and nothing answers, the
+commands that get a token wait for it, for up to 10 minutes.
 
 `--github` makes Git ask the broker for a GitHub token whenever it reaches `https://github.com`.
 For `gh`, pass one along:

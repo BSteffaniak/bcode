@@ -1885,6 +1885,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcode_broker_plugin"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_auth_broker_provider_plugin",
+ "bcode_broker_models",
+ "bcode_client",
+ "bcode_config",
+ "bcode_confined_fs",
+ "bcode_machine_models",
+ "bcode_machines_plugin",
+ "bcode_model_provider_runtime",
+ "bcode_plugin_sdk",
+ "bmux_plugin_sdk",
+ "bytes 1.12.2",
+ "clap",
+ "futures-util",
+ "h2 0.4.20",
+ "http 1.5.0",
+ "rpassword",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "tokio",
+ "toml 1.2.2+spec-1.1.0",
+]
+
+[[package]]
 name = "bcode_build_info"
 version = "0.0.1-alpha.1"
 dependencies = [
@@ -1905,6 +1934,7 @@ dependencies = [
  "bcode_blims_plugin",
  "bcode_bmux_plugin",
  "bcode_boat_plugin",
+ "bcode_broker_plugin",
  "bcode_claude_code_plugin",
  "bcode_claude_code_session_import_plugin",
  "bcode_code_review_models",

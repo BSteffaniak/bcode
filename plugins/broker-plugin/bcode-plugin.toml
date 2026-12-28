@@ -1,0 +1,20 @@
+id      = "bcode.broker"
+name    = "Bcode Broker"
+version = "0.0.1"
+
+categories = ["remote"]
+
+[[services]]
+class        = "service"
+description  = "Whether there is an auth broker, and which machines may use it"
+interface_id = "broker-access/v1"
+name         = "Broker Access"
+
+[concurrency]
+max  = 8
+type = "limited"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_broker_plugin.dylib"
+type        = "native"

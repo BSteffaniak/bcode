@@ -21,6 +21,7 @@ use tokio::{io::AsyncWriteExt as _, process::Command};
 const IDENTITY: &str = "\"$HOME/.config/bcode/auth-broker-device.json\"";
 
 /// Quote one word for a POSIX shell.
+#[must_use]
 pub fn quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
@@ -49,6 +50,7 @@ const PROGRAMS: &str = "$HOME/.local/bin:$HOME/.nix-profile/bin:/etc/profiles/pe
 
 /// A POSIX command line that sees the environment of the machine's login shell, whichever shell
 /// that is, and finds a Bcode installed by this plugin or in a usual place.
+#[must_use]
 pub fn login(command: &str) -> String {
     use base64::Engine as _;
     let command = format!("PATH=\"$PATH:{PROGRAMS}\"; export PATH; {command}");

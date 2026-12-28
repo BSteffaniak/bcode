@@ -60,6 +60,7 @@ members = [
     "plugins/boat-plugin",
     "plugins/codespaces-plugin",
     "plugins/oracle-plugin",
+    "plugins/broker-plugin",
     "plugins/sprites-plugin",
     "plugins/ssh-plugin",
     "plugins/github-agents-plugin",
@@ -313,6 +314,7 @@ bcode_boat_plugin                       = { version = "0.0.1-alpha.1", default-f
 bcode_bpdl_build                        = { version = "0.0.1-alpha.1", default-features = false, path = "packages/bpdl-build" }
 bcode_broker_contract_tests             = { version = "0.0.1-alpha.1", default-features = false, path = "packages/broker/contract-tests" }
 bcode_broker_models                     = { version = "0.0.1-alpha.1", default-features = false, path = "packages/broker/models" }
+bcode_broker_plugin                     = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/broker-plugin" }
 bcode_build_info                        = { version = "0.0.1-alpha.1", default-features = false, path = "packages/build-info" }
 bcode_bundled_plugins                   = { version = "0.0.1-alpha.1", default-features = false, path = "packages/bundled-plugins" }
 bcode_claude_code_session_import_plugin = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/claude-code-session-import-plugin" }
@@ -581,6 +583,7 @@ globset = { version = "0.4.18", default-features = false }
 grep-matcher = { version = "0.1.10", default-features = false }
 grep-regex = { version = "0.1.15", default-features = false }
 grep-searcher = { version = "0.1.18", default-features = false }
+h2 = { version = "0.4.20", default-features = false }
 hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
 html5ever = { version = "0.40.1", default-features = false }
 http = { version = "1.4.0", default-features = false }

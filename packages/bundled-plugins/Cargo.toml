@@ -21,6 +21,7 @@ bcode_bedrock_provider_plugin           = { workspace = true, optional = true }
 bcode_blims_plugin                      = { workspace = true, optional = true }
 bcode_bmux_plugin                       = { workspace = true, optional = true }
 bcode_boat_plugin                       = { workspace = true, optional = true }
+bcode_broker_plugin                     = { workspace = true, optional = true }
 bcode_claude_code_plugin                = { workspace = true, optional = true }
 bcode_claude_code_session_import_plugin = { workspace = true, optional = true }
 bcode_code_review_plugin                = { workspace = true, optional = true }
@@ -202,6 +203,7 @@ static-bundled-oracle-plugin = ["dep:bcode_oracle_plugin"]
 static-bundled-page-plugin = ["bcode_page_plugin/tui", "dep:bcode_page_plugin"]
 static-bundled-pi-session-import-plugin = ["dep:bcode_pi_session_import_plugin"]
 static-bundled-s3-store-plugin = ["dep:bcode_s3_store_plugin"]
+static-bundled-broker-plugin = ["dep:bcode_broker_plugin"]
 static-bundled-sprites-plugin = ["dep:bcode_sprites_plugin"]
 static-bundled-ssh-plugin = ["dep:bcode_ssh_plugin"]
 # Every bundled plugin. Hosts that link another Lua (mlua allows one Lua per build, and the
@@ -247,6 +249,7 @@ static-bundled-plugins-without-lua = [
     "static-bundled-auth-broker-provider-plugin",
     "static-bundled-boat-plugin",
     "static-bundled-codespaces-plugin",
+    "static-bundled-broker-plugin",
     "static-bundled-github-agents-plugin",
     "static-bundled-github-machines-plugin",
     "static-bundled-oracle-plugin",

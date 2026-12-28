@@ -52,6 +52,15 @@ mod unsaved;
 mod work;
 mod written;
 
+/// What other plugins need to run Bcode on a machine that they reach.
+pub mod there {
+    pub use crate::{
+        config::{local_path, user_config},
+        install::release_script,
+        setup::{login, quote},
+    };
+}
+
 use bcode_command::{
     CommandAction, CommandContribution, CommandEffect, CommandList, CommandOwner, CommandSurface,
     InvokeCommandRequest, InvokeCommandResponse, SlashCommandContribution,
