@@ -1111,6 +1111,7 @@ pub struct StaticBundledPlugin {
     pub manifest_toml: &'static str,
     definition: fn() -> bcode_plugin_sdk::definition::PluginDefinition,
     cli_registration: Option<fn() -> bcode_plugin_sdk::StaticCliRegistration>,
+    further_cli_registrations: &'static [fn() -> bcode_plugin_sdk::StaticCliRegistration],
     package_root: Option<&'static str>,
     default_activation: PluginDefaultActivation,
 }
@@ -1126,6 +1127,7 @@ impl StaticBundledPlugin {
             manifest_toml,
             definition,
             cli_registration: None,
+            further_cli_registrations: &[],
             package_root: None,
             default_activation: PluginDefaultActivation::Enabled,
         }
@@ -1138,6 +1140,16 @@ impl StaticBundledPlugin {
         registration: fn() -> bcode_plugin_sdk::StaticCliRegistration,
     ) -> Self {
         self.cli_registration = Some(registration);
+        self
+    }
+
+    /// Attach further top-level commands, for a plugin with more than one.
+    #[must_use]
+    pub const fn with_further_cli_registrations(
+        mut self,
+        registrations: &'static [fn() -> bcode_plugin_sdk::StaticCliRegistration],
+    ) -> Self {
+        self.further_cli_registrations = registrations;
         self
     }
 
@@ -1174,6 +1186,16 @@ impl StaticBundledPlugin {
     #[must_use]
     pub fn cli_registration(self) -> Option<bcode_plugin_sdk::StaticCliRegistration> {
         self.cli_registration.map(|registration| registration())
+    }
+
+    /// Return every Rust-native CLI contribution of this plugin.
+    pub fn cli_registrations(
+        self,
+    ) -> impl Iterator<Item = bcode_plugin_sdk::StaticCliRegistration> {
+        let first = self.cli_registration.into_iter();
+        first
+            .chain(self.further_cli_registrations.iter().copied())
+            .map(|registration| registration())
     }
 }
 

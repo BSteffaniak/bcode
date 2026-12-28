@@ -249,7 +249,7 @@ impl<'a> Named<'a> {
 }
 
 /// A machine that a record is about.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Known {
     /// As in the file's name.
     pub provider: String,

@@ -366,6 +366,7 @@ fn machines_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_machines_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_machines_plugin::cli_registration)
+    .with_further_cli_registrations(&[bcode_machines_plugin::accounts_cli_registration])
 }
 
 #[cfg(feature = "static-bundled-xray-plugin")]

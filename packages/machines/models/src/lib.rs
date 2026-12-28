@@ -130,6 +130,23 @@ pub mod agent_bpdl {
 /// Interface identity, operations and endpoints of `agent-sign-in/v1`.
 pub use agent_bpdl::agent_sign_in as agent;
 
+/// The contract of whoever knows the user's accounts here and on machines, generated from
+/// `bpdl/accounts.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod accounts_bpdl {
+    include!(concat!(env!("OUT_DIR"), "/accounts.rs"));
+}
+
+/// Interface identity, operations and endpoints of `accounts/v1`.
+pub use accounts_bpdl::accounts;
+
 mod placed_files;
 pub use placed_files::PlacedFile;
 

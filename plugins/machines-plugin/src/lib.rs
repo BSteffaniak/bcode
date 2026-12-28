@@ -7,6 +7,7 @@
 //! machines here. With the feature `tui` it also has a control panel for them, which `bcode machine`
 //! and `/machines` show.
 
+mod accounts;
 mod again;
 mod begin;
 mod care;
@@ -87,6 +88,7 @@ pub struct MachinesPlugin;
 impl Plugin for MachinesPlugin {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn bcode_command::contract::v1::Commands>()
+            .provide::<dyn bcode_machine_models::accounts::v1::Accounts>()
             .extend::<activation::point::Point>();
     }
 
@@ -187,13 +189,25 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
     cli::registration()
 }
 
+/// The same for `bcode accounts`.
+#[must_use]
+pub fn accounts_cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
+    accounts::registration()
+}
+
 bcode_plugin_sdk::declared_plugin!(
     MachinesPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
-    provides = [(
-        bcode_command::contract::SERVICE_DESCRIPTOR,
-        bcode_command::bpdl::SERVICE_PACKAGES
-    )],
+    provides = [
+        (
+            bcode_command::contract::SERVICE_DESCRIPTOR,
+            bcode_command::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_machine_models::accounts::SERVICE_DESCRIPTOR,
+            bcode_machine_models::accounts_bpdl::SERVICE_PACKAGES
+        ),
+    ],
     frontend = bcode_plugin_sdk::definition::ProductRegistrations {
         cli: Some(cli::registration()),
         #[cfg(feature = "tui")]

@@ -5,6 +5,12 @@ version = "0.0.1"
 categories = ["remote"]
 
 [[services]]
+class        = "service"
+description  = "The accounts of agents and providers, here and on machines, without any secret"
+interface_id = "accounts/v1"
+name         = "Accounts"
+
+[[services]]
 class                 = "control"
 description           = "The /machines command"
 interface_id          = "commands/v1"

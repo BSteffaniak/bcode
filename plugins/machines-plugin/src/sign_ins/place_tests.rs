@@ -18,7 +18,7 @@ use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_co
 use futures_util::future::{BoxFuture, ready};
 use std::{path::Path, sync::Mutex};
 
-const SECRET: &str = "a-secret-that-nobody-sees";
+pub const SECRET: &str = "a-secret-that-nobody-sees";
 const PRIVATE: KindOfMachines = KindOfMachines {
     private: true,
     kept: true,
@@ -26,7 +26,7 @@ const PRIVATE: KindOfMachines = KindOfMachines {
 
 /// A plugin whose agent reads `~/.agent/key`.
 #[derive(Default)]
-struct Agent {
+pub struct Agent {
     place: Option<&'static str>,
     directories: Mutex<Vec<String>>,
 }
@@ -105,14 +105,14 @@ impl Host for Agent {
 }
 
 /// The plugins of machines, and that of the agent.
-struct Both<'a>(&'a Agent, crate::find::tests::Fakes);
+pub struct Both<'a>(&'a Agent, crate::find::tests::Fakes);
 
 impl<'a> Both<'a> {
-    fn new(agent: &'a Agent, fleet: &Fleet) -> Self {
+    pub fn new(agent: &'a Agent, fleet: &Fleet) -> Self {
         Self(agent, fleet.fakes())
     }
 
-    fn providers(&self) -> Providers<'_> {
+    pub fn providers(&self) -> Providers<'_> {
         let serves = |id: &str| [id.to_owned()].into();
         Providers::new(
             self,

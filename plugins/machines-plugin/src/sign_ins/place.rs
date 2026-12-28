@@ -291,4 +291,4 @@ pub async fn check(
 
 #[cfg(all(test, unix))]
 #[path = "place_tests.rs"]
-mod tests;
+pub mod tests;

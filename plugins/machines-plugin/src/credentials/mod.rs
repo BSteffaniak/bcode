@@ -627,12 +627,12 @@ fn listed_machine(holder: &Holder<'_, '_>, entry: &Entry, has: Has) -> ListedMac
 }
 
 /// The day in UTC.
-fn day(time: u64) -> String {
+pub fn day(time: u64) -> String {
     formatted(time, "%Y-%m-%d")
 }
 
 /// The same with the time of the day.
-fn minute(time: u64) -> String {
+pub fn minute(time: u64) -> String {
     formatted(time, "%Y-%m-%d %H:%M UTC")
 }
 
@@ -1342,6 +1342,30 @@ pub fn has_ended(token: &str) -> Result<bool, String> {
     let fingerprint = Secret::new(token).fingerprint();
     let entries = ledger::read()?;
     Ok((entries.iter()).any(|entry| entry.has_ended() && entry.fingerprint == fingerprint))
+}
+
+/// The note of the one that machines get now, when there is one that did not end.
+///
+/// # Errors
+/// When it cannot be read.
+pub fn in_use(slot: Slot) -> Result<Option<Entry>, String> {
+    let Some(secret) = slot.saved()? else {
+        return Ok(None);
+    };
+    let fingerprint = secret.fingerprint();
+    let noted = ledger::read()?.into_iter();
+    let noted = noted.filter(|entry| entry.kind == slot.kind());
+    let entry = noted
+        .into_iter()
+        .find(|entry| entry.fingerprint == fingerprint);
+    // One of an earlier version may not be noted.
+    let entry = entry.unwrap_or_else(|| Entry {
+        kind: slot.kind().to_owned(),
+        fingerprint,
+        account: secret.account,
+        ..Entry::default()
+    });
+    Ok((!entry.has_ended()).then_some(entry))
 }
 
 /// Whether any of this kind was ended, so that nothing takes its place unless the user says so.

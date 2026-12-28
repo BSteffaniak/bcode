@@ -54,6 +54,15 @@ pub fn allow(names: impl IntoIterator<Item = String>) -> Result<(), String> {
     write_private(&file(), &text).map_err(|error| format!("{}: {error}", file().display()))
 }
 
+/// Ask again before these are copied.
+pub fn forbid(name: &str) -> Result<bool, String> {
+    let mut all = allowed()?;
+    let was = all.remove(name);
+    let text = serde_json::to_string(&all).map_err(|error| error.to_string())?;
+    write_private(&file(), &text).map_err(|error| format!("{}: {error}", file().display()))?;
+    Ok(was)
+}
+
 /// What is copied to where, as the user is asked.
 pub fn question(copies: &[Copy], machine: &str) -> String {
     let mut text = format!("{machine} would get a copy of what you are signed in with here:");

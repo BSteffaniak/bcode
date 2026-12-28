@@ -1,0 +1,101 @@
+/// Every sign-in of the user's agents and providers, on this computer and on machines, for whoever
+/// shows them, such as a control panel.
+plugin bcode.accounts version 1;
+
+capability ACCOUNTS = bcode.accounts.read;
+
+/// The accounts. No secret passes through this contract.
+@capability(ACCOUNTS)
+@interface-version(1)
+interface accounts {
+    /// Whether somebody is signed in.
+    enum account-state {
+        signed-in,
+        /// Somebody was, and it has ended.
+        ended,
+        signed-out,
+        /// This could not be found out.
+        unknown,
+    }
+
+    /// How a machine uses one.
+    enum account-way {
+        /// Through the user's broker, which keeps the secret.
+        relay,
+        /// With a credential made for machines.
+        token,
+        /// With a copy of the one on this computer.
+        copy,
+    }
+
+    /// A machine that got one.
+    record machine-account {
+        /// Identifier of the machine's provider.
+        provider: string,
+        /// Identifier of the machine.
+        machine: string,
+        /// Name of the machine.
+        name: string,
+        /// How it uses it.
+        way: account-way,
+        /// Whether its agent can sign in with it, where that was asked for and is known.
+        @default works: bool?,
+    }
+
+    /// The credential that was made for machines.
+    record machine-token {
+        /// Whose it is, where that is known.
+        @default account: string?,
+        /// Absolute UNIX-seconds time at which it ends by itself.
+        @default ends_at: u64?,
+        /// Whether its service takes it, where that was asked for and is known.
+        @default works: bool?,
+        /// Whether nothing is left of a limit of its use. Only where that was asked for.
+        @default used_up: bool,
+        /// Absolute UNIX-seconds time from which on it can be used again.
+        @default usable_at: u64?,
+    }
+
+    /// One sign-in.
+    record account {
+        /// Short name the user selects it by.
+        name: string,
+        /// What it is called.
+        title: string,
+        /// The harnesses that use it. Empty when it is not for one agent.
+        @default harnesses: list<string>,
+        /// How it is on this computer.
+        state: account-state,
+        /// Whose it is, where that is known.
+        @default account: string?,
+        /// Absolute UNIX-seconds time at which it ends unless it is renewed.
+        @default ends_at: u64?,
+        /// The one that was made for machines.
+        @default token: machine-token?,
+        /// The machines that got it.
+        @default machines: list<machine-account>,
+        /// What is missing before private machines can use it, in one sentence.
+        @default missing: string?,
+        /// The one command that supplies it.
+        @default fix: string?,
+    }
+
+    /// All that is known.
+    record account-list {
+        /// Each once.
+        accounts: list<account>,
+        /// Why something may be missing.
+        @default problems: list<string>,
+    }
+
+    /// What to list.
+    @strict
+    record accounts-request {
+        /// Whether to ask services and running machines what works. That takes time, and may use a
+        /// little of a plan.
+        @default check: bool,
+    }
+
+    /// The accounts. Unless it is asked to check, it asks no service and no machine.
+    command list-accounts(request: accounts-request) -> account-list;
+}

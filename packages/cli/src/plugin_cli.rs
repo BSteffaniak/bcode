@@ -35,19 +35,18 @@ pub fn registrations(
 ) -> Result<Vec<Contribution>, CompositionError> {
     let mut contributions = Vec::new();
     for (plugin, plugin_id) in plugins.iter().zip(plugin_ids) {
-        let Some(registration) = plugin.cli_registration() else {
-            continue;
-        };
-        let command = (registration.command)();
-        contributions.push(Contribution {
-            plugin_id: plugin_id.clone(),
-            command_name: command.get_name().to_owned(),
-            requires_daemon: registration.requires_daemon,
-            invoke: registration.invoke,
-            invoke_with_execution: registration.invoke_with_execution,
-            command,
-            extension: None,
-        });
+        for registration in plugin.cli_registrations() {
+            let command = (registration.command)();
+            contributions.push(Contribution {
+                plugin_id: plugin_id.clone(),
+                command_name: command.get_name().to_owned(),
+                requires_daemon: registration.requires_daemon,
+                invoke: registration.invoke,
+                invoke_with_execution: registration.invoke_with_execution,
+                command,
+                extension: None,
+            });
+        }
     }
     contributions.sort_by(|left, right| {
         left.command_name
