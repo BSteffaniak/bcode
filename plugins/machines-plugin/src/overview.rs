@@ -3,6 +3,7 @@ use crate::{
     choose::{Chosen, LOOKS_AT_ONCE, One, Which, choose},
     cli::printable,
     look::{self, At},
+    now::{by_relevance, turn},
     placement::starts::Starts,
     providers::{Provider, Providers},
     record, rest, work,
@@ -12,6 +13,7 @@ use bcode_machine_models::{
     MachineAllowance, MachineEvent, MachineLook, MachineResources, MachineState, MachineStatus,
     MachinesStatus, MachinesWaited, ProviderAllowance, WaitOutcome,
 };
+use bcode_machines_ui_models::{MachineUse, Relevance, Turn};
 use bcode_session_models::{SessionId, current_unix_timestamp_ms};
 use clap::Args;
 use futures_util::{
@@ -53,8 +55,6 @@ const MOST_LOST: u32 = 30;
 const SHORTEST_LOOK: Duration = Duration::from_secs(5);
 /// How long `wait` looks for more after something happened, since one end often comes with others.
 const TOGETHER: Duration = Duration::from_secs(3);
-/// How long a session that failed is shown beside newer ones, in milliseconds.
-const FAILED_SHOWN: u64 = 24 * 60 * 60 * 1000;
 /// How much of what an agent said or asked is shown.
 const SHOWN_LETTERS: usize = 100;
 
@@ -209,7 +209,11 @@ async fn gather(
     let now = current_unix_timestamp_ms();
     machines.sort_by_cached_key(|machine| {
         (
-            urgency(machine, now),
+            urgency(
+                &machine.machine,
+                machine.problem.is_some(),
+                machine.look.as_ref(),
+            ),
             crate::choose::natural(&machine.machine.name),
             machine.provider.clone(),
         )
@@ -367,7 +371,7 @@ pub fn remember(provider: &Provider<'_>, machine: &Machine, mut look: MachineLoo
         look::keep(provider, machine, &look);
         return look;
     };
-    if let Some(agent) = worth_showing(&before, look.observed_at_ms).first() {
+    if let Some(agent) = present(&before).first() {
         let age = span(look.observed_at_ms.saturating_sub(before.observed_at_ms));
         look.problems.insert(
             0,
@@ -428,54 +432,56 @@ async fn allowances(providers: &Providers<'_>) -> Vec<ProviderAllowance> {
     join_all(asked).await.into_iter().flatten().collect()
 }
 
-/// The agents that are worth a line: the newest of a machine, and all others that do something or
-/// need somebody.
-fn worth_showing(look: &MachineLook, now: u64) -> Vec<&AgentStatus> {
-    let newest = (look.agents.iter())
-        .find(|agent| agent.parent_id.is_none())
-        .map(|agent| agent.session_id);
-    let mut agents: Vec<_> = look
-        .agents
-        .iter()
-        .filter(|agent| {
-            newest == Some(agent.session_id)
-                || match &agent.state {
-                    AgentState::Failed { .. } => {
-                        // Whoever began it looks after it.
-                        agent.parent_id.is_none()
-                            && now.saturating_sub(agent.last_activity_ms) < FAILED_SHOWN
-                    }
-                    AgentState::NeedsAnswer { .. } => true,
-                    state => {
-                        agent.parent_id.is_none() && (state.needs_somebody() || state.is_busy())
-                    }
-                }
-        })
-        .collect();
-    agents.sort_by_key(|agent| (agent.state.urgency(), agent.last_activity_ms));
-    agents
+/// The agents that are worth a line, those that matter most now first: all that are not history.
+pub fn present(look: &MachineLook) -> Vec<&AgentStatus> {
+    by_relevance(&look.agents)
+        .into_iter()
+        .filter(|(relevance, _)| *relevance != Relevance::Past)
+        .map(|(_, agent)| agent)
+        .collect()
 }
 
-fn urgency(machine: &MachineStatus, now: u64) -> u8 {
-    let agents = (machine.look.as_ref())
-        .and_then(|look| {
-            worth_showing(look, now)
-                .first()
-                .map(|agent| agent.state.urgency())
-        })
-        .unwrap_or_else(|| AgentState::Idle.urgency());
-    match machine.machine.state {
+/// Where a machine stands among others, the most urgent first. `unanswered` is whether it did not
+/// tell what it does now.
+pub fn urgency(machine: &Machine, unanswered: bool, look: Option<&MachineLook>) -> u8 {
+    let leads = look.and_then(|look| present(look).first().map(|agent| agent.state.urgency()));
+    let leads = leads.unwrap_or_else(|| AgentState::Idle.urgency());
+    match machine.state {
         MachineState::Failed => AgentState::Failed { reason: None }.urgency(),
         // One that runs but cannot be reached, or does not tell of all agents, may need somebody.
-        MachineState::Running
-            if machine.problem.is_some()
-                || (machine.look.as_ref()).is_some_and(|look| look.agents_unknown) =>
-        {
-            agents.min(AgentState::Unknown.urgency())
+        MachineState::Running if unanswered || look.is_some_and(|look| look.agents_unknown) => {
+            leads.min(AgentState::Unknown.urgency())
         }
-        MachineState::Running => agents,
+        MachineState::Running => leads,
         _ => AgentState::Idle.urgency() + 1,
     }
+}
+
+/// Whether an agent works on a machine.
+fn machine_use(machine: &MachineStatus) -> MachineUse {
+    let look = (machine.look.as_ref()).filter(|_| machine.problem.is_none());
+    let agents = look.map_or_default(|look| by_relevance(&look.agents));
+    let is_on = !matches!(
+        machine.machine.state,
+        MachineState::Stopped | MachineState::Failed
+    );
+    let tells = look.is_some_and(|look| !look.agents_unknown);
+    MachineUse::of(
+        is_on,
+        agents.into_iter().map(|(relevance, _)| relevance),
+        tells || machine.machine.state != MachineState::Running,
+    )
+}
+
+/// How many machines work and how many do not. Nothing for a single one.
+fn uses(machines: &[MachineStatus]) -> Option<String> {
+    let uses: Vec<_> = machines.iter().map(machine_use).collect();
+    let counts = MachineUse::ALL.map(|one| (one, uses.iter().filter(|used| **used == one).count()));
+    let told: Vec<_> = (counts.into_iter())
+        .filter(|(used, count)| *count > 0 || *used == MachineUse::Works)
+        .map(|(used, count)| format!("{count} {}", used.label()))
+        .collect();
+    (machines.len() > 1).then(|| format!("machines: {}", told.join(", ")))
 }
 
 /// What an agent does, in a word or two.
@@ -620,15 +626,13 @@ const HEAD: [&str; 8] = [
     "STATE", "MACHINE", "FOR", "STOPS IN", "DISK", "MEMORY", "LOAD", "WHAT",
 ];
 
-/// One line for each agent, those that need somebody first.
+/// One line for each agent that is not history. The machines are in the order in which they were
+/// found, and the agents of each stay together.
 fn shown(found: &MachinesStatus) -> String {
     let now = found.observed_at_ms;
-    let mut rows = Vec::new();
-    for machine in &found.machines {
-        rows.extend(rows_of(machine, now));
-    }
-    rows.sort_by_key(|(urgency, _)| *urgency);
-    let rows: Vec<_> = rows.into_iter().map(|(_, cells)| cells).collect();
+    let rows: Vec<_> = (found.machines.iter())
+        .flat_map(|machine| rows_of(machine, now))
+        .collect();
     let mut text = String::new();
     if rows.is_empty() {
         text.push_str("no machines\n");
@@ -652,6 +656,9 @@ fn shown(found: &MachinesStatus) -> String {
             text.push('\n');
         }
     }
+    if let Some(uses) = uses(&found.machines) {
+        let _ = writeln!(text, "{uses}");
+    }
     for ProviderAllowance {
         provider,
         allowance,
@@ -668,15 +675,14 @@ fn kept(machine: &MachineStatus, now: u64) -> Option<String> {
     Some(format!("kept for {} more", span(left)))
 }
 
-fn rows_of(machine: &MachineStatus, now: u64) -> Vec<(u8, Row)> {
+fn rows_of(machine: &MachineStatus, now: u64) -> Vec<Row> {
     let look = machine.look.as_ref();
     let problems: Vec<_> = look.map_or_default(|look| {
         (look.problems.iter())
             .map(|problem| clipped(problem))
             .collect()
     });
-    let least = urgency(machine, now);
-    let agents = look.map_or_else(Vec::new, |look| worth_showing(look, now));
+    let agents = look.map_or_default(present);
     let runs = machine.machine.state == MachineState::Running;
     // Agents that it did not tell of get a line as well.
     let untold = machine.problem.is_none() && look.is_some_and(|look| look.agents_unknown);
@@ -695,17 +701,15 @@ fn rows_of(machine: &MachineStatus, now: u64) -> Vec<(u8, Row)> {
             .chain(kept(machine, now))
             .chain(problems)
             .collect();
-        return vec![(least, row(machine, now, true, state, "-".to_owned(), what))];
+        return vec![row(machine, now, true, state, "-".to_owned(), what)];
     }
     let mut agents: Vec<_> = agents.into_iter().map(Some).collect();
     if untold {
-        agents.push(None);
-        agents.sort_by_key(|agent| {
-            agent.map_or_else(
-                || AgentState::Unknown.urgency(),
-                |agent| agent.state.urgency(),
-            )
-        });
+        // One of them may wait as well, but those that are known to come first.
+        let waits = |agent: &AgentStatus| matches!(turn(&agent.state), Turn::Waits | Turn::Silent);
+        let known = agents.iter().flatten().take_while(|agent| waits(agent));
+        let known = known.count();
+        agents.insert(known, None);
     }
     let mut rows = Vec::new();
     for (at, agent) in agents.into_iter().enumerate() {
@@ -721,7 +725,7 @@ fn rows_of(machine: &MachineStatus, now: u64) -> Vec<(u8, Row)> {
                 "-".to_owned(),
                 problems.clone(),
             );
-            rows.push((state.urgency(), cells));
+            rows.push(cells);
             continue;
         };
         let who = [&agent.harness, &agent.model];
@@ -732,14 +736,14 @@ fn rows_of(machine: &MachineStatus, now: u64) -> Vec<(u8, Row)> {
         if is_first && !untold {
             what.extend(problems.iter().cloned());
         }
-        let (state, urgency) = if machine.problem.is_some() {
+        let state = if machine.problem.is_some() {
             what.insert(0, word(&agent.state).to_owned());
-            ("no answer", least)
+            "no answer"
         } else {
-            (word(&agent.state), agent.state.urgency())
+            word(&agent.state)
         };
         let since = span(now.saturating_sub(agent.last_activity_ms));
-        rows.push((urgency, row(machine, now, is_first, state, since, what)));
+        rows.push(row(machine, now, is_first, state, since, what));
     }
     rows
 }

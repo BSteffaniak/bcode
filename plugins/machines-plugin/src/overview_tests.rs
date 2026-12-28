@@ -103,6 +103,9 @@ async fn those_that_need_somebody_come_first_and_nobody_holds_up_the_others() {
     assert!(line("slow").contains("did not answer in the time"));
     assert!(line("empty").starts_with("no agent"));
     assert!(line("off").starts_with("stopped"));
+    // The two that do not answer may work, and the silent one should.
+    let uses = "machines: 32 working, 7 on without work, 1 off, 2 not known";
+    assert!(lines.contains(&uses), "{text}");
     assert_eq!(
         *lines.last().expect("allowance"),
         "one: 30.0 hours left, 12.0 used in an hour now, which lasts 2h30m"

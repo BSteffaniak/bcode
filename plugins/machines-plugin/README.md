@@ -73,11 +73,16 @@ machine and ends no access.
 ## The control panel
 
 `bcode machine` without a command opens it in a terminal, and `/machines` inside Bcode. On the left is
-every machine with its agents, those that need somebody first: what each does now, for how long, its
-branch, the time left, and its disk when that is nearly full. On the right is a stack of panels about
+every machine with its agents, those that need somebody first: [what matters now](#what-matters-now), for how
+long, its branch, the time left, and its disk when that is nearly full. Agents that are history share the row
+"older" until you go there. On the right is a stack of panels about
 the selected one: its conversation as it grows, its work with checkouts that are only there, load, memory
 and disk over time, what the machine is, and what it costs. What it asks is above the one in front. The
-header counts the states and tells what is left at each provider.
+header tells how many machines are working, how many are on without work and how many are off, then who needs
+somebody, and what is left at each provider. A click on a count shows only those machines.
+
+The panel is there at once. When Bcode's daemon has to start first, which takes longer for a new version, it
+says so until your machines come.
 
 | Key | |
 |---|---|
@@ -212,17 +217,37 @@ STATE                MACHINE  FOR    STOPS IN  DISK  MEMORY  LOAD   WHAT
 waits for an answer  web      4m     2h10m     41%   38%     0.3/4  tabs +2 · codex gpt-5 · Run rm -r build
 failed               api      12m    1h55m     93%!  40%     0.0/4  main ^1 #212 · claude-code opus · the stream broke
 working              docs     5s     3h01m     40%   71%     3.9/4  docs · claude-code opus · Now the examples.
+machines: 1 working, 2 on without work
 boat: 81.5 hours left, 3.0 used in an hour now, which lasts 27h10m; filled up in 9d
 ```
 
-One line for each agent, those that need somebody first. An agent `waits for an answer`, has `failed`, is
+One line for each agent that [matters now](#what-matters-now), with the machines that need somebody first. An
+agent `waits for an answer`, has `failed`, is
 `at a usage limit`, `waits for a usage limit` (it goes on by itself when that ends), is `silent` (it works,
 but gave no sign for 15 minutes), `unknown` (it may be working, or the machine did not tell of all its
 agents), `interrupted`, `finished`, `ended` (nobody can tell how), `working` or `idle`. `FOR` is the time
 since it last did something. `WHAT` is the branch with uncommitted files (`+2`), commits that no remote has
 (`^1`), a `?` when Git could not tell all of it, and its pull request, the harness and model, and what it
-asks, why it failed or what it said last. Of each machine the newest session is shown, and others when they
-work or need somebody.
+asks, why it failed or what it said last.
+
+### What matters now
+
+`status`, `list` and the control panel go by one rule. Of the agents of a machine, first comes one that waits for
+an answer, however long already, then one that is silent, then one that works, and then the newest that ended.
+The first of them is what the machine shows, and by it the machines are sorted.
+
+An agent that ended is history once a newer one followed on the same machine, also when it failed. History needs
+nobody: `status` leaves it out, and the panel has it under "older". An agent that others began only counts when
+it asks something, or works while none that a person began does.
+
+A machine is working when an agent works there, also a silent one. It is on without work when none does, also
+when an agent waits for you or has failed. Of one that does not answer, that is not known.
+
+`list` asks only the services. What an agent did is from the last look of this computer, with its age, as in
+`running, finished 5m ago`; `status` looks again. `list --json` has the agent as `agent` and the time as
+`seen_at_ms`.
+
+### Looking again, and machines that sleep
 
 `--watch` keeps the list current. `--json` prints everything, also what has no column, as the versioned
 type `MachinesStatus` of `packages/machines/models`. All machines are asked at once. One that does not

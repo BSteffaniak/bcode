@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     find::tests::{Fake, Fakes, machine},
-    fleet::{Fleet, limited, session, working},
+    fleet::{Fleet, failed, finished, limited, session, working},
 };
 use bcode_session_models::{SessionActivityState, SessionGlanceOutcome};
 
@@ -32,6 +32,49 @@ async fn a_list_that_may_not_be_whole_fails() {
             assert_eq!(sessions(&providers, None, json).await.is_ok(), is_whole);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_tells_what_was_seen_last_by_the_rule_of_the_status() {
+    let directory = tempfile::tempdir().expect("directory");
+    record::use_directory(directory.path().join("machines"));
+    let mut fleet = Fleet::new(["a-new", "b-again", "c-fixed", "d-off"]);
+    fleet.agents("b-again", &[working("Now"), failed("Before", "cut off")]);
+    fleet.agents("c-fixed", &[failed("Before", "cut off"), finished("After")]);
+    fleet.fake.machines[3].state = MachineState::Stopped;
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.all().await[0];
+    for machine in &fleet.fake.machines[1..3] {
+        let looked = look::look(provider, machine, look::At::Agents, look::LIMIT).await;
+        look::keep(provider, machine, &looked.expect("look"));
+    }
+    fakes.asked();
+    let machines = all_machines(&providers).await.machines;
+    let listed: Vec<_> = with_looks(machines)
+        .into_iter()
+        .map(|(_, machine, look)| (machine.name, look.map(|look| did(&look))))
+        .collect();
+    let told = |at: usize| (&*listed[at].0, listed[at].1.as_deref().unwrap_or_default());
+    // Nobody knows yet what is on the first one, which may need somebody.
+    assert_eq!(told(0), ("a-new", ""));
+    assert!(matches!(told(1), ("c-fixed", did) if did.starts_with(", finished ")));
+    assert!(matches!(told(2), ("b-again", did) if did.starts_with(", working ")));
+    assert_eq!(told(3), ("d-off", ""));
+    // It connects to none of them.
+    assert!(!fakes.asked().iter().any(|it| it.ends_with(" reach")));
+}
+
+#[test]
+fn the_panel_does_not_wait_for_the_daemon() {
+    let registration = registration();
+    let needs = |words: &[&str]| {
+        let words = std::iter::once(&"machine").chain(words);
+        let matches = (registration.command)().try_get_matches_from(words);
+        (registration.requires_daemon)(&matches.expect("command"))
+    };
+    assert!(!needs(&[]) && !needs(&["claude-token", "--forget"]));
+    assert!(needs(&["list"]) && needs(&["claude-token"]));
 }
 
 #[tokio::test(flavor = "multi_thread")]

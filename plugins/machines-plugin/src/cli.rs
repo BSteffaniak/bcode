@@ -39,10 +39,11 @@ use crate::{
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
-    Ability, AgentState, Ending, Losses, Machine, MachineCreateRequest, MachineState, SnapshotState,
+    Ability, AgentState, Ending, Losses, Machine, MachineCreateRequest, MachineLook, MachineState,
+    SnapshotState,
 };
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
-use bcode_session_models::{SessionId, SessionSummary};
+use bcode_session_models::{SessionId, SessionSummary, current_unix_timestamp_ms};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use futures_util::future::{BoxFuture, join, try_join};
 use serde::{Deserialize, Serialize};
@@ -4126,9 +4127,9 @@ async fn list(providers: &Providers<'_>, settings: &Settings, json: bool) -> Res
     starts.end_waiting(settings.placement.waits_for(), now());
     let ledger = starts.read();
     let whole = answers.check_whole();
-    let machines = answers.machines;
+    let machines = with_looks(answers.machines);
     let ones: Vec<_> = (machines.iter())
-        .map(|(provider, machine)| One {
+        .map(|(provider, machine, _)| One {
             provider,
             machine: machine.clone(),
             named: false,
@@ -4142,12 +4143,16 @@ async fn list(providers: &Providers<'_>, settings: &Settings, json: bool) -> Res
     if json {
         let machines: Vec<_> = machines
             .iter()
-            .map(|(provider, machine)| {
+            .map(|(provider, machine, look)| {
+                let agent =
+                    (look.as_ref()).and_then(|look| overview::present(look).first().copied());
                 serde_json::json!({
                     "provider": provider.info.provider_id,
                     "machine": machine,
                     "asleep": provider.is_asleep(machine),
                     "kept_until": kept(provider, machine),
+                    "agent": agent,
+                    "seen_at_ms": look.as_ref().map(|look| look.observed_at_ms),
                 })
             })
             .collect();
@@ -4156,7 +4161,7 @@ async fn list(providers: &Providers<'_>, settings: &Settings, json: bool) -> Res
             serde_json::to_string_pretty(&machines).map_err(|error| error.to_string())?
         );
     } else {
-        for (provider, machine) in machines {
+        for (provider, machine, look) in machines {
             let days = kept(provider, &machine).map(|until| until.saturating_sub(now()) / 86_400);
             let days = days.map_or_else(String::new, |days| format!(", kept for {days} more days"));
             let its = ledger.of(&provider.info.provider_id, &machine.id);
@@ -4166,9 +4171,10 @@ async fn list(providers: &Providers<'_>, settings: &Settings, json: bool) -> Res
                 |moves| format!("{}, being prepared as {}", moves.name, machine.name),
             );
             println!(
-                "{name}\t{}\t{}{days}{}",
+                "{name}\t{}\t{}{}{days}{}",
                 provider.info.provider_id,
                 provider.status(&machine),
+                look.as_ref().map_or_default(did),
                 noted(provider, &machine)
             );
         }
@@ -4207,6 +4213,38 @@ async fn list(providers: &Providers<'_>, settings: &Settings, json: bool) -> Res
         }
     }
     whole
+}
+
+/// These machines, the most urgent first, each that runs with the last look at it from this computer.
+/// Listing them connects to none.
+fn with_looks<'a, 'b>(
+    machines: Vec<(&'a Provider<'b>, Machine)>,
+) -> Vec<(&'a Provider<'b>, Machine, Option<MachineLook>)> {
+    let mut machines: Vec<_> = (machines.into_iter())
+        .map(|(provider, machine)| {
+            let runs = machine.state == MachineState::Running;
+            let look = runs.then(|| crate::look::kept(provider, &machine));
+            (provider, machine, look.flatten())
+        })
+        .collect();
+    machines.sort_by_cached_key(|(_, machine, look)| {
+        let urgency = overview::urgency(machine, look.is_none(), look.as_ref());
+        (urgency, crate::choose::natural(&machine.name))
+    });
+    machines
+}
+
+/// What the agent that matters most did at this look.
+fn did(look: &MachineLook) -> String {
+    let agent = overview::present(look).first().copied();
+    let does = agent.map_or("no agent", |agent| overview::word(&agent.state));
+    let does = if agent.is_none() && look.agents_unknown {
+        "unknown"
+    } else {
+        does
+    };
+    let age = current_unix_timestamp_ms().saturating_sub(look.observed_at_ms);
+    format!(", {does} {} ago", overview::span(age))
 }
 
 /// What this computer knows about a machine beside its state: when it starts again, and what could
