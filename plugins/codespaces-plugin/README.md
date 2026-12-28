@@ -21,9 +21,11 @@ bcode machine create web --provider codespaces --size 4-core --hours 4
   repository. The smallest is the usual one.
 * `bcode machine logs` shows how a machine was made, while it runs. A stop ends its programs and empties
   `/tmp`. Do not rebuild its container: GitHub then keeps only `/workspaces`, and Bcode works in the home directory.
-* Every machine has a token of GitHub's own for the repository that it was made for, and the
-  [Codespaces secrets](https://github.com/settings/codespaces) that you gave that repository. GitHub does not let
-  Bcode leave these out. Your dotfiles are installed if you turned that on there.
+* **Secrets.** Every machine has a token of GitHub's own for the repository that it was made for, and the
+  [Codespaces secrets](https://github.com/settings/codespaces) that you allowed for that repository. GitHub does
+  not let Bcode leave these out. Bcode names yours before it makes a machine, never their values. Secrets that the
+  repository or its organization has come on top, and are not named. Your dotfiles are installed if you turned that
+  on there.
 
 ## The repository and the image
 
@@ -40,8 +42,9 @@ which has one. A repository's own dev container counts when it names that image 
 `ghcr.io/devcontainers/features/sshd`. Otherwise the machine is made from the blank template, so that your
 repository needs no special file. One that you named with `--project` is refused then, with the reason.
 
-Commands and copies go through `gh codespace ssh`, with a key that Bcode makes for this only, in
-`~/.local/share/codespaces-machines`. Your own keys and `~/.ssh/config` are not used. No token is in an argument.
+Commands and copies use OpenSSH through a connection of `gh codespace ssh`, with a key that Bcode makes for this
+only, in `~/.local/share/codespaces-machines`. Your own keys and `~/.ssh/config` are not used. No token is in an
+argument.
 
 ## When it stops
 
@@ -62,8 +65,9 @@ Nothing prevents the second. `bcode machine start` goes on with the same disk.
 * Bcode does nothing on the machine to look busy. For work of more than four hours with your computer off, choose
   another provider.
 
-A machine that is off is kept for 30 days, unless `keep_days` or an organization says fewer. `bcode machine list` shows
-how long. Then GitHub deletes it, with what was not pushed. Each start begins the time again.
+A machine that is off is kept for 7 days, or as many as `keep_days` says, 30 at most; an organization can allow fewer.
+`bcode machine list` shows how long. Then GitHub deletes it, with what was not pushed. Each start begins the time
+again. It is set when the machine is created.
 
 ## Money
 
@@ -76,27 +80,39 @@ Personal accounts have [free use each month](https://docs.github.com/billing/con
 
 After that, an hour costs $0.09 for each processor, and a GB $0.07 a month. These are the list prices of December 2026.
 
-**Bcode refuses what could go beyond the free amount.** Before a machine is made, started or used, what is left has to
-last until this one and all others of the account that run are off, if nobody uses them again. A machine is also
-refused when GitHub does not tell what is left, or when an organization would pay for it. Stopping and deleting always
-work. To allow costs, put this in your own configuration; a repository cannot set it:
+**Bcode refuses what could go beyond the free amount.** Each connection keeps a machine on for as long as it lasts, so
+Bcode counts every machine until GitHub stops it, 12 hours after its start. What is left has to last for this one
+and for all others of the account that run, before a machine is made, started or used. So a new one of the usual size
+needs 24 free core-hours, and one with 8 processors 96. While Bcode checks that and GitHub makes the machine, other
+commands of this computer wait.
+
+A machine is also refused when GitHub does not tell what is left or who would pay, or when an organization would.
+One that already runs can still be used when only the balance is not known, so that you can save your work. Bcode's
+own look every five minutes leaves it alone then, so that GitHub stops it after its hours without use. Stopping and
+deleting always work. To allow costs, put this in your own configuration; a repository cannot set it:
 
 ```toml
 [plugins.config."bcode.codespaces"]
 allow_paid = true   # may cost money, yours or an organization's
-keep_days = 7       # how long one that is off is kept; 30 without it
+keep_days = 14      # how long one that is off is kept; 7 without it
 ```
 
-What this cannot see:
+**Storage** is also counted while machines are off. GitHub tells no size of a single one, only what all of them took on
+a day. Bcode assumes that this goes on as yesterday until the last of those there are is deleted, or the month
+ends, and refuses to make or start one when that is more than what is left. It cannot know how much a new machine
+will store, nor see today what was made or deleted today. GitHub's usual image does not count, the one of your own
+dev container does.
 
-* GitHub counts once an hour. Bcode adds an hour for each codespace that runs, but not for one that has just stopped.
-* A single connection that stays open for hours, and use from elsewhere, such as a browser, keep a machine on without
-  asking Bcode.
-* Disks take from the free storage also while machines are off. Bcode only looks whether some is left. Delete what you
-  do not need. GitHub's usual image does not count, the one of your own dev container does.
+What this cannot see either:
 
-The certain limit is GitHub's: without a payment method, it stops at the free amount, and with one, at
-[your budget](https://docs.github.com/billing/how-tos/set-up-budgets).
+* GitHub counts once an hour. Bcode allows for that with machines that run, but not with one that has just stopped.
+* Two computers that make a machine in the same moment do not wait for each other.
+* When GitHub's answer is lost, a machine may appear a little later, and a second one be allowed meanwhile.
+
+**Without a payment method, GitHub stops at the free amount.** With one, set a
+[budget](https://docs.github.com/billing/how-tos/set-up-budgets) for Codespaces, and select “Stop usage when budget
+limit is reached”: without that, GitHub only sends a mail and goes on. A budget counts only what is used after it was
+created, so in its first month you may pay more than it says.
 
 `bcode machine status` shows the core-hours that are left, the present rate, and when the month begins again. What GitHub
 does not tell, it leaves out. That is so for the hours of a single machine, and for how many codespaces may run at once.
@@ -127,9 +143,10 @@ This plugin was built and tested with a simulated GitHub. These commands use a l
 bcode machine login codespaces
 bcode machine providers codespaces --check
 cd ~/some-checkout-from-github
-bcode machine create try --provider codespaces --hours 1  # which repository and image; how long it takes
+bcode machine create try --provider codespaces --hours 1  # which secrets it gets; how long it takes
 bcode machine status                                    # core-hours that are left; compare github.com/settings/billing
 bcode machine run try -- 'uname -a; id; echo "$HOME"'
+bcode machine run try -- 'exit 3'; echo $?               # 3
 bcode machine copy README.md try:                       # and back
 bcode machine logs try
 bcode machine rename try tried

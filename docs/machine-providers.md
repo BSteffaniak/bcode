@@ -188,7 +188,7 @@ abilities, or of the commands of `bcode machine`.
 | Stop and start | present | present | added, and GitHub stops it when it is not used | No: a runner keeps nothing | No: it is yours | stops when asked, starts by itself |
 | Asleep, apart from off: `list`, `status` | – | No: a machine is on or off | No: a machine is on or off | No | No | added |
 | Bring back: `recover` | – | added | No: stop it and start it | No: create another | No: it is yours | No: nothing to bring back |
-| How long a disk is kept: `list`, `status` | – | added, 14 days at least | added, 30 days at most | No: a runner keeps nothing | for ever | for ever |
+| How long a disk is kept: `list`, `status` | – | added, 14 days at least | added, 7 days unless `keep_days` says otherwise | No: a runner keeps nothing | for ever | for ever |
 | Keep it longer | – | `start` it, or `snapshot save` | `start` it | `continue` its work | – | – |
 | Copy a machine: `create --copy-of` | present | present | No | No | No | added, in the size of its source |
 | Snapshots: `snapshot`, `create --snapshot` | – | added | No | No | No | No: a copy does it |
@@ -202,7 +202,7 @@ For the choice of a place:
 | Interface | boat | codespaces | github | ssh | sprites |
 | --- | --- | --- | --- | --- | --- |
 | `machine-sizes/v1` | Processors, memory, disk and price of the sizes that the plan has. The price is boat's own answer. A machine stops at its end. | Processors, memory and disk as GitHub tells them for the repository, and its list prices of December 2026. Nothing about its end, as GitHub ends none at a time. Only for that repository, as GitHub's terms say. | The usual runners, which are larger in a public repository, and free there. Elsewhere the price is not known. A machine stops at its end. | No | Processors, memory, disk, and the list prices of processors, memory and disk. The most for an hour has a guess for writing to the disk. A machine sleeps at its end. |
-| `machine-room/v1` | Running machines of the account and the most there can be, complete | Running codespaces of the account, complete, without the most there can be, as GitHub tells none. The free core-hours of the month, unless `allow_paid` is set. | Jobs of the owner in the repositories in use, and those on macOS apart. GitHub tells no limit and no jobs of other repositories. | No | No: Fly.io does not tell |
+| `machine-room/v1` | Running machines of the account and the most there can be, complete | Running codespaces of the account, complete, without the most there can be, as GitHub tells none. The free core-hours of the month, unless `allow_paid` is set: each machine takes what it can use until GitHub stops it after 12 hours. | Jobs of the owner in the repositories in use, and those on macOS apart. GitHub tells no limit and no jobs of other repositories. | No | No: Fly.io does not tell |
 | `machine-attempts/v1` | By a label. A copy that boat does not rename keeps its first name | By a mark in the name. Bcode shortens a name that is too long | By the name of the run, with a workflow that has the input `attempt` | No | No: the limited token may put no mark on a sprite |
 
 **Why `ssh` has none of them.** They are about a machine that is made: which size to take, whether there is a
