@@ -1,7 +1,8 @@
 //! Which places a start may go to, and in which order. A pure function of what is configured, what
 //! providers told and what is promised already, so that tests can repeat a decision.
+use super::group::Ranking;
 use super::{
-    config::{LimitConfig, PlacementConfig, TargetConfig},
+    config::{LimitConfig, PlacementConfig, TargetConfig, Way},
     limits::{self, Commitment, hours, number},
     size::{self, Need, by_cost},
 };
@@ -207,9 +208,20 @@ pub fn size_of(question: &Question, target: &Target, told: &Told) -> String {
     sized(question, target, told).0.value
 }
 
-/// Judge every target, in this order, and rank what is left. Without `is_ordered` they are ranked by
-/// what they cost.
-pub fn decide(facts: &Facts<'_>, targets: &[Target], is_ordered: bool) -> Decision {
+/// How places are ranked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum By<'g> {
+    /// Without any rules: by what they cost.
+    Cost,
+    /// As they were given.
+    Written,
+    /// By the ways of this group and of those in it.
+    Group(&'g str),
+}
+
+/// Judge every target, in this order, and rank what is left.
+pub fn decide(facts: &Facts<'_>, targets: &[Target], by: By<'_>) -> Decision {
+    let is_ordered = by != By::Cost;
     let mut decision = Decision::default();
     let count = targets.len();
     // How many were removed before each one, in the order that the user wrote.
@@ -244,15 +256,28 @@ pub fn decide(facts: &Facts<'_>, targets: &[Target], is_ordered: bool) -> Decisi
                 .then_with(|| by_cost(one.about, other.about))
         });
     }
+    let mut way = None;
+    if let By::Group(name) = by {
+        let ranking = Ranking::new(facts, std::mem::take(&mut decision.ranked));
+        (decision.ranked, way) = ranking.of(name);
+    }
     if let Some(first) = decision.ranked.first_mut() {
         let is_free = first.about.is_some_and(|about| about <= 0.0);
         first.instead_of_free = free_is_full && !is_free && !first.is_planned();
     }
+    let is_in_order = match by {
+        By::Group(name) => (facts.config.groups.get(name)).is_some_and(|it| it.way == Way::Order),
+        By::Cost | By::Written => is_ordered,
+    };
     let first = decision.ranked.first();
     decision.why = match (first, facts.question.chosen) {
         (None, _) => String::new(),
         (Some(_), Chosen::Typed) => "as you said".to_owned(),
         (Some(_), Chosen::Only) => "the only one that is configured or ready".to_owned(),
+        // What came before others only because of the way of its group says that.
+        (Some(_), Chosen::Rules) if way.is_some() && !(is_in_order && first_removed.is_some()) => {
+            way.unwrap_or_default()
+        }
         (Some(_), Chosen::Rules) if is_ordered => {
             first_removed.unwrap_or_else(|| "the first of your order".to_owned())
         }
@@ -354,6 +379,11 @@ fn candidate(facts: &Facts<'_>, target: &Target, told: &Told, size: Size) -> Can
         (Some(left), Some(per)) => (left / per).clamp(0.0, lasts),
         _ => 0.0,
     };
+    let about = size::estimate(&size, &question.need);
+    let expected = question.need.expected();
+    let about_an_hour = about
+        .filter(|_| expected > 0.0)
+        .map(|about| about / expected);
     let charged = price.map_or(lasts, |price| size::charged(price, lasts));
     let commitment = Commitment {
         target: target.is_configured.then(|| target.name.clone()),
@@ -374,17 +404,15 @@ fn candidate(facts: &Facts<'_>, target: &Target, told: &Told, size: Size) -> Can
         asleep,
         planned: seconds(planned_hours),
         plan_per_hour: plan_per_hour.unwrap_or_default(),
+        about_an_hour,
+        available: Vec::new(),
     };
     let list = told.sizes.as_ref();
-    let about = size::estimate(&size, &question.need);
-    let expected = question.need.expected();
     Candidate {
         project: (list.and_then(|list| list.project.clone()))
             .or_else(|| target.settings.project.clone()),
         about,
-        about_an_hour: about
-            .filter(|_| expected > 0.0)
-            .map(|about| about / expected),
+        about_an_hour,
         instead_of_free: false,
         at_most: commitment.hour.map(|hour| hour * lasts),
         planned_hours,
@@ -470,7 +498,8 @@ fn limits_of<'f>(
                 .map(|limit| (String::new(), limit, own.clone())),
         );
         for (name, group) in facts.config.groups_of(&target.name) {
-            let covered = of(&|name| group.of.iter().any(|member| member == name));
+            let within = facts.config.targets_of(name);
+            let covered = of(&|name| within.iter().any(|(target, _)| *target == name));
             let whose = format!("the group {name}: ");
             limits.extend(
                 group
@@ -712,6 +741,17 @@ mod tests {
         places: &[(Target, Told)],
         is_ordered: bool,
     ) -> Decision {
+        let by = if is_ordered { By::Written } else { By::Cost };
+        decided_by(question, config, commitments, places, by)
+    }
+
+    fn decided_by(
+        question: &Question,
+        config: &PlacementConfig,
+        commitments: &[Commitment],
+        places: &[(Target, Told)],
+        by: By<'_>,
+    ) -> Decision {
         let told = places.iter();
         let told = told
             .map(|(target, told)| (target.name.clone(), told.clone()))
@@ -724,7 +764,7 @@ mod tests {
             commitments,
             unread: &[],
         };
-        decide(&facts, &targets, is_ordered)
+        decide(&facts, &targets, by)
     }
 
     /// Whether something in the way passes by itself.
@@ -1119,7 +1159,7 @@ mod tests {
             commitments: &[],
             unread: &["b12".to_owned()],
         };
-        let decision = decide(&facts, &targets, true);
+        let decision = decide(&facts, &targets, By::Written);
         assert_eq!(names(&decision), ["b"]);
         assert!(
             decision.removed[0]

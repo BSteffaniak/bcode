@@ -597,7 +597,7 @@ bcode machine create --memory 16 --system linux   # what the work needs; the pro
 
 ### Rules
 
-A **target** is a provider with bounds, and a **group** is an order of targets:
+A **target** is a provider with bounds, and a **group** ranks targets or other groups:
 
 ```toml
 [plugins.config."bcode.machines"]
@@ -631,6 +631,22 @@ limits = [
 [plugins.config."bcode.machines".placement.projects."github.com/me/web"]
 need = { processors = 4, memory_gb = 8 }
 ```
+
+* **A group ranks its members by its `way`.** `"order"`, which holds without it, takes them as written. `"cheapest"`
+  goes by what each would probably cost, and what does not tell its price comes last. `"shares"` gives each its part of
+  the work over time:
+
+  ```toml
+  [plugins.config."bcode.machines".placement.groups.heavy]
+  way = "shares"
+  of = ["plan", "paid"]
+  shares = { plan = 3, paid = 1 }   # three hours on plan for one on paid; as much for each without it
+  counted_in = "hours"              # or money, such as "USD"
+  over_days = 30                    # earlier starts do not count
+  ```
+
+  A member that is full passes its share on and does not catch up later. A group may stand in another one, of
+  any `way`, and its members stay together there.
 
 * **Limits** can also be of a group, and of everything as `placement.limits`. They are in `machines` at once, or in
   `hours` or money per `day`, `week` or `month`, in UTC. A limit counts the most that every machine can cost until

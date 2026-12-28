@@ -1,6 +1,6 @@
 //! `[plugins.config."bcode.machines".placement]`: where work may go, and what that may cost.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The rules by which a place is chosen. Without any, every provider that is ready is a target.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -74,9 +74,63 @@ impl Sizes {
 #[serde(default, deny_unknown_fields)]
 pub struct GroupConfig {
     pub way: Way,
+    /// Targets or other groups.
     pub of: Vec<String>,
+    /// How much of the work each member gets, against the others. As much as they do without any.
+    pub shares: BTreeMap<String, f64>,
+    /// `hours`, or money such as `USD`, of which each member gets its share.
+    pub counted_in: Option<String>,
+    /// How many days of earlier starts count for the shares.
+    pub over_days: Option<u32>,
     pub limits: Vec<LimitConfig>,
 }
+
+impl GroupConfig {
+    /// What the shares are counted in.
+    pub fn counted_in(&self) -> &str {
+        self.counted_in.as_deref().unwrap_or(HOURS)
+    }
+
+    /// For how many seconds a start counts for the shares.
+    pub fn counts_for(&self) -> u64 {
+        u64::from(self.over_days.unwrap_or(OVER_DAYS)) * 24 * 60 * 60
+    }
+
+    /// The share of a member, against those of the others.
+    pub fn share(&self, member: &str) -> f64 {
+        self.shares.get(member).copied().unwrap_or(1.0)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let says = !self.shares.is_empty() || self.counted_in.is_some() || self.over_days.is_some();
+        if self.way != Way::Shares && says {
+            return Err(
+                "`shares`, `counted_in` and `over_days` need `way = \"shares\"`".to_owned(),
+            );
+        }
+        if let Some(other) = self.shares.keys().find(|name| !self.of.contains(name)) {
+            return Err(format!("it has a share for {other}, which is not in it"));
+        }
+        if !self.shares.is_empty() {
+            if let Some(without) = self.of.iter().find(|name| !self.shares.contains_key(*name)) {
+                return Err(format!("{without} has no share"));
+            }
+            if self.shares.values().any(|it| !is_amount(*it) || *it <= 0.0) {
+                return Err("a share has to be more than zero".to_owned());
+            }
+        }
+        if self.over_days == Some(0) {
+            return Err("`over_days` has to be at least 1".to_owned());
+        }
+        if matches!(self.counted_in(), "" | MACHINES) {
+            return Err("`counted_in` is \"hours\", or money such as \"USD\"".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// How many days of earlier starts count for shares that say nothing else.
+const OVER_DAYS: u32 = 30;
 
 /// How a group ranks them.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
@@ -85,6 +139,10 @@ pub enum Way {
     /// As they are written.
     #[default]
     Order,
+    /// By what each would cost.
+    Cheapest,
+    /// So that each gets its share of the work over time.
+    Shares,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -197,10 +255,14 @@ impl PlacementConfig {
                 return Err(format!("{whose} has no targets"));
             }
             for member in &group.of {
-                if !self.targets.contains_key(member) {
-                    return Err(format!("{whose} has {member}, which is no target"));
+                if self.knows(member).is_err() {
+                    return Err(format!("{whose} has {member}, which is no target or group"));
                 }
             }
+            if self.leads_to(name, name) {
+                return Err(format!("{whose} is in itself"));
+            }
+            (group.check()).map_err(|error| format!("{whose}: {error}"))?;
             limits(&whose, &group.limits)?;
         }
         for (project, settings) in &self.projects {
@@ -247,27 +309,65 @@ impl PlacementConfig {
         ))
     }
 
-    /// The target of this name, or those of the group.
-    pub fn targets_of<'s>(&'s self, name: &'s str) -> Vec<(&'s str, &'s TargetConfig)> {
-        let group = self.groups.get(name);
-        let members = group.map_or_else(
-            || vec![name],
-            |group| group.of.iter().map(|member| &**member).collect(),
-        );
-        let targets = members.into_iter();
-        targets
-            .filter_map(|name| Some((name, self.targets.get(name)?)))
-            .collect()
+    /// Whether a group has another one somewhere in it, or itself.
+    fn leads_to(&self, group: &str, other: &str) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut ahead = vec![group];
+        while let Some(name) = ahead.pop() {
+            for member in self
+                .groups
+                .get(name)
+                .into_iter()
+                .flat_map(|group| &group.of)
+            {
+                if member == other {
+                    return true;
+                }
+                if seen.insert(member) {
+                    ahead.push(member);
+                }
+            }
+        }
+        false
     }
 
-    /// The groups that a target is in.
+    /// The target of this name, or those of the group and of the groups in it, each once.
+    pub fn targets_of<'s>(&'s self, name: &'s str) -> Vec<(&'s str, &'s TargetConfig)> {
+        let mut targets: Vec<(&str, &TargetConfig)> = Vec::new();
+        // Those of a group take its place, so that the order stays.
+        let mut ahead = vec![name];
+        let mut seen = BTreeSet::new();
+        while let Some(name) = ahead.pop() {
+            if !seen.insert(name) {
+                continue;
+            }
+            if let Some(target) = self.targets.get(name) {
+                targets.push((name, target));
+            } else if let Some(group) = self.groups.get(name) {
+                ahead.extend(group.of.iter().rev().map(|member| &**member));
+            }
+        }
+        targets
+    }
+
+    /// The longest time for which an earlier start counts for the shares of a group, in seconds.
+    pub fn shares_count_for(&self) -> u64 {
+        let groups = self.groups.values();
+        let groups = groups.filter(|group| group.way == Way::Shares);
+        groups
+            .map(GroupConfig::counts_for)
+            .max()
+            .unwrap_or_default()
+    }
+
+    /// The groups that a target is in, also through others.
     pub fn groups_of<'s>(
         &'s self,
         target: &'s str,
     ) -> impl Iterator<Item = (&'s str, &'s GroupConfig)> {
         let groups = self.groups.iter();
         groups
-            .filter(move |(_, group)| group.of.iter().any(|member| member == target))
+            .filter(move |(name, _)| self.leads_to(name, target))
             .map(|(name, group)| (&**name, group))
     }
 }
@@ -368,15 +468,65 @@ mod tests {
     }
 
     #[test]
+    fn groups_may_be_in_groups_and_each_target_counts_once() {
+        let read = placement(
+            r#"
+            [targets.a]
+            provider = "x"
+            [targets.b]
+            provider = "x"
+            [targets.c]
+            provider = "x"
+            [groups.all]
+            of = ["c", "heavy", "a"]
+            [groups.heavy]
+            way = "shares"
+            of = ["a", "b"]
+            shares = { a = 3, b = 1 }
+            counted_in = "USD"
+            over_days = 7
+            "#,
+        )
+        .expect("rules");
+        let names = |group: &str| {
+            let targets = read.targets_of(group).into_iter();
+            targets.map(|(name, _)| name.to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(names("all"), ["c", "a", "b"]);
+        assert_eq!(names("heavy"), ["a", "b"]);
+        let groups: Vec<_> = read.groups_of("b").map(|(name, _)| name).collect();
+        assert_eq!(groups, ["all", "heavy"], "limits of both hold for it");
+        assert_eq!(read.shares_count_for(), 7 * 86_400);
+    }
+
+    #[test]
     fn mistakes_are_named() {
         for (text, says) in [
             ("[targets.a]\nsize = \"x\"", "names no provider"),
             ("[targets.a]\nprovider = \"x\"\nplaces = -1", "below zero"),
-            ("[groups.a]\nof = [\"b\"]", "b, which is no target"),
+            ("[groups.a]\nof = [\"b\"]", "b, which is no target or group"),
             ("[groups.a]", "has no targets"),
             (
                 "[targets.a]\nprovider = \"x\"\n[groups.a]\nof = [\"a\"]",
                 "a target and a group",
+            ),
+            (
+                "[groups.a]\nof = [\"b\"]\n[groups.b]\nof = [\"a\"]",
+                "is in itself",
+            ),
+            (
+                "[targets.x]\nprovider = \"x\"\n[groups.a]\nof = [\"x\"]\nover_days = 3",
+                "need `way = \"shares\"`",
+            ),
+            (
+                "[targets.x]\nprovider = \"x\"\n[groups.a]\nway = \"shares\"\nof = [\"x\"]\n\
+                 shares = { y = 3 }",
+                "a share for y",
+            ),
+            (
+                "[targets.x]\nprovider = \"x\"\n[groups.a]\nway = \"shares\"\nof = [\"x\"]\n\
+                 shares = { x = 0 }",
+                "more than zero",
             ),
             ("limits = [{ most = 1, unit = \"USD\" }]", "needs `per`"),
             (

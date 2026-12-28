@@ -268,7 +268,7 @@ fn started(provider: &str, name: &str, state: State) {
         machine: (state == State::Done).then(|| name.to_owned()),
         ..Start::new(name, at)
     };
-    let reserved = Starts::here().reserve(|_| ((), Some(start)));
+    let reserved = Starts::here().reserve(0, |_| ((), Some(start)));
     drop(reserved.expect("reserved"));
 }
 

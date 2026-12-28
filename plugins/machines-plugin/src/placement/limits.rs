@@ -31,6 +31,10 @@ pub struct Commitment {
     pub planned: u64,
     /// How much of the plan an hour takes.
     pub plan_per_hour: f64,
+    /// What an hour will probably cost in money, where that is known.
+    pub about_an_hour: Option<f64>,
+    /// The targets that could have been taken when it was chosen, itself among them.
+    pub available: Vec<String>,
 }
 
 const fn overlap(one: (u64, u64), other: (u64, u64)) -> u64 {
@@ -56,6 +60,16 @@ impl Commitment {
         self.awake
             .iter()
             .map(move |&(from, until)| (from, until.min(gone)))
+    }
+
+    /// What it takes of what shares are counted in, unless that is not known.
+    pub fn share_of(&self, unit: &str) -> Option<f64> {
+        let hours = self.hours_in((0, u64::MAX));
+        if unit == HOURS {
+            return Some(hours);
+        }
+        let money = hours * self.about_an_hour?;
+        (money <= 0.0 || self.unit == unit).then_some(money)
     }
 
     pub fn ends(&self) -> u64 {

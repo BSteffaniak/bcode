@@ -4,6 +4,7 @@
 //! told is not known, and never zero.
 pub mod config;
 pub mod decide;
+mod group;
 pub mod limits;
 pub mod show;
 pub mod size;
@@ -16,8 +17,9 @@ use crate::{
 };
 use bcode_machine_models::{Ability, RoomRequest, SizesRequest};
 use config::{NeedConfig, PlacementConfig};
-use decide::{Chosen, Decision, Facts, Question, Target, Told};
+use decide::{By, Chosen, Decision, Facts, Question, Target, Told};
 use futures_util::future::{join, join_all};
+use limits::Commitment;
 use size::Need;
 use starts::{Held, Ledger, Start, Starts};
 use std::{collections::BTreeMap, time::Duration};
@@ -62,6 +64,8 @@ pub struct Places {
     pub targets: Vec<Target>,
     /// Whether they are in the order of the user.
     pub is_ordered: bool,
+    /// The group whose ways rank them.
+    pub group: Option<String>,
     pub chosen: Chosen,
     /// The one provider that was named or configured.
     pub provider: Option<String>,
@@ -239,6 +243,7 @@ pub async fn places(
         return Ok(Places {
             targets: vec![Target::of_provider(id)],
             is_ordered: true,
+            group: None,
             chosen,
             provider: Some(id.clone()),
             is_elsewhere: is_typed,
@@ -257,6 +262,7 @@ pub async fn places(
     Ok(Places {
         targets: ready,
         is_ordered: false,
+        group: None,
         chosen: if is_only { Chosen::Only } else { Chosen::Rules },
         provider: None,
         is_elsewhere: !is_only,
@@ -271,21 +277,17 @@ fn of_target(config: &PlacementConfig, name: &str, chosen: Chosen) -> Result<Pla
         settings: config.targets.get(name).cloned().unwrap_or_default(),
         hours: None,
     };
-    let group = config.groups.get(name);
-    let targets = group.map_or_else(
-        || vec![of(name)],
-        |group| group.of.iter().map(|name| of(name)).collect(),
-    );
+    let is_group = config.groups.contains_key(name);
+    let targets: Vec<_> = (config.targets_of(name).into_iter())
+        .map(|(name, _)| of(name))
+        .collect();
     Ok(Places {
-        provider: (group.is_none()).then(|| targets[0].settings.provider.clone()),
+        provider: (!is_group).then(|| targets[0].settings.provider.clone()),
         targets,
         is_ordered: true,
+        group: is_group.then(|| name.to_owned()),
         // A group still leaves something to choose, so its limits hold.
-        chosen: if group.is_some() {
-            Chosen::Rules
-        } else {
-            chosen
-        },
+        chosen: if is_group { Chosen::Rules } else { chosen },
         is_elsewhere: true,
     })
 }
@@ -361,7 +363,12 @@ impl Search<'_> {
             commitments: &ledger.commitments(),
             unread: &ledger.unread,
         };
-        decide::decide(&facts, &self.places.targets, self.places.is_ordered)
+        let by = match &self.places.group {
+            Some(group) => By::Group(group),
+            None if self.places.is_ordered => By::Written,
+            None => By::Cost,
+        };
+        decide::decide(&facts, &self.places.targets, by)
     }
 
     /// Decide, and reserve the first place, unless that has [to be asked again](Self::ask_again).
@@ -373,7 +380,8 @@ impl Search<'_> {
         &self,
         name: impl FnOnce(&Ledger) -> Result<String, String>,
     ) -> Result<(Decision, Option<Held>), String> {
-        let (decision, held) = self.starts.reserve(|ledger| {
+        let remember = self.config.shares_count_for();
+        let (decision, held) = self.starts.reserve(remember, |ledger| {
             let decision = self.decide(ledger);
             let first = decision.ranked.first();
             let Some(first) = first.filter(|first| !self.is_late(&first.target)) else {
@@ -389,7 +397,12 @@ impl Search<'_> {
                 why: show::line(first, &decision.why),
                 need: self.question.need.clone(),
                 removed: removed.collect(),
-                commitment: first.commitment.clone(),
+                commitment: Commitment {
+                    available: (decision.ranked.iter())
+                        .map(|one| one.target.name.clone())
+                        .collect(),
+                    ..first.commitment.clone()
+                },
                 ..Start::new(&name, self.question.now)
             };
             (Ok(decision), Some(start))
