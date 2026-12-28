@@ -1832,6 +1832,12 @@ impl App {
         }
     }
 
+    /// Wait until the layout and the session are in their file, which is written after a pause and on
+    /// a thread of its own. Quitting and dropping the application do so as well.
+    pub fn finish_saving(&mut self) {
+        self.panels.finish_saving();
+    }
+
     /// Save the panel layout for the launch directory.
     pub(crate) fn save_layout(&mut self) {
         self.persist();
@@ -3287,6 +3293,7 @@ impl Program for App {
         self.sync_animation();
         if self.quit {
             self.persist();
+            self.finish_saving();
         }
         // Watch prefill sources exactly while a commit editor is open.
         let update = match (watching_sources, self.commit_editor().is_some()) {

@@ -249,7 +249,18 @@ impl Panels {
     pub fn save(&mut self, session: &crate::session::Session) {
         if self.store.is_some() {
             let saved = self.saved(session);
-            let _ = self.store.as_mut().map(|file| file.save(&saved));
+            if let Some(file) = &mut self.store {
+                // What could not be written is tried again.
+                let _ = file.take_failure();
+                let _ = file.save(&saved);
+            }
+        }
+    }
+
+    /// Wait until what was saved is in the file.
+    pub fn finish_saving(&mut self) {
+        if let Some(file) = &mut self.store {
+            file.finish();
         }
     }
 
@@ -979,6 +990,7 @@ command_log = { fixed = 5 }
         }
         panels.sync(&view(ScreenMode::Half, PanelKey::Side(1)));
         panels.save(&crate::session::Session::default());
+        panels.finish_saving();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("version = 3"), "{text}");
         assert!(text.contains("files+worktrees"), "{text}");
@@ -1056,6 +1068,7 @@ command_log = { fixed = 5 }
             .move_panel(&PanelKey::Side(2), &Target::Swap(PanelKey::Side(1)))
             .unwrap();
         panels.save(&crate::session::Session::default());
+        panels.finish_saving();
         assert!(stacked_at(&panels, 80));
         let config = LayoutConfig {
             portrait: Portrait::Never,

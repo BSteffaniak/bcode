@@ -96,6 +96,7 @@ impl Harness {
     /// Start the client again from `cwd` (inside the same repository), with the same
     /// remembered state.
     fn relaunch_in(&mut self, cwd: &Path) {
+        self.app.finish_saving();
         let mut config = LoadedConfig::default();
         config.ui.refresh.watch = false;
         config.ui.refresh.poll_seconds = 0;
@@ -1797,7 +1798,8 @@ fn changes_are_saved_without_quitting() {
     harness.screen(120, 30);
     harness.click("panels.pane-log.action.close");
     harness.send(RuntimeEvent::Message(bcode_git_ui::app::Msg::Tick));
-    // Started again without quitting first (for example after a crash).
+    // Started again without quitting first (for example after a crash, once it was written).
+    harness.app.finish_saving();
     let mut config = log_shown();
     config.ui.refresh.watch = false;
     config.ui.refresh.poll_seconds = 0;
