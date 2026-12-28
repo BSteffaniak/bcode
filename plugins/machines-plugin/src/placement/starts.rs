@@ -286,6 +286,8 @@ pub struct Start {
     pub ends: Option<String>,
     /// Until when it was last to run, which stays when it sleeps meanwhile.
     pub until: Option<u64>,
+    /// The end after which it went on, as nobody can stop it without a loss, and the user knows.
+    pub runs_past: Option<u64>,
     /// What was asked for, with the task. Kept until nothing is left to do.
     pub wanted: Option<Box<Create>>,
     pub set_up: Option<SetUp>,
@@ -1098,14 +1100,24 @@ impl Starts {
                 nobody_does && start.state == State::Done && start.commitment.gone.is_none()
             })
             .filter_map(|start| {
+                let at = start.until?.max(start.commitment.ends());
+                (start.runs_past != Some(at)).then_some(())?;
                 Some(Ending {
-                    at: start.until?.max(start.commitment.ends()),
+                    at,
                     provider: start.commitment.provider,
                     machine: start.machine?,
                 })
             })
             .filter(|ending| ending.at + KEPT_IN_MIND > now)
             .collect()
+    }
+
+    /// Nobody stops this machine at the end that it had. The user is told so once.
+    pub fn runs_past(&self, provider: &str, id: &str, note: &str) -> Result<(), String> {
+        self.follow(provider, id, |start| {
+            start.runs_past = (start.until).map(|until| until.max(start.commitment.ends()));
+            start.note = Some(note.to_owned());
+        })
     }
 
     /// Whether some start has to be looked after when nobody runs a command.

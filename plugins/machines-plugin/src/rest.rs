@@ -497,12 +497,13 @@ pub async fn end(
     }
     // One that keeps nothing would lose its work with that.
     if owner.info.disposable || owner.able(Ability::Stop, None).is_err() {
-        eprintln!(
-            "{}: its time is over, but {} cannot stop it without losing its work, so it goes on \
-             and costs money. `bcode machine delete {}` ends it.",
-            machine.name, owner.info.display_name, machine.name
+        let note = format!(
+            "its time is over, but {} cannot stop it without losing its work, so it goes on and \
+             costs money. `bcode machine delete {}` ends it.",
+            owner.info.display_name, machine.name
         );
-        return Ok(());
+        eprintln!("{}: {note}", machine.name);
+        return starts.runs_past(provider, id, &note);
     }
     eprintln!(
         "{0}: its time is over, so it stops. `bcode machine start {0}` goes on.",

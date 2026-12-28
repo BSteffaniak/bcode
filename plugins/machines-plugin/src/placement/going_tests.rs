@@ -184,3 +184,24 @@ async fn a_machine_that_nobody_ends_is_stopped_at_its_time() {
     let silent = one.get("silent").await.expect("silent");
     assert_eq!(silent.state, MachineState::Stopped);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_cannot_be_stopped_goes_on_and_the_user_is_told_once() {
+    let mut fleet = Fleet::new(["web"]);
+    fleet.fake.disposable = true;
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let starts = Starts::here();
+    made("web", "", (-7200, -60));
+    assert_eq!(starts.to_end(now()).len(), 1);
+    assert_eq!(rest::end(&providers, "one", "web", now()).await, Ok(()));
+    assert_eq!(fakes.changes(), Vec::<String>::new());
+    assert_eq!(starts.to_end(now()), [], "nothing is left to do");
+    let notes = starts.notes();
+    assert!(notes[0].1.contains("goes on and costs money"), "{notes:?}");
+    // With more time, there is another end.
+    starts
+        .runs("one", "web", now() - 60, now() - 30)
+        .expect("noted");
+    assert_eq!(starts.to_end(now()).len(), 1);
+}
