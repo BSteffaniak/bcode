@@ -6050,12 +6050,24 @@ async fn storage_writer_epoch_for(db: &dyn Database) -> SessionDbResult<u64> {
     )
 }
 
+/// Run the pending migrations of the catalog in one transaction, so that an interruption leaves it
+/// as it was. A catalog without any is not written.
 async fn run_global_migrations(db: &dyn Database) -> Result<(), MigrationError> {
     let runner = MigrationRunner::new(Box::new(global_migrations()))
         .with_table_name(GLOBAL_MIGRATIONS_TABLE.to_string());
-    runner.run(db).await
+    if runner.plan(db).await?.is_empty() {
+        return Ok(());
+    }
+    let tx = db.begin_transaction().await?;
+    if let Err(error) = runner.run(&*tx).await {
+        let _ = tx.rollback().await;
+        return Err(error);
+    }
+    Ok(tx.commit().await?)
 }
 
+/// Run the pending migrations of a session in `db`, which has to be a transaction: the runner makes
+/// every change in it and leaves the commit to the caller.
 async fn run_session_migrations(db: &dyn Database) -> Result<(), MigrationError> {
     let runner = MigrationRunner::new(Box::new(session_migrations()))
         .with_table_name(SESSION_MIGRATIONS_TABLE.to_string());
@@ -17065,3 +17077,7 @@ mod tests {
         assert_eq!(events[1].sequence, 2);
     }
 }
+
+#[cfg(test)]
+#[path = "db_migration_records_tests.rs"]
+mod migration_records_tests;
