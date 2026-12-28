@@ -1,9 +1,10 @@
 //! What a machine has too little of: memory or disk.
 //!
 //! Each look at a machine tells what is in use there (see `used.sh`), whoever looks and why, so that
-//! this asks for nothing more. A machine is short of memory when programs were killed for lack of it,
-//! or when everything there waited for it for minutes. Memory that is only in use, or that holds
-//! files, is no reason: Linux uses all there is.
+//! this asks for nothing more. A machine is short of memory when programs were killed for lack of it
+//! again and again, or when everything there waited for it for minutes. One that was killed once may
+//! have been a test that takes all there is, so that is only told. Memory that is only in use, or that
+//! holds files, is no reason: Linux uses all there is.
 use crate::{placement::used::Reading, record};
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +15,8 @@ const WAITED: u64 = 60 * 60;
 /// One that was killed before the first look counts when the machine has run for no longer than this,
 /// in seconds. Otherwise nobody knows when that was.
 const NEW: f64 = 60.0 * 60.0;
+/// So many looks have to see that programs were killed. One kill may take several of them.
+const OFTEN: u32 = 2;
 /// Everything there waited for memory for so much of five minutes, in percent.
 const LONG: f64 = 10.0;
 /// And so much of it was in use, without what only holds files.
@@ -33,6 +36,8 @@ pub struct Short {
     /// How many were killed since this counts, and when the last one was seen.
     killed: f64,
     killed_at: Option<u64>,
+    /// How many looks in this time saw that more were killed.
+    times: u32,
     /// When everything there was last seen to wait for memory.
     waited_at: Option<u64>,
     is_full: bool,
@@ -71,8 +76,12 @@ impl Short {
                 None => 0.0,
             };
             if new > 0.0 {
-                let is_recent = self.killed_at.is_some_and(|at| now < at + REMEMBERED);
-                self.killed = new + if is_recent { self.killed } else { 0.0 };
+                if !self.was_killed(now) {
+                    self.killed = 0.0;
+                    self.times = 0;
+                }
+                self.killed += new;
+                self.times += 1;
                 self.killed_at = Some(now);
             }
             self.counted = Some(killed);
@@ -98,12 +107,13 @@ impl Short {
     pub fn lacks(&self, now: u64) -> Lacks {
         let waited = self.waited_at.is_some_and(|at| now < at + WAITED);
         Lacks {
-            memory: self.was_killed(now) || waited,
+            memory: self.was_killed(now) && self.times >= OFTEN || waited,
             disk: self.is_full,
         }
     }
 
-    /// The same in one sentence without its end, with how much there really is.
+    /// What was seen, in one sentence without its end, with how much there really is. That may not be
+    /// enough for another size.
     pub fn told(&self, now: u64) -> Option<String> {
         let lacks = self.lacks(now);
         let of = |bytes: Option<f64>| bytes.map_or_else(String::new, gigabytes);
@@ -201,6 +211,7 @@ mod tests {
         let one = first.after(&killed(1, 50_300), NOW + 300);
         let told = "a program was killed for lack of memory, of which it has 8 GB";
         assert_eq!(one.told(NOW + 300).as_deref(), Some(told));
+        assert!(!one.lacks(NOW + 300).any(), "it may have been one test");
         // The number stays the same, and so does what is known.
         let same = one.after(&killed(1, 50_600), NOW + 600);
         assert_eq!(same.told(NOW + 600).as_deref(), Some(told));
@@ -209,6 +220,7 @@ mod tests {
             more.told(NOW + 900)
                 .is_some_and(|it| it.starts_with("3 programs were"))
         );
+        assert!(more.lacks(NOW + 900).memory, "it happens again and again");
         assert!(!more.lacks(NOW + 900 + REMEMBERED).any());
         // It started again, and counts from the beginning.
         let later = NOW + 2 * REMEMBERED;
@@ -218,15 +230,16 @@ mod tests {
                 .told(later)
                 .is_some_and(|it| it.starts_with("2 programs"))
         );
+        assert!(!again.lacks(later).any(), "what was before does not count");
         assert!(!more.after(&killed(0, 100), later).lacks(later).any());
     }
 
     #[test]
     fn what_was_killed_long_ago_is_no_news() {
         let old = Short::default().after(&killed(5, 500_000), NOW);
-        assert!(!old.lacks(NOW).any());
+        assert_eq!(old.told(NOW), None);
         let new = Short::default().after(&killed(1, 600), NOW);
-        assert!(new.lacks(NOW).memory);
+        assert!(new.told(NOW).is_some());
     }
 
     #[test]

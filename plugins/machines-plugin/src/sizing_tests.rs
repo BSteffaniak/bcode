@@ -100,10 +100,18 @@ impl Sized {
         looked.map(|()| self.fakes.changes())
     }
 
-    /// A look before and one after a program was killed. Nothing else happens there.
+    /// Two looks between which a program is killed, and one after it was again. Nothing else happens
+    /// there.
     async fn is_short(&self, settings: &str) -> Vec<String> {
-        assert_eq!(self.looks(settings, NOW).await, Ok(vec![]));
+        assert_eq!(self.looks(settings, NOW - LOOK).await, Ok(vec![]));
         proc(&self.there, 1);
+        assert_eq!(self.looks(settings, NOW).await, Ok(vec![]));
+        assert_eq!(
+            *record().sizing,
+            sizing::Sizing::default(),
+            "once is not enough"
+        );
+        proc(&self.there, 2);
         self.looks(settings, NOW + LOOK).await.expect("looked")
     }
 
@@ -151,7 +159,7 @@ async fn who_ran_out_of_memory_is_asked_about_before_that_costs_more() {
     let asked = record().sizing.asks.expect("asked");
     assert_eq!(asked.to, "large");
     for part in [
-        "web: a program was killed for lack of memory, of which it has 8 GB",
+        "web: 2 programs were killed for lack of memory, of which it has 8 GB",
         "Give it the size large (4 processors, 16 GB of memory",
         "That costs at most 0.30 USD an hour, and now it is at most 0.10 USD an hour",
     ] {
@@ -177,12 +185,15 @@ async fn a_refusal_holds_for_a_day() {
     sized.is_short(NOBODY_IDLE).await;
     assert!(sized.answers(false, NOW + LOOK).is_ok());
     assert!(sized.answers(true, NOW + LOOK).is_err(), "it was answered");
-    proc(&sized.there, 2);
+    proc(&sized.there, 3);
     assert_eq!(sized.looks(NOBODY_IDLE, NOW + HOUR).await, Ok(vec![]));
     assert_eq!(record().sizing.asks, None);
     assert!(Sized::noted().is_some_and(|noted| noted.ends_with("; you kept its size")));
-    proc(&sized.there, 3);
-    assert_eq!(sized.looks(NOBODY_IDLE, NOW + 26 * HOUR).await, Ok(vec![]));
+    for (killed, hours) in [(4, 26), (5, 27)] {
+        proc(&sized.there, killed);
+        let looked = sized.looks(NOBODY_IDLE, NOW + hours * HOUR).await;
+        assert_eq!(looked, Ok(vec![]));
+    }
     assert!(record().sizing.asks.is_some());
     // What was asked for is no longer the case.
     assert_eq!(sized.looks(NOBODY_IDLE, NOW + 60 * HOUR).await, Ok(vec![]));
@@ -206,7 +217,7 @@ async fn agents_are_told_before_a_machine_grows_and_after() {
         "{sent}"
     );
     assert!(
-        sent.contains("gets the size large, as a program was killed"),
+        sent.contains("gets the size large, as 2 programs were killed"),
         "{sent}"
     );
     assert_eq!(Sized::start().commitment.hour, Some(0.3), "it is reserved");
@@ -263,10 +274,8 @@ async fn agents_get_their_time_however_late_that_begins() {
 async fn a_size_that_costs_no_more_needs_no_question() {
     let sized = Sized::new(0.1);
     // Somebody has a terminal open.
-    assert_eq!(sized.looks("", NOW).await, Ok(vec![]));
-    proc(&sized.there, 1);
     sized.there.write("programs", "?\npts/0\n");
-    assert_eq!(sized.looks("", NOW + LOOK).await, Ok(vec![]));
+    assert_eq!(sized.is_short("").await, NOTHING);
     assert_eq!(*record().sizing, sizing::Sizing::default());
     sized.there.write("programs", "?\n");
     let changes = sized.looks("", NOW + 2 * LOOK).await.expect("looked");
@@ -329,7 +338,7 @@ async fn it_can_be_off_and_is_told_all_the_same() {
     let off = "size_up = \"off\"";
     assert_eq!(sized.is_short(off).await, NOTHING);
     assert_eq!(*record().sizing, sizing::Sizing::default());
-    let noted = "a program was killed for lack of memory, of which it has 8 GB";
+    let noted = "2 programs were killed for lack of memory, of which it has 8 GB";
     assert_eq!(Sized::noted().as_deref(), Some(noted));
 }
 
@@ -446,7 +455,7 @@ async fn a_machine_that_cannot_have_the_size_comes_back_as_it_was() {
         assert!(sent.contains("have ended"), "{sent}");
         is_as_before(&sized, "no place for it");
         // Nobody is asked again at once.
-        proc(&sized.there, 2);
+        proc(&sized.there, 3);
         let later = NOW + 5 * LOOK + sizing::NOTICE;
         assert_eq!(sized.looks(NOBODY_IDLE, later).await, Ok(vec![]));
         assert_eq!(record().sizing.asks, None);
