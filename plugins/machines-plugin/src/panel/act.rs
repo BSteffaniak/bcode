@@ -124,7 +124,7 @@ async fn short(watch: &Watch, command: Command) -> Result<Option<String>, String
             session,
             ask,
             answer,
-        } if ask.starts_with(&format!("{}:", sizing::ASK)) => {
+        } if ask.starts_with(sizing::ASK) => {
             let way = watch.way(&session.machine).await?;
             let agrees = match answer {
                 Answer::Allow { .. } => true,
@@ -132,7 +132,14 @@ async fn short(watch: &Watch, command: Command) -> Result<Option<String>, String
                 Answer::Questions { .. } => return Err("this is allowed or denied".to_owned()),
             };
             let provider = way.provider().await?;
-            let said = sizing::answer(provider, &way.machine, agrees, false, crate::cli::now())?;
+            let said = sizing::answer(
+                provider,
+                &way.machine,
+                &ask,
+                agrees,
+                false,
+                crate::cli::now(),
+            )?;
             // The background sees to it.
             crate::carry::wake();
             Ok(Some(said))

@@ -894,12 +894,15 @@ async fn a_machine_that_hangs_after_its_start_is_off_again() {
     assert!(kept.contains("was not ready within"), "{kept}");
 }
 
-/// The user agreed that the work moves on to a machine of this size.
-fn is_to_grow(to: &str) {
+/// The user agreed that the work moves on to a machine of this size at `one`, for so much an hour.
+fn is_to_grow(to: &str, hour: f64) {
+    let costs = crate::placement::larger::costs(&size(to, 4, hour));
     let mut record = record::load("one", &machine("a", "web")).expect("record");
     record.sizing.doing = Some(sizing::Doing {
         to: to.to_owned(),
         moves: true,
+        place: record.target.clone().unwrap_or_else(|| "one".to_owned()),
+        costs,
         agreed: true,
         since: now(),
         ..sizing::Doing::default()
@@ -920,7 +923,7 @@ async fn work_moves_on_to_a_larger_machine_long_before_its_own_ends() {
     one.machines[0].stops_at = Some(now() + 40 * 60 * 60);
     let sizes = one.sizes.as_mut().expect("sizes");
     sizes.sizes.push(size("large", 8, 0.9));
-    is_to_grow("large");
+    is_to_grow("large", 0.9);
     assert_eq!(there.hands_over(now()).await, Ok(()));
     there.settles().await;
     assert_eq!(there.fakes.changes(), ["create web-m2 Some(\"large\")"]);
@@ -940,7 +943,7 @@ async fn work_moves_on_to_a_larger_machine_long_before_its_own_ends() {
 async fn work_stays_when_there_is_no_larger_machine_for_it() {
     // Its place takes only one.
     let there = There::new(NEAR, at("near"));
-    is_to_grow("large");
+    is_to_grow("large", 0.9);
     assert_eq!(there.hands_over(now()).await, Ok(()));
     there.settles().await;
     assert_eq!(there.hands_over(now()).await, Ok(()));
@@ -959,9 +962,43 @@ async fn work_stays_when_there_is_no_larger_machine_for_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_larger_machine_is_where_the_user_was_told_and_costs_no_more() {
+    // Nothing was typed of its place, and the other one is cheaper.
+    let mut there = There::new("", Typed::default());
+    let two = there.fakes.plugins.get_mut("two").expect("two");
+    let sizes = two.sizes.as_mut().expect("sizes");
+    sizes.sizes.push(size("large", 8, 0.1));
+    let one = there.fakes.plugins.get_mut("one").expect("one");
+    let sizes = one.sizes.as_mut().expect("sizes");
+    sizes.sizes.push(size("large", 8, 0.9));
+    is_to_grow("large", 0.8);
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    there.settles().await;
+    assert_eq!(there.fakes.changes(), NOTHING);
+    let why = start("web-m2").waits.expect("waits").problem;
+    let why = why.expect("told");
+    assert!(
+        why.contains("costs more now than what you agreed to"),
+        "{why}"
+    );
+    // The work stays, and the reason is told.
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    assert_eq!(its_sizing().doing, None);
+    assert!(its_sizing().problem.is_some_and(|it| it.contains(&why)));
+    is_to_grow("large", 0.9);
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    there.settles().await;
+    let changes = there.fakes.changes();
+    assert!(changes[0].starts_with("create web-m"), "{changes:?}");
+    let ledger = Starts::here().read();
+    let new = ledger.starts.iter().find(|start| start.moves.is_some());
+    assert_eq!(new.expect("new").commitment.provider, "one");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn work_that_is_not_saved_does_not_move_to_a_larger_machine() {
     let there = There::new("", at("one"));
-    is_to_grow("a");
+    is_to_grow("a", 0.5);
     assert_eq!(there.hands_over(now()).await, Ok(()));
     there.settles().await;
     assert_eq!(there.fakes.changes(), ["create web-m2 Some(\"a\")"]);

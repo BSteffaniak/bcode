@@ -416,10 +416,7 @@ pub fn like(
         placement.targets.contains_key(name) || placement.groups.contains_key(name)
     };
     // The limits of its target count the next one too.
-    let its = record.target.clone().filter(|name| {
-        let target = settings.placement.targets.get(name);
-        target.is_some_and(|target| target.provider == work.provider)
-    });
+    let its = its_target(settings, record, &work.provider);
     let same_place = || Typed {
         provider: its.is_none().then(|| work.provider.clone()),
         target: its.clone(),
@@ -430,6 +427,10 @@ pub fn like(
     // another.
     let typed = match (&asked.provider, &record.typed) {
         (Some(_), _) => Typed::default(),
+        (None, typed) if asked.stays_there => Typed {
+            need: typed.as_ref().map_or_default(|typed| typed.need.clone()),
+            ..same_place()
+        },
         (None, Some(typed)) if typed.target.as_ref().is_none_or(is_there) => typed.clone(),
         (None, _) => same_place(),
     };
@@ -457,8 +458,17 @@ pub fn like(
         harnesses: record.harnesses.clone(),
         may_copy: allowed_copies(record),
         origin: record.origin.clone(),
+        most: asked.most,
         ..Create::default()
     }
+}
+
+/// The target that a machine was made at, if that is still one of its provider.
+pub fn its_target(settings: &Settings, record: &Record, provider: &str) -> Option<String> {
+    record.target.clone().filter(|name| {
+        let target = settings.placement.targets.get(name);
+        target.is_some_and(|target| target.provider == provider)
+    })
 }
 
 /// The sign-ins of which a machine was allowed a copy. The one that goes on with its work may have

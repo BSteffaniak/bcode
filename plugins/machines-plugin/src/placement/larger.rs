@@ -83,6 +83,13 @@ pub fn is_free(old: &Costs, new: &Costs) -> bool {
         && new.plan_per_hour <= old.plan_per_hour
 }
 
+/// Whether a yes to one price is also one to this: it is known to be no more, or is the same, also when
+/// neither is known.
+pub fn is_covered(agreed: &Costs, new: &Costs) -> bool {
+    let told = |costs: &Costs| (costs.hour, costs.asleep, costs.plan_per_hour);
+    is_free(agreed, new) || agreed.unit == new.unit && told(agreed) == told(new)
+}
+
 /// An amount of money with as many digits as tell something.
 fn money(amount: f64) -> String {
     let text = format!("{amount:.4}");
@@ -225,6 +232,25 @@ mod tests {
         let mut other = of(Some(0.1));
         other.unit = "EUR".to_owned();
         assert!(!is_free(&of(Some(0.1)), &other));
+    }
+
+    #[test]
+    fn a_yes_is_for_a_price_and_nothing_dearer() {
+        let of = |hour| costs(&size("one", 8, hour));
+        for (agreed, new, is_one) in [
+            (Some(0.3), Some(0.3), true),
+            (Some(0.3), Some(0.2), true),
+            (Some(0.3), Some(0.31), false),
+            (Some(0.3), None, false),
+            (None, None, true),
+            (None, Some(0.1), false),
+        ] {
+            assert_eq!(
+                is_covered(&of(agreed), &of(new)),
+                is_one,
+                "{agreed:?} {new:?}"
+            );
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{now::by_relevance, overview::span, record::Record, sizing};
 use bcode_machine_models::{
-    Ability as Declared, AgentState, AgentStatus as Told, Machine, MachineAction, MachineChoice,
+    Ability as Declared, AgentState, AgentStatus as Told, MachineAction, MachineChoice,
     MachineResources, MachineState, Offered,
 };
 use bcode_machines_ui::models::{
@@ -229,7 +229,7 @@ fn machine(key: &MachineKey, one: &One, existing: bool, now: u64) -> MachineStat
                 ..agent(&one.found, told, now)
             });
             let mut agents: Vec<_> = agents.collect();
-            if let Some(ask) = size_ask(machine, record) {
+            if let Some(ask) = size_ask(record) {
                 ask_too(&mut agents, ask);
             }
             agents
@@ -336,11 +336,10 @@ fn activity(told: &Told, talk: Option<&Talk>, now: u64) -> Option<String> {
 }
 
 /// The question whether a machine gets a larger size, if there is one.
-fn size_ask(machine: &Machine, record: Option<&Record>) -> Option<Ask> {
+fn size_ask(record: Option<&Record>) -> Option<Ask> {
     let ask = sizing::ask_of(record?)?;
     Some(Ask {
-        // Each machine has its own, as one that was answered is not shown again.
-        id: format!("{}:{}", ask.id, machine.id),
+        id: ask.id,
         kind: AskKind::Permission {
             tool: "Larger size".to_owned(),
             detail: ask.text,
@@ -573,18 +572,15 @@ mod tests {
             "last_activity_ms": 1_000_000,
         }))
         .expect("agent");
-        let machine: Machine = serde_json::from_value(serde_json::json!({
-            "id": "a", "name": "web", "state": "running",
-        }))
-        .expect("machine");
         let mut record = Record::default();
-        assert_eq!(size_ask(&machine, Some(&record)), None);
+        assert_eq!(size_ask(Some(&record)), None);
         record.sizing.asks = Some(sizing::Asked {
+            id: "size-up-1".to_owned(),
             text: "web: give it more?".to_owned(),
             ..sizing::Asked::default()
         });
-        let ask = size_ask(&machine, Some(&record)).expect("asked");
-        assert_eq!(ask.id, "size-up:a");
+        let ask = size_ask(Some(&record)).expect("asked");
+        assert_eq!(ask.id, "size-up-1");
         let mut agents = vec![agent(&Found::default(), &told, 5000); 2];
         ask_too(&mut agents, ask.clone());
         assert_eq!(agents[0].doing, Doing::NeedsAnswer);

@@ -21,6 +21,8 @@ use crate::{
         config::{NeedConfig, WhenFull},
         decide::{self, Candidate, Decision, Kind, Question, Target},
         going::{self, For},
+        larger::{costs, is_covered},
+        limits::Costs,
         show,
         size::Need,
         starts::{
@@ -34,7 +36,6 @@ use crate::{
     record::{self, Access, Claim, Named, Record},
     resize, rest, run, service, setup,
     share::{self, Share},
-    short,
     sign_ins::{
         bring::{Bringing, where_to},
         consent, found, older,
@@ -497,6 +498,9 @@ pub(crate) struct Create {
     /// Who wants it, and how much.
     #[arg(skip)]
     pub by: By,
+    /// The price that the user agreed to, when they were asked for one.
+    #[arg(skip)]
+    pub most: Option<Costs>,
 }
 
 /// Who wants a machine, and how much.
@@ -749,6 +753,12 @@ pub(crate) struct Continue {
     /// Do not ask, should the provider say that something is lost with it.
     #[arg(long, short)]
     pub yes: bool,
+    /// Where it was, whatever the rules would choose now.
+    #[arg(skip)]
+    pub stays_there: bool,
+    /// See [`Create::most`].
+    #[arg(skip)]
+    pub most: Option<Costs>,
 }
 
 /// What a machine does when nobody uses it.
@@ -3775,6 +3785,14 @@ impl Plan<'_, '_> {
             let has_others = decision.ranked.len() > 1;
             let candidate = decision.ranked.swap_remove(0);
             let name = chosen.start.name.clone();
+            if let Some(most) = &self.arguments.most
+                && !is_covered(most, &costs(&candidate.size))
+            {
+                return Err(format!(
+                    "{} costs more now than what you agreed to",
+                    candidate.target.name
+                ));
+            }
             match &self.moves {
                 Some(moves) => eprintln!(
                     "{} moves on from {} to {}",

@@ -115,6 +115,12 @@ impl Sized {
         self.looks(settings, NOW + LOOK).await.expect("looked")
     }
 
+    /// An hour of the large size costs this from now on.
+    fn large_costs(&mut self, hour: Option<f64>) {
+        let list = self.fake().sizes.as_mut().expect("sizes");
+        list.sizes[1].price = hour.and_then(|hour| size("large", 4, hour).price);
+    }
+
     fn works(&self) {
         let states = format!("{WAITS} running\n{OTHER} idle\n");
         self.there.write("states", &states);
@@ -132,11 +138,17 @@ impl Sized {
         sizing::noted("one", "web", &record(), &short, NOW + LOOK)
     }
 
+    /// Answer what is asked now.
     fn answers(&self, agrees: bool, now: u64) -> Result<String, String> {
+        let asked = record().sizing.asks.unwrap_or_default().id;
+        self.answers_to(&asked, agrees, now)
+    }
+
+    fn answers_to(&self, asked: &str, agrees: bool, now: u64) -> Result<String, String> {
         let fakes = self.fakes.providers();
         futures_util::future::FutureExt::now_or_never(async move {
             let provider = fakes.all().await[0];
-            sizing::answer(provider, &machine("a", "web"), agrees, false, now)
+            sizing::answer(provider, &machine("a", "web"), asked, agrees, false, now)
         })
         .expect("at once")
     }
@@ -166,10 +178,12 @@ async fn who_ran_out_of_memory_is_asked_about_before_that_costs_more() {
         assert!(asked.text.contains(part), "{}", asked.text);
     }
     let noted = Sized::noted().expect("noted");
-    assert!(
-        noted.contains("`bcode machine answer one/web size-up --approve`"),
-        "{noted}"
+    let how = format!(
+        "`bcode machine answer one/web {} --approve` gives it the size large, which costs at most \
+         0.30 USD an hour",
+        asked.id
     );
+    assert!(noted.ends_with(&how), "{noted}");
     // It is asked once, and nothing happens without an answer.
     let later = sized.looks(NOBODY_IDLE, NOW + 2 * HOUR).await;
     assert_eq!(later, Ok(vec![]));
@@ -306,14 +320,54 @@ async fn money_is_spent_only_within_what_the_user_allowed() {
         assert_eq!(record().sizing.asks.is_some(), !grows, "{rules}");
     }
     // Nobody knows what it costs.
-    let mut sized = Sized::new(0.1);
-    let list = sized.fake().sizes.as_mut().expect("sizes");
-    list.sizes[1].price = None;
-    let changes = sized
-        .is_short(&format!("{automatic}size_up_hourly = 9"))
-        .await;
-    assert_eq!(changes, NOTHING);
-    assert!(record().sizing.asks.is_some());
+    for rules in ["size_up_hourly = 9", "size_up_memory_gb = 64"] {
+        let mut sized = Sized::new(0.1);
+        sized.large_costs(None);
+        let changes = sized.is_short(&format!("{automatic}{rules}")).await;
+        assert_eq!(changes, NOTHING, "{rules}");
+        let asked = record().sizing.asks.expect("asked");
+        assert!(asked.text.contains("What that costs is not known"));
+    }
+}
+
+#[tokio::test]
+async fn a_yes_is_only_for_the_price_that_was_shown() {
+    for (new, is_same) in [
+        (Some(0.3), true),
+        (Some(0.2), true),
+        (Some(0.4), false),
+        (None, false),
+    ] {
+        let mut sized = Sized::new(0.3);
+        assert_eq!(sized.is_short(NOBODY_IDLE).await, NOTHING);
+        let first = record().sizing.asks.expect("asked").id;
+        sized.large_costs(new);
+        assert!(sized.answers(true, NOW + LOOK).is_ok());
+        let changes = sized.looks("", NOW + 2 * LOOK).await;
+        let expected: &[&str] = if is_same {
+            &["stop a", "start a as large"]
+        } else {
+            &[]
+        };
+        assert_eq!(
+            changes,
+            Ok(expected.iter().map(|it| (*it).to_owned()).collect())
+        );
+        let sizing = record().sizing;
+        assert_eq!(sizing.doing, None);
+        assert_eq!(sizing.asks.is_some(), !is_same, "{new:?}");
+        let Some(asked) = sizing.asks else {
+            continue;
+        };
+        assert_eq!(Sized::start().commitment.hour, Some(0.1));
+        assert_ne!(asked.id, first);
+        if new.is_some() {
+            assert!(asked.text.contains("at most 0.40 USD"), "{}", asked.text);
+        }
+        assert!(sized.answers(true, NOW + 2 * LOOK).is_ok());
+        let changes = sized.looks("", NOW + 3 * LOOK).await.expect("looked");
+        assert_eq!(changes, ["stop a", "start a as large"]);
+    }
 }
 
 #[tokio::test]
@@ -649,7 +703,7 @@ mod by_hand {
             let providers = sized.fakes.providers();
             let provider = providers.all().await[0];
             let machine = machine("a", "web");
-            let said = sizing::answer(provider, &machine, true, true, NOW);
+            let said = sizing::answer(provider, &machine, &asked.id, true, true, NOW);
             assert!(said.expect_err("no").contains("only the user"));
             assert!(record().sizing.asks.is_some());
         }
@@ -659,6 +713,38 @@ mod by_hand {
         // What costs no more needs nobody.
         let (done, _) = gets_by(&sized, "small", false, true).await;
         assert!(done.is_ok(), "{done:?}");
+    }
+
+    #[tokio::test]
+    async fn a_yes_is_only_for_the_question_that_was_read() {
+        let mut sized = Sized::new(0.3);
+        let list = sized.fake().sizes.as_mut().expect("sizes");
+        list.sizes.push(size("huge", 4, 2.0));
+        sized.fake().resizes.push("huge");
+        assert_eq!(sized.is_short(NOBODY_IDLE).await, NOTHING);
+        let read = record().sizing.asks.expect("asked");
+        assert_eq!(read.to, "large");
+        // Before the user answers, an agent asks for more.
+        assert!(gets_by(&sized, "huge", false, true).await.0.is_err());
+        let said = sized.answers_to(&read.id, true, NOW).expect_err("old");
+        assert!(said.contains("2.00 USD"), "{said}");
+        let sizing = record().sizing;
+        assert_eq!(
+            (sizing.doing, sizing.asks.expect("asked").to),
+            (None, "huge".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn without_anybody_to_ask_what_costs_more_needs_a_word() {
+        let sized = Sized::new(0.3);
+        let (done, changes) = gets(&sized, "large", false).await;
+        let said = done.expect_err("nobody agreed");
+        for part in ["0.30 USD", "add --yes"] {
+            assert!(said.contains(part), "{said}");
+        }
+        assert_eq!(changes, NOTHING);
+        assert_eq!(*record().sizing, sizing::Sizing::default());
     }
 
     #[tokio::test]

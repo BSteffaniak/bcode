@@ -9,14 +9,17 @@
 //!
 //! Where a provider cannot do that to a machine, its work moves on to a new one, as it does before a
 //! machine ends (see `next`).
+//!
+//! What the user agreed to is one size of one machine, at one place and one price. When any of that is
+//! another one before the change begins, nothing is done and they are asked again.
 use crate::{
-    carry::{all_saved, saves_from_now},
+    carry::{all_saved, its_target, saves_from_now},
     cli::{printable, settings_of, started, stopped, usual_lifetime},
     config::{MachinesConfig, Settings, SizeUp},
     next::{self, Moving},
     placement::{
         going,
-        larger::{costs, described, hourly, is_free, larger},
+        larger::{costs, described, hourly, is_covered, is_free, larger},
         limits::Costs,
         size::priced,
         starts::{Next, Starts},
@@ -35,7 +38,7 @@ use bcode_session_models::SessionId;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
-/// What the question is called, for `bcode machine answer`.
+/// What each question's name begins with, for `bcode machine answer`.
 pub const ASK: &str = "size-up";
 /// How long agents may bring what they do to an end, in seconds.
 pub const NOTICE: u64 = 15 * 60;
@@ -65,14 +68,22 @@ pub struct Sizing {
 }
 
 /// A question for the user.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Asked {
+    /// What it is called. Each has its own name, so that an answer is only for what was read.
+    pub id: String,
     /// The provider's name for the size.
     pub to: String,
     /// The work moves on to a new machine.
     pub moves: bool,
+    /// Where that would be.
+    pub place: String,
+    /// What it was told to cost.
+    pub costs: Costs,
     pub text: String,
+    /// What the provider wants the user to know first is in the text.
+    pub tells_all: bool,
     /// What the machine has too little of. Empty when that is not why.
     pub why: String,
 }
@@ -104,8 +115,13 @@ pub struct Doing {
     /// The same for the one before, where that is known.
     pub from: Option<String>,
     pub step: Step,
-    /// The user wants it, whatever there is to know, also while somebody has it open.
+    /// Where the new machine is, and what the size costs, as the user or a rule agreed to.
+    pub place: String,
+    pub costs: Costs,
+    /// The user wants it.
     pub agreed: bool,
+    /// They also know what the provider wants them to, or want it whatever that is.
+    pub knows: bool,
     /// Nobody waits for its agents.
     pub at_once: bool,
     /// It was off, and stays so when the new size does not work.
@@ -177,8 +193,10 @@ pub fn noted(
     if let Some(asked) = &sizing.asks {
         let _ = write!(
             text,
-            "; `bcode machine answer {provider}/{name} {ASK} --approve` gives it the size {}",
-            asked.to
+            "; `bcode machine answer {provider}/{name} {} --approve` gives it the size {}, {}",
+            asked.id,
+            asked.to,
+            priced_at(&asked.costs)
         );
     } else if let Some(problem) = &sizing.problem {
         let _ = write!(text, "; {problem}");
@@ -198,7 +216,7 @@ pub fn noted_of(provider: &Provider<'_>, machine: &Machine) -> Option<String> {
 pub fn ask_of(record: &Record) -> Option<AgentAsk> {
     let asked = record.sizing.asks.as_ref()?;
     Some(AgentAsk {
-        id: ASK.to_owned(),
+        id: asked.id.clone(),
         kind: AgentAskKind::Permission,
         text: asked.text.clone(),
     })
@@ -208,10 +226,11 @@ pub fn ask_of(record: &Record) -> Option<AgentAsk> {
 /// agent cannot agree for the user.
 ///
 /// # Errors
-/// When nothing was asked, when an agent agrees, or when that cannot be noted.
+/// When that is not asked any more, when an agent agrees, or when that cannot be noted.
 pub fn answer(
     provider: &Provider<'_>,
     machine: &Machine,
+    ask: &str,
     agrees: bool,
     by_agent: bool,
     now: u64,
@@ -224,12 +243,21 @@ pub fn answer(
     let Some(asked) = record.sizing.asks.take() else {
         return Err(format!("{}: nobody asks for another size", machine.name));
     };
+    if asked.id != ask {
+        return Err(format!(
+            "this is not asked any more, but {}: {}",
+            asked.id, asked.text
+        ));
+    }
     let said = if agrees {
         let said = format!("it gets the size {}", asked.to);
         record.sizing.doing = Some(Doing {
             to: asked.to,
             moves: asked.moves,
+            place: asked.place,
+            costs: asked.costs,
             agreed: true,
+            knows: asked.tells_all,
             since: now,
             why: Some(asked.why).filter(|why| !why.is_empty()),
             ..Doing::default()
@@ -267,6 +295,8 @@ pub struct Sizes {
     pub in_place: Vec<String>,
     /// Why others are not among them.
     pub why: Option<String>,
+    /// Where a new machine for its work would be: the target of this one, else its provider.
+    pub place: String,
 }
 
 impl Sizes {
@@ -305,7 +335,69 @@ impl Sizes {
             all,
             in_place,
             why,
+            place: its_target(settings, record, &provider.info.provider_id)
+                .unwrap_or_else(|| provider.info.provider_id.clone()),
         })
+    }
+
+    /// What a size costs, or that nobody knows.
+    pub fn costs(&self, name: &str) -> Costs {
+        self.find(name).map_or_else(
+            || Costs {
+                size: Some(name.to_owned()),
+                ..Costs::default()
+            },
+            costs,
+        )
+    }
+
+    /// Whether what was agreed to is still what it would be.
+    fn holds(&self, doing: &Doing) -> bool {
+        is_covered(&doing.costs, &self.costs(&doing.to))
+            && (!doing.moves || doing.place == self.place)
+    }
+
+    /// The question whether a machine gets this size, with all that the user has to know.
+    pub fn question(
+        &self,
+        provider: &Provider<'_>,
+        name: &str,
+        (to, moves): (&str, bool),
+        why: &str,
+    ) -> Asked {
+        let size = self.find(to);
+        let wanted = size.map_or_else(|| to.to_owned(), described);
+        let compared = size.map_or_else(|| UNKNOWN.to_owned(), |size| self.compared(size));
+        let because = if why.is_empty() {
+            String::new()
+        } else {
+            format!("{why}. ")
+        };
+        let mut text = format!("{name}: {because}Give it the size {wanted}? {compared} ");
+        if moves {
+            let _ = write!(
+                text,
+                "Its provider cannot change this machine, so its work moves on to a new one at {}, \
+                 and this one is deleted. Files and Git state move, but what Git ignores, such as \
+                 builds, does not. Both run until the new one is ready.",
+                self.place
+            );
+        } else {
+            text.push_str(IN_PLACE);
+            for loss in losses(provider).unwrap_or_default() {
+                let _ = write!(text, " It may lose something: {loss}");
+            }
+        }
+        Asked {
+            id: new_id(),
+            to: to.to_owned(),
+            moves,
+            place: self.place.clone(),
+            costs: self.costs(to),
+            text: printable(&text),
+            tells_all: false,
+            why: why.to_owned(),
+        }
     }
 
     pub fn find(&self, name: &str) -> Option<&Size> {
@@ -334,9 +426,29 @@ impl Sizes {
             (Some(new), Some(old)) if new == old => format!("That costs the same: {new}."),
             (Some(new), Some(old)) => format!("That costs {new}, and now it is {old}."),
             (Some(new), None) => format!("That costs {new}."),
-            (None, _) => "What that costs is not known.".to_owned(),
+            (None, _) => UNKNOWN.to_owned(),
         }
     }
+}
+
+const UNKNOWN: &str = "What that costs is not known.";
+/// How agents and what they run are treated, for whoever is asked.
+const IN_PLACE: &str = "Its disk stays. Its agents are told before it stops, and what runs then has to \
+                        run again, also in open terminals.";
+
+/// A name for a question that no other has.
+fn new_id() -> String {
+    let id = SessionId::new().to_string();
+    let end = id.rsplit('-').next().unwrap_or_default();
+    format!("{ASK}-{}", end.get(..8).unwrap_or(end))
+}
+
+/// What an hour costs, after a comma.
+fn priced_at(costs: &Costs) -> String {
+    hourly(costs).map_or_else(
+        || "whose price is not known".to_owned(),
+        |price| format!("which costs {price}"),
+    )
 }
 
 /// What a machine loses when it stops and starts, or whether it cannot do that.
@@ -351,18 +463,8 @@ fn losses(provider: &Provider<'_>) -> Result<Vec<String>, String> {
     Ok(both.iter().filter_map(|it| provider.loses(*it)).collect())
 }
 
-/// How agents and what they run are treated, for whoever is asked.
-const fn what_happens(moves: bool) -> &'static str {
-    if moves {
-        "Its provider cannot change this machine, so its work moves on to a new one, and this one is \
-         deleted. Files and Git state move, but what Git ignores, such as builds, does not. Both run \
-         until the new one is ready."
-    } else {
-        "Its disk stays. Its agents are told before it stops, and what runs then has to run again."
-    }
-}
-
-/// Whether a size may be taken without a question, though it costs more.
+/// Whether a size may be taken without a question, though it costs more. What nobody knows the price of
+/// was not allowed by any limit.
 fn is_within(config: &MachinesConfig, size: &Size) -> bool {
     if config.size_up != Some(SizeUp::Automatic) {
         return false;
@@ -375,6 +477,7 @@ fn is_within(config: &MachinesConfig, size: &Size) -> bool {
     };
     // Without any limit, nothing was allowed.
     (config.size_up_memory_gb.or(config.size_up_hourly)).is_some()
+        && its.hour.is_some()
         && within(config.size_up_memory_gb, memory)
         && within(config.size_up_hourly, its.hour)
 }
@@ -464,6 +567,8 @@ impl Sizer<'_, '_> {
             eprintln!("{}: {why}. It gets the size {}", machine.name, size.value);
             record.sizing.doing = Some(Doing {
                 to: size.value.clone(),
+                place: sizes.place.clone(),
+                costs: costs(size),
                 since: now,
                 why: Some(why),
                 ..Doing::default()
@@ -471,25 +576,38 @@ impl Sizer<'_, '_> {
             record::save(self.provider, machine, &record)?;
             return self.go_on(machine.clone(), now).await.map(drop);
         }
-        let mut text = format!(
-            "{}: {why}. Give it the size {}? {} {}",
-            machine.name,
-            described(size),
-            sizes.compared(size),
-            what_happens(moves)
-        );
-        for loss in losses {
-            let _ = write!(text, " It may lose something: {loss}");
-        }
-        record.sizing.asks = Some(Asked {
-            to: size.value.clone(),
-            moves,
-            text: printable(&text),
-            why,
-        });
+        let wanted = (&*size.value, moves);
+        let asked = sizes.question(self.provider, &machine.name, wanted, &why);
         record.sizing.problem = None;
-        eprintln!("{text}");
+        eprintln!("{}", asked.text);
+        record.sizing.asks = Some(asked);
         record::save(self.provider, machine, &record)
+    }
+
+    /// What was agreed to is not what it would be now, so nothing is done and the user is asked again.
+    fn asks_anew(&self, machine: &Machine, sizes: &Sizes) -> Result<String, String> {
+        let mut record = self.record(machine);
+        let Some(doing) = record.sizing.doing.take() else {
+            return Err(format!("{}: its new size was given up", machine.name));
+        };
+        if let Some(before) = &doing.before {
+            Starts::here().has_as_before(self.id(), &machine.id, before)?;
+        }
+        let why = doing.why.unwrap_or_default();
+        let wanted = (&*doing.to, doing.moves);
+        let mut asked = sizes.question(self.provider, &machine.name, wanted, &why);
+        asked.text = format!("{} It was to be another price or place before.", asked.text);
+        let said = format!(
+            "nothing is done, as its price or place changed. `bcode machine answer {}/{} {}` shows \
+             what it would be now",
+            self.id(),
+            machine.name,
+            asked.id
+        );
+        eprintln!("{}", asked.text);
+        record.sizing.asks = Some(asked);
+        record::save(self.provider, machine, &record)?;
+        Ok(said)
     }
 
     /// Nothing is done for a machine for now, for this reason.
@@ -529,10 +647,17 @@ impl Sizer<'_, '_> {
             match doing.step {
                 Step::Waits if doing.moves => return self.begin_to_move(&machine, now).await,
                 Step::Waits => {
-                    if !doing.is_reserved
-                        && let Err(error) = self.reserve(&machine, &doing).await
-                    {
-                        return failed(&format!("it keeps its size: {error}"));
+                    if !doing.is_reserved {
+                        let sizes =
+                            Sizes::of(self.settings, self.provider, &machine, &record).await?;
+                        if !sizes.holds(&doing) {
+                            return self
+                                .asks_anew(&machine, &sizes)
+                                .map(|why| Stand::Done(Err(why)));
+                        }
+                        if let Err(error) = self.reserve(&machine, &doing, sizes).await {
+                            return failed(&format!("it keeps its size: {error}"));
+                        }
                     }
                     if doing.was_off {
                         self.turn(&machine, |doing| doing.step = Step::Starts)?;
@@ -581,16 +706,9 @@ impl Sizer<'_, '_> {
     }
 
     /// Reserve what the new size costs, before anything changes, and note what there was before.
-    async fn reserve(&self, machine: &Machine, doing: &Doing) -> Result<(), String> {
+    async fn reserve(&self, machine: &Machine, doing: &Doing, sizes: Sizes) -> Result<(), String> {
         let record = self.record(machine);
-        let sizes = Sizes::of(self.settings, self.provider, machine, &record).await?;
-        let mut new = sizes.find(&doing.to).map_or_else(
-            || Costs {
-                size: Some(doing.to.clone()),
-                ..Costs::default()
-            },
-            costs,
-        );
+        let mut new = sizes.costs(&doing.to);
         let request = bcode_machine_models::RoomRequest {
             size: Some(doing.to.clone()),
             project: record.project.clone(),
@@ -741,7 +859,7 @@ impl Sizer<'_, '_> {
         eprintln!("{}: starting with the size {}", machine.name, doing.to);
         self.agrees();
         let begun = (self.provider)
-            .start_sized(&machine, &doing.to, lifetime, doing.agreed)
+            .start_sized(&machine, &doing.to, lifetime, doing.knows)
             .await;
         let (failed, asks) = match begun {
             Ok(Begun::On(machine)) => {
@@ -920,13 +1038,17 @@ impl Sizer<'_, '_> {
                 let problem = format!("it could not get the size {}: {failed}", doing.to);
                 eprintln!("{name}: {problem}");
                 record.sizing.asks = asks.map(|ask| Asked {
+                    id: new_id(),
                     text: printable(&format!(
-                        "{name}: give it the size {}? {ask} {}",
+                        "{name}: give it the size {}, {}? {ask} {IN_PLACE}",
                         doing.to,
-                        what_happens(false)
+                        priced_at(&doing.costs)
                     )),
                     to: doing.to,
                     moves: false,
+                    place: doing.place,
+                    costs: doing.costs,
+                    tells_all: true,
                     why: doing.why.unwrap_or_default(),
                 });
                 record.sizing.problem = Some(printable(&problem));
@@ -945,6 +1067,11 @@ impl Sizer<'_, '_> {
         let is_begun = record.moves_on && record.work.is_some();
         if is_begun {
             return Ok(Stand::Waits);
+        }
+        let doing = record.sizing.doing.clone().unwrap_or_default();
+        let sizes = Sizes::of(self.settings, self.provider, machine, &record).await?;
+        if !sizes.holds(&doing) {
+            return (self.asks_anew(machine, &sizes)).map(|why| Stand::Done(Err(why)));
         }
         let saves = saves_from_now(self.client, self.settings, self.provider, machine);
         match saves.await {

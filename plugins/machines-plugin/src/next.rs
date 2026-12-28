@@ -105,12 +105,14 @@ pub fn ask_for(
             })
     };
     let name = free_name(&work.name, is_taken);
+    let sized = record.sizing.doing.as_ref().filter(|doing| doing.moves);
     let asked = Continue {
         // Whoever has work saved wants it to go on, and nobody is there to ask.
         yes: true,
-        size: (record.sizing.doing.as_ref())
-            .filter(|doing| doing.moves)
-            .map(|doing| doing.to.clone()),
+        // What the user agreed to, and nothing else.
+        size: sized.map(|doing| doing.to.clone()),
+        stays_there: sized.is_some(),
+        most: sized.map(|doing| doing.costs.clone()),
         ..Continue::default()
     };
     let wanted = like(settings, record, work, asked, name.clone());

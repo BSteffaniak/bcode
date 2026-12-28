@@ -13,7 +13,7 @@ use crate::{
     record,
     rest::{self, start_if_stopping},
     short::{Short, gigabytes},
-    sizing::{AGAIN, Asked, Doing, Sizer, Sizes, Stand, Step},
+    sizing::{AGAIN, Doing, Sizer, Sizes, Stand, Step},
     work,
 };
 use bcode_client::BcodeClient;
@@ -217,32 +217,25 @@ pub async fn change(
         ));
     }
     let is_free = size.is_some_and(|size| choice.is_free(size));
-    let compared = size.map_or_else(
-        || "What that costs is not known.".to_owned(),
-        |size| choice.compared(size),
-    );
-    let moves = if in_place {
-        ""
-    } else {
-        " Its work moves on to a new machine for that, and this one is deleted. What Git ignores, such \
-         as builds, does not move."
-    };
-    let question = format!("{name}: give it the size {to}? {compared}{moves}");
+    let asked = choice.question(provider, name, (to, !in_place), "");
     if !(is_free && in_place || how.yes && !how.by_agent) {
         if how.by_agent {
-            record.sizing.asks = Some(Asked {
-                to: to.to_owned(),
-                moves: !in_place,
-                text: printable(&question),
-                why: String::new(),
-            });
+            let said = format!(
+                "the user is asked first, as only they decide what it may cost. `bcode machine answer \
+                 {id}/{name} {}` shows this question:\n{}",
+                asked.id, asked.text
+            );
+            record.sizing.asks = Some(asked);
             record::save(provider, &machine, &record)?;
+            return Err(said);
+        }
+        if !provider.can_ask {
             return Err(format!(
-                "{name}: the user is asked first, as only they decide what it may cost. {compared} \
-                 `bcode machine answer {id}/{name}` shows the question"
+                "{}\nIt keeps its size. If you mean it, add --yes.",
+                asked.text
             ));
         }
-        if provider.can_ask && !ending::confirm(&question)? {
+        if !ending::confirm(&asked.text)? {
             return Err(format!("{name} keeps its size"));
         }
     }
@@ -270,7 +263,10 @@ pub async fn change(
     record.sizing.doing = Some(Doing {
         to: to.to_owned(),
         step: Step::Waits,
+        place: asked.place,
+        costs: asked.costs,
         agreed: true,
+        knows: how.yes && !how.by_agent,
         at_once: how.now,
         was_off: !runs,
         moves: !in_place,

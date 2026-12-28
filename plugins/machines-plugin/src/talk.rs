@@ -455,8 +455,8 @@ pub async fn answer(providers: &Providers<'_>, options: Answer) -> Result<(), St
         return Err("name the one machine whose agent asked".to_owned());
     }
     let (provider, machine) = crate::find::find(providers, &which.names[0]).await?;
-    if id == sizing::ASK {
-        return answer_size(provider, &machine, &options.reply);
+    if id.starts_with(sizing::ASK) {
+        return answer_size(provider, &machine, &id, &options.reply);
     }
     let (_used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
     let mut payload = Vec::new();
@@ -493,7 +493,12 @@ pub async fn answer(providers: &Providers<'_>, options: Answer) -> Result<(), St
 }
 
 /// Answer whether a machine gets a larger size, which Bcode asks here and no agent there.
-fn answer_size(provider: &Provider<'_>, machine: &Machine, reply: &Reply) -> Result<(), String> {
+fn answer_size(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    id: &str,
+    reply: &Reply,
+) -> Result<(), String> {
     if !reply.approve && !reply.deny {
         if reply.payload.is_some() {
             return Err("this is answered with --approve or --deny".to_owned());
@@ -501,11 +506,12 @@ fn answer_size(provider: &Provider<'_>, machine: &Machine, reply: &Reply) -> Res
         let record = record::load(&provider.info.provider_id, machine).unwrap_or_default();
         let ask = sizing::ask_of(&record)
             .ok_or_else(|| format!("{}: nobody asks for another size", machine.name))?;
-        println!("{}", printable(&ask.text));
+        // With its name, as only that can be agreed to.
+        println!("{}\t{}", ask.id, printable(&ask.text));
         return Ok(());
     }
     let now = crate::cli::now();
-    let said = sizing::answer(provider, machine, reply.approve, is_agent(), now)?;
+    let said = sizing::answer(provider, machine, id, reply.approve, is_agent(), now)?;
     println!("{}: {said}", machine.name);
     // The background sees to it.
     crate::carry::wake();
