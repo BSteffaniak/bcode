@@ -1006,6 +1006,20 @@ mod by_hand {
     }
 
     #[tokio::test]
+    async fn an_agent_does_not_close_the_terminal_of_the_user() {
+        let sized = Sized::new(0.1);
+        sized.there.write("programs", "?\npts/0\n");
+        let (done, changes) = gets_by(&sized, "large", true, true).await;
+        let said = done.expect_err("it is open");
+        assert!(said.contains("has a terminal open there"), "{said}");
+        assert_eq!((changes, sized.size().as_str()), (vec![], "small"));
+        // The user may.
+        let (done, changes) = gets(&sized, "large", true).await;
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(changes, ["stop a", "start a as large"]);
+    }
+
+    #[tokio::test]
     async fn a_yes_is_only_for_the_question_that_was_read() {
         let mut sized = Sized::new(0.3);
         let list = sized.fake().sizes.as_mut().expect("sizes");

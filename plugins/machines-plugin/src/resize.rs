@@ -262,7 +262,8 @@ pub async fn change(
         step: Step::Waits,
         place: asked.place,
         costs: asked.costs,
-        agreed: how.by != By::Bcode,
+        // An agent does not know who else has it open.
+        agreed: how.by == By::User,
         knows: how.yes && how.by != By::Agent,
         at_once: how.now,
         was_off: !runs,
