@@ -4966,7 +4966,8 @@ enum AuthCommand {
     Disconnect,
     /// Discover provider-declared external API keys without displaying their values.
     Discover,
-    /// Review and copy one provider-declared external API key into an owned sshenv profile.
+    /// Copy one API key into an owned sshenv profile: a discovered one after review, or one from
+    /// standard input.
     Import {
         /// Registered provider ID.
         #[arg(required_unless_present = "selected")]
@@ -4978,8 +4979,14 @@ enum AuthCommand {
         #[arg(long, default_value = "api_key")]
         credential: String,
         /// Source index shown by `auth discover` (explicit import works with discovery disabled).
-        #[arg(long, required_unless_present = "selected")]
+        #[arg(long, required_unless_present_any = ["selected", "stdin"])]
         source: Option<usize>,
+        /// Read the key from standard input, without questions. A key that is saved already stays.
+        #[arg(long, conflicts_with_all = ["selected", "source"])]
+        stdin: bool,
+        /// Remove the key again, if it is still the one on standard input.
+        #[arg(long, requires = "stdin", conflicts_with = "vault")]
+        undo: bool,
         /// Copy the key your saved model selection reads from an environment variable, then
         /// switch that selection to the saved profile, so delegated work such as workflow runs
         /// can use it after this shell exits.

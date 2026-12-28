@@ -1,9 +1,10 @@
 //! CLI presentation for provider-owned credential discovery and explicit import.
 
 use super::{CliError, load_cli_plugin_host, registered_auth_provider, selected_auth_method};
+use bcode_provider_auth::{enrollment, machine_sign_ins};
 use bcode_provider_auth_models::{AuthCredentialSource, AuthMethodContribution};
 use std::collections::BTreeMap;
-use std::io::{IsTerminal as _, Write as _};
+use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::PathBuf;
 
 pub fn validate_launch_selection() -> Result<(), CliError> {
@@ -93,6 +94,26 @@ pub fn handle_command(command: super::AuthCommand) -> Result<(), CliError> {
             vault,
             ..
         } => import_selected_environment_credential(profile.as_deref(), vault),
+        super::AuthCommand::Import {
+            provider: Some(provider),
+            method,
+            credential,
+            stdin: true,
+            undo,
+            profile,
+            vault,
+            ..
+        } => import_given_credential(
+            &provider,
+            &method,
+            &credential,
+            enrollment::EnrollmentDestination {
+                profile,
+                vault,
+                recipient_key: None,
+            },
+            undo,
+        ),
         super::AuthCommand::Import {
             provider: Some(provider),
             method,
@@ -199,6 +220,124 @@ pub fn import_auth_credential(
     );
     let cleanup = host.deactivate_all().map_err(CliError::from);
     result.and(cleanup).map(|_imported| ())
+}
+
+/// The longest key that is read from standard input.
+const LONGEST_KEY: u64 = 65_536;
+
+/// Save the key on standard input without questions, or remove it again with `undo`.
+///
+/// # Errors
+///
+/// * Standard input is a terminal, or has no key.
+/// * The provider does not declare the credential, or its profile or vault is not usable.
+fn import_given_credential(
+    provider_id: &str,
+    method_id: &str,
+    credential_id: &str,
+    destination: enrollment::EnrollmentDestination,
+    undo: bool,
+) -> Result<(), CliError> {
+    if std::io::stdin().is_terminal() {
+        return Err(CliError::LoginProfile(
+            "--stdin reads the key from a pipe or a file, so that it is not shown.".to_owned(),
+        ));
+    }
+    let mut key = zeroize::Zeroizing::new(String::new());
+    std::io::stdin()
+        .take(LONGEST_KEY)
+        .read_to_string(&mut key)?;
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(CliError::LoginProfile(
+            "There is no key on standard input.".to_owned(),
+        ));
+    }
+    let mut host = load_cli_plugin_host()?;
+    let given = Given {
+        provider_id,
+        method_id,
+        credential_id,
+        key,
+    };
+    let result = given.apply(&host, destination, undo);
+    let cleanup = host.deactivate_all().map_err(CliError::from);
+    let told = result?;
+    cleanup?;
+    println!("{told}");
+    Ok(())
+}
+
+/// A key from standard input.
+struct Given<'a> {
+    provider_id: &'a str,
+    method_id: &'a str,
+    credential_id: &'a str,
+    key: &'a str,
+}
+
+impl Given<'_> {
+    fn apply(
+        &self,
+        host: &bcode_plugin::PluginHost,
+        mut destination: enrollment::EnrollmentDestination,
+        undo: bool,
+    ) -> Result<String, CliError> {
+        let failed = CliError::LoginProfile;
+        let provider = registered_auth_provider(host, self.provider_id)?;
+        let method = selected_auth_method(&provider, Some(self.method_id))?;
+        let declared = matches!(method, AuthMethodContribution::SecretFields { fields, .. }
+            if fields.iter().any(|field| field.credential_id == self.credential_id));
+        if !declared {
+            return Err(failed(
+                "Credential is not declared by this provider.".to_owned(),
+            ));
+        }
+        let config = bcode_config::load_config()?;
+        let runtime = bcode_config::try_load_runtime_auth_subscriptions()?;
+        let profile = destination.profile.take();
+        destination.profile =
+            super::registered_auth_profile_hint(&config, &runtime, &provider, profile.as_deref());
+        if undo {
+            let prepared = enrollment::prepare(
+                &config,
+                &runtime,
+                &provider.contribution,
+                &provider.plugin_id,
+                self.method_id,
+                destination,
+            );
+            let resolved = prepared
+                .map_err(|error| failed(error.to_string()))?
+                .resolved;
+            let removed = machine_sign_ins::take_back(&resolved, method, self.key);
+            return Ok(if removed.map_err(failed)? {
+                format!("The key is removed from profile {}", resolved.profile_name)
+            } else {
+                format!("Profile {} does not have this key", resolved.profile_name)
+            });
+        }
+        let plan = enrollment::plan(
+            &config,
+            &runtime,
+            &provider.contribution,
+            &provider.plugin_id,
+            self.method_id,
+            destination,
+            enrollment::PoolEnrollment::Standalone,
+            None,
+        )
+        .map_err(|error| failed(error.to_string()))?;
+        let profile = &plan.prepared.resolved.profile_name;
+        let saved = machine_sign_ins::save(&plan, method, self.key).map_err(failed)?;
+        Ok(match saved {
+            machine_sign_ins::Given::Saved => format!("The key is saved in profile {profile}"),
+            machine_sign_ins::Given::Same => format!("Profile {profile} has this key already"),
+            machine_sign_ins::Given::Other => {
+                format!("Profile {profile} has another key, which stays")
+            }
+        })
+    }
 }
 
 /// Copy the credential the remembered startup selection reads from a launch environment

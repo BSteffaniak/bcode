@@ -2217,6 +2217,39 @@ fn import_queries_accept_json_and_fail_without_machine_output() {
     }
 }
 
+/// A machine gets a key this way. Its own one stays, and only the same one is taken back.
+#[cfg(feature = "static-bundled-plugins")]
+#[test]
+fn a_provider_key_from_standard_input_is_saved_and_taken_back() {
+    let root = tempfile::tempdir().expect("isolated CLI directory");
+    let run = |key: &str, more: &[&str]| {
+        let file = root.path().join("key");
+        std::fs::write(&file, key).expect("key");
+        let stdin = std::fs::File::open(&file).expect("key").into();
+        let mut arguments = vec!["auth", "import", "xai", "--profile", "work", "--stdin"];
+        arguments.extend(more);
+        let output = run_cli_at_root(root.path(), &arguments, Stdio::piped(), stdin);
+        let told = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!told.contains("test-key") && !stderr.contains("test-key"));
+        (output.status.success(), format!("{told}{stderr}"))
+    };
+    for (key, more, expected) in [
+        ("test-key-one\n", &[][..], "is saved in profile work"),
+        ("test-key-one", &[], "has this key already"),
+        ("test-key-two", &[], "has another key, which stays"),
+        ("test-key-two", &["--undo"], "does not have this key"),
+        ("test-key-one", &["--undo"], "is removed from profile work"),
+        ("test-key-one", &["--undo"], "does not have this key"),
+        ("test-key-two", &[], "is saved in profile work"),
+    ] {
+        let (success, told) = run(key, more);
+        assert!(success && told.contains(expected), "{expected}: {told}");
+    }
+    let (success, told) = run("", &[]);
+    assert!(!success && told.contains("no key"), "{told}");
+}
+
 #[test]
 fn state_locations_closed_pipe_returns_io_error_without_panic() {
     let (reader, writer) = std::io::pipe().expect("output pipe");

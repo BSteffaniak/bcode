@@ -17,6 +17,7 @@ crate-type = ["rlib"]
 base64 = { workspace = true }
 bcode_broker_models = { workspace = true }
 bcode_config = { workspace = true }
+bcode_machine_models = { workspace = true }
 bcode_model = { workspace = true }
 bcode_model_catalog = { workspace = true }
 bcode_model_catalog_models = { workspace = true }

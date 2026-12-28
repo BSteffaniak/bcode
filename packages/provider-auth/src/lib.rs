@@ -17,6 +17,7 @@ pub mod enrollment;
 pub mod external_auth;
 pub mod interactive;
 pub mod lifecycle;
+pub mod machine_sign_ins;
 pub mod managed;
 pub mod managed_pool;
 #[cfg(target_os = "macos")]

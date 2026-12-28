@@ -20,6 +20,12 @@ description  = "What an auth broker can use OpenAI's API with"
 interface_id = "broker-offers/v1"
 name         = "OpenAI for the auth broker"
 
+[[services]]
+class        = "service"
+description  = "What machines can use of the keys of these providers"
+interface_id = "agent-sign-in/v1"
+name         = "Provider keys on machines"
+
 [concurrency]
 type = "concurrent"
 

@@ -102,6 +102,11 @@ sshenv profile, with the same review, then points the remembered selection at th
 instead of the variable. Work that outlives the launching shell, such as a workflow run, can
 then resolve the credential from the vault.
 
+`bcode auth import PROVIDER --profile NAME --stdin` saves the key on standard input, without questions,
+for a script or a machine. It refuses a terminal, and a key that is saved already stays. `--undo` removes the
+key again, but only if it is still the one on standard input. A plugin whose providers take one key
+offers those to [machines](agent-sign-ins.md) with `bcode_provider_auth::machine_sign_ins`.
+
 Automatic discovery respects `--no-credential-discovery`,
 `BCODE_NO_CREDENTIAL_DISCOVERY=1`, and `[onboarding] credential_discovery = false`.
 Any opt-out wins; explicitly selecting one source for import is independent of automatic

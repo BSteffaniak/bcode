@@ -92,6 +92,7 @@ mod chat_reasoning;
 mod chatgpt_app;
 mod context_compaction;
 mod image_upload;
+mod machine_sign_in;
 mod request_compression;
 mod turn_routing;
 
@@ -487,6 +488,7 @@ impl Plugin for OpenAiCompatibleProviderPlugin {
         d.provide::<dyn ModelProvider>()
             .provide::<dyn auth_contract::v1::Auth>()
             .provide::<dyn bcode_broker_models::offers::v1::BrokerOffers>()
+            .provide::<dyn bcode_machine_models::agent::v1::AgentSignIn>()
             .extend::<activation::point::Point>();
     }
 
@@ -19001,6 +19003,10 @@ bcode_plugin_sdk::declared_plugin!(
         (
             bcode_broker_models::offers::SERVICE_DESCRIPTOR,
             bcode_broker_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_machine_models::agent::SERVICE_DESCRIPTOR,
+            bcode_machine_models::agent_bpdl::SERVICE_PACKAGES
         ),
     ],
 );
