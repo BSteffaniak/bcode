@@ -4512,7 +4512,7 @@ mod tests {
         let snapshot = controller.snapshot_json().unwrap();
 
         assert_eq!(snapshot["revision"], 1);
-        assert_eq!(snapshot["layout_revision"], 0);
+        assert_eq!(snapshot["layout_revision"], 1);
         assert_eq!(snapshot["focus"]["type"], "option");
         assert_eq!(snapshot["focus"]["question_index"], 0);
         assert_eq!(snapshot["focus"]["option_index"], 0);
