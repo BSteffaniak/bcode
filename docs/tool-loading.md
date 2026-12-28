@@ -95,8 +95,8 @@ it. The fake provider counts words, so read the numbers as a comparison:
 | Words of input | First 13 or 14 requests | Written to the cache | One more turn after a restart |
 | --- | ---: | ---: | ---: |
 | All definitions | 211,679 | 18,974 | 19,158 |
-| On demand, tool sent from the start | 74,425 | 8,416 | 8,600 |
-| On demand, tool found by a search | 79,453 | 8,612 | 8,796 |
+| On demand, tool sent from the start | 74,490 | 8,421 | 8,605 |
+| On demand, tool found by a search | 79,523 | 8,617 | 8,801 |
 
 In every request after the first, both modes read what the one before had sent from the cache. The
 agent `build` had 94 tools with 141 kB of definitions; on demand it got 11 tools with 12 kB. These
