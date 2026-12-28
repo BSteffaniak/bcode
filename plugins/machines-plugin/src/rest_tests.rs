@@ -318,7 +318,7 @@ async fn limits_count_a_machine_only_while_it_runs() {
         ..Start::new("web", begun)
     };
     let starts = Starts::here();
-    starts.reserve(|_| ((), Some(start))).expect("reserved");
+    starts.reserve(0, |_| ((), Some(start))).expect("reserved");
     let is_awake = || starts.read().commitments()[0].is_awake(crate::cli::now());
     assert!(is_awake());
     assert_eq!(look_at(&fakes, NOW).await, ["plugin.one stop"]);

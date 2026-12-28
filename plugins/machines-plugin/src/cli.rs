@@ -1978,6 +1978,7 @@ async fn make_to_prepare(
         places: Places {
             targets: vec![target],
             is_ordered: true,
+            group: None,
             chosen,
             provider: Some(id.clone()),
             is_elsewhere: false,

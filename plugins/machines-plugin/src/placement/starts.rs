@@ -208,7 +208,7 @@ impl Start {
     }
 
     /// Whether nothing has to be remembered of it any more.
-    fn is_past(&self, now: u64) -> bool {
+    fn is_past(&self, now: u64, remember: u64) -> bool {
         let costs = match self.state {
             State::Refused => self.at,
             // Nobody will ever know. By then even a disk that is kept would have been noticed.
@@ -218,7 +218,7 @@ impl Start {
             }
             _ => return false,
         };
-        costs.saturating_add(REMEMBER) < now
+        costs.saturating_add(remember.max(REMEMBER)) < now
     }
 }
 
@@ -555,15 +555,21 @@ impl Starts {
     }
 
     /// Decide with what is reserved now, and reserve the result before anybody else can decide.
-    /// Nothing is written when `decide` chooses nothing.
+    /// Nothing is written when `decide` chooses nothing. Starts are remembered for so many seconds at
+    /// least.
     pub fn reserve<T>(
         &self,
+        remember: u64,
         decide: impl FnOnce(&Ledger) -> (T, Option<Start>),
     ) -> Result<(T, Option<Held>), String> {
         let _alone = self.alone()?;
         let ledger = self.read();
         let now = crate::cli::now();
-        for start in ledger.starts.iter().filter(|start| start.is_past(now)) {
+        for start in ledger
+            .starts
+            .iter()
+            .filter(|start| start.is_past(now, remember))
+        {
             let _ = std::fs::remove_file(self.file(&start.id));
         }
         let (decision, start) = decide(&ledger);
@@ -876,7 +882,7 @@ mod tests {
     }
 
     fn reserve(starts: &Starts, start: Start) -> Held {
-        let ((), held) = starts.reserve(|_| ((), Some(start))).expect("reserved");
+        let ((), held) = starts.reserve(0, |_| ((), Some(start))).expect("reserved");
         held.expect("start")
     }
 
@@ -997,7 +1003,7 @@ mod tests {
             held.start.commitment.gone = gone;
             held.save().expect("saved");
         }
-        let _ = starts.reserve(|_| ((), None)).expect("looked");
+        let _ = starts.reserve(0, |_| ((), None)).expect("looked");
         let left: Vec<_> = starts
             .read()
             .starts
