@@ -1000,7 +1000,7 @@ async fn do_with(
             Box::pin(prepare(client, providers, settings, arguments)).await
         }
         Operation::Add(arguments) => add(providers, settings, arguments).await,
-        Operation::List { json } => list(providers, json).await,
+        Operation::List { json } => list(providers, settings, json).await,
         Operation::Sessions { name, json } => sessions(providers, name.as_deref(), json).await,
         Operation::Continue(arguments) => {
             carry::go_on(client, providers, settings, arguments).await
@@ -4098,10 +4098,13 @@ async fn wait_within(
     }
 }
 
-async fn list(providers: &Providers<'_>, json: bool) -> Result<(), String> {
+async fn list(providers: &Providers<'_>, settings: &Settings, json: bool) -> Result<(), String> {
     let answers = all_machines(providers).await;
     let left = ended(&answers).await;
-    let ledger = Starts::here().read();
+    let starts = Starts::here();
+    // Nobody may have looked since this computer was off.
+    starts.end_waiting(settings.placement.waits_for(), now());
+    let ledger = starts.read();
     let whole = answers.check_whole();
     let machines = answers.machines;
     let ones: Vec<_> = (machines.iter())

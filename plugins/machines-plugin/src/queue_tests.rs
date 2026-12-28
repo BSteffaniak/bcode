@@ -595,6 +595,12 @@ async fn a_start_does_not_begin_by_itself_after_a_day() {
     }
     let view = queue::view(&Starts::here().read(), now());
     assert!(queue::shown(&view, false).contains("does not begin any more"));
+    // Also when nobody looked since, as while this computer was off.
+    change("old", |start| {
+        start.waits.as_mut().expect("waits").over = None;
+    });
+    assert_eq!(does_with(&settings, &fakes, &["list"]).await, Ok(()));
+    assert_eq!(shown("old").0, QueuedState::Expired);
     // The next command says so once.
     let told = Starts::here().notes().into_iter();
     let told = told.filter(|(_, note)| note.contains("too long"));
