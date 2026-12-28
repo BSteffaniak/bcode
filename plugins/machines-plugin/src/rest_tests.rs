@@ -266,7 +266,7 @@ async fn a_machine_is_off_until_the_limit_is_reset() {
     there.write("programs", "?\npts/0\n");
     assert_eq!(look_at(&fakes, NOW).await, NOTHING);
     there.write("programs", "?\n");
-    let used = using("one", "a").expect("used");
+    let used = using("one", "a", "web").await.expect("used");
     assert_eq!(look_at(&fakes, NOW).await, NOTHING);
     drop(used);
     // An agent works, or nobody knows when the limit is reset.
@@ -731,7 +731,7 @@ async fn a_machine_that_is_used_stays_on() {
     let there = There::new();
     let fakes = there.fakes(false);
     calm(&there, &fakes, &settings, &Record::default()).await;
-    let used = using("one", "a").expect("used");
+    let used = using("one", "a", "web").await.expect("used");
     let done = look_until(&fakes, &settings, NOW, NOW + HOUR).await;
     assert_eq!(done, []);
     drop(used);
@@ -805,4 +805,22 @@ async fn a_machine_that_never_had_a_session_stops_too() {
     there.write("status", r#"{"degraded":"maintenance required"}"#);
     let done = look_until(&fakes, &settings, NOW, NOW + 30 * 60).await;
     assert_eq!(done, [(30 * 60, "plugin.one stop".to_owned())]);
+}
+
+#[tokio::test]
+async fn whoever_waits_for_a_machine_holds_up_nothing_else() {
+    let _there = There::new();
+    let held = unused("one", "a").expect("nobody uses it");
+    // On one thread, so that a wait that blocks would never end.
+    let others = async {
+        drop(using("one", "b", "b").await.expect("another is free"));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(held);
+    };
+    let (used, ()) = tokio::join!(using("one", "a", "web"), others);
+    let used = used.expect("it is free now");
+    assert!(unused("one", "a").is_none(), "it is used");
+    assert!(using("one", "a", "web").await.is_some(), "others may too");
+    drop(used);
+    assert!(unused("one", "a").is_some());
 }

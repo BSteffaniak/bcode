@@ -83,7 +83,8 @@ pub async fn recover(providers: &Providers<'_>, which: &Which, yes: bool) -> Res
         .each(|provider, machine| {
             Box::pin(async move {
                 recoverable(provider, &machine)?;
-                let _used = rest::using(&provider.info.provider_id, &machine.id);
+                let _used =
+                    rest::using(&provider.info.provider_id, &machine.id, &machine.name).await;
                 let machine = provider.recover(&machine.id).await?;
                 Ok(format!("is being brought back, {}", status(&machine)))
             })
@@ -130,7 +131,7 @@ pub async fn rename(
     ending::agree_told(&[Ability::Rename], words, &[(provider, &machine.name)], yes)?;
     let (_, config) = settings_of(settings, provider, &machine)?;
     // Its record changes places, which a look at it must not undo.
-    let _used = rest::using(&provider.info.provider_id, &machine.id);
+    let _used = rest::using(&provider.info.provider_id, &machine.id, &machine.name).await;
     let renamed = provider.rename(&machine.id, new).await?;
     let is_known = record::rename(provider, &machine, &renamed)?;
     println!("{}: is now {}", machine.name, renamed.name);

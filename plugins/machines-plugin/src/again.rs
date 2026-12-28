@@ -532,7 +532,7 @@ async fn try_one<'b, 'a>(
     if rest::unused(id, &one.machine.id).is_none() {
         return Err("a command of this computer uses it".into());
     }
-    let _used = rest::using(id, &one.machine.id);
+    let _used = rest::using(id, &one.machine.id, &one.machine.name).await;
     // The one before may have ended meanwhile.
     let start = one.start.as_ref();
     let start = start.and_then(|_| Starts::here().of_machine(id, &one.machine.id));

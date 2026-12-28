@@ -169,7 +169,7 @@ async fn a_machine_that_nobody_ends_is_stopped_at_its_time() {
     assert_eq!(due.len(), 3, "{due:?}");
     let has_service = |one: &crate::placement::starts::Ending| one.machine == "stops";
     assert!(!due.iter().any(has_service), "its service does that");
-    let used = rest::using("one", "used");
+    let used = rest::using("one", "used", "web").await;
     for name in ["silent", "used", "early", "stops"] {
         assert_eq!(rest::end(&providers, "one", name, now()).await, Ok(()));
     }

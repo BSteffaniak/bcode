@@ -25,8 +25,8 @@ use bcode_machine_models::{Ability, Machine, MachineState};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{File, OpenOptions},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    fs::{File, OpenOptions, TryLockError},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Seconds between two looks at a machine that runs.
@@ -37,6 +37,10 @@ const WORTH_IT: u64 = 10 * 60;
 const LATE: u64 = 24 * 60 * 60;
 /// How long something may take to stop using a machine.
 const MOMENT: Duration = Duration::from_millis(200);
+/// How often something that is about to use a machine looks whether it may.
+const AGAIN: Duration = Duration::from_millis(50);
+/// What takes no longer than this is not told.
+const SOON: Duration = Duration::from_secs(1);
 /// Seconds for which a machine that nobody uses is watched once more before it stops.
 const PAUSE: u64 = if cfg!(test) { 0 } else { 5 };
 
@@ -237,10 +241,23 @@ fn use_file(provider: &str, id: &str) -> std::io::Result<File> {
         .open(record::use_file(provider, id))
 }
 
-/// Tell that this computer uses a machine. Without that it is only used less safely.
-pub fn using(provider: &str, id: &str) -> Option<Used> {
+/// Tell that this computer uses a machine. Without that it is only used less safely. While Bcode finds
+/// out whether it is still needed, and stops or deletes it otherwise, this waits, and what is done with
+/// other machines goes on.
+pub async fn using(provider: &str, id: &str, name: &str) -> Option<Used> {
     let file = use_file(provider, id).ok()?;
-    file.lock_shared().ok()?;
+    let began = Instant::now();
+    let mut is_told = false;
+    while let Err(error) = file.try_lock_shared() {
+        if matches!(error, TryLockError::Error(_)) {
+            return None;
+        }
+        if !is_told && began.elapsed() >= SOON {
+            eprintln!("{name}: waiting, as Bcode finds out whether it is still needed");
+            is_told = true;
+        }
+        tokio::time::sleep(AGAIN).await;
+    }
     let _ = file.set_modified(SystemTime::now());
     Some(Used {
         _file: Some(Locked::new(file)),
@@ -266,8 +283,8 @@ pub async fn keep_running(
     machine: &Machine,
     reached_for: For,
 ) -> Result<(Used, Machine), String> {
-    let used = using(&provider.info.provider_id, &machine.id);
     let name = &machine.name;
+    let used = using(&provider.info.provider_id, &machine.id, name).await;
     let machine =
         (provider.look_up(&machine.id).await?).ok_or_else(|| format!("{name} is gone"))?;
     let machine = if unused_since(provider, &machine).is_some() {
@@ -339,7 +356,7 @@ pub async fn start_if_stopping(provider: &Provider<'_>, machine: &Machine) -> Re
     {
         return Ok(());
     }
-    let _used = using(&provider.info.provider_id, &machine.id);
+    let _used = using(&provider.info.provider_id, &machine.id, &machine.name).await;
     let why = "starting it again, as it was just stopped";
     start_off(provider, machine.clone(), why).await.map(drop)
 }

@@ -462,8 +462,10 @@ pub async fn act(
         ending::agree_to((&does, "done"), &[lost], options.yes)?;
     }
     let machine = machine.map(|(_, machine)| machine);
-    let _used =
-        (machine.as_ref()).and_then(|machine| rest::using(&provider.info.provider_id, &machine.id));
+    let _used = match &machine {
+        Some(machine) => rest::using(&provider.info.provider_id, &machine.id, &machine.name).await,
+        None => None,
+    };
     let result = provider
         .act(ActionRequest {
             action: action.id.clone(),

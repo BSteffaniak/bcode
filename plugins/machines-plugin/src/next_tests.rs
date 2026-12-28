@@ -697,7 +697,7 @@ async fn a_new_machine_is_not_given_up_while_a_task_begins_there() {
         there.fakes.changes();
         // Nobody needs it any more, but a command just gives an agent there its task.
         there.fleet.write("a", "states", "");
-        let used = rest::using("two", "web-m2").expect("used");
+        let used = rest::using("two", "web-m2", "web").await.expect("used");
         let error = there.hands_over(there.ends - 200).await;
         let error = error.expect_err("it is used");
         assert!(error.contains("a command of this computer uses it"));
@@ -810,7 +810,7 @@ async fn a_new_machine_with_an_open_shell_is_kept_after_the_shell_is_closed() {
         let text = format!("#!/bin/sh\necho '{tty}'\n");
         there.fleet.program("web-m2", "ps", &text);
     };
-    let used = rest::using("two", "web-m2").expect("used");
+    let used = rest::using("two", "web-m2", "web").await.expect("used");
     terminal("pts/1");
     there.hands_over(there.ends - 200).await.expect("it stays");
     drop(used);

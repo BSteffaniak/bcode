@@ -2234,7 +2234,7 @@ async fn bring_up_to_date(
     used: Used,
 ) -> Result<(), String> {
     let name = &machine.name;
-    let _used = rest::using(&provider.info.provider_id, &machine.id);
+    let _used = rest::using(&provider.info.provider_id, &machine.id, name).await;
     let Some(mut record) = record::load(&provider.info.provider_id, machine) else {
         return Ok(());
     };
