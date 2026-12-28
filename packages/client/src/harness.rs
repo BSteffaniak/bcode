@@ -428,8 +428,7 @@ impl BcodeClient {
             .managed_session_endpoint::<endpoint::RecoverEndpoint>(&endpoint::RecoverRequest {
                 request: request.clone(),
             })
-            .await
-            .map_err(|_| ClientError::Protocol("invalid managed recovery response".into()))?;
+            .await?;
         response
             .validate()
             .map_err(|_| ClientError::Protocol("invalid managed recovery response".into()))?;

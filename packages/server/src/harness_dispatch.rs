@@ -1477,6 +1477,7 @@ fn log_admitted_failure(
         ManagedHarnessError::Storage => "storage",
         ManagedHarnessError::StaleOwner => "stale_owner",
         ManagedHarnessError::Unauthorized => "unauthorized",
+        ManagedHarnessError::SignedOut => "signed_out",
         ManagedHarnessError::Conflict => "conflict",
         ManagedHarnessError::WentOn => "went_on",
         ManagedHarnessError::Uncertain => "uncertain",
@@ -2677,6 +2678,7 @@ pub fn failure(error: ManagedHarnessError) -> ErrorResponse {
         ManagedHarnessError::Storage => "managed_session_storage_unavailable",
         ManagedHarnessError::StaleOwner => "managed_session_stale_owner",
         ManagedHarnessError::Unauthorized => "managed_session_unauthorized",
+        ManagedHarnessError::SignedOut => "managed_session_signed_out",
         ManagedHarnessError::Conflict => "managed_session_conflict",
         ManagedHarnessError::WentOn => "managed_session_went_on",
         ManagedHarnessError::Uncertain => "managed_session_uncertain",
@@ -3014,9 +3016,18 @@ async fn preflight_recovery_resume(
         kind: NativeRecoveryKind::PrepareResume { request: open },
     };
     match native_recovery_service(state, view, &native).await? {
-        NativeRecoveryResult::ResumeValidated { .. } => Ok(()),
-        NativeRecoveryResult::TransportReleased { .. } => Err(ManagedHarnessError::Invalid),
+        NativeRecoveryResult::ResumeValidated { .. } => {}
+        NativeRecoveryResult::TransportReleased { .. } => return Err(ManagedHarnessError::Invalid),
     }
+    // A start that is known to fail is not recorded, so that the session can still be resumed once
+    // the user has signed in.
+    let agent = crate::harness::HarnessPluginTransport::with_view(Arc::clone(state), view.clone());
+    let is_signed_out = Box::pin(agent.is_signed_out(&native.instance)).await;
+    drop(agent);
+    if is_signed_out {
+        return Err(ManagedHarnessError::SignedOut);
+    }
+    Ok(())
 }
 
 async fn dispatch_recovery(
