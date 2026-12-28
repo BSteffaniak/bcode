@@ -14,7 +14,6 @@ use std::cell::RefCell;
 
 use std::cell::Cell;
 
-use bcode_machines_ui_models::Standing;
 use bmux_tui::{
     component::{
         Component, ComponentRevision, Constraints, Element, EventCx, LayoutCx, LayoutNode,
@@ -39,7 +38,9 @@ pub use detail::{TABS, first_tab, tab_at};
 pub use frame::Frame;
 pub use scroll::Place;
 
-use crate::{app::MachinesUi, keymap::Action, panels::Pane, section::Section, styles::Styles};
+use crate::{
+    app::MachinesUi, keymap::Action, panels::Pane, rows::Only, section::Section, styles::Styles,
+};
 
 /// The list as a table.
 pub const TABLE: &str = "machines.table";
@@ -90,8 +91,8 @@ pub const fn is_too_small(size: Size) -> bool {
 /// What a press on a part of the screen does.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Click {
-    /// Show only machines in this state, or all again.
-    Only(Standing),
+    /// Show only the machines that this count is of, or all again.
+    Only(Only),
     Filter,
     Composer,
     /// Go to this panel.
@@ -244,23 +245,34 @@ pub fn buttons<'a>(ui: &'a MachinesUi, views: &'a [ButtonView]) -> Element<'a> {
     }))
 }
 
-/// The number of machines in each state, and what the providers still have.
+/// How much a count says.
+#[derive(Clone, Copy)]
+enum Words {
+    All,
+    Few,
+    None,
+}
+
+/// How many machines work and how many do not, who needs somebody, and what the providers still
+/// have.
 fn header<'a>(frame: &'a Frame<'a>) -> Element<'a> {
     let chips = ByWidth(move |width| {
         let width = usize::try_from(width).unwrap_or(usize::MAX);
-        // Which states are told in words too.
-        let row = |words: &dyn Fn(&frame::Chip) -> bool, title: bool| {
+        // How many machines work is told in words for as long as there is room.
+        let row = |uses: Words, needing: Words, title: bool| {
             let mut parts: Vec<(Option<&str>, Line)> = Vec::new();
             if title {
                 parts.push((None, frame.title.clone()));
             }
-            for chip in &frame.chips {
-                let line = if words(chip) {
-                    &chip.full
-                } else {
-                    &chip.compact
-                };
-                parts.push((Some(&chip.id), line.clone()));
+            for (chips, words) in [(&frame.uses, uses), (&frame.needing, needing)] {
+                for chip in chips {
+                    let line = match words {
+                        Words::All => &chip.full,
+                        Words::Few => &chip.short,
+                        Words::None => &chip.compact,
+                    };
+                    parts.push((Some(&chip.id), line.clone()));
+                }
             }
             parts
         };
@@ -268,12 +280,18 @@ fn header<'a>(frame: &'a Frame<'a>) -> Element<'a> {
         let needed = |parts: &[(Option<&str>, Line)]| -> usize {
             parts.iter().map(|(_, line)| line.width() + 1).sum()
         };
-        // The words go first, then the title, and then what the feed says when all is well.
-        let parts = [row(&|_| true, true), row(&|chip| chip.urgent, true)]
-            .into_iter()
-            .chain([row(&|_| false, true), row(&|_| false, false)])
-            .find(|parts| needed(parts) + status <= width)
-            .unwrap_or_else(|| row(&|_| false, false));
+        // Then the words go, the title, and what the feed says when all is well.
+        let parts = [
+            (Words::All, Words::All, true),
+            (Words::All, Words::None, true),
+            (Words::Few, Words::None, true),
+            (Words::Few, Words::None, false),
+            (Words::None, Words::None, false),
+        ]
+        .into_iter()
+        .map(|(uses, needing, title)| row(uses, needing, title))
+        .find(|parts| needed(parts) + status <= width)
+        .unwrap_or_else(|| row(Words::None, Words::None, false));
         let shows_status = needed(&parts) + status <= width;
         let mut line = Row::new().gap(1);
         for (id, text) in parts {

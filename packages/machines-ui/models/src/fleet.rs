@@ -1,7 +1,7 @@
 //! One snapshot of the machines, their agents and the providers.
 use serde::{Deserialize, Serialize};
 
-use crate::{Abilities, Ability, Standing};
+use crate::{Abilities, Ability, MachineUse, Relevance, Standing};
 
 /// Which machine is meant.
 #[derive(Clone, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -191,8 +191,11 @@ pub struct MachineStatus {
     /// Why its provider wants it left alone while nobody asks for it, if so.
     #[serde(default)]
     pub left_alone: Option<String>,
-    /// Its agents, newest first.
+    /// Its agents, those that matter most now first.
     pub agents: Vec<AgentStatus>,
+    /// Whether there may be others that it did not tell of.
+    #[serde(default)]
+    pub agents_unknown: bool,
     /// Its Git checkouts.
     pub checkouts: Vec<Checkout>,
     /// Whether there may be others that could not be looked at.
@@ -205,18 +208,48 @@ pub struct MachineStatus {
 }
 
 impl MachineStatus {
-    /// The most urgent state of the machine and its agents.
+    /// Its own state when that keeps its agents from working, and otherwise that of
+    /// [`Self::leading_agent`].
     #[must_use]
     pub fn standing(&self) -> Standing {
         Standing::of_machine(self)
     }
 
-    /// The agent that decides [`Self::standing`]: the most urgent, and the newest among those.
+    /// The agent that matters most now.
     #[must_use]
     pub fn leading_agent(&self) -> Option<&AgentStatus> {
-        self.agents
-            .iter()
-            .min_by_key(|agent| Standing::of_agent(agent))
+        self.agents.iter().min_by_key(|agent| agent.relevance)
+    }
+
+    /// The agents that are not history.
+    pub fn present_agents(&self) -> impl Iterator<Item = &AgentStatus> {
+        self.agents.iter().filter(|agent| !agent.is_past())
+    }
+
+    /// Whether somebody should look at it.
+    #[must_use]
+    pub fn needs_somebody(&self) -> bool {
+        match (self.life, &self.reach) {
+            (Life::Running, Reach::Unasked | Reach::Reached) => {
+                (self.leading_agent()).is_some_and(AgentStatus::needs_somebody)
+            }
+            _ => self.standing().needs_somebody(),
+        }
+    }
+
+    /// Whether an agent works on it.
+    #[must_use]
+    pub fn used(&self) -> MachineUse {
+        let answers = !matches!(self.reach, Reach::Unreachable(_));
+        // Until it is asked, what was known of it before counts.
+        let asked = self.reach != Reach::Unasked || !self.agents.is_empty();
+        MachineUse::of(
+            !self.life.is_off() && self.life != Life::Failed,
+            (self.agents.iter())
+                .filter(|_| answers)
+                .map(|agent| agent.relevance),
+            self.life != Life::Running || answers && asked && !self.agents_unknown,
+        )
     }
 
     /// The agent of a session.
@@ -276,12 +309,33 @@ pub struct AgentStatus {
     pub branch: Option<String>,
     /// What it does.
     pub doing: Doing,
+    /// How much that matters now, beside the other agents of its machine.
+    #[serde(default)]
+    pub relevance: Relevance,
     /// The same in words, such as the tool it runs.
     pub activity: Option<String>,
     /// Since when it does this.
     pub since: Option<u64>,
     /// What it waits for, oldest first.
     pub asks: Vec<Ask>,
+}
+
+impl AgentStatus {
+    /// Whether it is history, so that nobody has to look at it.
+    #[must_use]
+    pub const fn is_past(&self) -> bool {
+        matches!(self.relevance, Relevance::Past)
+    }
+
+    /// Whether somebody should look at it.
+    #[must_use]
+    pub const fn needs_somebody(&self) -> bool {
+        match self.relevance {
+            Relevance::Waits | Relevance::Silent => true,
+            Relevance::Ended => Standing::of_agent(self).needs_somebody(),
+            Relevance::Works | Relevance::Unused | Relevance::Past => false,
+        }
+    }
 }
 
 /// Something an agent waits for.

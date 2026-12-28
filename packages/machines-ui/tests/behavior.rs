@@ -8,7 +8,7 @@ use bcode_machines_ui::{
     models::{
         Abilities, Ability, Answer, Ask, AskKind, Choice, Command, Conversation, Direction, Doing,
         Entry, Fleet, Life, MachineStatus, OffUntil, OwnAction, Parameter, QuestionAnswer,
-        Replaced, Speaker,
+        Relevance, Replaced, Speaker,
     },
 };
 use bmux_tui::{
@@ -1481,12 +1481,11 @@ fn where_nothing_can_be_seen_only_leaving_works() {
 
 #[test]
 fn the_search_goes_to_the_agent_that_asks_and_back() {
-    let mut team = team(&[
+    let team = team(&[
         ("a", "Fix the cart", true),
         ("b", "Write docs", false),
         ("c", "Tidy up", true),
     ]);
-    team.machines[0].agents.swap(0, 1);
     let mut panel = Panel::with(team, WIDE);
     select(&mut panel, "two");
     for id in ["a", "c", "a"] {
@@ -1625,45 +1624,144 @@ fn every_color_is_of_the_theme_also_when_that_changes() {
     }
 }
 
-/// A machine with one agent that failed and four that are done, and one that is off.
+/// A machine with an agent that works and four that ended before, and one that is off.
 fn with_older_agents() -> Fleet {
     let mut busy = machine("busy");
-    busy.agents = vec![agent("a", "Broken", Doing::Failed)];
-    for (id, title) in [
-        ("b", "Newest"),
-        ("c", "Second"),
-        ("d", "Third"),
-        ("e", "Oldest"),
-    ] {
-        busy.agents.push(agent(id, title, Doing::Finished));
-    }
+    busy.agents = vec![
+        agent("a", "Now", Doing::Working),
+        agent("b", "Newest", Doing::Finished),
+        agent("c", "Second", Doing::Failed),
+        agent("d", "Third", Doing::Finished),
+        agent("e", "Oldest", Doing::Finished),
+    ];
     let mut off = machine("resting");
     off.life = Life::Stopped;
     fleet(vec![busy, machine("spare"), off])
 }
 
 #[test]
-fn older_agents_that_are_done_share_a_row_until_one_is_selected() {
+fn older_agents_share_a_row_until_one_is_selected() {
     let mut panel = Panel::with(with_older_agents(), WIDE);
+    // The one that works needs no row beside that of its machine.
+    assert_eq!(panel.ui.selected_agent().unwrap().id, "a");
     let text = panel.text();
     assert!(
-        text.contains("Newest") && text.contains("▸ 3 older"),
+        text.contains("busy") && text.contains("Now") && text.contains("▸ 4 older"),
         "{text}"
     );
-    assert!(!text.contains("Second"), "{text}");
-    // Past the machine, the one that failed and the newest.
-    panel.keys("down down down");
+    for title in ["Newest", "Second", "Third", "Oldest"] {
+        assert!(!text.contains(title), "{title}: {text}");
+    }
+    panel.keys("down");
     let text = panel.text();
     assert!(!text.contains("▸"), "{text}");
-    for title in ["Second", "Third", "Oldest"] {
+    for title in ["Newest", "Second", "Third", "Oldest"] {
         assert!(text.contains(title), "{title}: {text}");
     }
-    assert_eq!(panel.ui.selected_agent().unwrap().id, "c");
-    panel.keys("down down");
+    assert_eq!(panel.ui.selected_agent().unwrap().id, "b");
+    panel.keys("down down down");
     assert_eq!(panel.ui.selected_agent().unwrap().id, "e");
     panel.keys("down");
     assert_eq!(panel.ui.selected_machine().unwrap().name, "spare");
-    assert!(panel.text().contains("▸ 3 older"), "{}", panel.text());
+    assert!(panel.text().contains("▸ 4 older"), "{}", panel.text());
+}
+
+#[test]
+fn what_is_history_needs_nobody() {
+    let with = |name: &str, does: &[Doing]| {
+        let mut one = machine(name);
+        one.agents = (does.iter().enumerate())
+            .map(|(at, doing)| agent(&format!("{name}-{at}"), &format!("{name} {at}"), *doing))
+            .collect();
+        one
+    };
+    let mut panel = Panel::with(
+        fleet(vec![
+            with("again", &[Doing::Working, Doing::Failed]),
+            with("better", &[Doing::Finished, Doing::Failed]),
+            with("worse", &[Doing::Failed, Doing::Finished]),
+            with("asked", &[Doing::Finished, Doing::NeedsAnswer]),
+        ]),
+        WIDE,
+    );
+    let text = panel.text();
+    let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what}: {text}"));
+    let order = [
+        "needs somebody 3",
+        "? asked",
+        "✗ worse",
+        "✓ better",
+        "│ working 1 ",
+        "● again",
+    ];
+    assert!(order.map(at).is_sorted(), "{text}");
+    assert!(text.contains("✗ 1 failed"), "{text}");
+    // Selected first is the one that matters most, and searched for only what is not history.
+    assert_eq!(panel.ui.selected_agent().unwrap().id, "asked-1");
+    let mut searched = Vec::new();
+    for _ in 0..4 {
+        panel.keys("n");
+        searched.push(panel.ui.selected_agent().unwrap().id.clone());
+    }
+    assert_eq!(searched, ["asked-1", "asked-0", "worse-0", "better-0"]);
+    // The count of those that failed leaves none whose failure is history.
+    panel.click("✗ 1 failed");
+    let text = panel.text();
+    assert!(text.contains("✗ worse"), "{text}");
+    assert!(
+        !text.contains("✓ better") && !text.contains("● again"),
+        "{text}"
+    );
+}
+
+#[test]
+fn one_that_goes_on_by_itself_after_a_limit_is_among_those_that_work() {
+    let mut machines = ["asks", "limited", "works"].map(machine);
+    for (machine, doing) in
+        (machines.iter_mut()).zip([Doing::NeedsAnswer, Doing::Limited, Doing::Working])
+    {
+        machine.agents = vec![agent(&machine.name, "Fix it", doing)];
+    }
+    let mut fleet = fleet(machines.to_vec());
+    fleet.machines[1].agents[0].relevance = Relevance::Works;
+    let mut panel = Panel::with(fleet, WIDE);
+    let text = panel.text();
+    assert!(
+        text.contains("needs somebody 1") && text.contains("│ working 2 "),
+        "{text}"
+    );
+    assert!(text.contains("● 2 working"), "{text}");
+    // By provider they are in one group, and the one that asks still comes first.
+    panel.keys("b");
+    let text = panel.text();
+    let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what}: {text}"));
+    assert!(at("? asks") < at("⧗ limited"), "{text}");
+}
+
+#[test]
+fn the_head_tells_work_apart_from_being_on() {
+    for (size, words) in [
+        (WIDE, "● 1 working   ○ 1 on without work   ■ 1 off"),
+        ((80, 24), "● 1 working   ○ 1 on without work   ■ 1 off"),
+        ((50, 20), "● 1 working ○ 1 no work ■ 1 off"),
+        ((34, 20), "● 1 ○ 1 ■ 1"),
+    ] {
+        let mut panel = Panel::with(with_older_agents(), size);
+        let text = panel.text();
+        assert!(text.contains(words), "{size:?}: {text}");
+        let on = panel.find("○ 1").expect("the count");
+        panel.click_at(on);
+        let text = panel.text();
+        assert!(text.contains("spare"), "{size:?}: {text}");
+        assert!(
+            !text.contains("● busy") && !text.contains("■ resting"),
+            "{size:?}: {text}"
+        );
+        // Once more, and all of them are there again.
+        panel.pause();
+        panel.click_at(on);
+        assert!(panel.text().contains("● busy"), "{size:?}");
+    }
 }
 
 #[test]

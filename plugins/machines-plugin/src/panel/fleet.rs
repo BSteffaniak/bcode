@@ -4,20 +4,21 @@ use super::{
     talk::{Talk, brief, plain},
     watch::{Known, One, Seen},
 };
-use crate::overview::span;
+use crate::{now::by_relevance, overview::span};
 use bcode_machine_models::{
     Ability as Declared, AgentState, AgentStatus as Told, MachineAction, MachineChoice,
     MachineResources, MachineState, Offered,
 };
 use bcode_machines_ui::models::{
     Abilities, Ability, AgentStatus, Allowance, Checkout, Choice, Doing, Fleet, Life, MachineKey,
-    MachineStatus, OffUntil, OwnAction, Parameter, ProviderState, ProviderStatus, Reach, Usage,
+    MachineStatus, OffUntil, OwnAction, Parameter, ProviderState, ProviderStatus, Reach, Relevance,
+    Usage,
 };
 use std::time::Duration;
 
 /// Most characters of what an agent said that a list may show.
 const MOST_SAID: usize = 300;
-/// Most agents shown of a machine, beside those that need an answer.
+/// Most agents shown of a machine, unless more than that matter now.
 const MOST_AGENTS: usize = 8;
 
 /// The machines and providers as they are known now.
@@ -220,9 +221,13 @@ fn machine(key: &MachineKey, one: &One, existing: bool, now: u64) -> MachineStat
         left_alone: one.leave.clone().filter(|_| runs),
         agents: look.filter(|_| runs).map_or_else(Vec::new, |look| {
             shown(&look.agents)
-                .map(|told| agent(&one.found, told, now))
+                .map(|(relevance, told)| AgentStatus {
+                    relevance,
+                    ..agent(&one.found, told, now)
+                })
                 .collect()
         }),
+        agents_unknown: look.is_some_and(|look| runs && look.agents_unknown),
         checkouts: look.map_or_else(Vec::new, |look| {
             look.checkouts
                 .iter()
@@ -270,14 +275,18 @@ pub fn usage(resources: &MachineResources) -> Option<Usage> {
     })
 }
 
-/// The agents to show: the newest that a person began, and every one that asks something.
-fn shown(agents: &[Told]) -> impl Iterator<Item = &Told> {
+/// The agents to show, those that matter most now first: every one that is not history, and the
+/// newest of the others that a person began.
+fn shown(agents: &[Told]) -> impl Iterator<Item = (Relevance, &Told)> {
     let mut left = MOST_AGENTS;
-    agents.iter().filter(move |agent| {
-        let recent = agent.parent_id.is_none() && left > 0;
-        left -= usize::from(recent);
-        recent || matches!(agent.state, AgentState::NeedsAnswer { .. })
-    })
+    by_relevance(agents)
+        .into_iter()
+        .filter(move |(relevance, agent)| {
+            let present = *relevance != Relevance::Past;
+            let recent = agent.parent_id.is_none() && left > 0;
+            left = left.saturating_sub(usize::from(present || recent));
+            present || recent
+        })
 }
 
 /// What an agent does now, or what came of it.
@@ -315,7 +324,8 @@ fn activity(told: &Told, talk: Option<&Talk>, now: u64) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-/// What an agent does, with where it works as a person calls it.
+/// What an agent does, with where it works as a person calls it. How much that matters is only known
+/// beside the others.
 pub fn agent(found: &Found, told: &Told, now: u64) -> AgentStatus {
     let talk = found.talks.get(&told.session_id);
     let began = talk.and_then(|talk| talk.began_ms);
@@ -368,6 +378,7 @@ pub fn agent(found: &Found, told: &Told, now: u64) -> AgentStatus {
             AgentState::Idle => Doing::Idle,
             AgentState::Unknown => Doing::Unknown,
         },
+        relevance: Relevance::default(),
         activity: activity(told, talk, now),
         since: (since > 0).then(|| (since / 1000).saturating_add_signed(found.ahead)),
         asks: (found.asks.get(&told.session_id).cloned()).unwrap_or_default(),

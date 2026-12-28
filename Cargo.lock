@@ -3286,6 +3286,7 @@ dependencies = [
  "bcode_harness_models",
  "bcode_machine_models",
  "bcode_machines_ui",
+ "bcode_machines_ui_models",
  "bcode_plugin_sdk",
  "bcode_project_instructions",
  "bcode_session_models",

@@ -2,8 +2,8 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use bcode_machines_ui_models::{
-    Ability, AgentStatus, AskKind, Life, MachineStatus, OffUntil, ProviderState, ProviderStatus,
-    Reach, Standing,
+    Ability, AgentStatus, AskKind, Life, MachineStatus, MachineUse, OffUntil, ProviderState,
+    ProviderStatus, Reach, Standing,
 };
 use bmux_tui::{
     geometry::Size,
@@ -28,7 +28,7 @@ use crate::{
     live::Phase,
     operation::Operation,
     panels::Pane,
-    rows::{NEEDING, Row, counts, provider_name},
+    rows::{self, NEEDING, Only, Row, provider_name},
     section::Section,
     styles::glyph,
     text,
@@ -39,13 +39,14 @@ const FULL_DISK: u8 = 80;
 /// Less time than this is shown as a warning.
 const SHORT: u64 = 30 * 60;
 
-/// The number of machines in one state.
+/// A number of machines that are alike.
 #[derive(Debug)]
 pub struct Chip {
     pub id: String,
-    /// Whether its words matter more than those of others.
-    pub urgent: bool,
     pub full: Line,
+    /// The same with fewer words.
+    pub short: Line,
+    /// Without any.
     pub compact: Line,
 }
 
@@ -62,7 +63,10 @@ pub struct Frame<'a> {
     pub size: Size,
     pub too_small: bool,
     pub title: Line,
-    pub chips: Vec<Chip>,
+    /// How many machines work, and how many do not.
+    pub uses: Vec<Chip>,
+    /// How many need somebody, by why.
+    pub needing: Vec<Chip>,
     /// Whether what is shown is current.
     pub status: Line,
     pub providers: Option<Line>,
@@ -96,7 +100,8 @@ impl<'a> Frame<'a> {
         let spin = spin
             .frame(now.saturating_duration_since(ui.born))
             .to_owned();
-        let chips = chips(ui, &mut clicks);
+        let uses = uses(ui, &mut clicks);
+        let needing = needing(ui, &mut clicks);
         let views = row_views(ui, &spin);
         let panels = super::detail::views(ui, now, &spin, &mut clicks);
         let dialog = DialogView::new(ui, &spin, &mut clicks);
@@ -116,7 +121,8 @@ impl<'a> Frame<'a> {
             size,
             too_small: super::is_too_small(size),
             title: Line::from_spans(vec![Span::styled(" Machines", styles.strong())]),
-            chips,
+            uses,
+            needing,
             status: status(ui, &spin),
             providers: providers(ui).filter(|_| shows_providers(ui, size)),
             list_title: Line::from_spans(vec![
@@ -210,29 +216,63 @@ fn machines_on(ui: &MachinesUi) -> usize {
         .count()
 }
 
-fn chips(ui: &MachinesUi, clicks: &mut Vec<(String, Click)>) -> Vec<Chip> {
-    counts(&ui.fleet)
-        .into_iter()
-        .map(|(standing, count)| {
-            let id = format!("machines.only.{standing:?}");
-            clicks.push((id.clone(), Click::Only(standing)));
-            let mut style = ui.styles.standing(standing);
-            if ui.only == Some(standing) {
-                style = style.add_modifier(Modifier::REVERSED);
-            }
-            let line = |text: String| Line::from_spans(vec![Span::styled(text, style)]);
-            Chip {
-                urgent: standing.needs_somebody(),
-                full: line(format!(
-                    " {} {count} {} ",
-                    glyph(standing),
-                    standing.label()
-                )),
-                compact: line(format!("{} {count}", glyph(standing))),
-                id,
-            }
-        })
-        .collect()
+/// A count of the machines that `only` leaves.
+fn chip(
+    ui: &MachinesUi,
+    clicks: &mut Vec<(String, Click)>,
+    only: Only,
+    looks: Standing,
+    count: usize,
+    [words, few]: [&str; 2],
+) -> Chip {
+    let id = match only {
+        Only::Standing(standing) => format!("machines.only.{standing:?}"),
+        Only::Used(used) => format!("machines.used.{used:?}"),
+    };
+    clicks.push((id.clone(), Click::Only(only)));
+    let mut style = ui.styles.standing(looks);
+    if ui.only == Some(only) {
+        style = style.add_modifier(Modifier::REVERSED);
+    }
+    let symbol = glyph(looks);
+    Chip {
+        id,
+        full: cell(format!(" {symbol} {count} {words} "), style),
+        short: cell(format!("{symbol} {count} {few}"), style),
+        compact: cell(format!("{symbol} {count}"), style),
+    }
+}
+
+/// How many machines work, how many are on without that, and how many are off.
+fn uses(ui: &MachinesUi, clicks: &mut Vec<(String, Click)>) -> Vec<Chip> {
+    let counts = rows::uses(&ui.fleet).into_iter();
+    let chips = counts.map(|(used, count)| {
+        let (looks, few) = match used {
+            MachineUse::Works => (Standing::Working, "working"),
+            MachineUse::WithoutWork => (Standing::Idle, "no work"),
+            MachineUse::Off => (Standing::Stopped, "off"),
+            MachineUse::Unknown => (Standing::Unknown, "not known"),
+        };
+        chip(
+            ui,
+            clicks,
+            Only::Used(used),
+            looks,
+            count,
+            [used.label(), few],
+        )
+    });
+    chips.collect()
+}
+
+/// How many machines need somebody, by why.
+fn needing(ui: &MachinesUi, clicks: &mut Vec<(String, Click)>) -> Vec<Chip> {
+    let counts = rows::needing(&ui.fleet).into_iter();
+    let chips = counts.map(|(standing, count)| {
+        let words = [standing.label(); 2];
+        chip(ui, clicks, Only::Standing(standing), standing, count, words)
+    });
+    chips.collect()
 }
 
 fn status(ui: &MachinesUi, spin: &str) -> Line {
@@ -513,12 +553,12 @@ fn agent_entry(ui: &MachinesUi, agent: &AgentStatus) -> Entry {
     }
 }
 
-/// The row of several agents that are done.
+/// The row of the agents that are history.
 fn older_entry(ui: &MachinesUi, count: usize) -> Entry {
     let style = ui.styles.muted();
     Entry {
         name: cell(format!("    ▸ {count} older"), style),
-        state: cell(Standing::Finished.label(), style),
+        state: Line::default(),
         now: Line::default(),
         age: Line::default(),
         branch: Line::default(),
@@ -527,7 +567,8 @@ fn older_entry(ui: &MachinesUi, count: usize) -> Entry {
     }
 }
 
-/// What a machine does now: its one agent, or how many there are, or how it is itself.
+/// What a machine does now: its one agent, or how many there are that are not history, or how it is
+/// itself.
 fn machine_now(ui: &MachinesUi, machine: &MachineStatus, agent: Option<&AgentStatus>) -> Line {
     let styles = &ui.styles;
     if let Reach::Unreachable(reason) = &machine.reach
@@ -543,8 +584,9 @@ fn machine_now(ui: &MachinesUi, machine: &MachineStatus, agent: Option<&AgentSta
     if let Some(agent) = agent {
         return cell(doing(agent), styles.text());
     }
-    if machine.agents.len() > 1 && machine.standing() < Standing::Changing {
-        return cell(text::count(machine.agents.len(), "agent"), styles.muted());
+    let present = machine.present_agents().count();
+    if present > 1 && machine.standing() < Standing::Changing {
+        return cell(text::count(present, "agent"), styles.muted());
     }
     if let Some(detail) = &machine.detail {
         return cell(detail.replace('\n', " "), styles.muted());
@@ -567,7 +609,7 @@ fn machine_now(ui: &MachinesUi, machine: &MachineStatus, agent: Option<&AgentSta
 fn machine_entry(ui: &MachinesUi, machine: &MachineStatus, spin: &str) -> Entry {
     let styles = &ui.styles;
     let standing = machine.standing();
-    let several = machine.agents.len() > 1 && standing < Standing::Changing;
+    let several = machine.present_agents().count() > 1 && standing < Standing::Changing;
     let agent = machine
         .leading_agent()
         .filter(|_| standing < Standing::Changing);

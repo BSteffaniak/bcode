@@ -70,7 +70,7 @@ impl Standing {
     }
 
     /// The state of a machine: its own when that keeps its agents from working, otherwise that
-    /// of its most urgent agent.
+    /// of the agent that matters most now.
     #[must_use]
     pub fn of_machine(machine: &MachineStatus) -> Self {
         match (machine.life, &machine.reach) {
@@ -79,12 +79,7 @@ impl Standing {
             (Life::Stopped, _) => Self::Stopped,
             (Life::Starting | Life::Stopping, _) => Self::Changing,
             (Life::Running, Reach::Unreachable(_)) => Self::Unreachable,
-            (Life::Running, _) => machine
-                .agents
-                .iter()
-                .map(Self::of_agent)
-                .min()
-                .unwrap_or(Self::Idle),
+            (Life::Running, _) => machine.leading_agent().map_or(Self::Idle, Self::of_agent),
         }
     }
 
@@ -121,25 +116,69 @@ impl Standing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{MachineUse, Relevance};
+
+    fn agent(doing: Doing, relevance: Relevance) -> AgentStatus {
+        AgentStatus {
+            doing,
+            relevance,
+            ..AgentStatus::default()
+        }
+    }
 
     #[test]
-    fn a_machine_stands_as_its_most_urgent_agent_while_it_can() {
-        let agent = |doing| AgentStatus {
-            doing,
-            ..AgentStatus::default()
-        };
+    fn a_machine_stands_as_the_agent_that_matters_most_while_it_can() {
         let mut machine = MachineStatus::default();
         assert_eq!(machine.standing(), Standing::Idle);
-        machine.agents = vec![agent(Doing::Working), agent(Doing::NeedsAnswer)];
-        assert_eq!(machine.standing(), Standing::NeedsAnswer);
-        assert_eq!(
-            machine.leading_agent().map(|agent| agent.doing),
-            Some(Doing::NeedsAnswer)
-        );
+        machine.agents = vec![
+            agent(Doing::Failed, Relevance::Past),
+            agent(Doing::Finished, Relevance::Ended),
+            agent(Doing::Working, Relevance::Works),
+        ];
+        assert_eq!(machine.standing(), Standing::Working);
+        assert!(!machine.needs_somebody());
+        assert_eq!(machine.used(), MachineUse::Works);
+        assert_eq!(machine.present_agents().count(), 2);
         machine.reach = Reach::Unreachable("no route".to_owned());
         assert_eq!(machine.standing(), Standing::Unreachable);
+        assert!(machine.needs_somebody());
+        // It worked when it was heard of last.
+        assert_eq!(machine.used(), MachineUse::Unknown);
         machine.life = Life::Stopped;
         assert_eq!(machine.standing(), Standing::Stopped);
+        assert_eq!(machine.used(), MachineUse::Off);
+    }
+
+    #[test]
+    fn only_what_is_not_history_needs_somebody() {
+        for (doing, relevance, needs) in [
+            (Doing::NeedsAnswer, Relevance::Waits, true),
+            (Doing::Failed, Relevance::Ended, true),
+            (Doing::Finished, Relevance::Ended, true),
+            (Doing::Failed, Relevance::Past, false),
+            // It goes on by itself, or somebody has to go on with it.
+            (Doing::Limited, Relevance::Works, false),
+            (Doing::Limited, Relevance::Ended, true),
+            (Doing::Idle, Relevance::Unused, false),
+        ] {
+            let machine = MachineStatus {
+                agents: vec![agent(doing, relevance)],
+                ..MachineStatus::default()
+            };
+            assert_eq!(machine.needs_somebody(), needs, "{doing:?} {relevance:?}");
+        }
+    }
+
+    #[test]
+    fn one_that_was_not_heard_of_yet_is_not_without_work() {
+        let mut machine = MachineStatus::default();
+        assert_eq!(machine.used(), MachineUse::Unknown);
+        machine.reach = Reach::Reached;
+        assert_eq!(machine.used(), MachineUse::WithoutWork);
+        machine.agents_unknown = true;
+        assert_eq!(machine.used(), MachineUse::Unknown);
+        machine.life = Life::Starting;
+        assert_eq!(machine.used(), MachineUse::WithoutWork);
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! Which rows the list has: filtered, grouped and with the most urgent first.
-use std::{collections::BTreeMap, ops::Range};
+use std::collections::BTreeMap;
 
-use bcode_machines_ui_models::{AgentStatus, Command, Fleet, MachineKey, MachineStatus, Standing};
+use bcode_machines_ui_models::{
+    Command, Fleet, Life, MachineKey, MachineStatus, MachineUse, Relevance, Standing,
+};
 
 use crate::operation::Operation;
 
@@ -58,7 +60,7 @@ pub enum Row {
     Machine { machine: usize },
     /// One of several agents of the machine above.
     Agent { machine: usize, agent: usize },
-    /// Older agents of the machine above that are done. The first of them is what the row is about,
+    /// The agents of the machine above that are history. The first of them is what the row is about,
     /// and once that is selected, each has a row of its own.
     Older {
         machine: usize,
@@ -92,30 +94,47 @@ impl Row {
     }
 }
 
+/// What a count in the head is of.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Only {
+    /// Machines in this state, or with an agent in it that is not history.
+    Standing(Standing),
+    /// Machines that are used like this.
+    Used(MachineUse),
+}
+
+impl Only {
+    fn admits(self, machine: &MachineStatus) -> bool {
+        match self {
+            Self::Used(used) => machine.used() == used,
+            Self::Standing(only) => {
+                machine.standing() == only
+                    || (machine.standing() <= Standing::Working
+                        && machine
+                            .present_agents()
+                            .any(|agent| Standing::of_agent(agent) == only))
+            }
+        }
+    }
+}
+
 /// Which machines are shown.
 #[derive(Clone, Debug, Default)]
 pub struct Filter {
     /// Words that must all occur.
     pub text: String,
-    /// Only machines in this state, or with an agent in it.
-    pub only: Option<Standing>,
+    /// Only those that a count in the head is of.
+    pub only: Option<Only>,
 }
 
 impl Filter {
-    fn is_empty(&self) -> bool {
-        self.only.is_none() && self.text.trim().is_empty()
+    /// Whether something is searched for, which history may be as well.
+    fn searches(&self) -> bool {
+        !self.text.trim().is_empty()
     }
 
     fn admits(&self, fleet: &Fleet, machine: &MachineStatus) -> bool {
-        let standing = self.only.is_none_or(|only| {
-            machine.standing() == only
-                || (machine.standing() <= Standing::Working
-                    && machine
-                        .agents
-                        .iter()
-                        .any(|agent| Standing::of_agent(agent) == only))
-        });
-        standing && self.finds(fleet, machine)
+        self.only.is_none_or(|only| only.admits(machine)) && self.finds(fleet, machine)
     }
 
     fn finds(&self, fleet: &Fleet, machine: &MachineStatus) -> bool {
@@ -143,7 +162,10 @@ impl Filter {
         about.extend(machine.layers.iter().map(String::as_str));
         for agent in &machine.agents {
             about.push(&agent.title);
-            about.push(Standing::of_agent(agent).label());
+            // Nobody who looks for what failed means what is history.
+            if !agent.is_past() {
+                about.push(Standing::of_agent(agent).label());
+            }
             about.extend(
                 [
                     &agent.branch,
@@ -217,10 +239,10 @@ pub fn rows(
         let group = match grouping {
             Grouping::State => {
                 // Each row has its own state, so the heads only tell what to look at.
-                let standing = machine.standing();
-                if standing.needs_somebody() {
+                let leads = machine.leading_agent().map(|agent| agent.relevance);
+                if machine.needs_somebody() {
                     (0, NEEDING.to_owned())
-                } else if standing == Standing::Working {
+                } else if machine.life == Life::Running && leads == Some(Relevance::Works) {
                     (1, "working".to_owned())
                 } else if machine.life.is_off() {
                     (3, "off".to_owned())
@@ -237,7 +259,9 @@ pub fn rows(
     for ((_, label), mut machines) in groups {
         machines.sort_by_key(|index| {
             let machine = &fleet.machines[*index];
-            (machine.standing(), machine.name.clone())
+            // One that waits for a limit goes on by itself, whatever its state is called.
+            let rests = !machine.needs_somebody();
+            (rests, machine.standing(), machine.name.clone())
         });
         rows.push(Row::Group {
             label,
@@ -245,70 +269,75 @@ pub fn rows(
         });
         for machine in machines {
             rows.push(Row::Machine { machine });
-            let agents = &fleet.machines[machine].agents;
-            if agents.len() < 2 || fleet.machines[machine].standing() >= Standing::Changing {
-                continue;
-            }
-            let mut order: Vec<_> = (0..agents.len()).collect();
-            order.sort_by_key(|agent| Standing::of_agent(&agents[*agent]));
-            let shared = if filter.is_empty() {
-                older(agents, &order, &fleet.machines[machine].key, selected)
-            } else {
-                0..0
-            };
-            let folded = (!shared.is_empty()).then(|| Row::Older {
-                machine,
-                agent: order[shared.start],
-                count: shared.len(),
-            });
-            let row = |agent: &usize| Row::Agent {
-                machine,
-                agent: *agent,
-            };
-            rows.extend(order[..shared.start].iter().map(row));
-            rows.extend(folded);
-            rows.extend(order[shared.end..].iter().map(row));
+            push_agents(&mut rows, fleet, machine, filter, selected);
         }
     }
     rows
 }
 
-/// Which agents, by their place in `order`, share one row: those that are done, but not the newest of
-/// them. They would push the other machines off the screen.
-fn older(
-    agents: &[AgentStatus],
-    order: &[usize],
-    machine: &MachineKey,
+/// The rows of the agents of a machine, below its own. An only one that is not history is told of in
+/// the row of the machine.
+fn push_agents(
+    rows: &mut Vec<Row>,
+    fleet: &Fleet,
+    index: usize,
+    filter: &Filter,
     selected: Option<&Target>,
-) -> Range<usize> {
-    let is_done = |place: &usize| Standing::of_agent(&agents[order[*place]]) == Standing::Finished;
-    let Some(newest) = (0..order.len()).find(is_done) else {
-        return 0..0;
+) {
+    let machine = &fleet.machines[index];
+    let agents = &machine.agents;
+    if agents.len() < 2 || machine.standing() >= Standing::Changing {
+        return;
+    }
+    let row = |agent: usize| Row::Agent {
+        machine: index,
+        agent,
     };
-    let start = newest + 1;
-    let end = (start..order.len())
-        .find(|place| !is_done(place))
-        .unwrap_or(order.len());
+    let mut order: Vec<_> = (0..agents.len()).collect();
+    order.sort_by_key(|agent| agents[*agent].relevance);
+    let (past, present): (Vec<_>, Vec<_>) =
+        (order.into_iter()).partition(|at| agents[*at].is_past());
     let is_open = matches!(selected, Some(Target::Agent(key, session))
-        if key == machine && order[start..end].iter().any(|agent| agents[*agent].id == *session));
-    // One row for one agent would save nothing.
-    if is_open || end - start < 2 {
-        0..0
-    } else {
-        start..end
+        if *key == machine.key && past.iter().any(|agent| agents[*agent].id == *session));
+    if present.len() > 1 || filter.searches() {
+        rows.extend(present.into_iter().map(row));
+    }
+    if is_open || filter.searches() {
+        rows.extend(past.into_iter().map(row));
+    } else if let Some(newest) = past.first() {
+        // They would push the other machines off the screen.
+        rows.push(Row::Older {
+            machine: index,
+            agent: *newest,
+            count: past.len(),
+        });
     }
 }
 
-/// How many machines are in each state.
-pub fn counts(fleet: &Fleet) -> Vec<(Standing, usize)> {
+/// How many machines are used, and how many are not.
+pub fn uses(fleet: &Fleet) -> Vec<(MachineUse, usize)> {
+    let count = |used| {
+        let machines = fleet.machines.iter();
+        machines.filter(|machine| machine.used() == used).count()
+    };
+    MachineUse::ALL
+        .into_iter()
+        .map(|used| (used, count(used)))
+        // That nothing works is worth telling.
+        .filter(|(used, count)| *count > 0 || *used == MachineUse::Works)
+        .filter(|_| !fleet.machines.is_empty())
+        .collect()
+}
+
+/// How many machines need somebody, by their state.
+pub fn needing(fleet: &Fleet) -> Vec<(Standing, usize)> {
     Standing::ALL
         .into_iter()
         .map(|standing| {
-            let machines = fleet
-                .machines
-                .iter()
-                .filter(|machine| machine.standing() == standing);
-            (standing, machines.count())
+            let machines = fleet.machines.iter();
+            let such = machines
+                .filter(|machine| machine.standing() == standing && machine.needs_somebody());
+            (standing, such.count())
         })
         .filter(|(_, count)| *count > 0)
         .collect()

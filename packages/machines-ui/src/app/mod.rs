@@ -17,7 +17,7 @@ use std::{
 
 use bcode_machines_ui_models::{
     AgentStatus, Ask, Choices, Credential, Doing, Fleet, Life, MachineKey, MachineStatus, Notes,
-    OffUntil, ProviderState, Reach, Replaced, SessionKey, Standing,
+    OffUntil, ProviderState, Reach, Relevance, Replaced, SessionKey,
 };
 use bmux_keyboard::KeyStroke;
 use bmux_tui::{
@@ -44,7 +44,7 @@ use crate::{
     modal::{Modal, PAUSE},
     operation::Operation,
     panels::{Pane, Panels},
-    rows::{self, Filter, Grouping, Row, Target},
+    rows::{self, Filter, Grouping, Only, Row, Target},
     section::Section,
     styles::Styles,
     talks::Talks,
@@ -212,7 +212,7 @@ pub struct MachinesUi {
 
     pub(crate) grouping: Grouping,
     pub(crate) filter: RefCell<TextInputState>,
-    pub(crate) only: Option<Standing>,
+    pub(crate) only: Option<Only>,
     pub(crate) rows: Vec<Row>,
     pub(crate) selected: Option<Target>,
     /// Where its row was last.
@@ -435,8 +435,8 @@ impl MachinesUi {
         rows::machine_of(&self.fleet, &self.subject()?)
     }
 
-    /// The agent that the keys are for. Of a selected machine that is the one that was the most
-    /// urgent when it was selected.
+    /// The agent that the keys are for. Of a selected machine that is the one that mattered most
+    /// when it was selected.
     #[must_use]
     pub fn selected_agent(&self) -> Option<&AgentStatus> {
         self.agent_of(&self.subject()?)
@@ -797,6 +797,7 @@ impl MachinesUi {
             agent.asks.retain(|ask| !self.answered.contains(&ask.id));
             if agent.asks.is_empty() && before > 0 && agent.doing == Doing::NeedsAnswer {
                 agent.doing = Doing::Working;
+                agent.relevance = Relevance::Works;
                 agent.activity = Some("goes on with the answer".to_owned());
             }
         }

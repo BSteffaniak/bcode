@@ -12,8 +12,8 @@ use bcode_machines_ui::{
     models::{
         Abilities, Ability, AgentStatus, Allowance, Ask, AskKind, Checkout, Choice, Choices,
         Command, Configured, Conversation, Credential, Doing, Ending, Entry, Fleet, Life,
-        MachineKey, MachineStatus, Notes, ProviderState, ProviderStatus, Question, Reach, Replaced,
-        Sample, SessionKey, Snapshot, Speaker, Usage,
+        MachineKey, MachineStatus, Notes, ProviderState, ProviderStatus, Question, Reach,
+        Relevance, Replaced, Sample, SessionKey, Snapshot, Speaker, Turn, Usage, relevance,
     },
 };
 use bmux_keyboard::parse_key_stroke;
@@ -567,6 +567,7 @@ pub fn agent(id: &str, title: &str, doing: Doing) -> AgentStatus {
         directory: Some("~/shop".to_owned()),
         branch: Some(format!("fix/{id}")),
         doing,
+        relevance: Relevance::default(),
         activity: None,
         since: Some(NOW - 240),
         asks: Vec::new(),
@@ -672,7 +673,28 @@ pub fn providers() -> Vec<ProviderStatus> {
     ]
 }
 
-pub fn fleet(machines: Vec<MachineStatus>) -> Fleet {
+/// Tell how much each agent matters beside the others, as a host does. They come newest first.
+pub fn weigh(machine: &mut MachineStatus) {
+    let turns: Vec<_> = (machine.agents.iter())
+        .map(|agent| {
+            let turn = match agent.doing {
+                Doing::NeedsAnswer => Turn::Waits,
+                Doing::Silent => Turn::Silent,
+                Doing::Working => Turn::Works,
+                Doing::Idle => Turn::None,
+                _ => Turn::Ended,
+            };
+            (turn, false)
+        })
+        .collect();
+    for (agent, relevance) in machine.agents.iter_mut().zip(relevance(&turns)) {
+        agent.relevance = relevance;
+    }
+    machine.agents.sort_by_key(|agent| agent.relevance);
+}
+
+pub fn fleet(mut machines: Vec<MachineStatus>) -> Fleet {
+    machines.iter_mut().for_each(weigh);
     Fleet {
         machines,
         providers: providers(),

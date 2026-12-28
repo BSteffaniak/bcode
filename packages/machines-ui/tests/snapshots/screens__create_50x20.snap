@@ -2,7 +2,7 @@
 source: packages/machines-ui/tests/screens.rs
 expression: screen(&mut panel)
 ---
-? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1        ● live
+● 3 ○ 5 ■ 1 ~ 1 ? 2 ✗ 1 ! 1 ◌ 1            ● live
  ╭ Start work at boat.dev ──────────────────────╮…
  │  price not known · ends by itself after 2h   │┃
  │  What is to be done?                       ┃ │┃

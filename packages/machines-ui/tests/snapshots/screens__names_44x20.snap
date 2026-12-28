@@ -2,7 +2,7 @@
 source: packages/machines-ui/tests/screens.rs
 expression: "screen(&mut Panel::with(fleet.clone(), (width, height)))"
 ---
- Machines  ? 3 needs you             ● live
+● 0 working ○ 3 no work ? 3          ● live
  boat.dev 38h left, lasts 7.7h  │  Your com…
  needs somebody 3
   ? a-machine-with-a-name-tha… needs you 4m

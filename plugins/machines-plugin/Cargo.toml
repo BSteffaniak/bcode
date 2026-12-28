@@ -25,6 +25,7 @@ bcode_desktop_open = { workspace = true }
 bcode_harness_models = { workspace = true, optional = true }
 bcode_machine_models = { workspace = true }
 bcode_machines_ui = { workspace = true, optional = true }
+bcode_machines_ui_models = { workspace = true }
 bcode_plugin_sdk = { workspace = true }
 bcode_project_instructions = { workspace = true }
 bcode_session_models = { workspace = true }

@@ -2,9 +2,9 @@
 source: packages/machines-ui/tests/screens.rs
 expression: screen(&mut panel)
 ---
-? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1        ● live
+● 3 ○ 5 ■ 1 ~ 1 ? 2 ✗ 1 ! 1 ◌ 1            ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers…
- needs somebody 6                                ┃
+ needs somebody 5                                ┃
   ? cart                            needs you 4m ┃
     shell: cargo publish --dry-run --package sho…┃
   ? tests                           needs you 4m ┃
@@ -15,10 +15,10 @@ expression: screen(&mut panel)
  │                                              │┃
  │   Add   Leave                                │┃
  ╰──────────────────────────────────────────────╯│
-  ✓ duo                                 finished │
+ working 2                                       │
+  ● duo                                  working │
     2 agents · 3h left                           │
-    ✓ Review the API                 finished 4m │
-    fix/done                                     │
     ● Add a search field              working 4m │
     Edit src/search.rs · fix/search              │
+    ✓ Review the API                 finished 4m │
 ⏎ confirm · tab next field · esc leave

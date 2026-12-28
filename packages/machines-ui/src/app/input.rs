@@ -1,7 +1,7 @@
 //! Keys and the pointer.
 use std::{cell::Cell, time::Instant};
 
-use bcode_machines_ui_models::Standing;
+use bcode_machines_ui_models::{AgentStatus, MachineStatus};
 use bmux_keyboard::{KeyCode, KeyStroke, Modifiers};
 use bmux_tui::{
     component::EventCx,
@@ -18,7 +18,7 @@ use crate::{
     keymap::{Action, Resolution, Scope},
     modal::{Deed, Menu, Modal, NotesView, Offer, Told},
     panels::Pane,
-    rows::{Row, Target},
+    rows::{Only, Row, Target},
     section::Section,
     view::{self, Click, Frame},
 };
@@ -636,16 +636,16 @@ impl MachinesUi {
             Some(Row::Agent { machine, agent } | Row::Older { machine, agent, .. }) => {
                 (self.fleet.machines.get(*machine))
                     .and_then(|machine| machine.agents.get(*agent))
-                    .is_some_and(|agent| Standing::of_agent(agent).needs_somebody())
+                    .is_some_and(AgentStatus::needs_somebody)
             }
             _ => false,
         };
-        // Where agents have rows of their own, the first of them is the most urgent one.
+        // Where agents have rows of their own, the first of them matters most.
         let waiting = |index: usize| match &self.rows[index] {
             Row::Machine { machine } => {
                 !agent_waits(index + 1)
                     && (self.fleet.machines.get(*machine))
-                        .is_some_and(|machine| machine.standing().needs_somebody())
+                        .is_some_and(MachineStatus::needs_somebody)
             }
             _ => agent_waits(index),
         };
@@ -829,7 +829,7 @@ impl MachinesUi {
             return Response::HANDLED;
         }
         match click {
-            Click::Only(standing) => self.show_only(*standing),
+            Click::Only(only) => self.show_only(*only),
             Click::Filter => self.focus = Focus::Filter,
             Click::Composer if self.focus == Focus::Composer => {}
             Click::Composer => {
@@ -880,8 +880,8 @@ impl MachinesUi {
         Response::REDRAW
     }
 
-    fn show_only(&mut self, standing: Standing) {
-        self.only = (self.only != Some(standing)).then_some(standing);
+    fn show_only(&mut self, only: Only) {
+        self.only = (self.only != Some(only)).then_some(only);
         self.reveal.set(true);
         self.arrange();
     }

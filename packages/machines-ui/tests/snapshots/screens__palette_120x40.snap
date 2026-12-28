@@ -2,10 +2,10 @@
 source: packages/machines-ui/tests/screens.rs
 expression: screen(&mut panel)
 ---
- Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished  ● 1 ◐ 1 ○ 1 ■ 1              ● live
+ Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known  ? 2 ✗ 1 ! 1 ◌ 1                          ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
 ┌ 10 machines, 9 on, by state ─────────────────────┤ ▾ ⤢ ├─┐┌ Conversation │ Work │ Load │ Machine │ Costs ────── cart ┐
-│ needs somebody 6                                         ││ ? needs you  Fix the cart total                          │
+│ needs somebody 5                                         ││ ? needs you  Fix the cart total                          │
 │  ? cart                                     needs you 4m ││ claude-code · opus · fix/cart · ~/shop                   │
 │    shell: cargo publish --dry-run --package shop-cart · …││ boat.dev · rust · 4 cpu · stops in 3h 20m                │
 │  ? tests                                    needs you 4m ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%│
@@ -16,13 +16,13 @@ expression: screen(&mut panel)
 │    connection timed │  └─────────────────────────────────────────────────────────────────────┘ │────────────────────╯│
 │  ◌ docs             │   Allow what the agent asks for                                      a ┃ │                     │
 │    cargo doc · 3h le│   Allow it, now and from now on                                      A ┃ │                     │
-│  ✓ duo              │   Deny it                                                            d ┃ │                     │
-│    2 agents · 3h lef│   Show the whole request, or less of it                              v ┃ │ sum first and round │
-│    ✓ Review the API │   Write to the agent                                                 m ┃ │es.                  │
-│    fix/done         │   Open the whole session                                             o │ │                     │
-│    ● Add a search fi│   Keep this conversation in a panel of its own                       w │ │                     │
-│    Edit src/search.r│   Interrupt the agent                                                i │ │                     │
-│ working 1           │   Give a new task…                                                   t │ │                     │
+│ working 2           │   Deny it                                                            d ┃ │                     │
+│  ● duo              │   Show the whole request, or less of it                              v ┃ │ sum first and round │
+│    2 agents · 3h lef│   Write to the agent                                                 m ┃ │es.                  │
+│    ● Add a search fi│   Open the whole session                                             o │ │                     │
+│    Edit src/search.r│   Keep this conversation in a panel of its own                       w │ │                     │
+│    ✓ Review the API │   Interrupt the agent                                                i │ │                     │
+│    fix/done         │   Give a new task…                                                   t │ │                     │
 │  ● search           │   Open a shell                                                       s │ │                     │
 │    Edit src/search.r│   Start work on a new machine…                                       c │ │                     │
 │ without work 2      │   Extend the time left…                                              e │ │.                    │

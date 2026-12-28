@@ -587,7 +587,7 @@ fn the_next_one_that_waits_is_the_one_that_is_answered() {
     let mut asks = two();
     asks.machines[1].agents[0].asks = vec![permission("p2")];
     asks.machines[1].agents[0].doing = Doing::NeedsAnswer;
-    let mut panel = Panel::with(asks, WIDE);
+    let mut panel = Panel::with(fleet(asks.machines), WIDE);
     // Those that need somebody come first.
     while panel.ui.selected_agent().unwrap().id != "s-one" {
         panel.keys("j");

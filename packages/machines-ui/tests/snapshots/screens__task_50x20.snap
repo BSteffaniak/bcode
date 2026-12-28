@@ -2,7 +2,7 @@
 source: packages/machines-ui/tests/screens.rs
 expression: screen(&mut panel)
 ---
-? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1        ● live
+● 3 ○ 5 ■ 1 ~ 1 ? 2 ✗ 1 ! 1 ◌ 1            ● live
  ╭ Start work on cart ──────────────────────────╮…
  │  price not known · ends in 3h                │┃
  │  What is to be done?                       ┃ │┃

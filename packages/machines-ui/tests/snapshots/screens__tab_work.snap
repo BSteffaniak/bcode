@@ -2,21 +2,21 @@
 source: packages/machines-ui/tests/screens.rs
 expression: screen(&mut panel)
 ---
- Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished  ● 1 ◐ 1 ○ 1 ■ 1                                  ● live
+ Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known   ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent    ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
 ┌ 10 machines, 9 on, by state ───────────────────────────────┤ ▾ ⤢ ├─┐┌ Conversation │ Work 1 │ Load │ Machine │ Costs ──────────── search ┐
 │  Machine           State       Now                 For  Left  Disk ││ ● working  Add a search field                                      │
-│ needs somebody 6                                                   ││ claude-code · opus · fix/search · ~/shop                           │
+│ needs somebody 5                                                   ││ claude-code · opus · fix/search · ~/shop                           │
 │  ? cart            needs you   shell: cargo publ…   4m    3h       ││ boat.dev · rust · 4 cpu · stops in 3h 20m                          │
 │  ? tests           needs you   Which database sh…   4m    3h       ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 93%          │
 │  ✗ login           failed      the model is over…   4m    3h       ││                                                                    │
 │  ! far             no contact  connection timed …   4m    3h       ││ shop  fix/search  PR #12                                           │
 │  ◌ docs            silent      cargo doc           25m    3h       ││ ! only here: 3 changed files not committed, 1 commit not pushed    │
-│  ✓ duo             finished    2 agents                   3h       ││                                                                    │
-│    ✓ Review the …  finished                         4m             ││ notes  main                                                        │
-│    ● Add a searc…  working     Edit src/search.rs   4m             ││ ✓ all of it is also elsewhere                                      │
 │                                                                    ││                                                                    │
-│ working 1                                                          ││                                                                    │
+│ working 2                                                          ││ notes  main                                                        │
+│  ● duo             working     2 agents                   3h       ││ ✓ all of it is also elsewhere                                      │
+│    ● Add a searc…  working     Edit src/search.rs   4m             ││                                                                    │
+│    ✓ Review the …  finished                         4m             ││                                                                    │
 │  ● search          working     Edit src/search.rs   4m    3h   93% ││                                                                    │
 │                                                                    ││                                                                    │
 │ without work 2                                                     ││                                                                    │

@@ -2,10 +2,10 @@
 source: packages/machines-ui/tests/screens.rs
 expression: "screen(&mut cart((width, height)))"
 ---
- Machines ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1                                                ● live
+ Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known  ? 2 ✗ 1 ! 1 ◌ 1      ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
 ┌ 10 machines, 9 on, by state ───────────┤ ▾ ⤢ ├─┐┌ Conversation │ Work │ Load │ Machine │ Costs ──┐
-│ needs somebody 6                              ┃││ ? needs you  Fix the cart total                │
+│ needs somebody 5                              ┃││ ? needs you  Fix the cart total                │
 │  ? cart                          needs you 4m ┃││ claude-code · opus · fix/cart · ~/shop         │
 │    shell: cargo publish --dry-run --package s…┃││ boat.dev · rust · 4 cpu · stops in 3h 20m      │
 │  ? tests                         needs you 4m ┃││ load 41%  memory 37%  disk 35%                 │
@@ -16,13 +16,13 @@ expression: "screen(&mut cart((width, height)))"
 │    connection timed out · 3h left · fix/old   ┃││ ╰─────────────────────────────────────────────╯│
 │  ◌ docs                            silent 25m ┃││                                               ││
 │    cargo doc · 3h left · fix/docs             ┃││ ● The total rounds each line. I will sum first││
-│  ✓ duo                               finished ┃││   and round once at the end, as the invoice   ┃│
-│    2 agents · 3h left                         ┃││   does.                                       ┃│
+│ working 2                                     ┃││   and round once at the end, as the invoice   ┃│
+│  ● duo                                working ┃││   does.                                       ┃│
+│    2 agents · 3h left                         ┃││                                               ┃│
+│    ● Add a search field            working 4m ┃││ ▸ Read src/cart.rs                            ┃│
+│    Edit src/search.rs · fix/search            ┃││ ▸ Edit src/cart.rs                            ┃│
 │    ✓ Review the API               finished 4m ┃││                                               ┃│
-│    fix/done                                   ┃││ ▸ Read src/cart.rs                            ┃│
-│    ● Add a search field            working 4m ┃││ ▸ Edit src/cart.rs                            ┃│
-│    Edit src/search.rs · fix/search            ┃││                                               ┃│
-│ working 1                                     ┃││ ✗ cargo test: 1 failed                        ┃│
+│    fix/done                                   ┃││ ✗ cargo test: 1 failed                        ┃│
 │  ● search                          working 4m ┃││                                               ┃│
 │    Edit src/search.rs · 3h left · disk 93% · …┃││ ● One test expected the old rounding.         ┃│
 │ without work 2                                ┃││                                               ┃│
