@@ -1,6 +1,7 @@
 //! Work on machines that run out of time. Such a machine saves what is only on it to a store, by
 //! itself, so that another one can go on with it even when this computer was off meanwhile.
 use crate::{
+    placement::used,
     providers::Provider,
     setup::{login, quote, remote},
     stores::Store,
@@ -303,9 +304,12 @@ pub async fn look_over(
 ) -> Result<LookedOver, String> {
     let pause = pause.map_or_else(String::new, |pause| format!("worked; sleep {pause}; "));
     let command = login(&format!(
-        "{IN_USE}\n{pause}worked; in_use {MOST_SESSIONS}; terminals; sessions {MOST_SESSIONS}; worked"
+        "{IN_USE}\n{}\n{pause}worked; in_use {MOST_SESSIONS}; terminals; sessions {MOST_SESSIONS}; used; \
+         worked",
+        used::SCRIPT
     ));
     let output = remote(provider, machine, &command, &[]).await?;
+    provider.note_use(&machine.id, &output);
     Ok(LookedOver::read(&output))
 }
 

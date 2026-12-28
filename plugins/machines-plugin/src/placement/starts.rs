@@ -2,7 +2,11 @@
 //!
 //! One file is the reservation and the record, so these cannot disagree. No service is asked while
 //! the lock for all of them is held.
-use super::{limits::Commitment, size::Need};
+use super::{
+    limits::Commitment,
+    size::Need,
+    used::{Reading, Used},
+};
 use crate::{
     providers::{LIST_LIMIT, Provider, Providers, Tried},
     record::Named,
@@ -116,6 +120,14 @@ pub struct Start {
     /// Why it is where it is.
     pub why: String,
     pub need: Need,
+    /// What it is for, such as `github.com/me/web`.
+    pub repository: Option<String>,
+    /// Kind of machine.
+    pub profile: Option<String>,
+    /// How many tasks were given there.
+    pub tasks: u32,
+    /// What these used.
+    pub used: Option<Used>,
     /// Targets that were left out, with the reason.
     pub removed: Vec<(String, String)>,
     pub commitment: Commitment,
@@ -736,6 +748,20 @@ impl Starts {
     /// It is off, and only its disk may still cost something.
     pub fn is_off(&self, provider: &str, id: &str, now: u64) -> Result<(), String> {
         self.follow(provider, id, |start| start.commitment.stop(now))
+    }
+
+    /// An agent has a task there from now on.
+    pub fn has_task(&self, provider: &str, id: &str) -> Result<(), String> {
+        self.follow(provider, id, |start| start.tasks += 1)
+    }
+
+    /// What a look at a machine told of its use, which counts once it had a task.
+    pub fn uses(&self, provider: &str, id: &str, reading: Reading) -> Result<(), String> {
+        self.follow(provider, id, |start| {
+            if start.tasks > 0 {
+                start.used.get_or_insert_default().add(reading);
+            }
+        })
     }
 
     pub fn is_gone(&self, provider: &str, id: &str, now: u64) -> Result<(), String> {

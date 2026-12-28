@@ -657,6 +657,11 @@ need = { processors = 4, memory_gb = 8 }
 * **What you type wins:** a target or provider that you name for one start is used, and rules against it are warnings.
   With a group, the limits hold. They also hold for a `provider` or `target` in the settings, and for what an agent
   of Bcode types, as do `repositories` and `within_plan`. A plan of which nothing is known pays for nothing.
+* **What a project's last tasks used helps to choose the size**, with the same profile. When at least three are known
+  and none used more than half of the processors, memory and disk of a cheaper size, a new machine gets that one.
+  When one of them ran short of memory, twice as much is wished for. What you ask for always holds, and a target
+  with one `size` keeps it. `place --why` says when this changed something. Bcode learns it from the looks that it takes
+  anyway, and only on this computer.
 * **What providers tell is kept for a moment:** sizes and prices for an hour, what is left of a plan for a minute, and
   room for 20 seconds. When one is slow or fails, what it told last counts for ten more minutes, and the line says
   so. After that it is not known. Signing in and a change of your settings end that at once.

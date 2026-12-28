@@ -10,6 +10,7 @@ pub mod show;
 pub mod size;
 pub mod starts;
 pub mod told;
+pub mod used;
 
 use crate::{
     config::Settings,
@@ -323,6 +324,8 @@ pub struct Search<'s> {
     pub config: &'s PlacementConfig,
     pub places: Places,
     pub question: Question,
+    /// Kind of machine.
+    pub profile: Option<String>,
     pub told: BTreeMap<String, Told>,
     pub starts: Starts,
 }
@@ -406,6 +409,8 @@ impl Search<'_> {
                 why: show::line(first, &decision.why),
                 need: self.question.need.clone(),
                 removed: removed.collect(),
+                repository: self.question.repository.clone(),
+                profile: self.profile.clone(),
                 commitment: Commitment {
                     available: (decision.ranked.iter())
                         .map(|one| one.target.name.clone())

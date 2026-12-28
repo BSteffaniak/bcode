@@ -1,5 +1,9 @@
 //! What work needs, which size of a target has it, and what that costs.
-use super::config::{NeedConfig, PriceConfig};
+use super::{
+    config::{NeedConfig, PriceConfig},
+    limits::number,
+    used::Earlier,
+};
 use bcode_machine_models::{Price, Rate, Size};
 use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, collections::BTreeMap};
@@ -23,6 +27,17 @@ pub struct Need {
     pub from: BTreeMap<String, String>,
     /// The time limit of the machine.
     pub hours: f64,
+    /// What the project's last tasks used. These are wishes.
+    #[serde(default)]
+    pub earlier: Option<Earlier>,
+}
+
+/// The size that a target takes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chosen {
+    pub size: Size,
+    /// What earlier tasks changed about it, or could not.
+    pub note: Option<String>,
 }
 
 impl Need {
@@ -161,6 +176,7 @@ pub fn unknown(value: &str) -> Size {
 
 /// The size that a target takes: the usual one when it fits the need, otherwise the cheapest one
 /// that does. `allowed` are its own, or none for all that the provider tells of.
+/// What earlier tasks used may lead to another one.
 ///
 /// # Errors
 /// Why none will do.
@@ -169,7 +185,7 @@ pub fn choose(
     allowed: &[String],
     price: Option<&PriceConfig>,
     need: &Need,
-) -> Result<Size, String> {
+) -> Result<Chosen, String> {
     let of_name = |name: &String| {
         let found = told.iter().find(|size| size.value == *name);
         found.cloned().unwrap_or_else(|| unknown(name))
@@ -192,13 +208,15 @@ pub fn choose(
     for size in &mut sizes {
         size.price = priced(size.price.take(), price);
     }
-    if !need.is_firm() || need.fits(&sizes[0]) {
-        return Ok(sizes.swap_remove(0));
-    }
     let mut fitting: Vec<_> = sizes.iter().filter(|size| need.fits(size)).collect();
     fitting.sort_by(|one, other| by_cost(estimate(one, need), estimate(other, need)));
-    if let Some(size) = fitting.first() {
-        return Ok((*size).clone());
+    let usual = if !need.is_firm() || need.fits(&sizes[0]) {
+        Some(&sizes[0])
+    } else {
+        fitting.first().copied()
+    };
+    if let Some(usual) = usual {
+        return Ok(by_use(usual, &fitting, need));
     }
     let nothing_known = sizes
         .iter()
@@ -208,6 +226,62 @@ pub fn choose(
     } else {
         format!("none of its sizes has {}", need.asks())
     })
+}
+
+/// The size that earlier tasks speak for among these, the cheapest first. All of them fit the need.
+fn by_use(usual: &Size, fitting: &[&Size], need: &Need) -> Chosen {
+    let plain = |note: Option<String>| Chosen {
+        size: usual.clone(),
+        note,
+    };
+    let Some(earlier) = &need.earlier else {
+        return plain(None);
+    };
+    let memory = |size: &Size| size.memory_bytes.map(gigabytes);
+    // A program for one system or processor may not run on another.
+    let is_alike =
+        |size: &&&Size| size.system == usual.system && size.architecture == usual.architecture;
+    let mut others = fitting.iter().filter(is_alike);
+    if let Some(wanted) = earlier.wants_memory_gb {
+        let has = |size: &Size| memory(size).is_some_and(|there| there >= wanted);
+        if has(usual) {
+            return plain(None);
+        }
+        let told = number(wanted);
+        return others.find(|size| has(size)).map_or_else(
+            || {
+                plain(Some(format!(
+                    "an earlier task ran short of memory, but no size here has {told} GB"
+                )))
+            },
+            |size| Chosen {
+                size: (*size).clone(),
+                note: Some(format!(
+                    "{} with {told} GB, as an earlier task ran short of memory",
+                    size.value
+                )),
+            },
+        );
+    }
+    let costs = estimate(usual, need);
+    let smaller = others.find(|size| {
+        let is_cheaper = estimate(size, need)
+            .zip(costs)
+            .is_some_and(|(cost, usual)| cost < usual);
+        let processors = size.processors.map(f64::from);
+        let disk = size.disk_bytes.map(gigabytes);
+        is_cheaper && earlier.is_ample(processors, memory(size), disk)
+    });
+    smaller.map_or_else(
+        || plain(None),
+        |size| Chosen {
+            size: (*size).clone(),
+            note: Some(format!(
+                "{} instead of {}, as the last {} tasks used at most half of it",
+                size.value, usual.value, earlier.tasks
+            )),
+        },
+    )
 }
 
 /// What is not known comes last, and equals keep their order.
@@ -317,10 +391,20 @@ pub fn estimate(size: &Size, need: &Need) -> Option<f64> {
     let price = size.price.as_ref()?;
     let all = Used::all(size);
     let values = &need.values;
+    let earlier = need.earlier.as_ref();
+    let within = |used: Option<f64>, all: Option<f64>| Some(used?.min(all?));
+    let average = earlier.and_then(|earlier| earlier.average);
     let used = Used {
-        processors: all.processors.map(|all| all * values.busy.unwrap_or(1.0)),
-        memory: values.memory_gb.or(all.memory),
-        disk: values.disk_gb.or(all.disk),
+        processors: all.processors.map(|all| {
+            let share = values.busy.map(|busy| all * busy);
+            share.or(average).map_or(all, |used| used.min(all))
+        }),
+        memory: within(earlier.and_then(|it| it.memory_gb), all.memory)
+            .or(values.memory_gb)
+            .or(all.memory),
+        disk: within(earlier.and_then(|it| it.disk_gb), all.disk)
+            .or(values.disk_gb)
+            .or(all.disk),
     };
     let hour = used.costs(&price.awake).or(price.at_most)?;
     let hours = need.expected();
@@ -376,9 +460,59 @@ pub mod tests {
         Need::new([("flag", &values)], hours)
     }
 
+    #[test]
+    fn what_earlier_tasks_used_leads_to_a_smaller_or_larger_size() {
+        let told = [
+            size("usual", 4, 16, Some(0.4)),
+            size("small", 2, 8, Some(0.2)),
+            size("tiny", 1, 2, Some(0.1)),
+            size("large", 8, 32, Some(0.8)),
+            size("huge", 16, 64, Some(1.6)),
+        ];
+        let with = |earlier: Earlier, processors: Option<f64>| {
+            let need = Need {
+                earlier: Some(earlier),
+                ..need(processors, 2.0)
+            };
+            choose(&told, &[], None, &need).expect("a size")
+        };
+        let calm = Earlier {
+            tasks: 3,
+            processors: Some(1.0),
+            memory_gb: Some(3.0),
+            disk_gb: Some(20.0),
+            ..Earlier::default()
+        };
+        let chosen = with(calm.clone(), None);
+        assert_eq!(chosen.size.value, "small");
+        assert!(chosen.note.expect("told").contains("the last 3 tasks"));
+        // What is asked for holds.
+        assert_eq!(with(calm.clone(), Some(3.0)).size.value, "usual");
+        let few = Earlier { tasks: 2, ..calm };
+        assert_eq!(with(few, None).size.value, "usual");
+        let unknown = Earlier {
+            memory_gb: None,
+            ..calm
+        };
+        assert_eq!(with(unknown, None).size.value, "usual");
+        let short = |wanted: f64| Earlier {
+            wants_memory_gb: Some(wanted),
+            ..calm
+        };
+        assert_eq!(with(short(32.0), None).size.value, "large");
+        let chosen = with(short(200.0), None);
+        assert_eq!(chosen.size.value, "usual", "a wish is dropped");
+        assert!(
+            chosen
+                .note
+                .expect("told")
+                .contains("no size here has 200 GB")
+        );
+    }
+
     fn chosen(told: &[Size], allowed: &[&str], need: &Need) -> Result<String, String> {
         let allowed: Vec<_> = allowed.iter().map(|&name| name.to_owned()).collect();
-        choose(told, &allowed, None, need).map(|size| size.value)
+        choose(told, &allowed, None, need).map(|chosen| chosen.size.value)
     }
 
     #[test]
@@ -518,7 +652,9 @@ pub mod tests {
             asleep: None,
             unit: "USD".to_owned(),
         };
-        let own = choose(&[], &[], Some(&own), &need(None, 2.0)).expect("size");
+        let own = choose(&[], &[], Some(&own), &need(None, 2.0))
+            .expect("size")
+            .size;
         assert_eq!(
             (estimate(&own, &need(None, 2.0)), most_awake(&own)),
             (Some(0.1), Some(0.1))
