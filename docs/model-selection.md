@@ -15,7 +15,15 @@ Replace the placeholders and omit flags you don't need. `--profile` selects a mo
 * **Model:** Open `/model` (or `/models`). Search across sources or compare context limits, output limits, prices and access where reported. Check the source and account even when model names match. Bundled and cached listings can appear before discovery finishes; a listing isn't proof of access. Browsing doesn't sign you in. During setup, use **Sign in / Add key** if needed.
 * **Account only:** Open `/auth-pool` (or `/subscriptions`). Choose **Only account** for no fallback, **Prefer account** to specify ordered fallbacks, or **Follow configuration** to reset routing. Check the scope before saving: this session, new sessions using the selected preset, or both. The model stays the same.
 
-If the picker says **New conversation**, submit the same choice again to confirm. If another client changed the session first, review the refreshed selection and retry. Bcode doesn't replay the stale change. If a pinned account becomes unavailable, restore access or choose another account explicitly.
+The models that an external agent (Claude Code, Codex and others) listed last appear at once, and Bcode asks the agent again behind them; the selection stays where it is. Such a list belongs to the agent's program and account: after an update or for another account it is not used. You can choose from it right away. Whether the model is still offered is checked when the agent starts.
+
+**New conversation** on a model means that it runs in another agent than this conversation, so Enter opens a new one. The conversation that you leave stays in Sessions.
+
+You can write as soon as the conversation is open, also while the agent still starts. A message that you send then waits below (**sent when the agent is ready**) and goes out once. The keys that edit or cancel a queued message (`tui.queue.edit`, `tui.queue.cancel`) take it back. If the agent does not start, the reason is shown, your text is back in the composer, and `/model` lets you choose again.
+
+**Open with this model:** press F3 on a model to let `bcode` open with it from now on, and F3 again to be asked each time.
+
+If another client changed the session first, review the refreshed selection and retry. Bcode doesn't replay the stale change. If a pinned account becomes unavailable, restore access or choose another account explicitly.
 
 ## Set startup defaults
 

@@ -5,12 +5,16 @@
 //! sources are unaffected. Browsing never registers an installation, even if signed in.
 
 use super::inventory::{
-    Access, Entry, Fix, Readiness, Source, SourceKey, SourceState, SourceUpdate,
+    Access, Entry, Fix, Readiness, Source, SourceKey, SourceState, SourceUpdate, listed_entries,
+    native_source, placeholder,
 };
+use bcode_harness_models::HarnessInstance;
 use bcode_model::execution::{
     ExecutionBillingRoute, ExecutionModel, ExecutionModelProvenance, ExecutionModelReadiness,
     ExecutionRoute,
 };
+use bcode_model_catalog::agent_models::{self, AgentModelList};
+use bcode_plugin_sdk::managed_session::ManagedExecutionCatalog;
 use bcode_provider_auth_models::external::{
     ExternalAuthApplication as _, ExternalAuthConnection, ExternalConnectionStatus,
 };
@@ -20,7 +24,7 @@ use std::future::{Future, poll_fn};
 use std::task::Poll;
 use tokio::sync::mpsc::Sender;
 
-const MAX_PROVIDER_REQUESTS: usize = 4;
+const MAX_REQUESTS: usize = 4;
 
 /// Longest a single source may take to answer before it is reported as not responding.
 const SOURCE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
@@ -79,13 +83,26 @@ async fn report_sources(
     updates: &Sender<SourceUpdate>,
 ) {
     let native = async {
-        let instances = bounded(crate::execution_flow::configured_instances())
-            .await
-            .unwrap_or_default();
-        let (reported, setup) = tokio::join!(
-            report_native(context, &instances, updates),
-            native_setup_offers(&context.managed, &instances),
+        let (configured, listed) = tokio::join!(
+            bounded(crate::execution_flow::configured_instances()),
+            tokio::task::spawn_blocking(|| {
+                agent_models::load(&bcode_config::default_state_dir())
+            }),
         );
+        let listed = listed.unwrap_or_default();
+        let instances = configured.clone().unwrap_or_default();
+        let native = report_native(configured.as_ref(), &listed, updates, |instance| {
+            bounded(context.managed.discover_execution_catalog(
+                bcode_plugin_sdk::managed_session::ManagedExecutionCatalogRequest {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    instances: vec![instance],
+                    provider_plugin_id: None,
+                    model_id: None,
+                },
+            ))
+        });
+        let (reported, setup) =
+            tokio::join!(native, native_setup_offers(&context.managed, &instances));
         reported.then_some(setup)
     };
     let (setup, connections) = Box::pin(parallel_sources(
@@ -148,15 +165,34 @@ async fn send(updates: &Sender<SourceUpdate>, source: Source, entries: Vec<Entry
     updates.send(SourceUpdate { source, entries }).await.is_ok()
 }
 
-/// Report each native tool: loading first, then its models.
-async fn report_native(
-    context: &Context,
-    instances: &BTreeMap<String, bcode_harness_models::HarnessInstance>,
+/// Report each native tool: loading with what it listed last, then each one's models as soon as
+/// that tool answers, so that a slow tool holds up no other.
+///
+/// `configured` is `None` when the configuration could not be read; `listed` are the lists that
+/// the switcher may already show.
+async fn report_native<F>(
+    configured: Option<&BTreeMap<String, HarnessInstance>>,
+    listed: &[AgentModelList],
     updates: &Sender<SourceUpdate>,
-) -> bool {
-    if instances.is_empty() {
-        return true;
+    ask: impl Fn(HarnessInstance) -> F + Sync,
+) -> bool
+where
+    F: Future<Output = Option<ManagedExecutionCatalog>> + Send,
+{
+    for list in listed {
+        let state = match configured {
+            Some(instances) if instances.contains_key(&list.instance_id) => continue,
+            Some(_) => SourceState::Gone,
+            None => SourceState::Failed("Could not read which tools are set up".into()),
+        };
+        let source = native_source(&list.instance_id, &list.plugin_id, None, state);
+        if !send(updates, source, Vec::new()).await {
+            return false;
+        }
     }
+    let Some(instances) = configured else {
+        return true;
+    };
     for instance in instances.values() {
         let source = native_source(
             &instance.instance_id,
@@ -164,52 +200,56 @@ async fn report_native(
             None,
             SourceState::Loading,
         );
-        if !send(updates, source, Vec::new()).await {
-            return false;
-        }
-    }
-    let inventory = bounded(context.managed.discover_execution_catalog(
-        bcode_plugin_sdk::managed_session::ManagedExecutionCatalogRequest {
-            request_id: uuid::Uuid::new_v4().to_string(),
-            instances: instances.values().cloned().collect(),
-            provider_plugin_id: None,
-            model_id: None,
-        },
-    ))
-    .await;
-    let failed = inventory
-        .as_ref()
-        .is_none_or(|inventory| !inventory.issues.is_empty());
-    let models: Vec<ExecutionModel> = inventory
-        .map_or_default(|inventory| inventory.models.into_iter().map(Into::into).collect());
-    for instance in instances.values() {
-        let models: Vec<_> = models
+        let identity = agent_models::AgentIdentity::of(instance);
+        let entries = listed
             .iter()
-            .filter(|model| {
-                matches!(&model.route, ExecutionRoute::ManagedHarness { instance_id, .. }
-                    if *instance_id == instance.instance_id)
-            })
+            .find(|list| list.belongs_to(&identity))
             .cloned()
-            .collect();
-        let billing = models.first().map(|model| model.billing_route);
-        let state = if models.is_empty() && failed {
-            SourceState::Failed("Could not list its models; open Setup to check sign-in".into())
-        } else {
-            SourceState::Ready
-        };
-        let source = native_source(&instance.instance_id, &instance.plugin_id, billing, state);
-        let entries = models
-            .into_iter()
-            .map(|model| {
-                let readiness = Readiness::from_execution(model.readiness, true);
-                Entry::new(source.key.clone(), model, Access::Direct, readiness)
-            })
-            .collect();
+            .map_or_default(listed_entries);
         if !send(updates, source, entries).await {
             return false;
         }
     }
-    true
+    let ask = &ask;
+    let requests = instances.values().map(|instance| async move {
+        let update = native_update(instance, ask(instance.clone()).await);
+        updates.send(update).await.ok().map(|()| Vec::<()>::new())
+    });
+    collect_bounded(requests).await.is_some()
+}
+
+/// What one native tool answered, or that it did not.
+fn native_update(
+    instance: &HarnessInstance,
+    inventory: Option<ManagedExecutionCatalog>,
+) -> SourceUpdate {
+    let failed = inventory
+        .as_ref()
+        .is_none_or(|inventory| !inventory.issues.is_empty());
+    let models: Vec<ExecutionModel> = inventory
+        .map_or_default(|inventory| inventory.models)
+        .into_iter()
+        .map(ExecutionModel::from)
+        .filter(|model| {
+            matches!(&model.route, ExecutionRoute::ManagedHarness { instance_id, .. }
+                if *instance_id == instance.instance_id)
+        })
+        .collect();
+    let billing = models.first().map(|model| model.billing_route);
+    let state = if models.is_empty() && failed {
+        SourceState::Failed("Could not list its models; open Setup to check sign-in".into())
+    } else {
+        SourceState::Ready
+    };
+    let source = native_source(&instance.instance_id, &instance.plugin_id, billing, state);
+    let entries = models
+        .into_iter()
+        .map(|model| {
+            let readiness = Readiness::from_execution(model.readiness, true);
+            Entry::new(source.key.clone(), model, Access::Direct, readiness)
+        })
+        .collect();
+    SourceUpdate { source, entries }
 }
 
 /// Report each provider's models; returns every provider model, for connection rows.
@@ -274,19 +314,15 @@ async fn report_providers(
             .collect();
         send(updates, source, entries).await.then_some(models)
     });
-    collect_providers(requests).await
+    collect_bounded(requests).await
 }
 
 /// Keep a rolling window of borrowed requests. Dropping this future cancels the
 /// whole window without leaving detached tasks or starting queued requests.
-async fn collect_providers<T>(
+async fn collect_bounded<T>(
     mut pending: impl Iterator<Item = impl Future<Output = Option<Vec<T>>>>,
 ) -> Option<Vec<T>> {
-    let mut active: Vec<_> = pending
-        .by_ref()
-        .take(MAX_PROVIDER_REQUESTS)
-        .map(Box::pin)
-        .collect();
+    let mut active: Vec<_> = pending.by_ref().take(MAX_REQUESTS).map(Box::pin).collect();
     let mut models = Vec::new();
     while !active.is_empty() {
         let (index, result) = poll_fn(|cx| {
@@ -463,28 +499,6 @@ async fn native_setup_offers(
     setup
 }
 
-fn native_source(
-    instance_id: &str,
-    plugin_id: &str,
-    billing: Option<ExecutionBillingRoute>,
-    state: SourceState,
-) -> Source {
-    Source {
-        key: SourceKey::Native {
-            instance_id: instance_id.to_owned(),
-        },
-        title: harness_display_label(plugin_id),
-        detail: match billing {
-            Some(ExecutionBillingRoute::NativeSubscription) => "subscription".into(),
-            Some(ExecutionBillingRoute::Api | ExecutionBillingRoute::ProviderApi) => {
-                "API key".into()
-            }
-            Some(ExecutionBillingRoute::Unknown) | None => "runs the tool".into(),
-        },
-        state,
-    }
-}
-
 fn provider_source(plugin_id: &str, name: &str, state: SourceState) -> Source {
     Source {
         key: SourceKey::Provider {
@@ -617,36 +631,6 @@ fn provider_model(plugin_id: &str, model: bcode_model::ModelInfo) -> ExecutionMo
     }
 }
 
-/// A row for something that is not yet a known model: a recommended model missing from its
-/// provider's listing, or a connect/setup offer.
-fn placeholder(route: ExecutionRoute, model_id: &str) -> ExecutionModel {
-    ExecutionModel {
-        model: bcode_model::ModelInfo {
-            model_id: model_id.to_owned(),
-            display_name: model_id.to_owned(),
-            is_default: false,
-            context_window: None,
-            max_output_tokens: None,
-            max_image_input_base64_bytes: None,
-            capabilities: Vec::new(),
-            feature_support: bcode_model::ModelFeatureSupport::default(),
-            reasoning: None,
-            cache: bcode_model::ModelCacheInfo::default(),
-            metadata_source: None,
-            pricing: None,
-            api_surface: None,
-            visibility: bcode_model::ModelVisibility::Visible,
-        },
-        route,
-        account_reference: None,
-        billing_route: ExecutionBillingRoute::Unknown,
-        native_model_id: model_id.to_owned(),
-        confirmed_model_id: None,
-        provenance: ExecutionModelProvenance::Configuration,
-        readiness: ExecutionModelReadiness::Unknown,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -672,9 +656,60 @@ mod tests {
             .unwrap();
     }
 
+    fn instance(id: &str) -> HarnessInstance {
+        serde_json::from_value(serde_json::json!({
+            "instance_id": id,
+            "plugin_id": format!("example.{id}"),
+            "executable": "/nowhere/agent",
+            "config_namespace": "native-default",
+            "auth": {
+                "provider_id": format!("example.{id}"),
+                "profile": "native",
+                "credential_namespace": "native-default",
+                "custody": "native_managed",
+            },
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_agent_holds_up_no_other() {
+        let instances = ["quick", "slow"]
+            .map(|id| (id.to_owned(), instance(id)))
+            .into();
+        let (updates, mut received) = mpsc::channel(16);
+        let work = report_native(Some(&instances), &[], &updates, |instance| async move {
+            if instance.instance_id == "slow" {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+            None
+        });
+        assert!(work.await);
+        drop(updates);
+        let mut order = Vec::new();
+        while let Some(update) = received.recv().await {
+            order.push((
+                update.source.title,
+                update.source.state == SourceState::Loading,
+            ));
+        }
+        let titles: Vec<_> = order
+            .iter()
+            .map(|(title, loading)| (title.as_str(), *loading))
+            .collect();
+        assert_eq!(titles.len(), 4);
+        assert!(titles[..2].iter().all(|(_, loading)| *loading));
+        assert_eq!(
+            titles[2],
+            (titles[0].0, false),
+            "the quick agent reports first"
+        );
+        assert_eq!(titles[3], (titles[1].0, false));
+    }
+
     #[tokio::test]
     async fn later_providers_finish_while_first_is_stalled() {
-        let count = MAX_PROVIDER_REQUESTS + 2;
+        let count = MAX_REQUESTS + 2;
         let (release, wait) = oneshot::channel();
         let mut wait = Some(wait);
         let requests = (0..count).map(|id| {
@@ -686,7 +721,7 @@ mod tests {
                 Some(vec![id])
             }
         });
-        let mut work = Box::pin(collect_providers(requests));
+        let mut work = Box::pin(collect_bounded(requests));
         tokio::select! {
             biased;
             _ = &mut work => panic!("first provider is still blocked"),
@@ -703,7 +738,7 @@ mod tests {
         let (updates, receiver) = mpsc::channel(1);
         let started = Cell::new(0);
         let (guard, mut guards) = mpsc::channel::<()>(1);
-        let requests = (0..MAX_PROVIDER_REQUESTS + 3).map(|_| {
+        let requests = (0..MAX_REQUESTS + 3).map(|_| {
             let held = guard.clone();
             started.set(started.get() + 1);
             async move {
@@ -712,14 +747,14 @@ mod tests {
             }
         });
         let mut discovery = Box::pin(while_open(&updates, async {
-            assert!(collect_providers(requests).await.is_some());
+            assert!(collect_bounded(requests).await.is_some());
         }));
         tokio::select! {
             biased;
             () = &mut discovery => panic!("requests should be pending"),
             () = std::future::ready(()) => {},
         }
-        assert_eq!(started.get(), MAX_PROVIDER_REQUESTS);
+        assert_eq!(started.get(), MAX_REQUESTS);
         drop(receiver);
         tokio::select! {
             biased;
@@ -731,6 +766,6 @@ mod tests {
             guards.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
         );
-        assert_eq!(started.get(), MAX_PROVIDER_REQUESTS);
+        assert_eq!(started.get(), MAX_REQUESTS);
     }
 }

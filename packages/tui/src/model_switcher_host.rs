@@ -42,6 +42,8 @@ pub enum Work {
         bcode_config::model_choices::ModelChoices,
         Option<bcode_model_catalog::inventory::InventoryCache>,
     ),
+    /// Open new conversations with this model from now on, or no longer.
+    Remember(Box<crate::model_switcher::inventory::Entry>),
     /// Advance the loading animation.
     Tick,
 }
@@ -57,13 +59,18 @@ pub enum Message {
     Discovered,
     /// Approving credentials finished.
     Approved(Result<(), String>),
+    /// Whether the start model was saved, or why not.
+    Remembered(Notice),
     /// Time to redraw the loading animation.
     Tick,
 }
 
 /// Open the switcher over the conversation.
 pub fn open(chat: &ActiveChat, state: &mut ChatLoopState) {
-    let current = if let Some((instance_id, plugin_id)) = chat.app.managed_instance() {
+    let current = if chat.app.starting_agent().is_some() {
+        // The agent did not start, so nothing is in use.
+        CurrentChoice::default()
+    } else if let Some((instance_id, plugin_id)) = chat.app.managed_instance() {
         CurrentChoice {
             route: Some(ExecutionRoute::ManagedHarness {
                 instance_id: instance_id.to_owned(),
@@ -93,6 +100,7 @@ pub fn open(chat: &ActiveChat, state: &mut ChatLoopState) {
     let keymap = crate::keymap::BmuxKeyMap::from_registry(chat.app.shared_effective_keymap());
     let mut switcher = ModelSwitcher::new(current, choices, keymap);
     switcher.seed_local();
+    switcher.set_in_conversation(chat.attached_session_id().is_some());
     switcher.set_current_effort(chat.app.reasoning_effort().map(ToOwned::to_owned));
     state.model_switcher_generation = state.model_switcher_generation.wrapping_add(1);
     let session_id = chat.attached_session_id();
@@ -123,9 +131,6 @@ pub fn event(chat: &mut ActiveChat, state: &mut ChatLoopState, event: &Event) {
         Event::Mouse(_) => open.switcher.mouse(event, &theme),
         Event::Resize(_) | Event::Focus(_) | Event::Tick | Event::User(_) => Outcome::Ignored,
     };
-    if !matches!(&outcome, Outcome::Choose(_) | Outcome::Ignored) {
-        open.switcher.cancel_handoff();
-    }
     act(chat, state, outcome);
 }
 
@@ -146,6 +151,7 @@ fn act(chat: &mut ActiveChat, state: &mut ChatLoopState, outcome: Outcome) {
             state.model_switcher_work.push(Work::Approve(candidate));
         }
         Outcome::Setup => hand_off(chat, state, PendingSwitch::Setup),
+        Outcome::Remember(entry) => state.model_switcher_work.push(Work::Remember(entry)),
         Outcome::Choose(choice) => choose(chat, state, choice),
     }
 }
@@ -184,9 +190,6 @@ fn choose(chat: &mut ActiveChat, state: &mut ChatLoopState, choice: Box<Choice>)
             text: "Session revision unavailable. Wait or reopen /model.".into(),
             error: true,
         });
-        return;
-    }
-    if !same_agent && !same_native && !open.switcher.confirm_handoff(&choice) {
         return;
     }
     let choices = open.switcher.record_choice(&choice.entry.key);
@@ -231,6 +234,8 @@ fn choose(chat: &mut ActiveChat, state: &mut ChatLoopState, choice: Box<Choice>)
                 &model.model.model_id,
                 account_reference,
             );
+            // Chosen instead of an agent that did not start.
+            chat.app.clear_agent_start();
             state.model_switcher = None;
         }
         _ => hand_off(chat, state, PendingSwitch::Apply(choice)),
@@ -280,7 +285,7 @@ fn hand_off(chat: &ActiveChat, state: &mut ChatLoopState, pending: PendingSwitch
     );
     state.execution_picker = Some(ExecutionPickerRequest {
         session_id: chat.attached_session_id(),
-        draft: chat.app.composer().text().to_owned(),
+        draft: chat.app.unsent_text().into_owned(),
         working_directory,
         current,
         current_effort,
@@ -325,6 +330,7 @@ pub fn message(state: &mut ChatLoopState, generation: u64, message: Message) {
             state.model_switcher_work.push(Work::Discover);
             state.model_switcher_work.push(Work::Tick);
         }
+        Message::Remembered(notice) => open.switcher.notify(notice),
         Message::Tick => {
             if open.switcher.loading() {
                 state.model_switcher_work.push(Work::Tick);
@@ -409,6 +415,14 @@ pub fn commands(
                     })
                     .await;
                     None
+                },
+            ),
+            Work::Remember(entry) => bmux_tui_runtime::Command::queue_latest(
+                bmux_tui_runtime::CommandKey::new("bcode.model_switcher.remember"),
+                async move {
+                    wrap(Message::Remembered(
+                        crate::model_switcher::remember::toggle(*entry).await,
+                    ))
                 },
             ),
             Work::Tick => bmux_tui_runtime::Command::replace(
@@ -670,10 +684,7 @@ mod tests {
             }),
             Access::Direct,
         );
-        press(&mut chat, &mut state, bmux_keyboard::KeyCode::Enter);
-        assert!(state.has_model_picker());
-        assert!(state.execution_picker.is_none());
-        assert!(state.model_switcher_work.is_empty());
+        // One Enter is the whole decision; the conversation that is left stays as it is.
         press(&mut chat, &mut state, bmux_keyboard::KeyCode::Enter);
         assert!(!state.has_model_picker());
         let request = state.execution_picker.take().expect("handed off");
@@ -733,9 +744,11 @@ mod tests {
         chat.app
             .set_managed_instance("antigravity".into(), "bcode.antigravity-harness".into());
         // Attaching the session replaces the app; the agent stays the same.
-        let mut attached = crate::app::BmuxApp::new_with_history(Some(session_id), &[], &[]);
-        attached.take_cross_session_state_from(&chat.app);
-        chat.app = attached;
+        chat.app = {
+            let mut attached = crate::app::BmuxApp::new_with_history(Some(session_id), &[], &[]);
+            attached.take_cross_session_state_from(&chat.app);
+            attached
+        };
         let mut state = open_with(
             &mut chat,
             SourceKey::Native {
@@ -784,9 +797,37 @@ mod tests {
         );
         state.set_managed_generation_for_test(3);
         press(&mut chat, &mut state, bmux_keyboard::KeyCode::Enter);
-        assert!(state.execution_picker.is_none());
-        press(&mut chat, &mut state, bmux_keyboard::KeyCode::Enter);
         assert!(state.execution_picker.is_some());
+        drop(chat);
+    }
+
+    #[test]
+    fn a_choice_after_a_failed_start_takes_the_text_along() {
+        let mut chat = chat(SessionId::new());
+        let keymap = chat.app.shared_effective_keymap();
+        chat.app = crate::app::BmuxApp::new_with_history(None, &[], &[]);
+        chat.app.set_effective_keymap(keymap);
+        chat.attachment = crate::session_flow::ChatSessionAttachment::Draft;
+        chat.app.begin_agent_start("Example".into(), "Model".into());
+        chat.app.hold_message("first".into());
+        chat.app.replace_composer_with("second");
+        let mut state = ChatLoopState::new_access(None, None, None, false);
+        crate::chat_loop::request_execution_picker(&mut chat, &mut state);
+        assert!(!state.has_model_picker(), "one start at a time");
+
+        chat.app.fail_agent_start("no such program");
+        let native = || ExecutionRoute::ManagedHarness {
+            instance_id: "claude".into(),
+            plugin_id: "bcode.claude-code".into(),
+        };
+        let key = SourceKey::Native {
+            instance_id: "claude".into(),
+        };
+        let mut state = open_with(&mut chat, key, model(native()), Access::Direct);
+        press(&mut chat, &mut state, bmux_keyboard::KeyCode::Enter);
+        let request = state.execution_picker.take().expect("handed off");
+        assert_eq!(request.session_id, None);
+        assert_eq!(request.draft, "first\n\nsecond");
         drop(chat);
     }
 }
