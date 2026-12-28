@@ -137,6 +137,7 @@ fn provider(plugin: &Arc<CodespacesPlugin>) -> Provider {
         .with_spending_limit(plugin)
         .with_projects(plugin)
         .with_sign_in_page(plugin)
+        .with_kind(plugin)
 }
 
 fn wanted() -> MachineCreateRequest {

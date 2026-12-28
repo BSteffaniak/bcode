@@ -92,6 +92,12 @@ description  = "GitHub's own stop at the free amount"
 interface_id = "machine-spending-limit/v1"
 name         = "Codespaces Spending Limit"
 
+[[services]]
+class        = "service"
+description  = "Whether machines are private and kept"
+interface_id = "machine-kind/v1"
+name         = "Codespaces Kind of Machines"
+
 [concurrency]
 max  = 8
 type = "limited"

@@ -16,14 +16,14 @@ mod spending;
 
 use bcode_machine_models::{
     Ability, AccountCheck, ActionRequest, ActionResult, AttemptName, AttemptRequest, AttemptResult,
-    KeptMachines, LimitAnswer, LimitCheck, LimitRequest, LimitResult, LimitState, LogRequest,
-    LookAnswer, Machine, MachineAllowance, MachineCommand, MachineCommandRequest,
+    KeptMachines, KindOfMachines, LimitAnswer, LimitCheck, LimitRequest, LimitResult, LimitState,
+    LogRequest, LookAnswer, Machine, MachineAllowance, MachineCommand, MachineCommandRequest,
     MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList, MachineLog,
     MachineProviderInfo, MachineRequest, MachineUsage, NoticeRequest, Notices, Offers, ProjectList,
     RenameRequest, Room, RoomRequest, SignInPage, SignInRequest, SignInState, SignedOut, SizeList,
     SizesRequest, account as account_api, actions, allowances, attempts, bpdl::SERVICE_PACKAGES,
-    care, contract, looks, notices as notices_api, offers as offers_api, projects, room, sign_in,
-    sign_in_page, sizes, spending_limit,
+    care, contract, kind, looks, notices as notices_api, offers as offers_api, projects, room,
+    sign_in, sign_in_page, sizes, spending_limit,
 };
 use bcode_model_provider_runtime::RetainedRuntime;
 use bmux_plugin_sdk::author::{self, Call, Deactivation, Declarations, Plugin};
@@ -80,6 +80,7 @@ impl Plugin for CodespacesPlugin {
         d.provide::<dyn projects::v1::MachineProjects>();
         d.provide::<dyn actions::v1::MachineActions>();
         d.provide::<dyn spending_limit::v1::MachineSpendingLimit>();
+        d.provide::<dyn kind::v1::MachineKind>();
     }
 
     async fn deactivate(&self, _cx: &mut Deactivation) -> author::Result<()> {
@@ -298,6 +299,17 @@ impl sign_in_page::v1::MachineSignInPage for CodespacesPlugin {
     }
 }
 
+impl kind::v1::MachineKind for CodespacesPlugin {
+    fn kind(&self, _cx: &Call) -> impl Future<Output = author::Result<KindOfMachines>> + Send {
+        // Only the account that made a codespace can connect to it, and one that is off keeps its disk.
+        ready(Ok(KindOfMachines {
+            private: true,
+            kept: true,
+            against_credentials: None,
+        }))
+    }
+}
+
 impl spending_limit::v1::MachineSpendingLimit for CodespacesPlugin {
     async fn state(&self, _cx: &Call, request: LimitRequest) -> author::Result<LimitState> {
         self.work(|it| async move { it.spending_limit(&request).await })
@@ -334,6 +346,7 @@ bcode_plugin_sdk::declared_plugin!(
         (projects::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (actions::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (spending_limit::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
+        (kind::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
     ],
 );
 
