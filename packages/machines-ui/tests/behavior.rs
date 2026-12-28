@@ -963,10 +963,14 @@ fn one_that_its_provider_wants_left_alone_tells_why() {
     one.reach = bcode_machines_ui::models::Reach::Unasked;
     let mut panel = Panel::with(fleet(vec![one]), WIDE);
     let text = panel.text();
-    assert!(text.contains("it would cost something"), "{text}");
+    // The list has room for its beginning, and the machine's own tab tells all of it.
+    assert!(text.contains("it would cost"), "{text}");
     panel.keys("] ] ]");
     let text = panel.text();
-    assert!(text.contains("left alone: it would cost"), "{text}");
+    assert!(
+        text.contains("left alone: it would cost something"),
+        "{text}"
+    );
 }
 
 #[test]
