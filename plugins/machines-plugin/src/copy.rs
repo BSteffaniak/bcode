@@ -225,6 +225,7 @@ impl Side {
     }
 
     async fn on(provider: &Provider<'_>, machine: Machine) -> Result<Self, String> {
+        rest::start_if_stopping(provider, &machine).await?;
         let (used, machine) = rest::keep_running(provider, &machine).await?;
         let reach = provider.reach(&machine.id, false).await?;
         Ok(Self { reach, _used: used })

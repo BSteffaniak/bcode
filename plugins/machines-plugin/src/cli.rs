@@ -1042,7 +1042,7 @@ async fn start(
         .await
         .found()?
         .rented()
-        .in_state(&which, &[MachineState::Stopped]);
+        .in_state(&which, &[MachineState::Stopped, MachineState::Stopping]);
     ending::agree_told(
         &[Ability::Start],
         ("Start", "started"),
@@ -1070,6 +1070,8 @@ pub(crate) async fn start_again(
     hours: Option<f64>,
 ) -> Result<Machine, String> {
     let lifetime = usual_lifetime(settings, provider, machine, hours)?;
+    // Until it is off, a service may take it for one that runs, and refuse.
+    let machine = stopped(provider, machine.clone()).await?;
     let machine = provider.start(&machine.id, lifetime).await?;
     started(client, settings, provider, machine).await
 }
@@ -1121,6 +1123,7 @@ async fn run_on(
         .in_state(&which, &[MachineState::Running])
         .each(|provider, machine| {
             Box::pin(async move {
+                rest::start_if_stopping(provider, &machine).await?;
                 let (_used, machine) = rest::keep_running(provider, &machine).await?;
                 let reach = provider.reach(&machine.id, false).await?;
                 run::run(&reach, command, limit).await
@@ -2901,6 +2904,7 @@ pub(crate) async fn give_task(
             error
         }
     })?;
+    rest::start_if_stopping(provider, &machine).await?;
     let (_used, machine) = rest::keep_running(provider, &machine).await?;
     refresh(client, providers, settings, &name).await?;
     start_task(
@@ -2959,6 +2963,9 @@ async fn open_on(
         fresh,
     } = arguments;
     if let Some(name) = there_already(providers, settings, name, &fresh).await? {
+        // Its settings are sent before it is shown, and it has to run for that.
+        let (provider, machine) = find(providers, &name).await?;
+        rest::start_if_stopping(provider, &machine).await?;
         refresh(client, providers, settings, &name).await?;
         return open(providers, &name, at, session).await;
     }
@@ -3407,6 +3414,7 @@ async fn connect(
     command: Option<&str>,
 ) -> Result<(), String> {
     let name = &machine.name;
+    rest::start_if_stopping(provider, machine).await?;
     let (_used, machine) = rest::keep_running(provider, machine).await?;
     let reach = provider.reach(&machine.id, terminal).await?;
     let status = tokio::process::Command::new(&reach.program)

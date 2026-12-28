@@ -135,6 +135,8 @@ a name that the service keeps with the machine, such as a label, and `find-attem
   `machine-sign-in-page/v1`. Bcode always prints the address on a line of its own, and opens a browser only where the
   user sees one. `show_web_page` of `bcode_desktop_open` does both, for any command.
 * Return promptly. A machine may be `starting`; it is asked for with `get` until it is ready.
+* `stopped` means that `start` works. While that is not so yet, the machine is `stopping`, for which Bcode waits. Where
+  the service cannot tell the two apart, `start` waits itself.
 * A machine that sleeps is `stopped` in `machine-provider/v1`, and `asleep` of `machine-sleep/v1` names it. No
   operation that reads may wake it. Clients reach it only for a command that names it.
 * `get` fails with `machine_not_found` for one that is gone. Deleting what is gone succeeds.

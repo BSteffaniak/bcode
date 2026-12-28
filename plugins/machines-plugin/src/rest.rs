@@ -247,27 +247,47 @@ pub async fn keep_running(
     let machine =
         (provider.look_up(&machine.id).await?).ok_or_else(|| format!("{name} is gone"))?;
     let machine = if unused_since(provider, &machine).is_some() {
-        start_unused(provider, machine).await?
+        start_off(
+            provider,
+            machine,
+            "starting it, as it was off while nobody used it",
+        )
+        .await?
     } else {
         machine
     };
     Ok((used, provider.usable(machine)?))
 }
 
-/// Start a machine that is off because nobody used it, unless somebody is faster.
-fn start_unused<'a>(
+/// Start a machine again that the user names while it is still stopping. One that is off already is
+/// started only by `start`, and one that waits for a usage limit only for that.
+pub async fn start_if_stopping(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+    let is_free =
+        provider.able(Ability::Start, None).is_ok() && provider.loses(Ability::Start).is_none();
+    if machine.state != MachineState::Stopping
+        || !is_free
+        || provider.info.disposable
+        || of(provider, machine).is_some()
+    {
+        return Ok(());
+    }
+    let _used = using(&provider.info.provider_id, &machine.id);
+    let why = "starting it again, as it was just stopped";
+    start_off(provider, machine.clone(), why).await.map(drop)
+}
+
+/// Start a machine that is off, or about to be, unless somebody is faster. `why` is told.
+fn start_off<'a>(
     provider: &'a Provider<'_>,
     machine: Machine,
+    why: &'a str,
 ) -> BoxFuture<'a, Result<Machine, String>> {
     Box::pin(async move {
         let machine = stopped(provider, machine).await?;
         if machine.state != MachineState::Stopped {
             return wait(provider, machine).await;
         }
-        eprintln!(
-            "{}: starting it, as it was off while nobody used it",
-            machine.name
-        );
+        eprintln!("{}: {why}", machine.name);
         let client = BcodeClient::default_endpoint_without_runtime_context();
         let settings = Settings::load()?;
         let hours =

@@ -958,7 +958,8 @@ keep nothing when they are off, and those you `add`, are left alone, and those t
 not need it. The process in the background does this too, so it happens only while this computer runs; without
 it, a machine stops when its hours are over. Each time it starts on use, those begin again. Only the computer
 that stopped a machine starts it on use, others say that it is stopped. One that you `stop` yourself stays
-off until you `start` it.
+off until you `start` it. While it is still stopping, `start`, `run`, `open` and the others that name it wait and
+then start it again.
 
 ## Configuration
 
