@@ -1245,7 +1245,7 @@ mod tests {
                 );
                 assert!(
                     registry
-                        .visual_rows(
+                        .render_visual(
                             &declaration.id,
                             &declaration.schema,
                             &serde_json::Value::Object(serde_json::Map::new()),
@@ -1254,7 +1254,9 @@ mod tests {
                                 bcode_plugin_sdk::tui::PluginTuiDiffLayout::Unified,
                                 None,
                             ),
+                            None
                         )
+                        .map(|visual| visual.projection.rows)
                         .is_some(),
                     "{}/{} cannot route its manifest schema {} through native rendering",
                     manifest.id,
@@ -2196,7 +2198,8 @@ mod tests {
             None,
         );
         let rows = registry
-            .visual_rows(&route.adapter_id, &route.schema, &payload, &context)
+            .render_visual(&route.adapter_id, &route.schema, &payload, &context, None)
+            .map(|visual| visual.projection.rows)
             .expect("filesystem TUI visual adapter renders file change payload");
         assert_ne!(rows, Vec::new());
     }

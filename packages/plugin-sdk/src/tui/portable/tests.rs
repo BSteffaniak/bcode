@@ -1,3 +1,4 @@
+use super::visual;
 use super::*;
 use crate::definition::{PluginCallContext, PluginCreateContext};
 use crate::tui::*;
@@ -759,18 +760,18 @@ async fn dropped_author_task_is_not_joined_settlement() {
     assert!(tasks.settle().is_err());
 }
 
-#[tokio::test]
-async fn operations_take_turns_and_closing_retains_active_work() {
-    let author = AuthorFrontend {
+fn author(factory: fn() -> PluginTuiRegistry) -> AuthorFrontend {
+    AuthorFrontend {
         context: PluginCreateContext {
             cli_command: None,
             runtime_scope: RuntimeScopeId::from_uuid(uuid::Uuid::new_v4().into_bytes().into()),
             instance: LoadedInstanceId::from_uuid(uuid::Uuid::new_v4().into_bytes().into()),
             role: crate::definition::ComponentRole::Frontend,
         },
-        factory: registry,
+        factory,
         registry: std::sync::Mutex::new(None),
         state: tokio::sync::Mutex::new(State::default()),
+        visual_revision: AtomicU64::new(1),
         closed: AtomicBool::new(false),
         executor: RetainedExecutor::starting_with(AuthorExecutor::new),
         tasks: Arc::new(AuthorTasks::new()),
@@ -779,7 +780,12 @@ async fn operations_take_turns_and_closing_retains_active_work() {
         recovery_session: std::sync::Mutex::new(None),
         settlement: std::sync::Mutex::new(None),
         settlement_busy: AtomicBool::new(false),
-    };
+    }
+}
+
+#[tokio::test]
+async fn operations_take_turns_and_closing_retains_active_work() {
+    let author = author(registry);
     let turn = author.state.lock().await;
     // What only the registry answers does not wait for a surface's work.
     assert!(matches!(
@@ -1102,4 +1108,299 @@ fn a_failed_executor_start_is_retried_and_a_started_one_is_kept() {
         .unwrap()
         .block_on(worker);
     assert_eq!(result.unwrap(), 7);
+}
+
+/// Two columns for each letter of the payload, and what goes with them.
+struct Letters {
+    configured: std::sync::Mutex<bool>,
+}
+
+impl Letters {
+    const KIND: &'static str = "test.letters";
+}
+
+impl PluginTuiVisualAdapter for Letters {
+    fn supports(&self, kind: &str) -> bool {
+        kind == Self::KIND
+    }
+    fn artifact_references(&self) -> Vec<PluginTuiArtifactReferences> {
+        vec![letters_artifact()]
+    }
+    fn configure(&self, _: &PluginTuiPresentationConfiguration) -> Result<(), String> {
+        *self.configured.lock().unwrap() = true;
+        Ok(())
+    }
+    fn render_mode(&self, _: &str, _: &serde_json::Value) -> PluginTuiVisualRenderMode {
+        PluginTuiVisualRenderMode::TranscriptBlock
+    }
+    fn transcript_header(&self, _: &str, _: &serde_json::Value) -> PluginTuiTranscriptHeader {
+        PluginTuiTranscriptHeader {
+            title: Some("Letters".to_owned()),
+            timeout_ms: Some(7),
+        }
+    }
+    fn tool_presentation(
+        &self,
+        _: &str,
+        payload: &serde_json::Value,
+        context: &PluginTuiVisualRenderContext,
+    ) -> PluginTuiToolPresentation {
+        PluginTuiToolPresentation {
+            summary: context.streaming_live().map(|live| format!("{live:?}")),
+            target: context
+                .working_directory()
+                .map(|directory| directory.display().to_string()),
+            sections: vec![PluginTuiToolSection {
+                name: "output".to_owned(),
+                label: Some("界".to_owned()),
+                rows: self.rows(Self::KIND, payload, context),
+            }],
+        }
+    }
+    fn projection(
+        &self,
+        kind: &str,
+        payload: &serde_json::Value,
+        context: &PluginTuiVisualRenderContext,
+    ) -> PluginTuiVisualProjection {
+        let text = payload.as_str().unwrap_or_default();
+        let mut cells = Vec::new();
+        for (start, letter) in text.char_indices() {
+            cells.push(PluginTuiSelectionCell {
+                column: u16::try_from(cells.len() * 2).unwrap(),
+                width: 2,
+                bytes: start..start + letter.len_utf8(),
+            });
+        }
+        PluginTuiVisualProjection {
+            rows: self.rows(kind, payload, context),
+            anchors: vec![crate::tui_visual::TuiVisualAnchor {
+                row: 0,
+                key: "letters".to_owned(),
+                source: Some(crate::tui_visual::TuiVisualSourceRange {
+                    identity: "source".to_owned(),
+                    start: 0,
+                    end: text.len(),
+                }),
+            }],
+            selection: vec![(
+                0,
+                PluginTuiSelectionRow {
+                    identity: "source".to_owned(),
+                    byte_start: 0,
+                    text: text.to_owned(),
+                    cells,
+                    revision: 9,
+                },
+            )],
+        }
+    }
+    fn projection_with_host(
+        &self,
+        kind: &str,
+        payload: &serde_json::Value,
+        context: &PluginTuiVisualRenderContext,
+        host: &dyn PluginTuiHost,
+    ) -> PluginTuiVisualProjection {
+        let mut projection = self.projection(kind, payload, context);
+        projection
+            .rows
+            .push(host.keymap_keys("letters", "next").join("+").into());
+        projection
+    }
+    fn rows(
+        &self,
+        _: &str,
+        payload: &serde_json::Value,
+        context: &PluginTuiVisualRenderContext,
+    ) -> Vec<bmux_tui::text::Line> {
+        use bmux_tui::style::{Color, Modifier, Style};
+        use bmux_tui::text::{Line, Span};
+        let accent = context
+            .theme()
+            .map_or_else(Style::default, |theme| theme.focused);
+        vec![Line::from_spans(vec![
+            Span::styled(payload.as_str().unwrap_or_default(), accent),
+            Span::styled(
+                format!("{}", *self.configured.lock().unwrap()),
+                Style::new()
+                    .fg(Color::Rgb(1, 2, 3))
+                    .bg(Color::BrightCyan)
+                    .add_modifier(Modifier::BOLD)
+                    .add_modifier(Modifier::UNDERLINE),
+            ),
+        ])]
+    }
+}
+
+fn letters_artifact() -> PluginTuiArtifactReferences {
+    PluginTuiArtifactReferences {
+        kinds: vec![Letters::KIND.to_owned()],
+        keys: vec!["recording".to_owned()],
+        media_type: "application/x-letters".to_owned(),
+    }
+}
+
+fn letters() -> PluginTuiRegistry {
+    let mut registry = PluginTuiRegistry::default();
+    registry.register_visual_adapter(
+        ["letters"],
+        Box::new(Letters {
+            configured: std::sync::Mutex::new(false),
+        }),
+    );
+    registry
+}
+
+fn letters_request(text: &str) -> VisualRequest {
+    let theme = PluginTuiTheme {
+        focused: bmux_tui::style::Style::new().fg(bmux_tui::style::Color::Indexed(9)),
+        ..crate::tui::component_theme_tests::theme(PLUGIN_TUI_COMPONENT_THEME_VERSION)
+    };
+    VisualRequest {
+        adapter: "letters".to_owned(),
+        schema: Letters::KIND.to_owned(),
+        payload: Arc::new(serde_json::json!(text)),
+        context: PluginTuiVisualRenderContext::new(
+            20,
+            PluginTuiDiffLayout::Auto { breakpoint: 90 },
+            Some("/work".into()),
+        )
+        .with_theme(theme)
+        .with_streaming_live(crate::tui_visual::TuiVisualStreamingLive::Source),
+        bindings: Bindings {
+            labels: vec![(
+                "letters".to_owned(),
+                "next".to_owned(),
+                vec!["ctrl+n".to_owned()],
+            )],
+            ..Bindings::default()
+        },
+    }
+}
+
+/// A visual that crossed is the one that the registry renders in this program.
+#[tokio::test]
+async fn a_visual_crosses_whole_with_its_revision() {
+    let author = author(letters);
+    let request = Arc::new(letters_request("a界é"));
+    let decoded =
+        Request::decode_call(&Request::RenderVisual(Arc::clone(&request)).call().unwrap()).unwrap();
+    assert!(matches!(&decoded, Request::RenderVisual(crossed) if *crossed == request));
+
+    let turn = author.state.lock().await;
+    let rendered = async |request: Request| {
+        let answer = author.execute(request).await.unwrap();
+        let frame = answer.frame(contract::OP_RENDER_VISUAL.as_str()).unwrap();
+        match Response::decode(contract::OP_RENDER_VISUAL.as_str(), &frame).unwrap() {
+            Response::Visual(shown) => shown,
+            other => panic!("{other:?}"),
+        }
+    };
+    // A surface at work does not hold it up.
+    let shown = rendered(decoded).await.expect("supported");
+    drop(turn);
+    let expected = letters()
+        .render_visual(
+            &request.adapter,
+            &request.schema,
+            &request.payload,
+            &request.context,
+            Some(&visual::VisualHost(&request.bindings)),
+        )
+        .unwrap();
+    assert_eq!(format!("{:?}", shown.visual), format!("{expected:?}"));
+    assert_eq!(expected.projection.rows.len(), 2, "with its shortcuts");
+    assert_eq!(expected.projection.selection[0].1.cells.len(), 3);
+    assert_eq!(expected.tool.summary.as_deref(), Some("Source"));
+
+    // What the adapter keeps changed, and so does the revision.
+    let configured = author
+        .execute(Request::Configure {
+            configuration: PluginTuiPresentationConfiguration::default(),
+        })
+        .await;
+    assert!(matches!(configured, Ok(Response::Applied)));
+    let again = rendered(Request::RenderVisual(Arc::clone(&request)))
+        .await
+        .expect("supported");
+    assert!(again.revision > shown.revision);
+    assert_ne!(
+        format!("{:?}", again.visual.projection.rows),
+        format!("{:?}", shown.visual.projection.rows)
+    );
+
+    // An unsupported payload is no failure.
+    let mut other = letters_request("a");
+    other.schema = "test.other".to_owned();
+    assert!(
+        rendered(Request::RenderVisual(Arc::new(other)))
+            .await
+            .is_none()
+    );
+}
+
+/// Hosts know the adapters and their artifacts from the declaration.
+#[tokio::test]
+async fn the_visual_adapters_are_declared() {
+    let answer = author(letters).execute(Request::Describe).await.unwrap();
+    let frame = answer.frame(contract::OP_DESCRIBE.as_str()).unwrap();
+    let Response::Descriptor(declared) =
+        Response::decode(contract::OP_DESCRIBE.as_str(), &frame).unwrap()
+    else {
+        panic!("a declaration");
+    };
+    assert_eq!(
+        declared.visuals,
+        BTreeMap::from([("letters".to_owned(), vec![letters_artifact()])])
+    );
+    let includes = |kind, key, content_type| letters_artifact().include(kind, key, content_type);
+    let media_type = Some("application/x-letters; version=2");
+    assert!(includes(Letters::KIND, "recording", media_type));
+    assert!(!includes("test.other", "recording", media_type));
+    assert!(!includes(Letters::KIND, "notes", media_type));
+    assert!(!includes(
+        Letters::KIND,
+        "recording",
+        Some("application/x-letters-2")
+    ));
+    assert!(!includes(Letters::KIND, "recording", None));
+}
+
+/// Damaged answers are refused as a whole and cannot take more memory than they are long.
+#[test]
+fn visuals_that_do_not_hold_together_are_refused() {
+    let whole = visual::visual(&RenderedVisual {
+        revision: 3,
+        visual: letters()
+            .render_visual(
+                "letters",
+                Letters::KIND,
+                &serde_json::json!("abc"),
+                &letters_request("").context,
+                None,
+            )
+            .unwrap(),
+    })
+    .unwrap();
+    assert!(visual::from_visual(whole.clone()).is_some());
+    let runs = &whole.selection[0].cells;
+    assert_eq!(
+        (runs.len(), runs[0].count),
+        (1, 3),
+        "equal cells are one run"
+    );
+
+    let refused = |change: fn(&mut contract::Visual)| {
+        let mut damaged = whole.clone();
+        change(&mut damaged);
+        assert!(visual::from_visual(damaged).is_none());
+    };
+    refused(|visual| visual.rows[0][0].style = 99);
+    refused(|visual| visual.sections[0].rows[0][0].style = 99);
+    refused(|visual| visual.selection[0].row = 1);
+    refused(|visual| visual.selection[0].cells[0].count = u32::MAX);
+    refused(|visual| visual.selection[0].cells[0].start = 1);
+    refused(|visual| visual.anchors[0].row = 1);
+    refused(|visual| visual.styles = serde_json::json!("none"));
 }

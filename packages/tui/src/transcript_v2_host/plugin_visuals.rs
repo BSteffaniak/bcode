@@ -50,7 +50,7 @@ use crate::keymap::BmuxKeyMap;
 use crate::plugin_tui::{PluginTuiPresentation, RoutedTuiVisual};
 
 /// Most accepted rows of one plugin visual and of each of its named sections.
-pub const MAX_PLUGIN_VISUAL_ROWS: usize = 2048;
+pub const MAX_PLUGIN_VISUAL_ROWS: usize = bcode_plugin_sdk::tui::MAX_PLUGIN_TUI_VISUAL_ROWS;
 /// Most named sections of one plugin visual.
 pub const MAX_PLUGIN_VISUAL_SECTIONS: usize = 32;
 /// Columns one horizontal wheel tick or Left/Right key scrolls a shell screen (as the shell

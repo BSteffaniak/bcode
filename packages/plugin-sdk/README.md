@@ -166,7 +166,7 @@ A command line host invokes the `cli_extension` contracts on the same registry.
 
 `with_frontend(factory)` automatically installs exactly one portable adapter
 per selected frontend instance using that same factory and `PluginCreateContext`.
-Backend components do not install or advertise it. The current contract is **`tui-frontend/v8`, version 8**,
+Backend components do not install or advertise it. The current contract is **`tui-frontend/v9`, version 9**,
 declared in `bpdl/tui-frontend.bpdl` and generated into `tui::portable::contract`. A
 component extension call carries the generated client's invocation of one operation
 (`Request::call`); the answer is that operation's response frame (`Response::frame`).
@@ -204,6 +204,14 @@ composer's text at once, with the document and activation types of `composer/v1`
 takes what the user did, one input at a time, and `show-interaction` shows the state that the
 host recorded for it. The host alone decides whether an input counts; a frontend that stops
 answers nothing.
+
+Version 9 carries the visual adapters, which render tool calls and other payloads of the
+transcript. `visuals` in the descriptor names them, each with the artifact references whose
+bytes it takes (`PluginTuiVisualAdapter::artifact_references`), so a host knows both without
+asking. `render-visual` answers everything an adapter shows for one payload at once: rows,
+anchors, source selection, header, mode, summary, target, sections and page, under one
+revision of the adapters' state. It neither needs nor waits for a surface. A visual is at most
+one service response in size and `MAX_PLUGIN_TUI_VISUAL_ROWS` rows long.
 
 Version 4 carries each projection as a BMUX embedded plugin surface
 (`bmux_plugin::surface::embedded::EmbeddedSurface`): a `PluginSurface` targeting the

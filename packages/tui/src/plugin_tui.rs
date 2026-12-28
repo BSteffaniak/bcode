@@ -467,22 +467,6 @@ impl From<bcode_plugin_sdk::tui::PluginTuiToolSection> for RoutedTuiSection {
     }
 }
 
-impl RoutedTuiVisual {
-    fn with_tool_presentation(
-        mut self,
-        presentation: bcode_plugin_sdk::tui::PluginTuiToolPresentation,
-    ) -> Self {
-        self.summary = presentation.summary;
-        self.target = presentation.target;
-        self.sections = presentation
-            .sections
-            .into_iter()
-            .map(RoutedTuiSection::from)
-            .collect();
-        self
-    }
-}
-
 /// Bounded adapter view of a resolved unit presentation, for
 /// [`bcode_plugin_sdk::tui::PluginTuiVisualRenderContext::with_presentation`].
 #[must_use]
@@ -1162,23 +1146,6 @@ impl PluginTuiPresentation {
         }
     }
 
-    /// Resolve bounded source-aware selection without calling a tool/service.
-    pub fn selection_row(
-        &self,
-        identity: &str,
-        offset: usize,
-    ) -> Option<bcode_plugin_sdk::tui::PluginTuiSelectionRow> {
-        let (plugin, identity) = identity.split_once(':')?;
-        let mut row = self
-            .registry(plugin)?
-            .visual_selection_row(identity, offset)?;
-        if !row.is_valid() {
-            return None;
-        }
-        row.identity = format!("{plugin}:{}", row.identity);
-        Some(row)
-    }
-
     /// Restore an opaque, producer-scoped position in this view's native adapters.
     pub fn retain_content_position(&self, identity: &str, offset: usize) {
         let Some((plugin, identity)) = identity.split_once(':') else {
@@ -1852,46 +1819,10 @@ impl PluginTuiPresentation {
         host: Option<&dyn bcode_plugin_sdk::tui::PluginTuiHost>,
     ) -> Option<RoutedTuiVisual> {
         for route in self.visual_routes(schema, schema_version, producer_plugin_id) {
-            if let Some(registry) = self.registry(&route.plugin_id)
-                && let Some(bcode_plugin_sdk::tui::PluginTuiVisualProjection {
-                    rows,
-                    anchors,
-                    selection,
-                }) = host.map_or_else(
-                    || {
-                        registry.visual_projection(
-                            &route.adapter_id,
-                            &route.schema,
-                            payload,
-                            context,
-                        )
-                    },
-                    |host| {
-                        registry.visual_projection_with_host(
-                            &route.adapter_id,
-                            &route.schema,
-                            payload,
-                            context,
-                            host,
-                        )
-                    },
-                )
-            {
-                let (render_mode, header, presentation, page) =
-                    native_visual_parts(&registry, &route, payload, context);
-                let mut routed = self
-                    .native_routed_visual(
-                        invocation_id,
-                        route,
-                        render_mode,
-                        header,
-                        rows,
-                        anchors,
-                        selection,
-                    )
-                    .with_tool_presentation(presentation);
-                routed.page = page;
-                return Some(routed);
+            if let Some(visual) = self.registry(&route.plugin_id).and_then(|registry| {
+                registry.render_visual(&route.adapter_id, &route.schema, payload, context, host)
+            }) {
+                return Some(self.native_routed_visual(invocation_id, route, visual));
             }
             if !self.backend.has_service(
                 &route.plugin_id,
@@ -1946,17 +1877,17 @@ impl PluginTuiPresentation {
         None
     }
 
-    #[allow(clippy::too_many_arguments)] // Keep validated native rows and source mappings together.
     fn native_routed_visual(
         &self,
         invocation_id: &str,
         route: bcode_plugin::PluginVisualAdapterRoute,
-        render_mode: bcode_plugin_sdk::tui::PluginTuiVisualRenderMode,
-        header: bcode_plugin_sdk::tui::PluginTuiTranscriptHeader,
-        mut rows: Vec<bmux_tui::prelude::Line>,
-        anchors: Vec<bcode_plugin_sdk::tui_visual::TuiVisualAnchor>,
-        selection: Vec<(usize, bcode_plugin_sdk::tui::PluginTuiSelectionRow)>,
+        visual: bcode_plugin_sdk::tui::PluginTuiVisual,
     ) -> RoutedTuiVisual {
+        let bcode_plugin_sdk::tui::PluginTuiVisualProjection {
+            mut rows,
+            anchors,
+            selection,
+        } = visual.projection;
         if self
             .artifact_delivery_failures
             .lock()
@@ -1968,15 +1899,20 @@ impl PluginTuiPresentation {
         }
         RoutedTuiVisual {
             route,
-            render_mode,
+            render_mode: visual.mode,
             rows,
-            header,
+            header: visual.header,
             anchors,
             selection,
-            summary: None,
-            target: None,
-            sections: Vec::new(),
-            page: None,
+            summary: visual.tool.summary,
+            target: visual.tool.target,
+            sections: visual
+                .tool
+                .sections
+                .into_iter()
+                .map(RoutedTuiSection::from)
+                .collect(),
+            page: visual.page,
         }
     }
 
@@ -2008,12 +1944,14 @@ impl PluginTuiPresentation {
             return false;
         };
         self.registry(&route.plugin_id).is_some_and(|registry| {
-            registry.visual_accepts_artifact_reference(
-                &route.adapter_id,
-                &route.schema,
-                reference_key,
-                content_type,
-            )
+            registry
+                .visual_adapters()
+                .get(&route.adapter_id)
+                .is_some_and(|artifacts| {
+                    artifacts.iter().any(|artifacts| {
+                        artifacts.include(&route.schema, reference_key, content_type)
+                    })
+                })
         }) || self.backend.has_service(
             &route.plugin_id,
             bcode_plugin_sdk::tui_visual::contract::INTERFACE_ID_STR,
@@ -2284,33 +2222,6 @@ fn serialized_routed_visual(
             .collect(),
         page,
     }
-}
-
-/// Render mode, header, tool presentation and embedded page a native adapter returns for one
-/// payload.
-fn native_visual_parts(
-    registry: &bcode_plugin_sdk::tui::PluginTuiRegistry,
-    route: &bcode_plugin::PluginVisualAdapterRoute,
-    payload: &serde_json::Value,
-    context: &bcode_plugin_sdk::tui::PluginTuiVisualRenderContext,
-) -> (
-    bcode_plugin_sdk::tui::PluginTuiVisualRenderMode,
-    bcode_plugin_sdk::tui::PluginTuiTranscriptHeader,
-    bcode_plugin_sdk::tui::PluginTuiToolPresentation,
-    Option<bcode_session_view_models::pages::PageRef>,
-) {
-    (
-        registry
-            .visual_render_mode(&route.adapter_id, &route.schema, payload)
-            .unwrap_or_else(|| manifest_render_mode(route.render_mode)),
-        registry
-            .visual_transcript_header(&route.adapter_id, &route.schema, payload)
-            .unwrap_or_default(),
-        registry
-            .visual_tool_presentation(&route.adapter_id, &route.schema, payload, context)
-            .unwrap_or_default(),
-        registry.visual_page(&route.adapter_id, &route.schema, payload),
-    )
 }
 
 fn theme_fingerprint(theme: &bcode_plugin_sdk::tui::PluginTuiTheme) -> u64 {
@@ -5948,15 +5859,12 @@ library = "libcomposer_fixture.dylib"
             kind == "bcode.shell.run"
         }
 
-        fn accepts_artifact_reference(
-            &self,
-            kind: &str,
-            reference_key: &str,
-            content_type: Option<&str>,
-        ) -> bool {
-            kind == "bcode.shell.run"
-                && reference_key == "shell_recording"
-                && content_type == Some("application/x-bcode-shell-recording; version=3")
+        fn artifact_references(&self) -> Vec<bcode_plugin_sdk::tui::PluginTuiArtifactReferences> {
+            vec![bcode_plugin_sdk::tui::PluginTuiArtifactReferences {
+                kinds: vec!["bcode.shell.run".to_owned()],
+                keys: vec!["shell_recording".to_owned()],
+                media_type: "application/x-bcode-shell-recording".to_owned(),
+            }]
         }
 
         fn artifact_chunk(&self, chunk: &PluginTuiArtifactChunk) -> Result<(), String> {
@@ -6189,7 +6097,7 @@ library = "libcomposer_fixture.dylib"
         let registry = presentation.registry("bcode.git").expect("Git registry");
         // The borrowed registry must not outlive its selected presentation owner.
         let rows = registry
-            .visual_rows(
+            .render_visual(
                 &route.adapter_id,
                 "bcode.git.clone_request",
                 &serde_json::json!({
@@ -6201,7 +6109,9 @@ library = "libcomposer_fixture.dylib"
                     bcode_plugin_sdk::tui::PluginTuiDiffLayout::Unified,
                     None,
                 ),
+                None,
             )
+            .map(|visual| visual.projection.rows)
             .expect("Git contribution rows");
         drop(registry);
         drop(presentation);
@@ -6410,7 +6320,7 @@ library = "libcomposer_fixture.dylib"
         // Retained adapter state is accessed only while its presentation owner is alive.
         assert!(registry_ptr_eq(&first, &second));
         let rows = second
-            .visual_rows(
+            .render_visual(
                 "shell-run-terminal-card",
                 "bcode.shell.run",
                 &serde_json::Value::Null,
@@ -6419,7 +6329,9 @@ library = "libcomposer_fixture.dylib"
                     bcode_plugin_sdk::tui::PluginTuiDiffLayout::Unified,
                     None,
                 ),
+                None,
             )
+            .map(|visual| visual.projection.rows)
             .expect("stateful adapter rows");
         drop(second);
         drop(first);

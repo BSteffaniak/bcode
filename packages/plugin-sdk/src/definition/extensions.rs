@@ -144,7 +144,7 @@ impl std::fmt::Display for LeftOutFrontend {
     }
 }
 
-/// The name of a contract whose interface identity ends in its version, as `tui-frontend/v8`
+/// The name of a contract whose interface identity ends in its version, as `tui-frontend/v9`
 /// and `bmux.surface.embedded.v1` do.
 #[cfg(feature = "tui")]
 fn contract_name(interface: &str) -> &str {

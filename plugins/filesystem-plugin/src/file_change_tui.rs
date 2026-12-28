@@ -21,6 +21,15 @@ struct SourcePreview {
 
 const SOURCE_PREVIEW_BYTES: usize = 8192;
 const SOURCE_PREVIEW_ENTRIES: usize = 64;
+const SOURCE_PREVIEW_MEDIA_TYPE: &str = "application/octet-stream";
+
+/// The references that [`source_preview_key`] takes, as producers write them.
+#[cfg(feature = "tui")]
+fn source_preview_keys() -> impl Iterator<Item = String> {
+    (0..64).flat_map(|index| {
+        ["old", "new", "old-0", "new-0"].map(|source| format!("file-{index}-{source}"))
+    })
+}
 
 fn source_preview_key(key: &str) -> bool {
     let fields: Vec<_> = key.split('-').collect();
@@ -29,7 +38,7 @@ fn source_preview_key(key: &str) -> bool {
 
 /// Producer-owned byte budget; unsupported references must not be prefetched.
 pub fn source_preview_limit(reference: &str, content_type: Option<&str>) -> Option<u64> {
-    (source_preview_key(reference) && content_type == Some("application/octet-stream"))
+    (source_preview_key(reference) && content_type == Some(SOURCE_PREVIEW_MEDIA_TYPE))
         .then_some(SOURCE_PREVIEW_BYTES as u64)
 }
 
@@ -43,15 +52,12 @@ impl bcode_plugin_sdk::tui::PluginTuiVisualAdapter for FileChangeTuiVisualAdapte
         )
     }
 
-    fn accepts_artifact_reference(
-        &self,
-        kind: &str,
-        reference_key: &str,
-        content_type: Option<&str>,
-    ) -> bool {
-        kind == "bcode.filesystem.batch"
-            && source_preview_key(reference_key)
-            && content_type == Some("application/octet-stream")
+    fn artifact_references(&self) -> Vec<bcode_plugin_sdk::tui::PluginTuiArtifactReferences> {
+        vec![bcode_plugin_sdk::tui::PluginTuiArtifactReferences {
+            kinds: vec!["bcode.filesystem.batch".to_owned()],
+            keys: source_preview_keys().collect(),
+            media_type: SOURCE_PREVIEW_MEDIA_TYPE.to_owned(),
+        }]
     }
 
     fn artifact_chunk(
@@ -142,7 +148,7 @@ impl FileChangeTuiVisualAdapter {
             || chunk.producer_plugin_id != "bcode.filesystem"
             || chunk.schema != "bcode.filesystem.batch"
             || !source_preview_key(chunk.reference_key)
-            || chunk.content_type != Some("application/octet-stream")
+            || chunk.content_type != Some(SOURCE_PREVIEW_MEDIA_TYPE)
             || chunk.offset.saturating_add(chunk.bytes.len() as u64) > chunk.total_bytes
         {
             previews.remove(&key);
@@ -227,8 +233,7 @@ impl FileChangeTuiVisualAdapter {
                             .is_none_or(|revision| revision == item_revision)
                         && references.iter().any(|value| {
                             value["key"].as_str() == Some(reference)
-                                && value["content_type"].as_str()
-                                    == Some("application/octet-stream")
+                                && value["content_type"].as_str() == Some(SOURCE_PREVIEW_MEDIA_TYPE)
                                 && value["byte_len"].as_u64() == Some(preview.total_bytes)
                         });
                     if current {

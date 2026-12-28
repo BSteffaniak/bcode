@@ -6,11 +6,13 @@ pub mod host;
 pub mod keymap;
 pub mod portable;
 pub mod transcript;
+mod visual;
 
 pub use focused_input::{
     FocusedTextFieldAdapter, FocusedTextFieldEdit, FocusedTextFieldEditResult,
     FocusedTextFieldIdentity, FocusedTextFieldSnapshot,
 };
+pub use visual::{MAX_PLUGIN_TUI_VISUAL_ROWS, PluginTuiArtifactReferences, PluginTuiVisual};
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -476,9 +478,10 @@ pub struct PluginTuiTranscriptHeader {
 }
 
 /// How a visual adapter's rows should be composed into the host transcript block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PluginTuiVisualRenderMode {
     /// Rows are rendered inside the host-provided transcript block chrome/header.
+    #[default]
     Inline,
     /// Rows are rendered inside host transcript block chrome with a plugin-selected title.
     TranscriptBlock,
@@ -994,7 +997,7 @@ mod component_theme_wire {
 mod component_theme_tests {
     use super::*;
 
-    fn theme(version: u16) -> PluginTuiTheme {
+    pub(super) fn theme(version: u16) -> PluginTuiTheme {
         let style = Style::new();
         let syntax = PluginTuiSyntaxTheme {
             text: PluginTuiSyntaxColor::from_tui(bmux_tui::style::Color::Default),
@@ -1169,7 +1172,8 @@ mod tool_presentation_tests {
         });
         let payload = serde_json::json!({});
         let plain = registry
-            .visual_tool_presentation("sectioned", "test.sectioned", &payload, &context())
+            .render_visual("sectioned", "test.sectioned", &payload, &context(), None)
+            .map(|visual| visual.tool)
             .expect("valid presentation");
         assert_eq!(plain.summary, None);
         assert_eq!(plain.target, Some("界".repeat(85)));
@@ -1189,12 +1193,20 @@ mod tool_presentation_tests {
         let with_presentation = context().with_presentation(resolved.clone());
         assert_eq!(with_presentation.presentation(), Some(&resolved));
         let summarized = registry
-            .visual_tool_presentation("sectioned", "test.sectioned", &payload, &with_presentation)
+            .render_visual(
+                "sectioned",
+                "test.sectioned",
+                &payload,
+                &with_presentation,
+                None,
+            )
+            .map(|visual| visual.tool)
             .expect("valid presentation");
         assert_eq!(summarized.summary.as_deref(), Some("Collapsed"));
-        assert_eq!(
-            registry.visual_tool_presentation("sectioned", "other", &payload, &context()),
-            None
+        assert!(
+            registry
+                .render_visual("sectioned", "other", &payload, &context(), None)
+                .is_none()
         );
     }
 
@@ -1217,18 +1229,15 @@ mod tool_presentation_tests {
                 sections,
                 ..PluginTuiToolPresentation::default()
             });
-            assert_eq!(
-                registry.visual_tool_presentation(
-                    "sectioned",
-                    "test.sectioned",
-                    &payload,
-                    &context()
-                ),
-                None
-            );
+            let visual = registry
+                .render_visual("sectioned", "test.sectioned", &payload, &context(), None)
+                .expect("the rows stay");
+            assert!(visual.tool.is_empty());
+            assert_eq!(visual.projection.rows.len(), 1);
         }
         let empty = registry(PluginTuiToolPresentation::default())
-            .visual_tool_presentation("sectioned", "test.sectioned", &payload, &context())
+            .render_visual("sectioned", "test.sectioned", &payload, &context(), None)
+            .map(|visual| visual.tool)
             .expect("empty presentation is valid");
         assert!(empty.is_empty());
     }
@@ -1573,28 +1582,12 @@ pub trait PluginTuiVisualAdapter: Send + Sync {
         None
     }
 
-    /// Convert a renderer event into neutral input for an active invocation.
-    fn invocation_event_input(
-        &self,
-        _invocation_id: &str,
-        _kind: &str,
-        _payload: &serde_json::Value,
-        _event: &Event,
-    ) -> Option<bcode_tool::ToolInvocationInput> {
-        None
-    }
-
-    /// Return whether this adapter consumes streamed bytes for one artifact reference.
+    /// The artifact references whose bytes this adapter takes, for as long as it is registered.
     ///
-    /// Hosts use this before scheduling range reads so unrelated references on the same artifact
-    /// are not fetched or retried through an adapter that cannot interpret them.
-    fn accepts_artifact_reference(
-        &self,
-        _kind: &str,
-        _reference_key: &str,
-        _content_type: Option<&str>,
-    ) -> bool {
-        false
+    /// Hosts read them before scheduling range reads, so that unrelated references on the same
+    /// artifact are not fetched or retried through an adapter that cannot interpret them.
+    fn artifact_references(&self) -> Vec<PluginTuiArtifactReferences> {
+        Vec::new()
     }
 
     /// Consume one ordered opaque artifact range fetched by the host outside rendering.
@@ -3751,6 +3744,8 @@ pub struct PluginTuiRegistry {
     keymap_actions: Vec<keymap::KeymapAction>,
     factories: BTreeMap<String, Box<dyn PluginTuiSurfaceFactory>>,
     visual_adapters: BTreeMap<String, std::sync::Arc<dyn PluginTuiVisualAdapter>>,
+    /// What each visual adapter declared when it was registered.
+    visual_artifacts: BTreeMap<String, Vec<PluginTuiArtifactReferences>>,
 }
 
 impl std::fmt::Debug for PluginTuiRegistry {
@@ -3764,11 +3759,8 @@ impl std::fmt::Debug for PluginTuiRegistry {
             .field("composer_registry", &self.composer_registry)
             .field("keymap_actions", &self.keymap_actions)
             .field("surface_kinds", &self.factories.keys().collect::<Vec<_>>())
-            .field(
-                "visual_adapters",
-                &self.visual_adapters.keys().collect::<Vec<_>>(),
-            )
-            .finish()
+            .field("visual_adapters", &self.visual_artifacts)
+            .finish_non_exhaustive()
     }
 }
 
@@ -3935,9 +3927,13 @@ impl PluginTuiRegistry {
         S: Into<String>,
     {
         let adapter: std::sync::Arc<dyn PluginTuiVisualAdapter> = adapter.into();
+        let artifacts = adapter.artifact_references();
         for adapter_id in adapter_ids {
+            let adapter_id = adapter_id.into();
+            self.visual_artifacts
+                .insert(adapter_id.clone(), artifacts.clone());
             self.visual_adapters
-                .insert(adapter_id.into(), std::sync::Arc::clone(&adapter));
+                .insert(adapter_id, std::sync::Arc::clone(&adapter));
         }
     }
 
@@ -3968,64 +3964,6 @@ impl PluginTuiRegistry {
             .any(|adapter| adapter.supports(kind))
     }
 
-    /// Return how a native visual adapter wants this payload composed.
-    #[must_use]
-    pub fn visual_render_mode(
-        &self,
-        adapter_id: &str,
-        kind: &str,
-        payload: &serde_json::Value,
-    ) -> Option<PluginTuiVisualRenderMode> {
-        self.visual_adapter(adapter_id, kind)
-            .map(|adapter| adapter.render_mode(kind, payload))
-    }
-
-    /// Return host transcript header hints from a matching visual adapter.
-    #[must_use]
-    pub fn visual_transcript_header(
-        &self,
-        adapter_id: &str,
-        kind: &str,
-        payload: &serde_json::Value,
-    ) -> Option<PluginTuiTranscriptHeader> {
-        self.visual_adapter(adapter_id, kind)
-            .map(|adapter| adapter.transcript_header(kind, payload))
-    }
-
-    /// Return the bounded structural presentation from a matching visual adapter.
-    ///
-    /// Returns `None` when no adapter matches or the adapter's presentation is invalid.
-    #[expect(
-        clippy::must_use_candidate,
-        reason = "Option already carries must-use semantics"
-    )]
-    pub fn visual_tool_presentation(
-        &self,
-        adapter_id: &str,
-        kind: &str,
-        payload: &serde_json::Value,
-        context: &PluginTuiVisualRenderContext,
-    ) -> Option<PluginTuiToolPresentation> {
-        self.visual_adapter(adapter_id, kind)?
-            .tool_presentation(kind, payload, context)
-            .into_bounded()
-            .ok()
-    }
-
-    /// The page a visual adapter embeds for one payload, if any.
-    #[expect(
-        clippy::must_use_candidate,
-        reason = "Option already carries must-use semantics"
-    )]
-    pub fn visual_page(
-        &self,
-        adapter_id: &str,
-        kind: &str,
-        payload: &serde_json::Value,
-    ) -> Option<bcode_session_view_models::pages::PageRef> {
-        self.visual_adapter(adapter_id, kind)?.page(kind, payload)
-    }
-
     /// Propose input for an allocated viewport without executing it.
     #[expect(
         clippy::must_use_candidate,
@@ -4041,32 +3979,6 @@ impl PluginTuiRegistry {
     ) -> Option<bcode_tool::ToolInvocationInput> {
         self.visual_adapter(adapter_id, kind)
             .and_then(|adapter| adapter.viewport_input(invocation_id, kind, columns, rows))
-    }
-
-    /// Convert a renderer event through a matching visual adapter.
-    #[must_use]
-    pub fn visual_invocation_event_input(
-        &self,
-        adapter_id: &str,
-        invocation_id: &str,
-        kind: &str,
-        payload: &serde_json::Value,
-        event: &Event,
-    ) -> Option<bcode_tool::ToolInvocationInput> {
-        self.visual_adapter(adapter_id, kind)
-            .and_then(|adapter| adapter.invocation_event_input(invocation_id, kind, payload, event))
-    }
-
-    /// Resolve native source-aware selection through the owning adapter.
-    #[must_use]
-    pub fn visual_selection_row(
-        &self,
-        identity: &str,
-        offset: usize,
-    ) -> Option<PluginTuiSelectionRow> {
-        self.visual_adapters
-            .values()
-            .find_map(|adapter| adapter.selection_row(identity, offset))
     }
 
     /// Offer an opaque position to native presentation adapters. Identities are
@@ -4119,21 +4031,6 @@ impl PluginTuiRegistry {
             .any(|adapter| adapter.content_event(identity, event))
     }
 
-    /// Return whether the owning visual adapter consumes one artifact reference.
-    #[must_use]
-    pub fn visual_accepts_artifact_reference(
-        &self,
-        adapter_id: &str,
-        kind: &str,
-        reference_key: &str,
-        content_type: Option<&str>,
-    ) -> bool {
-        self.visual_adapter(adapter_id, kind)
-            .is_some_and(|adapter| {
-                adapter.accepts_artifact_reference(kind, reference_key, content_type)
-            })
-    }
-
     /// Deliver opaque artifact bytes through the adapter that owns the artifact schema.
     ///
     /// Returns `Ok(false)` when `adapter_id` names no adapter supporting the chunk's schema.
@@ -4166,79 +4063,6 @@ impl PluginTuiRegistry {
             })
             .take(MAX_PLUGIN_TUI_DIAGNOSTICS_PER_DRAIN)
             .collect()
-    }
-
-    /// Prepare an owned native projection without changing serialized adapter contracts.
-    #[must_use]
-    pub fn visual_projection(
-        &self,
-        adapter_id: &str,
-        kind: &str,
-        payload: &serde_json::Value,
-        context: &PluginTuiVisualRenderContext,
-    ) -> Option<PluginTuiVisualProjection> {
-        let projection = self
-            .visual_adapter(adapter_id, kind)?
-            .projection(kind, payload, context);
-        Self::validate_projection(projection)
-    }
-
-    /// Prepare a coherent native projection with effective bindings available to the adapter.
-    pub fn visual_projection_with_host(
-        &self,
-        adapter_id: &str,
-        kind: &str,
-        payload: &serde_json::Value,
-        context: &PluginTuiVisualRenderContext,
-        host: &dyn PluginTuiHost,
-    ) -> Option<PluginTuiVisualProjection> {
-        let projection = self
-            .visual_adapter(adapter_id, kind)?
-            .projection_with_host(kind, payload, context, host);
-        Self::validate_projection(projection)
-    }
-
-    fn validate_projection(
-        projection: PluginTuiVisualProjection,
-    ) -> Option<PluginTuiVisualProjection> {
-        crate::tui_visual::validate_visual_anchors(&projection.anchors, projection.rows.len())
-            .ok()?;
-        let mut selected_rows = std::collections::BTreeSet::new();
-        if projection.selection.iter().any(|(row, source)| {
-            *row >= projection.rows.len() || !selected_rows.insert(*row) || !source.is_valid()
-        }) {
-            return None;
-        }
-        Some(projection)
-    }
-
-    /// Prepare rows and correspondence together through one adapter invocation.
-    /// Invalid correspondence rejects this candidate without compromising fallback.
-    #[allow(clippy::must_use_candidate)] // Option already carries must-use under repository API conventions.
-    pub fn visual_layout(
-        &self,
-        adapter_id: &str,
-        kind: &str,
-        payload: &serde_json::Value,
-        context: &PluginTuiVisualRenderContext,
-    ) -> Option<(Vec<Line>, Vec<crate::tui_visual::TuiVisualAnchor>)> {
-        let adapter = self.visual_adapter(adapter_id, kind)?;
-        let (rows, anchors) = adapter.layout(kind, payload, context);
-        crate::tui_visual::validate_visual_anchors(&anchors, rows.len()).ok()?;
-        Some((rows, anchors))
-    }
-
-    /// Build transcript rows with host-owned presentation preferences.
-    #[must_use]
-    pub fn visual_rows(
-        &self,
-        adapter_id: &str,
-        kind: &str,
-        payload: &serde_json::Value,
-        context: &PluginTuiVisualRenderContext,
-    ) -> Option<Vec<Line>> {
-        self.visual_adapter(adapter_id, kind)
-            .map(|adapter| adapter.rows(kind, payload, context))
     }
 
     /// Open a registered surface.

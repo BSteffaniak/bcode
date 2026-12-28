@@ -49,6 +49,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Mutex;
 
+/// What the adapter shows: a finished command, output alone and a running command.
+const VISUAL_KINDS: [&str; 3] = [
+    SHELL_RUN_SCHEMA,
+    "bcode.shell.output",
+    "bcode.tool.request.shell.run",
+];
+
 thread_local! {
     static ACTIVE_KEY_HINTS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 
@@ -177,10 +184,7 @@ impl bcode_plugin_sdk::tui::PluginTuiVisualAdapter for ShellRunTuiVisualAdapter 
     }
 
     fn supports(&self, kind: &str) -> bool {
-        matches!(
-            kind,
-            SHELL_RUN_SCHEMA | "bcode.shell.output" | "bcode.tool.request.shell.run"
-        )
+        VISUAL_KINDS.contains(&kind)
     }
 
     fn render_mode(
@@ -227,16 +231,12 @@ impl bcode_plugin_sdk::tui::PluginTuiVisualAdapter for ShellRunTuiVisualAdapter 
         crate::shell_summary::shell_tool_presentation(kind, payload)
     }
 
-    fn accepts_artifact_reference(
-        &self,
-        kind: &str,
-        reference_key: &str,
-        content_type: Option<&str>,
-    ) -> bool {
-        self.supports(kind)
-            && reference_key == SHELL_RECORDING_REF_KEY
-            && content_type
-                .is_some_and(|content_type| content_type.starts_with(SHELL_RECORDING_MEDIA_TYPE))
+    fn artifact_references(&self) -> Vec<bcode_plugin_sdk::tui::PluginTuiArtifactReferences> {
+        vec![bcode_plugin_sdk::tui::PluginTuiArtifactReferences {
+            kinds: VISUAL_KINDS.map(str::to_owned).into(),
+            keys: vec![SHELL_RECORDING_REF_KEY.to_owned()],
+            media_type: SHELL_RECORDING_MEDIA_TYPE.to_owned(),
+        }]
     }
 
     fn viewport_input(
@@ -3294,21 +3294,6 @@ mod tests {
         let mut cumulative = first.clone();
         let initial_frames = vec![(1, TerminalReplayFrame::Output(first.clone()))];
         adapter.update_live_replay(key, &cumulative, Some(&initial_frames), 12, 3);
-        let payload = serde_json::json!({
-            "_bcode_runtime": {
-                "columns": 12,
-                "rows": 3,
-                "live_state_key": key,
-            }
-        });
-        let input = bcode_plugin_sdk::tui::PluginTuiVisualAdapter::invocation_event_input(
-            &adapter,
-            key,
-            "bcode.tool.request.shell.run",
-            &payload,
-            &bmux_tui::event::Event::Resize(bmux_tui::geometry::Size::new(9, 4)),
-        );
-        assert!(input.is_none());
         cumulative.extend_from_slice(second);
         let incoming_frames = vec![
             (1, TerminalReplayFrame::Output(first.clone())),
@@ -3695,14 +3680,6 @@ mod tests {
         assert!(render(100).contains("12345678ABCD"));
         let snapshot = retained_snapshot(&adapter, "call-resize");
         let _ = bcode_plugin_sdk::tui::PluginTuiVisualAdapter::drain_diagnostics(&adapter);
-        let input = bcode_plugin_sdk::tui::PluginTuiVisualAdapter::invocation_event_input(
-            &adapter,
-            "call-resize",
-            "bcode.tool.request.shell.run",
-            &payload,
-            &bmux_tui::event::Event::Resize(bmux_tui::geometry::Size::new(8, 24)),
-        );
-        assert!(input.is_none());
         assert!(render(8).contains("1234\n    5678\n    ABCD"));
         assert!(render(100).contains("12345678ABCD"));
         assert_eq!(retained_snapshot(&adapter, "call-resize"), snapshot);
@@ -4253,12 +4230,14 @@ mod tests {
                     panic!("{error}; width={width}; anchors={:#?}", projection.anchors)
                 });
                 let accepted = registry
-                    .visual_projection(
+                    .render_visual(
                         "shell-run-request-card",
                         "bcode.tool.request.shell.run",
                         &payload,
                         &context,
+                        None,
                     )
+                    .map(|visual| visual.projection)
                     .expect(
                         "formatted command must survive the native registry validation boundary",
                     );

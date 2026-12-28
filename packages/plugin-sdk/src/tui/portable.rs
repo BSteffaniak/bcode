@@ -22,11 +22,14 @@ use bmux_text_edit::{TextEditCommand, TextMotion};
 use bmux_tui::{damage::Damage, presentation::PresentationState};
 use bmux_tui::{event::Event, geometry::Rect};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::mpsc;
 
 mod codec;
+mod visual;
+
+pub use visual::{RenderedVisual, VisualRequest};
 
 /// Optional correlated response settlement; does not alter `tui-frontend` encoding.
 pub mod settlement;
@@ -48,10 +51,10 @@ pub mod bpdl {
     include!(concat!(env!("OUT_DIR"), "/tui_frontend.rs"));
 }
 
-/// Interface identity, operations and endpoints of `tui-frontend/v8`.
+/// Interface identity, operations and endpoints of `tui-frontend/v9`.
 pub use bpdl::tui_frontend as contract;
 
-/// Independently negotiated terminal surface operation contract, `tui-frontend/v8`
+/// Independently negotiated terminal surface operation contract, `tui-frontend/v9`
 /// ([`contract`]).
 ///
 /// A component extension call carries the generated client's invocation of one operation
@@ -94,9 +97,14 @@ pub use bpdl::tui_frontend as contract;
 /// ([`PluginTuiRegistry::register_canonical_interactive_surface`]). What a registry has is known from its
 /// [`Descriptor`] alone, so this is a version of the contract and not one beside it. Version 7
 /// peers are not accepted.
+///
+/// Version 9 adds [`Request::RenderVisual`], the visual adapters of a registry
+/// ([`PluginTuiRegistry::register_visual_adapter`]). Its answer is everything an adapter shows
+/// for one payload, so rows, correspondence, header and sections never come from different
+/// states. Version 8 peers are not accepted.
 pub const TUI_FRONTEND_CONTRACT: &str = contract::INTERFACE_ID_STR;
 /// Registered version of the terminal surface operation contract.
-pub const TUI_FRONTEND_VERSION: u32 = 8;
+pub const TUI_FRONTEND_VERSION: u32 = 9;
 /// Owner named by the plugin surfaces a frontend projects. Hosts scope every
 /// identity to the activation they trust, never to this producer-supplied name.
 const FRONTEND_SURFACE_OWNER: &str = "bcode.frontend";
@@ -169,6 +177,8 @@ pub struct Descriptor {
     pub reports_status: bool,
     /// Activation kinds of the registry's composer contributors.
     pub composer: Vec<String>,
+    /// The registry's visual adapters by id, with the artifact references each of them takes.
+    pub visuals: BTreeMap<String, Vec<super::PluginTuiArtifactReferences>>,
 }
 
 /// One renderer-owned viewport request. Source and destination geometry stay terminal-local.
@@ -180,7 +190,7 @@ pub struct Viewport {
     pub theme: Option<PluginTuiTheme>,
 }
 
-/// Exact surface operations, each sent as its `tui-frontend/v8` operation. Resource handles
+/// Exact surface operations, each sent as its `tui-frontend/v9` operation. Resource handles
 /// are activation-local, never credentials.
 #[derive(Debug, Clone)]
 pub enum Request {
@@ -264,6 +274,9 @@ pub enum Request {
     ActivateComposer {
         document: Arc<ComposerDocument>,
     },
+    /// Everything a visual adapter shows for one payload (version 9). Needs no turn among the
+    /// operations of surfaces and commands.
+    RenderVisual(Arc<VisualRequest>),
 }
 
 /// Full scene and controller observations produced outside the receiving frame loop.
@@ -312,6 +325,8 @@ pub enum Response {
     InteractionInput(Option<crate::interaction::InteractionInput>),
     /// The activations of a text by contributor kind. Hosts validate each against the text.
     ComposerActivations(BTreeMap<String, ComposerActivation>),
+    /// What the visual adapter shows, if it shows such a payload.
+    Visual(Option<Box<RenderedVisual>>),
     EditStatus(Option<PluginTuiFocusedTextFieldEditResult>),
     Applied,
     /// Plain input named a revision the surface has already superseded. Nothing was
@@ -571,6 +586,8 @@ pub struct AuthorFrontend {
     /// Held for the whole of an operation, also while author work in it waits. Operations of
     /// independent surfaces and commands arrive at the same time and take turns, in order.
     state: tokio::sync::Mutex<State>,
+    /// Counts the changes of what the visual adapters keep.
+    visual_revision: AtomicU64,
     closed: AtomicBool,
     executor: RetainedExecutor,
     tasks: Arc<AuthorTasks>,
@@ -695,6 +712,7 @@ fn author(factory: PluginTuiRegistryFactory, context: PluginCreateContext) -> Ar
         settlement_busy: AtomicBool::new(false),
         registry: std::sync::Mutex::new(None),
         state: tokio::sync::Mutex::new(State::default()),
+        visual_revision: AtomicU64::new(1),
         closed: AtomicBool::new(context.role != crate::definition::ComponentRole::Frontend),
         context,
     })
@@ -749,6 +767,7 @@ fn describe(registry: &PluginTuiRegistry) -> Descriptor {
             .kinds()
             .map(str::to_owned)
             .collect(),
+        visuals: registry.visual_adapters().clone(),
     }
 }
 
@@ -974,6 +993,9 @@ impl AuthorFrontend {
             Request::ActivateComposer { document } => {
                 return Ok(activate_composer(&registry, document));
             }
+            Request::RenderVisual(request) => {
+                return Ok(Response::Visual(self.render_visual(&registry, request)));
+            }
             _ => {}
         }
         let mut turn = self.state.lock().await;
@@ -1001,6 +1023,7 @@ impl AuthorFrontend {
                 registry
                     .configure(&configuration)
                     .map_err(|_| failure("frontend configuration rejected"))?;
+                self.visual_revision.fetch_add(1, Ordering::AcqRel);
                 for surface in state.surfaces.values_mut() {
                     surface.dirty = true;
                 }
@@ -1045,6 +1068,26 @@ impl AuthorFrontend {
         };
         drop(turn);
         response
+    }
+
+    fn render_visual(
+        &self,
+        registry: &PluginTuiRegistry,
+        request: &VisualRequest,
+    ) -> Option<Box<RenderedVisual>> {
+        // Read first: a change meanwhile makes the visual out of date rather than unnoticed.
+        let revision = self.visual_revision.load(Ordering::Acquire);
+        let shown = registry.render_visual(
+            &request.adapter,
+            &request.schema,
+            &request.payload,
+            &request.context,
+            Some(&visual::VisualHost(&request.bindings)),
+        )?;
+        Some(Box::new(RenderedVisual {
+            revision,
+            visual: shown,
+        }))
     }
 
     async fn open_surface(

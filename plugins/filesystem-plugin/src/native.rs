@@ -3437,12 +3437,14 @@ mod tests {
         );
         let preview = r#"{"files":[{"path":"first.rs","edits":[{"old_text":"original","new_text":"replacement"}]},{"path":"second.rs","edits":[{"new_text":"arriving"#;
         let projection = registry
-            .visual_projection(
+            .render_visual(
                 "filesystem-multi-edit-request-draft",
                 "bcode.filesystem.request-draft.multi-edit",
                 &json!({"preview": preview, "argument_bytes": preview.len()}),
                 &context,
+                None,
             )
+            .map(|visual| visual.projection)
             .expect("registered draft adapter must produce a projection, not fallback");
         let rendered = projection
             .rows

@@ -8125,7 +8125,7 @@ mod tests {
             .unwrap();
         assert!(
             registry
-                .visual_projection(
+                .render_visual(
                     "shell-run-request-card",
                     "bcode.tool.request.shell.run",
                     &payload,
@@ -8134,6 +8134,7 @@ mod tests {
                         bcode_plugin_sdk::tui::PluginTuiDiffLayout::Unified,
                         None,
                     ),
+                    None
                 )
                 .is_some()
         );

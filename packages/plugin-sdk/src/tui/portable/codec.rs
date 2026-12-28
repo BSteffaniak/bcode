@@ -1,4 +1,4 @@
-//! Crossing [`Request`] and [`Response`] as `tui-frontend/v8` operations.
+//! Crossing [`Request`] and [`Response`] as `tui-frontend/v9` operations.
 //!
 //! A request is sent as the generated client's invocation of the operation it is (an
 //! extension call); its answer is that operation's response frame. BMUX terminal input
@@ -9,7 +9,7 @@
 use super::contract::{self, client};
 use super::{
     Binding, Bindings, Descriptor, MAX_MESSAGE_BYTES, MAX_STATUS_REPORT_BYTES, Projection, Request,
-    Response, Viewport, keep_latest,
+    Response, Viewport, keep_latest, visual,
 };
 use crate::definition::PluginResult;
 use crate::definition::extensions::{endpoint_extension_call, endpoint_extension_response};
@@ -23,11 +23,11 @@ fn invalid() -> PluginCommandError {
     PluginCommandError::invalid_arguments("invalid frontend operation")
 }
 
-fn json<T: Serialize>(value: &T) -> PluginResult<serde_json::Value> {
+pub(super) fn json<T: Serialize>(value: &T) -> PluginResult<serde_json::Value> {
     serde_json::to_value(value).map_err(|_| invalid())
 }
 
-fn value<T: DeserializeOwned>(value: serde_json::Value) -> Option<T> {
+pub(super) fn value<T: DeserializeOwned>(value: serde_json::Value) -> Option<T> {
     serde_json::from_value(value).ok()
 }
 
@@ -107,7 +107,7 @@ fn from_viewport(viewport: contract::Viewport) -> Option<Viewport> {
 }
 
 impl Request {
-    /// The `tui-frontend/v8` operation this request is sent as.
+    /// The `tui-frontend/v9` operation this request is sent as.
     #[must_use]
     pub const fn operation(&self) -> bmux_plugin_sdk::OperationId {
         match self {
@@ -130,6 +130,7 @@ impl Request {
             Self::DrainText => contract::OP_DRAIN_TEXT,
             Self::ReportStatus { .. } => contract::OP_REPORT_STATUS,
             Self::ActivateComposer { .. } => contract::OP_ACTIVATE_COMPOSER,
+            Self::RenderVisual(_) => contract::OP_RENDER_VISUAL,
         }
     }
 
@@ -284,6 +285,11 @@ impl Request {
                     },
                 )
             }
+            Self::RenderVisual(request) => endpoint_extension_call::<client::RenderVisualEndpoint>(
+                &client::RenderVisualRequest {
+                    request: visual::request(request)?,
+                },
+            ),
         }
     }
 
@@ -386,6 +392,11 @@ impl Request {
             Some(Self::ActivateComposer {
                 document: std::sync::Arc::new(call.document.into()),
             })
+        } else if is(contract::OP_RENDER_VISUAL) {
+            let call = decoded::<client::RenderVisualEndpoint>(frame)?;
+            Some(Self::RenderVisual(std::sync::Arc::new(
+                visual::from_request(call.request)?,
+            )))
         } else {
             Self::decode_interaction(operation, frame)
         }
@@ -502,6 +513,44 @@ fn from_projection(projection: contract::Projection) -> Option<Projection> {
     })
 }
 
+fn declaration(descriptor: &Descriptor) -> PluginResult<contract::Descriptor> {
+    Ok(contract::Descriptor {
+        surfaces: descriptor.surfaces.clone(),
+        interactions: descriptor.interactions.clone(),
+        commands: descriptor.commands.clone(),
+        actions: json(&descriptor.actions)?,
+        reports_status: descriptor.reports_status,
+        composer: descriptor.composer.clone(),
+        visuals: descriptor
+            .visuals
+            .iter()
+            .map(|(id, artifacts)| {
+                let artifacts = artifacts.iter().map(visual::references).collect();
+                (id.clone(), artifacts)
+            })
+            .collect(),
+    })
+}
+
+fn from_declaration(declared: contract::Descriptor) -> Option<Descriptor> {
+    Some(Descriptor {
+        surfaces: declared.surfaces,
+        interactions: declared.interactions,
+        commands: declared.commands,
+        actions: value(declared.actions)?,
+        reports_status: declared.reports_status,
+        composer: declared.composer,
+        visuals: declared
+            .visuals
+            .into_iter()
+            .map(|(id, artifacts)| {
+                let artifacts = artifacts.into_iter().map(visual::from_references);
+                (id, artifacts.collect())
+            })
+            .collect(),
+    })
+}
+
 impl Response {
     /// The response frame answering `operation` with this response.
     ///
@@ -514,14 +563,7 @@ impl Response {
             || PluginCommandError::failed("frontend response does not answer its operation");
         match self {
             Self::Descriptor(descriptor) if is(contract::OP_DESCRIBE) => {
-                endpoint_extension_response::<client::DescribeEndpoint>(&contract::Descriptor {
-                    surfaces: descriptor.surfaces.clone(),
-                    interactions: descriptor.interactions.clone(),
-                    commands: descriptor.commands.clone(),
-                    actions: json(&descriptor.actions)?,
-                    reports_status: descriptor.reports_status,
-                    composer: descriptor.composer.clone(),
-                })
+                endpoint_extension_response::<client::DescribeEndpoint>(&declaration(descriptor)?)
             }
             Self::Opened {
                 resource,
@@ -595,6 +637,11 @@ impl Response {
                         .collect(),
                 )
             }
+            Self::Visual(shown) if is(contract::OP_RENDER_VISUAL) => {
+                endpoint_extension_response::<client::RenderVisualEndpoint>(
+                    &shown.as_deref().map(visual::visual).transpose()?,
+                )
+            }
             Self::Applied
                 if is(contract::OP_UPDATE)
                     || is(contract::OP_SHOW_INTERACTION)
@@ -620,14 +667,9 @@ impl Response {
         let invalid = || PluginCommandError::failed("invalid selected frontend response");
         if is(contract::OP_DESCRIBE) {
             let descriptor = answer::<client::DescribeEndpoint>(frame)?;
-            Ok(Self::Descriptor(Descriptor {
-                surfaces: descriptor.surfaces,
-                interactions: descriptor.interactions,
-                commands: descriptor.commands,
-                actions: value(descriptor.actions).ok_or_else(invalid)?,
-                reports_status: descriptor.reports_status,
-                composer: descriptor.composer,
-            }))
+            Ok(Self::Descriptor(
+                from_declaration(descriptor).ok_or_else(invalid)?,
+            ))
         } else if is(contract::OP_OPEN) || is(contract::OP_OPEN_INTERACTION) {
             let opened = answer::<client::OpenEndpoint>(frame)?;
             Ok(Self::Opened {
@@ -690,6 +732,13 @@ impl Response {
                     .into_iter()
                     .map(|(kind, activation)| (kind, activation.into()))
                     .collect(),
+            ))
+        } else if is(contract::OP_RENDER_VISUAL) {
+            Ok(Self::Visual(
+                match answer::<client::RenderVisualEndpoint>(frame)? {
+                    Some(shown) => Some(Box::new(visual::from_visual(shown).ok_or_else(invalid)?)),
+                    None => None,
+                },
             ))
         } else if is(contract::OP_UPDATE)
             || is(contract::OP_SHOW_INTERACTION)
