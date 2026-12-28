@@ -7,7 +7,7 @@ use super::pending_submission::PendingSubmission;
 pub struct PendingSubmissions {
     items: Vec<PendingSubmission>,
     staged: Option<String>,
-    /// The message that waited and went out last, until the agent answered for it.
+    /// The message that went out last, until the agent answered for it.
     released: Option<bcode_session_models::SubmissionId>,
 }
 
@@ -29,6 +29,28 @@ impl PendingSubmissions {
         self.items.push(PendingSubmission::waiting(text));
     }
 
+    /// Keep `text` until the agent can take it, and then send it as `placement`.
+    pub fn hold_as(&mut self, text: String, placement: bcode_session_models::PromptPlacement) {
+        let mut item = PendingSubmission::waiting(text);
+        item.place(placement);
+        self.items.push(item);
+    }
+
+    /// `id` goes out as `placement`. Nothing else does until the agent answered for it.
+    pub fn release(
+        &mut self,
+        id: &bcode_session_models::SubmissionId,
+        placement: bcode_session_models::PromptPlacement,
+    ) {
+        if self.released.as_ref() == Some(id) {
+            return;
+        }
+        if let Some(item) = self.items.iter_mut().find(|item| item.id() == id) {
+            item.place(placement);
+        }
+        self.released = Some(id.clone());
+    }
+
     /// Texts that wait for the agent, oldest first.
     pub fn waiting(&self) -> impl Iterator<Item = &str> {
         self.items
@@ -37,22 +59,21 @@ impl PendingSubmissions {
             .map(PendingSubmission::text)
     }
 
-    /// Stage the oldest waiting text, unless the agent still has to answer for the one before.
-    /// That its row is gone is no answer: the record of the delivery comes before the refusal.
-    pub fn stage_waiting(&mut self) -> bool {
+    /// Stage the oldest waiting text, unless the agent still has to answer for the one before, and
+    /// return how it goes out. That the row of the one before is gone is no answer: the record of
+    /// the delivery comes before the refusal.
+    pub fn stage_waiting(&mut self) -> Option<bcode_session_models::PromptPlacement> {
         if self.released.is_some() {
-            return false;
+            return None;
         }
-        let Some(next) = self.items.iter_mut().find(|item| item.is_waiting()) else {
-            return false;
-        };
+        let next = self.items.iter_mut().find(|item| item.is_waiting())?;
         next.mark_sending();
         self.staged = Some(next.text().to_owned());
         self.released = Some(next.id().clone());
-        true
+        Some(next.placement())
     }
 
-    /// The message that waited and is on its way.
+    /// The message on its way.
     #[must_use]
     pub const fn released(&self) -> Option<&bcode_session_models::SubmissionId> {
         self.released.as_ref()
@@ -153,20 +174,26 @@ mod tests {
         for text in ["same", "same", "last"] {
             pending.hold(text.to_owned());
         }
-        assert!(pending.stage_waiting());
+        assert!(pending.stage_waiting().is_some());
         assert_eq!(pending.take_staged(), "same");
-        assert!(!pending.stage_waiting(), "one is on its way");
+        assert!(pending.stage_waiting().is_none(), "one is on its way");
         let first = pending.sending().unwrap().id().clone();
         // The first is confirmed by its text; the equal one still waits.
         pending.remove("same");
         assert_eq!(pending.waiting().collect::<Vec<_>>(), ["same", "last"]);
-        assert!(!pending.stage_waiting(), "the agent has not answered yet");
+        assert!(
+            pending.stage_waiting().is_none(),
+            "the agent has not answered yet"
+        );
         pending.settle_released(&first);
-        assert!(pending.stage_waiting());
+        assert!(pending.stage_waiting().is_some());
         let id = pending.sending().unwrap().id().clone();
         pending.mark_queued_id(&id);
         pending.settle_released(&id);
-        assert!(pending.stage_waiting(), "the agent's queue has the second");
+        assert!(
+            pending.stage_waiting().is_some(),
+            "the agent's queue has the second"
+        );
         assert_eq!(pending.take_staged(), "last");
         assert_eq!(pending.waiting().count(), 0);
         assert_eq!(pending.take_waiting(), [] as [String; 0]);

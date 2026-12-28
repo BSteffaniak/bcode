@@ -74,7 +74,7 @@ pub fn stage_root_submission(
         || setting_pending
     {
         chat.app.clear_pending_submission(&message);
-        chat.app.hold_message(message);
+        chat.app.hold_message_as(message, placement);
         return RootSubmission::MessageStaged(true);
     }
     chat.app.restore_pending_submission(&message);
@@ -113,7 +113,7 @@ fn works_without_agent(message: &str) -> bool {
         })
 }
 
-/// Send the oldest message that was written while the agent started, once the agent can take it.
+/// Send the oldest message that waits, once the agent can take it.
 ///
 /// One goes out after the other: the next only when the agent answered that it, or its queue, has
 /// the last, and none while a changed setting, such as the model, is `setting_pending`. If the agent
@@ -124,29 +124,26 @@ pub fn release_waiting_message(
     chat: &mut ActiveChat,
     setting_pending: bool,
 ) -> bool {
-    let Some(owner) = chat.app.managed_execution_session() else {
-        return false;
-    };
-    if !chat.app.has_waiting_messages() {
+    if !chat.app.has_waiting_messages() || chat.app.starting_agent().is_some() {
         return false;
     }
     if chat.app.managed_resume_unavailable() {
         chat.app.return_waiting_to_composer(None);
         return true;
     }
-    if setting_pending
-        || !chat.app.managed_input_ready()
-        || chat.attached_session_id() != Some(owner)
-        || !chat.app.stage_waiting_message()
-    {
+    let ready = chat
+        .app
+        .managed_execution_session()
+        .map_or(chat.opening_session_id().is_none(), |owner| {
+            chat.app.managed_input_ready() && chat.attached_session_id() == Some(owner)
+        });
+    if setting_pending || !ready {
         return false;
     }
-    stage_session_message(
-        launch_working_directory,
-        launch_options,
-        chat,
-        bcode_ipc::PromptPlacement::FollowUp,
-    )
+    let Some(placement) = chat.app.stage_waiting_message() else {
+        return false;
+    };
+    stage_session_message(launch_working_directory, launch_options, chat, placement)
 }
 
 fn managed_input_available(
@@ -337,6 +334,8 @@ fn managed_placement(
             expected_native_turn_id,
         }) => Some(expected_native_turn_id.clone()),
         None if chat.app.managed_execution_session().is_none() => return (requested, None),
+        // Steering now would overtake a message that had to be queued.
+        None if chat.app.queue_keeps_order() => return (FollowUp, None),
         None => match &composer.turn {
             NativeComposerTurn::Idle => return (FollowUp, None),
             NativeComposerTurn::Exact(turn) => Some(turn.clone()),
@@ -401,6 +400,7 @@ pub fn stage_session_message(
         } else {
             (None, None, None)
         };
+    let requested = placement;
     let (placement, expected_native_turn_id) = managed_placement(chat, placement);
     // Ordinary input to a managed conversation steers when the harness can and is otherwise
     // queued for the next native turn; only explicit native steering is exact or refused.
@@ -432,6 +432,7 @@ pub fn stage_session_message(
         .expect("staged submission")
         .id()
         .clone();
+    chat.app.release_submission(&submission_id, requested);
     let managed_only = chat.app.managed_execution_session().is_some()
         || chat.app.managed_composer.placement.is_some();
     if !managed_only && let Some(history) = &mut chat.app.interactive_history {

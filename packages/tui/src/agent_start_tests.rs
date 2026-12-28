@@ -3,7 +3,9 @@
 use super::{BcodeRuntimeMessage, BcodeRuntimeModel};
 use crate::agent_start::{AgentStart, ChosenAgent, StartedAgent};
 use crate::chat_loop::{ChatLoopState, TuiRuntimeSettings};
-use crate::effects::{ComposerReceipt, SubmitMessageResult, TuiEffect, TuiEffectResult};
+use crate::effects::{
+    ComposerReceipt, SubmitMessageRequest, SubmitMessageResult, TuiEffect, TuiEffectResult,
+};
 use crate::pending_submission::PendingSubmissionState;
 use crate::session_flow::{ActiveChat, AgentCatalog, ChatSessionAttachment};
 use bcode_session_models::SessionId;
@@ -520,6 +522,193 @@ async fn a_message_waits_until_the_agent_has_the_new_model() {
             assert_eq!(submissions(&mut model.chat), [] as [&str; 0]);
             assert_eq!(model.chat.app.composer().text(), "one");
         }
+        drop(model);
+    }
+}
+
+/// Prepare the message on its way as the daemon would, with `before` ahead of what the user wrote.
+fn prepared(model: &mut BcodeRuntimeModel, before: &str) -> SubmitMessageRequest {
+    let session_id = model.chat.attached_session_id().unwrap();
+    let mut request = model
+        .chat
+        .pending_effects
+        .drain_runtime()
+        .0
+        .into_iter()
+        .find_map(|entry| match entry.effect {
+            TuiEffect::SubmitMessage { request } => Some(request),
+            _ => None,
+        })
+        .unwrap();
+    let text = format!("{before}{}", request.message);
+    let id = request.submission_id.clone();
+    let event = crate::managed_progress_tests::delivery_claimed(session_id, &id.0, &text);
+    let bcode_session_models::SessionEventKind::ExternalHarnessOperation { operation } = event.kind
+    else {
+        panic!("expected a delivery");
+    };
+    let bcode_session_models::ExternalHarnessOperationRecord::DeliveryClaimed {
+        request: mut managed,
+    } = operation.record
+    else {
+        panic!("expected a claim");
+    };
+    if let bcode_session_models::ExternalHarnessRequestKind::Submit { submission, .. } =
+        &mut managed.kind
+    {
+        submission.attempt_id.clone_from(&request.attempt_id);
+    }
+    request.managed = Some(managed);
+    *request
+}
+
+fn settle(
+    model: &mut BcodeRuntimeModel,
+    id: &bcode_session_models::SubmissionId,
+    message: &str,
+    result: Result<SubmitMessageResult, bcode_client::ClientError>,
+) {
+    model
+        .update(RuntimeEvent::Message(BcodeRuntimeMessage::EffectCompleted(
+            Box::new(TuiEffectResult::SubmitMessage {
+                submission_id: id.clone(),
+                message: message.into(),
+                result: Box::new(result),
+            }),
+        )))
+        .unwrap();
+}
+
+/// The request reached the root; it dispatches it.
+fn dispatch(model: &mut BcodeRuntimeModel, request: SubmitMessageRequest) {
+    let id = request.submission_id.clone();
+    let message = request.message.clone();
+    let mut result = SubmitMessageResult::empty(request.session_id.unwrap());
+    result.prepared_request = Some(Box::new(request));
+    settle(model, &id, &message, Ok(result));
+}
+
+const NOTHING: [&str; 0] = [];
+
+#[tokio::test]
+async fn messages_to_a_running_agent_go_out_one_after_the_other() {
+    use bcode_harness_models::HarnessDeliveryState::{Accepted, NativeAccepted};
+    let mut model = started(&[]);
+    for text in ["one", "two", "three"] {
+        send(&mut model, text);
+    }
+    assert_eq!(submissions(&mut model.chat), ["one"]);
+    assert_eq!(waiting(&model), ["two", "three"]);
+    let first = on_its_way(&model);
+    claimed(&mut model, &first, "one");
+    assert_eq!(submissions(&mut model.chat), NOTHING);
+    answer(&mut model, &first, "one", receipt(&first, NativeAccepted));
+    assert_eq!(submissions(&mut model.chat), ["two"]);
+    let second = on_its_way(&model);
+    answer(&mut model, &second, "two", receipt(&second, Accepted));
+    assert_eq!(submissions(&mut model.chat), ["three"]);
+    drop(model);
+}
+
+#[tokio::test]
+async fn a_message_that_is_tried_again_holds_back_the_later_ones() {
+    use bcode_harness_models::HarnessDeliveryState::NativeAccepted;
+    let mut model = started(&[]);
+    send(&mut model, "one");
+    let block = bcode_session_view::external_projection::with_agent_block("build", None, "");
+    let request = prepared(&mut model, &block);
+    let id = request.submission_id.clone();
+    // The announcement before the text is no reason to try again.
+    assert!(crate::effects::validate_managed_composer_request(&request).is_ok());
+    dispatch(&mut model, request);
+    assert_eq!(submissions(&mut model.chat), ["one"]);
+    send(&mut model, "two");
+    for _ in 0..3 {
+        let lost = bcode_client::ClientError::Protocol("connection reset".into());
+        settle(&mut model, &id, "one", Err(lost));
+        let again = submissions(&mut model.chat);
+        assert_eq!(again, ["one"], "the same message, without the later one");
+        assert!(!model.chat.app.status().contains("connection reset"));
+    }
+    answer(&mut model, &id, "one", receipt(&id, NativeAccepted));
+    assert_eq!(submissions(&mut model.chat), ["two"]);
+    drop(model);
+}
+
+#[tokio::test]
+async fn a_message_that_never_was_confirmed_comes_back_as_it_was_written_with_the_later_ones() {
+    let mut model = started(&[]);
+    send(&mut model, "one");
+    let block = bcode_session_view::external_projection::with_agent_block("build", None, "");
+    let request = prepared(&mut model, &block);
+    let id = request.submission_id.clone();
+    dispatch(&mut model, request);
+    send(&mut model, "two");
+    for _ in 0..4 {
+        let lost = bcode_client::ClientError::Protocol("connection reset".into());
+        settle(&mut model, &id, &format!("{block}one"), Err(lost));
+    }
+    assert_eq!(model.chat.app.composer().text(), "one\n\ntwo");
+    assert!(!model.chat.app.awaits_receipt());
+    drop(model);
+}
+
+#[tokio::test]
+async fn a_request_for_another_text_is_not_sent() {
+    let mut model = started(&[]);
+    send(&mut model, "one");
+    let mut request = prepared(&mut model, "");
+    request.message = "other".into();
+    assert!(crate::effects::validate_managed_composer_request(&request).is_err());
+    drop(model);
+}
+
+#[tokio::test]
+async fn messages_to_bcodes_own_agent_go_out_one_after_the_other_too() {
+    let session_id = SessionId::new();
+    let settings = TuiRuntimeSettings::bootstrap(std::path::PathBuf::from("."), &[]);
+    let mut chat = chat(Some(session_id));
+    chat.app
+        .set_effective_keymap(settings.keymap().shared_registry());
+    chat.event_task = Some(tokio::spawn(std::future::pending()));
+    let state = ChatLoopState::new_access(None, None, None, false);
+    let mut model = BcodeRuntimeModel::new(chat, settings, state);
+    send(&mut model, "one");
+    send(&mut model, "two");
+    assert_eq!(submissions(&mut model.chat), ["one"]);
+    // Bcode's agent may have the first, so only the second still is a draft.
+    assert_eq!(model.chat.app.unsent_text(), "two");
+    let first = model.chat.app.staged_submission().unwrap().id().clone();
+    settle(
+        &mut model,
+        &first,
+        "one",
+        Ok(SubmitMessageResult::empty(session_id)),
+    );
+    assert_eq!(submissions(&mut model.chat), ["two"]);
+    drop(model);
+}
+
+#[tokio::test]
+async fn a_later_message_does_not_steer_past_one_that_had_to_be_queued() {
+    use bcode_harness_models::HarnessDeliveryState::Accepted;
+    use bcode_ipc::PromptPlacement::{FollowUp, Steering};
+    for (first, later) in [(Steering, FollowUp), (FollowUp, Steering)] {
+        let mut model = started(&[]);
+        let write = |model: &mut BcodeRuntimeModel, text: &str, placement| {
+            model.chat.app.managed_composer.turn =
+                crate::composer_flow::NativeComposerTurn::Exact("turn".into());
+            model.chat.app.replace_composer_with(text);
+            model.chat.app.stage_submission();
+            model.stage_root_submission(placement);
+        };
+        write(&mut model, "one", first);
+        let id = on_its_way(&model);
+        answer(&mut model, &id, "one", receipt(&id, Accepted));
+        let _ = model.chat.pending_effects.drain_runtime();
+        // One that the user queued on purpose may be overtaken on purpose.
+        write(&mut model, "two", Steering);
+        assert_eq!(prepared(&mut model, "").placement, later);
         drop(model);
     }
 }

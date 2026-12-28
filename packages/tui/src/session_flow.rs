@@ -581,7 +581,7 @@ pub fn auth_security_status(config: &bcode_config::BcodeConfig) -> Option<String
 /// Navigation elsewhere ends the managed root and lets the outer journey open the target
 /// through its own route (managed reattach or ordinary chat). Returns whether it intercepted.
 pub fn managed_navigation_intercepted(chat: &mut ActiveChat, target: Option<SessionId>) -> bool {
-    if chat.app.agent_is_starting() && chat.app.has_waiting_messages() {
+    if chat.app.managed_execution_session().is_none() && chat.app.has_waiting_messages() {
         chat.app.set_status(
             "A message still waits for the agent. Take it back first, or wait until it is sent."
                 .to_owned(),

@@ -998,8 +998,10 @@ Cancellation returns to the originating conversation without provider fallback.
 
 The new conversation opens at once and its agent starts behind it, exactly once. What is sent
 meanwhile waits in the client, because the daemon admits input only for a confirmed session, and
-goes out in order when the agent is ready. The next message goes out only on the receipt for the one
-before; that its delivery was recorded is not enough. If the agent refuses one, it and all later ones
+goes out in order when the agent is ready. In every conversation, also with an agent that runs already
+and while a message is tried again, the next message goes out only on the receipt for the one before;
+that its delivery was recorded is not enough. A message does not steer past one that had to be queued,
+unless the user queued that one on purpose. If the agent refuses one, it and all later ones
 return to the composer, before what was written since. If a delivery is uncertain, only the later ones
 return. Until the agent is ready the text is stored as the draft of the directory, so that closing
 Bcode does not lose it.
