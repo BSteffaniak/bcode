@@ -1503,13 +1503,13 @@ async fn delete(
     chosen
         .each(|provider, machine| {
             Box::pin(async move {
-                delete_one(client, settings, provider, &machine).await?;
-                Ok(if provider.info.existing {
+                let note = delete_one(client, settings, provider, &machine).await?;
+                let done = if provider.info.existing {
                     "taken off the list"
                 } else {
                     "deleted"
-                }
-                .to_owned())
+                };
+                Ok(note.map_or_else(|| done.to_owned(), |note| format!("{done}; {note}")))
             })
         })
         .await
@@ -1550,15 +1550,17 @@ async fn delete_one(
     settings: &Settings,
     provider: &Provider<'_>,
     machine: &Machine,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let (record, config) = settings_of(settings, provider, machine)?;
+    provider.has_no_broker(&machine.id).await?;
     // Access ends first, so that a failed deletion cannot leave a machine signed in.
-    setup::disconnect(provider, machine, &config).await?;
+    let note = setup::disconnect_for_good(provider, machine, &config).await;
     provider.delete(&machine.id).await?;
     match record.and_then(|record| record.work) {
-        Some(work) => forget_work(client, settings, &work).await,
-        None => record::forget(&provider.info.provider_id, &machine.id),
+        Some(work) => forget_work(client, settings, &work).await?,
+        None => record::forget(&provider.info.provider_id, &machine.id)?,
     }
+    Ok(note)
 }
 
 /// What this computer remembers of a machine, and the settings it has now.
@@ -1576,10 +1578,10 @@ pub(crate) fn settings_of(
 
 /// What a machine gets, read before the machine is touched, so that something missing here shows
 /// first. What `bcode`, `files` and `setup` name is only read later.
-struct Wares {
-    config: MachinesConfig,
+pub(crate) struct Wares {
+    pub(crate) config: MachinesConfig,
     share: Share,
-    sign_in: Option<SignIn>,
+    pub(crate) sign_in: Option<SignIn>,
     record: Record,
     /// The settings that only this command was given.
     given: String,
@@ -1666,7 +1668,7 @@ impl Wares {
 
     /// `chosen` tells that the provider was named for this machine. It prints nothing, because the
     /// control panel may have the screen.
-    async fn look(
+    pub(crate) async fn look(
         settings: &Settings,
         provider: &Provider<'_>,
         mut record: Record,
@@ -1677,6 +1679,10 @@ impl Wares {
         // It may have been removed from the settings since.
         settings.profile(profile)?;
         let mut config = settings.placed(profile, &info.provider_id, info.existing, chosen)?;
+        // Before the rest is settled, as it may take the place of a sign-in that has to stay here.
+        if config.broker.is_none() {
+            config.broker = provider.own_broker().await?;
+        }
         let (sign_in, held) = held::settle(settings, provider, &mut config, record.claude).await?;
         let given = given(provider, &record, &config, chosen)?;
         let mut share = Share::read(

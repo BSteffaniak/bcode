@@ -1173,6 +1173,11 @@ The `size` and `project` of a profile belong to its provider in the same way.
 A setting that this Bcode does not know is refused, because it may be a typing mistake; a newer Bcode may
 have it. Commands that use no settings, such as `list`, `status`, `stop` and `claude-token`, say so and go on.
 
+The broker that [`bcode broker up`](../broker-plugin/README.md) sets up is used without any settings
+here: `create` and `setup` let a machine use what the broker is signed in to and the machine uses.
+The settings above are for a broker that you run in another way, and come before it. A computer
+that you already had gets only what is set for it, as with everything else.
+
 With a [broker](../auth-broker-plugin/README.md), `create` gives each machine its own identity and
 connects Claude Code, Codex and Git to it, so there is nothing to sign in to. The machine holds no
 lasting credential. The broker lists it under its provider's identifier, as in

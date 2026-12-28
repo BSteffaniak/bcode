@@ -3326,6 +3326,7 @@ name = "bcode_machines_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
  "base64 0.22.1",
+ "bcode_broker_models",
  "bcode_claude_code",
  "bcode_client",
  "bcode_command",

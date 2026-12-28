@@ -134,6 +134,13 @@ pub async fn rename(
     let renamed = provider.rename(&machine.id, new).await?;
     let is_known = record::rename(provider, &machine, &renamed)?;
     println!("{}: is now {}", machine.name, renamed.name);
+    if let Err(error) = provider.tell_broker(&machine.id, &renamed).await {
+        eprintln!(
+            "Your auth broker does not know of the new name ({error}). If the broker runs there, or \
+             {new} uses it, rename it back to {} and try again.",
+            machine.name
+        );
+    }
     if is_known || renamed.id == machine.id {
         return Ok(());
     }
@@ -142,12 +149,18 @@ pub async fn rename(
     let Some(access) = record::broker_name(&provider.info.provider_id, &machine) else {
         return Ok(());
     };
-    setup::end_access(&access, &config).await.map_err(|error| {
-        format!(
-            "{new} may still have access at the broker as {access}, which could not be ended: \
+    let later = setup::end_access(provider, &access, &config)
+        .await
+        .map_err(|error| {
+            format!(
+                "{new} may still have access at the broker as {access}, which could not be ended: \
              {error}"
-        )
-    })
+            )
+        })?;
+    if let Some(note) = later {
+        eprintln!("{new}: {note}");
+    }
+    Ok(())
 }
 
 pub async fn usage(providers: &Providers<'_>, which: &Which) -> Result<(), String> {

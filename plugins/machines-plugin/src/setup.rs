@@ -2,13 +2,14 @@
 use crate::{
     channel::MOST_INPUT,
     claude::{self, SignIn},
-    config::{self, MachinesConfig},
+    config::{self, BrokerConfig, MachinesConfig},
     ending::Agreed,
     github,
     providers::{Provider, seconds},
     record,
     share::{self, Share},
 };
+use bcode_broker_models::BrokerGrantRequest;
 use bcode_machine_models::Machine;
 use std::{
     fmt::Write as _,
@@ -174,10 +175,7 @@ fn own_program(device: &Path) -> std::io::Result<std::path::PathBuf> {
 }
 
 /// Run this Bcode's own broker commands as the owner.
-async fn broker(config: &MachinesConfig, arguments: &[&str]) -> Result<(), String> {
-    let Some(broker) = &config.broker else {
-        return Ok(());
-    };
+async fn broker(broker: &BrokerConfig, arguments: &[&str]) -> Result<(), String> {
     let output =
         Command::new(own_program(&broker.owner_device).map_err(|error| error.to_string())?)
             .args(["auth-broker", "machines", "--device"])
@@ -194,6 +192,36 @@ async fn broker(config: &MachinesConfig, arguments: &[&str]) -> Result<(), Strin
         "auth broker: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     ))
+}
+
+/// Let the machine with this key use these credentials, in place of what it could use before.
+async fn admit(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    settings: &BrokerConfig,
+    name: &str,
+    key: &str,
+    credentials: &[&String],
+) -> Result<(), String> {
+    if settings.is_own {
+        let request = BrokerGrantRequest {
+            name: name.to_owned(),
+            public_key: key.to_owned(),
+            credentials: credentials.iter().copied().cloned().collect(),
+            daily_tokens: settings.daily_tokens,
+            route: provider.route(&machine.id),
+        };
+        return provider.admit(request).await;
+    }
+    let mut arguments = vec!["add", name, "--public-key", key];
+    for credential in credentials {
+        arguments.extend(["--allow", credential.as_str()]);
+    }
+    let limit = settings.daily_tokens.map(|tokens| tokens.to_string());
+    if let Some(limit) = &limit {
+        arguments.extend(["--daily-tokens", limit]);
+    }
+    broker(settings, &arguments).await
 }
 
 /// Send a machine the user's files, settings and sign-ins, which needs no Bcode there. A computer the
@@ -264,15 +292,7 @@ pub async fn finish(
         .await?;
         // A login shell may print greetings first.
         let key = output.lines().next_back().unwrap_or_default();
-        let mut arguments = vec!["add", &*name, "--public-key", key];
-        for credential in &credentials {
-            arguments.extend(["--allow", credential.as_str()]);
-        }
-        let limit = settings.daily_tokens.map(|tokens| tokens.to_string());
-        if let Some(limit) = &limit {
-            arguments.extend(["--daily-tokens", limit]);
-        }
-        broker(config, &arguments).await?;
+        admit(provider, machine, settings, &name, key, &credentials).await?;
         let connect = connect_command(claude, codex, github);
         remote(provider, machine, &login(&connect), &[]).await?;
     }
@@ -350,30 +370,75 @@ pub async fn sign_out(
     remote(provider, machine, &stop, &[]).await?;
     share::remove(provider, machine).await?;
     claude::apply(provider, machine, &SignIn::None).await?;
-    disconnect(provider, machine, config).await?;
+    if let Some(note) = disconnect(provider, machine, config).await? {
+        eprintln!("{}: {note}", machine.name);
+    }
     let forget = login(&format!("rm -f {IDENTITY}"));
     remote(provider, machine, &forget, &[]).await.map(drop)
 }
 
-/// End the machine's broker access. Without a broker there is none to end.
+/// End the machine's broker access. Without a broker there is none to end. Returns what the user
+/// should know when the broker ends it later.
 pub async fn disconnect(
     provider: &Provider<'_>,
     machine: &Machine,
     config: &MachinesConfig,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     match record::broker_name(&provider.info.provider_id, machine) {
-        Some(name) => end_access(&name, config).await,
+        Some(name) => end_access(provider, &name, config).await,
         // That name is another machine's.
-        None => Ok(()),
+        None => Ok(None),
     }
 }
 
+/// The same for a machine that is deleted next. A broker that does not answer is no reason to keep
+/// it, as it may cost something. Returns what the user should know.
+pub async fn disconnect_for_good(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    config: &MachinesConfig,
+) -> Option<String> {
+    disconnect(provider, machine, config)
+        .await
+        .unwrap_or_else(|error| {
+            let name = record::broker_name(&provider.info.provider_id, machine);
+            let name = name.unwrap_or_default();
+            let how = config.broker.as_ref().filter(|broker| !broker.is_own);
+            let how = how.map(|broker| {
+                let device = quote(&broker.owner_device.display().to_string());
+                format!(
+                    ". `bcode auth-broker machines --device {device} remove {name}` does that once \
+                     the broker answers"
+                )
+            });
+            Some(format!(
+                "its access at the broker as {name} has still to be ended ({error}){}",
+                how.unwrap_or_default()
+            ))
+        })
+}
+
 /// End the access that a machine got under this name.
-pub async fn end_access(name: &str, config: &MachinesConfig) -> Result<(), String> {
-    match broker(config, &["remove", name]).await {
+pub async fn end_access(
+    provider: &Provider<'_>,
+    name: &str,
+    config: &MachinesConfig,
+) -> Result<Option<String>, String> {
+    // It may be from before other settings, and the one that has no broker of the user's knows none.
+    let own = provider.end_admission(name).await.map(|later| {
+        later.map(|why| {
+            format!(
+                "its access at your broker is still to be ended, which happens by itself ({why})"
+            )
+        })
+    });
+    let Some(settings) = config.broker.as_ref().filter(|broker| !broker.is_own) else {
+        return own;
+    };
+    match broker(settings, &["remove", name]).await {
         // Never registered, or already removed.
-        Err(error) if error.contains("broker_name_unknown") => Ok(()),
-        result => result,
+        Err(error) if error.contains("broker_name_unknown") => own,
+        result => result.and(own),
     }
 }
 

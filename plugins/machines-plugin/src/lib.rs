@@ -33,6 +33,8 @@ mod look;
 mod next;
 mod now;
 mod overview;
+#[cfg(test)]
+mod own_broker_tests;
 mod packs;
 #[cfg(feature = "tui")]
 mod panel;

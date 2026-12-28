@@ -2,6 +2,7 @@
 use crate::{
     channel::Channels,
     cli::{printable, printable_lines, status},
+    config::BrokerConfig,
     held::Concern,
     placement::{
         starts::{Attempt, Clock, Starts},
@@ -9,6 +10,10 @@ use crate::{
     },
     record::Called,
     service,
+};
+use bcode_broker_models::{
+    BrokerEndRequest, BrokerGrantRequest, BrokerRenamedRequest, BrokerRoute,
+    access as broker_access, access::client as broker_api,
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
@@ -77,6 +82,8 @@ pub struct Providers<'a> {
     plugins: Vec<(Plugin, Asked<'a>)>,
     /// The plugins that serve kinds of credentials.
     credentials: Vec<String>,
+    /// The plugin that knows the user's own broker.
+    broker: Option<String>,
     /// How long one may take to list its machines.
     pub list_limit: Duration,
     /// By plugin, those of providers that were asked before or may be asked.
@@ -113,9 +120,13 @@ type Plugin = (String, BTreeSet<String>);
 impl<'a> Providers<'a> {
     pub fn new(host: &'a dyn Host, plugins: impl IntoIterator<Item = Plugin>) -> Self {
         let (mut of_machines, mut credentials) = (Vec::new(), Vec::new());
+        let mut broker = None;
         for (plugin_id, serves) in plugins {
             if serves.contains(credential::INTERFACE_ID_STR) {
                 credentials.push(plugin_id.clone());
+            }
+            if serves.contains(broker_access::INTERFACE_ID_STR) {
+                broker = Some(plugin_id.clone());
             }
             if serves.contains(contract::INTERFACE_ID_STR) {
                 of_machines.push(((plugin_id, serves), Asked::default()));
@@ -125,6 +136,7 @@ impl<'a> Providers<'a> {
             host,
             plugins: of_machines,
             credentials,
+            broker,
             list_limit: LIST_LIMIT,
             channels: BTreeMap::new(),
             only: Mutex::default(),
@@ -139,6 +151,7 @@ impl<'a> Providers<'a> {
         Self {
             list_limit: self.list_limit,
             credentials: self.credentials.clone(),
+            broker: self.broker.clone(),
             ..Self::new(self.host, plugins)
         }
     }
@@ -279,6 +292,7 @@ impl<'a> Providers<'a> {
             let ((info, offers), concern) = join(join(info, declare()), concern).await;
             let mut provider = Provider {
                 serves: serves.clone(),
+                broker: self.broker.clone(),
                 undeclared: offers.as_ref().err().map(|error| error.message.clone()),
                 offers: offers.unwrap_or(NOTHING),
                 is_described: info.is_ok(),
@@ -386,6 +400,8 @@ pub enum Begun {
 pub struct Provider<'a> {
     host: &'a dyn Host,
     plugin_id: String,
+    /// The plugin that knows the user's own broker.
+    broker: Option<String>,
     serves: BTreeSet<String>,
     /// Whether it told about itself. Otherwise its identifier here is that of its plugin.
     pub is_described: bool,
@@ -467,6 +483,106 @@ impl Provider<'_> {
     /// Whether its machines may sleep.
     pub fn lets_sleep(&self) -> bool {
         self.serves.contains(sleep::INTERFACE_ID_STR)
+    }
+
+    /// The broker that `bcode broker` set up, as settings for these machines. None when there is
+    /// none, when it has nothing for them, or when they cannot get to it.
+    pub async fn own_broker(&self) -> Result<Option<BrokerConfig>, String> {
+        let Some(plugin_id) = &self.broker else {
+            return Ok(None);
+        };
+        let look = call::<broker_api::LookEndpoint>(self.host, plugin_id, &()).await;
+        let look = look.map_err(|error| printable(&error.message))?;
+        // A lasting connection through this computer would keep them awake.
+        let broker = (look.broker).filter(|broker| !(broker.through_here && self.lets_sleep()));
+        Ok(broker.and_then(|broker| {
+            let used_by = |tool: &str| {
+                let one = broker.credentials.iter().find(|one| one.used_by == tool);
+                one.map(|one| one.name.clone())
+            };
+            let (claude, codex, github) = (used_by("claude"), used_by("codex"), used_by("github"));
+            let has_any = claude.is_some() || codex.is_some() || github.is_some();
+            has_any.then(|| BrokerConfig {
+                claude,
+                codex,
+                github,
+                ..BrokerConfig::own(broker.address)
+            })
+        }))
+    }
+
+    /// How the broker is taken to one of its machines that cannot reach it by itself.
+    pub fn route(&self, id: &str) -> BrokerRoute {
+        BrokerRoute {
+            plugin_id: self.plugin_id.clone(),
+            machine: id.to_owned(),
+            sleeps: self.lets_sleep(),
+        }
+    }
+
+    /// Let one of its machines use that broker.
+    pub async fn admit(&self, request: BrokerGrantRequest) -> Result<(), String> {
+        let plugin_id = self
+            .broker
+            .as_ref()
+            .ok_or("`bcode.broker` is not enabled")?;
+        let request = broker_api::GrantRequest { request };
+        call::<broker_api::GrantEndpoint>(self.host, plugin_id, &request)
+            .await
+            .map(drop)
+            .map_err(|error| printable(&error.message))
+    }
+
+    /// End the access that a machine has there under this name, if it has any. Returns why it has
+    /// not ended yet, when the broker ends it later.
+    pub async fn end_admission(&self, name: &str) -> Result<Option<String>, String> {
+        let Some(plugin_id) = &self.broker else {
+            return Ok(None);
+        };
+        let request = BrokerEndRequest {
+            name: name.to_owned(),
+        };
+        let request = broker_api::EndRequest { request };
+        call::<broker_api::EndEndpoint>(self.host, plugin_id, &request)
+            .await
+            .map(|ended| ended.later.as_deref().map(printable))
+            .map_err(|error| printable(&error.message))
+    }
+
+    /// Fails when the user's own broker runs on this machine, which must not be deleted then.
+    pub async fn has_no_broker(&self, id: &str) -> Result<(), String> {
+        let Some(plugin_id) = &self.broker else {
+            return Ok(());
+        };
+        let look = call::<broker_api::LookEndpoint>(self.host, plugin_id, &()).await;
+        // Without an answer nothing says that it runs there, and other machines have to go.
+        let host = look.ok().and_then(|look| look.broker?.host);
+        if host.is_some_and(|host| host.plugin_id == self.plugin_id && host.machine == id) {
+            return Err(
+                "your auth broker runs on it. Move that with `bcode broker move PLACE` or end it \
+                 with `bcode broker down` first"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Have the user's own broker follow one of these machines that was renamed.
+    pub async fn tell_broker(&self, before: &str, renamed: &Machine) -> Result<(), String> {
+        let Some(plugin_id) = &self.broker else {
+            return Ok(());
+        };
+        let request = BrokerRenamedRequest {
+            plugin_id: self.plugin_id.clone(),
+            machine: before.to_owned(),
+            now: renamed.id.clone(),
+            name: renamed.name.clone(),
+        };
+        let request = broker_api::RenamedRequest { request };
+        call::<broker_api::RenamedEndpoint>(self.host, plugin_id, &request)
+            .await
+            .map(drop)
+            .map_err(|error| printable(&error.message))
     }
 
     /// End the connection to one of its machines after a look, when that would keep it awake.
@@ -918,6 +1034,7 @@ impl Provider<'_> {
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), String> {
+        self.has_no_broker(id).await?;
         self.channels.end(id);
         let request = MachineRequest { id: id.to_owned() };
         self.call::<api::DeleteEndpoint>(&api::DeleteRequest { request })

@@ -524,6 +524,24 @@ async fn a_renamed_machine_loses_its_access_when_it_is_deleted() {
     // Now that name is free.
     assert_eq!(record::broker_name("one", &new).as_deref(), Some("box"));
 
+    // It may cost something, so it goes even when the broker does not answer.
+    let fleet = able(["silent"]);
+    let fakes = fleet.fakes();
+    assert_eq!(
+        does_with(&settings, &fakes, &["setup", "silent"]).await,
+        Ok(())
+    );
+    let answers = std::fs::read(&program).expect("program");
+    std::fs::write(&program, "#!/bin/sh\nexit 1\n").expect("program");
+    let done = does_with(&settings, &fakes, &["delete", "silent", "--yes"]).await;
+    assert_eq!(done, Ok(()));
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    let left = provider.machines().await.expect("machines").machines;
+    assert_eq!(left, []);
+    std::fs::write(&program, answers).expect("program");
+    asked();
+
     // One that was not set up to its end has no record that could tell its name later.
     let fakes = able(["half"]).fakes();
     let done = does_with(&settings, &fakes, &["rename", "half", "whole"]).await;

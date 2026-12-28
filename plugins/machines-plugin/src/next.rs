@@ -113,7 +113,9 @@ pub async fn give_up(
     let id = ready.machine.clone().unwrap_or_default();
     if let Some(machine) = owner.look_up(&id).await? {
         let (record, config) = settings_of(settings, owner, &machine)?;
-        setup::disconnect(owner, &machine, &config).await?;
+        if let Some(note) = setup::disconnect_for_good(owner, &machine, &config).await {
+            eprintln!("{}: {note}", machine.name);
+        }
         owner.delete(&id).await?;
         match record.and_then(|record| record.work) {
             Some(work) => forget_work(client, settings, &work).await?,
@@ -162,6 +164,7 @@ async fn leave(
              after {name} ended"
         )
     };
+    owner.has_no_broker(&machine.id).await?;
     // First while everything goes on: agents are not interrupted for a machine that stays.
     if record.moving.is_none() && !all_saved(owner, machine, record).await? {
         return if for_limit { Ok(false) } else { Err(kept()) };
@@ -195,7 +198,9 @@ async fn end(
     (owner, machine): (&Provider<'_>, &Machine),
 ) -> Result<(), String> {
     let (_, config) = settings_of(settings, owner, machine)?;
-    setup::disconnect(owner, machine, &config).await?;
+    if let Some(note) = setup::disconnect_for_good(owner, machine, &config).await {
+        eprintln!("{}: {note}", machine.name);
+    }
     owner.delete(&machine.id).await
 }
 

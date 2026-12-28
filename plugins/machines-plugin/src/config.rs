@@ -257,6 +257,24 @@ pub struct BrokerConfig {
     pub github: Option<String>,
     /// Tokens each machine may use per UTC day.
     pub daily_tokens: Option<u64>,
+    /// It is the one of `bcode broker`, whose plugin admits machines.
+    #[serde(skip)]
+    pub is_own: bool,
+}
+
+impl BrokerConfig {
+    /// The one of `bcode broker`, of which nothing is used yet.
+    pub const fn own(url: String) -> Self {
+        Self {
+            url,
+            owner_device: PathBuf::new(),
+            claude: None,
+            codex: None,
+            github: None,
+            daily_tokens: None,
+            is_own: true,
+        }
+    }
 }
 
 /// One kind of machine: its layers, and settings that differ from the general ones.
@@ -595,8 +613,11 @@ fn message(error: &toml::de::Error) -> String {
 /// # Errors
 /// It cannot be read.
 pub fn user_config() -> Result<BcodeConfig, String> {
-    bcode_config::load_config_from_paths_with_overrides(&bcode_config::user_config_paths(), &overrides())
-        .map_err(|error| error.to_string())
+    bcode_config::load_config_from_paths_with_overrides(
+        &bcode_config::user_config_paths(),
+        &overrides(),
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// What the user put over those files for this invocation.
