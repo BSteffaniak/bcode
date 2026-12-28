@@ -41,11 +41,22 @@ impl BmuxApp {
     }
 
     /// Whether the stored draft that just was read may be shown. While an agent starts, only the
-    /// first one: a later one holds the messages that wait, or an earlier state of them.
+    /// first one: a later one holds the messages that wait, or an earlier state of them. Elsewhere
+    /// none while messages wait, for the same reason.
     pub fn accepts_stored_draft(&mut self) -> bool {
+        match &mut self.starting_agent {
+            Some(agent) => !std::mem::replace(&mut agent.draft_read, true),
+            None => !self.has_waiting_messages(),
+        }
+    }
+
+    /// Whether the stored draft still is being read. Saving now could overwrite it, and the read
+    /// would bring back what was sent here as if it were an old draft.
+    #[must_use]
+    pub fn reads_stored_draft(&self) -> bool {
         self.starting_agent
-            .as_mut()
-            .is_none_or(|agent| !std::mem::replace(&mut agent.draft_read, true))
+            .as_ref()
+            .is_some_and(|agent| !agent.draft_read)
     }
 
     /// The agent that starts, or could not start, here.

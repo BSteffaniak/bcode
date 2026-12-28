@@ -1004,7 +1004,8 @@ that its delivery was recorded is not enough. A message does not steer past one 
 unless the user queued that one on purpose. If the agent refuses one, it and all later ones
 return to the composer, before what was written since. If a delivery is uncertain, only the later ones
 return. Until the agent is ready the text is stored as the draft of the directory, so that closing
-Bcode does not lose it.
+Bcode does not lose it. It is stored only after the draft of the directory was read, because that read
+would otherwise bring the waiting messages back as an old draft.
 
 A start that fails, or a session that cannot be opened, leaves the text in a conversation that has no
 agent. It sends nothing until a model is chosen, also after the picker or Setup was closed without a

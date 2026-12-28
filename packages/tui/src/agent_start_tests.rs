@@ -667,12 +667,13 @@ async fn a_request_for_another_text_is_not_sent() {
 async fn messages_to_bcodes_own_agent_go_out_one_after_the_other_too() {
     let session_id = SessionId::new();
     let settings = TuiRuntimeSettings::bootstrap(std::path::PathBuf::from("."), &[]);
-    let mut chat = chat(Some(session_id));
-    chat.app
-        .set_effective_keymap(settings.keymap().shared_registry());
-    chat.event_task = Some(tokio::spawn(std::future::pending()));
     let state = ChatLoopState::new_access(None, None, None, false);
-    let mut model = BcodeRuntimeModel::new(chat, settings, state);
+    let mut model = BcodeRuntimeModel::new(chat(Some(session_id)), settings, state);
+    model
+        .chat
+        .app
+        .set_effective_keymap(model.settings.keymap().shared_registry());
+    model.chat.event_task = Some(tokio::spawn(std::future::pending()));
     send(&mut model, "one");
     send(&mut model, "two");
     assert_eq!(submissions(&mut model.chat), ["one"]);
@@ -966,6 +967,36 @@ async fn the_stored_draft_does_not_double_a_waiting_message() {
     // Clearing the theme reads the configuration and the draft again.
     draft_read(&mut model, "from last time");
     assert_eq!(model.chat.app.composer().text(), "");
+    drop(model);
+}
+
+#[tokio::test]
+async fn text_is_saved_only_after_the_stored_draft_was_read() {
+    let mut model = starting(None);
+    let saved = |model: &mut BcodeRuntimeModel| {
+        crate::chat_loop::start_draft_save(&mut model.chat, &mut model.draft_autosave);
+        let effects = model.chat.pending_effects.drain_runtime().0;
+        effects.into_iter().find_map(|entry| match entry.effect {
+            TuiEffect::SaveDraft { text, .. } => Some(text),
+            _ => None,
+        })
+    };
+    send(&mut model, "one");
+    // The read still runs. It would find the text and bring it back beside the waiting message.
+    assert_eq!(saved(&mut model), None);
+    model
+        .update(RuntimeEvent::Message(BcodeRuntimeMessage::EffectCompleted(
+            Box::new(TuiEffectResult::DraftStatusLoaded {
+                daemon_connected: true,
+                model: None,
+                composer_draft: Some("from last time".into()),
+                error: None,
+            }),
+        )))
+        .unwrap();
+    assert_eq!(model.chat.app.composer().text(), "from last time");
+    assert!(model.draft_autosave.next_save_at().is_some());
+    assert_eq!(saved(&mut model).as_deref(), Some("one\n\nfrom last time"));
     drop(model);
 }
 

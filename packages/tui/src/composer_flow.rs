@@ -131,12 +131,10 @@ pub fn release_waiting_message(
         chat.app.return_waiting_to_composer(None);
         return true;
     }
-    let ready = chat
-        .app
-        .managed_execution_session()
-        .map_or(chat.opening_session_id().is_none(), |owner| {
-            chat.app.managed_input_ready() && chat.attached_session_id() == Some(owner)
-        });
+    let ready = match chat.app.managed_execution_session() {
+        Some(owner) => chat.app.managed_input_ready() && chat.attached_session_id() == Some(owner),
+        None => chat.opening_session_id().is_none(),
+    };
     if setting_pending || !ready {
         return false;
     }
@@ -389,17 +387,7 @@ pub fn stage_session_message(
         .is_none()
         .then(|| chat.app.display_agent_id().to_owned());
     let (draft_provider_plugin_id, draft_model_id, draft_account_reference) =
-        if session_id.is_none() {
-            (
-                chat.app
-                    .selected_provider_plugin_id()
-                    .map(ToOwned::to_owned),
-                chat.app.selected_model_id().map(ToOwned::to_owned),
-                chat.app.selected_account_reference().map(ToOwned::to_owned),
-            )
-        } else {
-            (None, None, None)
-        };
+        draft_model_selection(chat, session_id);
     let requested = placement;
     let (placement, expected_native_turn_id) = managed_placement(chat, placement);
     // Ordinary input to a managed conversation steers when the harness can and is otherwise
@@ -468,6 +456,23 @@ pub fn stage_session_message(
     });
     chat.app.set_status("sending message…".to_owned());
     true
+}
+
+/// The provider, model and account chosen for a conversation that gets its session with its first
+/// message; a session has its own.
+fn draft_model_selection(
+    chat: &ActiveChat,
+    session_id: Option<bcode_session_models::SessionId>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    if session_id.is_some() {
+        return (None, None, None);
+    }
+    let own = |value: Option<&str>| value.map(ToOwned::to_owned);
+    (
+        own(chat.app.selected_provider_plugin_id()),
+        own(chat.app.selected_model_id()),
+        own(chat.app.selected_account_reference()),
+    )
 }
 
 /// Native requests denied since a managed conversation's last message, told to its native
