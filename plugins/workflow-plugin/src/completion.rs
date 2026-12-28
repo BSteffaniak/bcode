@@ -13,7 +13,7 @@
 use bcode_plugin_sdk::composer::{
     ComposerActivation, ComposerCandidate, ComposerContinuation, ComposerDocument, ComposerEdit,
     ComposerSearchRequest, ComposerSnapshot, ComposerSnapshotState, ComposerTextRange,
-    PluginComposerContributor, PluginComposerRegistry,
+    PluginComposerContributor,
 };
 use std::path::PathBuf;
 
@@ -232,20 +232,6 @@ async fn offers(host: &WorkflowHost, workspace: Option<PathBuf>) -> Vec<Offer> {
         }
     }
     offers
-}
-
-/// The composer grammar this plugin registers while it is enabled.
-///
-/// # Panics
-///
-/// Never: one valid contributor goes into a fresh registry.
-#[must_use]
-pub fn composer_registry() -> PluginComposerRegistry {
-    let mut registry = PluginComposerRegistry::default();
-    registry
-        .register(Box::new(TargetContributor))
-        .expect("one valid contributor in a fresh registry");
-    registry
 }
 
 #[cfg(test)]

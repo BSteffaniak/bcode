@@ -1,5 +1,6 @@
 //! Native plugin TUI presentation and surface helpers.
 
+pub mod composer;
 pub mod dynamic;
 #[cfg(test)]
 pub(crate) mod fixture;
@@ -1492,23 +1493,19 @@ impl PluginTuiPresentation {
     pub(crate) fn activate_composer(
         &self,
         document: &bcode_plugin_sdk::composer::ComposerDocument,
-    ) -> Option<(
-        bcode_plugin_sdk::composer::PluginOwnedComposerContribution,
-        bcode_plugin_sdk::composer::ComposerActivation,
-    )> {
-        self.backend
-            .0
-            .registry()
-            .composer_contributions()
-            .into_iter()
-            .find_map(|route| {
-                let registry = self.registry(&route.plugin_id)?;
-                let activation = registry
-                    .composer_registry()
-                    .activate(&route.contribution.activation_kind, document)
-                    .ok()??;
-                Some((route, activation))
-            })
+    ) -> composer::ComposerActivationState {
+        use composer::ComposerActivationState;
+        for route in self.backend.0.registry().composer_contributions() {
+            match self.contributor_activation(&route, document) {
+                Some(None) => {}
+                Some(Some(activation)) => {
+                    return ComposerActivationState::Active(route, activation);
+                }
+                // A later contributor must not take what this one may.
+                None => return ComposerActivationState::Pending,
+            }
+        }
+        ComposerActivationState::None
     }
 
     /// Re-run only the contributor that requested continuation, if it is still enabled.
@@ -1516,7 +1513,8 @@ impl PluginTuiPresentation {
         &self,
         route: &bcode_plugin_sdk::composer::PluginOwnedComposerContribution,
         document: &bcode_plugin_sdk::composer::ComposerDocument,
-    ) -> Option<bcode_plugin_sdk::composer::ComposerActivation> {
+    ) -> composer::ComposerActivationState {
+        use composer::ComposerActivationState;
         if !self
             .backend
             .0
@@ -1524,12 +1522,32 @@ impl PluginTuiPresentation {
             .composer_contributions()
             .contains(route)
         {
-            return None;
+            return ComposerActivationState::None;
         }
-        self.registry(&route.plugin_id)?
-            .composer_registry()
-            .activate(&route.contribution.activation_kind, document)
-            .ok()?
+        match self.contributor_activation(route, document) {
+            None => ComposerActivationState::Pending,
+            Some(None) => ComposerActivationState::None,
+            Some(Some(activation)) => ComposerActivationState::Active(route.clone(), activation),
+        }
+    }
+
+    /// What the contributor of `route` says about `document`.
+    fn contributor_activation(
+        &self,
+        route: &bcode_plugin_sdk::composer::PluginOwnedComposerContribution,
+        document: &bcode_plugin_sdk::composer::ComposerDocument,
+    ) -> composer::ContributorAnswer {
+        let kind = &route.contribution.activation_kind;
+        if let Some(remote) = self.remote_frontends.composer(&route.plugin_id) {
+            return remote.activate(kind, document);
+        }
+        Some(self.registry(&route.plugin_id).and_then(|registry| {
+            registry
+                .composer_registry()
+                .activate(kind, document)
+                .ok()
+                .flatten()
+        }))
     }
 
     /// Invoke a registered frontend-local command only while its plugin is enabled.
@@ -2911,9 +2929,11 @@ library = "libcomposer_fixture.dylib"
             selection: None,
         };
         let presentation = super::fixture::presentation(&[composer_plugin()]);
-        let (route, activation) = presentation
-            .activate_composer(&document)
-            .expect("retained contributor activation");
+        let composer::ComposerActivationState::Active(route, activation) =
+            presentation.activate_composer(&document)
+        else {
+            panic!("retained contributor activation");
+        };
         drop(presentation);
         assert_eq!(route.plugin_id, "test.composer-fallback");
         assert_eq!(activation.query, "generic");
@@ -2923,7 +2943,10 @@ library = "libcomposer_fixture.dylib"
                 COMPOSER_FALLBACK_MANIFEST,
                 composer_fallback_definition,
             )]);
-        assert!(without_frontend.activate_composer(&document).is_none());
+        assert_eq!(
+            without_frontend.activate_composer(&document),
+            composer::ComposerActivationState::None
+        );
         drop(without_frontend);
     }
 
@@ -6055,14 +6078,20 @@ library = "libcomposer_fixture.dylib"
             selection: None,
         };
         // A native adapter alone is not an enabled manifest contribution.
-        assert!(presentation.activate_composer(&document).is_none());
+        assert_eq!(
+            presentation.activate_composer(&document),
+            composer::ComposerActivationState::None
+        );
         let replacement = test_presentation();
         assert_ne!(
             presentation.composer_identity(),
             replacement.composer_identity()
         );
         drop(presentation);
-        assert!(replacement.activate_composer(&document).is_none());
+        assert_eq!(
+            replacement.activate_composer(&document),
+            composer::ComposerActivationState::None
+        );
         drop(replacement);
     }
 

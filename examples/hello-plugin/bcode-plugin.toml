@@ -23,6 +23,17 @@ description  = "Serialized visual adapter used by dynamic extension tests"
 interface_id = "tui-visual-adapter/v1"
 name         = "Hello TUI Visual Adapter"
 
+[[services]]
+description  = "Completes a greeting in the composer"
+interface_id = "composer/v1"
+name         = "Hello greetings"
+
+[[composer_contributions]]
+activation_kind      = "example.hello.greeting"
+id                   = "greetings"
+priority             = 100
+service_interface_id = "composer/v1"
+
 [[visual_adapters]]
 artifact_schema      = "bcode.tool.request.shell.run"
 id                   = "hello-shell-request-card"

@@ -48,6 +48,16 @@ fn response_frames_roundtrip_nested_outcomes_and_sequence_payloads() {
                 leave: vec![0xff, 0],
             },
         ),
+        (
+            contract::OP_ACTIVATE_COMPOSER,
+            Response::ComposerActivations(BTreeMap::from([(
+                "example.topic".to_owned(),
+                crate::composer::ComposerActivation {
+                    range: crate::composer::ComposerTextRange { start: 0, end: 3 },
+                    query: "界".to_owned(),
+                },
+            )])),
+        ),
     ];
     for (operation, response) in responses {
         let frame = response.frame(operation.as_str()).unwrap();
@@ -85,6 +95,16 @@ fn messages_of_a_drain_are_bounded() {
     assert_eq!(messages.len(), 32);
     assert!(messages[0].starts_with("8é") && messages[31].starts_with("39é"));
     assert!(messages.iter().all(|message| message.len() <= 1024));
+}
+
+fn composer_document() -> crate::composer::ComposerDocument {
+    crate::composer::ComposerDocument {
+        document_id: "draft".to_owned(),
+        revision: 3,
+        text: "界 b".to_owned(),
+        cursor: 3,
+        selection: Some(crate::composer::ComposerTextRange { start: 3, end: 3 }),
+    }
 }
 
 /// A cut report would end within a control sequence, so a longer one is refused by both sides.
@@ -138,6 +158,9 @@ fn requests_roundtrip_as_their_operation_calls() {
         },
         Request::Command { id: "run".into() },
         Request::DrainText,
+        Request::ActivateComposer {
+            document: Arc::new(composer_document()),
+        },
         Request::ReportStatus {
             status: PluginTuiSessionStatus {
                 title: Some("界".to_owned()),

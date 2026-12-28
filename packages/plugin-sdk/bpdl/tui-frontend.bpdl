@@ -15,9 +15,10 @@
 /// bindings and an input's event outcome as declared types instead of JSON. Version 7 drains
 /// messages for the user beside frontend text; a refused command is one of them, not a failure.
 /// Version 8 carries what a frontend registers besides surfaces and commands: the status
-/// report of the shown session.
+/// report of the shown session and the grammars of its composer contributors.
 plugin bcode.tui_frontend version 1;
 
+import composer = bcode.composer;
 import tui_input = bmux.tui_input;
 
 capability TUI_FRONTEND = bcode.tui.frontend;
@@ -36,6 +37,9 @@ interface tui-frontend {
         actions: json,
         /// Whether `report-status` reports; hosts call it only then.
         reports_status: bool,
+        /// Activation kinds of the composer contributors; hosts call `activate-composer`
+        /// only when there is one.
+        composer: list<string>,
     }
 
     /// Open a surface of a registered kind.
@@ -303,4 +307,11 @@ interface tui-frontend {
     /// Report the shown session's status to whoever shows the terminal. It needs no surface
     /// and does not wait for one.
     command report-status(status: session-status) -> status-report;
+
+    /// Ask every composer contributor about one revision of the composer's text. Answers the
+    /// activations by contributor kind; a kind that is missing leaves the text alone. The
+    /// search that follows is the `composer/v1` service of the plugin. It needs no surface and
+    /// does not wait for one.
+    command activate-composer(document: composer.composer-document)
+        -> map<string, composer.composer-activation>;
 }

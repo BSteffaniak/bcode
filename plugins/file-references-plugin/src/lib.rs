@@ -24,7 +24,6 @@ bcode_plugin_sdk::declared_plugin!(
 
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
-    let registrations = registrations.with_composer(composer_registry);
     #[cfg(feature = "tui")]
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
         frontend: Some(file_references_tui_registry),
@@ -114,14 +113,6 @@ pub fn register_tui(
         });
     }
     registry.register_composer_contributor(Box::new(FileReferenceContributor))
-}
-
-fn composer_registry() -> bcode_plugin_sdk::composer::PluginComposerRegistry {
-    let mut registry = bcode_plugin_sdk::composer::PluginComposerRegistry::default();
-    registry
-        .register(Box::new(FileReferenceContributor))
-        .expect("file-reference grammar is valid in a fresh registry");
-    registry
 }
 
 #[cfg(test)]

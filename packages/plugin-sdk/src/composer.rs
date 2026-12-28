@@ -141,6 +141,14 @@ impl PluginComposerRegistry {
         }
     }
 
+    /// The kinds that have one unambiguous local adapter.
+    pub fn kinds(&self) -> impl Iterator<Item = &str> {
+        self.contributors
+            .iter()
+            .filter(|(_, contributor)| contributor.is_some())
+            .map(|(kind, _)| kind.as_str())
+    }
+
     /// Whether one unambiguous local adapter is available.
     #[must_use]
     pub fn supports(&self, kind: &str) -> bool {

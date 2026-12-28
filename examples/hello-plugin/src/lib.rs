@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bcode_model_provider_runtime::RetainedRuntime;
+use bcode_plugin_sdk::composer;
 use bcode_plugin_sdk::definition::PRODUCT_EVENT_KIND;
 use bcode_plugin_sdk::definition::invocation_services::{Artifact, Exchange, ResponsePolicy};
 use bcode_plugin_sdk::prelude::*;
@@ -68,6 +69,7 @@ impl Plugin for HelloPlugin {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn contract::v1::ExampleHello>()
             .provide::<dyn bcode_tool::contract::v2::Tool>()
+            .provide::<dyn composer::contract::v1::Composer>()
             .provide::<dyn visual::v1::TuiVisualAdapter>()
             .extend::<activation::point::Point>()
             .on_event(Self::count_event);
@@ -177,6 +179,58 @@ async fn credential_delivered(host: &InvocationHostPort) -> bool {
 fn outcome_json(outcome: &impl serde::Serialize) -> author::Result<serde_json::Value> {
     serde_json::to_value(outcome)
         .map_err(|error| author::Error::service("outcome_encode_failed", error.to_string()))
+}
+
+impl composer::contract::v1::Composer for HelloPlugin {
+    fn search(
+        &self,
+        _cx: &Call,
+        request: composer::contract::ComposerSearchRequest,
+    ) -> impl Future<Output = author::Result<composer::contract::ComposerSnapshot>> + Send {
+        let request = composer::ComposerSearchRequest::from(request);
+        std::future::ready(greetings(request))
+    }
+}
+
+/// The greetings that start with the query of `request`.
+fn greetings(
+    request: composer::ComposerSearchRequest,
+) -> author::Result<composer::contract::ComposerSnapshot> {
+    request
+        .validate()
+        .map_err(|_| author::Error::service("invalid_request", "invalid composer request"))?;
+    let range = request.activation.range;
+    let candidates = ["hello", "hey"]
+        .into_iter()
+        .filter(|greeting| greeting.starts_with(&request.activation.query))
+        .map(|greeting| composer::ComposerCandidate {
+            id: greeting.to_owned(),
+            label: greeting.to_owned(),
+            detail: None,
+            next_interaction_state: None,
+            matched_ranges: Vec::new(),
+            edit: composer::ComposerEdit {
+                document_id: request.document.document_id.clone(),
+                revision: request.document.revision,
+                range,
+                expected_text: request.document.text[range.start..range.end].to_owned(),
+                replacement: greeting.to_owned(),
+                cursor: greeting.len(),
+            },
+            continuation: composer::ComposerContinuation::Finish,
+        })
+        .collect();
+    Ok(composer::ComposerSnapshot {
+        request_id: request.request_id,
+        document_id: request.document.document_id,
+        revision: request.document.revision,
+        state: composer::ComposerSnapshotState::Ready,
+        candidates,
+        interaction_state: request.interaction_state,
+        presentation: None,
+        incomplete: false,
+    }
+    .into())
 }
 
 impl contract::v1::ExampleHello for HelloPlugin {
@@ -501,6 +555,10 @@ bcode_plugin_sdk::declared_plugin!(
         (
             bcode_tool::contract::SERVICE_DESCRIPTOR,
             bcode_tool::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            composer::contract::SERVICE_DESCRIPTOR,
+            composer::bpdl::SERVICE_PACKAGES
         ),
         (
             visual::SERVICE_DESCRIPTOR,

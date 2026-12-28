@@ -5,7 +5,6 @@
 //! service handles exactly as it does generated BPDL providers.
 
 pub mod activation_resources;
-pub mod composer;
 pub mod extensions;
 pub mod host_session;
 pub mod host_session_models;
@@ -201,8 +200,6 @@ pub struct ProductRegistrations {
     /// A fresh native frontend registry per selected frontend instance.
     #[cfg(feature = "tui")]
     pub frontend: Option<fn() -> crate::tui::PluginTuiRegistry>,
-    /// Existing local composer contributor factories.
-    pub composer: Option<fn() -> crate::composer::PluginComposerRegistry>,
 }
 
 /// One BPDL-generated contract a plugin serves, as its manifest declares it.
@@ -239,15 +236,6 @@ impl ProductRegistrations {
         extensions
     }
 
-    /// Attach composer contributors to this selected local frontend.
-    #[must_use]
-    pub const fn with_composer(
-        mut self,
-        factory: fn() -> crate::composer::PluginComposerRegistry,
-    ) -> Self {
-        self.composer = Some(factory);
-        self
-    }
     /// Attach native CLI grammar/classification and local execution.
     #[must_use]
     pub const fn with_cli(mut self, cli: crate::StaticCliRegistration) -> Self {
@@ -330,7 +318,6 @@ struct FrontendComponent {
     plugin_id: String,
     registrations: ProductRegistrations,
     extensions: std::collections::BTreeMap<String, Arc<dyn ProductComponentExtension>>,
-    composer_registry: Option<crate::composer::PluginComposerRegistry>,
 }
 
 impl FrontendComponent {
@@ -340,7 +327,6 @@ impl FrontendComponent {
         registrations: ProductRegistrations,
     ) -> Self {
         Self {
-            composer_registry: registrations.composer.map(|factory| factory()),
             #[cfg(feature = "tui")]
             extensions: registrations.instance_extensions(&scope),
             #[cfg(not(feature = "tui"))]
@@ -518,27 +504,6 @@ impl PluginInstance for FrontendComponent {
             if crate::cli_extension::is_cli_contract(&contract) {
                 return self.invoke_cli_extension(call, &contract, &payload).await;
             }
-            if contract == composer::COMPOSER_ACTIVATE_CONTRACT {
-                if call.cancellation.is_cancelled() {
-                    return Err(PluginCommandError::unavailable(
-                        "frontend composer unavailable",
-                    ));
-                }
-                let request: composer::ComposerActivateRequest = serde_json::from_slice(&payload)
-                    .map_err(|_| {
-                    PluginCommandError::invalid_arguments("invalid composer activation request")
-                })?;
-                let registry = self
-                    .composer_registry
-                    .as_ref()
-                    .ok_or_else(|| PluginCommandError::unavailable("composer not registered"))?;
-                let activation = registry
-                    .activate(&request.kind, &request.document)
-                    .map_err(|_| {
-                        PluginCommandError::invalid_arguments("composer activation rejected")
-                    })?;
-                return encode_extension(&activation);
-            }
             let Some(extension) = self.extensions.get(&contract) else {
                 return Err(PluginCommandError::invalid_arguments(
                     "unsupported product extension",
@@ -557,9 +522,6 @@ impl PluginInstance for FrontendComponent {
             if self.registrations.portable_cli.is_some() {
                 interfaces.push(crate::cli_extension::INVOKE.to_owned());
             }
-        }
-        if self.registrations.composer.is_some() {
-            interfaces.push(composer::COMPOSER_ACTIVATE_CONTRACT.to_owned());
         }
         interfaces.extend(self.extensions.keys().cloned());
         #[cfg(feature = "tui")]
@@ -647,7 +609,7 @@ fn metadata_from_manifest(
             false
         }
     };
-    if registrations.cli.is_some() || native_frontend || registrations.composer.is_some() {
+    if registrations.cli.is_some() || native_frontend {
         roles.push(ComponentRole::Frontend);
     }
     let mut interfaces = std::collections::BTreeSet::new();

@@ -9,6 +9,7 @@ use super::{
     PluginTuiSurfaceOpenRequest, PluginTuiSurfaceUpdate, PluginTuiSurfaceUpdateSender,
     PluginTuiTextInputResolver, PluginTuiTheme, TokioPluginTuiHost,
 };
+use crate::composer::{ComposerActivation, ComposerDocument};
 use crate::definition::{
     PluginCallContext, PluginCreateContext, PluginFuture, PluginResult, ProductComponentExtension,
 };
@@ -87,7 +88,8 @@ pub use bpdl::tui_frontend as contract;
 /// are not accepted.
 ///
 /// Version 8 adds [`Request::ReportStatus`], the status reporter of a registry
-/// ([`PluginTuiRegistry::register_status_reporter`]). What a registry has is known from its
+/// ([`PluginTuiRegistry::register_status_reporter`]), and [`Request::ActivateComposer`], its
+/// composer contributors ([`PluginTuiRegistry::register_composer_contributor`]). What a registry has is known from its
 /// [`Descriptor`] alone, so this is a version of the contract and not one beside it. Version 7
 /// peers are not accepted.
 pub const TUI_FRONTEND_CONTRACT: &str = contract::INTERFACE_ID_STR;
@@ -161,6 +163,8 @@ pub struct Descriptor {
     pub actions: Vec<keymap::KeymapAction>,
     /// Whether the registry has a status reporter.
     pub reports_status: bool,
+    /// Activation kinds of the registry's composer contributors.
+    pub composer: Vec<String>,
 }
 
 /// One renderer-owned viewport request. Source and destination geometry stay terminal-local.
@@ -237,6 +241,11 @@ pub enum Request {
     ReportStatus {
         status: PluginTuiSessionStatus,
     },
+    /// Ask the composer contributors about one revision of the text (version 8). Needs no
+    /// turn among the operations of surfaces and commands.
+    ActivateComposer {
+        document: Arc<ComposerDocument>,
+    },
 }
 
 /// Full scene and controller observations produced outside the receiving frame loop.
@@ -281,6 +290,8 @@ pub enum Response {
         /// Reports that the session leaves the terminal, for whenever it does.
         leave: Vec<u8>,
     },
+    /// The activations of a text by contributor kind. Hosts validate each against the text.
+    ComposerActivations(BTreeMap<String, ComposerActivation>),
     EditStatus(Option<PluginTuiFocusedTextFieldEditResult>),
     Applied,
     /// Plain input named a revision the surface has already superseded. Nothing was
@@ -694,6 +705,11 @@ fn describe(registry: &PluginTuiRegistry) -> Descriptor {
         commands: registry.frontend_commands.keys().cloned().collect(),
         actions: registry.keymap_actions.clone(),
         reports_status: registry.status_reporter.is_some(),
+        composer: registry
+            .composer_registry
+            .kinds()
+            .map(str::to_owned)
+            .collect(),
     }
 }
 
@@ -709,6 +725,20 @@ fn report_status(
         output: reporter.report(Some(status)),
         leave: reporter.report(None),
     })
+}
+
+/// A contributor that answers with an invalid activation takes nothing, as in the host.
+fn activate_composer(registry: &PluginTuiRegistry, document: &ComposerDocument) -> Response {
+    let composer = &registry.composer_registry;
+    Response::ComposerActivations(
+        composer
+            .kinds()
+            .filter_map(|kind| {
+                let activation = composer.activate(kind, document).ok()??;
+                Some((kind.to_owned(), activation))
+            })
+            .collect(),
+    )
 }
 
 fn failure(message: &str) -> PluginCommandError {
@@ -902,6 +932,9 @@ impl AuthorFrontend {
         match &request {
             Request::Describe => return Ok(Response::Descriptor(describe(&registry))),
             Request::ReportStatus { status } => return report_status(&registry, status),
+            Request::ActivateComposer { document } => {
+                return Ok(activate_composer(&registry, document));
+            }
             _ => {}
         }
         let mut turn = self.state.lock().await;

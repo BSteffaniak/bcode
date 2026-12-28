@@ -36,6 +36,7 @@ type HostBinding = Arc<Mutex<Option<bmux_plugin_sdk::definition::PluginHostServi
 pub struct RemoteFrontends {
     ready: bmux_tui_runtime::InvalidationSignal,
     status: Arc<Mutex<std::collections::BTreeMap<String, Arc<super::status::RemoteStatus>>>>,
+    composer: Arc<Mutex<std::collections::BTreeMap<String, Arc<super::composer::RemoteComposer>>>>,
 }
 impl RemoteFrontends {
     /// Requested whenever an answer waits for the frame loop.
@@ -63,6 +64,19 @@ impl RemoteFrontends {
                 .map_err(|_| "frontend reporters unavailable".to_owned())?
                 .insert(plugin.to_owned(), Arc::new(reporter));
         }
+        if !declaration.composer.is_empty() {
+            let contributors = super::composer::RemoteComposer::start(
+                owner.clone(),
+                plugin.to_owned(),
+                declaration.composer.iter().cloned().collect(),
+                self.ready.clone(),
+                runtime,
+            );
+            self.composer
+                .lock()
+                .map_err(|_| "frontend composer contributors unavailable".to_owned())?
+                .insert(plugin.to_owned(), Arc::new(contributors));
+        }
         Ok(())
     }
 
@@ -70,6 +84,11 @@ impl RemoteFrontends {
     pub(super) fn status(&self, plugin: &str) -> Option<super::status::StatusReporter> {
         let reporter = self.status.lock().ok()?.get(plugin).cloned()?;
         Some(super::status::StatusReporter::Remote(reporter))
+    }
+
+    /// The composer contributors of `plugin`.
+    pub(super) fn composer(&self, plugin: &str) -> Option<Arc<super::composer::RemoteComposer>> {
+        self.composer.lock().ok()?.get(plugin).cloned()
     }
 }
 
@@ -328,6 +347,7 @@ impl PortableFrontendAdapter for DynamicFrontendAdapter {
             };
             if declaration.surfaces.len() > 128
                 || declaration.commands.len() > 128
+                || declaration.composer.len() > 128
                 || declaration.actions.len() > 1024
             {
                 return Err("selected frontend registry exceeds budget".to_owned());

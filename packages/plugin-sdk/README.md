@@ -129,14 +129,14 @@ handler, portable invocation fails unavailable. This avoids corrupting stdout or
 capturing process-global output in another host. Parsing/help results are explicit
 values; conflicting host action/output/failure combinations are rejected.
 
-Composer contributors are attached with `with_composer(factory)`.
-`bcode.composer-activate/v1` executes their validated grammar; composer search remains its
-own service.
+Composer contributors are registered in the frontend's registry
+(`PluginTuiRegistry::register_composer_contributor`), like its surfaces. A host runs those of
+a frontend beside it through `tui-frontend`; composer search remains its own service.
 
 A frontend instance installs its portable adapter (`ProductComponentExtension`) itself.
 Its `close()` is invoked during deactivation, and a failure retains the cleanup-required
-state for the shared lifecycle owner. The registration contracts advertise the attached CLI,
-composer and frontend of that component.
+state for the shared lifecycle owner. The registration contracts advertise the attached CLI
+and frontend of that component.
 
 ## Selected frontend and common extension port
 
@@ -197,7 +197,8 @@ completions are uncertain.
 Version 8 carries the registrations that worked only for a bundled frontend before.
 `report-status` asks a status reporter for both the report of a status and the bytes that
 take it back, so that a host which leaves the terminal has them at hand and never waits for
-a plugin.
+a plugin. `activate-composer` asks every composer contributor about one revision of the
+composer's text at once, with the document and activation types of `composer/v1`.
 
 Version 4 carries each projection as a BMUX embedded plugin surface
 (`bmux_plugin::surface::embedded::EmbeddedSurface`): a `PluginSurface` targeting the

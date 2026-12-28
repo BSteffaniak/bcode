@@ -283,7 +283,6 @@ fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations
         frontend: Some(tui::tui_registry),
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
-    .with_composer(completion::composer_registry)
 }
 
 // Identity and service declarations come from the embedded manifest only.

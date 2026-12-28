@@ -1,4 +1,7 @@
 //! Deterministic real producer for native/portable frontend acceptance.
+use bcode_plugin_sdk::composer::{
+    ComposerActivation, ComposerDocument, ComposerTextRange, PluginComposerContributor,
+};
 use bcode_plugin_sdk::tui::{
     BoxedPluginTuiSurface, FocusedTextFieldAdapter, FocusedTextFieldEdit,
     FocusedTextFieldEditResult, FocusedTextFieldSnapshot, PluginTuiAction, PluginTuiEventResult,
@@ -26,7 +29,29 @@ pub fn registry() -> PluginTuiRegistry {
     let mut registry = PluginTuiRegistry::default();
     registry.register_factory(Box::new(ProbeFactory));
     registry.register_status_reporter(std::sync::Arc::new(Reporter));
+    // A fresh registry has no contributor of this kind.
+    let _ = registry.register_composer_contributor(Box::new(Greetings));
     registry
+}
+
+/// Completes a greeting: a text that is one word behind a `%`.
+struct Greetings;
+impl PluginComposerContributor for Greetings {
+    fn kind(&self) -> &'static str {
+        "example.hello.greeting"
+    }
+    fn activate(&self, document: &ComposerDocument) -> Option<ComposerActivation> {
+        let query = document.text.strip_prefix('%')?;
+        (document.cursor == document.text.len() && !query.contains(char::is_whitespace)).then(
+            || ComposerActivation {
+                range: ComposerTextRange {
+                    start: 0,
+                    end: document.text.len(),
+                },
+                query: query.to_owned(),
+            },
+        )
+    }
 }
 
 /// Reports the shown session's status as `OSC 7770 ; hello ; <state> ; <text> BEL`, which

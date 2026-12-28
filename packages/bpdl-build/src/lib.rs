@@ -32,6 +32,11 @@ use bmux_plugin_schema::codegen_rust::{ImportInfo, ImportMap};
 /// the generated types).
 pub const IMPORTABLE: &[(&str, &str, &str)] = &[
     (
+        "bcode.composer",
+        "bpdl/composer.bpdl",
+        "::bcode_plugin_models::composer::bpdl",
+    ),
+    (
         "bcode.harness",
         "bpdl/harness.bpdl",
         "::bcode_harness_models::bpdl",

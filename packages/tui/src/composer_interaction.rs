@@ -551,8 +551,13 @@ impl ComposerInteraction {
             .map(|candidate| candidate.edit.clone())
     }
 
-    pub const fn take_reactivation(&mut self) -> Option<PluginOwnedComposerContribution> {
-        self.reactivate_route.take()
+    pub const fn reactivation(&self) -> Option<&PluginOwnedComposerContribution> {
+        self.reactivate_route.as_ref()
+    }
+
+    /// The contributor that was to continue answered.
+    pub fn finish_reactivation(&mut self) {
+        self.reactivate_route = None;
     }
 
     #[must_use]
@@ -894,7 +899,8 @@ pub mod tests {
         state.complete(reply);
         assert!(apply_fixture(&mut state, &mut buffer));
         state.observe(scope(), &buffer);
-        let route = state.take_reactivation().unwrap();
+        let route = state.reactivation().cloned().unwrap();
+        state.finish_reactivation();
         assert_eq!(route.plugin_id, "example.topics");
         assert_eq!(route.contribution.id, "topics");
         let document = state.document().unwrap();

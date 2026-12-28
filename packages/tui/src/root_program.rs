@@ -866,6 +866,7 @@ impl BcodeRuntimeModel {
     }
 
     fn synchronize_composer_interaction_with_paint(&mut self, after_paint: bool) {
+        use super::plugin_tui::composer::ComposerActivationState;
         self.reconcile_pending_focused_edit();
         let previous_owner = self.focused_input_owner;
         let (standalone, interactive_owner) = self.select_focused_input_owner();
@@ -923,7 +924,6 @@ impl BcodeRuntimeModel {
         if !changed && !self.loop_state.composer_interaction.needs_activation() {
             return;
         }
-        let reactivation = self.loop_state.composer_interaction.take_reactivation();
         let activation = {
             let Some(presentation) = self.chat.app.plugin_presentation() else {
                 return;
@@ -931,16 +931,26 @@ impl BcodeRuntimeModel {
             let Some(document) = self.loop_state.composer_interaction.document() else {
                 return;
             };
-            reactivation.map_or_else(
-                || presentation.activate_composer(document),
-                |route| {
-                    presentation
-                        .reactivate_composer(&route, document)
-                        .map(|activation| (route, activation))
-                },
-            )
+            self.loop_state
+                .composer_interaction
+                .reactivation()
+                .map_or_else(
+                    || presentation.activate_composer(document),
+                    |route| presentation.reactivate_composer(route, document),
+                )
         };
-        let Some((route, activation)) = activation else {
+        // A pending answer leaves what is shown as it is; `FrontendReady` comes back here.
+        if activation == ComposerActivationState::Pending {
+            return;
+        }
+        if !changed {
+            // The answer arrived after the text it is about was drawn.
+            self.invalidation = self
+                .invalidation
+                .merge(super::invalidation::UiInvalidation::Structural);
+        }
+        self.loop_state.composer_interaction.finish_reactivation();
+        let ComposerActivationState::Active(route, activation) = activation else {
             self.loop_state.composer_interaction.dismiss();
             return;
         };

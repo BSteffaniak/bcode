@@ -203,7 +203,6 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
         cli: Some(cli_registration()),
         portable_cli: Some(cli::invoke_portable),
         frontend: Some(tui::tui_registry),
-        ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
 }
 

@@ -126,6 +126,7 @@ impl Request {
             Self::Command { .. } => contract::OP_RUN_COMMAND,
             Self::DrainText => contract::OP_DRAIN_TEXT,
             Self::ReportStatus { .. } => contract::OP_REPORT_STATUS,
+            Self::ActivateComposer { .. } => contract::OP_ACTIVATE_COMPOSER,
         }
     }
 
@@ -246,6 +247,13 @@ impl Request {
                     },
                 )
             }
+            Self::ActivateComposer { document } => {
+                endpoint_extension_call::<client::ActivateComposerEndpoint>(
+                    &client::ActivateComposerRequest {
+                        document: document.as_ref().clone().into(),
+                    },
+                )
+            }
         }
     }
 
@@ -342,6 +350,11 @@ impl Request {
             let call = decoded::<client::ReportStatusEndpoint>(frame)?;
             Some(Self::ReportStatus {
                 status: from_status(call.status),
+            })
+        } else if is(contract::OP_ACTIVATE_COMPOSER) {
+            let call = decoded::<client::ActivateComposerEndpoint>(frame)?;
+            Some(Self::ActivateComposer {
+                document: std::sync::Arc::new(call.document.into()),
             })
         } else {
             None
@@ -451,6 +464,7 @@ impl Response {
                     commands: descriptor.commands.clone(),
                     actions: json(&descriptor.actions)?,
                     reports_status: descriptor.reports_status,
+                    composer: descriptor.composer.clone(),
                 })
             }
             Self::Opened {
@@ -511,6 +525,14 @@ impl Response {
                     leave.clone(),
                 )?)
             }
+            Self::ComposerActivations(activations) if is(contract::OP_ACTIVATE_COMPOSER) => {
+                endpoint_extension_response::<client::ActivateComposerEndpoint>(
+                    &activations
+                        .iter()
+                        .map(|(kind, activation)| (kind.clone(), activation.clone().into()))
+                        .collect(),
+                )
+            }
             Self::Applied
                 if is(contract::OP_UPDATE)
                     || is(contract::OP_NAVIGATION_FINISHED)
@@ -540,6 +562,7 @@ impl Response {
                 commands: descriptor.commands,
                 actions: value(descriptor.actions).ok_or_else(invalid)?,
                 reports_status: descriptor.reports_status,
+                composer: descriptor.composer,
             }))
         } else if is(contract::OP_OPEN) {
             let opened = answer::<client::OpenEndpoint>(frame)?;
@@ -590,6 +613,14 @@ impl Response {
             let contract::StatusReport { output, leave } =
                 status_report(report.output, report.leave)?;
             Ok(Self::StatusReport { output, leave })
+        } else if is(contract::OP_ACTIVATE_COMPOSER) {
+            let activations = answer::<client::ActivateComposerEndpoint>(frame)?;
+            Ok(Self::ComposerActivations(
+                activations
+                    .into_iter()
+                    .map(|(kind, activation)| (kind, activation.into()))
+                    .collect(),
+            ))
         } else if is(contract::OP_UPDATE)
             || is(contract::OP_NAVIGATION_FINISHED)
             || is(contract::OP_CLOSE)
