@@ -11,6 +11,7 @@ use crate::{
     form::typed,
     host::{Cancel, HostFuture, Outcome},
     keymap::{Action, Scope},
+    live::Phase,
     modal::{Confirm, Deed, Menu, Modal, Offer, Own, PAUSE, Palette, Told},
     operation::Operation,
     panels::Pane,
@@ -123,6 +124,14 @@ impl MachinesUi {
 
     /// Why no machine can be made now, if none can.
     fn no_creation(&self) -> Option<String> {
+        if matches!(self.live.phase(), Phase::Loading) {
+            // Nothing is known of the providers yet.
+            let what = self.live.state().waits_for();
+            return Some(what.map_or_else(
+                || "your machines are still being looked for".to_owned(),
+                |what| format!("{what} does not answer yet"),
+            ));
+        }
         if let Some(why) = self.no_choices() {
             return Some(why);
         }

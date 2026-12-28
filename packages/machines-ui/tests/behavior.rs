@@ -344,6 +344,10 @@ fn what_keeps_the_first_list_away_is_told() {
     panel.publish(FeedEvent::State(FeedState::Waiting { what }));
     let text = panel.text();
     assert!(text.contains("Waiting for the engine"), "{text}");
+    panel.keys("c");
+    let text = panel.text();
+    assert!(text.contains("the engine does not answer yet"), "{text}");
+    assert!(!text.contains("no provider is ready"), "{text}");
     assert!(!text.contains("the daemon is gone"), "{text}");
     panel.publish(FeedEvent::State(FeedState::Live));
     assert!(panel.text().contains("Looking for your machines"));
