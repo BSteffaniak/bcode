@@ -213,6 +213,9 @@ pub enum ManagedHarnessError {
     /// The caller may not do this in the session it addresses.
     #[error("this client is not admitted to the managed session")]
     Unauthorized,
+    /// The agent needs its user to sign in before it can work.
+    #[error("the agent is not signed in")]
+    SignedOut,
     /// The operation conflicts with current state, such as a mutation ID reused with different
     /// content or a missing native target.
     #[error("conflicting managed harness mutation")]
@@ -533,6 +536,21 @@ impl HarnessPluginTransport {
         .auth_payload(&request)
         .await?;
         validate_auth_result(admission, &request, &payload)
+    }
+
+    /// Whether the agent of `instance` would refuse to start because nobody is signed in. An agent
+    /// that cannot tell is not asked further: starting it shows what it says.
+    pub(crate) async fn is_signed_out(
+        &self,
+        instance: &bcode_harness_models::HarnessInstance,
+    ) -> bool {
+        use bcode_provider_auth_models::managed::{AuthCustodyMode, AuthReadiness};
+        // Only the agent itself knows of a sign-in that it keeps.
+        instance.auth.custody == AuthCustodyMode::NativeManaged
+            && self
+                .inspect_auth_readonly(instance)
+                .await
+                .is_ok_and(|auth| auth.status.readiness == AuthReadiness::LoginRequired)
     }
 
     /// Read readiness only; callers must validate canonical selection before and after this call.

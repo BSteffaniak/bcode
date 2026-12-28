@@ -249,6 +249,10 @@ impl CliDiagnosticError {
                 "managed_session_deadline",
                 "Managed-session deadline elapsed; reconcile effects before retrying.",
             ),
+            "managed_session_signed_out" => (
+                "managed_session_signed_out",
+                "The agent is not signed in. Sign in, then resume the session.",
+            ),
             "managed_session_unsupported" => (
                 "managed_session_unsupported",
                 "The selected managed-session operation is unsupported.",
@@ -399,6 +403,7 @@ mod tests {
             "managed_session_unavailable",
             "managed_session_deadline",
             "managed_session_unsupported",
+            "managed_session_signed_out",
             "managed_session_scope_mismatch",
             "managed_session_sensitive_transport_required",
         ] {
