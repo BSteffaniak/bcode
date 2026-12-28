@@ -92,7 +92,7 @@ says so until your machines come.
 | `a`, `d`, `1`…`9` | allow or deny what an agent asks, or choose an answer |
 | `v` | show a long request at the whole height |
 | `c`, `t` | [start work](#start-work-in-the-panel) on a new machine, or on the selected one |
-| `m`, `i` | write to the agent, interrupt it |
+| `m`, `i` | write to the agent, interrupt it. A message is shown as being sent until the agent begins with it |
 | `o`, `s` | open the whole session or a shell; ending it leads back here |
 | `e`, `x`, `S` | extend a machine, stop or start it |
 | `u`, `l`, `f` | send settings again, add layers, copy files to it or from it |
@@ -894,6 +894,7 @@ bcode machine task "The tabs jump when a file is closed. Fix it."   # on a new m
 bcode machine create fix-tabs --profile web --task "The tabs jump when a file is closed. Fix it."
 bcode machine create fix-tabs --task-file task.md     # or - for standard input
 bcode machine task fix-tabs "Now the same for panes"  # on a machine that runs, in a new session
+                                                      # one that is starting is waited for
 ```
 
 Both return once the agent has the task and print the command that shows it, such as
@@ -1117,6 +1118,8 @@ when something changed, and twice shortly before the end.
 * **The new one is brought up to date first**, while the agents work on. When that fails, for example because a sign-in
   that it should not have cannot be taken back, nobody is interrupted before those four minutes. After ten failures,
   which take over an hour, the new machine is given up, and you are told why.
+* **A new one that nobody needs is deleted**, unless you used it already: with a session, an open terminal or work that
+  is only there, it stays as a machine of its own.
 * **This computer moves it.** It has the sign-ins, so machines need no right to create others. A small
   process waits in the background for as long as there are such machines; Bcode and every
   `bcode machine` command start it when needed. When this computer was off at the end, it goes on as
