@@ -224,6 +224,7 @@ members = [
     "packages/router/telemetry/models",
     "packages/router/telemetry-util",
     "plugins/worktree-plugin",
+    "packages/session/elsewhere",
     "packages/session/models",
     "packages/session/feed",
     "packages/xray",
@@ -437,6 +438,7 @@ bcode_session_bridge_models             = { version = "0.0.1-alpha.1", default-f
 bcode_session_bridge_runtime            = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session-bridge/runtime" }
 bcode_session_bridge_server             = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session-bridge/server" }
 bcode_session_derivation_plugin         = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/session-derivation-plugin" }
+bcode_session_elsewhere                 = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session/elsewhere" }
 bcode_session_feed                      = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session/feed" }
 bcode_session_import                    = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session-import" }
 bcode_session_import_jsonl              = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session-import/jsonl" }

@@ -289,6 +289,9 @@ Commands that name it, such as `run web` and `open web`, wake it. `status`, `lis
 So `status --watch` and `wait` look only once an hour at one that may fall asleep and where nothing works.
 After their first look, they also leave a machine alone while its provider asks for that, and say why.
 
+The [session list](../../docs/sessions.md) has the sessions on machines too, as they were last seen from
+this computer. It never connects to a machine. Only opening a session there does, which wakes the machine.
+
 The Bcode on the machine tells all of this about its sessions; no file of a harness is read. One that is
 older than `bcode session status` only tells which agents work and which stopped. Pull requests need `gh`
 there and are looked up every ten minutes.

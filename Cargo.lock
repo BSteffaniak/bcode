@@ -3414,6 +3414,7 @@ dependencies = [
  "bcode_plugin_sdk",
  "bcode_project_instructions",
  "bcode_session_bridge",
+ "bcode_session_elsewhere",
  "bcode_session_models",
  "bcode_tui_theme",
  "bmux_plugin_sdk",
@@ -4477,6 +4478,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "bcode_session_elsewhere"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_bpdl_build",
+ "bmux_ipc",
+ "bmux_plugin_sdk",
+ "serde",
 ]
 
 [[package]]

@@ -28,6 +28,7 @@ mod github;
 mod held;
 mod idle;
 mod install;
+mod known_sessions;
 mod layers;
 mod limit;
 mod look;
@@ -93,6 +94,7 @@ impl Plugin for MachinesPlugin {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn bcode_command::contract::v1::Commands>()
             .provide::<dyn bcode_machine_models::accounts::v1::Accounts>()
+            .provide::<dyn bcode_session_elsewhere::contract::v1::ElsewhereSessions>()
             .extend::<activation::point::Point>();
     }
 
@@ -131,6 +133,18 @@ impl bcode_command::contract::v1::Commands for MachinesPlugin {
         request: InvokeCommandRequest,
     ) -> impl Future<Output = author::Result<InvokeCommandResponse>> + Send {
         ready(Ok(invoke(&request)))
+    }
+}
+
+/// The sessions on machines, for Bcode's session list.
+impl bcode_session_elsewhere::contract::v1::ElsewhereSessions for MachinesPlugin {
+    fn list_sessions(
+        &self,
+        _cx: &Call,
+        request: bcode_session_elsewhere::ListElsewhereSessionsRequest,
+    ) -> impl Future<Output = author::Result<bcode_session_elsewhere::ListElsewhereSessionsResponse>>
+    + Send {
+        ready(Ok(known_sessions::list(&request)))
     }
 }
 
@@ -210,6 +224,10 @@ bcode_plugin_sdk::declared_plugin!(
         (
             bcode_machine_models::accounts::SERVICE_DESCRIPTOR,
             bcode_machine_models::accounts_bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_session_elsewhere::contract::SERVICE_DESCRIPTOR,
+            bcode_session_elsewhere::bpdl::SERVICE_PACKAGES
         ),
     ],
     frontend = bcode_plugin_sdk::definition::ProductRegistrations {

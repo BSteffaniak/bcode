@@ -424,7 +424,16 @@ pub fn keep(provider: &Provider<'_>, machine: &Machine, look: &MachineLook) {
 
 /// The last look at a machine from this computer.
 pub fn kept(provider: &Provider<'_>, machine: &Machine) -> Option<MachineLook> {
-    let text = std::fs::read(file(&provider.info.provider_id, &machine.id)).ok()?;
+    read_kept(&provider.info.provider_id, &machine.id)
+}
+
+/// The same for a machine that is only known by its record.
+pub fn kept_of(known: &record::Known) -> Option<MachineLook> {
+    read_kept(&known.provider, &known.id)
+}
+
+fn read_kept(provider: &str, id: &str) -> Option<MachineLook> {
+    let text = std::fs::read(file(provider, id)).ok()?;
     serde_json::from_slice(&text)
         .ok()
         .filter(|look: &MachineLook| look.version == MACHINE_STATUS_VERSION)
