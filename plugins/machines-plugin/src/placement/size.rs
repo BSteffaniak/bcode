@@ -128,6 +128,11 @@ impl Need {
         amounts.chain(words).collect::<Vec<_>>().join(", ")
     }
 
+    /// Whether a machine of this size, where that is known, is known to have it.
+    pub fn is_met_by(&self, size: Option<&Size>) -> bool {
+        !self.is_firm() || size.is_some_and(|size| self.fits(size))
+    }
+
     /// Whether a size is known to have it.
     fn fits(&self, size: &Size) -> bool {
         let values = &self.values;

@@ -1,6 +1,6 @@
 # Prints what this machine's agents do, what it is short of, and its checkouts. Each line begins with
 # "---" and a word that says what it tells, except for what Bcode prints. With $agents_only, only the
-# agents, and with $no_checkouts all but the checkouts. The agents come first, so that nothing else can
+# agents, and with $no_checkouts all but the checkouts. With $no_requests, no service is asked. The agents come first, so that nothing else can
 # hide them, and "--- end" comes last.
 tell() { printf -- '--- %s\n' "$*"; }
 
@@ -101,7 +101,7 @@ look_at_checkouts() {
 "
         done
         # They help, but take a service. All of them together get what time is left.
-        command -v gh >/dev/null 2>&1 || branches=
+        [ -z "$no_requests" ] && command -v gh >/dev/null 2>&1 || branches=
         printf '%s' "$branches" | while IFS="$tab" read -r branch at; do
             [ "$(spent)" -lt 20 ] || break
             request=$(pull_request "$at" "$branch")

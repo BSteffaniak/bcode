@@ -340,7 +340,7 @@ fn start_off<'a>(
 }
 
 /// Whether nothing on this computer uses the machine. Held, nothing begins to.
-fn unused(provider: &str, id: &str) -> Option<Used> {
+pub fn unused(provider: &str, id: &str) -> Option<Used> {
     let file = use_file(provider, id).ok()?;
     file.try_lock().ok()?;
     Some(Used {

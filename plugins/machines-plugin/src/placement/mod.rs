@@ -18,7 +18,7 @@ use crate::{
     providers::{self, Provider, Providers},
     record::{self, Named},
 };
-use bcode_machine_models::{Ability, RoomRequest, SizeList, SizesRequest};
+use bcode_machine_models::{Ability, RoomRequest, Size, SizeList, SizesRequest};
 use config::{NeedConfig, PlacementConfig};
 use decide::{By, Chosen, Decision, Facts, Question, Target, Told};
 use futures_util::future::{join, join_all};
@@ -327,6 +327,8 @@ pub struct Search<'s> {
     pub question: Question,
     /// Kind of machine.
     pub profile: Option<String>,
+    /// Bcode names the new machine.
+    pub is_unnamed: bool,
     pub told: BTreeMap<String, Told>,
     pub starts: Starts,
 }
@@ -369,8 +371,35 @@ impl Search<'_> {
 
     /// Decide by what these starts reserve.
     pub fn decide(&self, ledger: &Ledger) -> Decision {
+        self.decide_on(&self.question, ledger)
+    }
+
+    /// The same with every place that can make a machine at all, as if nothing were against it.
+    pub fn decide_without_limits(&self, ledger: &Ledger) -> Decision {
+        let question = Question {
+            chosen: Chosen::Typed,
+            ..self.question.clone()
+        };
+        self.decide_on(&question, ledger)
+    }
+
+    /// Whether a machine of this target has what the work needs, by the size that it was made with.
+    pub fn fits(&self, target: &Target, size: Option<&str>) -> bool {
+        let sizes = (self.told.get(&target.name)).and_then(|told| told.sizes.as_ref());
+        let sizes = sizes.map_or(&[][..], |list| &list.sizes);
+        // Without a name, it is the usual one.
+        let is_it = |one: &&Size| size.is_some_and(|size| one.value == size);
+        let its = sizes.iter().find(is_it);
+        self.question
+            .size
+            .as_ref()
+            .is_none_or(|named| size == Some(named))
+            && self.question.need.is_met_by(its)
+    }
+
+    fn decide_on(&self, question: &Question, ledger: &Ledger) -> Decision {
         let facts = Facts {
-            question: &self.question,
+            question,
             config: self.config,
             told: &self.told,
             commitments: &ledger.commitments(),
@@ -412,6 +441,8 @@ impl Search<'_> {
                 removed: removed.collect(),
                 repository: self.question.repository.clone(),
                 profile: self.profile.clone(),
+                size: Some(first.size.value.clone()),
+                is_unnamed: self.is_unnamed,
                 until: Some(first.commitment.ends()),
                 // Nobody has to do anything where it is not known, but it is said.
                 ends: Some(first.ends.clone().unwrap_or_default()),

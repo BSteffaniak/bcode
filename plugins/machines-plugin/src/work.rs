@@ -20,7 +20,7 @@ const SAVE: &str = concat!(
     include_str!("in_use.sh"),
     include_str!("save.sh")
 );
-const IN_USE: &str = include_str!("in_use.sh");
+pub const IN_USE: &str = include_str!("in_use.sh");
 const RESTORE: &str = include_str!("restore.sh");
 /// Stores do not make links that last longer.
 const LONGEST_LINK: u64 = 7 * 24 * 60 * 60;
@@ -244,7 +244,7 @@ pub async fn in_use(provider: &Provider<'_>, machine: &Machine) -> Result<InUse,
 }
 
 /// How many sessions of a machine a look asks about. Each takes a moment.
-const MOST_SESSIONS: usize = 400;
+pub const MOST_SESSIONS: usize = 400;
 
 /// What one look at a running machine told about its use.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -265,7 +265,7 @@ pub struct LookedOver {
 }
 
 impl LookedOver {
-    fn read(text: &str) -> Self {
+    pub fn read(text: &str) -> Self {
         let mut found = Self {
             in_use: InUse::read(text),
             ..Self::default()

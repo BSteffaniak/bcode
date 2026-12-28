@@ -72,6 +72,9 @@ pub struct Record {
     pub unused_since: Option<u64>,
     /// The user wants it to stay on without being used.
     pub stays_on: bool,
+    /// Whether later tasks of its project may use it, where the user said so. Without that, only
+    /// one that got its name from Bcode.
+    pub reuse: Option<bool>,
 }
 
 impl Record {
@@ -144,6 +147,21 @@ pub fn file_in(directory: &Path, provider: &str, id: &str) -> PathBuf {
 /// Locked by whoever uses the machine from this computer.
 pub fn use_file(provider: &str, id: &str) -> PathBuf {
     directory().join(format!("{}-{id}.use", safe(provider)))
+}
+
+/// Held by the start that a machine is for, until an agent has its task. Nobody else takes it for as
+/// long, and the system releases it when that process ends.
+pub struct Claim {
+    _file: std::fs::File,
+}
+
+/// Claim a machine, unless another start has it.
+pub fn claim(provider: &str, id: &str) -> Option<Claim> {
+    let path = directory().join(format!("{}-{id}.claim", safe(provider)));
+    std::fs::create_dir_all(directory()).ok()?;
+    let file = std::fs::File::create(path).ok()?;
+    file.try_lock().ok()?;
+    Some(Claim { _file: file })
 }
 
 /// What looks at a machine told about its use. Apart from its record, as each look writes it.
@@ -465,6 +483,7 @@ pub fn forget(provider: &str, id: &str) -> Result<(), String> {
     // Whoever holds it keeps it.
     let _ = std::fs::remove_file(use_file(provider, id));
     let _ = std::fs::remove_file(idle_file(provider, id));
+    let _ = std::fs::remove_file(directory().join(format!("{}-{id}.claim", safe(provider))));
     match std::fs::remove_file(file(provider, id)) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(error.to_string()),
         _ => Ok(()),

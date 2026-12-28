@@ -135,6 +135,10 @@ pub struct Start {
     pub attempt: Option<Attempt>,
     /// The machine's identifier.
     pub machine: Option<String>,
+    /// The provider's name for its size.
+    pub size: Option<String>,
+    /// Nobody gave it a name, so that later tasks may use it again.
+    pub is_unnamed: bool,
     /// Who ends it, in the words of the contract: empty when its provider does not tell. Absent for
     /// one of an earlier version.
     pub ends: Option<String>,

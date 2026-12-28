@@ -1,5 +1,6 @@
 //! The `bcode machine` commands.
 use crate::{
+    again::{self, Again},
     begin::{self, Here, free_name},
     care,
     carry::{self, ended, forget_work, keep_work},
@@ -25,7 +26,7 @@ use crate::{
         used::Earlier,
     },
     providers::{self, Begun, Provider, Providers},
-    record::{self, Named, Record},
+    record::{self, Claim, Named, Record},
     rest, run, service, setup,
     share::{self, Share},
     stores, talk,
@@ -99,6 +100,15 @@ enum Operation {
     Task(Box<Task>),
     /// Show where a new machine would be made and why, without making it.
     Place(Box<Place>),
+    /// Let later tasks of its project use a machine again once it is idle.
+    ///
+    /// `task` and `open` do so by themselves with machines that got their name from Bcode.
+    Reuse {
+        name: String,
+        /// Never use it again for another task.
+        #[arg(long)]
+        never: bool,
+    },
     /// See to starts of machines that are not finished.
     #[command(subcommand)]
     Queue(Queue),
@@ -435,6 +445,9 @@ pub(crate) struct Create {
     /// Address of the Git remote it is for [default: that of the current checkout].
     #[arg(skip)]
     pub origin: Option<String>,
+    /// A machine that is there already will do.
+    #[arg(skip)]
+    pub may_reuse: bool,
 }
 
 /// What a new machine is like.
@@ -446,6 +459,8 @@ pub(crate) struct Fresh {
     /// Add this layer and what it needs. May be repeated.
     #[arg(long, value_name = "LAYER")]
     pub with: Vec<String>,
+    #[command(flatten)]
+    pub anew: Anew,
     /// Machine whose disk to copy.
     #[arg(long, value_name = "NAME")]
     pub copy_of: Option<String>,
@@ -508,6 +523,14 @@ impl Fresh {
         };
         rest == Self::default()
     }
+}
+
+/// Whether a machine that is there already will do.
+#[derive(Clone, Debug, Default, Args, PartialEq, Eq)]
+pub(crate) struct Anew {
+    /// Make a new machine, also where one of this project is idle. `create` always does.
+    #[arg(long)]
+    pub new: bool,
 }
 
 /// What the work needs of a machine.
@@ -807,6 +830,7 @@ const fn uses_settings(command: &Operation) -> bool {
         | Operation::Status(_)
         | Operation::Wait(_)
         | Operation::Queue(_)
+        | Operation::Reuse { .. }
         | Operation::Settle
         | Operation::End { .. }
         | Operation::Send(_)
@@ -862,6 +886,7 @@ async fn run_with(
         Operation::Task(arguments) => {
             Box::pin(give_task(client, providers, settings, *arguments)).await
         }
+        Operation::Reuse { name, never } => reuse(providers, &name, !never).await,
         Operation::Place(place) => Box::pin(show_place(client, providers, settings, *place)).await,
         Operation::Apply(arguments) => apply(providers, settings, arguments).await,
         Operation::Prepare(arguments) => {
@@ -887,7 +912,7 @@ async fn run_with(
             timeout: None,
             command,
         } if !is_pattern(&name) && !name.contains(',') => {
-            let command = setup::login_shell_marked(&command_line(&command));
+            let command = again::marked(&command_line(&command));
             attach(providers, &name, false, Some(&command)).await
         }
         Operation::Run {
@@ -970,6 +995,30 @@ async fn see_to(
 /// Make a credential and save it.
 async fn save(providers: &Providers<'_>, slot: Slot, options: &Forgetting) -> Result<(), String> {
     Box::pin(credentials::save(providers, slot, options.yes)).await
+}
+
+/// Note whether later tasks may use a machine.
+async fn reuse(providers: &Providers<'_>, name: &str, may: bool) -> Result<(), String> {
+    let (provider, machine) = find(providers, name).await?;
+    if provider.info.existing {
+        return Err(format!(
+            "{name} is your own computer, which is only used where you name it, as with `--on {name}`"
+        ));
+    }
+    let mut record = record::load(&provider.info.provider_id, &machine).ok_or_else(|| {
+        format!("{name} was not set up from this computer; `bcode machine setup {name}` does that")
+    })?;
+    record.reuse = Some(may);
+    record::save(provider, &machine, &record)?;
+    println!(
+        "{name}: {}",
+        if may {
+            "tasks of its project use it again when it is idle"
+        } else {
+            "no other task uses it by itself"
+        }
+    );
+    Ok(())
 }
 
 /// Set a machine up again, with another profile or sign-in of Claude Code if one is given.
@@ -1215,7 +1264,7 @@ async fn run_on(
     } else {
         Which::new(&[name], false)
     };
-    let command = setup::login_shell_marked(&command_line(&command));
+    let command = again::marked(&command_line(&command));
     let command = &*command;
     choose(providers, &which)
         .await
@@ -1673,7 +1722,7 @@ async fn refresh(
     Ok(())
 }
 
-async fn refresh_one(
+pub(crate) async fn refresh_one(
     client: &BcodeClient,
     settings: &Settings,
     provider: &Provider<'_>,
@@ -2032,6 +2081,7 @@ async fn make_to_prepare(
             ..Question::default()
         },
         profile: profile.map(str::to_owned),
+        is_unnamed: false,
         told: BTreeMap::new(),
         starts: Starts::here(),
     };
@@ -2387,6 +2437,7 @@ async fn seek<'s>(
         places,
         question,
         profile: profile.map(str::to_owned),
+        is_unnamed: false,
         told: BTreeMap::new(),
         starts: Starts::here(),
     };
@@ -2428,6 +2479,19 @@ async fn show_place(
     let sought = seek(client, providers, settings, &fresh, profile, origin, packs).await?;
     let search = sought.search;
     let decision = search.decide(&search.starts.read());
+    let new = Create {
+        fresh,
+        may_reuse: true,
+        ..Create::default()
+    };
+    let again = if why && again::is_wanted(settings, &new, profile) {
+        let answers = crate::find::asked(providers).await;
+        let project = search.question.repository.as_deref();
+        let mut again = Again::new(&answers, profile, project);
+        Some(again.told(&search, &new.fresh).await)
+    } else {
+        None
+    };
     if let Some(first) = decision.ranked.first() {
         println!("{}", show::line(first, &decision.why));
     }
@@ -2436,6 +2500,9 @@ async fn show_place(
             "\n{}",
             show::table(&decision, &search.question.need).trim_end()
         );
+        if let Some(again) = again {
+            println!("\n{}", printable_lines(&again));
+        }
     }
     if decision.ranked.is_empty() {
         return Err(decision.nothing());
@@ -2544,7 +2611,8 @@ pub(crate) async fn create(
     let file = arguments.task_file.clone();
     let task = the_task(arguments.task.take(), file.as_deref())?;
     let took_over = arguments.layer.is_some();
-    let (provider, machine) = Box::pin(make(client, providers, settings, arguments)).await?;
+    let made = Box::pin(make(client, providers, settings, arguments)).await?;
+    let (provider, machine) = (made.provider, made.machine);
     // They came from the machine whose work goes on here, and not from this command.
     if took_over {
         tell_kept(provider, &machine);
@@ -2672,56 +2740,45 @@ struct Plan<'p, 's> {
     sought: Sought<'s>,
 }
 
-/// Create a machine where there is a place, and set it up.
+/// A machine that is ready for its task.
+struct Made<'b, 'a> {
+    provider: &'b Provider<'a>,
+    machine: Machine,
+    /// No other task takes it until this is dropped.
+    #[allow(dead_code)] // It is held.
+    claim: Option<Claim>,
+    /// It was used before.
+    is_again: bool,
+}
+
+/// Have a machine that is ready: one that is there already where that will do, else a new one where
+/// there is a place, which is set up.
 async fn make<'a, 'b>(
     client: &BcodeClient,
     providers: &'b Providers<'a>,
     settings: &Settings,
-    mut arguments: Create,
-) -> Result<(&'b Provider<'a>, Machine), String> {
-    for path in std::mem::take(&mut arguments.fresh.instructions) {
-        arguments.told.push(given_text(&path)?);
-    }
-    if let Some(name) = &arguments.name {
-        check_name(name)?;
-    }
-    look_back(providers).await;
-    let fresh = &arguments.fresh;
-    let profile = profile_for(
-        providers,
-        settings,
-        fresh.profile.as_deref(),
-        fresh.copy_of.as_deref(),
-    )
-    .await?;
-    let (wanted, layers) = wanted_layers(settings, profile.as_deref(), fresh.with.clone())?;
-    let packs = if fresh.copy_of.is_some() || fresh.snapshot.is_some() || arguments.no_setup {
-        None
+    arguments: Create,
+) -> Result<Made<'b, 'a>, String> {
+    let mut plan = plan(client, providers, settings, arguments).await?;
+    let is_unnamed = plan.arguments.name.is_none();
+    let reuses = again::is_wanted(settings, &plan.arguments, plan.profile.as_deref());
+    let (taken, mut again) = if is_unnamed {
+        let answers = crate::find::asked(providers).await;
+        let project = plan.sought.search.question.repository.as_deref();
+        let again = reuses.then(|| Again::new(&answers, plan.profile.as_deref(), project));
+        (names(answers), again)
     } else {
-        packed(client, settings, &layers).await
-    };
-    let origin = arguments.origin.as_deref();
-    let its = profile.as_deref();
-    let packed = packs.as_ref();
-    let sought = seek(client, providers, settings, fresh, its, origin, packed).await?;
-    let mut plan = Plan {
-        client,
-        settings,
-        arguments,
-        profile,
-        wanted,
-        layers,
-        packs,
-        sought,
-    };
-    let taken = match &plan.arguments.name {
-        Some(_) => BTreeSet::new(),
-        None => names(providers).await,
+        (BTreeSet::new(), None)
     };
     loop {
         // The place before may have taken its time.
         let now = now();
         plan.sought.search.question.now = now;
+        if let Some(again) = &mut again
+            && let Some(made) = Box::pin(plan.use_again(again)).await?
+        {
+            return Ok(made);
+        }
         let (mut decision, held) = plan.sought.search.reserve(|ledger| {
             if let Some(name) = &plan.arguments.name {
                 return given_name(ledger, name, now);
@@ -2751,9 +2808,21 @@ async fn make<'a, 'b>(
         let made = plan
             .make_on(providers, &candidate, &mut held, has_others)
             .await;
+        // Another task that begins now must not take it for one that is idle.
+        let claim = made
+            .as_ref()
+            .ok()
+            .and_then(|(provider, machine)| record::claim(&provider.info.provider_id, &machine.id));
         held.finish()?;
         match made {
-            Ok(done) => return Ok(done),
+            Ok((provider, machine)) => {
+                return Ok(Made {
+                    provider,
+                    machine,
+                    claim,
+                    is_again: false,
+                });
+            }
             Err(Failure::Refused(why)) if has_others => {
                 eprintln!("{name}: {why}. Trying the next place");
                 let target = &candidate.target.name;
@@ -2763,11 +2832,57 @@ async fn make<'a, 'b>(
         }
     }
 }
+/// Find out all that a new machine is made of, and where it may be.
+async fn plan<'p, 's>(
+    client: &'p BcodeClient,
+    providers: &Providers<'_>,
+    settings: &'s Settings,
+    mut arguments: Create,
+) -> Result<Plan<'p, 's>, String> {
+    for path in std::mem::take(&mut arguments.fresh.instructions) {
+        arguments.told.push(given_text(&path)?);
+    }
+    if let Some(name) = &arguments.name {
+        check_name(name)?;
+    }
+    look_back(providers).await;
+    let fresh = &arguments.fresh;
+    let profile = profile_for(
+        providers,
+        settings,
+        fresh.profile.as_deref(),
+        fresh.copy_of.as_deref(),
+    )
+    .await?;
+    let (wanted, layers) = wanted_layers(settings, profile.as_deref(), fresh.with.clone())?;
+    let packs = if fresh.copy_of.is_some() || fresh.snapshot.is_some() || arguments.no_setup {
+        None
+    } else {
+        packed(client, settings, &layers).await
+    };
+    let origin = arguments.origin.as_deref();
+    let its = profile.as_deref();
+    let packed = packs.as_ref();
+    let mut sought = seek(client, providers, settings, fresh, its, origin, packed).await?;
+    sought.search.is_unnamed = arguments.name.is_none();
+    Ok(Plan {
+        client,
+        settings,
+        arguments,
+        profile,
+        wanted,
+        layers,
+        packs,
+        sought,
+    })
+}
 
 /// The names of all machines that this computer knows of.
-async fn names(providers: &Providers<'_>) -> BTreeSet<String> {
-    let machines = crate::find::asked(providers).await.machines;
-    let machines = machines.into_iter().map(|(_, machine)| machine.name);
+fn names(answers: crate::find::Answers<'_, '_>) -> BTreeSet<String> {
+    let machines = answers
+        .machines
+        .into_iter()
+        .map(|(_, machine)| machine.name);
     machines.chain(record::names()).collect()
 }
 
@@ -2800,6 +2915,25 @@ fn go_past(
 }
 
 impl Plan<'_, '_> {
+    /// Take a machine that is there already, if one comes before a new one.
+    async fn use_again<'b, 'a>(
+        &self,
+        again: &mut Again<'b, 'a>,
+    ) -> Result<Option<Made<'b, 'a>>, String> {
+        let (search, fresh) = (&self.sought.search, &self.arguments.fresh);
+        let Some(taken) = again.take(self.client, self.settings, search, fresh).await else {
+            again.tell_unpushed();
+            return Ok(None);
+        };
+        rest::stay_on(taken.provider, &taken.machine, fresh.idle.stay_on)?;
+        Ok(Some(Made {
+            provider: taken.provider,
+            machine: taken.machine,
+            claim: Some(taken.claim),
+            is_again: true,
+        }))
+    }
+
     /// Make the machine at one place. With `has_others`, another one is tried when it does not start.
     async fn make_on<'a, 'b>(
         &self,
@@ -3004,15 +3138,18 @@ pub(crate) async fn give_task(
     let is_named = name.is_some();
     let task = the_task(text, file.as_deref())?.ok_or("there is no task")?;
     let Some(name) = there_already(providers, settings, name, &fresh).await? else {
-        let (provider, machine, directory) =
-            Box::pin(begin(client, providers, settings, fresh)).await?;
-        let chosen = AgentConfig {
-            directory,
-            ..AgentConfig::default()
-        };
-        return start_task(settings, provider, &machine, chosen, &task, file.as_deref())
-            .await
-            .map_err(|error| format!("{} is ready. {error}", machine.name));
+        let begun = Box::pin(begin(client, providers, settings, fresh)).await?;
+        let (provider, machine) = (begun.made.provider, &begun.made.machine);
+        return start_task(
+            settings,
+            provider,
+            machine,
+            begun.agent,
+            &task,
+            file.as_deref(),
+        )
+        .await
+        .map_err(|error| format!("{} is ready. {error}", machine.name));
     };
     let (provider, machine) = find(providers, &name).await.map_err(|error| {
         if is_named && file.is_none() {
@@ -3036,27 +3173,41 @@ pub(crate) async fn give_task(
     .await
 }
 
-/// Make a machine for the project that the user is in. Returns the directory to begin in, unless
-/// another one is configured.
+/// A machine with the project that the user is in.
+struct Beginning<'b, 'a> {
+    made: Made<'b, 'a>,
+    /// What was chosen for this task alone, with the directory to begin in unless another one is
+    /// configured.
+    agent: AgentConfig,
+}
+
+/// Have a machine for the project that the user is in.
 async fn begin<'a, 'b>(
     client: &BcodeClient,
     providers: &'b Providers<'a>,
     settings: &Settings,
     fresh: Fresh,
-) -> Result<(&'b Provider<'a>, Machine, Option<String>), String> {
+) -> Result<Beginning<'b, 'a>, String> {
     let here = Here::read(Path::new(".")).await;
+    let chosen = fresh.agent.clone();
     let new = Create {
         fresh,
+        may_reuse: true,
         origin: here.origin.clone(),
         ..Create::default()
     };
-    let (provider, machine) = Box::pin(make(client, providers, settings, new)).await?;
-    let (record, config) = settings_of(settings, provider, &machine)?;
-    let agent = agent_for_task(config, record, AgentConfig::default());
+    let made = Box::pin(make(client, providers, settings, new)).await?;
+    let (provider, machine) = (made.provider, &made.machine);
+    let (record, config) = settings_of(settings, provider, machine)?;
+    let agent = agent_for_task(config, record, chosen.clone());
     let directory = if agent.directory.is_some() {
         agent.directory
     } else {
-        let brought = here.bring(provider, &machine).await;
+        let brought = if made.is_again {
+            here.bring_afresh(provider, machine).await
+        } else {
+            here.bring(provider, machine).await
+        };
         brought.map_err(|error| {
             format!(
                 "{} is ready, but the project is not there: {error}",
@@ -3064,7 +3215,16 @@ async fn begin<'a, 'b>(
             )
         })?
     };
-    Ok((provider, machine, directory))
+    // A new machine has the rest of it in its record.
+    let agent = AgentConfig {
+        directory,
+        ..if made.is_again {
+            chosen
+        } else {
+            AgentConfig::default()
+        }
+    };
+    Ok(Beginning { made, agent })
 }
 
 /// Open Bcode on a machine that is there, or on a new one.
@@ -3087,10 +3247,11 @@ async fn open_on(
         refresh(client, providers, settings, &name).await?;
         return open(providers, &name, at, session).await;
     }
-    let (provider, machine, directory) =
-        Box::pin(begin(client, providers, settings, fresh)).await?;
+    let begun = Box::pin(begin(client, providers, settings, fresh)).await?;
+    let (provider, machine) = (begun.made.provider, &begun.made.machine);
     let name = format!("{}/{}", provider.info.provider_id, machine.name);
-    open(providers, &name, at.or(directory), None).await
+    // It is claimed for as long as it is open.
+    open(providers, &name, at.or(begun.agent.directory), None).await
 }
 
 /// Have an agent begin with a task, and say how to look at it.
@@ -4251,6 +4412,10 @@ mod life_tests;
 #[cfg(test)]
 #[path = "several_tests.rs"]
 pub(crate) mod several_tests;
+
+#[cfg(test)]
+#[path = "again_tests.rs"]
+mod again_tests;
 
 #[cfg(test)]
 #[path = "place_tests.rs"]

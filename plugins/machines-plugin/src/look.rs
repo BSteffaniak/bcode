@@ -27,7 +27,7 @@ pub const LIMIT: Duration = Duration::from_secs(30);
 pub const SILENT_AFTER: u64 = 15 * 60 * 1000;
 
 /// The script, which defines `look`.
-const SCRIPT: &str = concat!(
+pub const SCRIPT: &str = concat!(
     include_str!("checkouts.sh"),
     include_str!("used.sh"),
     include_str!("look.sh")
@@ -182,7 +182,7 @@ fn hundredths(text: &str) -> Option<u64> {
     Some(whole.parse::<u64>().ok()? * 100 + part.parse::<u64>().ok()?)
 }
 
-fn checkout(text: &str) -> Option<CheckoutStatus> {
+pub fn checkout(text: &str) -> Option<CheckoutStatus> {
     let mut parts = text.split('\t');
     let counts = parts.next()?;
     // A "!" marks what Git did not tell to its end.
