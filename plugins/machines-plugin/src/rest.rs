@@ -512,6 +512,24 @@ async fn stop_unused(
     Ok(())
 }
 
+/// Stop a machine again that was off as nobody had used it since then, and was started only to look at
+/// it. One that somebody uses meanwhile runs on.
+pub async fn stop_again(provider: &Provider<'_>, id: &str, since: u64) -> Result<(), String> {
+    let on = &provider.info.provider_id;
+    let Some(_unused) = unused(on, id) else {
+        return Ok(());
+    };
+    let Some(machine) = provider.look_up(id).await?.filter(|it| !is_off(it)) else {
+        return Ok(());
+    };
+    let mut record = record::load(on, &machine).unwrap_or_default();
+    record.unused_since = Some(since);
+    record::save(provider, &machine, &record)?;
+    provider.stop(id).await?;
+    Idle::forget(on, id);
+    Ok(())
+}
+
 /// Stop a machine whose time is over, where its provider does not say that it does so.
 pub async fn end(
     providers: &Providers<'_>,

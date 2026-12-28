@@ -736,3 +736,59 @@ async fn nobody_begins_to_use_a_new_machine_between_the_look_and_its_end() {
     assert_eq!(given_up, Ok(()));
     assert_eq!(changes, ["delete web-m2"], "it is gone by then");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_machine_that_is_off_is_started_once_to_give_it_up() {
+    let begin = async || {
+        let _ = std::fs::remove_dir_all(record::directory());
+        let there = There::new("", Typed::default());
+        there.hands_over(now()).await.expect("asked for");
+        there.settles().await;
+        there.fleet.write("a", "states", "");
+        // Nobody used it for a while, so that it stopped.
+        let new = machine("web-m2", "web-m2");
+        let mut record = record::load("two", &new).unwrap_or_default();
+        record.unused_since = Some(now() - 3600);
+        let providers = there.fakes.providers();
+        let two = providers.named("two").await.expect("provider");
+        record::save(two, &new, &record).expect("saved");
+        drop(providers);
+        there.fakes.set("web-m2", MachineState::Stopped);
+        there.fakes.changes();
+        there
+    };
+    let did = |there: &There| {
+        let changes = there.fakes.changes().into_iter();
+        let words = changes.map(|did| did.split(' ').take(2).collect::<Vec<_>>().join(" "));
+        words.collect::<Vec<_>>()
+    };
+
+    // It tells that nobody used it.
+    let there = begin().await;
+    there.hands_over(there.ends - 200).await.expect("given up");
+    assert_eq!(did(&there), ["start web-m2", "delete web-m2"]);
+
+    // It does not tell, and is off again.
+    let there = begin().await;
+    there.fleet.write("web-m2", "unreachable", "");
+    let error = there.hands_over(there.ends - 200).await;
+    error.expect_err("nobody can tell");
+    assert_eq!(did(&there), ["start web-m2", "stop web-m2"]);
+    let new = record::load("two", &machine("web-m2", "web-m2")).expect("record");
+    assert!(new.unused_since.is_some(), "it starts when it is used");
+    // From then on it rests, and the user knows how to delete it.
+    there.hands_over(there.ends - 200).await.expect("it stays");
+    let new = start("web-m2");
+    let kept = new.kept.expect("shown");
+    assert!(kept.contains("`bcode machine delete web-m2`"), "{kept}");
+    assert_eq!((new.moves, Starts::here().orphans().len()), (None, 0));
+    there.hands_over(there.ends - 200).await.expect("over");
+    assert_eq!(did(&there), NOTHING);
+
+    // What is known here needs no start.
+    let there = begin().await;
+    Starts::here().has_task("two", "web-m2").expect("noted");
+    there.hands_over(there.ends - 200).await.expect("it stays");
+    assert_eq!(did(&there), NOTHING);
+    assert!(start("web-m2").kept.expect("shown").contains("task"));
+}

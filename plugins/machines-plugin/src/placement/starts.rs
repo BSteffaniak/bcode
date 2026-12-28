@@ -316,6 +316,9 @@ pub struct Start {
     /// Why its machine is still there although no work moves on to it. It is shown with the machine
     /// until that has something to do.
     pub kept: Option<String>,
+    /// UNIX-seconds time at which it was off and was started to find out whether anything is on it that
+    /// would be lost. That is done once.
+    pub woken: Option<u64>,
     /// The user gives it up while a process works on it.
     pub cancels: bool,
     /// Set for one that waits or did.
@@ -1512,6 +1515,11 @@ impl Starts {
                 start.note = None;
             }
         })
+    }
+
+    /// This machine is started now to find out whether it is used.
+    pub fn is_woken(&self, provider: &str, id: &str, now: u64) -> Result<(), String> {
+        self.follow(provider, id, |start| start.woken = Some(now))
     }
 
     /// No work moves on to this machine, which is still there, for this reason. With `for_now`, somebody

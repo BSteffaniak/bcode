@@ -181,6 +181,9 @@ pub async fn give_up(
     done
 }
 
+/// Why a machine stays on which an agent has something to do, whatever a look at it tells.
+const GOT_TASK: &str = "an agent got a task there";
+
 /// A machine that was made for work to move on to is one like any other from now on.
 fn stays(ready: &Start, name: &str, why: &str) -> Result<(), String> {
     eprintln!("{name}: nothing moves on to it, but it is not deleted: {why}");
@@ -188,15 +191,68 @@ fn stays(ready: &Start, name: &str, why: &str) -> Result<(), String> {
     Starts::here().is_kept(ready, &note, false)
 }
 
-/// Delete the machine that was made for work to move on to, unless somebody used it already.
+/// Delete the machine that was made for work to move on to, unless somebody used it already. One that is
+/// off is started for that once. When that does not tell it, it is off again and stays.
 async fn delete_unless_used(
     client: &BcodeClient,
     settings: &Settings,
     providers: &Providers<'_>,
     ready: &Start,
 ) -> Result<(), String> {
-    let starts = Starts::here();
     let owner = providers.named(&ready.commitment.provider).await?;
+    let id = ready.machine.as_deref().unwrap_or_default();
+    let machine = owner.look_up(id).await?;
+    let is_off = |machine: &&Machine| {
+        rest::unused_since(owner, machine).is_some() || owner.is_asleep(machine)
+    };
+    let Some(machine) = machine.as_ref().filter(is_off) else {
+        return delete_if_unused(client, settings, owner, ready).await;
+    };
+    let name = &machine.name;
+    if ready.tasks > 0 {
+        return stays(ready, name, GOT_TASK);
+    }
+    if ready.woken.is_some() {
+        let why = format!(
+            "it is off, and nobody could tell whether it is used. `bcode machine delete {name}` \
+             deletes it"
+        );
+        return stays(ready, name, &why);
+    }
+    Starts::here().is_woken(&owner.info.provider_id, id, crate::cli::now())?;
+    // One that sleeps wakes when it is reached, and falls asleep by itself.
+    let Some(since) = rest::unused_since(owner, machine) else {
+        return delete_if_unused(client, settings, owner, ready).await;
+    };
+    let starts = rest::keep_running(owner, machine, For::Moment);
+    let started = tokio::time::timeout(LOOK_WITHIN, Box::pin(starts)).await;
+    let started = started.unwrap_or_else(|_| {
+        let limit = seconds(LOOK_WITHIN);
+        Err(format!("{name} did not start within {limit}"))
+    });
+    let done = match started.map(drop) {
+        Ok(()) => delete_if_unused(client, settings, owner, ready).await,
+        Err(error) => Err(error),
+    };
+    let Err(error) = done else {
+        return Ok(());
+    };
+    match rest::stop_again(owner, id, since).await {
+        Ok(()) => Err(error),
+        Err(runs) => Err(format!(
+            "{error}. It was started for that and runs on: {runs}"
+        )),
+    }
+}
+
+/// The same for one that is not off.
+async fn delete_if_unused(
+    client: &BcodeClient,
+    settings: &Settings,
+    owner: &Provider<'_>,
+    ready: &Start,
+) -> Result<(), String> {
+    let starts = Starts::here();
     let id = ready.machine.clone().unwrap_or_default();
     let own = &*owner.info.provider_id;
     if let Some(machine) = owner.look_up(&id).await? {
@@ -211,7 +267,7 @@ async fn delete_unless_used(
             return Ok(());
         };
         if ready.tasks > 0 {
-            return stays(ready, name, "an agent got a task there");
+            return stays(ready, name, GOT_TASK);
         }
         let why = in_the_way(owner, &machine, ready.at)
             .await

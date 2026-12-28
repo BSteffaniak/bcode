@@ -1119,8 +1119,9 @@ when something changed, and twice shortly before the end.
   that it should not have cannot be taken back, nobody is interrupted before those four minutes. After ten failures,
   which take over an hour, the new machine is given up, and you are told why. When it cannot be deleted
   then, Bcode tries again, and `list` and the machine panel say that it is still there and why.
-* **A new one that nobody needs is deleted**, unless you used it already: with a session, an open terminal or work that
-  is only there, it stays as a machine of its own.
+* **A new one that nobody needs is deleted**, unless you used it already: with a task, a session, an open terminal or
+  work that is only there, it stays as a machine of its own. One that is off is started once to find that out. When
+  that does not tell, it is off again and stays, and you are told how to delete it.
 * **This computer moves it.** It has the sign-ins, so machines need no right to create others. A small
   process waits in the background for as long as there are such machines; Bcode and every
   `bcode machine` command start it when needed. When this computer was off at the end, it goes on as
