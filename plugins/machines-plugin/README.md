@@ -3,7 +3,7 @@
 `bcode machine` runs Bcode on remote machines. It is the same for every service: a plugin that
 serves `machine-provider/v1` adds its machines here. Bundled are
 [boat.dev](../boat-plugin/README.md), [GitHub Actions](../github-machines-plugin/README.md),
-[Fly.io Sprites](../sprites-plugin/README.md) and
+[GitHub Codespaces](../codespaces-plugin/README.md), [Fly.io Sprites](../sprites-plugin/README.md) and
 [computers you reach over SSH](../ssh-plugin/README.md). Each plugin can be disabled, and nothing
 else depends on them.
 
