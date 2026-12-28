@@ -25,6 +25,18 @@ case "$*" in
 esac
 "#;
 
+/// Tells the terminals of programs from one file, and all programs from another.
+const PS: &str =
+    "#!/bin/sh\ncase \"$*\" in *-A*) cat \"$HOME/all\" ;; *) cat \"$HOME/programs\" ;; esac\n";
+/// What a machine wrote down when it was new.
+const NOTED: &str = ".local/state/bcode/programs";
+/// What runs on one that is idle: the system, Bcode with an agent that is done, which a program of
+/// another name started, and a zombie.
+const RUNS: &str = "    1     0 /sbin/init\n    2     0 [kthreadd]\n    3     2 [kworker/0:1]\n   \
+                    10     1 sshd: me@notty\n   20     1 /home/me/.local/bin/bcode server\n   \
+                    21    20 node /opt/tool serve --stdio\n   22    21 /opt/tool-x serve --stdio\n   \
+                    23     1 [cargo] <defunct>\n";
+
 /// Machines that a start without a name made for the project, idle and with everything pushed.
 struct Idle {
     fleet: Fleet,
@@ -33,7 +45,11 @@ struct Idle {
 impl Idle {
     fn new<const N: usize>(names: [&'static str; N]) -> Self {
         let mut fleet = Fleet::new(names);
-        let reach = std::mem::take(&mut fleet.fake.reach);
+        let mut reach = std::mem::take(&mut fleet.fake.reach);
+        for word in &mut reach {
+            let with = "BCODE_PROC=\"$HOME/proc\"; export BCODE_PROC HOME";
+            *word = word.replace("export HOME", with);
+        }
         let machines = std::mem::take(&mut fleet.fake.machines);
         fleet.fake = Fake {
             machines,
@@ -48,9 +64,19 @@ impl Idle {
         let idle = Self { fleet };
         for name in names {
             idle.fleet.program(name, "bcode", BCODE);
-            idle.fleet
-                .program(name, "ps", "#!/bin/sh\ncat \"$HOME/programs\"\n");
+            for directory in [".local/state/bcode", "proc/21", "proc/22", "proc/40"] {
+                let directory = idle.fleet.home(name).join(directory);
+                std::fs::create_dir_all(directory).expect("directory");
+            }
+            idle.fleet.program(name, "ps", PS);
             idle.fleet.write(name, "programs", "?\n");
+            idle.fleet.write(name, "all", RUNS);
+            idle.fleet
+                .write(name, NOTED, "/sbin/init\nsshd: me@notty\n");
+            for agent in ["21", "22"] {
+                let file = format!("proc/{agent}/environ");
+                idle.fleet.write(name, &file, "HOME=/home/me\0");
+            }
             let home = idle.fleet.home(name);
             git(&home, &["clone", "-q", "../server", "web"]);
             Self::known(name, |_, _| {});
@@ -169,9 +195,38 @@ async fn an_idle_machine_is_used_again_and_never_by_two_tasks() {
 /// What makes a machine that is idle otherwise one that is left alone, and how that is told.
 type Reason = (&'static str, fn(&Idle));
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_machine_that_somebody_may_need_is_left_alone() {
-    let reasons: [Reason; 11] = [
+/// One more program runs there.
+fn runs(idle: &Idle, program: &str) {
+    idle.write("web-1", "all", &format!("{RUNS}{program}\n"));
+}
+
+#[test]
+fn a_machine_tells_what_was_started_since_it_was_new() {
+    let home = tempfile::tempdir().expect("home");
+    let does = |what: &str| {
+        let script = format!(
+            "tell() {{ echo \"$*\"; }}\n{}\n{what}",
+            include_str!("programs.sh")
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .env("HOME", home.path())
+            .env_remove("XDG_STATE_HOME")
+            .output()
+            .expect("shell");
+        String::from_utf8(output.stdout).expect("text")
+    };
+    assert_eq!(does("programs"), "programs\n", "it was never noted");
+    does("note_programs");
+    // Other tests start programs too, but none of this name.
+    does("cp \"$(command -v sleep)\" \"$HOME/bench-of-this-test\"");
+    assert!(!does("programs").contains("bench-of-this-test"));
+    does("nohup \"$HOME/bench-of-this-test\" 2 >/dev/null 2>&1 &");
+    assert!(does("programs").contains("program bench-of-this-test\n"));
+}
+
+fn reasons() -> [Reason; 18] {
+    [
         ("an agent works there", |idle| {
             idle.write("web-1", "state", "queued");
         }),
@@ -183,6 +238,26 @@ async fn a_machine_that_somebody_may_need_is_left_alone() {
         }),
         ("a terminal is open there", |idle| {
             idle.write("web-1", "programs", "?\npts/0\n");
+        }),
+        ("a program runs there: bench", |idle| {
+            runs(idle, "40 1 ./bench --all");
+        }),
+        // An agent that is done did not end it.
+        ("a program runs there: bench", |idle| {
+            runs(idle, "40 22 /home/me/web/bench --all");
+        }),
+        ("a program runs there: cargo", |idle| {
+            runs(idle, "40 20 cargo bench");
+            idle.write("web-1", "proc/40/environ", "A=1\0BCODE_SESSION_ID=x\0");
+        }),
+        ("nobody knows which programs run there", |idle| {
+            std::fs::remove_file(idle.fleet.home("web-1").join(NOTED)).expect("removed");
+        }),
+        ("1 uncommitted file in ~/web/.claude/worktrees/x", |idle| {
+            let web = idle.fleet.home("web-1").join("web");
+            git(&web, &["worktree", "add", "-q", ".claude/worktrees/x"]);
+            idle.write("web-1", "web/.claude/worktrees/x/new", "text");
+            idle.write("web-1", "web/.git/info/exclude", ".claude\n");
         }),
         ("1 uncommitted file in ~/web", |idle| {
             idle.write("web-1", "web/new", "text");
@@ -206,8 +281,22 @@ async fn a_machine_that_somebody_may_need_is_left_alone() {
         ("set up in another way", |_| {
             Idle::known("web-1", |record, _| record.with = vec!["tools".to_owned()]);
         }),
+        ("set up in another way", |_| {
+            Idle::known("web-1", |record, _| {
+                record.instructions = vec!["Only for that task.".to_owned()];
+            });
+        }),
+        ("set up in another way", |_| {
+            Idle::known("web-1", |record, _| {
+                record.agent.model = Some("other".to_owned());
+            });
+        }),
         ("connection", |idle| idle.write("web-1", "unreachable", "")),
-    ];
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_somebody_may_need_is_left_alone() {
     let idle = Idle::new(["web-1"]);
     let fakes = idle.fakes();
     let told = async || {
@@ -239,7 +328,7 @@ async fn a_machine_that_somebody_may_need_is_left_alone() {
             .contains("web-1 is idle, and everything there is pushed")
     );
     let home = idle.fleet.home("web-1");
-    for (why, change) in reasons {
+    for (why, change) in reasons() {
         change(&idle);
         let told = told().await;
         if why != "connection" {
@@ -255,6 +344,8 @@ async fn a_machine_that_somebody_may_need_is_left_alone() {
         git(&home, &["clone", "-q", "../server", "web"]);
         idle.write("web-1", "state", "");
         idle.write("web-1", "programs", "?\n");
+        idle.write("web-1", "all", RUNS);
+        idle.write("web-1", NOTED, "/sbin/init\nsshd: me@notty\n");
         let _ = std::fs::remove_file(home.join("unreachable"));
         Idle::known("web-1", |_, _| {});
     }
@@ -446,8 +537,8 @@ async fn one_that_sleeps_is_woken_only_when_no_other_will_do() {
             .filter(|name| idle.fleet.home(name).join("looked").exists())
     };
     for name in names {
-        let looks = "#!/bin/sh\ntouch \"$HOME/looked\"\necho '?'\n";
-        idle.fleet.program(name, "ps", looks);
+        let looks = PS.replace("case", "touch \"$HOME/looked\"\ncase");
+        idle.fleet.program(name, "ps", &looks);
     }
     let new = gets("", &fakes, &[]).await.expect("new");
     assert_eq!((new.again(), woken().count()), (None, 3));

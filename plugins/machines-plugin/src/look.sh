@@ -80,7 +80,7 @@ count() {
 
 look_at_checkouts() {
     tab=$(printf '\t')
-    checkouts | {
+    checkouts "${elsewhere:-}" | {
         looked=0
         branches=
         while IFS= read -r at; do

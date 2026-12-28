@@ -9,7 +9,7 @@ const LIMIT: Duration = Duration::from_secs(30);
 const LOOK: &str = concat!(
     include_str!("checkouts.sh"),
     r#"cd
-checkouts | while IFS= read -r at; do
+checkouts all | while IFS= read -r at; do
     changed=$(git -C "$at" status --porcelain 2>/dev/null </dev/null | wc -l)
     commits=$(git -C "$at" rev-list HEAD --branches --not --remotes 2>/dev/null </dev/null | wc -l)
     stashes=$(git -C "$at" stash list 2>/dev/null </dev/null | wc -l)
@@ -26,6 +26,15 @@ pub async fn on(provider: &Provider<'_>, machine: &Machine) -> Result<String, St
         .await
         .unwrap_or_else(|_| Err(format!("{} did not answer", machine.name)))?;
     Ok(described(&output))
+}
+
+/// A directory of a machine for people. One in its home directory is told from there.
+pub fn placed(directory: &str) -> String {
+    if directory.starts_with('/') {
+        directory.to_owned()
+    } else {
+        format!("~/{directory}")
+    }
 }
 
 fn described(output: &str) -> String {
@@ -56,7 +65,7 @@ fn described(output: &str) -> String {
         if !found.is_empty() {
             // Text from a machine must not control this terminal.
             let directory = directory.replace(char::is_control, " ");
-            let _ = write!(text, "\n  ~/{directory}: {}", found.join(", "));
+            let _ = write!(text, "\n  {}: {}", placed(&directory), found.join(", "));
         }
     }
     text
@@ -102,6 +111,38 @@ mod tests {
         );
         let found = described(&sh(home, LOOK));
         assert_eq!(found, "\n  ~/work/two words: 2 commits, 1 changed file");
+    }
+
+    #[test]
+    fn worktrees_count_wherever_they_are() {
+        let directory = tempfile::tempdir().expect("directory");
+        let home = directory.path().join("home");
+        std::fs::create_dir(&home).expect("home");
+        sh(
+            &home,
+            r#"
+            git init -q --bare .origin
+            git clone -q .origin web 2>/dev/null
+            cd web
+            git -c user.name=a -c user.email=a@b commit -q --allow-empty -m one
+            git push -q origin HEAD 2>/dev/null
+            for at in .claude/worktrees/x a/b/c/d/deep ../../outside gone; do
+                git worktree add -q --detach "$at"
+                echo >"$at/file"
+            done
+            rm -r gone
+            "#,
+        );
+        let found = described(&sh(&home, LOOK));
+        let outside = directory.path().canonicalize().expect("path");
+        let outside = outside.join("outside").display().to_string();
+        for at in ["~/web/.claude/worktrees/x", "~/web/a/b/c/d/deep", &outside] {
+            assert!(
+                found.contains(&format!("\n  {at}: 1 changed file")),
+                "{found}"
+            );
+        }
+        assert!(!found.contains("gone"), "{found}");
     }
 
     #[test]

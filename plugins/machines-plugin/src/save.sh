@@ -22,6 +22,14 @@ unsaved() {
     printf '%s\n' "$1" >>"$new/unsaved"
 }
 
+# Whether the worktree $1, which is outside of the home directory, has nothing that is only there. Its
+# branch is saved with the others.
+is_empty() {
+    changed=$(git -C "$1" status --porcelain 2>&1) && [ -z "$changed" ] || return 1
+    git -C "$1" symbolic-ref -q HEAD >/dev/null ||
+        [ -z "$(git -C "$1" rev-list -n 1 HEAD --not --branches --remotes 2>&1)" ]
+}
+
 # Describe the checkout $1 in the directory $2: where it is from, and a bundle of what no remote has.
 # The last commit in it holds every file as it is, the one before it what was staged.
 checkout() {
@@ -124,8 +132,15 @@ save() {
     mkdir -p "$new/checkouts" || return 1
     printf '%s\n' "$home" >"$new/home"
     number=0
-    checkouts >"$d/found" || return 1
+    checkouts all >"$d/found" || return 1
     while IFS= read -r at; do
+        case $at in
+        /*)
+            # Nobody knows whether there is such a place on another machine.
+            is_empty "$at" </dev/null || unsaved "$at"
+            continue
+            ;;
+        esac
         number=$((number + 1))
         (checkout "$at" "$new/checkouts/$number") </dev/null || {
             unsaved "$at"

@@ -2,7 +2,7 @@
 //! may still need: what a look does not tell counts as no.
 use crate::{
     cli::{Create, now, printable, refresh_one},
-    config::{self, Settings},
+    config::{self, AgentConfig, Settings},
     find::Answers,
     look::{self, checkout},
     placement::{
@@ -15,7 +15,8 @@ use crate::{
     providers::Provider,
     record::{self, Claim, Record},
     rest,
-    setup::{login, quote, remote_within},
+    setup::{self, login, remote, remote_within},
+    unsaved,
     work::{IN_USE, LookedOver, MOST_SESSIONS},
 };
 use bcode_client::BcodeClient;
@@ -40,6 +41,22 @@ marks() {
 }
 "#;
 
+/// Tells which programs run there that somebody may still need.
+const PROGRAMS: &str = include_str!("programs.sh");
+
+/// Have a new machine remember which programs run there before anybody uses it, which are not those
+/// of a task. One that cannot is not used again.
+pub async fn note_programs(provider: &Provider<'_>, machine: &Machine) {
+    let command = login(&format!("{PROGRAMS}\nnote_programs"));
+    if let Err(error) = remote(provider, machine, &command, &[]).await {
+        eprintln!(
+            "{}: later tasks do not use it again, as it cannot tell what runs there: {}",
+            machine.name,
+            printable(&error)
+        );
+    }
+}
+
 /// The user's command line in the machine's login shell, which leaves a mark there for as long as it
 /// runs, by its process. What it prints as errors ends as [`setup::login_shell_marked`] says.
 pub fn marked(command: &str) -> String {
@@ -51,8 +68,9 @@ pub fn marked(command: &str) -> String {
 /// The script that tells whether a machine can be used again.
 pub fn script() -> String {
     format!(
-        "{}\n{IN_USE}\n{MARKS}\ncd || exit\nbegan=$(date +%s)\nno_requests=1\nin_use {MOST_SESSIONS}\n\
-         terminals\nsessions {MOST_SESSIONS}\nmarks\nlook_at_checkouts\ntell end",
+        "{}\n{IN_USE}\n{MARKS}\n{PROGRAMS}\ncd || exit\nbegan=$(date +%s)\nno_requests=1\nelsewhere=all\n\
+         in_use {MOST_SESSIONS}\nterminals\nsessions {MOST_SESSIONS}\nmarks\nprograms\n\
+         look_at_checkouts\ntell end",
         look::SCRIPT
     )
 }
@@ -84,6 +102,7 @@ impl From<&str> for Against {
 fn judged(output: &str) -> Result<(), Against> {
     let told = LookedOver::read(output);
     let (mut is_whole, mut has_command) = (false, false);
+    let mut program = None;
     let mut left = Vec::new();
     for line in output.lines() {
         let Some(line) = line.strip_prefix("--- ") else {
@@ -93,6 +112,10 @@ fn judged(output: &str) -> Result<(), Against> {
         match what {
             "end" => is_whole = true,
             "command" => has_command = true,
+            "program" => program = Some(format!("a program runs there: {}", printable(rest))),
+            "programs" => {
+                program = program.or_else(|| Some("nobody knows which programs run there".into()));
+            }
             "more" => left.push("more checkouts than could be looked at".to_owned()),
             "checkout" => match checkout(rest) {
                 Some(one) => left.extend(left_in(&one)),
@@ -116,6 +139,9 @@ fn judged(output: &str) -> Result<(), Against> {
     }
     if has_command {
         return Err("a command runs there".into());
+    }
+    if let Some(program) = program {
+        return Err(program.into());
     }
     if !left.is_empty() {
         return Err(Against {
@@ -150,7 +176,11 @@ fn left_in(one: &CheckoutStatus) -> Option<String> {
     }
     (!counts.is_empty()).then(|| {
         let directory = printable(&one.directory);
-        format!("{} in ~/{directory}", counts.join(" and "))
+        format!(
+            "{} in {}",
+            counts.join(" and "),
+            unsaved::placed(&directory)
+        )
     })
 }
 
@@ -201,8 +231,13 @@ impl There<'_, '_> {
         if self.record.moving.is_some() || is_prepared {
             return Err("its work moves on".into());
         }
-        // Without a record nobody knows what it was set up with.
+        // What one task was given stays with its machine. Without a record nobody knows what it was
+        // set up with.
+        let its = &self.record.agent;
         let is_alike = self.record.with == fresh.with
+            && (*its == AgentConfig::default() || *its == fresh.agent)
+            && self.record.instructions.is_empty()
+            && !self.record.plain
             && fresh.claude.is_none_or(|it| self.record.claude == Some(it))
             && self.record.layer.as_deref().unwrap_or_default().is_empty();
         if !is_alike {
