@@ -110,15 +110,11 @@ pub fn presentation_with_config(
                 )
                 .expect("fixture manifests parse");
                 let host = load_static(&selected).expect("fixture plugins load");
-                let deployments = super::static_frontend_deployments(&host, plugins)
-                    .expect("fixture manifests parse");
-                super::PluginTuiPresentation::with_selected_frontend_deployments(
-                    host.into(),
-                    visual_adapters,
-                    deployments,
-                    None,
-                )
-                .expect("fixture frontends load")
+                let frontends =
+                    super::frontend_deployments(&host, plugins, std::collections::BTreeMap::new())
+                        .expect("fixture manifests parse");
+                super::PluginTuiPresentation::deploy(host.into(), visual_adapters, frontends, None)
+                    .expect("fixture frontends load")
             })
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))

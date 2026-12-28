@@ -601,6 +601,12 @@ pub struct SelectedFrontendDeployment {
     pub config: bcode_plugin::ResolvedPluginConfig,
 }
 
+/// The frontends of the loaded plugins, and those that cannot be deployed.
+struct FrontendDeployments {
+    deployments: Vec<SelectedFrontendDeployment>,
+    left_out: Vec<bcode_plugin_sdk::definition::LeftOutFrontend>,
+}
+
 impl PluginTuiPresentation {
     /// Activate explicit static/native frontend deployments on the blocking preparation worker.
     /// Never infers frontend executable selection from a backend logical identity.
@@ -609,7 +615,7 @@ impl PluginTuiPresentation {
     /// [`Self::left_out_frontends`] names it. The others are admitted.
     ///
     /// # Errors
-    /// Returns missing-runtime, unloaded-owner, duplicate-owner or adapter admission errors.
+    /// Returns missing-runtime, unloaded-owner or duplicate-owner errors.
     ///
     /// # Panics
     /// Panics if called from within an asynchronous execution context instead of a blocking
@@ -620,6 +626,28 @@ impl PluginTuiPresentation {
         deployments: Vec<SelectedFrontendDeployment>,
         portable: Option<&dyn bcode_plugin_sdk::definition::PortableFrontendAdapter>,
     ) -> Result<Self, PluginLoadError> {
+        Self::deploy(
+            runtime,
+            visual_adapter_config,
+            FrontendDeployments {
+                deployments,
+                left_out: Vec::new(),
+            },
+            portable,
+        )
+    }
+
+    /// [`Self::with_selected_frontend_deployments`], with the frontends already left out.
+    fn deploy(
+        runtime: PluginRuntimeHost,
+        visual_adapter_config: bcode_config::TuiVisualAdapterConfig,
+        frontends: FrontendDeployments,
+        portable: Option<&dyn bcode_plugin_sdk::definition::PortableFrontendAdapter>,
+    ) -> Result<Self, PluginLoadError> {
+        let FrontendDeployments {
+            deployments,
+            mut left_out,
+        } = frontends;
         let handle =
             tokio::runtime::Handle::try_current().map_err(|_| PluginLoadError::TuiSurfaceOpen {
                 plugin_id: "<frontend>".to_owned(),
@@ -627,7 +655,6 @@ impl PluginTuiPresentation {
             })?;
         let built_in = dynamic::DynamicFrontendAdapter::new(handle.clone());
         let mut instances = Vec::<bcode_plugin::LoadedPlugin>::new();
-        let mut left_out = Vec::new();
         let mut bundled = BTreeSet::new();
         for SelectedFrontendDeployment {
             manifest,
@@ -678,7 +705,12 @@ impl PluginTuiPresentation {
                 plugin_id: "<frontend>".to_owned(),
                 message: "dynamic frontend views unavailable".to_owned(),
             })?;
-        for view in views {
+        for (plugin_id, view) in views {
+            // One left out after its views were built does not display.
+            if !presentation.selected_frontends.contains_key(&plugin_id) {
+                view.close();
+                continue;
+            }
             presentation
                 .retain_frontend(view)
                 .map_err(|_| PluginLoadError::TuiSurfaceOpen {
@@ -748,15 +780,16 @@ impl PluginTuiPresentation {
 
     /// Resolve explicitly deployed frontend instances against their actual selected artifacts.
     /// Both static and native deployments use the same selected extension port. Dynamic sources
-    /// require an installed rich adapter; absence is an error, never bundled replacement.
+    /// require an installed rich adapter.
     ///
     /// A frontend whose contracts do not fit this host, such as one built for another version of
-    /// the terminal surface contract, is deactivated and left out, never run;
-    /// [`Self::left_out_frontends`] names it. The others are admitted.
+    /// the terminal surface contract, is deactivated and left out, never run. So is one that
+    /// has no registry for this host or rejects its configuration. None is replaced by a bundled
+    /// one; [`Self::left_out_frontends`] names them. The others are admitted.
     ///
     /// # Errors
-    /// Rejects duplicate/unloaded owners, backend-role instances, a missing rich adapter and
-    /// adapters rejecting configuration. Instances remain retained through presentation teardown.
+    /// Rejects duplicate/unloaded owners and backend-role instances. Instances remain retained
+    /// through presentation teardown.
     pub async fn with_selected_frontends(
         runtime: PluginRuntimeHost,
         visual_adapter_config: bcode_config::TuiVisualAdapterConfig,
@@ -814,48 +847,59 @@ impl PluginTuiPresentation {
                     });
                 }
                 let owner = instance.frontend_extensions()?;
-                let left_out = match owner.descriptor().await {
-                    Ok(descriptor) => descriptor.left_out_frontend(),
-                    Err(error) => Some(bcode_plugin_sdk::definition::LeftOutFrontend {
-                        plugin_id: id.clone(),
-                        reason: load_failed(&error.message),
-                        bundled: false,
-                    }),
-                };
-                if let Some(mut left_out) = left_out {
-                    left_out.bundled = bundled.contains(&id);
-                    presentation.left_out_frontends.push(left_out);
-                    // Failed cleanup keeps the instance, so that teardown retries it.
-                    if instance.deactivate().is_ok() {
-                        retired.insert(id);
+                match Self::admit_frontend(&owner, portable).await {
+                    Ok(frontend) => {
+                        presentation.selected_frontends.insert(id, frontend);
                     }
-                    continue;
+                    Err(reason) => {
+                        presentation.left_out_frontends.push(
+                            bcode_plugin_sdk::definition::LeftOutFrontend {
+                                bundled: bundled.contains(&id),
+                                plugin_id: id.clone(),
+                                reason,
+                            },
+                        );
+                        // Failed cleanup keeps the instance, so that teardown retries it.
+                        if instance.deactivate().is_ok() {
+                            retired.insert(id);
+                        }
+                    }
                 }
-                let frontend = owner.resolve_frontend(portable).await.map_err(|_| {
-                    PluginLoadError::TuiSurfaceOpen {
-                        plugin_id: id.clone(),
-                        message: "selected frontend registry or rich adapter unavailable"
-                            .to_owned(),
-                    }
-                })?;
-                presentation.selected_frontends.insert(id, frontend);
             }
             instances.retain(|instance| !retired.contains(&instance.manifest().id));
         }
         for left_out in &presentation.left_out_frontends {
             tracing::warn!("{left_out}");
         }
-        for (id, frontend) in &presentation.selected_frontends {
-            frontend
-                .registry()
-                .map_err(|_| PluginLoadError::PluginNotLoaded(id.clone()))?
-                .configure(&bcode_plugin_sdk::tui::PluginTuiPresentationConfiguration::default())
-                .map_err(|_| PluginLoadError::TuiSurfaceOpen {
-                    plugin_id: id.clone(),
-                    message: "frontend configuration rejected".to_owned(),
-                })?;
-        }
         Ok(presentation)
+    }
+
+    /// The frontend `owner` serves, ready for use, or why this host has none of it.
+    async fn admit_frontend(
+        owner: &bcode_plugin_sdk::definition::ProductExtensions,
+        portable: Option<&dyn bcode_plugin_sdk::definition::PortableFrontendAdapter>,
+    ) -> Result<
+        bcode_plugin_sdk::definition::SelectedProductFrontend,
+        bcode_plugin_sdk::definition::FrontendLeftOutReason,
+    > {
+        let descriptor = owner
+            .descriptor()
+            .await
+            .map_err(|error| load_failed(&error.message))?;
+        if let Some(left_out) = descriptor.left_out_frontend() {
+            return Err(left_out.reason);
+        }
+        let frontend = owner
+            .resolve_frontend(portable)
+            .await
+            .map_err(|error| load_failed(&error.message))?;
+        frontend
+            .registry()
+            .map_err(|error| load_failed(&error.message))?
+            .configure(&bcode_plugin_sdk::tui::PluginTuiPresentationConfiguration::default())
+            // The adapter's own words are private to it.
+            .map_err(|_| load_failed(&"it rejects this host's configuration"))?;
+        Ok(frontend)
     }
 
     /// Selected frontends left out because they do not load or their contracts do not fit.
@@ -2601,10 +2645,17 @@ fn load_presentation_fallback(
 
 /// Load persistent presentation state for TUI client-side visual adapters.
 ///
-/// Every selected statically bundled plugin that contributes TUI surfaces, visual adapters or
-/// composer contributions, or declares `tui_frontend`, is deployed as its own frontend component
-/// from its shared definition, beside the backend instance that serves its tools. Discovered
-/// dynamic plugins keep reaching their adapters through the backend's TUI visual service.
+/// Each selected plugin's frontend comes from where its backend comes from, and is deployed as a
+/// component of its own beside that backend:
+///
+/// * A bundled plugin that contributes TUI surfaces, visual adapters or composer contributions, or
+///   declares `tui_frontend`, has the frontend of its shared definition.
+/// * A dynamic plugin has the frontend component installed with it, if any. Without one, or with
+///   one that does not serve them, its visual adapters are reached through the backend's TUI
+///   visual service.
+///
+/// Neither is ever replaced by the other: an installed frontend that cannot be used is one of
+/// [`PluginTuiPresentation::left_out_frontends`].
 ///
 /// # Errors
 ///
@@ -2619,46 +2670,96 @@ pub fn load_default_presentation_with_static_bundled(
     visual_adapter_config: bcode_config::TuiVisualAdapterConfig,
     static_plugins: &[StaticBundledPlugin],
 ) -> Result<PluginTuiPresentation, PluginLoadError> {
-    let host = load_default_host_with_static_bundled(selection, static_plugins)?;
-    let deployments = static_frontend_deployments(&host, static_plugins)?;
-    PluginTuiPresentation::with_selected_frontend_deployments(
-        PluginRuntimeHost::from(host),
+    load_presentation_in_roots(
+        selection,
         visual_adapter_config,
-        deployments,
-        None,
+        static_plugins,
+        &bcode_plugin::default_plugin_roots(),
     )
 }
 
-/// The frontends of the plugins `host` loaded, from their definitions in `static_plugins`.
-fn static_frontend_deployments(
+/// [`load_default_presentation_with_static_bundled`], with the plugins installed in `roots`.
+fn load_presentation_in_roots(
+    selection: &bcode_plugin::PluginSelection,
+    visual_adapter_config: bcode_config::TuiVisualAdapterConfig,
+    static_plugins: &[StaticBundledPlugin],
+    roots: &[std::path::PathBuf],
+) -> Result<PluginTuiPresentation, PluginLoadError> {
+    let discovered = bcode_plugin::discover_plugins_in_roots(roots)?;
+    let installed = bcode_plugin::frontends_installed_with(&discovered)?;
+    let host = bcode_plugin_config::load_plugin_host(
+        selection,
+        discovered,
+        static_plugins,
+        BTreeMap::new(),
+    )?;
+    let frontends = frontend_deployments(&host, static_plugins, installed)?;
+    PluginTuiPresentation::deploy(host.into(), visual_adapter_config, frontends, None)
+}
+
+/// The frontend of each plugin `host` loaded, by the packaging of the backend that was loaded:
+/// from `static_plugins` for a bundled one, from `installed` for a dynamic library.
+fn frontend_deployments(
     host: &PluginHost,
     static_plugins: &[StaticBundledPlugin],
-) -> Result<Vec<SelectedFrontendDeployment>, PluginLoadError> {
+    mut installed: BTreeMap<String, Result<bcode_plugin::RegisteredPlugin, PluginLoadError>>,
+) -> Result<FrontendDeployments, PluginLoadError> {
     let definitions: BTreeMap<String, StaticBundledPlugin> =
         bcode_plugin::static_bundled_plugin_ids(static_plugins)?
             .into_iter()
             .zip(static_plugins.iter().copied())
             .collect();
-    Ok(host
-        .loaded_plugins()
-        .iter()
-        .filter_map(|plugin| {
-            let manifest = plugin.manifest();
+    let mut deployments = Vec::new();
+    let mut left_out = Vec::new();
+    for plugin in host.loaded_plugins() {
+        let manifest = plugin.manifest();
+        let (manifest, deployment) = if plugin.is_dynamic_library() {
+            let Some(frontend) = installed.remove(&manifest.id) else {
+                continue;
+            };
+            let checked = frontend.and_then(|frontend| {
+                let library = bcode_plugin::check_registered_plugin_before_load(&frontend)?;
+                Ok((frontend.manifest, library))
+            });
+            match checked {
+                Ok((manifest, library)) => {
+                    (manifest, bcode_plugin::FrontendDeployment::Native(library))
+                }
+                Err(error) => {
+                    left_out.push(bcode_plugin_sdk::definition::LeftOutFrontend {
+                        plugin_id: manifest.id.clone(),
+                        reason: load_failed(&error),
+                        bundled: false,
+                    });
+                    continue;
+                }
+            }
+        } else {
             if manifest.tui_surfaces.is_empty()
                 && manifest.visual_adapters.is_empty()
                 && manifest.composer_contributions.is_empty()
                 && !manifest.tui_frontend
             {
-                return None;
+                continue;
             }
-            let definition = definitions.get(&manifest.id)?.definition();
-            Some(SelectedFrontendDeployment {
-                manifest: manifest.clone(),
-                deployment: bcode_plugin::FrontendDeployment::Static(definition()),
-                config: plugin.config().clone(),
-            })
-        })
-        .collect())
+            let Some(bundled) = definitions.get(&manifest.id) else {
+                continue;
+            };
+            (
+                manifest.clone(),
+                bcode_plugin::FrontendDeployment::Static(bundled.definition()()),
+            )
+        };
+        deployments.push(SelectedFrontendDeployment {
+            manifest,
+            deployment,
+            config: plugin.config().clone(),
+        });
+    }
+    Ok(FrontendDeployments {
+        deployments,
+        left_out,
+    })
 }
 
 /// Load the default local plugin runtime for TUI client-side services.
@@ -3682,6 +3783,9 @@ library = "libcomposer_fixture.dylib"
         })
         .await
         .unwrap();
+        let [(_, view)] = views.as_slice() else {
+            panic!("one frontend has one view");
+        };
         let command = registry.frontend_command("probe").unwrap();
         command.invoke().unwrap();
         let text = tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -3715,7 +3819,7 @@ library = "libcomposer_fixture.dylib"
         let area = bmux_tui::geometry::Rect::new(0, 0, 4, 1);
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
-                views[0].begin_display();
+                view.begin_display();
                 let mut buffer = bmux_tui::buffer::Buffer::empty(area);
                 let mut frame = bmux_tui::frame::Frame::new(&mut buffer);
                 surface.render_with_host(
@@ -3725,8 +3829,7 @@ library = "libcomposer_fixture.dylib"
                     &host,
                 );
                 if !frame.hits().regions().is_empty() {
-                    views[0]
-                        .display_succeeded(frame.hits(), frame.selection())
+                    view.display_succeeded(frame.hits(), frame.selection())
                         .unwrap();
                     break;
                 }
@@ -3750,16 +3853,14 @@ library = "libcomposer_fixture.dylib"
         // drain_effects returns the command separately. Both must be delivered once.
         assert_eq!(surface.drain_effects(&host).await, PluginTuiAction::Redraw);
         assert_eq!(surface.drain_effects(&host).await, PluginTuiAction::None);
-        views[0].display_failed();
+        view.display_failed();
         surface.handle_event_result(
             &bmux_tui::event::Event::User("must-not-run".to_owned()),
             &host,
         );
         assert_eq!(surface.drain_effects(&host).await, PluginTuiAction::None);
         drop(surface);
-        for view in &views {
-            view.close();
-        }
+        view.close();
         registry.shutdown_frontend_commands();
         tokio::task::spawn_blocking(move || instance.deactivate().unwrap())
             .await
@@ -4947,6 +5048,242 @@ library = "libcomposer_fixture.dylib"
         assert!(buffer.cells().iter().all(|cell| cell.symbol != "H"));
     }
 
+    const HELLO: &str = "example.hello";
+
+    fn static_hello() -> StaticBundledPlugin {
+        StaticBundledPlugin::from_definition(
+            include_str!("../../../examples/hello-plugin/bcode-plugin.toml"),
+            bcode_hello_plugin::plugin_definition,
+        )
+    }
+
+    /// The hello plugin's directory in the packaged root of one of its components.
+    fn packaged_hello(component: &str) -> std::path::PathBuf {
+        let variable = format!("BCODE_HELLO_{}_PLUGIN_ROOT", component.to_uppercase());
+        let root = std::env::var_os(&variable).unwrap_or_else(|| {
+            panic!(
+                "{variable} selects the installed hello {component}; package it with `python3 scripts/package-plugin-fixtures.py` (cargo nextest runs it)"
+            )
+        });
+        std::path::PathBuf::from(root).join(HELLO).join(component)
+    }
+
+    /// Install the packaged hello `components` in `root`, as one plugin.
+    fn install_hello(root: &std::path::Path, components: &[&str]) {
+        for component in components {
+            copy_directory(
+                &packaged_hello(component),
+                &root.join(HELLO).join(component),
+            );
+        }
+    }
+
+    fn copy_directory(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let to = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_directory(&entry.path(), &to);
+            } else {
+                std::fs::hard_link(entry.path(), &to)
+                    .or_else(|_| std::fs::copy(entry.path(), &to).map(|_| ()))
+                    .unwrap();
+            }
+        }
+    }
+
+    /// What production loads with `roots` as its plugin roots, on its blocking worker.
+    async fn load_in_roots(
+        roots: &[&std::path::Path],
+        static_plugins: Vec<StaticBundledPlugin>,
+    ) -> PluginTuiPresentation {
+        let roots = roots
+            .iter()
+            .map(|root| root.to_path_buf())
+            .collect::<Vec<_>>();
+        tokio::task::spawn_blocking(move || {
+            load_presentation_in_roots(
+                &bcode_plugin::PluginSelection::all_enabled(),
+                bcode_config::TuiVisualAdapterConfig::default(),
+                &static_plugins,
+                &roots,
+            )
+            .expect("the installed plugins load")
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Whether each deployed frontend runs from a dynamic library, by plugin.
+    fn deployed(presentation: &PluginTuiPresentation) -> BTreeMap<String, bool> {
+        presentation
+            .frontend_instances
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|frontend| {
+                (
+                    frontend.manifest().id.clone(),
+                    frontend.is_dynamic_library(),
+                )
+            })
+            .collect()
+    }
+
+    fn probe_request() -> PluginTuiSurfaceOpenRequest {
+        PluginTuiSurfaceOpenRequest {
+            instance_id: "probe".to_owned(),
+            repo_path: None,
+            session_id: None,
+            target: None,
+            options: serde_json::Value::Null,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn installed_frontend_draws_its_surface_in_the_production_presentation() {
+        let root = tempfile::tempdir().unwrap();
+        install_hello(root.path(), &["backend", "frontend"]);
+        let presentation = load_in_roots(&[root.path()], Vec::new()).await;
+        assert_eq!(presentation.left_out_frontends(), []);
+        assert_eq!(
+            deployed(&presentation),
+            BTreeMap::from([(HELLO.to_owned(), true)])
+        );
+        let mut surface = open_native_hello(&presentation).await;
+        let (redraw, _receiver) = tokio::sync::mpsc::channel(1);
+        let host = bcode_plugin_sdk::tui::TokioPluginTuiHost::current(redraw);
+        let area = bmux_tui::geometry::Rect::new(0, 0, 4, 1);
+        wait_for_native_hello_projection(&presentation, surface.as_mut(), &host, area).await;
+        drop(surface);
+        drop(presentation);
+    }
+
+    /// The portable frontend serves no visual adapters: those stay with the backend's service.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn installed_plugins_render_visuals_through_their_backend_service() {
+        for components in [&["backend"][..], &["backend", "frontend"]] {
+            let root = tempfile::tempdir().unwrap();
+            install_hello(root.path(), components);
+            let presentation = load_in_roots(&[root.path()], Vec::new()).await;
+            assert_eq!(presentation.left_out_frontends(), []);
+            assert_eq!(deployed(&presentation).len(), components.len() - 1);
+            let visual = || {
+                presentation.routed_visual(
+                    "call",
+                    1,
+                    "bcode.shell.run",
+                    1,
+                    Some("bcode.shell"),
+                    &serde_json::json!({}),
+                    &bcode_plugin_sdk::tui::PluginTuiVisualRenderContext::new(
+                        80,
+                        bcode_plugin_sdk::tui::PluginTuiDiffLayout::Unified,
+                        None,
+                    ),
+                )
+            };
+            assert!(visual().is_none(), "requested from the service");
+            wait_for_dynamic_completion(&presentation);
+            assert_eq!(visual().expect("rendered").route.plugin_id, HELLO);
+            drop(presentation);
+        }
+    }
+
+    /// A frontend that cannot be used is named, and neither the bundled one nor any other
+    /// takes its place.
+    #[tokio::test(flavor = "current_thread")]
+    async fn installed_frontend_that_does_not_load_is_left_out() {
+        let root = tempfile::tempdir().unwrap();
+        install_hello(root.path(), &["backend", "frontend"]);
+        let artifacts = root.path().join(HELLO).join("frontend");
+        let artifact = std::fs::read_dir(&artifacts)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap();
+        let library = std::fs::read_dir(&artifact)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|kind| kind == std::env::consts::DLL_EXTENSION)
+            })
+            .unwrap();
+        // A link to the shared fixture: replace it, never write through it.
+        std::fs::remove_file(&library).unwrap();
+        std::fs::write(&library, b"not a library").unwrap();
+        let presentation = load_in_roots(&[root.path()], Vec::new()).await;
+        let [left_out] = presentation.left_out_frontends() else {
+            panic!("one frontend is left out: {presentation:?}");
+        };
+        assert_eq!(
+            (left_out.plugin_id.as_str(), left_out.bundled),
+            (HELLO, false)
+        );
+        let message = left_out.to_string();
+        assert!(message.contains("could not be loaded"), "{message}");
+        assert_eq!(deployed(&presentation), BTreeMap::new());
+        let opened = presentation
+            .open_surface(HELLO, "hello-probe", probe_request())
+            .await;
+        assert!(opened.err().unwrap().to_string().contains(&message));
+        drop(presentation);
+    }
+
+    /// Anything can put plugins in a working directory's root. A frontend there does not run as
+    /// part of a plugin installed elsewhere.
+    #[tokio::test(flavor = "current_thread")]
+    async fn installed_frontend_belongs_to_the_backend_beside_it() {
+        let (backend, frontend) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        install_hello(backend.path(), &["backend"]);
+        install_hello(frontend.path(), &["frontend"]);
+        let presentation = load_in_roots(&[frontend.path(), backend.path()], Vec::new()).await;
+        assert_eq!(deployed(&presentation), BTreeMap::new());
+        drop(presentation);
+    }
+
+    /// The frontend comes from where the backend that was loaded comes from.
+    #[test]
+    fn frontends_pair_with_the_loaded_backend_not_with_its_id() {
+        let kinds = |host: &PluginHost, installed| {
+            let frontends = frontend_deployments(host, &[static_hello()], installed).unwrap();
+            assert_eq!(frontends.left_out, []);
+            frontends
+                .deployments
+                .iter()
+                .map(|frontend| match &frontend.deployment {
+                    bcode_plugin::FrontendDeployment::Static(_) => "bundled",
+                    bcode_plugin::FrontendDeployment::Native(_) => "installed",
+                })
+                .collect::<Vec<_>>()
+        };
+        let root = tempfile::tempdir().unwrap();
+        install_hello(root.path(), &["backend", "frontend"]);
+        let installed = || {
+            let backends =
+                bcode_plugin::discover_plugins_in_roots(&[root.path().to_path_buf()]).unwrap();
+            bcode_plugin::frontends_installed_with(&backends).unwrap()
+        };
+        let manifest = installed()[HELLO].as_ref().unwrap().manifest.clone();
+
+        let artifact = std::env::var_os("BCODE_HELLO_BACKEND_ARTIFACT").unwrap();
+        let dynamic = PluginHost::load_native_backend_components(vec![(
+            manifest.clone(),
+            artifact.into(),
+            super::fixture::config(HELLO),
+        )])
+        .unwrap();
+        assert_eq!(kinds(&dynamic, installed()), ["installed"]);
+        assert_eq!(kinds(&dynamic, BTreeMap::new()), [""; 0]);
+        drop(dynamic);
+
+        let bundled = super::fixture::load_static(&[(manifest, static_hello())]).unwrap();
+        assert_eq!(kinds(&bundled, installed()), ["bundled"]);
+        drop(bundled);
+    }
+
     fn native_hello_key(key: char) -> bmux_tui::event::Event {
         bmux_tui::event::Event::Key(bmux_keyboard::KeyStroke::simple(
             bmux_keyboard::KeyCode::Char(key),
@@ -4955,16 +5292,7 @@ library = "libcomposer_fixture.dylib"
 
     async fn open_native_hello(presentation: &PluginTuiPresentation) -> BoxedPluginTuiSurface {
         presentation
-            .open_surface_kind(
-                "hello-probe",
-                PluginTuiSurfaceOpenRequest {
-                    instance_id: "rich-native-hello".to_owned(),
-                    repo_path: None,
-                    session_id: None,
-                    target: None,
-                    options: serde_json::Value::Null,
-                },
-            )
+            .open_surface_kind("hello-probe", probe_request())
             .await
             .unwrap()
     }

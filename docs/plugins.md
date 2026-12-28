@@ -64,7 +64,9 @@ bcode plugin check
 
 `bcode plugin check` loads, activates and stops each selected plugin. It also loads the frontends installed in the plugin roots (`<plugin id>/frontend/`) and reports for each whether this Bcode could run it. One that does not load, or was built for another version of the `tui-frontend` contract, is named with the reason and what to do. A plugin or a frontend that fails does not end the check of the others: the command prints all results and then exits with status 1. This also holds for an installed plugin that cannot be read (a damaged receipt or declaration, a missing library) or is installed in different builds. It is one failed result, also when the plugin is not selected, and neither its backend nor its frontend is checked. Repair or remove it: only the check goes on beside it, while loading plugins refuses a damaged plugin and two builds of a backend as a whole.
 
-`bcode` itself currently runs only the frontends of its bundled plugins; it does not load installed ones. A host that selects frontends itself (`SelectedFrontendStartup`) never runs one that does not fit. It leaves out only that frontend, while the plugin's backend and all other frontends work on, and the TUI says once which one it is and why.
+The TUI takes a plugin's frontend from where its backend comes from: a bundled plugin has the one linked into `bcode`, an installed plugin the one installed beside its backend, in the same plugin directory. A frontend without its backend there never runs, and neither kind stands in for the other. An installed frontend serves surfaces, frontend commands and key bindings; an installed plugin's visual adapters are reached through its backend.
+
+A frontend that does not load or does not fit is never run. The TUI leaves out only that frontend, while the plugin's backend and all other frontends work on, and the TUI says once which one it is and why.
 
 ## Live terminal viewport control
 

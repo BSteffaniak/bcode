@@ -31,11 +31,14 @@ use tokio::sync::{mpsc, oneshot};
 
 type HostBinding = Arc<Mutex<Option<bmux_plugin_sdk::definition::PluginHostServices>>>;
 
+/// Retained views with the plugins that own them.
+pub type PluginViews = Vec<(String, Arc<RetainedFrontend>)>;
+
 /// One renderer-local factory adapter; its actual selected activation is carried by every proxy.
 #[derive(Clone)]
 pub struct DynamicFrontendAdapter {
     runtime: tokio::runtime::Handle,
-    views: Arc<Mutex<Vec<Arc<RetainedFrontend>>>>,
+    views: Arc<Mutex<PluginViews>>,
     bindings: Arc<Mutex<std::collections::BTreeMap<String, HostBinding>>>,
     // One lazily allocated budget shared by every selected frontend in this adapter.
     // Ordinary `tui-frontend` paths never initialize it.
@@ -97,12 +100,13 @@ impl DynamicFrontendAdapter {
         Ok(())
     }
 
-    /// Return the retained views constructed by this adapter, for the presentation's terminal
-    /// output lifecycle. The adapter keeps them, so a later call returns them again.
+    /// Return the retained views constructed by this adapter, with the plugins that own them,
+    /// for the presentation's terminal output lifecycle. The adapter keeps them, so a later call
+    /// returns them again.
     ///
     /// # Errors
     /// Returns an error if the retained-view lock is poisoned.
-    pub fn take_views(&self) -> Result<Vec<Arc<RetainedFrontend>>, String> {
+    pub fn take_views(&self) -> Result<PluginViews, String> {
         self.views
             .lock()
             .map(|views| views.clone())
@@ -322,7 +326,7 @@ impl PortableFrontendAdapter for DynamicFrontendAdapter {
             self.views
                 .lock()
                 .map_err(|_| "dynamic views unavailable".to_owned())?
-                .push(view);
+                .push((descriptor.plugin_id.clone(), view));
             Ok(registry)
         };
         build().map_err(Into::into)

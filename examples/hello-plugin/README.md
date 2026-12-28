@@ -47,6 +47,7 @@ TUI to load the plugin, install it into one of the
 [default plugin roots](../../docs/plugins.md#bundled-and-discovered-plugins).
 While it is enabled there, its visual adapter replaces the TUI's cards for shell
 commands with a `hello dynamic` line, which hides the command and its output.
+The `hello-probe` surface needs the frontend component installed there too.
 
 See [Dynamic plugin packaging](../../docs/dynamic-plugin-packaging.md) for:
 

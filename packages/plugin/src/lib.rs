@@ -1679,9 +1679,9 @@ impl LoadedPlugin {
         Ok(call.finish(response))
     }
 
-    /// Return true while the dynamic library is retained by this loaded plugin.
+    /// Whether this plugin runs from a dynamic library, not from code linked into this program.
     #[must_use]
-    pub const fn is_library_retained(&self) -> bool {
+    pub const fn is_dynamic_library(&self) -> bool {
         matches!(self.backend, LoadedPluginBackend::SharedNative(_))
     }
 }
@@ -2042,6 +2042,55 @@ fn register_installed(
     };
     registered.insert(artifact.plugin_id.clone(), artifact);
     Ok(Some(plugin))
+}
+
+/// The frontends installed with `backends`, by plugin ID.
+///
+/// Each comes from the plugin directory of its own backend, which [`discover_plugins_in_roots`]
+/// listed, never from another root. A plugin without a frontend is not listed; a frontend that
+/// cannot be read hides no other.
+///
+/// # Errors
+///
+/// Returns an error when a root cannot be listed.
+pub fn frontends_installed_with(
+    backends: &[RegisteredPlugin],
+) -> Result<BTreeMap<String, Result<RegisteredPlugin, PluginLoadError>>, PluginLoadError> {
+    use bmux_plugin_sdk::definition::ComponentRole;
+    let mut roots = BTreeMap::new();
+    let mut frontends = BTreeMap::new();
+    for backend in backends {
+        // `<root>/<plugin id>/backend/<digests>/<declaration>`, which discovery checks.
+        let Some(root) = backend.manifest_path.ancestors().nth(4) else {
+            continue;
+        };
+        if !roots.contains_key(root) {
+            roots.insert(
+                root.to_path_buf(),
+                bmux_plugin::discover_installed_plugins(root)?,
+            );
+        }
+        let plugin_id = &backend.manifest.id;
+        let Some(plugin) = roots
+            .get_mut(root)
+            .and_then(|plugins| plugins.remove(plugin_id))
+        else {
+            continue;
+        };
+        let frontend = plugin.map_err(PluginLoadError::from).and_then(|plugin| {
+            plugin
+                .active
+                .into_iter()
+                .find(|artifact| artifact.component == ComponentRole::Frontend)
+                .map_or(Ok(None), |artifact| {
+                    register_installed(&mut BTreeMap::new(), artifact)
+                })
+        });
+        if let Some(frontend) = frontend.transpose() {
+            frontends.insert(plugin_id.clone(), frontend);
+        }
+    }
+    Ok(frontends)
 }
 
 /// What is installed in the plugin roots, with a result for each plugin.
@@ -4108,11 +4157,13 @@ impl PluginRuntimeHost {
                 config,
                 bcode_plugin_sdk::definition::ComponentRole::Frontend,
             )?,
-            FrontendDeployment::Native(path) => load_native_component_with_config(
-                manifest,
-                &path,
+            FrontendDeployment::Native(path) => load_registered_frontend_with_config(
+                &RegisteredPlugin {
+                    manifest_path: path.clone(),
+                    manifest,
+                    library_path: Some(path),
+                },
                 config,
-                bcode_plugin_sdk::definition::ComponentRole::Frontend,
             )?,
         };
         if let Err(error) = frontend.activate() {
