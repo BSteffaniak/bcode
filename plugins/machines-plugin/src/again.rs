@@ -14,7 +14,7 @@ use crate::{
     },
     providers::Provider,
     record::{self, Claim, Record},
-    rest,
+    resize, rest,
     setup::{self, login, remote, remote_within},
     unsaved,
     work::{IN_USE, LookedOver, MOST_SESSIONS},
@@ -339,7 +339,7 @@ impl<'b, 'a> Again<'b, 'a> {
         search: &Search<'_>,
         fresh: &crate::cli::Fresh,
     ) -> Option<Taken<'b, 'a>> {
-        for (target, has_room) in places(search) {
+        for (target, has_room, size) in places(search) {
             let mut at: Vec<_> = (0..self.there.len())
                 .filter(|at| self.there[*at].is_at(&target))
                 .filter(|at| {
@@ -361,16 +361,9 @@ impl<'b, 'a> Again<'b, 'a> {
                     }
                     self.woken += 1;
                 }
-                match try_one(
-                    client,
-                    settings,
-                    search,
-                    one,
-                    &target,
-                    fresh.agent.harness(),
-                )
-                .await
-                {
+                let harness = fresh.agent.harness();
+                let taken = try_one(client, settings, search, one, (&target, &size), harness);
+                match Box::pin(taken).await {
                     Ok(taken) => return Some(taken),
                     Err(against) => self.note(at, against),
                 }
@@ -436,7 +429,7 @@ impl<'b, 'a> Again<'b, 'a> {
     /// not looked at for that, as it would wake.
     pub async fn told(&mut self, search: &Search<'_>, fresh: &crate::cli::Fresh) -> String {
         let mut could = Vec::new();
-        for (target, _) in places(search) {
+        for (target, ..) in places(search) {
             let mut at: Vec<_> = (0..self.there.len())
                 .filter(|at| self.there[*at].is_at(&target))
                 .collect();
@@ -478,7 +471,7 @@ impl<'b, 'a> Again<'b, 'a> {
 
 /// The places in their order, with whether each has room for a new machine. One that is only full may
 /// still have a machine that can be used again.
-fn places(search: &Search<'_>) -> Vec<(Target, bool)> {
+fn places(search: &Search<'_>) -> Vec<(Target, bool, String)> {
     let ledger = search.starts.read();
     let decision = search.decide(&ledger);
     let is_full = |decision: &Decision, name: &str| {
@@ -490,11 +483,11 @@ fn places(search: &Search<'_>) -> Vec<(Target, bool)> {
     let has_room = |name: &str| decision.ranked.iter().any(|one| one.target.name == name);
     let ranked = search.decide_without_limits(&ledger).ranked.into_iter();
     ranked
-        .map(|one| one.target)
-        .filter(|target| has_room(&target.name) || is_full(&decision, &target.name))
-        .map(|target| {
+        .map(|one| (one.target, one.size.value))
+        .filter(|(target, _)| has_room(&target.name) || is_full(&decision, &target.name))
+        .map(|(target, size)| {
             let has_room = has_room(&target.name);
-            (target, has_room)
+            (target, has_room, size)
         })
         .collect()
 }
@@ -525,7 +518,7 @@ async fn try_one<'b, 'a>(
     settings: &Settings,
     search: &Search<'_>,
     one: &There<'b, 'a>,
-    target: &Target,
+    (target, suits): (&Target, &str),
     harness: Option<&str>,
 ) -> Result<Taken<'b, 'a>, Against> {
     let provider = one.provider;
@@ -535,7 +528,7 @@ async fn try_one<'b, 'a>(
     if rest::unused(id, &one.machine.id).is_none() {
         return Err("a command of this computer uses it".into());
     }
-    let _used = rest::using(id, &one.machine.id, &one.machine.name).await;
+    let used = rest::using(id, &one.machine.id, &one.machine.name).await;
     // The one before may have ended meanwhile.
     let start = one.start.as_ref();
     let start = start.and_then(|_| Starts::here().of_machine(id, &one.machine.id));
@@ -621,6 +614,10 @@ async fn try_one<'b, 'a>(
         machine.name,
         printable(&format!("{whose}{size}"))
     );
+    // Nothing on this computer uses it but this.
+    drop(used);
+    let smaller = resize::for_next_task(client, settings, provider, machine, suits);
+    let machine = Box::pin(smaller).await?;
     Ok(Taken {
         provider,
         machine,

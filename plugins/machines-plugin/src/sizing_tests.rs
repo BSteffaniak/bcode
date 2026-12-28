@@ -571,7 +571,7 @@ async fn whoever_stops_a_machine_meanwhile_keeps_it_off() {
 mod by_hand {
     use super::*;
     use crate::{
-        resize::{How, change},
+        resize::{How, change, for_next_task},
         sizing::Sizer,
     };
 
@@ -667,6 +667,35 @@ mod by_hand {
         assert_eq!(changes, ["start a as large"]);
         is_as_before(&sized, "no place");
         assert!(!Sized::start().commitment.is_awake(crate::cli::now()));
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_grew_is_smaller_for_a_task_that_needs_less() {
+        for grew in [true, false] {
+            let sized = Sized::new(0.3);
+            let (done, _) = gets(&sized, "large", true).await;
+            assert!(done.is_ok());
+            let starts = Starts::here();
+            starts.has_size("one", "a", grew, None).expect("written");
+            let client = BcodeClient::default_endpoint_without_runtime_context();
+            let settings = Settings::default();
+            let providers = sized.fakes.providers();
+            let provider = providers.all().await[0];
+            let machine = provider.get("a").await.expect("machine");
+            // Never larger without a question.
+            let machine = for_next_task(&client, &settings, provider, machine, "large");
+            let machine = Box::pin(machine).await.expect("there");
+            assert_eq!(sized.fakes.changes(), NOTHING);
+            let machine = for_next_task(&client, &settings, provider, machine, "small");
+            let machine = Box::pin(machine).await.expect("there");
+            assert_eq!(machine.state, MachineState::Running);
+            let expected: &[&str] = if grew {
+                &["stop a", "start a as small"]
+            } else {
+                &[]
+            };
+            assert_eq!(sized.fakes.changes(), expected);
+        }
     }
 }
 

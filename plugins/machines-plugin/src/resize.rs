@@ -11,7 +11,7 @@ use crate::{
     },
     providers::{Provider, Providers},
     record,
-    rest::start_if_stopping,
+    rest::{self, start_if_stopping},
     short::{Short, gigabytes},
     sizing::{AGAIN, Asked, Doing, Sizer, Sizes, Stand, Step},
     work,
@@ -350,4 +350,54 @@ pub async fn before_use(
         ));
     }
     Ok(there)
+}
+
+/// Make a machine that grew for an earlier task smaller again for the next one, which needs less by
+/// what is known. It stays as it is when that does not work.
+///
+/// # Errors
+/// When it does not run any more.
+pub async fn for_next_task(
+    client: &BcodeClient,
+    settings: &Settings,
+    provider: &Provider<'_>,
+    machine: Machine,
+    to: &str,
+) -> Result<Machine, String> {
+    let id = &provider.info.provider_id;
+    let record = record::load(id, &machine).unwrap_or_default();
+    let grew = placement::starts::Starts::here()
+        .of_machine(id, &machine.id)
+        .is_some_and(|start| start.grew);
+    if !grew || machine.state != MachineState::Running || rest::of(provider, &machine).is_some() {
+        return Ok(machine);
+    }
+    let Ok(choice) = Sizes::of(settings, provider, &machine, &record).await else {
+        return Ok(machine);
+    };
+    let is_cheaper =
+        choice.is_in_place(to) && choice.find(to).is_some_and(|size| choice.is_free(size));
+    let harmless = [Ability::Stop, Ability::Start]
+        .iter()
+        .all(|ability| provider.able(*ability, None).is_ok() && provider.loses(*ability).is_none());
+    if !is_cheaper || !harmless || choice.now.as_deref() == Some(to) {
+        return Ok(machine);
+    }
+    eprintln!(
+        "{}: it gets the size {to} again, which did for earlier tasks",
+        machine.name
+    );
+    let sizer = Sizer {
+        client,
+        settings,
+        provider,
+    };
+    let how = How {
+        now: true,
+        ..How::default()
+    };
+    if let Err(error) = Box::pin(change(sizer, machine.clone(), to, how)).await {
+        eprintln!("{error}");
+    }
+    provider.usable(provider.get(&machine.id).await?)
 }
