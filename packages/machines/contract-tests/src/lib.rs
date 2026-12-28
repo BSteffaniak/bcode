@@ -10,10 +10,10 @@
 
 use bcode_machine_models::{
     Ability, ActionRequest, LogRequest, Machine, MachineChoice, MachineCommandRequest,
-    MachineCreateRequest, MachineExtendRequest, MachineRequest, MachineState, Offered, Offers,
-    RenameRequest, SignInRequest, SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest,
-    account, actions, allowances, attempts, care, contract, credential, offers, room, sign_in,
-    sizes, sleep, snapshots,
+    MachineCreateRequest, MachineExtendRequest, MachineProviderInfo, MachineRequest, MachineState,
+    Offered, Offers, RenameRequest, SignInRequest, SnapshotCreateRequest, SnapshotRequest,
+    SnapshotSaveRequest, account, actions, allowances, attempts, care, contract, credential, kind,
+    offers, room, sign_in, sizes, sleep, snapshots,
 };
 use bmux_plugin_sdk::author::Error;
 use std::{collections::BTreeSet, fmt::Debug, sync::Arc};
@@ -33,6 +33,7 @@ pub struct Provider {
     actions: Option<actions::v1::Client>,
     allowances: Option<allowances::v1::Client>,
     sign_in: Option<sign_in::v1::Client>,
+    kind: Option<kind::v1::Client>,
     sleep: Option<sleep::v1::Client>,
     sizes: Option<sizes::v1::Client>,
     room: Option<room::v1::Client>,
@@ -53,6 +54,7 @@ impl Provider {
             actions: None,
             allowances: None,
             sign_in: None,
+            kind: None,
             sleep: None,
             sizes: None,
             room: None,
@@ -110,6 +112,13 @@ impl Provider {
     #[must_use]
     pub fn with_sign_in<P: sign_in::v1::MachineSignIn>(mut self, plugin: &Arc<P>) -> Self {
         self.sign_in = Some(sign_in::v1::Client::direct(plugin.clone()));
+        self
+    }
+
+    /// It tells what kind of place its machines are.
+    #[must_use]
+    pub fn with_kind<P: kind::v1::MachineKind>(mut self, plugin: &Arc<P>) -> Self {
+        self.kind = Some(kind::v1::Client::direct(plugin.clone()));
         self
     }
 
@@ -190,6 +199,9 @@ pub async fn check(provider: &Provider, given: Given<'_>) {
         let state = client.state().await.expect("told of the sign-in");
         assert!(!state.missing, "the stand-in has to be ready");
     }
+    if let Some(client) = &provider.kind {
+        kind_is_told(client, &info).await;
+    }
     sleep_works(provider).await;
     placing::sizes_are_told(provider, &told).await;
     placing::room_is_told(provider, &told).await;
@@ -253,6 +265,7 @@ fn interfaces(provider: &Provider, offered: Offered<'_>) {
         (room::INTERFACE_ID_STR, provider.room.is_some()),
         (attempts::INTERFACE_ID_STR, provider.attempts.is_some()),
         (sign_in::INTERFACE_ID_STR, provider.sign_in.is_some()),
+        (kind::INTERFACE_ID_STR, provider.kind.is_some()),
     ];
     let served = served.into_iter().filter(|(_, serves)| *serves);
     assert_eq!(named, served.map(|(id, _)| id).collect::<BTreeSet<_>>());
@@ -406,6 +419,28 @@ async fn first_interface(provider: &Provider, offered: Offered<'_>, given: Given
         let deleted = client.delete(request(&new.id)).await.expect("deleted");
         assert_eq!(deleted.id, new.id);
     }
+}
+
+async fn kind_is_told(client: &kind::v1::Client, info: &MachineProviderInfo) {
+    let kind = client.kind().await.expect("told of the kind");
+    assert!(
+        !(kind.kept && info.disposable),
+        "what is gone once it is off is not kept"
+    );
+    if let Some(concern) = &kind.against_credentials {
+        is_line(&concern.why);
+        if let Some(link) = &concern.link {
+            let page = link.strip_prefix("https://");
+            let page = page.unwrap_or_else(|| panic!("{link} does not begin with https://"));
+            let plain = |byte: u8| byte.is_ascii_graphic();
+            assert!(
+                !page.is_empty() && page.bytes().all(plain),
+                "no link: {link:?}"
+            );
+        }
+    }
+    let again = client.kind().await.expect("told again");
+    assert_eq!(again, kind, "the kind of a place does not change by itself");
 }
 
 /// Reading leaves those that sleep asleep.

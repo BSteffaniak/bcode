@@ -24,8 +24,9 @@ bundled ones do.
 | `machine-sizes/v1` | What sizes have and cost, and what happens to a machine at its end. |
 | `machine-room/v1` | Whether another machine can run now, and what else takes the places. |
 | `machine-attempts/v1` | Create a machine at most once, and say for certain when none was made. |
+| `machine-kind/v1` | Whether machines are private and kept, and what speaks against credentials there. |
 
-The last three are for [choosing where a machine runs](machine-placement.md). Nothing asks them yet.
+`machine-sizes/v1`, `machine-room/v1` and `machine-attempts/v1` are for [choosing where a machine runs](machine-placement.md). Nothing asks them yet.
 
 Beside these, `machine-credential/v1` in `machine-credentials.bpdl` is for the plugin that owns a service
 whose [credentials](machine-credentials.md) machines get. It describes the kind, says how one is made,
@@ -71,6 +72,22 @@ machine its time limit and what else `start` gives one.
 
 Clients use `Offered` of `bcode_machine_models`, which joins the description and the declarations:
 `missing(ability)` is the reason to show, and `check(ability, seconds)` applies the limits.
+
+### Kind
+
+`machine-kind/v1` tells what the user's rules for credentials go by, since clients know no provider by name:
+
+* `private`: nobody but the user can get at what is on the machines, apart from the service itself. Say `false` when
+  others can run code there or share the access.
+* `kept`: what is on them outlives a stop.
+* `against_credentials`: the terms or the nature of the service speak against any credential there, also one that was
+  made for machines alone. `why` is one sentence for the user, and `link` the page that says so. The user's
+  credentials then stay away, unless a rule names this place. Leave it out when nothing is known to speak against
+  them: a mere advice to be careful is no reason.
+
+`kind` is asked of a provider. A plugin that is several providers answers for the one that the question is for, so
+one place can have a concern and another none. It must not ask the service. When it fails, no credential goes there. A
+provider that does not serve it counts as neither private nor kept.
 
 ### Versions
 

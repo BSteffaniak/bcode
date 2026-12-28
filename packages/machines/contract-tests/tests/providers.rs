@@ -2,15 +2,15 @@
 use bcode_machine_contract_tests::{Given, Lost, Provider, check, check_lost};
 use bcode_machine_models::{
     Ability, AccountCheck, ActionRequest, ActionResult, AttemptName, AttemptRequest, AttemptResult,
-    KeptMachine, KeptMachines, LogRequest, Machine, MachineAbility, MachineAction,
-    MachineAllowance, MachineAmount, MachineChoice, MachineCommand, MachineCommandRequest,
-    MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList, MachineLog,
-    MachineParameter, MachineProviderInfo, MachineRequest, MachineState, MachineUsage, Offers,
-    OtherUse, Pool, Price, Rate, Refused, RenameRequest, Room, RoomRequest, SignInRequest,
+    CredentialsConcern, KeptMachine, KeptMachines, KindOfMachines, LogRequest, Machine,
+    MachineAbility, MachineAction, MachineAllowance, MachineAmount, MachineChoice, MachineCommand,
+    MachineCommandRequest, MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList,
+    MachineLog, MachineParameter, MachineProviderInfo, MachineRequest, MachineState, MachineUsage,
+    Offers, OtherUse, Pool, Price, Rate, Refused, RenameRequest, Room, RoomRequest, SignInRequest,
     SignInState, SignedOut, Size, SizeList, SizesRequest, SleepingMachines, Snapshot,
     SnapshotCreateRequest, SnapshotList, SnapshotRequest, SnapshotSaveRequest, SnapshotState,
-    account, actions, allowances, attempts, care, contract, is_attempt, offers, room, sign_in,
-    sizes, sleep, snapshots,
+    account, actions, allowances, attempts, care, contract, is_attempt, kind, offers, room,
+    sign_in, sizes, sleep, snapshots,
 };
 use bmux_plugin_sdk::author::{Call, Error, Result};
 use std::{
@@ -34,6 +34,8 @@ struct Service {
     is_hasty: bool,
     /// It keeps nothing and can do nothing that is optional.
     is_plain: bool,
+    /// Why no credential belongs there, and the page that says so.
+    concern: Option<(&'static str, Option<&'static str>)>,
 }
 
 fn machine(id: &str, state: MachineState) -> Machine {
@@ -387,6 +389,20 @@ impl room::v1::MachineRoom for Service {
     }
 }
 
+impl kind::v1::MachineKind for Service {
+    async fn kind(&self, _cx: &Call) -> Result<KindOfMachines> {
+        let concern = self.concern.map(|(why, link)| CredentialsConcern {
+            why: why.to_owned(),
+            link: link.map(str::to_owned),
+        });
+        Ok(KindOfMachines {
+            private: true,
+            kept: true,
+            against_credentials: concern,
+        })
+    }
+}
+
 fn now() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     now.expect("time").as_secs()
@@ -463,6 +479,7 @@ fn with_everything(service: Service) -> Provider {
         "sizes",
         "room",
         "attempts",
+        "kind",
     ];
     Provider::new(&service, &manifest(&kinds))
         .with_offers(&service)
@@ -476,6 +493,7 @@ fn with_everything(service: Service) -> Provider {
         .with_sizes(&service)
         .with_room(&service)
         .with_attempts(&service)
+        .with_kind(&service)
 }
 
 #[tokio::test]
@@ -487,6 +505,39 @@ async fn a_provider_with_everything_passes() {
 async fn a_provider_with_nothing_optional_passes() {
     let plain = Provider::new(&Arc::new(Service::new(true)), &manifest(&["provider"]));
     check(&plain, GIVEN).await;
+}
+
+/// Each place of a plugin with several is a provider, with a kind of its own.
+#[tokio::test]
+async fn places_differ_in_what_speaks_against_credentials() {
+    for concern in [
+        None,
+        Some((
+            "Its terms forbid them.",
+            Some("https://example.com/terms#secrets"),
+        )),
+        Some(("It keeps a copy of the memory for ever.", None)),
+    ] {
+        let mut place = Service::new(false);
+        place.concern = concern;
+        check(&with_everything(place), GIVEN).await;
+    }
+}
+
+#[tokio::test]
+#[should_panic(expected = "does not begin with https://")]
+async fn a_concern_with_a_link_that_is_none_is_caught() {
+    let mut service = Service::new(false);
+    service.concern = Some(("Its terms forbid them.", Some("our terms")));
+    check(&with_everything(service), GIVEN).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "an empty text")]
+async fn a_concern_without_a_reason_is_caught() {
+    let mut service = Service::new(false);
+    service.concern = Some(("", None));
+    check(&with_everything(service), GIVEN).await;
 }
 
 #[tokio::test]

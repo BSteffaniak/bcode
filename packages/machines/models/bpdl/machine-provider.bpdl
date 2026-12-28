@@ -703,3 +703,37 @@ interface machine-attempts {
     /// What became of an attempt. An error only means that the service could not be asked.
     command find-attempt(request: attempt-name) -> attempt-result;
 }
+
+/// What kind of place a provider's machines are for what the user has. The user's rules go by this and
+/// never by the provider's name. Without this interface, nothing is known: the machines count as neither
+/// private nor kept.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-kind {
+    /// What speaks against credentials at a place.
+    record credentials-concern {
+        /// What it is, in one sentence for the user, such as what the terms of the service forbid.
+        why: string,
+        /// The page that says so, beginning with `https://`.
+        @default link: string?,
+    }
+
+    /// The kind.
+    record kind-of-machines {
+        /// Whether nobody but the user can get at what is on them, apart from the service itself.
+        /// Machines that run the code of others, or whose access others share, are not private.
+        private: bool,
+        /// Whether what is on them outlives a stop.
+        kept: bool,
+        /// Set when the terms or the nature of the service speak against any credential there, also
+        /// against one that is made for machines alone. It gets none then, unless a rule of the user
+        /// names this place. What only gives a machine access of its own to the user's broker is no
+        /// credential in this sense. Absent when nothing is known to speak against them.
+        @default against_credentials: credentials-concern?,
+    }
+
+    /// The kind of the machines of the provider that is asked. A plugin with several places, each of
+    /// which is a provider, answers for the one that the question is for, and they may differ. It asks
+    /// no service. When it fails, no credential goes there, as with `against_credentials`.
+    command kind() -> kind-of-machines;
+}

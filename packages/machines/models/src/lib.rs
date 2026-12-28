@@ -38,6 +38,7 @@ pub use bpdl::machine_attempts::{AttemptName, AttemptRequest, AttemptResult, Ref
 pub use bpdl::machine_care::{
     KeptMachine, KeptMachines, LogRequest, MachineAmount, MachineLog, MachineUsage, RenameRequest,
 };
+pub use bpdl::machine_kind::{CredentialsConcern, KindOfMachines};
 pub use bpdl::machine_offers::{
     MachineAbility, MachineAction, MachineChoice, MachineParameter, Offers,
 };
@@ -58,9 +59,9 @@ pub use bpdl::machine_snapshots::{
 };
 pub use bpdl::{
     machine_account as account, machine_actions as actions, machine_allowances as allowances,
-    machine_attempts as attempts, machine_care as care, machine_offers as offers,
-    machine_room as room, machine_sign_in as sign_in, machine_sizes as sizes,
-    machine_sleep as sleep, machine_snapshots as snapshots,
+    machine_attempts as attempts, machine_care as care, machine_kind as kind,
+    machine_offers as offers, machine_room as room, machine_sign_in as sign_in,
+    machine_sizes as sizes, machine_sleep as sleep, machine_snapshots as snapshots,
 };
 
 /// The contract of services that keep files for machines, generated from `bpdl/file-store.bpdl`.
@@ -164,6 +165,11 @@ mod tests {
                 "machine-attempts",
                 crate::attempts::SERVICE_CONTRACT,
                 "4dda87c5af19365557437267dae951ff0aae133a83ae436fe952a35a83e7f6ec",
+            ),
+            (
+                "machine-kind",
+                crate::kind::SERVICE_CONTRACT,
+                "df945092368dc06d305ba15d9f4bbfd76a8561dea96755ea261cd8582f060aba",
             ),
         ] {
             let identity = identity.iter().fold(String::new(), |mut text, byte| {
