@@ -396,6 +396,19 @@ fn misplaced_provider(all: &[&Provider<'_>], wanted: &str, options: &Act) -> Opt
     ))
 }
 
+/// Print what came of an action.
+fn tell(name: &str, message: &str) {
+    let lines: Vec<_> = message.lines().collect();
+    for line in &lines {
+        // An address within a longer text is alone on its line, so that it can be copied.
+        if lines.len() > 1 && line.starts_with("https://") && !line.contains(' ') {
+            println!("{}", printable(line));
+        } else {
+            println!("{}: {}", printable(name), printable(line));
+        }
+    }
+}
+
 /// Run an action that a provider declared, or show all of them.
 pub async fn act(
     client: &BcodeClient,
@@ -489,15 +502,7 @@ pub async fn act(
             arguments,
         })
         .await?;
-    let lines: Vec<_> = result.message.lines().collect();
-    for line in &lines {
-        // An address within a longer text is alone on its line, so that it can be copied.
-        if lines.len() > 1 && line.starts_with("https://") && !line.contains(' ') {
-            println!("{}", printable(line));
-        } else {
-            println!("{}: {}", printable(&name), printable(line));
-        }
-    }
+    tell(&name, &result.message);
     match machine {
         Some(machine) if machine.state == MachineState::Stopped => {
             turned_on(client, settings, provider, &machine).await
