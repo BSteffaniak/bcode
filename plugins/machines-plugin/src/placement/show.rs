@@ -9,13 +9,37 @@ use std::fmt::Write as _;
 
 /// Where it goes and why, in one line.
 pub fn line(candidate: &Candidate, why: &str) -> String {
-    printable(&format!("{}: {why}; {}", place(candidate), cost(candidate)))
+    let old = candidate.old_since.map(ago);
+    let old = old.map_or_else(String::new, |ago| {
+        format!(
+            "; {} does not answer, this is what it told {ago}",
+            provider(candidate)
+        )
+    });
+    printable(&format!(
+        "{}: {why}; {}{old}",
+        place(candidate),
+        cost(candidate)
+    ))
+}
+
+fn provider(candidate: &Candidate) -> &str {
+    &candidate.target.settings.provider
+}
+
+/// How long something is ago, in minutes.
+fn ago(at: u64) -> String {
+    match crate::cli::now().saturating_sub(at) / 60 {
+        0 => "just before".to_owned(),
+        1 => "a minute ago".to_owned(),
+        minutes => format!("{minutes} minutes ago"),
+    }
 }
 
 /// The target, with its provider and size where these say more.
 fn place(candidate: &Candidate) -> String {
     let target = &candidate.target;
-    let provider = &*target.settings.provider;
+    let provider = provider(candidate);
     let more = [
         (provider != target.name).then_some(provider),
         Some(&*candidate.size.value),

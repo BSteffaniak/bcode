@@ -2,6 +2,7 @@
 use super::config::{HOURS, LimitConfig, MACHINES, Period};
 use chrono::{DateTime, Datelike as _, Days, Months, NaiveDate, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Sums of amounts are not exact.
 const NEARLY: f64 = 1e-9;
@@ -35,6 +36,11 @@ pub struct Commitment {
     pub about_an_hour: Option<f64>,
     /// The targets that could have been taken when it was chosen, itself among them.
     pub available: Vec<String>,
+    /// What it takes of its provider's pools, by their identifiers.
+    pub takes: BTreeMap<String, f64>,
+    /// Its machine is not made yet, so that no provider tells of it.
+    #[serde(skip)]
+    pub is_open: bool,
 }
 
 const fn overlap(one: (u64, u64), other: (u64, u64)) -> u64 {
@@ -82,6 +88,12 @@ impl Commitment {
     /// Whether it takes a place at this time, or is about to.
     pub fn is_awake(&self, now: u64) -> bool {
         self.ends() > now
+    }
+
+    /// Whether it takes a place that was not taken yet at an earlier time.
+    pub fn is_new(&self, since: u64, now: u64) -> bool {
+        let begun = self.awake.last().is_some_and(|(from, _)| *from >= since);
+        self.is_awake(now) && (self.is_open || begun)
     }
 
     fn hours_in(&self, window: (u64, u64)) -> f64 {

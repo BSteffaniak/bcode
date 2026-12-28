@@ -253,6 +253,41 @@ async fn place_makes_nothing() {
     assert!(!fakes.asked().contains(&"plugin.one create-once".to_owned()));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn what_providers_told_a_moment_ago_is_not_asked_for_again() {
+    let mut one = seller(vec![size("a", 4, 0.1)]);
+    one.room = Some(Room {
+        pools: Vec::new(),
+        wait_seconds: None,
+    });
+    let mut other = one.clone();
+    other.sizes = seller(vec![size("b", 4, 0.2)]).sizes;
+    let mut fakes = Fakes::new([("one", one), ("two", other)]);
+    let count = |asked: &[String], what: &str| {
+        let asked = asked.iter().filter(|asked| asked.ends_with(what));
+        asked.count()
+    };
+    let settings = Settings::default();
+    for _ in 0..2 {
+        assert_eq!(does_with(&settings, &fakes, &["place"]).await, Ok(()));
+    }
+    let asked = fakes.asked();
+    assert_eq!(
+        (count(&asked, "one sizes"), count(&asked, "one room")),
+        (1, 1)
+    );
+    // One that has no room after all is asked again.
+    fakes.plugins.get_mut("one").expect("one").refuses = Some(bcode_machine_models::Refused::Full);
+    let made = create("", &fakes, &["told1"]).await;
+    assert_eq!(made, Ok(vec!["create told1 None".to_owned()]));
+    assert_eq!(does_with(&settings, &fakes, &["place"]).await, Ok(()));
+    let asked = fakes.asked();
+    assert_eq!(
+        (count(&asked, "one room"), count(&asked, "two room")),
+        (1, 0)
+    );
+}
+
 /// A start of an hour ago that made this machine, or of which nobody knows.
 fn started(provider: &str, name: &str, state: State) {
     let at = now() - 3600;

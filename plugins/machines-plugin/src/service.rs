@@ -6,6 +6,7 @@ use crate::{
     config::Settings,
     ending::{self, Lost},
     find::find,
+    placement::told,
     providers::{Provider, Providers},
     rest,
 };
@@ -297,6 +298,8 @@ async fn signed_in(
     if !status.success() {
         return Err(provider.says("nobody was signed in"));
     }
+    // Another account has other machines, prices and limits.
+    told::forget(&provider.info.provider_id);
     if !provider.offered().can(Ability::Check) {
         return Ok((format!("Signed in to {name}"), Vec::new()));
     }
@@ -338,6 +341,7 @@ pub async fn sign_out(providers: &Providers<'_>, name: &str, yes: bool) -> Resul
     ending::agree_to(("Sign out of", "signed out"), &[lost], yes)?;
     provider.agree(Ability::SignOut);
     let note = provider.sign_out().await?;
+    told::forget(&provider.info.provider_id);
     let note = note.map_or_else(String::new, |note| format!(". {}", printable(&note)));
     println!("{}{note}", provider.says("signed out"));
     Ok(())

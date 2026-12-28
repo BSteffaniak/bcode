@@ -247,11 +247,19 @@ pub struct Ledger {
 impl Ledger {
     /// What counts for limits.
     pub fn commitments(&self) -> Vec<Commitment> {
+        let clock = Clock::now();
         let counting = self
             .starts
             .iter()
             .filter(|start| start.state != State::Refused);
-        counting.map(|start| start.commitment.clone()).collect()
+        counting
+            .map(|start| Commitment {
+                // After that its provider tells of it, if it was made.
+                is_open: start.state == State::Chosen
+                    || start.state == State::Asked && !start.is_shown(clock),
+                ..start.commitment.clone()
+            })
+            .collect()
     }
 
     /// What to say when another machine gets the name of a start that nobody can look for.
@@ -443,10 +451,12 @@ impl Held {
 
     /// Look for the machine of an unclear attempt until it is certain what became of it.
     pub async fn find_out(&mut self, provider: &Provider<'_>) -> Result<Tried, String> {
-        /// How often the service is asked.
-        const POLL: Duration = Duration::from_secs(10);
+        /// How long the first wait is, and the longest between two questions.
+        const POLL: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(10));
+        let mut wait = POLL.0;
         loop {
-            tokio::time::sleep(POLL).await;
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(POLL.1);
             let Some(attempt) = &self.start.attempt else {
                 return Err("nobody can tell what became of it".to_owned());
             };
@@ -483,6 +493,10 @@ impl Starts {
         }
     }
 
+    pub fn directory(&self) -> &std::path::Path {
+        &self.directory
+    }
+
     fn file(&self, id: &str) -> PathBuf {
         self.directory.join(format!("{id}.json"))
     }
@@ -492,7 +506,7 @@ impl Starts {
     }
 
     /// Nobody else on this computer changes a start until the file is dropped.
-    fn alone(&self) -> Result<File, String> {
+    pub fn alone(&self) -> Result<File, String> {
         let path = self.directory.join("lock");
         let lock = || {
             bcode_confined_fs::create_private_dir_all(&self.directory)?;
@@ -531,7 +545,7 @@ impl Starts {
             let Some(id) = path
                 .file_stem()
                 .and_then(|id| id.to_str())
-                .filter(|_| is_start)
+                .filter(|id| is_start && *id != "told")
             else {
                 continue;
             };

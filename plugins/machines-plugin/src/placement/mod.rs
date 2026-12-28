@@ -9,20 +9,25 @@ pub mod limits;
 pub mod show;
 pub mod size;
 pub mod starts;
+pub mod told;
 
 use crate::{
     config::Settings,
     providers::{self, Provider, Providers},
     record::{self, Named},
 };
-use bcode_machine_models::{Ability, RoomRequest, SizesRequest};
+use bcode_machine_models::{Ability, RoomRequest, SizeList, SizesRequest};
 use config::{NeedConfig, PlacementConfig};
 use decide::{By, Chosen, Decision, Facts, Question, Target, Told};
 use futures_util::future::{join, join_all};
 use limits::Commitment;
 use size::Need;
 use starts::{Held, Ledger, Start, Starts};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+use told::{About, Answers};
 
 /// How long providers may take to tell what is needed to choose. Without it, that is not known.
 const TELL_LIMIT: Duration = Duration::from_secs(5);
@@ -326,6 +331,7 @@ impl Search<'_> {
     /// Ask the providers of all places at once. `does` is what they have to be able to do.
     pub async fn ask(&mut self, providers: &Providers<'_>, does: &[Ability], origin: Option<&str>) {
         let all = providers.all().await;
+        let answers = Answers::here();
         let asks_room = self.places.chosen == Chosen::Rules;
         let asked = self.places.targets.iter().map(async |target| {
             let id = &target.settings.provider;
@@ -334,7 +340,10 @@ impl Search<'_> {
                 Some(provider) => {
                     // Without rules for it, the service itself says when it is full.
                     let asks_room = asks_room || target.is_configured;
-                    tell(provider, target, &self.question, does, origin, asks_room).await
+                    {
+                        let asked = (&answers, asks_room);
+                        tell(provider, target, &self.question, does, origin, asked).await
+                    }
                 }
                 None => Told {
                     cannot: Some(format!("no provider is called {id}")),
@@ -447,6 +456,11 @@ impl Search<'_> {
         if let Some(told) = self.told.get_mut(target) {
             told.cannot = Some(why);
             told.was_tried = true;
+            // It may have told that there is room.
+            let target = self.places.targets.iter().find(|one| one.name == target);
+            if let Some(target) = target {
+                told::forget(&target.settings.provider);
+            }
         }
     }
 
@@ -456,10 +470,6 @@ impl Search<'_> {
         self.places.chosen = Chosen::Typed;
         self.question.chosen = Chosen::Typed;
     }
-}
-
-async fn in_time<T>(answer: impl Future<Output = Option<Result<T, String>>>) -> Option<T> {
-    tokio::time::timeout(TELL_LIMIT, answer).await.ok()??.ok()
 }
 
 fn sizes_request(target: &Target, origin: Option<&str>) -> SizesRequest {
@@ -476,7 +486,7 @@ async fn tell(
     question: &Question,
     does: &[Ability],
     origin: Option<&str>,
-    asks_room: bool,
+    (answers, asks_room): (&Answers, bool),
 ) -> Told {
     let info = &provider.info;
     let hours = target.hours.unwrap_or(question.need.hours);
@@ -504,13 +514,36 @@ async fn tell(
             None
         }
     };
-    let (sizes, allowance) = join(in_time(provider.sizes(request)), in_time(allowance)).await;
+    let begun = Instant::now();
+    let id = &*info.provider_id;
+    // One of them may be only for a time.
+    let ends = |list: &SizeList| {
+        let prices = list.sizes.iter().filter_map(|size| size.price.as_ref());
+        prices.filter_map(|price| price.holds_until).min()
+    };
+    let (sizes, allowance) = join(
+        answers.get(
+            (id, About::Sizes),
+            &request,
+            TELL_LIMIT,
+            ends,
+            provider.sizes(request.clone()),
+        ),
+        answers.get((id, About::Allowance), &(), TELL_LIMIT, |_| None, allowance),
+    )
+    .await;
+    let old = |it: Option<(u64, bool)>| it.filter(|(_, is_old)| *is_old).map(|(at, _)| at);
+    let oldest = [
+        old(sizes.as_ref().map(|it| (it.at, it.is_old))),
+        old(allowance.as_ref().map(|it| (it.at, it.is_old))),
+    ];
     let mut told = Told {
         cannot,
         disposable: info.disposable,
         is_late: sizes.is_none() && provider.tells_sizes(),
-        sizes,
-        allowance,
+        sizes: sizes.map(|sizes| sizes.is),
+        allowance: allowance.map(|allowance| allowance.is),
+        old_since: oldest.into_iter().flatten().min(),
         ..Told::default()
     };
     if !asks_room {
@@ -527,7 +560,16 @@ async fn tell(
         project: place,
         origin: origin.map(str::to_owned),
     };
-    told.room = in_time(provider.room(request)).await;
+    let limit = TELL_LIMIT.saturating_sub(begun.elapsed());
+    let room = provider.room(request.clone());
+    let room = answers.get((id, About::Room), &request, limit, |_| None, room);
+    if let Some(room) = room.await {
+        told.room_at = room.at;
+        if room.is_old {
+            told.old_since = Some(told.old_since.map_or(room.at, |at| at.min(room.at)));
+        }
+        told.room = Some(room.is);
+    }
     told
 }
 
