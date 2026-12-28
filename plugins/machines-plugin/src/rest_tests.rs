@@ -534,7 +534,7 @@ async fn a_machine_that_gets_a_task_is_not_stopped() {
     assert_eq!(look_at(&fakes, NOW).await, ["plugin.one stop"]);
 
     // Whoever comes just after that is told, although it ran when it was looked up.
-    let late = keep_running(provider, &web).await;
+    let late = keep_running(provider, &web, For::Moment).await;
     assert_eq!(late.err().as_deref(), Some("web is stopped"));
 }
 
@@ -603,7 +603,9 @@ async fn a_machine_that_nobody_uses_is_off_until_it_is_used() {
     let web = provider.look_up("a").await.expect("asked").expect("there");
     assert_eq!(unused_since(provider, &web), Some(NOW));
     fakes.asked();
-    let (used, web) = keep_running(provider, &web).await.expect("started");
+    let (used, web) = keep_running(provider, &web, For::Moment)
+        .await
+        .expect("started");
     assert_eq!(web.state, MachineState::Running);
     let asked = fakes.asked();
     assert!(asked.contains(&"plugin.one start".to_owned()), "{asked:?}");
@@ -617,7 +619,7 @@ async fn a_machine_that_nobody_uses_is_off_until_it_is_used() {
     stays_off(provider, &web).expect("noted");
     fakes.set("a", MachineState::Stopped);
     let web = provider.look_up("a").await.expect("asked").expect("there");
-    assert!(keep_running(provider, &web).await.is_err());
+    assert!(keep_running(provider, &web, For::Moment).await.is_err());
 }
 
 #[tokio::test]

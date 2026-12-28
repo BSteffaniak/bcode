@@ -18,6 +18,7 @@ use crate::{
         self, Meaning, Places, Search, Wish,
         config::{NeedConfig, WhenFull},
         decide::{Candidate, Decision, Kind, Question, Target},
+        going::{self, For},
         show,
         size::Need,
         starts::{Failure, Held, Ledger, Start, Starts},
@@ -334,6 +335,9 @@ enum Operation {
     /// Stop a machine whose agents all wait for a usage limit, or start it again after the reset.
     #[command(hide = true)]
     Rest { plugin: String, machine: String },
+    /// Stop a machine whose time is over and that its provider does not stop.
+    #[command(hide = true)]
+    End { provider: String, machine: String },
     /// Drop what this computer remembers of a machine that its provider can no longer tell about.
     ///
     /// Asks no provider and deletes no machine: one that is still there stays, with its access.
@@ -759,6 +763,10 @@ async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> 
         Starts::here().settle(&providers, true).await;
         return Ok(0);
     }
+    if let Operation::End { provider, machine } = &command {
+        rest::end(&providers, provider, machine, now()).await?;
+        return Ok(0);
+    }
     if let Operation::Wait(arguments) = command {
         return overview::wait(&providers, arguments).await;
     }
@@ -800,6 +808,7 @@ const fn uses_settings(command: &Operation) -> bool {
         | Operation::Wait(_)
         | Operation::Queue(_)
         | Operation::Settle
+        | Operation::End { .. }
         | Operation::Send(_)
         | Operation::Answer(_)
         | Operation::Shell { .. }
@@ -888,10 +897,10 @@ async fn run_with(
             command,
         } => run_on(providers, all, name, timeout, command).await,
         Operation::Start { which, stays, yes } => {
-            start(client, providers, settings, which, stays, yes).await
+            Box::pin(start(client, providers, settings, which, stays, yes)).await
         }
         Operation::Extend { which, stays, yes } => {
-            extend(client, providers, settings, &which, &stays, yes).await
+            Box::pin(extend(client, providers, settings, &which, &stays, yes)).await
         }
         Operation::Stop { which, yes } => stop(providers, &which, yes).await,
         Operation::Recover { which, yes } => care::recover(providers, &which, yes).await,
@@ -926,24 +935,35 @@ async fn run_with(
         Operation::ClaudeToken { forget } => save(providers, Slot::Claude, &forget).await,
         Operation::GithubLogin { forget } => save(providers, Slot::Github, &forget).await,
         // Handled above.
-        Operation::Watch | Operation::Queue(_) | Operation::Settle | Operation::Wait(_) => Ok(()),
+        Operation::Watch
+        | Operation::Queue(_)
+        | Operation::Settle
+        | Operation::End { .. }
+        | Operation::Wait(_) => Ok(()),
+        Operation::HandOver { .. } | Operation::Rest { .. } => {
+            Box::pin(see_to(client, providers, settings, command)).await
+        }
+        Operation::Delete { names, yes } => delete(client, providers, settings, &names, yes).await,
+        Operation::Forget { name, yes } => forget(client, settings, &name, yes).await,
+    }
+}
+
+/// Do what the process in the background asks for one machine.
+async fn see_to(
+    client: &BcodeClient,
+    providers: &Providers<'_>,
+    settings: &Settings,
+    command: Operation,
+) -> Result<(), String> {
+    match command {
         Operation::HandOver { provider, machine } => {
-            carry::hand_over(
-                client,
-                providers,
-                settings,
-                &provider,
-                &machine,
-                None,
-                now(),
-            )
-            .await
+            let (provider, machine) = (&*provider, &*machine);
+            carry::hand_over(client, providers, settings, provider, machine, None, now()).await
         }
         Operation::Rest { plugin, machine } => {
             rest::look(client, providers, settings, &plugin, &machine, now()).await
         }
-        Operation::Delete { names, yes } => delete(client, providers, settings, &names, yes).await,
-        Operation::Forget { name, yes } => forget(client, settings, &name, yes).await,
+        _ => Ok(()),
     }
 }
 
@@ -962,7 +982,7 @@ async fn set_up_again(
     yes: bool,
 ) -> Result<(), String> {
     let (provider, machine) = find(providers, name).await?;
-    let (_used, machine) = rest::keep_running(provider, &machine).await?;
+    let (_used, machine) = rest::keep_running(provider, &machine, For::Moment).await?;
     let mut record = record::load(&provider.info.provider_id, &machine).unwrap_or_default();
     if profile.is_some() {
         record.profile = settings.profile(profile)?;
@@ -995,7 +1015,17 @@ async fn extend(
     chosen
         .each(|provider, machine| {
             Box::pin(async move {
-                let machine = provider.extend(&machine.id, lifetime).await?;
+                let until = now() + lifetime;
+                let reserved =
+                    going::reserve(&settings.placement, provider, &machine, until).await?;
+                let machine = match provider.extend(&machine.id, lifetime).await {
+                    Ok(machine) => machine,
+                    Err(error) => {
+                        reserved.take_back();
+                        return Err(error);
+                    }
+                };
+                going::before_a_task(provider, &machine).await?;
                 rest::stay_on(provider, &machine, stays.idle.stay_on)?;
                 keep_work(client, settings, provider, &machine).await;
                 Ok(status(&machine))
@@ -1075,7 +1105,14 @@ pub(crate) async fn start_again(
     let lifetime = usual_lifetime(settings, provider, machine, hours)?;
     // Until it is off, a service may take it for one that runs, and refuse.
     let machine = stopped(provider, machine.clone()).await?;
-    let machine = turn_on(provider, &machine, lifetime, yes).await?;
+    let reserved = going::reserve(&settings.placement, provider, &machine, now() + lifetime).await?;
+    let machine = match turn_on(provider, &machine, lifetime, yes).await {
+        Ok(machine) => machine,
+        Err(error) => {
+            reserved.take_back();
+            return Err(error);
+        }
+    };
     started(client, settings, provider, machine).await
 }
 
@@ -1187,7 +1224,7 @@ async fn run_on(
         .each(|provider, machine| {
             Box::pin(async move {
                 rest::start_if_stopping(provider, &machine).await?;
-                let (_used, machine) = rest::keep_running(provider, &machine).await?;
+                let (_used, machine) = rest::keep_running(provider, &machine, For::Moment).await?;
                 let reach = provider.reach(&machine.id, false).await?;
                 run::run(&reach, command, limit).await
             })
@@ -1752,7 +1789,7 @@ async fn sync(
         .each(|provider, machine| {
             Box::pin(async move {
                 let key = (provider.info.provider_id.clone(), machine.id.clone());
-                let (_used, machine) = rest::keep_running(provider, &machine).await?;
+                let (_used, machine) = rest::keep_running(provider, &machine, For::Moment).await?;
                 let mut record =
                     record::load(&provider.info.provider_id, &machine).unwrap_or_default();
                 if as_given {
@@ -1873,7 +1910,7 @@ async fn apply(
         .in_state(&which, &[MachineState::Running])
         .each(|provider, machine| {
             Box::pin(async move {
-                let (_used, machine) = rest::keep_running(provider, &machine).await?;
+                let (_used, machine) = rest::keep_running(provider, &machine, For::Moment).await?;
                 layers::apply(provider, &machine, layers, runs(again)).await?;
                 Ok("has the layers".to_owned())
             })
@@ -2985,7 +3022,8 @@ pub(crate) async fn give_task(
         }
     })?;
     rest::start_if_stopping(provider, &machine).await?;
-    let (_used, machine) = rest::keep_running(provider, &machine).await?;
+    let reached_for = For::Agent;
+    let (_used, machine) = rest::keep_running(provider, &machine, reached_for).await?;
     refresh(client, providers, settings, &name).await?;
     start_task(
         settings,
@@ -3067,6 +3105,7 @@ async fn start_task(
     let (record, config) = settings_of(settings, provider, machine)?;
     let has_build = config.bcode.is_some();
     let agent = agent_for_task(config, record, chosen);
+    going::before_a_task(provider, machine).await?;
     let session = task::give(provider, machine, &agent, task)
         .await
         .map_err(|failure| not_given(&machine.name, &agent, &failure, file, has_build))?;
@@ -3485,7 +3524,65 @@ async fn attach(
     command: Option<&str>,
 ) -> Result<(), String> {
     let (provider, machine) = find(providers, name).await?;
-    connect(provider, &machine, terminal, command).await
+    connect(provider, &machine, terminal, command, For::Moment).await
+}
+
+/// Wait until a machine ends whose service does not see to that, and say so ten minutes before.
+/// Returns why the connection to it ends.
+async fn until_its_end(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    used: &rest::Used,
+    terminal: bool,
+) -> String {
+    /// How long before its end somebody is told, in seconds.
+    const TOLD: u64 = 10 * 60;
+    let name = &machine.name;
+    let id = &provider.info.provider_id;
+    let watch = async {
+        let mut was_told = 0;
+        loop {
+            // Somebody may give it more time meanwhile.
+            let start = Starts::here().of_machine(id, &machine.id);
+            let Some(ends) = start
+                .filter(|start| !matches!(start.ends.as_deref(), None | Some(going::STOPS)))
+                .map(|start| start.commitment.ends())
+            else {
+                return std::future::pending().await;
+            };
+            let now = now();
+            if ends <= now {
+                return format!(
+                    "{name}: its time is over, so the connection ends. What runs there goes on when \
+                     you open it again, or with `bcode machine extend {name} --hours 2`"
+                );
+            }
+            // What is reserved for a moment goes on by itself.
+            if ends - now <= TOLD && was_told != ends && !used.is_a_moment() {
+                was_told = ends;
+                let text = format!(
+                    "{name} ends in {} minutes; `bcode machine extend {name} --hours 2` goes on",
+                    (ends - now).div_ceil(60)
+                );
+                if terminal {
+                    // A program has the screen, which this leaves alone: the terminal shows it.
+                    eprint!("\x1b]9;{text}\x07");
+                } else {
+                    eprintln!("{text}");
+                }
+            }
+            let next = if ends - now > TOLD {
+                ends - now - TOLD
+            } else {
+                ends - now
+            };
+            tokio::time::sleep(Duration::from_secs(next.min(20))).await;
+        }
+    };
+    tokio::select! {
+        why = watch => why,
+        () = used.is_over() => format!("{name}: a limit is reached, so the connection ends"),
+    }
 }
 
 async fn connect(
@@ -3493,12 +3590,17 @@ async fn connect(
     machine: &Machine,
     terminal: bool,
     command: Option<&str>,
+    reached_for: For,
 ) -> Result<(), String> {
     let name = &machine.name;
     rest::start_if_stopping(provider, machine).await?;
-    let (_used, machine) = rest::keep_running(provider, machine).await?;
+    let (used, machine) = rest::keep_running(provider, machine, reached_for).await?;
     let reach = provider.reach(&machine.id, terminal).await?;
-    let status = run::attached(&reach, command, terminal).await?;
+    let status = tokio::select! {
+        status = run::attached(&reach, command, terminal) => status?,
+        // Its programs go on when it does.
+        why = until_its_end(provider, &machine, &used, terminal) => return Err(why),
+    };
     if status.success() {
         Ok(())
     } else {
@@ -3549,7 +3651,7 @@ async fn open(
         }
         let command = setup::login(&open_command(directory.as_deref(), session));
         let (provider, machine) = find(providers, &name).await?;
-        let closed = connect(provider, &machine, true, Some(&command)).await;
+        let closed = connect(provider, &machine, true, Some(&command), For::Agent).await;
         if closed.is_ok() {
             remind(provider, &machine).await;
             return Ok(());
@@ -3578,7 +3680,7 @@ async fn session_directory(
     session: SessionId,
 ) -> Result<String, String> {
     let (provider, machine) = find(providers, name).await?;
-    let (_used, machine) = rest::keep_running(provider, &machine).await?;
+    let (_used, machine) = rest::keep_running(provider, &machine, For::Moment).await?;
     let command = setup::login(work::LIST_SESSIONS);
     let answer = setup::remote(provider, &machine, &command, &[]);
     let output = tokio::time::timeout(SESSIONS_LIMIT, answer)

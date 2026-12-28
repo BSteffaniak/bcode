@@ -4,6 +4,7 @@
 //! told is not known, and never zero.
 pub mod config;
 pub mod decide;
+pub mod going;
 mod group;
 pub mod limits;
 pub mod show;
@@ -411,6 +412,9 @@ impl Search<'_> {
                 removed: removed.collect(),
                 repository: self.question.repository.clone(),
                 profile: self.profile.clone(),
+                until: Some(first.commitment.ends()),
+                // Nobody has to do anything where it is not known, but it is said.
+                ends: Some(first.ends.clone().unwrap_or_default()),
                 commitment: Commitment {
                     available: (decision.ranked.iter())
                         .map(|one| one.target.name.clone())

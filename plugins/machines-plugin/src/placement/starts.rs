@@ -3,6 +3,7 @@
 //! One file is the reservation and the record, so these cannot disagree. No service is asked while
 //! the lock for all of them is held.
 use super::{
+    going::{SLEEPS, STOPS},
     limits::Commitment,
     size::Need,
     used::{Reading, Used},
@@ -134,6 +135,11 @@ pub struct Start {
     pub attempt: Option<Attempt>,
     /// The machine's identifier.
     pub machine: Option<String>,
+    /// Who ends it, in the words of the contract: empty when its provider does not tell. Absent for
+    /// one of an earlier version.
+    pub ends: Option<String>,
+    /// Until when it was last to run, which stays when it sleeps meanwhile.
+    pub until: Option<u64>,
 }
 
 impl Start {
@@ -242,6 +248,17 @@ pub struct Listed {
     pub is_missing: bool,
 }
 
+/// A machine that this computer stops at its time.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Ending {
+    pub at: u64,
+    pub provider: String,
+    pub machine: String,
+}
+
+/// For how many seconds after its time somebody still tries to stop a machine.
+const KEPT_IN_MIND: u64 = 7 * 86_400;
+
 /// All starts of this computer.
 #[derive(Clone, Debug)]
 pub struct Starts {
@@ -256,14 +273,23 @@ pub struct Ledger {
     pub unread: Vec<String>,
 }
 
+/// How a machine was to run before it goes on.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Before {
+    awake: Vec<(u64, u64)>,
+    until: Option<u64>,
+}
+
 impl Ledger {
     /// What counts for limits.
     pub fn commitments(&self) -> Vec<Commitment> {
+        Self::counting(self.starts.iter())
+    }
+
+    /// The same of some of them.
+    pub fn counting<'s>(starts: impl Iterator<Item = &'s Start>) -> Vec<Commitment> {
         let clock = Clock::now();
-        let counting = self
-            .starts
-            .iter()
-            .filter(|start| start.state != State::Refused);
+        let counting = starts.filter(|start| start.state != State::Refused);
         counting
             .map(|start| Commitment {
                 // After that its provider tells of it, if it was made.
@@ -627,6 +653,29 @@ impl Starts {
         })
     }
 
+    /// Machines whose time is over and that nobody else ends, since their provider does not say that
+    /// it does.
+    pub fn to_end(&self, now: u64) -> Vec<Ending> {
+        let starts = self.read().starts.into_iter();
+        starts
+            .filter(|start| {
+                // One of an earlier version is left as it was.
+                let nobody_does =
+                    (start.ends.as_deref()).is_some_and(|ends| !matches!(ends, STOPS | SLEEPS));
+                // Once it was stopped it has no time any more.
+                nobody_does && start.state == State::Done && start.commitment.gone.is_none()
+            })
+            .filter_map(|start| {
+                Some(Ending {
+                    at: start.until?.max(start.commitment.ends()),
+                    provider: start.commitment.provider,
+                    machine: start.machine?,
+                })
+            })
+            .filter(|ending| ending.at + KEPT_IN_MIND > now)
+            .collect()
+    }
+
     /// Whether some start has to be looked after when nobody runs a command.
     pub fn need_care(&self, now: u64) -> bool {
         self.read()
@@ -742,12 +791,85 @@ impl Starts {
         self.follow(provider, id, |start| {
             start.commitment.missing = None;
             start.commitment.run(now, until);
+            start.until = Some(until);
         })
+    }
+
+    /// The start that made this machine.
+    pub fn of_machine(&self, provider: &str, id: &str) -> Option<Start> {
+        let is_it = |start: &Start| {
+            start.machine.as_deref() == Some(id) && start.commitment.provider == provider
+        };
+        self.read().starts.into_iter().rfind(is_it)
+    }
+
+    /// Have a machine run from now until then, if `judge` allows what it takes with that. It gets
+    /// everything that is reserved. `is_given` when that is its time from now on, rather than the minutes
+    /// of a command. Returns how it was before, unless nothing is known of it.
+    pub fn go_on(
+        &self,
+        provider: &str,
+        id: &str,
+        (now, until): (u64, u64),
+        is_given: bool,
+        judge: impl FnOnce(&Ledger, &Start, &Commitment) -> Result<(), String>,
+    ) -> Result<Option<Before>, String> {
+        let _alone = self.alone()?;
+        let Some(mut start) = self.of_machine(provider, id) else {
+            return Ok(None);
+        };
+        let mut new = start.commitment.clone();
+        new.missing = None;
+        new.run(now, until);
+        judge(&self.read(), &start, &new)?;
+        let before = Before {
+            awake: std::mem::replace(&mut start.commitment, new).awake,
+            until: start.until,
+        };
+        // The minutes of a command are not what the machine was given.
+        if is_given {
+            start.until = Some(until);
+        }
+        self.write(&start)?;
+        Ok(Some(before))
+    }
+
+    /// A machine that was to go on does not.
+    pub fn runs_as_before(&self, provider: &str, id: &str, before: &Before) -> Result<(), String> {
+        self.follow(provider, id, |start| {
+            start.commitment.awake.clone_from(&before.awake);
+            start.until = before.until;
+        })
+    }
+
+    /// A command that kept a machine awake is done. Nothing changes when it was given more since.
+    pub fn ends_moment(&self, provider: &str, id: &str, now: u64, most: u64) -> Result<(), String> {
+        self.follow(provider, id, |start| {
+            let is_given = start.until.is_some_and(|until| until > now);
+            if !is_given && start.commitment.ends() <= now + most {
+                start.commitment.stop(now);
+            }
+        })
+    }
+
+    /// It was seen asleep, so that it takes no place and costs only its disk until it wakes.
+    pub fn sleeps(&self, provider: &str, id: &str, now: u64) -> Result<(), String> {
+        let is_done = |start: &Start| {
+            // One that is being made has not been used yet.
+            start.state == State::Done && start.commitment.is_awake(now)
+        };
+        if self.of_machine(provider, id).as_ref().is_some_and(is_done) {
+            self.follow(provider, id, |start| start.commitment.stop(now))?;
+        }
+        Ok(())
     }
 
     /// It is off, and only its disk may still cost something.
     pub fn is_off(&self, provider: &str, id: &str, now: u64) -> Result<(), String> {
-        self.follow(provider, id, |start| start.commitment.stop(now))
+        self.follow(provider, id, |start| {
+            start.commitment.stop(now);
+            start.until = None;
+        })
     }
 
     /// An agent has a task there from now on.

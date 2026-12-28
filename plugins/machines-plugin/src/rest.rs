@@ -12,6 +12,10 @@ use crate::{
     cli::{settings_of, start_again, stopped, wait},
     config::{MachinesConfig, Settings},
     idle::{self, Idle},
+    placement::{
+        going::{self, For, Moment},
+        starts::Starts,
+    },
     providers::{Provider, Providers},
     record::{self, Known, Locked, Record},
     work::{self, InUse, Limited, LookedOver, USUAL_LIFE},
@@ -204,7 +208,24 @@ pub fn unused_since(provider: &Provider<'_>, machine: &Machine) -> Option<u64> {
 
 /// Held while this computer uses a machine, which must not stop meanwhile.
 pub struct Used {
-    _file: Locked,
+    _file: Option<Locked>,
+    /// It is reached past its end.
+    moment: Option<Moment>,
+}
+
+impl Used {
+    /// Whether it is reserved again and again while it is used.
+    pub const fn is_a_moment(&self) -> bool {
+        self.moment.is_some()
+    }
+
+    /// Returns when a rule forbids that it is used any longer.
+    pub async fn is_over(&self) {
+        match &self.moment {
+            Some(moment) => moment.is_over().await,
+            None => std::future::pending().await,
+        }
+    }
 }
 
 fn use_file(provider: &str, id: &str) -> std::io::Result<File> {
@@ -222,7 +243,8 @@ pub fn using(provider: &str, id: &str) -> Option<Used> {
     file.lock_shared().ok()?;
     let _ = file.set_modified(SystemTime::now());
     Some(Used {
-        _file: Locked::new(file),
+        _file: Some(Locked::new(file)),
+        moment: None,
     })
 }
 
@@ -237,11 +259,12 @@ fn used_at(provider: &str, id: &str) -> u64 {
 
 /// Use a machine that runs, or that wakes when it is used, for as long as the first value lives: it
 /// does not stop by itself meanwhile. It is looked up again, since it may have just done so. One that
-/// is off because nobody used it starts again.
+/// is off because nobody used it starts again. Whatever goes on past its end reserves that here.
 pub async fn keep_running(
     provider: &Provider<'_>,
     machine: &Machine,
-) -> Result<(Option<Used>, Machine), String> {
+    reached_for: For,
+) -> Result<(Used, Machine), String> {
     let used = using(&provider.info.provider_id, &machine.id);
     let name = &machine.name;
     let machine =
@@ -256,7 +279,13 @@ pub async fn keep_running(
     } else {
         machine
     };
-    Ok((used, provider.usable(machine)?))
+    let machine = provider.usable(machine)?;
+    let mut used = used.unwrap_or(Used {
+        _file: None,
+        moment: None,
+    });
+    used.moment = Box::pin(going::go_on(provider, &machine, reached_for)).await?;
+    Ok((used, machine))
 }
 
 /// Start a machine again that the user names while it is still stopping. One that is off already is
@@ -315,7 +344,8 @@ fn unused(provider: &str, id: &str) -> Option<Used> {
     let file = use_file(provider, id).ok()?;
     file.try_lock().ok()?;
     Some(Used {
-        _file: Locked::new(file),
+        _file: Some(Locked::new(file)),
+        moment: None,
     })
 }
 
@@ -439,6 +469,47 @@ async fn stop_unused(
     record::save(provider, machine, &record)?;
     provider.stop(id).await?;
     Idle::forget(on, id);
+    Ok(())
+}
+
+/// Stop a machine whose time is over, where its provider does not say that it does so.
+pub async fn end(
+    providers: &Providers<'_>,
+    provider: &str,
+    id: &str,
+    now: u64,
+) -> Result<(), String> {
+    let starts = Starts::here();
+    let is_due = || {
+        let mut all = starts.to_end(now).into_iter();
+        all.any(|one| one.provider == provider && one.machine == id && one.at <= now)
+    };
+    let owner = providers.named(provider).await?;
+    // Who uses it from here reserved its time, or is told that it is over.
+    let Some(_unused) = unused(provider, id).filter(|_| is_due()) else {
+        return Ok(());
+    };
+    let Some(machine) = owner.look_up(id).await? else {
+        return starts.is_missing(provider, id, Some(now));
+    };
+    if machine.state != MachineState::Running {
+        return starts.is_off(provider, id, now);
+    }
+    // One that keeps nothing would lose its work with that.
+    if owner.info.disposable || owner.able(Ability::Stop, None).is_err() {
+        eprintln!(
+            "{}: its time is over, but {} cannot stop it without losing its work, so it goes on \
+             and costs money. `bcode machine delete {}` ends it.",
+            machine.name, owner.info.display_name, machine.name
+        );
+        return Ok(());
+    }
+    eprintln!(
+        "{0}: its time is over, so it stops. `bcode machine start {0}` goes on.",
+        machine.name
+    );
+    owner.stop(id).await?;
+    Idle::forget(provider, id);
     Ok(())
 }
 

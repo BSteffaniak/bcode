@@ -3,6 +3,7 @@
 use super::group::Ranking;
 use super::{
     config::{LimitConfig, PlacementConfig, TargetConfig, Way},
+    going::{SLEEPS, STOPS},
     limits::{self, Commitment, hours, number},
     size::{self, Need, by_cost},
 };
@@ -188,6 +189,12 @@ impl Candidate {
     pub fn size_to_ask_for(&self, named: Option<&str>) -> Option<String> {
         let is_open = named.is_none() && self.is_usual;
         Some(self.size.value.clone()).filter(|size| !is_open && !size.is_empty())
+    }
+
+    /// Whether nobody sees to the end of its machines while this computer is off, so that limits are
+    /// estimates.
+    pub fn is_estimated(&self) -> bool {
+        !matches!(self.ends.as_deref(), Some(STOPS | SLEEPS))
     }
 
     /// Whether the plan pays for the whole time.
@@ -482,6 +489,25 @@ fn plan_left(facts: &Facts<'_>, target: &Target, told: &Told) -> Option<f64> {
     )
 }
 
+/// What is against a machine that goes on, by the limits it is under and its plan. The commitments are
+/// those of all others.
+pub fn against_going_on(facts: &Facts<'_>, target: &Target, new: &Commitment) -> Vec<String> {
+    let mut against: Vec<_> = within_limits(facts, target, new)
+        .into_iter()
+        .map(|reason| reason.text)
+        .collect();
+    if target.settings.within_plan {
+        let nothing = Told::default();
+        let told = facts.told.get(&target.name).unwrap_or(&nothing);
+        let left = plan_left(facts, target, told);
+        let needed = facts.question.need.hours * new.plan_per_hour;
+        if new.plan_per_hour <= 0.0 || left.is_none_or(|left| left < needed) {
+            against.push("the plan does not pay for it, as far as anybody knows".to_owned());
+        }
+    }
+    against
+}
+
 /// What is left there, for people.
 fn left_there(
     facts: &Facts<'_>,
@@ -605,6 +631,13 @@ fn counted(facts: &Facts<'_>, target: &Target, told: &Told, candidate: &Candidat
             }
         });
     }
+    reasons.extend(within_limits(facts, target, &candidate.commitment));
+    reasons
+}
+
+/// The limits that a machine would pass with this.
+fn within_limits(facts: &Facts<'_>, target: &Target, new: &Commitment) -> Vec<Reason> {
+    let (mut reasons, question) = (Vec::new(), facts.question);
     let limits = limits_of(facts, target);
     if let ([id, ..], false) = (facts.unread, limits.is_empty()) {
         reasons.push(Reason {
@@ -616,13 +649,7 @@ fn counted(facts: &Facts<'_>, target: &Target, told: &Told, candidate: &Candidat
         });
     }
     for (whose, limit, covered) in limits {
-        let passes = limits::check(
-            limit,
-            &covered,
-            &candidate.commitment,
-            question.now,
-            question.urgent,
-        );
+        let passes = limits::check(limit, &covered, new, question.now, question.urgent);
         if let Err(over) = passes {
             reasons.push(Reason {
                 kind: Kind::Limit {
