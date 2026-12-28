@@ -205,8 +205,9 @@ pub async fn check(provider: &Provider, given: Given<'_>) {
     sleep_works(provider).await;
     placing::sizes_are_told(provider, &told).await;
     placing::room_is_told(provider, &told).await;
-    first_interface(provider, offered, given).await;
+    // First what needs the machine that runs, as the other stops it.
     care_works(provider, offered, given).await;
+    first_interface(provider, offered, given).await;
     snapshots_work(provider, offered, given).await;
     placing::attempts_work(provider, offered, given).await;
     if let Some(actions) = &provider.actions {
