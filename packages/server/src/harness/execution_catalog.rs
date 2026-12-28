@@ -260,7 +260,7 @@ async fn discover_harnesses(
         let request_id = request_id.to_owned();
         let also = named.map(ToOwned::to_owned);
         async move {
-            let transport = HarnessPluginTransport::with_view(state, view);
+            let transport = HarnessPluginTransport::with_view(Arc::clone(&state), view);
             let native = HarnessModelsRequest {
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id,
@@ -272,6 +272,8 @@ async fn discover_harnesses(
                 transport.inspect_auth_readonly(&instance),
             );
             drop(transport);
+            let auth = auth_res.as_ref().ok();
+            remember_models(models_directory(&state), &instance, named, &models_res, auth).await;
             match models_res {
                 Ok(response) => match response.kind {
                     HarnessModelsResponseKind::Models { models, .. } => {
@@ -352,6 +354,67 @@ async fn discover_harnesses(
         }
     }
     harnesses
+}
+
+/// Where clients of this daemon look for the models that agents listed.
+fn models_directory(state: &crate::ServerState) -> std::path::PathBuf {
+    state
+        .locations
+        .as_ref()
+        .map_or_else(bcode_config::default_state_dir, |locations| {
+            locations.primary().root().to_path_buf()
+        })
+}
+
+/// Keep what the agent just listed for the next picker, or forget it when its account cannot be
+/// used. An agent that did not answer changes nothing.
+async fn remember_models(
+    directory: std::path::PathBuf,
+    instance: &bcode_harness_models::HarnessInstance,
+    named: Option<&str>,
+    answer: &Result<bcode_harness_models::HarnessModelsResponse, ManagedHarnessError>,
+    auth: Option<&super::InspectedHarnessAuth>,
+) {
+    use bcode_model_catalog::agent_models;
+    use bcode_provider_auth_models::managed::AuthReadiness;
+    let signed_out = matches!(
+        auth.map(|auth| &auth.status.readiness),
+        Some(AuthReadiness::LoginRequired | AuthReadiness::Blocked { .. })
+    );
+    let listed = match answer {
+        // Asked for a name, an agent may add it to its list although it does not offer it.
+        Ok(response) if named.is_none() => match &response.kind {
+            HarnessModelsResponseKind::Models {
+                native_version,
+                models,
+            } => Some((native_version.clone(), models.clone())),
+            _ => None,
+        },
+        _ => None,
+    };
+    if listed.is_none() && !signed_out {
+        return;
+    }
+    let instance = instance.clone();
+    let written = tokio::task::spawn_blocking(move || {
+        let identity = agent_models::AgentIdentity::of(&instance);
+        match listed {
+            Some((version, models)) if !signed_out => agent_models::record(
+                &directory,
+                &identity,
+                &version,
+                models.into_iter().map(|model| agent_models::AgentModel {
+                    model_id: model.model_id,
+                    display_name: model.display_name,
+                }),
+            ),
+            _ => agent_models::forget(&directory, &identity),
+        }
+    })
+    .await;
+    if !matches!(written, Ok(Ok(()))) {
+        tracing::debug!(target: "bcode_server::harness", "could not keep the models that an agent listed");
+    }
 }
 
 async fn recorded_selected_start(
@@ -492,6 +555,73 @@ mod tests {
             super::super::recovery_published(),
             bcode_session_models::external_harness::recovery_storage_available()
         );
+    }
+
+    #[tokio::test]
+    async fn a_list_is_kept_when_the_agent_tells_it_and_goes_with_the_sign_in() {
+        use bcode_harness_models::{HarnessModelsResponse, HarnessModelsResponseKind as Kind};
+        use bcode_model_catalog::agent_models::load;
+        use bcode_provider_auth_models::managed::AuthReadiness;
+        let directory = tempfile::tempdir().unwrap();
+        let instance: bcode_harness_models::HarnessInstance =
+            serde_json::from_value(serde_json::json!({
+                "instance_id": "agent", "plugin_id": "example.agent",
+                "executable": std::env::current_exe().unwrap(), "config_namespace": "/config",
+                "auth": {"provider_id": "example.agent", "profile": "native",
+                    "credential_namespace": "/config", "custody": "native_managed"},
+            }))
+            .unwrap();
+        let answer = |id: &str| {
+            Ok(HarnessModelsResponse {
+                schema_version: HARNESS_SCHEMA_VERSION,
+                request_id: "list".into(),
+                instance_id: instance.instance_id.clone(),
+                kind: Kind::Models {
+                    native_version: "1.0.0".into(),
+                    models: vec![bcode_harness_models::HarnessModel {
+                        model_id: id.into(),
+                        display_name: id.to_uppercase(),
+                        description: None,
+                    }],
+                },
+            })
+        };
+        let auth = |readiness| super::super::InspectedHarnessAuth {
+            status: bcode_provider_auth_models::managed::ManagedAuthStatus {
+                namespace: bcode_provider_auth_models::managed::AuthNamespace {
+                    plugin_id: instance.plugin_id.clone(),
+                    credential_namespace: instance.auth.credential_namespace.clone(),
+                },
+                custody: instance.auth.custody,
+                readiness,
+            },
+            admission: None,
+        };
+        let names = || -> Vec<String> {
+            load(directory.path())
+                .into_iter()
+                .flat_map(|list| list.models)
+                .map(|model| model.model_id)
+                .collect()
+        };
+        let remember = async |named, answer: &_, readiness| {
+            let auth = auth(readiness);
+            let root = directory.path().to_path_buf();
+            remember_models(root, &instance, named, answer, Some(&auth)).await;
+        };
+        remember(None, &answer("large"), AuthReadiness::Ready).await;
+        assert_eq!(names(), ["large"]);
+        // A name that was asked for is no offer, and silence tells nothing.
+        remember(Some("typed"), &answer("typed"), AuthReadiness::Ready).await;
+        remember(
+            None,
+            &Err(ManagedHarnessError::Deadline),
+            AuthReadiness::Ready,
+        )
+        .await;
+        assert_eq!(names(), ["large"]);
+        remember(None, &answer("large"), AuthReadiness::LoginRequired).await;
+        assert_eq!(names(), [] as [&str; 0]);
     }
 
     #[tokio::test]
