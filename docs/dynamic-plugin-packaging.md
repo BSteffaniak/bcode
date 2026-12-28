@@ -26,7 +26,8 @@ with BPDL-generated providers).
   cfg.
 - Component features come from `[package.metadata.bmux-plugin.components.<role>]`
   (for example `features = ["native"]`), because packaged builds disable
-  default features.
+  default features. A crate whose terminal frontend is behind a `tui` feature names
+  that feature for the frontend; without it the packaged library has no frontend.
 - The packager links the one `bmux_plugin_sdk` in the crate's normal
   dependency graph, as its own Cargo.lock resolves it. For Bcode that is the
   git-pinned BMUX revision, reached through `bcode_plugin_sdk`.

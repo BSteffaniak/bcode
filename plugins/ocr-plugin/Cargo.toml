@@ -13,6 +13,9 @@ version     = { workspace = true }
 [lib]
 crate-type = ["rlib"]
 
+[package.metadata.bmux-plugin.components.frontend]
+features = ["tui"]
+
 [dependencies]
 bcode_model_provider_runtime = { workspace = true }
 bcode_plugin_sdk = { workspace = true }
@@ -29,12 +32,21 @@ serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["fs", "io-util", "process", "rt", "time"] }
+tokio = { workspace = true, features = [
+    "fs",
+    "io-util",
+    "process",
+    "rt",
+    "time",
+] }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
 # component with one of them; workspace builds never select them.
-_bundled-tesseract-runtime = ["_tesseract-engine", "bcode_tesseract_ocr/artifact-resources"]
+_bundled-tesseract-runtime = [
+    "_tesseract-engine",
+    "bcode_tesseract_ocr/artifact-resources",
+]
 # The in-process `tesseract` engine, whichever library it uses.
 _tesseract-engine = ["dep:bcode_tesseract_ocr", "dep:image"]
 bundled-tesseract = ["bundled-tesseract-default"]

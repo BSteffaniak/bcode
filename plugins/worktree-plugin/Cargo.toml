@@ -13,6 +13,9 @@ version     = { workspace = true }
 [lib]
 crate-type = ["rlib"]
 
+[package.metadata.bmux-plugin.components.frontend]
+features = ["tui"]
+
 [dependencies]
 bcode_atlas_models = { workspace = true }
 bcode_client = { workspace = true }

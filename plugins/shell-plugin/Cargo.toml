@@ -19,7 +19,7 @@ crate-type = ["rlib"]
 features = ["native"]
 
 [package.metadata.bmux-plugin.components.frontend]
-features = ["native", "presentation"]
+features = ["tui"]
 
 [dependencies]
 bcode_agent_profile = { workspace = true, optional = true }

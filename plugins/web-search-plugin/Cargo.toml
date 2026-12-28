@@ -13,6 +13,9 @@ version     = { workspace = true }
 [lib]
 crate-type = ["rlib"]
 
+[package.metadata.bmux-plugin.components.frontend]
+features = ["frontend"]
+
 [dependencies]
 bcode_model = { workspace = true }
 bcode_model_provider_runtime = { workspace = true }
@@ -32,9 +35,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "time"] }
 
 [dev-dependencies]
-futures = { workspace = true, features = ["executor"] }
+futures  = { workspace = true, features = ["executor"] }
 tempfile = { workspace = true }
-tokio   = { workspace = true, features = ["rt"] }
+tokio    = { workspace = true, features = ["rt"] }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
