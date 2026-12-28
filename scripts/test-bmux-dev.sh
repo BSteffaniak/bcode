@@ -91,8 +91,36 @@ case_status_reports_rev() {
     printf '%s' "${out}" | grep -q 'bmux_tui rev aaaa' || fail "status did not report the rev: ${out}"
 }
 
+# What else comes from a repository of which BMUX moved some packages moves too.
+case_update_moves_a_whole_source() {
+    local repo="${scratch}/split"
+    make_repo "${repo}"
+    cat >>"${repo}/Cargo.lock" <<'EOF'
+
+[[package]]
+name = "moved"
+version = "0.6.0"
+source = "git+https://example.com/both?branch=master#aaaa"
+
+[[package]]
+name = "left_behind"
+version = "0.6.0"
+source = "git+https://example.com/both?branch=master#cccc"
+
+[[package]]
+name = "unrelated"
+version = "1.0.0"
+source = "git+https://example.com/other?branch=master#dddd"
+EOF
+    git -C "${repo}" -c user.name=test -c user.email=test@example.com commit -qam split
+    run_update "${repo}" >/dev/null 2>&1 || fail "update of a split source exited non-zero"
+    grep -qx 'update -p moved@0.6.0 -p left_behind@0.6.0' "${repo}/cargo.calls" ||
+        fail "update left packages of a moved source behind: $(cat "${repo}/cargo.calls")"
+}
+
 case_update_when_off
 case_update_twice
+case_update_moves_a_whole_source
 case_status_reports_rev
 
 if [[ "${failures}" -ne 0 ]]; then

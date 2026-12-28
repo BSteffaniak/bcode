@@ -21,7 +21,8 @@ scripts/bmux-dev.sh update      # off, then `cargo update -p bmux_tui`; reports 
 
 Commit the resulting `Cargo.lock` revision bump with the Bcode change that needs it. `update`
 warns when the local BMUX `HEAD` is not the newly locked revision (for example, when it was not
-pushed yet). `cargo update` may also re-resolve unrelated lock entries; review the lock diff.
+pushed yet). Other packages of the repositories that BMUX uses too, such as MoosicBox, move to one
+revision with it. `cargo update` may also re-resolve unrelated lock entries; review the lock diff.
 
 ## How it works
 
