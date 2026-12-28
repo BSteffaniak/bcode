@@ -27,7 +27,7 @@ use switchy::database::query::{FilterableQuery as _, where_eq};
 use switchy::database::schema::{Column, DataType, create_table};
 use switchy::database::{Database, DatabaseError, Row};
 use switchy::schema::discovery::code::{CodeMigration, CodeMigrationSource};
-use switchy::schema::runner::MigrationRunner;
+use switchy::schema::{MigrationError, runner::MigrationRunner};
 
 const DATABASE_FILE_NAME: &str = "settings.db";
 const SKILL_TOOL_DECISIONS_KEY: &str = "skills.tool_decisions.v1";
@@ -2532,14 +2532,30 @@ fn is_database_lock_error(error: &impl std::fmt::Display) -> bool {
     message.contains("database is locked") || message.contains("busy")
 }
 
+/// Held while this process migrates a settings database. Another process cannot have the file open
+/// at the same time.
+static MIGRATING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Run the pending migrations in one transaction, so that an interruption leaves the database as it
+/// was. A database without any is not written.
 async fn run_migrations(database: &dyn Database) -> SettingsResult<()> {
-    let runner = MigrationRunner::new(Box::new(settings_migrations()))
-        .with_table_name(MIGRATIONS_TABLE.to_owned());
-    runner
-        .run(database)
+    let migrate = async {
+        let runner = MigrationRunner::new(Box::new(settings_migrations()))
+            .with_table_name(MIGRATIONS_TABLE.to_owned());
+        if runner.plan(database).await?.is_empty() {
+            return Ok(());
+        }
+        let _migrating = MIGRATING.lock().await;
+        let transaction = database.begin_transaction().await?;
+        if let Err(error) = runner.run(&*transaction).await {
+            let _ = transaction.rollback().await;
+            return Err(error);
+        }
+        Ok(transaction.commit().await?)
+    };
+    migrate
         .await
-        .map_err(|error| SettingsError::Migration(error.to_string()))?;
-    Ok(())
+        .map_err(|error: MigrationError| SettingsError::Migration(error.to_string()))
 }
 
 fn settings_migrations() -> CodeMigrationSource<'static> {
@@ -2820,6 +2836,8 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+    use switchy::database::DatabaseValue;
+    use switchy::schema::migration::MigrationSource as _;
 
     #[test]
     fn health_reports_available_and_reset_removes_database() {
@@ -3683,6 +3701,147 @@ mod tests {
             let shown = redact_credentials(secret);
             assert!(shown.contains("[hidden]"), "{shown}");
             assert!(!shown.contains("123") && !shown.contains("pw@"), "{shown}");
+        }
+    }
+
+    /// The table that the migrations were recorded in before they had an order.
+    async fn earlier_records(database: &dyn Database, ids: &[&str]) {
+        let mut table = create_table(MIGRATIONS_TABLE);
+        for (name, data_type, nullable) in [
+            ("id", DataType::Text, false),
+            ("run_on", DataType::DateTime, false),
+            ("finished_on", DataType::DateTime, true),
+            ("up_checksum", DataType::VarChar(64), false),
+            ("down_checksum", DataType::VarChar(64), false),
+            ("status", DataType::Text, false),
+            ("failure_reason", DataType::Text, true),
+        ] {
+            table = table.column(Column {
+                name: name.to_owned(),
+                nullable,
+                auto_increment: false,
+                data_type,
+                default: (name == "run_on").then_some(DatabaseValue::Now),
+            });
+        }
+        table.execute(database).await.unwrap();
+        for id in ids {
+            database
+                .insert(MIGRATIONS_TABLE)
+                .value("id", *id)
+                .value("finished_on", DatabaseValue::Now)
+                .value("up_checksum", "0".repeat(64))
+                .value("down_checksum", "0".repeat(64))
+                .value("status", "completed")
+                .execute(database)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A database of the version before, with the first `count` migrations and one value.
+    async fn earlier_database(path: &Path, count: usize) -> Box<dyn Database> {
+        let database = open_database(path).await.unwrap();
+        let migrations = settings_migrations().migrations().await.unwrap();
+        let mut ids = Vec::new();
+        for migration in &migrations[..count] {
+            migration.up(&*database).await.unwrap();
+            ids.push(migration.id());
+        }
+        earlier_records(&*database, &ids).await;
+        database
+            .insert("control_state_kv")
+            .value("key", "kept")
+            .value("value_json", "1")
+            .value("updated_at_ms", 1_i64)
+            .execute(&*database)
+            .await
+            .unwrap();
+        database
+    }
+
+    fn bytes(path: &Path) -> [Vec<u8>; 2] {
+        let mut log = path.as_os_str().to_owned();
+        log.push("-wal");
+        [
+            std::fs::read(path).unwrap(),
+            std::fs::read(log).unwrap_or_default(),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_database_without_pending_migrations_is_not_written() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.db");
+        drop(earlier_database(&path, 5).await);
+        let before = bytes(&path);
+
+        let database = open_database(&path).await.unwrap();
+        run_migrations(&*database).await.unwrap();
+        drop(database);
+        let is_unchanged = bytes(&path) == before;
+        assert!(is_unchanged);
+    }
+
+    #[tokio::test]
+    async fn pending_migrations_are_done_together_or_not_at_all() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.db");
+        let database = earlier_database(&path, 2).await;
+        let database = &*database;
+        let has_order = || database.column_exists(MIGRATIONS_TABLE, "run_order");
+
+        // After the pending ones, one more that fails because its table is there already.
+        let failing = MigrationRunner::new(Box::new({
+            let mut source = settings_migrations();
+            source.add_migration(CodeMigration::new(
+                "999_fails".to_owned(),
+                Box::new(create_table("control_state_kv").column(text_column("key"))),
+                None,
+            ));
+            source
+        }))
+        .with_table_name(MIGRATIONS_TABLE.to_owned());
+        let transaction = database.begin_transaction().await.unwrap();
+        failing.run(&*transaction).await.unwrap_err();
+        transaction.rollback().await.unwrap();
+        assert!(!database.table_exists("onboarding_sections").await.unwrap());
+        assert!(!has_order().await.unwrap());
+
+        run_migrations(database).await.unwrap();
+        assert!(database.table_exists("onboarding_sections").await.unwrap());
+        assert!(has_order().await.unwrap());
+        assert!(
+            !database
+                .table_exists(&format!("{MIGRATIONS_TABLE}_lock"))
+                .await
+                .unwrap()
+        );
+        let kept = database
+            .select("control_state_kv")
+            .execute(database)
+            .await
+            .unwrap();
+        assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn threads_that_make_the_database_at_once_all_succeed() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SettingsStore::from_settings_db_path(directory.path().join("settings.db"));
+        std::thread::scope(|scope| {
+            for thread in 0..8_u64 {
+                let store = &store;
+                scope.spawn(move || {
+                    store
+                        .put_control_state(&thread.to_string(), &json!(thread), thread)
+                        .unwrap();
+                });
+            }
+        });
+        for thread in 0..8_u64 {
+            let value = store.control_state(&thread.to_string()).unwrap().unwrap();
+            assert_eq!(value.value, json!(thread));
         }
     }
 }
