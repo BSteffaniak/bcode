@@ -23,7 +23,6 @@ use bcode_agent_runtime::{
 #[cfg(feature = "embedded-plugins")]
 use bcode_model::ProviderCapabilitiesRequest;
 use bcode_plugin_sdk::path::display_from_current_dir;
-#[cfg(feature = "embedded-plugins")]
 pub use bcode_session_models::{
     ReasoningActivityEvent, ReasoningActivityStatus, ReasoningContentKind, ReasoningContentRole,
     SessionId,
