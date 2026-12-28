@@ -1233,12 +1233,11 @@ mod managed_model_filter_tests {
                 session_id,
                 name: Some("renamed".into()),
             },
-            TuiEffect::LoadSessionPicker {
+            TuiEffect::LoadSessionPicker(crate::session_list_loader::SessionListRequest {
                 generation: 1,
-                scope: bcode_session_models::SessionDiscoveryScope::AllWorkingDirectories,
-                query: bcode_session_models::SessionCatalogQuery::default(),
-                cursor: None,
-            },
+                directory: std::path::PathBuf::from("/"),
+                pages: 1,
+            }),
         ];
         assert!(hosts.iter().all(TuiEffect::is_managed_host_operation));
         drop(hosts);
@@ -1509,17 +1508,14 @@ pub enum TuiEffect {
         generation: u64,
     },
     /// Load the bounded session catalog for the root session picker.
-    LoadSessionPicker {
-        generation: u64,
-        scope: bcode_session_models::SessionDiscoveryScope,
-        query: bcode_session_models::SessionCatalogQuery,
-        cursor: Option<bcode_session_models::SessionCatalogCursor>,
-    },
+    LoadSessionPicker(super::session_list_loader::SessionListRequest),
     /// Import one external session selected by the root picker.
     ImportSession {
         source_id: String,
         external_session_id: String,
     },
+    /// Copy one session selected by the root picker into a new one of Bcode's own agent.
+    CopySession { session_id: SessionId },
     /// Rename one session selected by the root picker.
     RenameSession {
         session_id: SessionId,
@@ -2059,8 +2055,13 @@ pub enum TuiEffectResult {
         generation: u64,
         /// Bounded catalog result from the application client boundary.
         result: Result<bcode_session_models::SessionCatalogPage, ClientError>,
-        /// Catalog invalidation restarts navigation rather than reusing a stale cursor.
-        restart: bool,
+    },
+    /// More was found out about the sessions of the root session picker.
+    SessionPickerAdded {
+        /// Subscription generation that produced the result.
+        generation: u64,
+        /// What to add.
+        addition: super::session_list_loader::SessionListAddition,
     },
     /// External session import completed.
     SessionImported {
@@ -2436,6 +2437,7 @@ impl TuiEffectResult {
             | Self::SlashPaletteLoaded { .. }
             | Self::CommandPaletteLoaded { .. }
             | Self::SessionPickerLoaded { .. }
+            | Self::SessionPickerAdded { .. }
             | Self::SessionImported { .. }
             | Self::SessionRenamed { .. }
             | Self::SessionDeleted { .. }
@@ -2506,6 +2508,8 @@ pub struct SessionStatusHydration {
     pub interactions: Option<Vec<bcode_session_view_models::InteractionViewSummary>>,
     /// Active plugin-owned status contributions.
     pub plugin_status: Vec<bcode_session_view_models::PluginStatusView>,
+    /// Whether an external agent works in the session, when that is known.
+    pub has_external_agent: Option<bool>,
     /// First non-critical error encountered.
     pub error: Option<String>,
 }
@@ -2773,6 +2777,7 @@ impl TuiEffect {
                     runtime_work: None,
                     interactions: None,
                     plugin_status: Vec::new(),
+                    has_external_agent: None,
                     error: Some(client_error.to_string()),
                 }),
             },
@@ -2878,10 +2883,9 @@ impl TuiEffect {
             Self::LoadCommandPalette => TuiEffectResult::CommandPaletteLoaded {
                 result: Err(client_error),
             },
-            Self::LoadSessionPicker { generation, .. } => TuiEffectResult::SessionPickerLoaded {
-                generation,
+            Self::LoadSessionPicker(request) => TuiEffectResult::SessionPickerLoaded {
+                generation: request.generation,
                 result: Err(client_error),
-                restart: false,
             },
             Self::LoadAgentCatalog => TuiEffectResult::AgentCatalogLoaded {
                 agents: Err(client_error.to_string()),
@@ -2941,9 +2945,11 @@ impl TuiEffect {
                     palette,
                 }
             }
-            Self::ImportSession { .. } => TuiEffectResult::SessionImported {
-                result: Err(client_error),
-            },
+            Self::ImportSession { .. } | Self::CopySession { .. } => {
+                TuiEffectResult::SessionImported {
+                    result: Err(client_error),
+                }
+            }
             Self::RenameSession { .. } => TuiEffectResult::SessionRenamed {
                 result: Err(client_error),
             },
@@ -3070,6 +3076,10 @@ impl TuiEffect {
                 ..
             }
             | Self::QueueRecovery { .. }
+            // The user asked for the list, which may be all that this program is started for.
+            | Self::LoadSessionPicker(_)
+            | Self::ImportSession { .. }
+            | Self::CopySession { .. }
             | Self::LoadDraftStatus { .. }
             | Self::LoadSessionStatus { .. }
             | Self::LoadAgentCatalog
@@ -3118,8 +3128,6 @@ impl TuiEffect {
             | Self::SaveDraft { .. }
             | Self::LoadSlashPalette { .. }
             | Self::LoadCommandPalette
-            | Self::LoadSessionPicker { .. }
-            | Self::ImportSession { .. }
             | Self::RenameSession { .. }
             | Self::DeleteSession { .. }
             | Self::SearchSessions { .. }
@@ -3519,8 +3527,8 @@ impl TuiEffect {
             Self::LoadSessionDepth { .. } => EffectKey::SessionDepth,
             Self::LoadSessionChildren { parent_id, .. } => EffectKey::SessionChildren(*parent_id),
             Self::LoadChildActivity { session_id, .. } => EffectKey::ChildActivity(*session_id),
-            Self::LoadSessionPicker { .. } => EffectKey::SessionPicker,
-            Self::ImportSession { .. } => EffectKey::ImportSession,
+            Self::LoadSessionPicker(_) => EffectKey::SessionPicker,
+            Self::ImportSession { .. } | Self::CopySession { .. } => EffectKey::ImportSession,
             Self::RenameSession { session_id, .. } => EffectKey::RenameSession(*session_id),
             Self::DeleteSession { session_id } => EffectKey::DeleteSession(*session_id),
             Self::SearchSessions { .. } => EffectKey::SearchSessions,
@@ -3608,7 +3616,8 @@ impl TuiEffect {
                 | Self::LoadPluginStatus { .. }
                 | Self::LoadInboxSummary { .. }
                 | Self::LoadCommandPalette
-                | Self::LoadSessionPicker { .. }
+                | Self::LoadSessionPicker(_)
+                | Self::CopySession { .. }
                 | Self::RenameSession { .. }
                 | Self::DeleteSession { .. }
                 | Self::SearchSessions { .. }
@@ -3886,6 +3895,7 @@ impl TuiEffect {
                         runtime_work: None,
                         interactions: None,
                         plugin_status: Vec::new(),
+                        has_external_agent: None,
                         error: binding.err().map(|error| error.to_string()),
                     }),
                 }
@@ -4148,93 +4158,15 @@ impl TuiEffect {
                     .await
                     .map(|contributions| contributions.command_contributions),
             },
-            Self::LoadSessionPicker {
-                generation,
-                scope,
-                query,
-                cursor,
-            } => {
-                let result = async {
-                    if let bcode_session_models::SessionDiscoveryScope::WorkingDirectory(_) = &scope
-                    {
-                        let mut watcher = client.watch_session_catalog_with_scope(scope).await?;
-                        let mut snapshot = watcher.initial_snapshot().await?;
-                        loop {
-                            let page = bcode_session_models::SessionCatalogPage {
-                                unclassified_origin_count: 0,
-                                sessions: snapshot.sessions,
-                                catalog_status: snapshot.catalog_status,
-                                catalog_sources: snapshot.catalog_sources,
-                                catalog_revision: snapshot.catalog_revision,
-                                next_cursor: None,
-                            };
-                            if streaming_sender
-                                .send(TuiEffectResult::SessionPickerLoaded {
-                                    result: Ok(page),
-                                    generation,
-                                    restart: false,
-                                })
-                                .await
-                                .is_err()
-                            {
-                                return Err(ClientError::Protocol(
-                                    "session picker receiver closed".into(),
-                                ));
-                            }
-                            snapshot = watcher.next_snapshot().await?;
-                        }
-                    }
-                    let mut watcher = client
-                        .watch_session_catalog_with_scope(scope.clone())
-                        .await?;
-                    let initial = client
-                        .list_sessions_page_with_scope(
-                            scope.clone(),
-                            query.clone(),
-                            cursor.clone(),
-                            100,
-                        )
-                        .await?;
-                    if streaming_sender
-                        .send(TuiEffectResult::SessionPickerLoaded {
-                            result: Ok(initial),
-                            generation,
-                            restart: false,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        return Err(ClientError::Protocol(
-                            "session picker receiver closed".into(),
-                        ));
-                    }
-                    loop {
-                        watcher.next_revision().await?;
-                        let snapshot = client
-                            .list_sessions_page_with_scope(scope.clone(), query.clone(), None, 100)
-                            .await?;
-                        if streaming_sender
-                            .send(TuiEffectResult::SessionPickerLoaded {
-                                result: Ok(snapshot),
-                                generation,
-                                restart: true,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            return Err(ClientError::Protocol(
-                                "session picker receiver closed".into(),
-                            ));
-                        }
-                    }
-                }
-                .await;
-                TuiEffectResult::SessionPickerLoaded {
-                    result,
-                    generation,
-                    restart: false,
-                }
-            }
+            Self::LoadSessionPicker(request) => TuiEffectResult::SessionPickerLoaded {
+                generation: request.generation,
+                result: Err(Box::pin(super::session_list_loader::run(
+                    &client,
+                    request,
+                    streaming_sender,
+                ))
+                .await),
+            },
             Self::ImportSession {
                 source_id,
                 external_session_id,
@@ -4242,6 +4174,11 @@ impl TuiEffect {
                 result: client
                     .import_external_session(source_id, external_session_id)
                     .await,
+            },
+            Self::CopySession { session_id } => TuiEffectResult::SessionImported {
+                result: super::session_flow::copy_session(&client, session_id)
+                    .await
+                    .map(|session| (session, Vec::new())),
             },
             Self::RenameSession { session_id, name } => TuiEffectResult::SessionRenamed {
                 result: execute_session_view_action(
@@ -5460,11 +5397,13 @@ async fn load_session_status(client: &BcodeClient, session_id: SessionId) -> Tui
         (runtime_work, runtime_work_error),
         (interactions, interactions_error),
         (plugin_status, plugin_error),
+        binding,
     ) = tokio::join!(
         optional_client_result(client.active_skills(session_id)),
         optional_client_result(client.list_runtime_work(session_id)),
         optional_client_result(load_pending_interactions(client, session_id)),
         load_plugin_session_status(client, session_id),
+        client.managed_session_binding(session_id),
     );
     TuiEffectResult::SessionStatusLoaded {
         daemon_connected: model.is_some() || active_skills.is_some() || runtime_work.is_some(),
@@ -5475,6 +5414,7 @@ async fn load_session_status(client: &BcodeClient, session_id: SessionId) -> Tui
             runtime_work,
             interactions,
             plugin_status,
+            has_external_agent: binding.ok().map(|binding| binding.is_some()),
             error: model_error
                 .or(skills_error)
                 .or(runtime_work_error)
@@ -5517,12 +5457,12 @@ mod projection_paging_tests {
             event: bmux_tui_runtime::RuntimeEvent<Self::Message>,
         ) -> Result<bmux_tui_runtime::Update<Self::Message>, Self::Error> {
             use bmux_tui_runtime::{Command, Update};
-            let effect = TuiEffect::LoadSessionPicker {
-                generation: 1,
-                scope: bcode_session_models::SessionDiscoveryScope::AllWorkingDirectories,
-                query: bcode_session_models::SessionCatalogQuery::default(),
-                cursor: None,
-            };
+            let effect =
+                TuiEffect::LoadSessionPicker(crate::session_list_loader::SessionListRequest {
+                    generation: 1,
+                    directory: std::path::PathBuf::from("/"),
+                    pages: 1,
+                });
             let update = match self.phase {
                 0 => {
                     let bmux_tui_runtime::RuntimeEvent::Message(Self::Message::Bootstrap {
@@ -5985,12 +5925,11 @@ mod progress_routing_tests {
     use super::*;
 
     fn picker_effect() -> TuiEffect {
-        TuiEffect::LoadSessionPicker {
+        TuiEffect::LoadSessionPicker(crate::session_list_loader::SessionListRequest {
             generation: 1,
-            scope: bcode_session_models::SessionDiscoveryScope::AllWorkingDirectories,
-            query: bcode_session_models::SessionCatalogQuery::default(),
-            cursor: None,
-        }
+            directory: std::path::PathBuf::from("/"),
+            pages: 1,
+        })
     }
 
     #[test]

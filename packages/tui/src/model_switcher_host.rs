@@ -271,7 +271,7 @@ pub fn model_set(chat: &mut ActiveChat, session_id: SessionId, effort: Option<St
 }
 
 /// Give the terminal to the shell to carry out `pending`, then return to this conversation.
-fn hand_off(chat: &ActiveChat, state: &mut ChatLoopState, pending: PendingSwitch) {
+pub fn hand_off(chat: &ActiveChat, state: &mut ChatLoopState, pending: PendingSwitch) {
     let Ok(working_directory) = chat
         .app
         .working_directory()

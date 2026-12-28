@@ -3,7 +3,8 @@
 //! Frontends lay the rows out themselves. Discovery, bounds and ownership stay with the daemon.
 
 use bcode_session_models::{
-    SessionActivity, SessionActivityState, SessionCatalogQuery, SessionOriginFilter, SessionSummary,
+    SessionActivity, SessionActivityState, SessionCatalogQuery, SessionGlance, SessionOriginFilter,
+    SessionSummary,
 };
 use std::path::{Path, PathBuf};
 
@@ -108,6 +109,91 @@ pub fn session_list_state(activity: &SessionActivity) -> Option<SessionListState
     crate::child_activity::has_active_evidence(activity).then_some(SessionListState::Running)
 }
 
+/// What a session does, in words for a list. `None` is a session that does nothing.
+#[must_use]
+pub const fn session_state_words(state: Option<SessionListState>) -> &'static str {
+    match state {
+        Some(SessionListState::Waiting) => "waits for you",
+        Some(SessionListState::Running) => "works",
+        None => "idle",
+    }
+}
+
+/// What a list shows of a session beyond its summary. Reading it may take longer than the list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionListDetails {
+    /// The agent that works in it, by name.
+    pub agent: String,
+    /// Its model, by name, when one was used.
+    pub model: Option<String>,
+    /// What it does, in words. Absent when nobody can tell.
+    pub state: Option<&'static str>,
+}
+
+/// The name of an agent, from the name of its instance. Without one it is Bcode's own.
+#[must_use]
+pub fn session_agent_label(instance: Option<&str>) -> String {
+    instance.map_or_else(
+        || "Bcode".to_owned(),
+        crate::external_projection::harness_display_label,
+    )
+}
+
+/// The details that a glance tells.
+#[must_use]
+pub fn session_list_details(glance: &SessionGlance) -> SessionListDetails {
+    let state = session_list_state(&glance.activity);
+    let unknown =
+        state.is_none() && (glance.activity.states).contains(&SessionActivityState::Unknown);
+    SessionListDetails {
+        agent: session_agent_label(glance.work.harness.as_deref()),
+        model: glance.model.as_ref().map(|model| {
+            (model.display_name.as_ref())
+                .unwrap_or(&model.model_id)
+                .clone()
+        }),
+        state: (!unknown).then(|| session_state_words(state)),
+    }
+}
+
+/// Where a session was begun when that was not in Bcode, and what going on with it does.
+// Repository policy avoids redundant #[must_use] on Option-returning APIs.
+#[allow(clippy::must_use_candidate)]
+pub fn session_import_note(session: &SessionSummary) -> Option<String> {
+    session.import.as_ref().map(|import| {
+        let source = &import.source_display_name;
+        if import.imported_at_ms == 0 {
+            format!("from {source}, opens as a copy")
+        } else {
+            format!("from {source}")
+        }
+    })
+}
+
+/// How long before `now_ms` something was, in a few words.
+#[must_use]
+pub fn time_ago(now_ms: u64, then_ms: u64) -> String {
+    let minutes = now_ms.saturating_sub(then_ms) / 60_000;
+    let (count, unit) = match minutes {
+        0 => return "now".to_owned(),
+        1..60 => (minutes, "min"),
+        60..1440 => (minutes / 60, "h"),
+        1440..2880 => return "1 day ago".to_owned(),
+        _ => (minutes / 1440, "days"),
+    };
+    format!("{count} {unit} ago")
+}
+
+/// Whether every word of `query` is in one of `texts`, whatever its case.
+#[must_use]
+pub fn has_every_word<'a>(query: &str, texts: impl IntoIterator<Item = &'a str>) -> bool {
+    let texts: Vec<_> = texts.into_iter().map(str::to_lowercase).collect();
+    query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .all(|word| texts.iter().any(|text| text.contains(&word)))
+}
+
 /// The existing directory that `value`, as the user typed it, names for a session.
 ///
 /// A relative path starts at `base`.
@@ -160,6 +246,35 @@ mod tests {
         for quiet in [State::Idle, State::Settled, State::Failed, State::Unknown] {
             assert_eq!(state(&[quiet]), None);
         }
+    }
+
+    #[test]
+    fn ages_are_told_in_a_few_words() {
+        const MINUTE: u64 = 60_000;
+        for (age, words) in [
+            (0, "now"),
+            (MINUTE - 1, "now"),
+            (MINUTE, "1 min ago"),
+            (59 * MINUTE, "59 min ago"),
+            (60 * MINUTE, "1 h ago"),
+            (24 * 60 * MINUTE, "1 day ago"),
+            (48 * 60 * MINUTE, "2 days ago"),
+        ] {
+            assert_eq!(
+                time_ago(1_000 * 24 * 60 * MINUTE, 1_000 * 24 * 60 * MINUTE - age),
+                words
+            );
+        }
+        assert_eq!(time_ago(1, 2), "now", "a clock that is ahead");
+    }
+
+    #[test]
+    fn a_search_needs_every_word_somewhere() {
+        let texts = ["Fix the Login", "Claude Code", "waits for you"];
+        assert!(has_every_word("", texts));
+        assert!(has_every_word("login  CLAUDE waits", texts));
+        assert!(!has_every_word("login idle", texts));
+        assert!(has_every_word("ÜBER", ["über"]));
     }
 
     #[test]

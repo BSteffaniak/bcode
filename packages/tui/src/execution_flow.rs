@@ -71,6 +71,17 @@ pub enum PendingSwitch {
     Apply(Box<crate::model_switcher::Choice>),
     /// Open native tool setup, then choose again.
     Setup,
+    /// Go on with a session in another place, and come back afterwards.
+    Elsewhere(OpenElsewhere),
+}
+
+/// How to go on with a session that a plugin knows of in another place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenElsewhere {
+    /// What the user calls the place.
+    pub place: String,
+    /// Arguments for Bcode's own program.
+    pub arguments: Vec<String>,
 }
 
 fn unavailable(message: &str) -> TuiError {
@@ -179,6 +190,14 @@ impl TerminalShell {
         let mut revision = None;
         loop {
             let exit = match pending.take() {
+                Some(PendingSwitch::Elsewhere(open)) => {
+                    self.run_elsewhere(&open).await?;
+                    if request.session_id.is_none() {
+                        // There was no conversation yet, only the list.
+                        self.start_with_session_list(crate::SessionListStart::default());
+                    }
+                    return Ok(request.session_id);
+                }
                 Some(PendingSwitch::Apply(choice)) => crate::SwitcherExit::Chose(choice),
                 Some(PendingSwitch::Setup) => crate::SwitcherExit::Setup,
                 None => {

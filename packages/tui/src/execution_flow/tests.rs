@@ -75,15 +75,10 @@ async fn picker_exit_survives_teardown_and_retains_return_context() {
         current_effort: None,
         pending: None,
     };
-    let target = crate::runtime::ManagedJourneyTarget {
-        session_id: request.session_id.unwrap(),
-        instance_id: "claude",
-        generation: 1,
-    };
     let mut budget = crate::runtime::ManagedReentryBudget::default();
     let step = crate::runtime::next_managed_step(
-        crate::runtime::ManagedChatExit::ExecutionPicker(request.clone()),
-        &target,
+        crate::runtime::ManagedChatExit::ExecutionPicker(Box::new(request.clone())),
+        1,
         &mut budget,
     )
     .await;
@@ -93,5 +88,5 @@ async fn picker_exit_survives_teardown_and_retains_return_context() {
     else {
         panic!("expected picker handoff")
     };
-    assert_eq!(returned, request);
+    assert_eq!(*returned, request);
 }

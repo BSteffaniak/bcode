@@ -483,6 +483,8 @@ pub struct ChatLoopState {
     /// What to tell in a just imported session once it is open.
     import_notice: Option<(bcode_session_models::SessionId, String)>,
     session_picker_launch_directory: std::path::PathBuf,
+    /// The session of which it is known that no external agent works in it now.
+    without_external_agent: Option<bcode_session_models::SessionId>,
     pub(super) interactive_surface_queue: InteractiveSurfaceQueue,
     /// The user asked for the next open question, so it gets the keys when it opens.
     focus_next_surface: bool,
@@ -601,6 +603,7 @@ impl ChatLoopState {
             session_picker_generation: 0,
             import_notice: None,
             session_picker_launch_directory: std::path::PathBuf::new(),
+            without_external_agent: None,
             interactive_surface_queue: InteractiveSurfaceQueue::default(),
             focus_next_surface: false,
             reveal_surface: false,
@@ -892,12 +895,13 @@ impl ChatLoopState {
         // The catalog stream belongs to the modal, not to the chat session. Closing
         // via any route cancels the keyed effect and drops its client subscription.
         if !self.has_session_picker() {
-            chat.pending_effects.cancel(TuiEffect::LoadSessionPicker {
-                generation: self.session_picker_generation,
-                scope: bcode_session_models::SessionDiscoveryScope::AllWorkingDirectories,
-                query: bcode_session_models::SessionCatalogQuery::default(),
-                cursor: None,
-            });
+            chat.pending_effects.cancel(TuiEffect::LoadSessionPicker(
+                super::session_list_loader::SessionListRequest {
+                    generation: self.session_picker_generation,
+                    directory: std::path::PathBuf::new(),
+                    pages: 0,
+                },
+            ));
         }
         if let Some(rules) = chat.app.take_pending_default_rules() {
             chat.queue_latest_effect(TuiEffect::PersistPresentationRules { rules });
@@ -2877,6 +2881,36 @@ impl ChatLoopState {
         self.session_picker.is_some()
     }
 
+    /// The open session list.
+    #[cfg(test)]
+    pub const fn session_picker(&self) -> Option<&super::session_picker::SessionPickerApp> {
+        self.session_picker.as_ref()
+    }
+
+    /// Say that messages go to another agent than `agent`, who the loaded history shows, once it is
+    /// known that this one is gone. Returns whether something was said.
+    pub fn tell_of_former_agent(&mut self, chat: &mut ActiveChat, agent: Option<&str>) -> bool {
+        let Some(agent) = agent else {
+            return false;
+        };
+        if self.without_external_agent.is_none()
+            || self.without_external_agent != chat.viewing_session_id()
+            || chat.app.managed_execution_session().is_some()
+        {
+            return false;
+        }
+        self.without_external_agent = None;
+        let text = format!(
+            "{agent} cannot go on in this session. What you send now goes to Bcode's own agent."
+        );
+        // The status is read again now and then.
+        let is_told = (chat.app.ephemeral_notices()).any(|notice| notice.text() == text);
+        if !is_told {
+            chat.app.push_ephemeral_system_plain(text);
+        }
+        !is_told
+    }
+
     pub fn set_session_picker_launch_directory(&mut self, directory: std::path::PathBuf) {
         self.session_picker_launch_directory = directory;
     }
@@ -2885,12 +2919,22 @@ impl ChatLoopState {
         self.open_session_picker_with_mode(chat, false);
     }
 
+    /// Open the session list, and tell above it why when the user asked for something else.
+    pub fn open_session_picker_because(&mut self, chat: &mut ActiveChat, reason: Option<String>) {
+        self.open_session_picker(chat);
+        if let Some(picker) = self.session_picker.as_mut() {
+            picker.set_reason(reason);
+        }
+    }
+
     pub fn open_session_search(&mut self, chat: &mut ActiveChat) {
         self.open_session_picker_with_mode(chat, true);
     }
 
     fn open_session_picker_with_mode(&mut self, chat: &mut ActiveChat, search: bool) {
-        let mut picker = super::session_picker::SessionPickerApp::remembered(Vec::new());
+        let mut picker = super::session_picker::SessionPickerApp::remembered(
+            bcode_session_view::project::Project::of(&self.session_picker_launch_directory),
+        );
         if search {
             picker.start_transcript_search();
         } else {
@@ -2914,36 +2958,26 @@ impl ChatLoopState {
         let Some(picker) = self.session_picker.as_ref() else {
             return;
         };
-        chat.replace_effect(TuiEffect::LoadSessionPicker {
-            generation: self.session_picker_generation,
-            scope: if picker.all_directories() {
-                bcode_session_models::SessionDiscoveryScope::AllWorkingDirectories
-            } else {
-                bcode_session_models::SessionDiscoveryScope::WorkingDirectory(
-                    self.session_picker_launch_directory.clone(),
-                )
+        chat.replace_effect(TuiEffect::LoadSessionPicker(
+            super::session_list_loader::SessionListRequest {
+                generation: self.session_picker_generation,
+                directory: self.session_picker_launch_directory.clone(),
+                pages: picker.pages(),
             },
-            query: bcode_session_view::catalog::catalog_query_from_filter(
-                picker.filter().buffer().text(),
-            ),
-            cursor: picker.catalog_cursor().cloned(),
-        });
+        ));
     }
 
-    fn apply_session_catalog_update(
+    /// Add what was found out since the list was shown.
+    fn add_to_session_picker(
         &mut self,
         generation: u64,
-        result: Result<bcode_session_models::SessionCatalogPage, bcode_client::ClientError>,
-        restart: bool,
+        addition: super::session_list_loader::SessionListAddition,
     ) {
-        if generation != self.session_picker_generation {
-            return;
+        if generation == self.session_picker_generation
+            && let Some(picker) = self.session_picker.as_mut()
+        {
+            picker.add(addition);
         }
-        if restart && let Some(picker) = self.session_picker.as_mut() {
-            picker.restart_catalog();
-            picker.replace_sessions(Vec::new());
-        }
-        self.apply_session_picker_result(generation, result);
     }
 
     pub fn apply_session_picker_result(
@@ -2960,7 +2994,7 @@ impl ChatLoopState {
         match result {
             Ok(session_list) => {
                 let previous_mode = picker.mode();
-                picker.set_catalog_next_cursor(session_list.next_cursor);
+                picker.set_has_older(session_list.next_cursor.is_some());
                 picker.replace_sessions(session_list.sessions);
                 let canceled = matches!(
                     previous_mode,
@@ -2970,26 +3004,12 @@ impl ChatLoopState {
                     == super::session_picker::SessionPickerMode::Filter;
                 let cancellation = canceled.then(|| picker.status().to_owned());
                 picker.set_catalog_status(&session_list.catalog_status);
-                if picker.all_directories() {
-                    let continuation = if picker.has_catalog_continuation() {
-                        "Next page: Alt-P (including empty windows)"
-                    } else {
-                        "End of catalog"
-                    };
-                    picker.set_status(format!(
-                        "{}; Native only · location/ID order; {continuation}",
-                        picker.status()
-                    ));
-                }
                 if let Some(cancellation) = cancellation {
                     picker.set_status(format!("{cancellation}; {}", picker.status()));
                 }
             }
             Err(error) => {
-                picker.restart_catalog();
-                picker.set_status(format!(
-                    "Session catalog unavailable: {error}; Alt-R restarts discovery"
-                ));
+                picker.set_status(format!("The sessions could not be read: {error}"));
             }
         }
     }
@@ -3013,7 +3033,9 @@ impl ChatLoopState {
                 Some(session_id)
             }
             Err(error) => {
-                picker.set_status(format!("Import failed: {error}"));
+                picker.set_status(format!(
+                    "The copy could not be made, and nothing was changed: {error}"
+                ));
                 None
             }
         }
@@ -3064,18 +3086,20 @@ impl ChatLoopState {
         if picker.mode() != super::session_picker::SessionPickerMode::Filter {
             return false;
         }
-        let changed = match id {
-            "session.scope.local" => picker.set_all_directories(false),
-            "session.scope.all" => picker.set_all_directories(true),
-            "session.scope.next" => picker.next_catalog_page(),
-            "session.scope.restart" => {
-                picker.restart_catalog();
-                picker.replace_sessions(Vec::new());
-                true
+        let reload = match id {
+            "session.scope.local" => {
+                picker.set_all_directories(false);
+                false
             }
+            "session.scope.all" => {
+                picker.set_all_directories(true);
+                false
+            }
+            "session.scope.next" => picker.show_older(),
+            "session.scope.restart" => true,
             _ => return false,
         };
-        if changed {
+        if reload {
             self.restart_session_picker_subscription(chat);
         }
         true
@@ -3110,7 +3134,15 @@ impl ChatLoopState {
         let Some(picker) = self.session_picker.as_mut() else {
             return SessionPickerRootOutcome::Unhandled;
         };
-        let previous_query = picker.filter().buffer().text().to_owned();
+        if let Event::Key(stroke) = event
+            && picker.mode() == super::session_picker::SessionPickerMode::Filter
+            && keymap.action("session_picker", *stroke) == Some("tui.session.copy")
+        {
+            if let Some(session_id) = picker.start_copy() {
+                chat.replace_effect(TuiEffect::CopySession { session_id });
+            }
+            return SessionPickerRootOutcome::Handled;
+        }
         match event {
             Event::Paste(text) => {
                 let _ = super::text_input_flow::handle_paste(picker.active_input_mut(), text);
@@ -3124,7 +3156,6 @@ impl ChatLoopState {
                         keymap.action("session_picker", *stroke) == Some("tui.session.search");
                     if keymap.action("session_picker", *stroke)
                         == Some("tui.session.childrenNextPage")
-                        && !picker.all_directories()
                     {
                         if let Some((parent_id, after)) = picker.next_child_page() {
                             picker.retain_child_watch_window(parent_id, Some(after));
@@ -3136,9 +3167,7 @@ impl ChatLoopState {
                         }
                         return SessionPickerRootOutcome::Handled;
                     }
-                    if keymap.action("session_picker", *stroke) == Some("tui.control.right")
-                        && !picker.all_directories()
-                    {
+                    if keymap.action("session_picker", *stroke) == Some("tui.control.right") {
                         if let Some(parent_id) = picker.toggle_selected_branch() {
                             picker.retain_child_watch_window(parent_id, None);
                             chat.replace_effect(TuiEffect::LoadSessionChildren {
@@ -3192,12 +3221,21 @@ impl ChatLoopState {
                                 picker.start_delete_confirmation();
                             }
                             super::keymap::BmuxAction::SelectConfirm => {
+                                if let Some((place, arguments)) = picker.selected_elsewhere() {
+                                    let open = super::execution_flow::OpenElsewhere {
+                                        place: place.to_owned(),
+                                        arguments: arguments.to_vec(),
+                                    };
+                                    self.session_picker = None;
+                                    request_elsewhere(chat, self, open);
+                                    return SessionPickerRootOutcome::Handled;
+                                }
                                 if let Some(import) = picker
                                     .selected_import()
                                     .filter(|import| import.imported_at_ms == 0)
                                     .cloned()
                                 {
-                                    picker.set_status("Importing session…".to_owned());
+                                    picker.set_status("Opening a copy…".to_owned());
                                     chat.replace_effect(TuiEffect::ImportSession {
                                         source_id: import.source_id,
                                         external_session_id: import.external_session_id,
@@ -3395,14 +3433,6 @@ impl ChatLoopState {
             },
             Event::Mouse(mouse) => picker.select_mouse(*mouse),
             Event::Focus(_) | Event::Resize(_) | Event::Tick | Event::User(_) => {}
-        }
-        if picker.mode() == super::session_picker::SessionPickerMode::Filter
-            && picker.all_directories()
-            && previous_query != picker.filter().buffer().text()
-        {
-            picker.restart_catalog();
-            picker.replace_sessions(Vec::new());
-            self.restart_session_picker_subscription(chat);
         }
         SessionPickerRootOutcome::Handled
     }
@@ -4425,12 +4455,14 @@ pub fn apply_effect_result_with_frontend(
                 }
             }
         }
-        TuiEffectResult::SessionPickerLoaded {
-            result,
+        TuiEffectResult::SessionPickerLoaded { result, generation } => {
+            loop_state.apply_session_picker_result(generation, result);
+        }
+        TuiEffectResult::SessionPickerAdded {
             generation,
-            restart,
+            addition,
         } => {
-            loop_state.apply_session_catalog_update(generation, result, restart);
+            loop_state.add_to_session_picker(generation, addition);
         }
         TuiEffectResult::SessionImported { result } => {
             if let Some(session_id) = loop_state.apply_session_import_result(result) {
@@ -5278,10 +5310,14 @@ fn apply_session_status_result(
         runtime_work,
         interactions,
         plugin_status,
+        has_external_agent,
         error,
     } = hydration;
     if chat.viewing_session_id() != Some(session_id) {
         return;
+    }
+    if let Some(has_agent) = has_external_agent {
+        loop_state.without_external_agent = (!has_agent).then_some(session_id);
     }
     chat.app.set_plugin_status(plugin_status);
     let model_text = model.as_ref().map_or_else(
@@ -8319,6 +8355,39 @@ mod scheduler_tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_user_is_told_once_that_the_agent_of_the_history_is_gone() {
+        let client = BcodeClient::new(bcode_ipc::IpcEndpoint::unix_socket("/nonexistent/bcode"));
+        let mut state = ChatLoopState::new(&client, &client, false);
+        let mut chat = managed_test_chat();
+        let session_id = chat.attached_session_id().unwrap();
+        let status = |has_external_agent| super::super::effects::SessionStatusHydration {
+            model: None,
+            active_skills: None,
+            runtime_work: None,
+            interactions: None,
+            plugin_status: Vec::new(),
+            has_external_agent,
+            error: None,
+        };
+        let agent = Some("Example Agent");
+        for known in [None, Some(true)] {
+            apply_session_status_result(&mut chat, &mut state, session_id, status(known));
+            assert!(!state.tell_of_former_agent(&mut chat, agent), "{known:?}");
+        }
+        apply_session_status_result(&mut chat, &mut state, session_id, status(Some(false)));
+        let own = state.tell_of_former_agent(&mut chat, None);
+        assert!(!own, "no agent is in the history, or not yet");
+        assert!(state.tell_of_former_agent(&mut chat, agent));
+        apply_session_status_result(&mut chat, &mut state, session_id, status(Some(false)));
+        assert!(!state.tell_of_former_agent(&mut chat, agent), "told before");
+        let told = (chat.app.ephemeral_notices())
+            .filter(|notice| notice.text().contains("Example Agent cannot go on"))
+            .count();
+        drop(chat);
+        assert_eq!(told, 1);
+    }
+
     #[test]
     fn unsupported_steering_restores_the_unsent_draft_without_retry() {
         let mut chat = managed_test_chat();
@@ -10186,28 +10255,14 @@ mod scheduler_tests {
     }
 
     #[tokio::test]
-    async fn catalog_restart_updates_are_fenced_and_preserve_scope_and_query() {
+    async fn only_the_open_list_is_filled_and_its_search_stays() {
+        use super::super::session_list_loader::SessionListAddition;
         use super::super::session_picker::SessionPickerApp;
-        use bcode_session_models::{
-            SessionCatalogCursor, SessionCatalogPage, SessionCatalogQuery, SessionCatalogStatus,
-            SessionDiscoveryScope,
-        };
+        use bcode_session_models::{SessionCatalogPage, SessionCatalogStatus};
         let mut state = loop_state();
         state.session_picker_generation = 4;
         let mut picker = SessionPickerApp::new(Vec::new());
         *picker.filter_mut() = super::super::text_input_flow::state_with_text("東京 query", false);
-        let cursor = SessionCatalogCursor {
-            scope: SessionDiscoveryScope::AllWorkingDirectories,
-            query: SessionCatalogQuery {
-                origin: None,
-                text: Some("東京 query".to_owned()),
-            },
-            revision: 1,
-            location_index: 0,
-            after: None,
-        };
-        picker.set_catalog_next_cursor(Some(cursor.clone()));
-        assert!(picker.next_catalog_page());
         state.session_picker = Some(picker);
         let page = || SessionCatalogPage {
             unclassified_origin_count: 0,
@@ -10215,19 +10270,26 @@ mod scheduler_tests {
             catalog_status: SessionCatalogStatus::Loaded,
             catalog_sources: Vec::new(),
             catalog_revision: 2,
-            next_cursor: Some(cursor.clone()),
+            next_cursor: Some(bcode_session_models::SessionCatalogCursor {
+                scope: bcode_session_models::SessionDiscoveryScope::AllWorkingDirectories,
+                query: bcode_session_models::SessionCatalogQuery::default(),
+                revision: 1,
+                location_index: 0,
+                after: None,
+            }),
         };
-        // A result from a previous scope/query/page load cannot reset navigation.
-        state.apply_session_catalog_update(3, Ok(page()), true);
-        assert_eq!(
-            state.session_picker.as_ref().unwrap().catalog_cursor(),
-            Some(&cursor)
-        );
-        state.apply_session_catalog_update(4, Ok(page()), true);
+        let addition = || SessionListAddition::Elsewhere {
+            plugin_id: "example.places".to_owned(),
+            sessions: Vec::new(),
+        };
+        let before = state.session_picker.clone();
+        state.apply_session_picker_result(3, Ok(page()));
+        state.add_to_session_picker(3, addition());
+        assert_eq!(state.session_picker, before, "an earlier list");
+        state.apply_session_picker_result(4, Ok(page()));
+        state.add_to_session_picker(4, addition());
         let picker = state.session_picker.as_ref().unwrap();
-        assert!(picker.catalog_cursor().is_none());
-        assert!(picker.has_catalog_continuation());
-        assert!(!picker.all_directories());
+        assert!(picker.has_older());
         assert_eq!(picker.filter().buffer().text(), "東京 query");
     }
 
@@ -10481,6 +10543,21 @@ pub fn request_execution_picker(chat: &mut ActiveChat, state: &mut ChatLoopState
         return;
     }
     super::model_switcher_host::open(chat, state);
+}
+
+/// Leave the conversation to go on with a session in another place, and come back to it afterwards.
+fn request_elsewhere(
+    chat: &mut ActiveChat,
+    state: &mut ChatLoopState,
+    open: super::execution_flow::OpenElsewhere,
+) {
+    chat.app
+        .set_status(format!("Opening the session on {}…", open.place));
+    super::model_switcher_host::hand_off(
+        chat,
+        state,
+        super::execution_flow::PendingSwitch::Elsewhere(open),
+    );
 }
 
 #[cfg(test)]

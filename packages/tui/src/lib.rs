@@ -63,6 +63,7 @@ pub mod monitor_presentation;
 pub(crate) mod mouse_flow;
 pub mod onboarding;
 pub use execution_picker::{SwitcherExit, run_model_switcher_in_shell};
+pub use terminal_shell::SessionListStart;
 mod quick_onboarding;
 mod xray_inspectors;
 pub use quick_onboarding::{
@@ -103,8 +104,10 @@ pub(crate) mod render;
 mod resurrection;
 mod root_program;
 pub(crate) mod runtime;
+pub use runtime::ManagedGeneration;
 mod runtime_adapter;
 pub(crate) mod session_flow;
+pub(crate) mod session_list_loader;
 pub(crate) mod session_picker;
 pub(crate) mod session_picker_render;
 mod session_rescan;

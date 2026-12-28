@@ -181,7 +181,19 @@ pub fn render_picker_list_with_selection(
         .enumerate()
         .map(|(i, line)| SelectableListItem::rich(i.to_string(), line.clone()))
         .collect::<Vec<_>>();
-    SelectableList::new(&rows)
+    render_picker_rows_with_selection(&rows, state, area, frame, theme, selection);
+}
+
+/// Render picker rows that are more than one line of text each.
+pub fn render_picker_rows_with_selection(
+    rows: &[SelectableListItem],
+    state: &SelectableListState,
+    area: Rect,
+    frame: &mut PaintCx<'_, '_>,
+    theme: &TuiTheme,
+    selection: Style,
+) {
+    SelectableList::new(rows)
         .styles(SelectableListStyles {
             normal: theme.text,
             focused: selection,

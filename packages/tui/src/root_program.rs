@@ -3600,7 +3600,7 @@ impl BcodeRuntimeModel {
     fn leaving(&self) -> bool {
         self.exit_requested
             || self.chat.app.should_exit()
-            || self.chat.app.managed_exit_request().is_some()
+            || self.managed_exit_is_due()
             || self.loop_state.managed_open_requested()
             || self.loop_state.execution_picker.is_some()
             || self.loop_state.handed_over.is_some()
@@ -5273,6 +5273,21 @@ impl BcodeRuntimeModel {
         commands
     }
 
+    /// Whether to leave the managed conversation now. Resuming the agent takes a while in which
+    /// the last frame stays on the screen, so its history is shown first.
+    fn managed_exit_is_due(&self) -> bool {
+        let Some(request) = self.chat.app.managed_exit_request() else {
+            return false;
+        };
+        let window = self.transcript_host.engine().window();
+        let in_flight = &window.in_flight;
+        let is_loading = in_flight.older || in_flight.newer || in_flight.replace.is_some();
+        // A load that fails is no longer in flight.
+        request != super::app::ManagedExitRequest::Recover
+            || window.last_sequence.is_some()
+            || !is_loading
+    }
+
     /// The transcript host (scenario and test observation seam).
     #[cfg(test)]
     pub(crate) fn transcript_host_for_test(&self) -> &super::transcript_v2_host::TranscriptV2Host {
@@ -6290,6 +6305,14 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
         }
         let transcript_invalidation = self.flush_transcript();
         self.invalidation = self.invalidation.merge(transcript_invalidation);
+        let agent = self.transcript_host.engine().external_agent();
+        if self.loop_state.tell_of_former_agent(&mut self.chat, agent) {
+            let told = self.flush_transcript();
+            self.invalidation = self
+                .invalidation
+                .merge(super::invalidation::UiInvalidation::Structural)
+                .merge(told);
+        }
         let route_invalidation = self.synchronize_screen();
         self.invalidation = self.invalidation.merge(route_invalidation);
         if let Some(writer) = &self.sidebar_writer {
@@ -12843,7 +12866,7 @@ X"
     }
 
     #[tokio::test]
-    async fn session_scope_keyboard_and_measured_mouse_controls_replace_loads() {
+    async fn session_scope_keyboard_and_measured_mouse_controls_narrow_the_list_without_a_load() {
         use super::super::effects::TuiEffect;
         use bmux_tui::event::{Event, MouseButton, MouseEvent, MouseEventKind};
         use bmux_tui::geometry::{Point, Rect};
@@ -12861,14 +12884,11 @@ X"
             key: bmux_keyboard::KeyCode::Tab,
             modifiers: bmux_keyboard::Modifiers::NONE,
         }));
+        assert!(model.loop_state.session_picker().unwrap().all_directories());
         let (effects, _) = model.chat.pending_effects.drain_runtime();
-        assert!(effects.iter().any(|entry| matches!(
-            &entry.effect,
-            TuiEffect::LoadSessionPicker {
-                scope: bcode_session_models::SessionDiscoveryScope::AllWorkingDirectories,
-                ..
-            }
-        )));
+        assert!(
+            !(effects.iter()).any(|entry| matches!(&entry.effect, TuiEffect::LoadSessionPicker(_)))
+        );
         let mut bytes = Vec::new();
         let mut terminal = bmux_tui::terminal::Terminal::new(&mut bytes, Rect::new(0, 0, 100, 24));
         let _invalidation = model.synchronize_screen();
@@ -12886,14 +12906,14 @@ X"
             MouseEventKind::Down(MouseButton::Left),
             point,
         )));
+        assert!(!model.loop_state.session_picker().unwrap().all_directories());
         let (effects, _) = model.chat.pending_effects.drain_runtime();
-        assert!(effects.iter().any(|entry| matches!(
-            &entry.effect,
-            TuiEffect::LoadSessionPicker {
-                scope: bcode_session_models::SessionDiscoveryScope::WorkingDirectory(_),
-                ..
-            }
-        )));
+        assert!(
+            !(effects.iter()).any(|entry| matches!(&entry.effect, TuiEffect::LoadSessionPicker(_)))
+        );
+        model
+            .loop_state
+            .handle_session_catalog_control(&mut model.chat, "session.scope.all");
         drop(model);
     }
 
