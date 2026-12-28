@@ -672,10 +672,15 @@ async fn a_new_machine_on_which_the_user_goes_on_is_not_given_up_any_more() {
     assert_eq!(there.does(&words).await, Ok(()));
     assert!(there.has_work("web-m2"));
     let new = start("web-m2");
-    assert_eq!((new.moves, new.kept, new.note), (None, None, None));
+    assert_eq!((&new.moves, &new.kept, &new.note), (&None, &None, &None));
     // It could be deleted now, and nobody does that.
     set(&mut there, None);
     assert_eq!(Starts::here().orphans().len(), 0);
+    // The same for one that stayed as somebody used it: that is not why it is there any more.
+    (Starts::here().is_kept(&new, "it stays", false)).expect("noted");
+    Starts::here().has_work("two", "web-m2").expect("noted");
+    let new = start("web-m2");
+    assert_eq!((new.kept, new.note), (None, None));
     there.hands_over(now()).await.expect("nothing to do");
     assert_eq!(there.fakes.changes(), NOTHING);
     assert_eq!(there.means("web-m2").await.as_deref(), Some("web-m2"));

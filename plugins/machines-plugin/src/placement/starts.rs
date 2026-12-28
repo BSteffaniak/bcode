@@ -1510,8 +1510,10 @@ impl Starts {
     /// The user had work put onto this machine, which is one like any other from then on.
     pub fn has_work(&self, provider: &str, id: &str) -> Result<(), String> {
         self.follow(provider, id, |start| {
-            if start.moves.take().is_some() {
-                start.kept = None;
+            start.moves = None;
+            if let Some(kept) = start.kept.take()
+                && start.note.as_deref() == Some(&*kept)
+            {
                 start.note = None;
             }
         })
