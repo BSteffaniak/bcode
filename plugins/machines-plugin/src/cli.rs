@@ -4361,6 +4361,23 @@ pub(crate) async fn origin() -> Option<String> {
         .output()
         .await
         .ok()?;
+    address(output)
+}
+
+/// The same of the checkout at `directory`, for callers that cannot wait asynchronously.
+pub(crate) fn origin_in(directory: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(["remote", "get-url", "origin"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    address(output)
+}
+
+fn address(output: std::process::Output) -> Option<String> {
     let address = String::from_utf8(output.stdout).ok()?;
     let address = address.trim();
     (output.status.success() && !address.is_empty()).then(|| without_sign_in(address))

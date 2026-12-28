@@ -149,6 +149,11 @@ impl Record {
         let saved = self.work.as_ref().map(|work| &*work.name);
         self.name.as_deref().or(saved)
     }
+
+    /// Whether it need not have ended by now. The two clocks may differ.
+    fn is_still_there(&self) -> bool {
+        (self.gone).is_none_or(|gone| gone + 5 * 60 > crate::cli::now())
+    }
 }
 
 /// What this computer remembers in a test. Every test runs on a thread of its own, so that none sees
@@ -308,8 +313,7 @@ pub fn named(named: Named<'_>) -> Vec<Known> {
 
 fn named_in(directory: &Path, named: Named<'_>) -> Vec<Known> {
     known(directory, named)
-        // The two clocks may differ.
-        .filter(|(_, record)| (record.gone).is_none_or(|gone| gone + 5 * 60 > crate::cli::now()))
+        .filter(|(_, record)| record.is_still_there())
         .map(|(known, _)| known)
         .collect()
 }
@@ -339,6 +343,13 @@ pub fn all() -> Vec<(Known, Record)> {
     let directory = directory();
     let every = all_in(&directory);
     every.filter(|(_, it)| it.its_name().is_some()).collect()
+}
+
+/// Every machine that is remembered, without those that must have ended by now.
+pub fn all_still_there() -> Vec<(Known, Record)> {
+    all_in(&directory())
+        .filter(|(_, record)| record.is_still_there())
+        .collect()
 }
 
 /// Every machine that is remembered.

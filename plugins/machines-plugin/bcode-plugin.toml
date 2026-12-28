@@ -17,6 +17,12 @@ interface_id          = "commands/v1"
 invocation_operations = ["invoke"]
 name                  = "Machine Commands"
 
+[[services]]
+class        = "query"
+description  = "Sessions on machines, as they were last seen from this computer"
+interface_id = "elsewhere-sessions/v1"
+name         = "Sessions On Machines"
+
 [[tui_surfaces]]
 description = "See and steer all machines and the agents on them"
 kind        = "machines"
