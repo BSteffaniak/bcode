@@ -1799,12 +1799,29 @@ impl LaunchDrafts {
 
     /// Settle what was written while an agent started: it goes on with the conversation, or it
     /// stays for the next time if the conversation was closed.
-    async fn keep(self, navigation: &RootNavigation, unsent: String) {
-        if matches!(navigation, RootNavigation::Managed(_)) {
-            self.save_now(unsent).await;
-        } else {
-            tokio::spawn(self.save(String::new()));
+    async fn keep(self, navigation: &RootNavigation, unsent: Unsent) {
+        match unsent.end(matches!(navigation, RootNavigation::Managed(_))) {
+            DraftEnd::Replace(text) if text.is_empty() => {
+                tokio::spawn(self.save(text));
+            }
+            DraftEnd::Replace(text) => self.save_now(text).await,
+            DraftEnd::Add(text) => self.add_now(text).await,
+            DraftEnd::Leave => {}
         }
+    }
+
+    /// Store `text` behind what is stored, which nobody has seen here. If that cannot be read, it is
+    /// not overwritten.
+    async fn add_now(self, text: String) {
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            match self.client.composer_draft(self.scope.clone()).await {
+                Ok(stored) => self.save(added_draft(stored, text)).await,
+                Err(error) => {
+                    tracing::warn!(target: "bcode_tui", %error, "the launch draft could not be read, so nothing was added to it");
+                }
+            }
+        })
+        .await;
     }
 
     async fn save(self, text: String) {
@@ -1819,7 +1836,45 @@ impl LaunchDrafts {
     }
 }
 
-/// Store `text` as what was written in `launch_working_directory` without a session.
+/// What was written while an agent started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unsent {
+    text: String,
+    /// The stored draft was read before, so `text` holds what the user kept of it.
+    draft_read: bool,
+}
+
+/// What happens to the stored draft at the end.
+#[derive(Debug, PartialEq, Eq)]
+enum DraftEnd {
+    Replace(String),
+    Add(String),
+    Leave,
+}
+
+impl Unsent {
+    /// `closed`: the conversation ends here, and the text does not go on with it.
+    fn end(self, closed: bool) -> DraftEnd {
+        match (self.draft_read, closed) {
+            (true, true) => DraftEnd::Replace(self.text),
+            (true, false) => DraftEnd::Replace(String::new()),
+            (false, true) if !self.text.trim().is_empty() => DraftEnd::Add(self.text),
+            (false, _) => DraftEnd::Leave,
+        }
+    }
+}
+
+/// `text` behind the `stored` draft, unless it holds that already.
+fn added_draft(stored: Option<String>, text: String) -> String {
+    match stored {
+        Some(stored) if !stored.trim().is_empty() && !text.contains(&stored) => {
+            format!("{stored}\n\n{text}")
+        }
+        _ => text,
+    }
+}
+
+/// Store `text` with what was written in `launch_working_directory` without a session.
 pub async fn keep_launch_draft(launch_working_directory: std::path::PathBuf, text: String) {
     LaunchDrafts {
         client: BcodeClient::default_endpoint(),
@@ -1827,7 +1882,7 @@ pub async fn keep_launch_draft(launch_working_directory: std::path::PathBuf, tex
             launch_working_directory,
         },
     }
-    .save_now(text)
+    .add_now(text)
     .await;
 }
 
@@ -1865,19 +1920,17 @@ enum RootNavigation {
 fn run_root_runtime<W: Write>(
     terminal: &mut Terminal<&mut W>,
     model: root_program::BcodeRuntimeModel,
-) -> impl std::future::Future<Output = Result<(RootNavigation, Option<String>), TuiError>> {
+) -> impl std::future::Future<Output = Result<(RootNavigation, Option<Unsent>), TuiError>> {
     let input_gate = model.loop_state.input_gate.clone();
     let (runtime, handle) = root_program::runtime(terminal, model);
     let run = Box::pin(root_program::run(runtime, handle, input_gate));
     async move {
         let mut model = run.await?;
         // Read before the conversation's parts are taken out of it.
-        let unsent = model
-            .chat
-            .app
-            .starting_agent()
-            .is_some()
-            .then(|| model.chat.app.unsent_text().into_owned());
+        let unsent = model.chat.app.starting_agent().is_some().then(|| Unsent {
+            text: model.chat.app.unsent_text().into_owned(),
+            draft_read: !model.chat.app.reads_stored_draft(),
+        });
         let navigation = if let Some(request) = model.loop_state.execution_picker.take() {
             RootNavigation::ExecutionPicker(request)
         } else if let Some((started, chosen)) = model.loop_state.handed_over.take().zip(
@@ -1903,6 +1956,33 @@ fn run_root_runtime<W: Write>(
 #[cfg(test)]
 mod managed_reattach_tests {
     use super::*;
+
+    #[test]
+    fn a_stored_draft_that_nobody_saw_is_not_overwritten() {
+        let unsent = |text: &str, draft_read| Unsent {
+            text: text.into(),
+            draft_read,
+        };
+        // The text goes on with the agent's conversation, so only a draft that went with it ends.
+        assert_eq!(
+            unsent("new", true).end(false),
+            DraftEnd::Replace(String::new())
+        );
+        assert_eq!(unsent("new", false).end(false), DraftEnd::Leave);
+        // The conversation was closed, and the text stays for the next time.
+        assert_eq!(
+            unsent("new", true).end(true),
+            DraftEnd::Replace("new".into())
+        );
+        assert_eq!(unsent("new", false).end(true), DraftEnd::Add("new".into()));
+        assert_eq!(unsent(" ", false).end(true), DraftEnd::Leave);
+        assert_eq!(added_draft(Some("old".into()), "new".into()), "old\n\nnew");
+        assert_eq!(
+            added_draft(Some("old".into()), "old\n\nnew".into()),
+            "old\n\nnew"
+        );
+        assert_eq!(added_draft(None, "new".into()), "new");
+    }
 
     #[test]
     fn a_resume_blocked_by_another_daemon_says_so_plainly() {
