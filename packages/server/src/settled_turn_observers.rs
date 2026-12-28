@@ -287,8 +287,7 @@ async fn observe_with_preemption(
             bcode_model_provider_runtime::sanitize_provider_diagnostic(&format!(
                 "settled observer unavailable: {error}"
             ))
-        })?
-        .into();
+        })?;
     if let ObserverResponse::Application { request } = response {
         if cancellation.is_cancelled() {
             return Err("settled observer cancelled".into());
@@ -320,7 +319,7 @@ async fn observe_with_preemption(
 /// the observer's answer.
 fn evaluation(
     session: bcode_session_models::SessionId,
-    request: bcode_tool::ToolInvocationServiceRequest,
+    request: bcode_plugin_sdk::settled_turn::ApplicationRequest,
 ) -> Result<MilestonesHostRequest, String> {
     if request.interface_id != milestones::contract::INTERFACE_ID_STR {
         return Err("settled observer application unavailable".into());
@@ -1385,8 +1384,7 @@ mod tests {
                         orchestration: false,
                     },
                 ),
-            }
-            .into()))
+            }))
         }
 
         fn review(
@@ -1709,7 +1707,7 @@ mod tests {
             let (operation, payload) = asked.application_call();
             super::evaluation(
                 session_id,
-                bcode_tool::ToolInvocationServiceRequest {
+                bcode_plugin_sdk::settled_turn::ApplicationRequest {
                     invocation_id: "observer".into(),
                     request_id: "request".into(),
                     route_id: None,

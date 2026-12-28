@@ -37,11 +37,14 @@ pub use bpdl::settled_turn_host as host_contract;
 /// answered by a [`ReviewResponse`]).
 pub use bpdl::settled_turn_observer as contract;
 
+/// What an observer answers `observe` with, and the application request in it. The request's
+/// `route_id` is unused: the host serves these requests itself.
+pub use contract::{ApplicationRequest, ObserverResponse};
+
 mod wire;
 
 pub use wire::{
-    ObserverCall, decode_review_response, host_review_request, observe_response,
-    read_host_review_request, review_payload, review_response,
+    decode_review_response, host_review_request, read_host_review_request, review_payload,
 };
 
 /// Canonical facts only: no prompts, tools, reasoning, or provider-private data.
@@ -65,18 +68,6 @@ pub struct SettledTurn {
     pub continuity: ExecutionContinuity,
     /// Cancellation observed before terminal cleanup; cleanup alone never sets this fact.
     pub cancellation_requested: bool,
-}
-
-/// Bounded declarative observer response; the host authorizes any requested action.
-#[derive(Debug, Clone)]
-pub enum ObserverResponse {
-    /// No application action requested.
-    NoAction,
-    /// One typed application service request, executed under the observer cancellation scope.
-    Application {
-        /// Normal application request; declarations do not confer authority.
-        request: bcode_tool::ToolInvocationServiceRequest,
-    },
 }
 
 /// Whether the host began this execution normally or resumed unresolved work.

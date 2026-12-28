@@ -291,7 +291,7 @@ async fn review_summaries_omit_an_empty_ledger() {
 #[test]
 fn review_requests_ask_for_orchestration_only_explicitly() {
     let session_id = SessionId::new();
-    let request = |payload: serde_json::Value| bcode_tool::ToolInvocationServiceRequest {
+    let request = |payload: serde_json::Value| bcode_plugin_sdk::settled_turn::ApplicationRequest {
         invocation_id: "gate".into(),
         request_id: "r".into(),
         route_id: None,

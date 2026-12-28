@@ -17,7 +17,6 @@ use bcode_plugin_sdk::milestones::{
 };
 use bcode_plugin_sdk::settled_turn::contract as observer_contract;
 use bcode_plugin_sdk::{InvocationHostPort, NestedServiceError};
-use bcode_tool::ToolInvocationServiceRequest;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::collections::BTreeSet;
 
@@ -101,7 +100,7 @@ impl observer_contract::v1::SettledTurnObserver for SessionMilestonesPlugin {
                 "settled observer unavailable",
             ))
         } else {
-            Ok(observer_response(&facts.into()).into())
+            Ok(observer_response(&facts.into()))
         })
     }
 
@@ -203,7 +202,7 @@ fn command() -> CommandContribution {
 fn observer_response(
     facts: &bcode_plugin_sdk::settled_turn::SettledTurn,
 ) -> bcode_plugin_sdk::settled_turn::ObserverResponse {
-    use bcode_plugin_sdk::settled_turn::ObserverResponse;
+    use bcode_plugin_sdk::settled_turn::{ApplicationRequest, ObserverResponse};
     if facts.cancellation_requested
         || facts.continuity == bcode_plugin_sdk::settled_turn::ExecutionContinuity::Recovery
         || facts.outcome != bcode_session_models::ModelTurnOutcome::Completed
@@ -218,7 +217,7 @@ fn observer_response(
     }
     .application_call();
     ObserverResponse::Application {
-        request: ToolInvocationServiceRequest {
+        request: ApplicationRequest {
             invocation_id: "settled-turn".into(),
             request_id: format!("settled-{}-{}", facts.session_id, facts.trigger_sequence),
             route_id: None,

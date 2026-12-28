@@ -14,11 +14,10 @@ use bcode_session_models::outcome_ledger::{
 use bcode_session_models::{ModelTurnOutcome, SessionId, TurnOrigin, TurnPriority};
 
 use super::{
-    ExecutionContinuity, FollowUp, HostRequest, ObserverResponse, OrchestrationReview, ReviewInput,
-    ReviewNote, ReviewRequest, ReviewResponse, SettledTurn, TurnReviewContext, contract,
-    host_contract,
+    ApplicationRequest, ExecutionContinuity, FollowUp, HostRequest, OrchestrationReview,
+    ReviewInput, ReviewNote, ReviewRequest, ReviewResponse, SettledTurn, TurnReviewContext,
+    contract, host_contract,
 };
-use crate::{ServiceRequest, ServiceResponse};
 
 fn collect<T, U: From<T>>(values: impl IntoIterator<Item = T>) -> Vec<U> {
     values.into_iter().map(U::from).collect()
@@ -104,54 +103,6 @@ impl From<contract::SettledTurn> for SettledTurn {
             correlated: facts.correlated,
             continuity: facts.continuity.into(),
             cancellation_requested: facts.cancellation_requested,
-        }
-    }
-}
-
-impl From<bcode_tool::ToolInvocationServiceRequest> for contract::ApplicationRequest {
-    fn from(request: bcode_tool::ToolInvocationServiceRequest) -> Self {
-        Self {
-            invocation_id: request.invocation_id,
-            request_id: request.request_id,
-            route_id: request.route_id,
-            interface_id: request.interface_id,
-            operation: request.operation,
-            payload: request.payload,
-        }
-    }
-}
-
-impl From<contract::ApplicationRequest> for bcode_tool::ToolInvocationServiceRequest {
-    fn from(request: contract::ApplicationRequest) -> Self {
-        Self {
-            invocation_id: request.invocation_id,
-            request_id: request.request_id,
-            route_id: request.route_id,
-            interface_id: request.interface_id,
-            operation: request.operation,
-            payload: request.payload,
-        }
-    }
-}
-
-impl From<ObserverResponse> for contract::ObserverResponse {
-    fn from(response: ObserverResponse) -> Self {
-        match response {
-            ObserverResponse::NoAction => Self::NoAction,
-            ObserverResponse::Application { request } => Self::Application {
-                request: request.into(),
-            },
-        }
-    }
-}
-
-impl From<contract::ObserverResponse> for ObserverResponse {
-    fn from(response: contract::ObserverResponse) -> Self {
-        match response {
-            contract::ObserverResponse::NoAction => Self::NoAction,
-            contract::ObserverResponse::Application { request } => Self::Application {
-                request: request.into(),
-            },
         }
     }
 }
@@ -427,13 +378,13 @@ pub fn host_review_request(
     invocation_id: String,
     request_id: String,
     request: HostRequest,
-) -> bcode_tool::ToolInvocationServiceRequest {
+) -> ApplicationRequest {
     // A frame of an identifier, a string and a boolean always encodes.
     let payload = serde_json::to_value(host_contract::client::ReviewRequest {
         request: request.into(),
     })
     .unwrap_or(serde_json::Value::Null);
-    bcode_tool::ToolInvocationServiceRequest {
+    ApplicationRequest {
         invocation_id,
         request_id,
         route_id: None,
@@ -447,7 +398,7 @@ pub fn host_review_request(
 /// `Some(Err(_))` when it names that interface but is not a well-formed `review`.
 #[must_use]
 pub fn read_host_review_request(
-    request: &bcode_tool::ToolInvocationServiceRequest,
+    request: &ApplicationRequest,
 ) -> Option<Result<HostRequest, &'static str>> {
     (request.interface_id == host_contract::INTERFACE_ID_STR).then(|| {
         if request.operation != host_contract::OP_REVIEW.as_str() {
@@ -482,45 +433,6 @@ pub fn decode_review_response(payload: &[u8]) -> Result<ReviewResponse, String> 
     crate::decode_endpoint_response_payload::<contract::client::ReviewEndpoint>(payload)
         .map(Into::into)
         .map_err(|error| error.to_string())
-}
-
-/// One call an observer serves.
-#[derive(Debug, Clone)]
-pub enum ObserverCall {
-    /// `observe` of these facts.
-    Observe(SettledTurn),
-    /// `review` with this request.
-    Review(ReviewRequest),
-}
-
-impl ObserverCall {
-    /// Decode one `settled-turn-observer/v1` call.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error response to answer with when `request` is not a well-formed call of
-    /// the observer contract.
-    pub fn decode(request: &ServiceRequest) -> Result<Self, ServiceResponse> {
-        if request.operation == contract::OP_REVIEW.as_str() {
-            crate::decode_endpoint_request::<contract::client::ReviewEndpoint>(request)
-                .map(|call| Self::Review(call.request.into()))
-        } else {
-            crate::decode_endpoint_request::<contract::client::ObserveEndpoint>(request)
-                .map(|call| Self::Observe(call.facts.into()))
-        }
-    }
-}
-
-/// Answer `observe` with `response`'s checked response frame.
-#[must_use]
-pub fn observe_response(response: ObserverResponse) -> ServiceResponse {
-    crate::endpoint_response::<contract::client::ObserveEndpoint>(&response.into())
-}
-
-/// Answer `review` with `response`'s checked response frame.
-#[must_use]
-pub fn review_response(response: ReviewResponse) -> ServiceResponse {
-    crate::endpoint_response::<contract::client::ReviewEndpoint>(&response.into())
 }
 
 #[cfg(test)]
