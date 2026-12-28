@@ -1089,13 +1089,8 @@ async fn a_larger_machine_that_is_right_later_gets_the_work() {
     assert_eq!(there.means("web").await.as_deref(), Some("web-m2"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_larger_machine_with_only_a_part_of_the_work_does_not_stay() {
-    let there = grows("");
-    assert_eq!(there.hands_over(now()).await, Ok(()));
-    there.settles().await;
-    there.fakes.changes();
-    // The last of what was saved cannot be written, after the sessions are there.
+/// The last of what was saved cannot be written to the new machine, after the sessions are there.
+fn is_written_in_part(there: &There) {
     let store = record::directory().with_file_name("store");
     let codex = store.join("work/.codex/sessions");
     std::fs::create_dir_all(&codex).expect("directory");
@@ -1108,6 +1103,15 @@ async fn a_larger_machine_with_only_a_part_of_the_work_does_not_stay() {
     let codex = there.fleet.home("web-m2").join(".codex/sessions");
     std::fs::create_dir_all(&codex).expect("directory");
     std::os::unix::fs::symlink("/nowhere/at/all", codex.join("one")).expect("link");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_larger_machine_with_only_a_part_of_the_work_does_not_stay() {
+    let there = grows("");
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    there.settles().await;
+    there.fakes.changes();
+    is_written_in_part(&there);
     let at = now();
     assert_eq!(there.hands_over(at).await, Ok(()));
     assert_eq!(there.hands_over(at + sizing::NOTICE + 60).await, Ok(()));
@@ -1154,6 +1158,30 @@ async fn a_larger_machine_that_nobody_reaches_is_not_waited_for_without_end() {
         let problem = its_sizing().problem.expect("told");
         assert!(problem.contains("could not get the size"), "{problem}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_user_did_on_a_larger_machine_is_not_deleted_when_the_work_stays() {
+    let there = grows("");
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    there.settles().await;
+    there.fakes.changes();
+    let home = there.fleet.home("web-m2");
+    let done = std::process::Command::new("sh")
+        .args(["-c", "cd && git init -q shop && : >shop/new"])
+        .current_dir(&home)
+        .env("HOME", &home)
+        .status();
+    assert!(done.expect("shell").success());
+    is_written_in_part(&there);
+    let at = now();
+    assert_eq!(there.hands_over(at).await, Ok(()));
+    assert_eq!(there.hands_over(at + sizing::NOTICE + 60).await, Ok(()));
+    assert!(its_sizing().problem.is_some(), "the work stays");
+    assert_eq!(there.fakes.changes(), NOTHING);
+    assert_eq!(there.means("web").await.as_deref(), Some("a"));
+    assert_eq!(there.means("web-m2").await.as_deref(), Some("web-m2"));
+    assert!(home.join("shop/new").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]

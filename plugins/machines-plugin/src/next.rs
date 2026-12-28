@@ -926,13 +926,22 @@ impl Moving<'_, '_> {
             .ok_or("saved work is in a store, and none is ready")?;
         let (used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
         let _used = (self.bring_up_to_date(&record, provider, &machine, used)).await?;
-        // What is there from now on is here too, so that it can be deleted when this fails.
+        // What is there from now on is here too, so that it can be deleted when this fails. Not so when
+        // somebody did something there already, or nobody can tell.
         let starts = Starts::here();
-        starts.gets_copy(own, &machine.id, crate::cli::now())?;
+        let is_unused = matches!(
+            Box::pin(in_the_way(provider, &machine, next)).await,
+            Ok(None)
+        );
+        if is_unused {
+            starts.gets_copy(own, &machine.id, crate::cli::now())?;
+        }
         let failed = match put_back(&store, work, (provider, &machine), &work.name).await {
             Ok(failed) => failed,
             Err(error) => {
-                starts.gets_copy(own, &machine.id, crate::cli::now() + 1)?;
+                if is_unused {
+                    starts.gets_copy(own, &machine.id, crate::cli::now() + 1)?;
+                }
                 return Err(error);
             }
         };
