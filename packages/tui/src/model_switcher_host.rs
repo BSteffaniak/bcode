@@ -44,6 +44,8 @@ pub enum Work {
     ),
     /// Open new conversations with this model from now on, or no longer.
     Remember(Box<crate::model_switcher::inventory::Entry>),
+    /// Read what is known without asking anybody, for this picker or the next one.
+    Known,
     /// Advance the loading animation.
     Tick,
 }
@@ -61,6 +63,8 @@ pub enum Message {
     Approved(Result<(), String>),
     /// Whether the start model was saved, or why not.
     Remembered(Notice),
+    /// What is known without asking anybody.
+    Known(crate::model_switcher::KnownModels),
     /// Time to redraw the loading animation.
     Tick,
 }
@@ -99,8 +103,15 @@ pub fn open(chat: &ActiveChat, state: &mut ChatLoopState) {
             .unwrap_or_default();
     let keymap = crate::keymap::BmuxKeyMap::from_registry(chat.app.shared_effective_keymap());
     let mut switcher = ModelSwitcher::new(current, choices, keymap);
-    switcher.seed_local();
     switcher.set_in_conversation(chat.attached_session_id().is_some());
+    // Read when the conversation opened, and again now for the next time: discovery reads the
+    // newest lists itself. Only a picker opened before the first reading ended has to wait for it.
+    state.model_switcher_work.push(Work::Known);
+    let known = state.known_models.clone();
+    let seeded = known.is_some();
+    if let Some(known) = known {
+        switcher.seed(&known);
+    }
     switcher.set_current_effort(chat.app.reasoning_effort().map(ToOwned::to_owned));
     state.model_switcher_generation = state.model_switcher_generation.wrapping_add(1);
     let session_id = chat.attached_session_id();
@@ -115,8 +126,10 @@ pub fn open(chat: &ActiveChat, state: &mut ChatLoopState) {
         generation: state.model_switcher_generation,
         switcher,
     });
-    state.model_switcher_work.push(Work::Discover);
-    state.model_switcher_work.push(Work::Tick);
+    if seeded {
+        state.model_switcher_work.push(Work::Discover);
+        state.model_switcher_work.push(Work::Tick);
+    }
 }
 
 /// Route terminal input to the open switcher.
@@ -295,6 +308,22 @@ fn hand_off(chat: &ActiveChat, state: &mut ChatLoopState, pending: PendingSwitch
 
 /// Apply a message from switcher work.
 pub fn message(state: &mut ChatLoopState, generation: u64, message: Message) {
+    let message = match message {
+        Message::Known(known) => {
+            let known = std::sync::Arc::new(known);
+            let first = state
+                .known_models
+                .replace(std::sync::Arc::clone(&known))
+                .is_none();
+            if let Some(open) = state.model_switcher.as_mut().filter(|_| first) {
+                open.switcher.seed(&known);
+                state.model_switcher_work.push(Work::Discover);
+                state.model_switcher_work.push(Work::Tick);
+            }
+            return;
+        }
+        message => message,
+    };
     let Some(open) = state
         .model_switcher
         .as_mut()
@@ -315,7 +344,12 @@ pub fn message(state: &mut ChatLoopState, generation: u64, message: Message) {
             }
         }
         Message::Source(update) => open.switcher.apply(*update),
-        Message::Discovered => {}
+        Message::Discovered => {
+            open.switcher.discovered();
+            // The agents' answers are what the next picker begins with.
+            state.model_switcher_work.push(Work::Known);
+        }
+        Message::Known(_) => {}
         Message::Approved(result) => {
             open.switcher.notify(match result {
                 Ok(()) => Notice {
@@ -425,6 +459,14 @@ pub fn commands(
                     ))
                 },
             ),
+            Work::Known => bmux_tui_runtime::Command::replace(
+                bmux_tui_runtime::CommandKey::new("bcode.model_switcher.known"),
+                async move {
+                    wrap(Message::Known(
+                        crate::model_switcher::KnownModels::read().await,
+                    ))
+                },
+            ),
             Work::Tick => bmux_tui_runtime::Command::replace(
                 bmux_tui_runtime::CommandKey::new("bcode.model_switcher.tick"),
                 async move {
@@ -501,11 +543,13 @@ mod tests {
         access: Access,
     ) -> ChatLoopState {
         let mut state = ChatLoopState::new_access(None, None, None, false);
+        state.known_models = Some(std::sync::Arc::default());
         crate::chat_loop::request_execution_picker(chat, &mut state);
         assert!(state.has_model_picker());
         assert!(matches!(
             state.model_switcher_work.as_slice(),
-            [Work::Revision(_), Work::Discover, Work::Tick] | [Work::Discover, Work::Tick]
+            [Work::Known, Work::Revision(_), Work::Discover, Work::Tick]
+                | [Work::Known, Work::Discover, Work::Tick]
         ));
         state.model_switcher_work.clear();
         let generation = state.model_switcher_generation;
@@ -525,7 +569,41 @@ mod tests {
                 entries: vec![Entry::new(key, model, access, Readiness::Confirmed)],
             })),
         );
+        // The user looks for that row: a conversation selects none but its own model.
+        event(chat, &mut state, &Event::Paste("Source".into()));
         state
+    }
+
+    #[test]
+    fn a_picker_that_opens_before_the_files_were_read_waits_for_them_and_not_for_an_agent() {
+        let mut chat = chat(SessionId::new());
+        let mut state = ChatLoopState::new_access(None, None, None, false);
+        crate::chat_loop::request_execution_picker(&mut chat, &mut state);
+        // The first frame is there; no file was read for it and no agent asked.
+        assert!(state.has_model_picker());
+        let asks = |state: &ChatLoopState| {
+            state
+                .model_switcher_work
+                .iter()
+                .any(|work| matches!(work, Work::Discover))
+        };
+        assert!(!asks(&state));
+        let generation = state.model_switcher_generation;
+        message(
+            &mut state,
+            generation,
+            Message::Known(crate::model_switcher::KnownModels::default()),
+        );
+        assert!(asks(&state));
+        // A later reading is for the next picker and replaces nothing that is shown.
+        state.model_switcher_work.clear();
+        message(
+            &mut state,
+            generation,
+            Message::Known(crate::model_switcher::KnownModels::default()),
+        );
+        assert!(!asks(&state));
+        drop(chat);
     }
 
     fn press(chat: &mut ActiveChat, state: &mut ChatLoopState, code: bmux_keyboard::KeyCode) {

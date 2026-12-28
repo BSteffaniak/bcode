@@ -170,10 +170,11 @@ fn switcher(current: Option<&str>, choices: ModelChoices) -> ModelSwitcher {
         choices,
         keymap(),
     );
-    // Sources report in any order; the listing order is fixed.
+    // The listing order is fixed, whatever the order of the reports.
     switcher.apply(connect_update());
-    switcher.apply(provider_update());
     switcher.apply(native_update());
+    switcher.apply(provider_update());
+    switcher.discovered();
     switcher
 }
 
@@ -333,7 +334,12 @@ fn local_inventory_is_searchable_but_only_discovery_can_make_it_selectable() {
         source: report.source.clone(),
         entries: Vec::new(),
     });
-    assert!(switcher.inventory().entry(key).is_none());
+    assert!(
+        switcher
+            .inventory()
+            .entry(key)
+            .is_none_or(|entry| !entry.readiness.selectable())
+    );
 }
 
 /// What the agent of [`native_update`] listed last, as the host stored it.
@@ -372,11 +378,145 @@ fn listed(names: &[&str]) -> Vec<bcode_model_catalog::agent_models::AgentModelLi
 fn seeded(names: &[&str]) -> ModelSwitcher {
     let mut switcher =
         ModelSwitcher::new(CurrentChoice::default(), ModelChoices::default(), keymap());
-    switcher.seed(
-        &bcode_model_catalog::inventory::InventoryCache::default(),
-        listed(names),
-    );
+    switcher.seed(&known(names));
     switcher
+}
+
+fn known(names: &[&str]) -> super::KnownModels {
+    super::KnownModels {
+        agents: listed(names),
+        ..super::KnownModels::default()
+    }
+}
+
+/// The picker of a conversation with the provider's `gpt-5.5`, over what is `known`.
+fn in_conversation(names: &[&str]) -> ModelSwitcher {
+    let mut switcher = ModelSwitcher::new(
+        CurrentChoice {
+            route: Some(provider_route()),
+            model_id: Some("gpt-5.5".into()),
+            account_reference: None,
+        },
+        ModelChoices::default(),
+        keymap(),
+    );
+    switcher.set_in_conversation(true);
+    switcher.seed(&known(names));
+    switcher
+}
+
+#[test]
+fn a_conversation_never_selects_another_agent_by_itself() {
+    let mut switcher = in_conversation(&["opus", "haiku"]);
+    let own = |switcher: &ModelSwitcher| {
+        switcher
+            .active_entry()
+            .is_none_or(|entry| entry.model.route == provider_route())
+    };
+    // The first frame already offers the other agent, but Enter does not go there.
+    assert!(own(&switcher));
+    assert!(!matches!(
+        switcher.key(key(KeyCode::Enter)),
+        Outcome::Choose(_)
+    ));
+    switcher.apply(native_update());
+    assert!(own(&switcher));
+    switcher.apply(provider_update());
+    assert_eq!(active_model(&switcher), "gpt-5.5");
+    switcher.discovered();
+    assert_eq!(active_model(&switcher), "gpt-5.5");
+}
+
+#[test]
+fn a_conversation_whose_model_is_nowhere_listed_waits_for_the_user() {
+    let mut switcher = ModelSwitcher::new(
+        CurrentChoice {
+            route: Some(native_route()),
+            model_id: Some("retired".into()),
+            account_reference: None,
+        },
+        ModelChoices::default(),
+        keymap(),
+    );
+    switcher.set_in_conversation(true);
+    switcher.apply(native_update());
+    switcher.apply(provider_update());
+    switcher.discovered();
+    assert_eq!(switcher.active_entry(), None);
+    paint(&mut switcher, 140, 40);
+    paint(&mut switcher, 40, 12);
+    assert_eq!(switcher.key(key(KeyCode::Enter)), Outcome::Redraw);
+    switcher.key(key(KeyCode::Down));
+    assert_eq!(active_model(&switcher), "opus");
+}
+
+#[test]
+fn an_answer_never_moves_the_selection_that_was_shown() {
+    // Not moved by the user, and still what an Enter on its way means.
+    let mut switcher = seeded(&["haiku"]);
+    assert_eq!(active_model(&switcher), "haiku");
+    switcher.apply(provider_update());
+    switcher.apply(native_update());
+    switcher.discovered();
+    assert_eq!(active_model(&switcher), "haiku");
+}
+
+#[test]
+fn what_nobody_vouches_for_is_no_default_while_a_better_row_may_come() {
+    let mut switcher = seeded(&[]);
+    // A provider whose access is not checked answers before the agents.
+    let mut update = provider_update();
+    for entry in &mut update.entries {
+        entry.readiness = Readiness::Available;
+    }
+    switcher.apply(update.clone());
+    assert_eq!(switcher.active_entry(), None);
+    switcher.apply(native_update());
+    assert_eq!(active_model(&switcher), "opus");
+    // Without any agent it is the default in the end.
+    let mut switcher = seeded(&[]);
+    switcher.apply(update);
+    switcher.discovered();
+    assert_eq!(active_model(&switcher), "gpt-5.5");
+}
+
+#[test]
+fn a_search_before_the_answers_does_not_stay_on_a_row_that_cannot_be_used() {
+    let mut switcher = seeded(&[]);
+    let mut update = provider_update();
+    for entry in &mut update.entries {
+        entry.readiness = Readiness::Unavailable("not checked yet".into());
+        entry.model.model.display_name = "Opus of a provider".into();
+    }
+    switcher.apply(update);
+    type_text(&mut switcher, "opus");
+    assert_eq!(switcher.active_entry(), None);
+    switcher.apply(native_update());
+    assert_eq!(active_model(&switcher), "opus");
+}
+
+#[test]
+fn a_selected_model_that_the_agent_dropped_stays_as_unavailable() {
+    let mut switcher = seeded(&["retired", "opus"]);
+    assert_eq!(active_model(&switcher), "retired");
+    switcher.apply(native_update());
+    assert_eq!(active_model(&switcher), "retired");
+    let Readiness::Unavailable(reason) = &switcher.active_entry().unwrap().readiness else {
+        panic!("it cannot be used any more");
+    };
+    assert!(reason.contains("Claude Code"), "{reason}");
+    assert_eq!(switcher.key(key(KeyCode::Enter)), Outcome::Redraw);
+    // It goes when the user is elsewhere at the next answer.
+    switcher.key(key(KeyCode::Home));
+    switcher.apply(native_update());
+    assert!(
+        switcher
+            .inventory()
+            .entries()
+            .iter()
+            .all(|entry| entry.model.model.model_id != "retired")
+            || active_model(&switcher) == "retired"
+    );
 }
 
 fn active_model(switcher: &ModelSwitcher) -> &str {
@@ -425,12 +565,12 @@ fn listed_models_stay_when_the_agent_does_not_answer_and_go_with_the_agent() {
         entries,
     };
     // Models that ship with Bcode are listed besides those of the agent.
-    let of_agent = |switcher: &ModelSwitcher| {
+    let usable = |switcher: &ModelSwitcher| {
         switcher
             .inventory()
             .entries()
             .iter()
-            .filter(|entry| entry.model.route == native_route())
+            .filter(|entry| entry.model.route == native_route() && entry.readiness.selectable())
             .count()
     };
     let mut switcher = seeded(&["opus"]);
@@ -441,11 +581,15 @@ fn listed_models_stay_when_the_agent_does_not_answer_and_go_with_the_agent() {
     // Another account is set up by now: the source says that it has listed nothing yet.
     let mut switcher = seeded(&["opus"]);
     switcher.apply(report(SourceState::Loading, Vec::new()));
-    assert_eq!(of_agent(&switcher), 0);
+    assert_eq!(usable(&switcher), 0);
 
     let mut switcher = seeded(&["opus"]);
     switcher.apply(report(SourceState::Gone, Vec::new()));
-    assert_eq!(of_agent(&switcher), 0);
+    assert_eq!(usable(&switcher), 0);
+    // Only the selected row is left, to tell why it cannot be used.
+    assert_eq!(active_model(&switcher), "opus");
+    switcher.active = None;
+    switcher.apply(report(SourceState::Gone, Vec::new()));
     assert!(
         switcher
             .inventory()
@@ -511,7 +655,8 @@ fn replaced_source_cannot_transfer_selection_through_a_reused_index() {
     let mut update = native_update();
     update.entries.truncate(1);
     switcher.apply(update);
-    assert_eq!(switcher.active_entry().unwrap().key, opus_key());
+    assert_eq!(switcher.active_entry().unwrap().title(), "Haiku 5.5");
+    assert!(!switcher.active_entry().unwrap().readiness.selectable());
 }
 
 #[test]
@@ -621,7 +766,7 @@ fn browse_distinguishes_route_access_and_explains_empty_search() {
         .find(|row| row.contains("Opus 5.5") && row.contains("Claude Code"))
         .expect("model row with route");
     assert!(
-        current.contains("Claude Code") && current.contains("On use"),
+        current.contains("Claude Code") && !current.contains("On use"),
         "{current}"
     );
     let text = rows.join("\n");
@@ -748,6 +893,7 @@ fn compare_never_activates_a_hidden_connect_offer() {
     let mut switcher =
         ModelSwitcher::new(CurrentChoice::default(), ModelChoices::default(), keymap());
     switcher.apply(connect_update());
+    switcher.discovered();
     assert!(matches!(
         switcher.active_entry().unwrap().access,
         Access::Connect(_)

@@ -104,6 +104,8 @@ pub struct ModelSwitcher {
     notice: Option<Notice>,
     /// A conversation is open; another agent opens a new one.
     in_conversation: bool,
+    /// Every source was asked, so that waiting for a better default is pointless.
+    settled: bool,
     painted: Option<Painted>,
     started: std::time::Instant,
     compare: view::CompareState,
@@ -117,6 +119,28 @@ impl std::fmt::Debug for ModelSwitcher {
             .field("active", &self.active)
             .field("layout", &self.layout)
             .finish_non_exhaustive()
+    }
+}
+
+/// What is known about models before anything is asked, read from this machine's files.
+#[derive(Debug, Default)]
+pub struct KnownModels {
+    cache: bcode_model_catalog::inventory::InventoryCache,
+    agents: Vec<bcode_model_catalog::agent_models::AgentModelList>,
+}
+
+impl KnownModels {
+    /// Read the files on a thread of their own, so that a slow disk holds up no frame and no key.
+    pub async fn read() -> Self {
+        tokio::task::spawn_blocking(|| {
+            let directory = bcode_config::default_state_dir();
+            Self {
+                cache: bcode_model_catalog::inventory::InventoryCache::load(&directory),
+                agents: bcode_model_catalog::agent_models::load(&directory),
+            }
+        })
+        .await
+        .unwrap_or_default()
     }
 }
 
@@ -152,6 +176,7 @@ impl ModelSwitcher {
             layout: Layout::Browse,
             notice: None,
             in_conversation: false,
+            settled: false,
             painted: None,
             started: std::time::Instant::now(),
             compare: view::CompareState::default(),
@@ -161,29 +186,18 @@ impl ModelSwitcher {
         switcher
     }
 
-    /// Populate a newly opened picker without invoking any provider or remote client.
-    pub(crate) fn seed_local(&mut self) {
-        let directory = bcode_config::default_state_dir();
-        self.seed(
-            &bcode_model_catalog::inventory::InventoryCache::load(&directory),
-            bcode_model_catalog::agent_models::load(&directory),
-        );
+    /// Show what is known before anything is asked, in a picker that just opened.
+    pub(crate) fn seed(&mut self, known: &KnownModels) {
+        self.inventory = Inventory::local(&known.cache, known.agents.clone());
+        self.refresh();
     }
 
-    /// Show what is known before anything is asked. A row that can already be used stays selected
-    /// while its source is asked again, so that Enter means what the first frame showed.
-    fn seed(
-        &mut self,
-        cache: &bcode_model_catalog::inventory::InventoryCache,
-        agents: Vec<bcode_model_catalog::agent_models::AgentModelList>,
-    ) {
-        self.inventory = Inventory::local(cache, agents);
-        self.refresh();
-        self.placed = self.active.is_some_and(|index| {
-            matches!(&self.rows[index], Row::Choice { entry, current, .. }
-                if self.inventory.entries()[*entry].readiness.selectable()
-                    && (*current || self.current.model_id.is_none()))
-        });
+    /// Every source answered, or will not. Without a selection, take the best one now.
+    pub fn discovered(&mut self) {
+        self.settled = true;
+        if self.active.is_none() {
+            self.refresh();
+        }
     }
 
     /// Effort the conversation currently uses; preselected for the current model.
@@ -191,12 +205,25 @@ impl ModelSwitcher {
         self.current_effort = effort;
     }
 
-    /// Apply one discovery report.
+    /// Apply one discovery report. It never moves a selection, whoever made it: a key may be on its
+    /// way that means the row that is shown. If the report lacks that row, it stays, unavailable.
     pub fn apply(&mut self, update: SourceUpdate) {
-        // Source replacement can shift every index referenced by the old rows.
-        let previous_key = self.selected_key();
+        let selected = self.active_entry().cloned();
+        let source = selected
+            .as_ref()
+            .and_then(|entry| self.inventory.source(&entry.source))
+            .cloned();
         self.inventory.apply(update);
-        self.rebuild_rows(previous_key);
+        if let (Some(entry), Some(source)) = (&selected, source)
+            && !matches!(entry.access, Access::Connect(_) | Access::Setup { .. })
+            && self.inventory.entry(&entry.key).is_none()
+        {
+            self.inventory.keep_vanished(entry.clone(), source);
+        }
+        let placed = self.placed;
+        // Source replacement can shift every index referenced by the old rows.
+        self.rebuild_rows(selected.map(|entry| entry.key), false);
+        self.placed &= placed;
     }
 
     /// Show a message about the last action.
@@ -279,11 +306,12 @@ impl ModelSwitcher {
     }
 
     fn refresh(&mut self) {
-        self.rebuild_rows(self.selected_key());
+        self.rebuild_rows(self.selected_key(), true);
     }
 
-    /// Keep a manually chosen row, or its route when filtering hides the section.
-    fn rebuild_rows(&mut self, previous_key: Option<String>) {
+    /// Keep the row of `previous_key`, or its route when filtering hides the section. Otherwise
+    /// select the best row; what was searched for counts as wanted only if `asked` just now.
+    fn rebuild_rows(&mut self, previous_key: Option<String>, asked: bool) {
         self.painted = None;
         let previous_id = self.active_id().map(str::to_owned);
         let query = self.query_text();
@@ -321,28 +349,60 @@ impl ModelSwitcher {
                 .or_else(|| choices().find(|(_, _, entry, _)| entry.key == key))
         });
         self.placed = retained.is_some();
+        let searched = !query.trim().is_empty();
+        let preferred = self.current.model_id.is_some() || self.current.account_reference.is_some();
+        // In a conversation only its own model is selected without the user: another one, even
+        // more so of another agent, would be started by an Enter meant for something else.
+        let any = if searched {
+            asked || !self.in_conversation
+        } else {
+            !self.in_conversation && (self.settled || !preferred)
+        };
+        // As long as a better row may come, a row is no default unless a tool itself listed it or
+        // its access was checked, and a row that cannot be used is none at all: a selection stays.
+        let settled = self.settled || self.layout == Layout::Compare;
+        let sure = |entry: &Entry| {
+            settled
+                || searched
+                || entry.readiness == inventory::Readiness::Confirmed
+                || matches!(
+                    entry.model.route,
+                    bcode_model::execution::ExecutionRoute::ManagedHarness { .. }
+                )
+        };
         self.active = retained
             .or_else(|| {
-                (self.layout == Layout::Browse && query.trim().is_empty())
+                (self.layout == Layout::Browse && !searched)
                     .then(|| choices().find(|(_, _, _, current)| *current))
                     .flatten()
             })
             .or_else(|| {
                 // Without a current model, a named account comes before the other sources.
                 choices().find(|(_, _, entry, _)| {
-                    entry.readiness.selectable()
+                    !self.in_conversation
+                        && entry.readiness.selectable()
                         && matches!(&entry.access, Access::Account { account_reference }
                             if self.current.account_reference.as_ref() == Some(account_reference))
                 })
             })
-            .or_else(|| choices().find(|(_, _, entry, _)| entry.readiness.selectable()))
-            .or_else(|| choices().next())
+            .or_else(|| {
+                choices()
+                    .find(|(_, _, entry, _)| any && entry.readiness.selectable() && sure(entry))
+            })
+            .or_else(|| {
+                // Something that can be fixed, such as a sign-in, is worth finding by its name.
+                choices().find(|(_, _, entry, _)| {
+                    any && (settled
+                        || searched
+                            && !matches!(entry.readiness, inventory::Readiness::Unavailable(_)))
+                })
+            })
             .map(|(index, ..)| index);
     }
 
     fn resort(&mut self) {
         let key = self.active_entry().map(|entry| entry.key.clone());
-        self.rebuild_rows(key);
+        self.rebuild_rows(key, true);
     }
 
     fn toggle_layout(&mut self) -> Outcome {
@@ -351,14 +411,11 @@ impl ModelSwitcher {
             Layout::Browse => Layout::Compare,
             Layout::Compare => Layout::Browse,
         };
-        self.rebuild_rows(key);
+        self.rebuild_rows(key, true);
         Outcome::Redraw
     }
 
     fn move_selection(&mut self, key: KeyCode) -> Outcome {
-        let Some(current) = self.active else {
-            return Outcome::Ignored;
-        };
         let page = self
             .painted
             .as_ref()
@@ -370,18 +427,26 @@ impl ModelSwitcher {
             KeyCode::PageUp | KeyCode::PageDown => page,
             _ => 1,
         };
-        let next = match key {
-            KeyCode::Up | KeyCode::PageUp => {
+        let next = match (key, self.active) {
+            (KeyCode::Up | KeyCode::PageUp, Some(current)) => {
                 (0..current).rev().filter(choice).take(distance).last()
             }
-            KeyCode::Down | KeyCode::PageDown => (current + 1..self.rows.len())
+            (KeyCode::Down | KeyCode::PageDown, Some(current)) => (current + 1..self.rows.len())
                 .filter(choice)
                 .take(distance)
                 .last(),
-            KeyCode::Home => (0..self.rows.len()).find(choice),
-            KeyCode::End => (0..self.rows.len()).rfind(choice),
+            // With nothing selected yet, begin at the end from which the user comes.
+            (KeyCode::Down | KeyCode::PageDown, None) | (KeyCode::Home, _) => {
+                (0..self.rows.len()).find(choice)
+            }
+            (KeyCode::Up | KeyCode::PageUp, None) | (KeyCode::End, _) => {
+                (0..self.rows.len()).rfind(choice)
+            }
             _ => return Outcome::Ignored,
         };
+        if next.is_none() && self.active.is_none() {
+            return Outcome::Ignored;
+        }
         self.active = next.or(self.active);
         self.placed = true;
         Outcome::Redraw
@@ -457,7 +522,18 @@ impl ModelSwitcher {
     /// Act on the selected row: use it, or start the fix it needs.
     fn activate(&mut self) -> Outcome {
         let Some(entry) = self.active_entry().cloned() else {
-            return Outcome::Ignored;
+            if self
+                .rows
+                .iter()
+                .all(|row| matches!(row, Row::Heading { .. }))
+            {
+                return Outcome::Ignored;
+            }
+            self.notify(Notice {
+                text: "Select a model first".into(),
+                error: false,
+            });
+            return Outcome::Redraw;
         };
         match (&entry.access, &entry.readiness) {
             (Access::Connect(candidate), _) => Outcome::Connect(candidate.clone()),
