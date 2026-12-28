@@ -6,6 +6,7 @@ use crate::chat_loop::{ChatLoopState, TuiRuntimeSettings};
 use crate::effects::{
     ComposerReceipt, SubmitMessageRequest, SubmitMessageResult, TuiEffect, TuiEffectResult,
 };
+use crate::managed_progress_tests::GENERATION;
 use crate::pending_submission::PendingSubmissionState;
 use crate::session_flow::{ActiveChat, AgentCatalog, ChatSessionAttachment};
 use bcode_session_models::SessionId;
@@ -1222,6 +1223,33 @@ fn summary(session_id: SessionId) -> bcode_session_models::SessionSummary {
     .unwrap()
 }
 
+/// The view after `carried` came from the one before, on an agent that runs as `generation`.
+fn next_view(
+    session_id: SessionId,
+    carried: &crate::runtime::Carried,
+    history: Vec<bcode_session_models::SessionEvent>,
+    generation: Option<u64>,
+) -> BcodeRuntimeModel {
+    let mut attached = attached(session_id, history);
+    let doubtful = carried
+        .take()
+        .and_then(|left| left.go_on(&mut attached, generation));
+    let mut chat = chat(Some(session_id));
+    chat.app.set_managed_execution(session_id);
+    chat.app
+        .replace_composer_with(attached.draft.as_deref().unwrap_or_default());
+    chat.app.mark_queue_unread();
+    if let Some(doubtful) = doubtful {
+        chat.app.await_doubtful(doubtful);
+    }
+    let settings = TuiRuntimeSettings::bootstrap(std::path::PathBuf::from("."), &[]);
+    chat.app
+        .set_effective_keymap(settings.keymap().shared_registry());
+    chat.event_task = Some(tokio::spawn(std::future::pending()));
+    let state = ChatLoopState::new_access(None, None, None, false);
+    BcodeRuntimeModel::new(chat, settings, state)
+}
+
 /// The daemon tells what it holds, or that it cannot.
 fn queue_read(model: &mut BcodeRuntimeModel, held: Result<&[&str], ()>) {
     let result = held
@@ -1252,6 +1280,65 @@ fn queued(id: &str) -> bcode_session_models::external_harness::QueuedNativeInput
     }
 }
 
+/// A view that gave "one" to the daemon, while "two" waits, ends without an answer.
+fn left_with_one_in_doubt() -> (
+    SessionId,
+    crate::runtime::Carried,
+    bcode_session_models::SubmissionId,
+) {
+    let mut model = started(&[]);
+    let session_id = model.chat.attached_session_id().unwrap();
+    send(&mut model, "one");
+    let request = prepared(&mut model, "");
+    let id = request.submission_id.clone();
+    dispatch(&mut model, request);
+    send(&mut model, "two");
+    let carried = crate::runtime::Carried::default();
+    carried.put(crate::runtime::leave_behind(&mut model));
+    drop(model);
+    (session_id, carried, id)
+}
+
+#[tokio::test]
+async fn text_goes_into_the_next_view_once_and_newer_text_replaces_it() {
+    let session_id = SessionId::new();
+    let carried = crate::runtime::Carried::of(Some("one".into()));
+    let mut model = next_view(session_id, &carried, Vec::new(), Some(GENERATION));
+    assert_eq!(model.chat.app.composer().text(), "one");
+    model.chat.app.replace_composer_with("two");
+    carried.put(crate::runtime::leave_behind(&mut model));
+    let mut model = next_view(session_id, &carried, Vec::new(), Some(GENERATION));
+    assert_eq!(model.chat.app.composer().text(), "two");
+    // Not what the daemon stored before it went away.
+    model.chat.app.replace_composer_with("");
+    carried.put(crate::runtime::leave_behind(&mut model));
+    let model = next_view(session_id, &carried, Vec::new(), Some(GENERATION));
+    assert_eq!(model.chat.app.composer().text(), "");
+    drop(model);
+}
+
+#[tokio::test]
+async fn a_message_in_doubt_is_asked_for_again_with_the_same_identities() {
+    use bcode_harness_models::HarnessDeliveryState::NativeAccepted;
+    let (session_id, carried, id) = left_with_one_in_doubt();
+    let mut model = next_view(session_id, &carried, Vec::new(), Some(GENERATION));
+    assert_eq!(model.chat.app.composer().text(), "two");
+    assert_eq!(on_its_way(&model), id);
+    model.update(RuntimeEvent::Terminal(enter())).unwrap();
+    assert_eq!(
+        submissions(&mut model.chat),
+        NOTHING,
+        "the queue is not read"
+    );
+    queue_read(&mut model, Ok(&[]));
+    let sent = prepared_again(&mut model);
+    assert_eq!((&sent.submission_id, sent.message.as_str()), (&id, "one"));
+    assert!(sent.managed.is_some(), "exactly what was sent before");
+    answer(&mut model, &id, "one", receipt(&id, NativeAccepted));
+    assert_eq!(submissions(&mut model.chat), ["two"]);
+    drop(model);
+}
+
 fn prepared_again(model: &mut BcodeRuntimeModel) -> SubmitMessageRequest {
     let effects = model.chat.pending_effects.drain_runtime().0;
     effects
@@ -1261,6 +1348,46 @@ fn prepared_again(model: &mut BcodeRuntimeModel) -> SubmitMessageRequest {
             _ => None,
         })
         .unwrap()
+}
+
+#[tokio::test]
+async fn a_message_in_doubt_comes_back_if_the_agent_was_started_again_without_it() {
+    for held in [Ok(&[][..]), Err(())] {
+        let (session_id, carried, _) = left_with_one_in_doubt();
+        let mut model = next_view(session_id, &carried, Vec::new(), Some(GENERATION + 1));
+        queue_read(&mut model, held);
+        assert_eq!(submissions(&mut model.chat), NOTHING);
+        assert_eq!(model.chat.app.composer().text(), "one\n\ntwo");
+        assert!(model.chat.app.status().contains("not certain"));
+        assert!(!model.chat.app.awaits_receipt());
+        drop(model);
+    }
+}
+
+#[tokio::test]
+async fn a_message_in_doubt_does_not_come_back_if_the_daemon_has_it() {
+    // It is recorded in the conversation, or the daemon still holds it.
+    for recorded in [true, false] {
+        let (session_id, carried, id) = left_with_one_in_doubt();
+        let claimed = crate::managed_progress_tests::delivery_claimed(session_id, &id.0, "one");
+        let history = if recorded { vec![claimed] } else { Vec::new() };
+        let mut model = next_view(session_id, &carried, history, Some(GENERATION + 1));
+        let sent_again = format!("{}.retry", id.0);
+        let held: &[&str] = if recorded { &[] } else { &[&sent_again] };
+        queue_read(&mut model, Ok(held));
+        assert_eq!(model.chat.app.composer().text(), "two");
+        assert!(!model.chat.app.awaits_receipt());
+        assert_eq!(model.chat.app.queue_keeps_order(), !recorded);
+        drop(model);
+    }
+}
+
+#[tokio::test]
+async fn text_that_is_stored_nowhere_is_told_when_the_journey_ends() {
+    let (_, carried, _) = left_with_one_in_doubt();
+    let told = carried.told_in("It could not be opened.".into());
+    assert!(told.contains("arrived: one"), "{told}");
+    assert!(told.contains("not sent: two"), "{told}");
 }
 
 /// Send `text` as steering while a turn runs, and tell how it goes out.

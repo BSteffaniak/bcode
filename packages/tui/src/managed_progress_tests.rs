@@ -20,7 +20,7 @@ use bcode_session_view_models::TranscriptViewItemKind;
 use crate::activity::ActivityState;
 use crate::app::BmuxApp;
 
-const GENERATION: u64 = 3;
+pub const GENERATION: u64 = 3;
 
 fn instance() -> HarnessInstance {
     HarnessInstance {

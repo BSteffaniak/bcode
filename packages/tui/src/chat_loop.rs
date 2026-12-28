@@ -6131,13 +6131,15 @@ fn take_back_undelivered(
 }
 
 /// What the user wrote of a submitted `text`, without what Bcode put before it.
-fn written_text(text: &str) -> &str {
+pub fn written_text(text: &str) -> &str {
     let text = bcode_session_models::external_harness::split_host_note(text);
     bcode_session_view::external_projection::split_agent_block(text).1
 }
 
 /// The text of a retained native submission.
-const fn submitted_text(request: &bcode_session_models::ExternalHarnessRequest) -> Option<&str> {
+pub const fn submitted_text(
+    request: &bcode_session_models::ExternalHarnessRequest,
+) -> Option<&str> {
     match &request.kind {
         bcode_session_models::ExternalHarnessRequestKind::Submit { submission, .. } => {
             Some(submission.text.as_str())
@@ -6149,7 +6151,7 @@ const fn submitted_text(request: &bcode_session_models::ExternalHarnessRequest) 
 /// Resend a retained native submission under its exact identities. The daemon fences every
 /// identity, so a resend delivers it once if it never arrived and otherwise returns what was
 /// recorded; it never produces a second native message. Returns whether one was resent.
-fn resend_retained_native(
+pub fn resend_retained_native(
     chat: &mut ActiveChat,
     identity: &str,
     launch_working_directory: &std::path::Path,
@@ -6331,16 +6333,7 @@ fn apply_submit_message_result(
                         "{label} did not answer. Sending your message again ({attempts} of {MAX_NATIVE_RESENDS})…"
                     ));
                 } else {
-                    chat.app.managed_composer.requests.remove(&submission_id.0);
-                    chat.app.settle_released(submission_id);
-                    chat.app.forget_native_resends(&submission_id.0);
-                    chat.app.acknowledge_managed_composer(submission_id);
-                    chat.app
-                        .return_waiting_to_composer(Some(written_text(message)));
-                    chat.app.forget_native_agent_announcement();
-                    chat.app.set_status(format!(
-                        "It is not certain that {label} got your message. It is back in the composer; look at the conversation before you send it again."
-                    ));
+                    give_back_uncertain(chat, submission_id, written_text(message));
                 }
                 return;
             }
@@ -6349,6 +6342,29 @@ fn apply_submit_message_result(
             recover_managed_preparation(chat, submission_id, message, &error);
         }
     }
+}
+
+/// Nobody can tell whether the agent got `submission_id`, of which the user wrote `text`: the user
+/// decides whether it goes out again. Later messages come back with it.
+pub fn give_back_uncertain(
+    chat: &mut ActiveChat,
+    submission_id: &bcode_session_models::SubmissionId,
+    text: &str,
+) {
+    let label = chat
+        .app
+        .managed_label()
+        .unwrap_or("The native agent")
+        .to_owned();
+    chat.app.managed_composer.requests.remove(&submission_id.0);
+    chat.app.settle_released(submission_id);
+    chat.app.forget_native_resends(&submission_id.0);
+    chat.app.acknowledge_managed_composer(submission_id);
+    chat.app.return_waiting_to_composer(Some(text));
+    chat.app.forget_native_agent_announcement();
+    chat.app.set_status(format!(
+        "It is not certain that {label} got your message. It is back in the composer; look at the conversation before you send it again."
+    ));
 }
 
 /// Commit what the native message applied (its staged agent and native mode), then send it.

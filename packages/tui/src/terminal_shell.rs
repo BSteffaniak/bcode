@@ -605,6 +605,17 @@ impl TerminalShell {
             .await
     }
 
+    /// No further view follows: show why, with the text that is stored nowhere else.
+    #[allow(clippy::future_not_send)]
+    pub(crate) async fn fail_journey(
+        &mut self,
+        carried: &crate::runtime::Carried,
+        message: String,
+    ) -> Result<(), TuiError> {
+        let message = carried.told_in(message);
+        self.show_error_without_retry(&message).await.map(drop)
+    }
+
     /// Attach a managed session; `None` when the user closed Bcode meanwhile.
     #[allow(clippy::future_not_send)]
     async fn managed_entry(
@@ -642,6 +653,7 @@ impl TerminalShell {
         let mut budget = crate::runtime::ManagedReentryBudget::default();
         let mut status = None;
         let mut resumed = false;
+        let carried = crate::runtime::Carried::default();
         loop {
             require_unchanged_config(&expected_config)?;
             let entry = if let Some(entry) = started.take() {
@@ -683,6 +695,7 @@ impl TerminalShell {
                     status: status.take(),
                     handover,
                     resumed: std::mem::take(&mut resumed),
+                    carried: carried.clone(),
                     ..crate::runtime::ManagedEntryNotes::default()
                 },
             ))
@@ -719,8 +732,7 @@ impl TerminalShell {
                     return Ok(());
                 }
                 Step::End(End::Failed(message)) => {
-                    self.show_error_without_retry(&message).await?;
-                    return Ok(());
+                    return self.fail_journey(&carried, message).await;
                 }
                 Step::End(End::Navigate(target)) => {
                     return Box::pin(self.run_chat(target, plugins, options)).await;

@@ -1104,7 +1104,13 @@ policy lives in `packages/tui/src/managed_controls.rs`; transitions in
   at the returned generation with a status message. Other continuity loss reattaches the
   same owner. Automatic continuation is bounded (three attempts per minute); on failure the
   TUI shows an actionable message naming `bcode tui <id> --managed-instance <instance>
-  --managed-generation <generation>`. No submission, Start or native process is replayed.
+  --managed-generation <generation>`. No Start or native process is replayed.
+  What was written goes from one view to the next in the client, because the daemon may be gone. A
+  message that was given to the daemon without an answer is looked for once the daemon's queue is
+  read: if it is queued or recorded, it stays there. On the same generation it is asked for again
+  with exactly the same identities, which the daemon answers from its record or takes once. On a
+  new generation it returns to the composer, and the status says that it is not certain. Until then
+  later messages wait.
 * **Routing.** An ordinary open (`bcode tui <id>`, the session picker, search navigation)
   first reads the managed binding; a managed session is handed to the managed reattach
   route instead of an ordinary model attachment.
