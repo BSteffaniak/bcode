@@ -1,0 +1,143 @@
+/// What agents and providers sign in with, and how a machine can use the same. The plugin that owns an
+/// agent or a provider adapts it to this contract. It does not know machines, and whoever gives
+/// sign-ins to machines does not know the agent.
+plugin bcode.agent_sign_ins version 1;
+
+capability SIGN_INS = bcode.agent_sign_ins.manage;
+
+/// The sign-ins of one plugin's agents.
+///
+/// A secret never passes through this contract. `pack` writes it into a private directory whose path
+/// is told, and it must not be shown, logged or be an argument of a program.
+@capability(SIGN_INS)
+@interface-version(1)
+interface agent-sign-in {
+    /// An agent's program.
+    record agent-program {
+        /// The harness that runs it, as the user selects it.
+        harness: string,
+        /// Name shown to the user.
+        title: string,
+        /// A POSIX shell command line that succeeds on a machine where the program is installed.
+        there: string,
+        /// A POSIX shell script that installs it for the user of a machine, without asking anything.
+        /// Absent when only the user can install it.
+        @default install: string?,
+        /// What to do instead then, in one sentence.
+        @default by_hand: string?,
+    }
+
+    /// What the plugin has sign-ins for.
+    record agent-description {
+        /// The programs of its agents. A provider of models has none.
+        programs: list<agent-program>,
+    }
+
+    /// How a machine can use a sign-in.
+    enum sign-in-way {
+        /// Through the user's broker, which keeps the secret.
+        relay,
+        /// With a credential that is made for machines.
+        token,
+        /// With a copy of the one on this computer.
+        copy,
+    }
+
+    /// One way that a sign-in can be used in.
+    record sign-in-offer {
+        /// The way.
+        way: sign-in-way,
+        /// What it risks, in one sentence.
+        @default risk: string?,
+        /// Whether using it in two places ends it in one of them.
+        @default exclusive: bool,
+        /// What is missing before it can be used, in one sentence. Absent when it is ready.
+        @default missing: string?,
+        /// The command that supplies what is missing.
+        @default fix: string?,
+    }
+
+    /// How a sign-in on this computer is, as far as this computer can tell.
+    enum sign-in-state {
+        /// Somebody is signed in.
+        signed-in,
+        /// Somebody was, and it has ended.
+        ended,
+        /// Nobody is.
+        signed-out,
+        /// This could not be found out.
+        unknown,
+    }
+
+    /// A sign-in that this computer has or could have.
+    record found-sign-in {
+        /// Short name the user selects it by, the same on every computer.
+        name: string,
+        /// What it is called, as in `ChatGPT sign-in of Codex`.
+        title: string,
+        /// The harnesses that use it.
+        @default harnesses: list<string>,
+        /// How it is.
+        state: sign-in-state,
+        /// Why that is so, where it needs a word.
+        @default reason: string?,
+        /// Whose it is, where that is known without asking a service.
+        @default account: string?,
+        /// Absolute UNIX-seconds time at which it ends unless it is renewed.
+        @default ends_at: u64?,
+        /// Changes when another one takes its place, and tells nothing about it.
+        @default fingerprint: string?,
+        /// The one command that signs in here.
+        @default sign_in: string?,
+        /// The ways, the safest first.
+        @default ways: list<sign-in-offer>,
+    }
+
+    /// Those that there are.
+    record found-sign-ins {
+        /// Each once.
+        sign_ins: list<found-sign-in>,
+    }
+
+    /// The user's broker, as a machine uses it.
+    record broker-access {
+        /// The name of the credential there.
+        credential: string,
+    }
+
+    /// What to pack.
+    @strict
+    record pack-request {
+        /// The sign-in.
+        name: string,
+        /// The way.
+        way: sign-in-way,
+        /// An empty directory of this computer that only its user can read. It is deleted afterwards.
+        directory: string,
+        /// Only for `relay`.
+        @default broker: broker-access?,
+    }
+
+    /// What was packed. Each script is for a POSIX shell on the machine. The variable
+    /// `SIGN_IN_DIRECTORY` holds the path of the directory's copy there, which stays until the sign-in
+    /// is removed. Doing any of it twice does no harm.
+    record packed-sign-in {
+        /// Puts it where the agent reads it, and leaves alone what the user has there.
+        place: string,
+        /// Takes back what `place` did, and nothing that somebody changed since.
+        remove: string,
+        /// Succeeds when the agent can sign in with it. It exits with 3 when the program is missing.
+        @default check: string?,
+        /// Absolute UNIX-seconds time by which it has to be packed again.
+        @default renew_by: u64?,
+    }
+
+    /// What the plugin has sign-ins for. It asks no service.
+    command describe() -> agent-description;
+
+    /// The sign-ins of this computer. It asks no service, and shows and changes nothing.
+    command find() -> found-sign-ins;
+
+    /// Write what a machine needs for one way into the directory.
+    command pack(request: pack-request) -> packed-sign-in;
+}

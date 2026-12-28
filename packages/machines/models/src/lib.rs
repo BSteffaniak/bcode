@@ -113,6 +113,23 @@ pub mod credential_bpdl {
 /// Interface identity, operations and endpoints of `machine-credential/v1`.
 pub use credential_bpdl::machine_credential as credential;
 
+/// The contract of plugins whose agents' sign-ins machines can use, generated from
+/// `bpdl/agent-sign-ins.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod agent_bpdl {
+    include!(concat!(env!("OUT_DIR"), "/agent_sign_ins.rs"));
+}
+
+/// Interface identity, operations and endpoints of `agent-sign-in/v1`.
+pub use agent_bpdl::agent_sign_in as agent;
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;

@@ -1,0 +1,93 @@
+# Sign-ins of agents on machines
+
+What is signed in on this computer works on every machine, with no further login. This is the design; how
+to use it is in the [README of machines](../plugins/machines-plugin/README.md).
+
+## Who knows what
+
+| Part | Knows | Does not know |
+| --- | --- | --- |
+| The plugin of an agent or provider | its sign-ins, where they are, what each way risks, how its program is installed | machines |
+| The plugin of a machine provider | whether its machines are private, and whether they are kept | sign-ins |
+| The machines plugin | the rules, which machine has what, how to reach it | any agent, provider or service by name |
+
+## The contract: `agent-sign-in/v1`
+
+A new interface beside `machine-credential/v1`, which stays as it is: that one makes, checks and ends a
+credential, this one finds, places and removes what an agent signs in with.
+
+* `describe` tells the agents of the plugin: name, title, harness, and shell lines that tell whether the
+  program is there and that install it.
+* `find` tells the sign-ins on this computer without showing or changing them: whose, whether it works as
+  far as that is known here, when it ends, the one command that repairs it, and the **ways** it can be used
+  elsewhere. Each way tells its risk in a sentence, and whether it is `exclusive`: used in two places, the
+  copies log each other out.
+* `pack` writes what one way needs into an empty private directory, and answers with shell scripts that
+  place it, check it and remove it on a machine. A secret is only ever in that directory. It is in no
+  answer, argument or log.
+
+| Way | What the machine has | Ended by |
+| --- | --- | --- |
+| `relay` | its own access to the user's broker, and no secret of the service | removing the machine at the broker |
+| `token` | a credential made for machines | its service, through `machine-credential/v1` |
+| `copy` | the same secret as this computer | signing out here |
+
+## Kinds of machines: `machine-kind/v1`
+
+A machine provider declares `private` (only the user can get at its machines) and `kept` (a disk outlives
+a stop). One that declares nothing counts as neither, so it gets no copy.
+
+## Rules
+
+One table, `sign_ins`, in the settings of machines. It is layered like the others: general, provider,
+profile, one machine, and the flag `--sign-in NAME=WAY`.
+
+```toml
+[plugins.config."bcode.machines".sign_ins."*"]    # every sign-in; this is the default
+ways = ["relay", "token", "copy"]                 # the first that works without the user
+copy_to = ["private"]                             # kinds of machines that may get a copy
+
+[plugins.config."bcode.machines".sign_ins.codex]  # one of them
+ways = ["relay"]
+```
+
+`ways = []` gives none. A named entry goes over `"*"`, and a later level over an earlier one. The older
+settings `github`, `claude`, `inherit` and `broker` stay valid and are read as such rules.
+
+The choice is the first allowed way that is ready. An `exclusive` copy is never chosen by itself, only by
+a rule or flag that names the sign-in. Before the first copy, Bcode shows what goes where; one key allows
+it for good. That answer is state, not configuration. Without a terminal nothing is copied, and the
+command that allows it is told.
+
+## The agents
+
+| Agent | Ways | Why |
+| --- | --- | --- |
+| Claude Code | `relay` with an API key, `token` | as before |
+| GitHub | `relay`, `token`, `copy` of an ordinary `gh` sign-in | as before |
+| Codex, ChatGPT | `relay`, exclusive `copy` | OpenAI: "[Do not share the same file across concurrent jobs or multiple machines](https://learn.chatgpt.com/docs/auth/ci-cd-auth.md)". Access tokens exist for [Enterprise workspaces](https://learn.chatgpt.com/docs/auth.md) that allow them |
+| Codex, API key | `relay`, `copy` | a key does not rotate |
+| OpenCode | `copy` of keys, also of OpenCode Go; exclusive `copy` of OAuth | OpenCode [refreshes OAuth tokens](https://opencode.ai/v2/docs/cli/providers) where they are |
+| Antigravity | `copy` of a Gemini API key; else one login on the machine | Google [documents](https://antigravity.google/docs/cli/install) the keyring, a key and ADC, and no way to move a sign-in. Its [terms](https://antigravity.google/terms) forbid using the token outside its own program |
+| Providers of Bcode | `relay`, `copy` of keys | a key does not rotate |
+
+## `bcode accounts`
+
+One list of every sign-in, here and on machines: whether it works, whose it is, what is left, what is
+missing and the one command that repairs it. `--json` prints the versioned type that the panel reads too.
+It asks no service unless `--check` is given.
+
+## Compatibility
+
+* No published interface changes. A plugin that only serves `machine-credential/v1` goes on to work.
+* Files on machines stay where they are, so that older versions of Bcode can still replace and remove them.
+* An older Bcode ignores the new records. A newer one takes over what an older one placed.
+
+## Steps
+
+1. Both contracts, and the kinds that the bundled providers declare.
+2. The rules, and the choice of a way.
+3. Placing, checking and removing; `github` and `claude` move over.
+4. Codex, OpenCode, Antigravity and Bcode's own providers.
+5. `--harness` installs the program and brings its sign-in, also later.
+6. `bcode accounts`, and its interface for the panel.
