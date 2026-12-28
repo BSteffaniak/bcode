@@ -140,13 +140,17 @@ fn configuration() -> bcode_config::BcodeConfig {
 
 /// Start a daemon on the state of the current directory and connect to it.
 async fn start_daemon() -> Daemon {
+    start_daemon_with(&configuration()).await
+}
+
+/// [`start_daemon`] with another configuration than the usual one.
+async fn start_daemon_with(config: &bcode_config::BcodeConfig) -> Daemon {
     let directory = std::env::current_dir().unwrap();
     let executable = PathBuf::from(env!("CARGO_BIN_EXE_bcode"));
-    let config = configuration();
     let config_file = directory.join("bcode.toml");
     std::fs::write(
         &config_file,
-        bcode_config::encode_effective_config(&config).unwrap(),
+        bcode_config::encode_effective_config(config).unwrap(),
     )
     .unwrap();
     let config_directory = bcode_config::default_config_dir();
@@ -390,6 +394,70 @@ fn an_approval_after_a_restart_runs_the_call_once() {
         assert_eq!(results[0].len(), 1, "{results:?}");
         assert!(!results[0][0].contains("not executed"), "{results:?}");
     });
+}
+
+/// The model called the tool through `tool.call`, but the request for permission and the history
+/// name the tool itself. The next daemon goes on with it, and one that sends all definitions opens
+/// the session.
+#[test]
+fn a_call_made_on_demand_names_its_tool_and_goes_on_after_a_restart() {
+    isolated(
+        "a_call_made_on_demand_names_its_tool_and_goes_on_after_a_restart",
+        async {
+            let mut on_demand = configuration();
+            on_demand.tools.loading = bcode_config::ToolLoadingConfig {
+                mode: bcode_config::ToolLoadingMode::OnDemand,
+                always: std::collections::BTreeSet::new(),
+            };
+            let first = start_daemon_with(&on_demand).await;
+            let session = session(&first.client).await;
+            let (name, arguments) = RUN.split_once(' ').unwrap();
+            let envelope = format!(r#"{{"name":"{name}","arguments":{arguments}}}"#);
+            let prompt = format!("tool-call tool.call {envelope}");
+            let turn = submit(&first.client, session, &prompt).await;
+            let asked = permission(&first.client, "shell.run").await;
+            let command = |arguments: &str| {
+                let arguments: serde_json::Value = serde_json::from_str(arguments).unwrap();
+                assert!(arguments.get("arguments").is_none(), "{arguments}");
+                arguments["command"].clone()
+            };
+            assert_eq!(command(&asked.arguments_json), "echo ran >> runs");
+            let events = history(&first.client, session).await;
+            let recorded = events.iter().find_map(|event| match &event.kind {
+                SessionEventKind::PositionedToolCallRequested {
+                    tool_name,
+                    arguments_json,
+                    ..
+                } => Some((tool_name.as_str(), command(arguments_json))),
+                _ => None,
+            });
+            assert_eq!(recorded, Some(("shell.run", "echo ran >> runs".into())));
+            assert_eq!(runs(), 0);
+            drop(first);
+
+            let second = start_daemon_with(&on_demand).await;
+            let client = &second.client;
+            open(client, session).await;
+            let restored = permission(client, "shell.run").await;
+            assert_eq!(restored.permission_id, asked.permission_id);
+            assert!(
+                client
+                    .resolve_permission(asked.permission_id, true)
+                    .await
+                    .unwrap()
+            );
+            completes(client, session, &turn).await;
+            assert_eq!(runs(), 1);
+            assert_eq!(results(client, session, &turn).await.len(), 1);
+            drop(second);
+
+            let eager = start_daemon().await;
+            open(&eager.client, session).await;
+            let later = submit(&eager.client, session, "hello").await;
+            completes(&eager.client, session, &later).await;
+            assert_eq!(runs(), 1);
+        },
+    );
 }
 
 #[test]
