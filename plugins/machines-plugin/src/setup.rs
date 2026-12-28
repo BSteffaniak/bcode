@@ -30,6 +30,18 @@ pub fn login_shell(command: &str) -> String {
     format!("exec \"${{SHELL:-sh}}\" -lc {}", quote(command))
 }
 
+/// The same, with a mark after the last of what it prints as errors. What follows is of the
+/// connection, see [`crate::channel::Errors`].
+pub fn login_shell_marked(command: &str) -> String {
+    let mark = crate::channel::MARK_ERRORS;
+    // A word of its own instead of quotes within quotes, which shells read differently.
+    format!(
+        "exec sh -c '\"${{SHELL:-sh}}\" -lc \"$1\"; s=$?; {}; exit \"$s\"' sh {}",
+        mark.replace('\'', "\""),
+        quote(command)
+    )
+}
+
 /// Where programs are usually installed. A login shell may leave these out for a command over SSH,
 /// as fish does with nix-darwin.
 const PROGRAMS: &str = "$HOME/.local/bin:$HOME/.nix-profile/bin:/etc/profiles/per-user/$(id -un)/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin";

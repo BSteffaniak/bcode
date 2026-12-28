@@ -877,7 +877,7 @@ async fn run_with(
             timeout: None,
             command,
         } if !is_pattern(&name) && !name.contains(',') => {
-            let command = setup::login_shell(&command_line(&command));
+            let command = setup::login_shell_marked(&command_line(&command));
             attach(providers, &name, false, Some(&command)).await
         }
         Operation::Run {
@@ -1115,7 +1115,7 @@ async fn run_on(
     } else {
         Which::new(&[name], false)
     };
-    let command = setup::login_shell(&command_line(&command));
+    let command = setup::login_shell_marked(&command_line(&command));
     let command = &*command;
     choose(providers, &which)
         .await
@@ -3417,12 +3417,7 @@ async fn connect(
     rest::start_if_stopping(provider, machine).await?;
     let (_used, machine) = rest::keep_running(provider, machine).await?;
     let reach = provider.reach(&machine.id, terminal).await?;
-    let status = tokio::process::Command::new(&reach.program)
-        .args(&reach.args)
-        .args(command)
-        .status()
-        .await
-        .map_err(|error| format!("could not run {}: {error}", reach.program))?;
+    let status = run::attached(&reach, command, terminal).await?;
     if status.success() {
         Ok(())
     } else {

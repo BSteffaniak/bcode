@@ -1,4 +1,5 @@
 //! Running a command for `bcode machine run` on one of several machines.
+use crate::channel::{self, Errors};
 use bcode_machine_models::MachineCommand;
 use std::{fmt::Write as _, process::Stdio, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
@@ -36,6 +37,13 @@ impl Printed {
         }
     }
 
+    /// Leave out what came after the command had ended: that is what the connection says as it closes.
+    fn cut_after_command(&mut self) {
+        if let Some(at) = channel::errors_end(&self.kept) {
+            self.kept.truncate(at);
+        }
+    }
+
     pub fn add_to(&self, text: &mut String) {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -49,6 +57,35 @@ impl Printed {
             );
         }
     }
+}
+
+/// Run a command, or a shell without one, with this process's input and output. With a terminal, that
+/// is left to it. Otherwise what the connection says after the command has ended is left out.
+///
+/// # Errors
+/// When it could not be run.
+pub async fn attached(
+    reach: &MachineCommand,
+    command: Option<&str>,
+    terminal: bool,
+) -> Result<std::process::ExitStatus, String> {
+    let failed = |error| format!("could not run {}: {error}", reach.program);
+    let mut program = tokio::process::Command::new(&reach.program);
+    program.args(&reach.args).args(command);
+    if terminal {
+        return program.status().await.map_err(failed);
+    }
+    let mut child = program.stderr(Stdio::piped()).spawn().map_err(failed)?;
+    let errors = child.stderr.take().map(|stderr| {
+        let errors = Errors::read(stderr, Some(channel::shows()));
+        errors.begin();
+        errors
+    });
+    let status = child.wait().await.map_err(failed)?;
+    if let Some(errors) = errors {
+        errors.finish().await;
+    }
+    Ok(status)
 }
 
 /// Run a command without input. Returns what it printed.
@@ -82,6 +119,7 @@ pub async fn run(
         None => Some(ended.await),
         Some(limit) => tokio::time::timeout(limit, ended).await.ok(),
     };
+    errors.cut_after_command();
     let mut said = String::new();
     output.add_to(&mut said);
     errors.add_to(&mut said);
@@ -111,6 +149,44 @@ mod tests {
         assert!(said.len() < MOST_KEPT + 200, "{}", said.len());
         assert!(said.contains("1951425 more bytes are left out"));
         assert!(said.ends_with("oops\n"));
+    }
+
+    #[tokio::test]
+    async fn what_a_connection_says_after_a_command_is_left_out() {
+        // The connection complains as it closes, whatever the command did.
+        let connection = |then: &str| MachineCommand {
+            program: "sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                format!("sh -c \"$0\"; s=$?; echo 'send disconnect: Broken pipe' >&2; {then}"),
+            ],
+        };
+        let command = |what: &str| crate::setup::login_shell_marked(what);
+        let said = run(
+            &connection("exit $s"),
+            &command("echo 'it'\\''s'; echo oops >&2"),
+            None,
+        )
+        .await;
+        assert_eq!(said.expect("done"), "it's\noops\n");
+        let error = run(
+            &connection("exit $s"),
+            &command("echo oops >&2; exit 3"),
+            None,
+        )
+        .await;
+        let error = error.expect_err("failed");
+        assert_eq!(error, "oops\n\nthe command failed");
+        // Nobody knows how this one ended, so that all is told.
+        let broken = "echo half >&2; kill -9 $PPID; kill -9 $$";
+        let error = run(&connection("exit 255"), &command(broken), None).await;
+        let error = error.expect_err("unknown");
+        assert!(
+            error.contains("half") && error.contains("Broken pipe"),
+            "{error}"
+        );
+        let status = attached(&connection("exit $s"), Some(&command("exit 3")), false).await;
+        assert_eq!(status.expect("run").code(), Some(3));
     }
 
     #[tokio::test]
