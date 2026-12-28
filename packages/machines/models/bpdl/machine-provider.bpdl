@@ -889,8 +889,8 @@ interface machine-spending-limit {
     command answer(request: limit-answer) -> limit-result;
 }
 
-/// The service takes back machines that do too little, for good and with their disks. A provider
-/// without it does not know of anything like that.
+/// The service may take back machines that do too little. It does not promise that anything on them is
+/// kept then. A provider without it does not know of anything like that.
 @capability(MACHINES)
 @interface-version(1)
 interface machine-reclaim {
