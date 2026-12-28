@@ -32,10 +32,11 @@ pub const MARK_ERRORS: &str = r"printf '\036bcode-end\036' >&2";
 /// Most bytes kept of what a connection complains about.
 const MOST_WORDS: usize = 4096;
 
-/// Where the errors of a command end in what was printed, if they do.
-pub fn errors_end(printed: &[u8]) -> Option<usize> {
+/// Where the errors of a command end in what was printed, if they do, and where the rest begins.
+pub fn errors_end(printed: &[u8]) -> Option<(usize, usize)> {
     let mut places = printed.windows(ERRORS_END.len());
-    places.position(|place| place == ERRORS_END)
+    let at = places.position(|place| place == ERRORS_END)?;
+    Some((at, at + ERRORS_END.len()))
 }
 
 /// What shows errors, as they come.
@@ -85,8 +86,8 @@ impl Heard {
     fn hear(&mut self, part: &[u8]) -> u64 {
         let mut ended = 0;
         self.pending.extend_from_slice(part);
-        while let Some(at) = errors_end(&self.pending) {
-            let rest = self.pending.split_off(at + ERRORS_END.len());
+        while let Some((at, next)) = errors_end(&self.pending) {
+            let rest = self.pending.split_off(next);
             let before = std::mem::replace(&mut self.pending, rest);
             self.give(&before[..at]);
             self.in_command = false;
@@ -145,7 +146,8 @@ impl Errors {
         let _ = tokio::time::timeout(LAST_WORDS, ended).await;
     }
 
-    /// Wait for the rest after the connection ended. Something else may still hold it open.
+    /// Wait for the rest after the connection ended. Something else may still hold it open. Returns
+    /// the end of what was not shown.
     pub async fn finish(self) -> Vec<u8> {
         let _ = tokio::time::timeout(LAST_WORDS, self.reader).await;
         std::mem::take(&mut lock(&self.state).kept)

@@ -38,9 +38,14 @@ impl Printed {
     }
 
     /// Leave out what came after the command had ended: that is what the connection says as it closes.
-    fn cut_after_command(&mut self) {
-        if let Some(at) = channel::errors_end(&self.kept) {
-            self.kept.truncate(at);
+    /// When it `broke`, that is why, and only the mark goes.
+    fn cut_after_command(&mut self, broke: bool) {
+        if let Some((at, next)) = channel::errors_end(&self.kept) {
+            if broke {
+                self.kept.drain(at..next);
+            } else {
+                self.kept.truncate(at);
+            }
         }
     }
 
@@ -59,8 +64,14 @@ impl Printed {
     }
 }
 
+/// Whether the connection may have ended by itself, and not with the command: OpenSSH then ends with
+/// 255. A command that does so too is not told apart.
+fn broke(status: std::process::ExitStatus) -> bool {
+    status.code().is_none_or(|code| code == 255)
+}
+
 /// Run a command, or a shell without one, with this process's input and output. With a terminal, that
-/// is left to it. Otherwise what the connection says after the command has ended is left out.
+/// is left to it. Otherwise what the connection says after the command has ended is left out, unless it broke.
 ///
 /// # Errors
 /// When it could not be run.
@@ -83,7 +94,10 @@ pub async fn attached(
     });
     let status = child.wait().await.map_err(failed)?;
     if let Some(errors) = errors {
-        errors.finish().await;
+        let kept = errors.finish().await;
+        if broke(status) {
+            channel::shows()(&kept);
+        }
     }
     Ok(status)
 }
@@ -119,11 +133,12 @@ pub async fn run(
         None => Some(ended.await),
         Some(limit) => tokio::time::timeout(limit, ended).await.ok(),
     };
-    errors.cut_after_command();
+    let ended = ended.transpose().map_err(failed)?;
+    errors.cut_after_command(ended.is_some_and(broke));
     let mut said = String::new();
     output.add_to(&mut said);
     errors.add_to(&mut said);
-    let problem = match ended.transpose().map_err(failed)? {
+    let problem = match ended {
         Some(status) if status.success() => return Ok(said),
         Some(_) => "the command failed",
         None => "the time is up; the command may still run there",
@@ -184,6 +199,13 @@ mod tests {
         assert!(
             error.contains("half") && error.contains("Broken pipe"),
             "{error}"
+        );
+        // It broke after the command, whose result did not arrive.
+        let error = run(&connection("exit 255"), &command("echo oops >&2"), None).await;
+        let error = error.expect_err("broke");
+        assert_eq!(
+            error,
+            "oops\nsend disconnect: Broken pipe\n\nthe command failed"
         );
         let status = attached(&connection("exit $s"), Some(&command("exit 3")), false).await;
         assert_eq!(status.expect("run").code(), Some(3));
