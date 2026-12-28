@@ -27,6 +27,8 @@ pub struct Binding {
     pub instance: bmux_plugin_runtime::PluginInstanceId,
     pub activation: bmux_plugin_runtime::PluginActivationId,
     pub invocation: bmux_plugin_runtime::RuntimeInvocationId,
+    /// The activating host's, never the caller's: a call carries none.
+    pub progress_limits: bcode_plugin_sdk::TransientProgressLimits,
     pub call: ServiceCall,
 }
 
@@ -321,7 +323,7 @@ fn dispatch_bound(
     }
     invocation_host::settings_response(&ProductInvocationSettings {
         config: binding.call.config.clone(),
-        transient_progress_limits: binding.call.progress_limits,
+        transient_progress_limits: binding.progress_limits,
     })
     .map_err(|_| protocol("invocation settings encoding failed"))
 }
@@ -430,6 +432,7 @@ mod tests {
                 instance: invocation.instance_id(),
                 activation: invocation.activation_id().expect("activation"),
                 invocation: invocation.id(),
+                progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
                 call: context,
             },
             HostAuthority::default(),

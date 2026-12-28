@@ -797,6 +797,7 @@ impl SharedNative {
             instance: invocation.instance_id(),
             activation,
             invocation: invocation.id(),
+            progress_limits: self.host.progress_limits,
             call: call.clone(),
         };
         let dispatch = Arc::new(super::shared_invocation_host::InvocationDispatch::new(

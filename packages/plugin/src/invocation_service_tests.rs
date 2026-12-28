@@ -776,3 +776,35 @@ fn bundled_plugin_reads_only_its_own_configured_credentials() {
 fn dynamic_plugin_reads_only_its_own_configured_credentials() {
     assert_configured_credentials(&configured(tests::load_dynamic_hello_plugin()).0);
 }
+
+/// `load`'s plugin, activated by a host with progress limits of its own, reads those.
+fn assert_progress_limits_of_the_host(
+    load: fn(ResolvedPluginConfig) -> tests::ActivatedNativeTestPlugin,
+) {
+    let limits = bcode_plugin_sdk::TransientProgressLimits {
+        max_encoded_bytes: 12_345,
+        min_interval_ms: 678,
+    };
+    assert_ne!(limits, bcode_plugin_sdk::TransientProgressLimits::default());
+    let mut config = crate::shared_instance_tests::fixture_config("example.hello");
+    let activation = config.shared_activation.as_mut().expect("activation");
+    activation.progress_limits = limits;
+    let read = load(config)
+        .0
+        .invoke_endpoint::<client::ProgressLimitsEndpoint>(&())
+        .expect("the plugin reads its limits");
+    assert_eq!(
+        read,
+        serde_json::json!({"max_encoded_bytes": 12_345, "min_interval_ms": 678})
+    );
+}
+
+#[test]
+fn bundled_plugin_reads_the_progress_limits_of_its_host() {
+    assert_progress_limits_of_the_host(tests::load_static_hello_plugin_with);
+}
+
+#[test]
+fn dynamic_plugin_reads_the_progress_limits_of_its_host() {
+    assert_progress_limits_of_the_host(tests::load_dynamic_hello_plugin_with);
+}

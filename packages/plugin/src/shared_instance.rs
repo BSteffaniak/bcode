@@ -846,8 +846,6 @@ impl SharedInstance {
             drop(state);
             (invocation, admission, implementation)
         };
-        let mut call = call;
-        call.progress_limits = self.host.progress_limits;
         // The trusted host work closure owns scoped callbacks and must close/drain
         // them before returning (including unwinding). The admission outlives it.
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -899,6 +897,7 @@ impl SharedInstance {
                 .activation_id()
                 .map_err(|_| error(&id, "invocation_activation_identity"))?,
             invocation: invocation.id(),
+            progress_limits: self.host.progress_limits,
             call,
         };
         let host_services = super::shared_invocation_host::bound_services(
@@ -1340,8 +1339,7 @@ impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedInstance {
             let implementation = self.implementation(&id).map_err(|_| {
                 bmux_plugin_sdk::PluginCommandError::unavailable("selected implementation retired")
             })?;
-            let call =
-                ServiceCall::extension(id.clone(), contract.clone(), self.host.progress_limits);
+            let call = ServiceCall::extension(id.clone(), contract.clone());
 
             Self::invoke(
                 self,
@@ -1391,8 +1389,7 @@ impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedInstance {
             let implementation = self.implementation(&id).map_err(|_| {
                 bmux_plugin_sdk::PluginCommandError::unavailable("selected implementation retired")
             })?;
-            let call =
-                ServiceCall::extension(id.clone(), contract.clone(), self.host.progress_limits);
+            let call = ServiceCall::extension(id.clone(), contract.clone());
 
             Self::invoke(
                 self,

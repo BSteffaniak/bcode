@@ -61,6 +61,9 @@ interface example-hello {
     /// with `expected`: "expected", "other", "absent", "refused", or why it did not resolve.
     command check-configured-credential(provider: string, expected: string) -> string;
 
+    /// The host's limits for live progress this call may publish.
+    command progress-limits() -> json;
+
     /// Keep this call's host services after it ends.
     command keep-host() -> unit;
 

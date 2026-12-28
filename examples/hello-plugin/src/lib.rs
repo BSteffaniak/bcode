@@ -293,6 +293,16 @@ impl contract::v1::ExampleHello for HelloPlugin {
         })
     }
 
+    fn progress_limits(
+        &self,
+        cx: &Call,
+    ) -> impl Future<Output = author::Result<serde_json::Value>> + Send {
+        std::future::ready(
+            product_invocation(cx)
+                .and_then(|context| outcome_json(&context.transient_progress_limits)),
+        )
+    }
+
     fn keep_host(&self, cx: &Call) -> impl Future<Output = author::Result<()>> + Send {
         std::future::ready(product_invocation(cx).map(|context| {
             *self

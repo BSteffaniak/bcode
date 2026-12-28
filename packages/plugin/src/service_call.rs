@@ -1,7 +1,5 @@
 //! One call of a plugin's service, as the host runs it.
-use bcode_plugin_sdk::{
-    PluginConfigContext, ServiceCancellation, ServiceRequest, TransientProgressLimits,
-};
+use bcode_plugin_sdk::{PluginConfigContext, ServiceCancellation, ServiceRequest};
 
 use crate::invocation_callbacks::EventSink;
 
@@ -11,7 +9,6 @@ pub struct ServiceCall {
     pub plugin_id: String,
     pub request: ServiceRequest,
     pub config: PluginConfigContext,
-    pub progress_limits: TransientProgressLimits,
     pub cancellation: ServiceCancellation,
     pub events: EventSink,
 }
@@ -28,26 +25,18 @@ impl ServiceCall {
                 state_root: None,
                 durable_state_root: None,
             },
-            progress_limits: TransientProgressLimits::default(),
             cancellation: ServiceCancellation::default(),
             events: EventSink::default(),
         }
     }
 
     /// The call that hosts one extension of `contract`.
-    pub fn extension(
-        plugin_id: String,
-        contract: String,
-        progress_limits: TransientProgressLimits,
-    ) -> Self {
+    pub fn extension(plugin_id: String, contract: String) -> Self {
         let request = ServiceRequest {
             interface_id: contract,
             operation: "extension".to_owned(),
             payload: Vec::new(),
         };
-        Self {
-            progress_limits,
-            ..Self::new(plugin_id, request)
-        }
+        Self::new(plugin_id, request)
     }
 }

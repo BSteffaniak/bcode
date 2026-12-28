@@ -7981,6 +7981,14 @@ library = "libexample_plugin.dylib"
     }
 
     pub fn load_dynamic_hello_plugin() -> ActivatedNativeTestPlugin {
+        load_dynamic_hello_plugin_with(crate::shared_instance_tests::fixture_config(
+            "example.hello",
+        ))
+    }
+
+    pub fn load_dynamic_hello_plugin_with(
+        config: ResolvedPluginConfig,
+    ) -> ActivatedNativeTestPlugin {
         // Keep the embedded declaration unchanged. The selected artifact is
         // deployment data, not a reason to rewrite the product manifest.
         let manifest = toml::from_str::<PluginManifest>(include_str!(
@@ -7988,7 +7996,6 @@ library = "libexample_plugin.dylib"
         ))
         .expect("hello manifest should parse");
         let artifact = hello_backend_artifact();
-        let config = crate::shared_instance_tests::fixture_config(&manifest.id);
         let plugin = load_native_component_with_config(
             manifest,
             &artifact,
@@ -8002,11 +8009,18 @@ library = "libexample_plugin.dylib"
 
     /// The bundled build output of the hello plugin's shared definition.
     pub fn load_static_hello_plugin() -> ActivatedNativeTestPlugin {
+        load_static_hello_plugin_with(crate::shared_instance_tests::fixture_config(
+            "example.hello",
+        ))
+    }
+
+    pub fn load_static_hello_plugin_with(
+        config: ResolvedPluginConfig,
+    ) -> ActivatedNativeTestPlugin {
         let manifest = toml::from_str::<PluginManifest>(include_str!(
             "../../../examples/hello-plugin/bcode-plugin.toml"
         ))
         .expect("hello manifest should parse");
-        let config = crate::shared_instance_tests::fixture_config(&manifest.id);
         let plugin = load_plugin_definition_with_config(
             manifest,
             bcode_hello_plugin::plugin_definition(),
