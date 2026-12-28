@@ -33,6 +33,10 @@ impl Owner {
         } else {
             "exit 1".to_owned()
         };
+        self.does(&what);
+    }
+
+    fn does(&self, what: &str) {
         let program = self.0.path().join("owner.sh");
         // Another test that starts a program meanwhile would keep it open for writing.
         let new = program.with_extension("new");
@@ -40,6 +44,11 @@ impl Owner {
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         std::fs::set_permissions(&new, mode).expect("mode");
         std::fs::rename(new, program).expect("program");
+    }
+
+    /// It takes longer than anybody waits.
+    pub fn hangs(&self) {
+        self.does("exec sleep 60");
     }
 
     /// The settings of a broker with a credential for Claude Code.
@@ -208,4 +217,24 @@ async fn an_identity_that_the_user_made_on_their_own_computer_stays() {
     assert_eq!(does_with(&settings, &fakes, &set_up).await, Ok(()));
     assert_eq!(owner.asked(), ["remove web"]);
     assert!(!has_identity(&home));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broker_that_hangs_does_not_hold_up_the_end_of_a_machine() {
+    let (owner, fleet) = (Owner::new(), fleet());
+    let fakes = fleet.fakes();
+    let settings = Settings::of(&owner.settings());
+    let set_up = ["setup", "web", "--yes"];
+    assert_eq!(does_with(&settings, &fakes, &set_up).await, Ok(()));
+    owner.hangs();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("one");
+    let web = machine("web", "web");
+    let (_, config) = settings_of(&settings, provider, &web).expect("settings");
+    let began = std::time::Instant::now();
+    let note = crate::setup::disconnect_for_good(provider, &web, &config).await;
+    assert!(began.elapsed().as_secs() < 30, "nobody waited for it");
+    let note = note.expect("told");
+    assert!(note.contains("the broker did not answer within"), "{note}");
+    assert!(note.contains("remove web"), "{note}");
 }

@@ -466,6 +466,11 @@ pub async fn disconnect(
     }
 }
 
+/// How long the broker may take to end the access of a machine that is deleted next. Others may wait for
+/// that machine meanwhile.
+const BROKER_LIMIT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 5 } else { 60 });
+
 /// The same for a machine that is deleted next. A broker that does not answer is no reason to keep
 /// it, as it may cost something. Returns what the user should know.
 pub async fn disconnect_for_good(
@@ -473,8 +478,13 @@ pub async fn disconnect_for_good(
     machine: &Machine,
     config: &MachinesConfig,
 ) -> Option<String> {
-    disconnect(provider, machine, config)
+    let ended = disconnect(provider, machine, config);
+    tokio::time::timeout(BROKER_LIMIT, Box::pin(ended))
         .await
+        .unwrap_or_else(|_| {
+            let limit = seconds(BROKER_LIMIT);
+            Err(format!("the broker did not answer within {limit}"))
+        })
         .unwrap_or_else(|error| {
             let name = record::broker_name(&provider.info.provider_id, machine);
             let name = name.unwrap_or_default();
