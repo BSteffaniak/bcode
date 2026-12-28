@@ -875,11 +875,11 @@ impl MachinesUi {
 
     /// What to say after an answer when the agent asks for something else too.
     fn next_request(&self, session: &SessionKey) -> &'static str {
-        let agent = self
-            .fleet
-            .machine(&session.machine)
-            .and_then(|machine| machine.agent(&session.session));
-        if agent.is_some_and(|agent| !agent.asks.is_empty()) {
+        let machine = self.fleet.machine(&session.machine);
+        let agent = machine.and_then(|machine| machine.agent(&session.session));
+        if agent.is_some_and(|agent| !agent.asks.is_empty())
+            || machine.is_some_and(|machine| !machine.asks.is_empty())
+        {
             ". Next request"
         } else {
             ""
@@ -895,7 +895,7 @@ impl MachinesUi {
     }
 
     fn give_answer(&mut self, answer: &Answer, now: Instant) {
-        let (Some(session), Some(ask)) = (self.session(), self.ask().map(|ask| ask.id.clone()))
+        let (Some(session), Some(ask)) = (self.asker(), self.ask().map(|ask| ask.id.clone()))
         else {
             return;
         };

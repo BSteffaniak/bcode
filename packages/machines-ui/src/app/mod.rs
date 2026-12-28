@@ -546,13 +546,34 @@ impl MachinesUi {
         })
     }
 
-    /// What the selected agent waits for first, while it can be answered.
+    /// What the selected agent waits for first, while it can be answered, and else what is asked about
+    /// its machine, which needs nobody there.
     pub(crate) fn ask(&self) -> Option<&Ask> {
-        let machine = self.selected_machine().filter(|one| Self::can_reach(one))?;
-        let agent = self.selected_agent()?;
-        (machine.life == Life::Running)
-            .then(|| agent.asks.first())
-            .flatten()
+        let machine = self.selected_machine()?;
+        let agent = self.selected_agent().filter(|_| Self::can_reach(machine));
+        agent
+            .and_then(|agent| agent.asks.first())
+            .or_else(|| machine.asks.first())
+    }
+
+    /// Who asks that. A question about a machine has no session.
+    pub(crate) fn asker(&self) -> Option<SessionKey> {
+        let machine = self.selected_machine()?;
+        let ask = self.ask()?;
+        if machine.asks.iter().any(|its| its.id == ask.id) {
+            return Some(SessionKey {
+                machine: machine.key.clone(),
+                session: String::new(),
+            });
+        }
+        self.session()
+    }
+
+    /// How many questions there are for what is selected.
+    pub(crate) fn asks(&self) -> usize {
+        let machine = self.selected_machine();
+        let agent = self.selected_agent();
+        machine.map_or(0, |one| one.asks.len()) + agent.map_or(0, |one| one.asks.len())
     }
 
     /// The question that is asked now, whether or not it can be read already.
@@ -786,8 +807,10 @@ impl MachinesUi {
         let asked: BTreeSet<_> = fleet
             .machines
             .iter()
-            .flat_map(|machine| &machine.agents)
-            .flat_map(|agent| &agent.asks)
+            .flat_map(|machine| {
+                let agents = machine.agents.iter().flat_map(|agent| &agent.asks);
+                machine.asks.iter().chain(agents)
+            })
             .map(|ask| ask.id.clone())
             .collect();
         self.answered.retain(|ask| asked.contains(ask));
@@ -816,6 +839,9 @@ impl MachinesUi {
 
     /// Do not ask again what was answered here.
     fn leave_out_answered(&mut self) {
+        for machine in &mut self.fleet.machines {
+            (machine.asks).retain(|ask| !self.answered.contains(&ask.id));
+        }
         let agents = (self.fleet.machines.iter_mut()).flat_map(|machine| &mut machine.agents);
         for agent in agents {
             let before = agent.asks.len();

@@ -180,11 +180,14 @@ fn machine(key: &MachineKey, one: &One, existing: bool, now: u64) -> MachineStat
     let look = one.found.look.as_ref();
     let record = one.record.as_ref();
     let runs = machine.state == MachineState::Running;
-    let short = one.short.clone().filter(|_| runs);
-    let detail = short.or_else(|| machine.detail.clone()).or_else(|| {
-        let look = look.filter(|_| runs)?;
-        look.problems.first().cloned()
-    });
+    let detail = one
+        .short
+        .clone()
+        .or_else(|| machine.detail.clone())
+        .or_else(|| {
+            let look = look.filter(|_| runs)?;
+            look.problems.first().cloned()
+        });
     let reach = match &one.reach {
         _ if !runs => Reach::Unasked,
         Reach::Unreachable(reason) => {
@@ -221,6 +224,7 @@ fn machine(key: &MachineKey, one: &One, existing: bool, now: u64) -> MachineStat
         reach,
         left_alone_since: one.left_alone_since(),
         left_alone: one.leave.clone().filter(|_| runs),
+        asks: size_ask(record).into_iter().collect(),
         agents: look.filter(|_| runs).map_or_else(Vec::new, |look| {
             // Its clock may be another.
             let there = now.saturating_add_signed(-one.found.ahead) * 1000;
@@ -228,11 +232,7 @@ fn machine(key: &MachineKey, one: &One, existing: bool, now: u64) -> MachineStat
                 relevance,
                 ..agent(&one.found, told, now)
             });
-            let mut agents: Vec<_> = agents.collect();
-            if let Some(ask) = size_ask(record) {
-                ask_too(&mut agents, ask);
-            }
-            agents
+            agents.collect()
         }),
         agents_unknown: look.filter(|_| runs).is_some_and(|look| {
             // Also when that agent is too old to be shown.
@@ -346,19 +346,6 @@ fn size_ask(record: Option<&Record>) -> Option<Ask> {
             can_remember: false,
         },
     })
-}
-
-/// Ask something about the machine with what its first agent asks, as only agents have questions.
-fn ask_too(agents: &mut [AgentStatus], ask: Ask) {
-    let Some(first) = agents.first_mut() else {
-        return;
-    };
-    if first.asks.is_empty() {
-        first.doing = Doing::NeedsAnswer;
-        first.relevance = Relevance::Waits;
-        first.activity = None;
-    }
-    first.asks.push(ask);
 }
 
 /// What an agent does, with where it works as a person calls it. How much that matters is only known
@@ -565,13 +552,13 @@ mod tests {
     }
 
     #[test]
-    fn whether_a_machine_gets_a_larger_size_is_asked_with_its_first_agent() {
-        let told: Told = serde_json::from_value(serde_json::json!({
-            "session_id": bcode_session_models::SessionId::new(),
-            "state": { "state": "working" },
-            "last_activity_ms": 1_000_000,
+    fn whether_a_machine_gets_a_larger_size_is_asked_also_while_it_is_off() {
+        let off = serde_json::from_value(serde_json::json!({
+            "id": "a", "name": "web", "state": "stopped",
         }))
-        .expect("agent");
+        .expect("machine");
+        let mut one = One::new(off, "plugin.one".to_owned(), false, None);
+        one.short = Some("it did not start again".to_owned());
         let mut record = Record::default();
         assert_eq!(size_ask(Some(&record)), None);
         record.sizing.asks = Some(sizing::Asked {
@@ -579,16 +566,10 @@ mod tests {
             text: "web: give it more?".to_owned(),
             ..sizing::Asked::default()
         });
-        let ask = size_ask(Some(&record)).expect("asked");
-        assert_eq!(ask.id, "size-up-1");
-        let mut agents = vec![agent(&Found::default(), &told, 5000); 2];
-        ask_too(&mut agents, ask.clone());
-        assert_eq!(agents[0].doing, Doing::NeedsAnswer);
-        assert_eq!(agents[0].asks, std::slice::from_ref(&ask));
-        assert_eq!(agents[1].doing, Doing::Working);
-        assert_eq!(agents[1].asks, []);
-        // Nobody is there who could ask.
-        ask_too(&mut [], ask);
+        one.record = Some(record);
+        let shown = machine(&MachineKey::default(), &one, false, 0);
+        assert_eq!(shown.asks[0].id, "size-up-1");
+        assert_eq!(shown.detail.as_deref(), Some("it did not start again"));
     }
 
     #[test]

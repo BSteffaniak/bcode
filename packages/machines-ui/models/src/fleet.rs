@@ -194,6 +194,10 @@ pub struct MachineStatus {
     /// Why its provider wants it left alone while nobody asks for it, if so.
     #[serde(default)]
     pub left_alone: Option<String>,
+    /// What is asked about the machine itself, also while it is off or has no agent. Its answer names no
+    /// session.
+    #[serde(default)]
+    pub asks: Vec<Ask>,
     /// Its agents, those that matter most now first.
     pub agents: Vec<AgentStatus>,
     /// Whether there may be others that it did not tell of, or that it cannot tell what they do.
@@ -237,6 +241,7 @@ impl MachineStatus {
             (Life::Running, Reach::Unasked | Reach::Reached) => (self.agents.iter())
                 .filter(|agent| agent.needs_somebody())
                 .map(Standing::of_agent)
+                .chain((!self.asks.is_empty()).then_some(Standing::NeedsAnswer))
                 .min(),
             _ => Some(self.standing()).filter(|standing| standing.needs_somebody()),
         }

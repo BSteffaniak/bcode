@@ -1145,6 +1145,56 @@ fn a_message_does_not_become_an_answer_by_itself() {
 }
 
 #[test]
+fn what_is_asked_about_a_machine_is_answered_also_without_an_agent_there() {
+    let running = machine("one");
+    let mut off = machine("one");
+    off.life = Life::Stopped;
+    let mut busy = machine("one");
+    busy.agents = vec![agent("a", "Fix the cart", Doing::Working)];
+    for mut one in [running, off, busy] {
+        let life = one.life;
+        one.asks = vec![permission("size")];
+        let mut panel = Panel::with(fleet(vec![one.clone()]), WIDE);
+        let text = panel.text();
+        assert!(text.contains("Approve once"), "{life:?} {text}");
+        panel.keys("a");
+        let commands = panel.commands();
+        assert!(
+            matches!(
+                &commands[..],
+                [Command::Answer { session, ask, answer: Answer::Allow { .. } }]
+                    if ask == "size" && session.machine == one.key && session.session.is_empty()
+            ),
+            "{commands:?}"
+        );
+        // It is not asked again until it is gone.
+        panel.show(fleet(vec![one]));
+        assert!(!panel.text().contains("Approve once"));
+    }
+    // What an agent asks holds it up, and comes first.
+    let mut both = asking(permission("p1"));
+    both.machines[0].asks = vec![permission("size")];
+    let mut panel = Panel::with(both, WIDE);
+    assert!(panel.text().contains("1 more after this"));
+    panel.keys("a");
+    panel.pause();
+    panel.keys("a");
+    let asked: Vec<_> = (panel.commands().into_iter())
+        .map(|command| match command {
+            Command::Answer { ask, session, .. } => (ask, session.session),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            ("p1".to_owned(), "a".to_owned()),
+            ("size".to_owned(), String::new())
+        ]
+    );
+}
+
+#[test]
 fn a_held_key_or_a_double_click_answers_one_request_only() {
     let two = || asking_all(vec![permission("p1"), permission("p2")]);
     let asked = |panel: &mut Panel| -> Vec<String> {

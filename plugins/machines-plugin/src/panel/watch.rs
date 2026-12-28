@@ -123,6 +123,43 @@ pub struct One {
 }
 
 impl One {
+    /// One of which nothing is known yet but what it told before.
+    pub fn new(
+        machine: Machine,
+        plugin: String,
+        can_sleep: bool,
+        kept: Option<MachineLook>,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            machine,
+            record: None,
+            short: None,
+            layers: Vec::new(),
+            kept_until: None,
+            needless: None,
+            asleep: false,
+            can_sleep,
+            plugin,
+            found: Found {
+                look: kept,
+                ..Found::default()
+            },
+            reach: Reach::Unasked,
+            history: Vec::new(),
+            leave: None,
+            may_look: None,
+            wanted: false,
+            looking: None,
+            next_look: Some(now),
+            next_checkouts: now,
+            answered: None,
+            looks: 0,
+            attended: None,
+            read: BTreeMap::new(),
+        }
+    }
+
     /// When it was last looked at, if it is left alone since then.
     pub fn left_alone_since(&self) -> Option<u64> {
         let look = self.found.look.as_ref()?;
@@ -177,32 +214,8 @@ impl Seen {
         for item in listed.machines {
             let machine = item.machine;
             let before = self.machines.remove(&item.key);
-            let mut one = before.unwrap_or_else(|| One {
-                machine: machine.clone(),
-                record: None,
-                short: None,
-                layers: Vec::new(),
-                kept_until: None,
-                needless: None,
-                asleep: false,
-                can_sleep: item.can_sleep,
-                plugin: item.plugin,
-                found: Found {
-                    look: item.kept,
-                    ..Found::default()
-                },
-                reach: Reach::Unasked,
-                history: Vec::new(),
-                leave: None,
-                may_look: None,
-                wanted: false,
-                looking: None,
-                next_look: Some(now),
-                next_checkouts: now,
-                answered: None,
-                looks: 0,
-                attended: None,
-                read: BTreeMap::new(),
+            let mut one = before.unwrap_or_else(|| {
+                One::new(machine.clone(), item.plugin, item.can_sleep, item.kept)
             });
             if one.machine.state != machine.state {
                 one.next_look = Some(now);

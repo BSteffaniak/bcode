@@ -27,7 +27,7 @@ use bmux_tui_components::{
 
 use super::{
     ASK, ButtonView, ByWidth, Click, Frame, beside, buttons,
-    frame::{Empty, about_machine, doing},
+    frame::{Empty, about_machine, asked_in_row, doing},
     on_pane, one_line,
     scroll::{Reading, ScrollArea},
     transcript::TranscriptArea,
@@ -289,10 +289,10 @@ impl PanelView {
         if bears && used {
             view.ask = ask(ui, now, clicks);
             view.whole_ask = ui.shows_whole();
-        } else if let Some(agent) = agent.filter(|agent| bears && !agent.asks.is_empty()) {
+        } else if let Some(asked) = waits(machine, agent).filter(|_| bears) {
             let id = format!("machines.waits.{pane:?}");
             clicks.push((id.clone(), Click::Go(pane.clone())));
-            let text = format!("? {}", doing(agent));
+            let text = format!("? {asked}");
             view.waits = Some((id, styled(text, styles.warning())));
         }
         view.page = match pane {
@@ -605,6 +605,14 @@ pub(super) fn styled(text: impl Into<String>, style: bmux_tui::style::Style) -> 
     Line::from_spans(vec![Span::styled(text, style)])
 }
 
+/// What an agent or its machine waits for, in one line.
+fn waits(machine: &MachineStatus, agent: Option<&AgentStatus>) -> Option<String> {
+    let agent = agent.filter(|agent| !agent.asks.is_empty());
+    agent
+        .map(doing)
+        .or_else(|| machine.asks.first().map(asked_in_row))
+}
+
 /// What is asked, in the words and with the marks that a session has for it.
 #[allow(clippy::too_many_lines)] // One arm for each kind of question.
 fn ask(ui: &MachinesUi, now: Instant, clicks: &mut Vec<(String, Click)>) -> Option<AskView> {
@@ -618,7 +626,7 @@ fn ask(ui: &MachinesUi, now: Instant, clicks: &mut Vec<(String, Click)>) -> Opti
             styles.accent().add_modifier(Modifier::BOLD),
         )])
     };
-    let waiting = ui.selected_agent().map_or(0, |agent| agent.asks.len());
+    let waiting = ui.asks();
     let more =
         (waiting > 1).then(|| styled(format!("{} more after this", waiting - 1), styles.muted()));
     clicks.push((REST.to_owned(), Click::Act(Action::WholeRequest)));

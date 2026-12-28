@@ -2,7 +2,7 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use bcode_machines_ui_models::{
-    Ability, AgentStatus, AskKind, Life, MachineStatus, MachineUse, OffUntil, ProviderState,
+    Ability, AgentStatus, Ask, AskKind, Life, MachineStatus, MachineUse, OffUntil, ProviderState,
     ProviderStatus, Reach, Standing,
 };
 use bmux_tui::{
@@ -517,20 +517,25 @@ fn new_entry(ui: &MachinesUi, operation: &Operation, spin: &str) -> Entry {
 /// Letters of what an agent asks that its row can have at most. Requests may be long.
 const ROW: usize = 300;
 
-/// What an agent does, or what it waits for.
-pub fn doing(agent: &AgentStatus) -> String {
-    let start = |text: &str| text.chars().take(ROW).collect::<String>();
-    let asked = agent.asks.first().map(|ask| match &ask.kind {
+/// What is asked, as far as a row has it.
+pub fn asked_in_row(ask: &Ask) -> String {
+    let start = |text: &str| -> String { text.chars().take(ROW).collect() };
+    let text = match &ask.kind {
         AskKind::Permission { tool, detail, .. } => format!("{tool}: {}", start(detail)),
         AskKind::Questions { questions } => questions
             .first()
             .map_or_else(String::new, |question| start(&question.text)),
         AskKind::Other { text } => start(text),
-    });
+    };
+    text.replace('\n', " ")
+}
+
+/// What an agent does, or what it waits for.
+pub fn doing(agent: &AgentStatus) -> String {
     agent
         .activity
         .clone()
-        .or(asked)
+        .or_else(|| agent.asks.first().map(asked_in_row))
         .unwrap_or_else(|| agent.title.clone())
         .replace('\n', " ")
 }
@@ -597,6 +602,12 @@ fn machine_now(ui: &MachinesUi, machine: &MachineStatus, agent: Option<&AgentSta
         && machine.reach == Reach::Unasked
     {
         return cell(why.replace('\n', " "), styles.muted());
+    }
+    // What an agent asks holds it up, and comes first.
+    if let Some(ask) = machine.asks.first()
+        && agent.is_none_or(|agent| agent.asks.is_empty())
+    {
+        return cell(asked_in_row(ask), styles.text());
     }
     if let Some(agent) = agent {
         return cell(doing(agent), styles.text());

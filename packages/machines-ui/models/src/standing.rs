@@ -79,6 +79,7 @@ impl Standing {
             (Life::Stopped, _) => Self::Stopped,
             (Life::Starting | Life::Stopping, _) => Self::Changing,
             (Life::Running, Reach::Unreachable(_)) => Self::Unreachable,
+            (Life::Running, _) if !machine.asks.is_empty() => Self::NeedsAnswer,
             (Life::Running, _) => machine.leading_agent().map_or(Self::Idle, Self::of_agent),
         }
     }
@@ -116,7 +117,7 @@ impl Standing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MachineUse, Relevance};
+    use crate::{Ask, AskKind, MachineUse, Relevance};
 
     fn agent(doing: Doing, relevance: Relevance) -> AgentStatus {
         AgentStatus {
@@ -151,6 +152,26 @@ mod tests {
         machine.life = Life::Stopped;
         assert_eq!(machine.standing(), Standing::Stopped);
         assert_eq!(machine.used(), MachineUse::Off);
+    }
+
+    #[test]
+    fn what_is_asked_about_a_machine_that_runs_needs_somebody() {
+        let mut machine = MachineStatus {
+            asks: vec![Ask {
+                id: "size".to_owned(),
+                kind: AskKind::Other {
+                    text: "more memory?".to_owned(),
+                },
+            }],
+            ..MachineStatus::default()
+        };
+        assert_eq!(machine.standing(), Standing::NeedsAnswer);
+        machine.agents = vec![agent(Doing::Working, Relevance::Works)];
+        assert_eq!(machine.needs(), Some(Standing::NeedsAnswer));
+        // Nothing is held up by it there.
+        machine.life = Life::Stopped;
+        assert_eq!(machine.standing(), Standing::Stopped);
+        assert!(!machine.needs_somebody());
     }
 
     #[test]
