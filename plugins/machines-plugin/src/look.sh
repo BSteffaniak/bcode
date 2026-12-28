@@ -32,7 +32,8 @@ agents() {
     *)
         # One that cannot tell all of it tells what it can.
         tell earlier "$(bcode --version 2>/dev/null </dev/null | head -n 1)"
-        (earlier_sessions) || tell silent
+        # Why it cannot is of no use where nobody asked that.
+        (earlier_sessions) 2>/dev/null || tell silent
         ;;
     esac
 }

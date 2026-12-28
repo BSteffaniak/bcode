@@ -3,6 +3,7 @@ use crate::{
     choose::{Chosen, LOOKS_AT_ONCE, One, Which, choose},
     cli::printable,
     look::{self, At},
+    placement::starts::Starts,
     providers::{Provider, Providers},
     record, rest, work,
 };
@@ -222,9 +223,24 @@ async fn gather(
     }
 }
 
+/// Whether another command here just made this machine and still sets it up. It is busy with that, and
+/// has nothing to tell yet.
+fn is_set_up_now(one: &One<'_, '_>) -> bool {
+    let provider = &one.provider.info.provider_id;
+    one.machine.state == MachineState::Running && Starts::here().sets_up(provider, &one.machine.id)
+}
+
+/// A machine that is set up now. It cannot be used yet, as one that starts.
+fn new_one(mut one: One<'_, '_>) -> MachineStatus {
+    one.machine.state = MachineState::Starting;
+    one.machine.detail = Some("it is being set up".to_owned());
+    status_of(&one, None, None)
+}
+
 /// All of these machines. Once most of them answered, the others get only a little longer.
 async fn look_at_all(machines: Vec<One<'_, '_>>, limit: Duration) -> Vec<MachineStatus> {
     let mut looks: Vec<BoxFuture<'_, _>> = Vec::new();
+    let (new, machines): (Vec<_>, Vec<_>) = (machines.into_iter()).partition(is_set_up_now);
     for one in machines.iter().cloned() {
         looks.push(Box::pin(look_at(one, limit)));
     }
@@ -240,6 +256,7 @@ async fn look_at_all(machines: Vec<One<'_, '_>>, limit: Duration) -> Vec<Machine
             Err("did not answer in the time of the others".to_owned()),
         )
     }));
+    found.extend(new.into_iter().map(new_one));
     found
 }
 
@@ -1169,6 +1186,9 @@ async fn look_again<'b, 'a>(
     {
         one.machine = machine;
         seen.rests = false;
+    }
+    if is_set_up_now(&one) {
+        one.machine.state = MachineState::Starting;
     }
     if one.machine.state == MachineState::Running {
         match look::look(one.provider, &one.machine, At::Agents, limit).await {

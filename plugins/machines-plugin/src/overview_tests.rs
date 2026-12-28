@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     find::tests::{Fakes, machine},
     fleet::{Fleet, asking, failed, finished, limited, session, silent, working},
+    placement::starts::{Start, Starts, State},
 };
 use bcode_session_models::{SessionActivityState, SessionGlanceOutcome, SessionStatus};
 use futures_util::future::join;
@@ -574,4 +575,38 @@ async fn waiting_outlasts_a_machine_that_is_off_for_a_usage_limit() {
     };
     let waited = join(waited, change).await.0.expect("waited");
     assert_eq!(first(&waited), ("web", "finished"));
+}
+
+#[tokio::test]
+async fn one_that_a_command_sets_up_now_is_not_asked() {
+    let records = tempfile::tempdir().expect("directory");
+    record::use_directory(records.path().join("machines"));
+    let mut start = Start::new("new", crate::cli::now());
+    start.commitment.provider = "one".to_owned();
+    start.machine = Some("new".to_owned());
+    start.state = State::Made;
+    let ((), held) = Starts::here()
+        .reserve(|_| ((), Some(start)))
+        .expect("reserved");
+    let fleet = Fleet::new(["new", "web"]);
+    fleet.agents("web", &[finished("Tabs")]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let found = gather(&providers, &all(), look::LIMIT, None).await;
+    let text = shown(&found);
+    let new = text.lines().find(|line| line.contains(" new "));
+    let new = new.expect("a line");
+    assert!(
+        new.contains("starting") && new.contains("it is being set up"),
+        "{text}"
+    );
+    let asked = |fakes: &Fakes| {
+        let asked = fakes.asked().into_iter();
+        asked.filter(|it| it.ends_with(" reach")).count()
+    };
+    assert_eq!(asked(&fakes), 1, "only the other one");
+    // Then it is one as any other.
+    drop(held);
+    gather(&providers, &all(), look::LIMIT, None).await;
+    assert_eq!(asked(&fakes), 1, "the connection to the other one is kept");
 }
