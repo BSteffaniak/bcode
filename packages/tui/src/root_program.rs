@@ -5948,6 +5948,10 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                 {
                     self.chat
                         .replace_effect(super::effects::TuiEffect::LoadManagedQueue);
+                } else if self.chat.app.queue_is_unread() {
+                    // It could not be read before. Many updates must not break off this attempt.
+                    self.chat
+                        .start_effect(super::effects::TuiEffect::LoadManagedQueue);
                 }
                 let refresh_permissions = matches!(
                     update.as_ref(),
