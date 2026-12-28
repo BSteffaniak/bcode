@@ -6,6 +6,10 @@ pub struct PendingSubmission {
     id: bcode_session_models::SubmissionId,
     text: String,
     state: PendingSubmissionState,
+    /// How it goes out if it had to wait here.
+    placement: bcode_session_models::PromptPlacement,
+    /// The user asked to have it queued behind the running turn, so that others may go before it.
+    queued_by_choice: bool,
 }
 
 impl PendingSubmission {
@@ -18,6 +22,8 @@ impl PendingSubmission {
             ),
             text,
             state: PendingSubmissionState::Sending,
+            placement: bcode_session_models::PromptPlacement::FollowUp,
+            queued_by_choice: false,
         }
     }
 
@@ -30,16 +36,37 @@ impl PendingSubmission {
             state: PendingSubmissionState::Queued {
                 queue_position: None,
             },
+            placement: bcode_session_models::PromptPlacement::FollowUp,
+            queued_by_choice: true,
         }
     }
 
-    /// A message kept until the agent that starts can take it.
+    /// A message kept until the agent can take it.
     #[must_use]
     pub fn waiting(text: String) -> Self {
         Self {
             state: PendingSubmissionState::Waiting,
             ..Self::new(text)
         }
+    }
+
+    /// This one goes out as `placement`, which the user chose.
+    pub(super) fn place(&mut self, placement: bcode_session_models::PromptPlacement) {
+        self.placement = placement;
+        self.queued_by_choice = placement == bcode_session_models::PromptPlacement::FollowUp;
+    }
+
+    /// How this message goes out.
+    #[must_use]
+    pub const fn placement(&self) -> bcode_session_models::PromptPlacement {
+        self.placement
+    }
+
+    /// Whether it is in the agent's queue only because the agent could not take it at once, so
+    /// that a later message must not go before it.
+    #[must_use]
+    pub const fn keeps_its_place(&self) -> bool {
+        matches!(self.state, PendingSubmissionState::Queued { .. }) && !self.queued_by_choice
     }
 
     /// Whether this message was not sent yet.
@@ -80,7 +107,7 @@ impl PendingSubmission {
 /// Pending user message state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingSubmissionState {
-    /// Kept here until the agent has started; nobody has received it.
+    /// Kept here until the agent has started and answered for the one before; nobody has it.
     Waiting,
     /// Client request is in flight.
     Sending,

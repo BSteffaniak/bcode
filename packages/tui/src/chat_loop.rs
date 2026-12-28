@@ -5952,9 +5952,8 @@ fn dispatch_prepared_managed_composer(
         .get(&request.submission_id.0)
         .is_some_and(|previous| previous != &retained)
     {
-        chat.app.set_status(
-            "Conflicting native preparation rejected; original attempt retained".into(),
-        );
+        // The one that is on its way already is answered for.
+        tracing::warn!(target: "bcode_tui", submission_id = %request.submission_id.0, "a message was prepared twice; the first stays");
         return;
     }
     if !chat
@@ -5982,13 +5981,13 @@ fn dispatch_prepared_managed_composer(
         .requests
         .insert(request.submission_id.0.clone(), retained);
     if chat.attached_session_id() != request.session_id {
+        chat.app.settle_released(&request.submission_id);
         chat.app.set_status(format!("Native input prepared but not sent after session switch. Attach its original session, then /native retry {}", request.submission_id.0));
         return;
     }
     chat.app.managed_composer.placement = None;
     chat.start_effect(TuiEffect::SubmitMessage { request });
-    chat.app
-        .set_status("Sending retained native input; delivery is not settlement".into());
+    chat.app.set_status("Sending your message…".into());
 }
 
 fn apply_managed_composer_receipt(
@@ -6069,8 +6068,9 @@ fn apply_managed_composer_receipt(
             }
         }
         ExternalHarnessResponseKind::Failure(failure) => {
+            tracing::warn!(target: "bcode_tui", submission_id = %submission_id.0, ?failure, "the agent did not take a message");
             take_back_undelivered(chat, submission_id, retained.as_ref(), message);
-            format!("{label} did not take that message ({failure:?}); it is back in the composer")
+            format!("{label} did not take that message; it is back in the composer")
         }
         _ => "Sent".to_owned(),
     };
@@ -6088,10 +6088,15 @@ fn take_back_undelivered(
 ) {
     chat.app.forget_native_agent_announcement();
     // Only what the user wrote comes back; the agent announcement is re-added on send.
-    let text = retained.and_then(submitted_text).unwrap_or(message);
-    let (_, text) = bcode_session_view::external_projection::split_agent_block(text);
+    let text = written_text(retained.and_then(submitted_text).unwrap_or(message));
     chat.app.acknowledge_managed_composer(submission_id);
     chat.app.return_waiting_to_composer(Some(text));
+}
+
+/// What the user wrote of a submitted `text`, without what Bcode put before it.
+fn written_text(text: &str) -> &str {
+    let text = bcode_session_models::external_harness::split_host_note(text);
+    bcode_session_view::external_projection::split_agent_block(text).1
 }
 
 /// The text of a retained native submission.
@@ -6129,7 +6134,8 @@ fn resend_retained_native(
         request: Box::new(super::effects::SubmitMessageRequest {
             submission_id: bcode_session_models::SubmissionId(submission.submission_id.clone()),
             session_id: Some(session_id),
-            message: submission.text.clone(),
+            // What the user wrote, which is what comes back if this fails too.
+            message: written_text(&submission.text).to_owned(),
             managed: Some(request.clone()),
             attempt_id: submission.attempt_id.clone(),
             managed_only: true,
@@ -6215,6 +6221,7 @@ fn apply_submit_message_result(
                 apply_managed_composer_receipt(chat, submission_id, message, response);
                 return;
             }
+            chat.app.settle_released(submission_id);
             if let Some(super::effects::ComposerReceipt::Model(receipt)) = &result.receipt
                 && receipt.submission_id != *submission_id
             {
@@ -6270,7 +6277,14 @@ fn apply_submit_message_result(
             {
                 // Resending the exact attempt is safe (the daemon fences its identity), so a
                 // failed hand-off recovers by itself instead of waiting for the user.
+                // It still is the one on its way, so later messages keep waiting.
                 let attempts = chat.app.note_native_resend(&submission_id.0);
+                tracing::warn!(target: "bcode_tui", submission_id = %submission_id.0, attempts, %error, "a message was not confirmed");
+                let label = chat
+                    .app
+                    .managed_label()
+                    .unwrap_or("The native agent")
+                    .to_owned();
                 let directory = chat
                     .app
                     .working_directory()
@@ -6279,17 +6293,18 @@ fn apply_submit_message_result(
                     && resend_retained_native(chat, &submission_id.0, &directory)
                 {
                     chat.app.set_status(format!(
-                        "Sending again ({attempts}/{MAX_NATIVE_RESENDS}) after: {error}"
+                        "{label} did not answer. Sending your message again ({attempts} of {MAX_NATIVE_RESENDS})…"
                     ));
                 } else {
                     chat.app.managed_composer.requests.remove(&submission_id.0);
                     chat.app.settle_released(submission_id);
                     chat.app.forget_native_resends(&submission_id.0);
                     chat.app.acknowledge_managed_composer(submission_id);
-                    chat.app.return_waiting_to_composer(Some(message));
+                    chat.app
+                        .return_waiting_to_composer(Some(written_text(message)));
                     chat.app.forget_native_agent_announcement();
                     chat.app.set_status(format!(
-                        "Could not confirm delivery ({error}); the message is back in the composer"
+                        "It is not certain that {label} got your message. It is back in the composer; look at the conversation before you send it again."
                     ));
                 }
                 return;
@@ -8915,14 +8930,14 @@ mod scheduler_tests {
                 ),
                 "attempt {attempt} resends the exact retained request"
             );
-            assert!(chat.app.status().contains("connection reset"));
+            assert!(chat.app.status().contains("Sending your message again"));
         }
 
         apply_submit_message_result(&mut chat, &identity, "native input", failure());
         assert_eq!(chat.pending_effects.queued_effect_count(), 0);
         assert!(!chat.app.managed_composer.requests.contains_key(&identity.0));
         assert_eq!(chat.app.composer().text(), "native input");
-        assert!(chat.app.status().contains("connection reset"));
+        assert!(chat.app.status().contains("back in the composer"));
         chat.event_task.take().unwrap().abort();
     }
 
@@ -10450,7 +10465,9 @@ pub fn request_execution_picker(chat: &mut ActiveChat, state: &mut ChatLoopState
         chat.app.set_status(status);
         return;
     }
-    if chat.app.has_waiting_messages() || chat.app.awaits_receipt() {
+    if chat.app.has_waiting_messages()
+        || chat.app.managed_execution_session().is_some() && chat.app.awaits_receipt()
+    {
         chat.app
             .set_status("Your messages are being sent. Try again in a moment.".into());
         return;

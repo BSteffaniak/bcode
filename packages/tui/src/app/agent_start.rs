@@ -106,13 +106,40 @@ impl BmuxApp {
         self.pending_submissions.hold(text);
     }
 
+    /// Keep `text` until the agent answered for the one before, and then send it as `placement`.
+    pub fn hold_message_as(
+        &mut self,
+        text: String,
+        placement: bcode_session_models::PromptPlacement,
+    ) {
+        self.pending_submissions.hold_as(text, placement);
+    }
+
+    /// `id` goes out as `placement`; later messages wait until the agent answered for it.
+    pub fn release_submission(
+        &mut self,
+        id: &bcode_session_models::SubmissionId,
+        placement: bcode_session_models::PromptPlacement,
+    ) {
+        self.pending_submissions.release(id, placement);
+    }
+
+    /// Whether the agent's queue holds a message that a later one must not go before.
+    #[must_use]
+    pub fn queue_keeps_order(&self) -> bool {
+        self.pending_submissions
+            .items()
+            .iter()
+            .any(super::PendingSubmission::keeps_its_place)
+    }
+
     /// Whether a message waits for the agent.
     #[must_use]
     pub fn has_waiting_messages(&self) -> bool {
         self.pending_submissions.waiting().next().is_some()
     }
 
-    /// Whether a message that waited is on its way and the agent has not answered yet.
+    /// Whether a message is on its way and the agent has not answered for it yet.
     #[must_use]
     pub const fn awaits_receipt(&self) -> bool {
         self.pending_submissions.released().is_some()
@@ -131,6 +158,8 @@ impl BmuxApp {
 
     /// The message on its way, as long as it only is prepared.
     fn unsent_released(&self) -> Option<&str> {
+        // Bcode's own agent may have it, whatever is prepared here.
+        self.managed_execution_session()?;
         let id = self.pending_submissions.released()?;
         if self.managed_composer.requests.contains_key(&id.0) {
             return None;
@@ -147,9 +176,9 @@ impl BmuxApp {
         self.pending_submissions.take_waiting()
     }
 
-    /// Let the oldest waiting message go out, unless one is on its way. Returns whether one is
-    /// staged now.
-    pub fn stage_waiting_message(&mut self) -> bool {
+    /// Let the oldest waiting message go out, unless one is on its way. Returns how the one goes
+    /// out that is staged now.
+    pub fn stage_waiting_message(&mut self) -> Option<bcode_session_models::PromptPlacement> {
         self.pending_submissions.stage_waiting()
     }
 
