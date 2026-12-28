@@ -38,7 +38,7 @@ registry.register_interaction::<MyInteraction>();
 Terminal rendering is optional and separate:
 
 ```rust,ignore
-registry.register_interactive_surface::<MyInteraction, MyTerminalRenderer>();
+registry.register_canonical_interactive_surface::<MyInteraction, MyTerminalRenderer>();
 ```
 
 `MyTerminalRenderer` implements `TerminalInteractionRenderer<MyInteraction>` and is responsible

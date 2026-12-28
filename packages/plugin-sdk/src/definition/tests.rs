@@ -126,7 +126,7 @@ fn cli() -> crate::StaticCliRegistration {
 }
 
 #[test]
-fn actual_cli_registration_is_component_scoped() {
+fn product_registrations_are_component_scoped() {
     let definition = with_frontend(ProductRegistrations::default().with_cli(cli()));
     let backend = definition
         .create(scope("00000000-0000-0000-0000-000000000002"))
@@ -135,8 +135,7 @@ fn actual_cli_registration_is_component_scoped() {
     let mut frontend_scope = scope("00000000-0000-0000-0000-000000000003");
     frontend_scope.role = ComponentRole::Frontend;
     let frontend = definition.create(frontend_scope).unwrap();
-    let frontend = provider(frontend.as_ref()).unwrap();
-    assert!(frontend.cli_registration().is_some());
+    assert!(provider(frontend.as_ref()).is_some());
 }
 
 #[test]
@@ -243,12 +242,7 @@ fn manifest_macro_derives_metadata_and_keeps_frontend_registrations() {
     let mut frontend = scope("00000000-0000-0000-0000-000000000004");
     frontend.role = ComponentRole::Frontend;
     let instance = definition.create(frontend).unwrap();
-    assert!(
-        provider(instance.as_ref())
-            .unwrap()
-            .cli_registration()
-            .is_some()
-    );
+    assert!(provider(instance.as_ref()).is_some());
     assert!(
         definition
             .create(scope("00000000-0000-0000-0000-000000000005"))

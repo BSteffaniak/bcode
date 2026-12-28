@@ -39,22 +39,9 @@ use crate::{PluginConfigContext, ServiceCancellation, TransientProgressLimits};
 ///
 /// All existing product service payloads and live capabilities remain unchanged.
 pub trait BcodePluginService: Send + Sync {
-    /// Fresh composer factory registry for this frontend.
-    fn composer_registry(&self) -> Option<crate::composer::PluginComposerRegistry> {
-        None
-    }
-    /// Native CLI registration for this selected component only; never ABI data.
-    fn cli_registration(&self) -> Option<crate::StaticCliRegistration> {
-        None
-    }
     /// Fresh native registry source for selected-component frontend loading.
     #[cfg(feature = "tui")]
     fn frontend_registry_factory(&self) -> Option<fn() -> crate::tui::PluginTuiRegistry> {
-        None
-    }
-    /// Construct a fresh local frontend registry for this selected component.
-    #[cfg(feature = "tui")]
-    fn frontend_registry(&self) -> Option<crate::tui::PluginTuiRegistry> {
         None
     }
 }
@@ -326,19 +313,9 @@ struct NativeProductService {
     registrations: ProductRegistrations,
 }
 impl BcodePluginService for NativeProductService {
-    fn composer_registry(&self) -> Option<crate::composer::PluginComposerRegistry> {
-        self.registrations.composer.map(|factory| factory())
-    }
-    fn cli_registration(&self) -> Option<crate::StaticCliRegistration> {
-        self.registrations.cli
-    }
     #[cfg(feature = "tui")]
     fn frontend_registry_factory(&self) -> Option<fn() -> crate::tui::PluginTuiRegistry> {
         self.registrations.frontend
-    }
-    #[cfg(feature = "tui")]
-    fn frontend_registry(&self) -> Option<crate::tui::PluginTuiRegistry> {
-        self.registrations.frontend.map(|create| create())
     }
 }
 

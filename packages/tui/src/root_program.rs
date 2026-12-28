@@ -7902,14 +7902,7 @@ mod tests {
             include_str!("../../../plugins/shell-plugin/bcode-plugin.toml"),
             bcode_shell_plugin::plugin_definition,
         )];
-        let selected = bcode_plugin::filter_selected_static_registrations(
-            &bundled,
-            &bcode_plugin::PluginSelection::all_enabled(),
-        )
-        .unwrap();
-        model.chat.app.set_plugin_host(std::sync::Arc::new(
-            crate::plugin_tui::fixture::load_static(&selected).unwrap(),
-        ));
+        model.chat.app.load_test_plugins(&bundled);
         model
             .chat
             .app
@@ -8812,9 +8805,7 @@ mod tests {
             .chat
             .app
             .set_plugin_presentation(std::sync::Arc::new(
-                super::super::plugin_tui::PluginTuiPresentation::new(
-                    bcode_plugin::PluginHost::default(),
-                ),
+                super::super::plugin_tui::fixture::presentation(&[]),
             ));
         let scope = fixture.model.composer_completion_scope(true).unwrap();
         assert_eq!(scope.session, None);
@@ -9540,9 +9531,7 @@ mod tests {
             &[],
         );
         model.chat.app.set_plugin_presentation(std::sync::Arc::new(
-            super::super::plugin_tui::PluginTuiPresentation::new(
-                bcode_plugin::PluginHost::default(),
-            ),
+            super::super::plugin_tui::fixture::presentation(&[]),
         ));
         let (runtime, handle) = bmux_tui_runtime::Runtime::new(
             root_test_model(),
@@ -9578,9 +9567,7 @@ mod tests {
             &[],
         );
         model.chat.app.set_plugin_presentation(std::sync::Arc::new(
-            super::super::plugin_tui::PluginTuiPresentation::new(
-                bcode_plugin::PluginHost::default(),
-            ),
+            super::super::plugin_tui::fixture::presentation(&[]),
         ));
         let (runtime, handle) = bmux_tui_runtime::Runtime::new(
             root_test_model(),

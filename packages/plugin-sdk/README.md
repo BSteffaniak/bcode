@@ -114,12 +114,12 @@ bcode_plugin_sdk::declared_plugin!(
 `with_frontend` and the `tui` module need this crate's `tui` feature, which is off by
 default.
 
-`BcodePluginService::cli_registration()` and `frontend_registry()` return these
-only from the `Frontend` component, under capability `bcode.product`, kind `Command`,
-interface `bcode.product-plugin/v1`. A frontend component never runs backend activation or
-service operations. TUI construction is a factory,
-not one global registry shared by hosts. CLI/TUI features remain independent of
-packaging; an rlib can supply either static or dynamic packaging.
+Only the `Frontend` component serves these: its CLI over the portable contract below, and
+its TUI factory as `BcodePluginService::frontend_registry_factory()`, under capability
+`bcode.product`, kind `Command`, interface `bcode.product-plugin/v1`. A frontend component
+never runs backend activation or service operations. TUI construction is a factory, not
+one global registry shared by hosts. CLI/TUI features remain independent of packaging; an
+rlib can supply either static or dynamic packaging.
 
 Portable CLI describe/classify use `bcode_command::cli` contracts and the original
 local parser. `with_portable_cli` attaches a handler returning `CliOutcome` with
@@ -129,10 +129,9 @@ handler, portable invocation fails unavailable. This avoids corrupting stdout or
 capturing process-global output in another host. Parsing/help results are explicit
 values; conflicting host action/output/failure combinations are rejected.
 
-Composer contributors are attached with `with_composer(factory)`. The selected native
-`BcodePluginService` exposes that registry and `frontend_registry_factory()`, for a host in
-the same process. `bcode.composer-activate/v1` executes the same validated grammar for one
-in another process; composer search remains its own service.
+Composer contributors are attached with `with_composer(factory)`.
+`bcode.composer-activate/v1` executes their validated grammar; composer search remains its
+own service.
 
 A frontend instance installs its portable adapter (`ProductComponentExtension`) itself.
 Its `close()` is invoked during deactivation, and a failure retains the cleanup-required
@@ -161,8 +160,7 @@ admission. This lease is not an execution fence by itself: the host uses owner a
 subsequent native input and painting/resource operations as well. Owner drop alone never
 authorizes unload.
 
-A command line host uses `cli_descriptor`, `classify_cli`, `invoke_cli` on the same registry
-(or the selected native CLI registration).
+A command line host invokes the `cli_extension` contracts on the same registry.
 
 ## Frontend wire compatibility
 

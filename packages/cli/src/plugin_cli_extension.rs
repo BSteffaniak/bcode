@@ -147,8 +147,7 @@ pub async fn present_outcome(
         accepts_stdin: false,
         allows_host_action: true,
     };
-    crate::portable_plugin_cli::validate_outcome(&policy, &outcome, max_output_bytes)
-        .map_err(|error| crate::CliError::PluginCli(error.to_string()))?;
+    validate_outcome(&policy, &outcome, max_output_bytes)?;
     if let Some(action) = outcome.host_action {
         match action {
             bcode_command::cli::CliHostAction::OpenTuiSurface {
@@ -185,4 +184,60 @@ pub async fn present_outcome(
         return Err(crate::CliError::PluginCliExit(outcome.exit_code));
     }
     Ok(())
+}
+
+/// Validate the entire response before any printing or terminal transition.
+///
+/// # Errors
+/// Rejects oversized output, undeclared host actions, host actions with a nonzero exit status,
+/// or mixed terminal/output ownership.
+fn validate_outcome(
+    policy: &bcode_command::cli::CliCommandPolicy,
+    outcome: &CliOutcome,
+    max_output_bytes: usize,
+) -> Result<(), crate::CliError> {
+    let refused = if outcome.stdout.len().saturating_add(outcome.stderr.len()) > max_output_bytes {
+        "command output exceeds the negotiated limit"
+    } else if outcome.host_action.is_some()
+        && (!policy.allows_host_action
+            || outcome.exit_code != 0
+            || !outcome.stdout.is_empty()
+            || !outcome.stderr.is_empty())
+    {
+        "host action conflicts with command policy, status or output"
+    } else {
+        return Ok(());
+    };
+    Err(crate::CliError::PluginCli(refused.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_is_validated_before_terminal_ownership_changes() {
+        let policy = bcode_command::cli::CliCommandPolicy {
+            command_name: String::new(),
+            requires_daemon: false,
+            accepts_stdin: false,
+            allows_host_action: true,
+        };
+        let mut outcome = CliOutcome {
+            host_action: Some(bcode_command::cli::CliHostAction::OpenTuiSurface {
+                surface_kind: "example".to_owned(),
+                repo_path: None,
+                options: std::collections::BTreeMap::new(),
+            }),
+            ..CliOutcome::default()
+        };
+        assert!(validate_outcome(&policy, &outcome, 8).is_ok());
+        outcome.stdout.push(1);
+        assert!(validate_outcome(&policy, &outcome, 8).is_err());
+        outcome.host_action = None;
+        assert!(validate_outcome(&policy, &outcome, 0).is_err());
+        outcome.stdout.clear();
+        outcome.exit_code = 23;
+        assert!(validate_outcome(&policy, &outcome, 0).is_ok());
+    }
 }

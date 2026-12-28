@@ -53,34 +53,24 @@ const DYNAMIC_VISUAL_COMPLETION_CAPACITY: usize =
 const DYNAMIC_VISUAL_SERVICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_DYNAMIC_VISUAL_COMPLETIONS_PER_POLL: usize = 16;
 
+/// The loaded plugins a presentation reads and asks for visuals.
 #[derive(Debug, Clone)]
-enum PresentationPluginBackend {
-    Synchronous(Arc<PluginHost>),
-    Runtime(PluginRuntimeHost),
-}
+struct PresentationPluginBackend(PluginRuntimeHost);
 
 impl PresentationPluginBackend {
-    fn has_plugin(&self, plugin_id: &str) -> bool {
-        match self {
-            Self::Synchronous(host) => host.has_plugin(plugin_id),
-            Self::Runtime(runtime) => runtime.registry().manifests().contains_key(plugin_id),
-        }
+    fn manifests(&self) -> &BTreeMap<String, bcode_plugin::PluginManifest> {
+        self.0.registry().manifests()
     }
+
+    fn has_plugin(&self, plugin_id: &str) -> bool {
+        self.manifests().contains_key(plugin_id)
+    }
+
     fn declares_surface(&self, plugin_id: &str, surface_kind: &str) -> bool {
-        match self {
-            Self::Synchronous(host) => host.loaded_plugins().iter().any(|plugin| {
-                plugin.manifest().id == plugin_id
-                    && plugin
-                        .manifest()
-                        .tui_surfaces
-                        .iter()
-                        .any(|surface| surface.kind == surface_kind)
-            }),
-            Self::Runtime(runtime) => runtime
-                .registry()
-                .tui_surface(plugin_id, surface_kind)
-                .is_some(),
-        }
+        self.0
+            .registry()
+            .tui_surface(plugin_id, surface_kind)
+            .is_some()
     }
 
     /// Whether the plugin's backend contributes `command_id` to a surface of the TUI.
@@ -88,10 +78,7 @@ impl PresentationPluginBackend {
         use bcode_command::CommandSurface;
         [CommandSurface::Palette, CommandSurface::Slash]
             .iter()
-            .flat_map(|surface| match self {
-                Self::Synchronous(host) => host.registered_command_contributions(surface),
-                Self::Runtime(runtime) => runtime.registered_command_contributions(surface),
-            })
+            .flat_map(|surface| self.0.registered_command_contributions(surface))
             .any(|contribution| {
                 matches!(
                     &contribution.action,
@@ -101,83 +88,13 @@ impl PresentationPluginBackend {
             })
     }
 
-    fn visual_adapters(
-        &self,
-        schema: &str,
-        schema_version: u32,
-        surface: &str,
-        producer_plugin_id: Option<&str>,
-    ) -> Vec<bcode_plugin::PluginVisualAdapterRoute> {
-        match self {
-            Self::Synchronous(host) => {
-                host.visual_adapters(schema, schema_version, surface, producer_plugin_id)
-            }
-            Self::Runtime(runtime) => runtime.registry().visual_adapters(
-                schema,
-                schema_version,
-                surface,
-                producer_plugin_id,
-            ),
-        }
-    }
-
-    fn keymap_actions_page(
-        &self,
-        after: Option<(&str, &str, &str)>,
-        limit: usize,
-    ) -> bcode_plugin_sdk::keymap::KeymapActionPage {
-        match self {
-            Self::Synchronous(host) => host.keymap_actions_page(after, limit),
-            Self::Runtime(runtime) => runtime.registry().keymap_actions_page(after, limit),
-        }
-    }
-
-    fn tool_presentation(
-        &self,
-        tool_name: &str,
-    ) -> Option<(&str, &bcode_plugin::PluginToolPresentationDeclaration)> {
-        match self {
-            Self::Synchronous(host) => host.tool_presentation(tool_name),
-            Self::Runtime(runtime) => runtime.tool_presentation(tool_name),
-        }
-    }
-
-    fn composer_contributions(
-        &self,
-    ) -> Vec<bcode_plugin_sdk::composer::PluginOwnedComposerContribution> {
-        match self {
-            Self::Synchronous(host) => {
-                let plugins = host
-                    .loaded_plugins()
-                    .iter()
-                    .map(|plugin| bcode_plugin::RegisteredPlugin {
-                        library_path: None,
-                        manifest_path: std::path::PathBuf::new(),
-                        manifest: plugin.manifest().clone(),
-                    })
-                    .collect::<Vec<_>>();
-                bcode_plugin::plugin_composer_contributions(&plugins)
-            }
-            Self::Runtime(runtime) => runtime.registry().composer_contributions(),
-        }
-    }
-
     fn has_service(&self, plugin_id: &str, interface_id: &str) -> bool {
-        match self {
-            Self::Synchronous(host) => host.has_service(plugin_id, interface_id),
-            Self::Runtime(runtime) => {
-                runtime
-                    .registry()
-                    .manifests()
-                    .get(plugin_id)
-                    .is_some_and(|manifest| {
-                        manifest
-                            .services
-                            .iter()
-                            .any(|service| service.interface_id == interface_id)
-                    })
-            }
-        }
+        self.manifests().get(plugin_id).is_some_and(|manifest| {
+            manifest
+                .services
+                .iter()
+                .any(|service| service.interface_id == interface_id)
+        })
     }
 }
 
@@ -405,25 +322,18 @@ fn invoke_dynamic_visual_service<E>(
 where
     E: bmux_plugin_sdk::TypedServiceEndpoint,
 {
-    match backend {
-        PresentationPluginBackend::Synchronous(host) => host
-            .invoke_endpoint::<E>(plugin_id, request)
-            .map_err(|error| error.to_string()),
-        PresentationPluginBackend::Runtime(runtime) => {
-            let runtime_handle = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .map_err(|error| error.to_string())?;
-            runtime_handle
-                .block_on(runtime.invoke_endpoint_scoped_with_timeout::<E>(
-                    plugin_id,
-                    request,
-                    bcode_plugin::PluginInvocationScope::Global,
-                    DYNAMIC_VISUAL_SERVICE_TIMEOUT,
-                ))
-                .map_err(|error| error.to_string())
-        }
-    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime
+        .block_on(backend.0.invoke_endpoint_scoped_with_timeout::<E>(
+            plugin_id,
+            request,
+            bcode_plugin::PluginInvocationScope::Global,
+            DYNAMIC_VISUAL_SERVICE_TIMEOUT,
+        ))
+        .map_err(|error| error.to_string())
 }
 
 impl Drop for DynamicVisualCoordinator {
@@ -472,7 +382,6 @@ pub struct PluginTuiPresentation {
     retained_frontends: Mutex<Vec<Arc<retained::RetainedFrontend>>>,
     selected_frontends: BTreeMap<String, bcode_plugin_sdk::definition::SelectedProductFrontend>,
     left_out_frontends: Vec<bcode_plugin_sdk::definition::LeftOutFrontend>,
-    registry_factories: BTreeMap<String, bcode_plugin_sdk::tui::PluginTuiRegistryFactory>,
     configuration_failures: Mutex<BTreeSet<String>>,
     configuration: Mutex<bcode_plugin_sdk::tui::PluginTuiPresentationConfiguration>,
     registries: Mutex<BTreeMap<String, Arc<PluginTuiRegistry>>>,
@@ -817,11 +726,8 @@ impl PluginTuiPresentation {
         bundled: &BTreeSet<String>,
         portable: Option<&dyn bcode_plugin_sdk::definition::PortableFrontendAdapter>,
     ) -> Result<Self, PluginLoadError> {
-        let mut presentation = Self::from_backend(
-            PresentationPluginBackend::Runtime(runtime),
-            visual_adapter_config,
-            &[],
-        );
+        let mut presentation =
+            Self::from_backend(PresentationPluginBackend(runtime), visual_adapter_config);
         presentation.left_out_frontends = left_out;
         presentation.frontend_instances = Mutex::new(instances);
         {
@@ -1040,27 +946,6 @@ impl PluginTuiPresentation {
         }
     }
 
-    /// Create presentation state around a loaded plugin host, without native frontend
-    /// registries.
-    #[must_use]
-    pub fn new(host: PluginHost) -> Self {
-        Self::with_config(host, bcode_config::TuiVisualAdapterConfig::default())
-    }
-
-    /// Create presentation state with explicit adapter preferences, without native frontend
-    /// registries.
-    #[must_use]
-    pub fn with_config(
-        host: PluginHost,
-        visual_adapter_config: bcode_config::TuiVisualAdapterConfig,
-    ) -> Self {
-        Self::from_backend(
-            PresentationPluginBackend::Synchronous(Arc::new(host)),
-            visual_adapter_config,
-            test_tui_extensions(),
-        )
-    }
-
     /// Create production presentation state around an isolated plugin runtime.
     /// It has no frontend registries; [`Self::with_selected_frontends`] admits selected ones.
     #[must_use]
@@ -1068,37 +953,7 @@ impl PluginTuiPresentation {
         runtime: PluginRuntimeHost,
         visual_adapter_config: bcode_config::TuiVisualAdapterConfig,
     ) -> Self {
-        Self::from_backend(
-            PresentationPluginBackend::Runtime(runtime),
-            visual_adapter_config,
-            &[],
-        )
-    }
-
-    /// Create test presentation state with explicitly injected native registries.
-    #[cfg(test)]
-    #[must_use]
-    pub fn with_runtime_config_and_extensions(
-        runtime: PluginRuntimeHost,
-        visual_adapter_config: bcode_config::TuiVisualAdapterConfig,
-        extensions: &[bcode_plugin_sdk::tui::StaticPluginTuiExtension],
-    ) -> Self {
-        Self::from_backend(
-            PresentationPluginBackend::Runtime(runtime),
-            visual_adapter_config,
-            extensions,
-        )
-    }
-
-    /// Create presentation state around a shared loaded plugin host, without native frontend
-    /// registries.
-    #[must_use]
-    pub fn from_shared(host: Arc<PluginHost>) -> Self {
-        Self::from_backend(
-            PresentationPluginBackend::Synchronous(host),
-            bcode_config::TuiVisualAdapterConfig::default(),
-            test_tui_extensions(),
-        )
+        Self::from_backend(PresentationPluginBackend(runtime), visual_adapter_config)
     }
 
     /// Admit frontend-local adapters selected and negotiated by the application plugin host.
@@ -1115,11 +970,8 @@ impl PluginTuiPresentation {
         visual_adapter_config: bcode_config::TuiVisualAdapterConfig,
         registries: BTreeMap<String, Arc<PluginTuiRegistry>>,
     ) -> Result<Self, PluginLoadError> {
-        let mut presentation = Self::from_backend(
-            PresentationPluginBackend::Runtime(runtime),
-            visual_adapter_config,
-            &[],
-        );
+        let mut presentation =
+            Self::from_backend(PresentationPluginBackend(runtime), visual_adapter_config);
         let configuration = bcode_plugin_sdk::tui::PluginTuiPresentationConfiguration::default();
         let admission = registries.iter().try_for_each(|(plugin_id, registry)| {
             if !presentation.backend.has_plugin(plugin_id) {
@@ -1265,31 +1117,20 @@ impl PluginTuiPresentation {
 
     fn frontend_plugin_ids(&self) -> BTreeSet<String> {
         let mut plugins = self
-            .registry_factories
+            .selected_frontends
             .keys()
             .cloned()
             .collect::<BTreeSet<_>>();
         if let Ok(registries) = self.registries.lock() {
             plugins.extend(registries.keys().cloned());
         }
-        plugins.extend(self.selected_frontends.keys().cloned());
         plugins
     }
 
     fn from_backend(
         backend: PresentationPluginBackend,
         visual_adapter_config: bcode_config::TuiVisualAdapterConfig,
-        extensions: &[bcode_plugin_sdk::tui::StaticPluginTuiExtension],
     ) -> Self {
-        let registry_factories = extensions
-            .iter()
-            .map(|extension| {
-                (
-                    extension.plugin_id().to_owned(),
-                    extension.registry_factory(),
-                )
-            })
-            .collect();
         let dynamic_visuals = Mutex::new(DynamicVisualCoordinator::new(backend.clone()));
         Self {
             composer_identity: NEXT_PRESENTATION_IDENTITY.fetch_add(1, Ordering::Relaxed),
@@ -1300,7 +1141,6 @@ impl PluginTuiPresentation {
             retained_frontends: Mutex::new(Vec::new()),
             selected_frontends: BTreeMap::new(),
             left_out_frontends: Vec::new(),
-            registry_factories,
             configuration_failures: Mutex::new(BTreeSet::new()),
             configuration: Mutex::new(
                 bcode_plugin_sdk::tui::PluginTuiPresentationConfiguration::default(),
@@ -1371,7 +1211,7 @@ impl PluginTuiPresentation {
         let mut registry = bcode_plugin_sdk::tui::keymap::KeymapRegistry::default();
         let mut after = None;
         loop {
-            let page = self.backend.keymap_actions_page(
+            let page = self.backend.0.registry().keymap_actions_page(
                 after
                     .as_ref()
                     .map(|(owner, scope, id): &(String, String, String)| {
@@ -1424,7 +1264,7 @@ impl PluginTuiPresentation {
             .or_else(|| {
                 let mut after: Option<(String, String, String)> = None;
                 loop {
-                    let page = self.backend.keymap_actions_page(
+                    let page = self.backend.0.registry().keymap_actions_page(
                         after.as_ref().map(|(owner, scope, id)| {
                             (owner.as_str(), scope.as_str(), id.as_str())
                         }),
@@ -1493,7 +1333,7 @@ impl PluginTuiPresentation {
         &self,
         tool_name: &str,
     ) -> Option<(&str, &bcode_plugin::PluginToolPresentationDeclaration)> {
-        self.backend.tool_presentation(tool_name)
+        self.backend.0.tool_presentation(tool_name)
     }
 
     /// Lifetime identity independent of allocation-address reuse.
@@ -1638,6 +1478,8 @@ impl PluginTuiPresentation {
         bcode_plugin_sdk::composer::ComposerActivation,
     )> {
         self.backend
+            .0
+            .registry()
             .composer_contributions()
             .into_iter()
             .find_map(|route| {
@@ -1656,7 +1498,13 @@ impl PluginTuiPresentation {
         route: &bcode_plugin_sdk::composer::PluginOwnedComposerContribution,
         document: &bcode_plugin_sdk::composer::ComposerDocument,
     ) -> Option<bcode_plugin_sdk::composer::ComposerActivation> {
-        if !self.backend.composer_contributions().contains(route) {
+        if !self
+            .backend
+            .0
+            .registry()
+            .composer_contributions()
+            .contains(route)
+        {
             return None;
         }
         self.registry(&route.plugin_id)?
@@ -1673,13 +1521,7 @@ impl PluginTuiPresentation {
         plugin_id: &str,
         command_id: &str,
     ) -> Option<Result<(), String>> {
-        let loaded = match &self.backend {
-            PresentationPluginBackend::Synchronous(host) => host.has_plugin(plugin_id),
-            PresentationPluginBackend::Runtime(runtime) => {
-                runtime.registry().manifests().contains_key(plugin_id)
-            }
-        };
-        if !loaded {
+        if !self.backend.has_plugin(plugin_id) {
             return None;
         }
         if let Some(left_out) = self.left_out_frontend(plugin_id) {
@@ -1705,13 +1547,7 @@ impl PluginTuiPresentation {
             .map_err(|_| "frontend registry unavailable".to_owned())?;
         let mut output = Vec::new();
         for (id, registry) in registries.iter() {
-            let loaded = match &self.backend {
-                PresentationPluginBackend::Synchronous(host) => host.has_plugin(id),
-                PresentationPluginBackend::Runtime(runtime) => {
-                    runtime.registry().manifests().contains_key(id)
-                }
-            };
-            if loaded {
+            if self.backend.has_plugin(id) {
                 output.extend(registry.drain_frontend_text()?);
             }
         }
@@ -1738,13 +1574,7 @@ impl PluginTuiPresentation {
             .map_err(|_| "frontend registry unavailable".to_owned())?;
         let mut output = Vec::new();
         for (id, registry) in registries.iter() {
-            let loaded = match &self.backend {
-                PresentationPluginBackend::Synchronous(host) => host.has_plugin(id),
-                PresentationPluginBackend::Runtime(runtime) => {
-                    runtime.registry().manifests().contains_key(id)
-                }
-            };
-            if loaded {
+            if self.backend.has_plugin(id) {
                 output.extend(registry.drain_frontend_text_completions()?);
             }
         }
@@ -1764,13 +1594,7 @@ impl PluginTuiPresentation {
         let mut messages = Vec::new();
         if let Ok(registries) = self.registries.lock() {
             for (id, registry) in registries.iter() {
-                let loaded = match &self.backend {
-                    PresentationPluginBackend::Synchronous(host) => host.has_plugin(id),
-                    PresentationPluginBackend::Runtime(runtime) => {
-                        runtime.registry().manifests().contains_key(id)
-                    }
-                };
-                if loaded {
+                if self.backend.has_plugin(id) {
                     messages.extend(registry.drain_frontend_messages());
                 }
             }
@@ -1819,25 +1643,18 @@ impl PluginTuiPresentation {
         if self.frontend_closed.load(Ordering::Acquire) {
             return None;
         }
-        let configuration = self.configuration.lock().ok()?;
         if self.configuration_failures.lock().ok()?.contains(plugin_id) {
             return None;
         }
         if let Some(selected) = self.selected_frontends.get(plugin_id) {
             return selected.registry().ok().map(PresentationRegistry::Selected);
         }
-        let mut registries = self.registries.lock().ok()?;
-        if self.frontend_closed.load(Ordering::Acquire) {
-            return None;
-        }
-        if let Some(registry) = registries.get(plugin_id).cloned() {
-            return Some(PresentationRegistry::Native(registry));
-        }
-        let registry = Arc::new((self.registry_factories.get(plugin_id)?)());
-        registry.configure(&configuration).ok()?;
-        registries.insert(plugin_id.to_owned(), Arc::clone(&registry));
-        drop(registries);
-        Some(PresentationRegistry::Native(registry))
+        self.registries
+            .lock()
+            .ok()?
+            .get(plugin_id)
+            .cloned()
+            .map(PresentationRegistry::Native)
     }
 
     /// Export user adapter preferences and the backend's actually selected,
@@ -1847,18 +1664,8 @@ impl PluginTuiPresentation {
     pub fn portable_visual_policy(
         &self,
     ) -> bcode_tui_components::plugin_visual::portable::PortableVisualPolicy {
-        let enabled_plugins = match &self.backend {
-            PresentationPluginBackend::Synchronous(host) => host
-                .loaded_plugins()
-                .iter()
-                .map(|plugin| plugin.manifest().id.clone())
-                .collect(),
-            PresentationPluginBackend::Runtime(runtime) => {
-                runtime.registry().manifests().keys().cloned().collect()
-            }
-        };
         bcode_tui_components::plugin_visual::portable::PortableVisualPolicy {
-            enabled_plugins,
+            enabled_plugins: self.backend.manifests().keys().cloned().collect(),
             preferred: self.visual_adapter_config.preferred.clone(),
             disabled: self.visual_adapter_config.disabled.clone(),
         }
@@ -1879,19 +1686,11 @@ impl PluginTuiPresentation {
                 .then(|| (manifest.id.clone(), manifest.presentation_declaration()))
                 .filter(|(_, declaration)| !declaration.is_empty())
         };
-        match &self.backend {
-            PresentationPluginBackend::Synchronous(host) => host
-                .loaded_plugins()
-                .iter()
-                .filter_map(|plugin| declared(plugin.manifest()))
-                .collect(),
-            PresentationPluginBackend::Runtime(runtime) => runtime
-                .registry()
-                .manifests()
-                .values()
-                .filter_map(declared)
-                .collect(),
-        }
+        self.backend
+            .manifests()
+            .values()
+            .filter_map(declared)
+            .collect()
     }
 
     /// Return compatible routes in configured order that a frontend registry supports or whose
@@ -1904,7 +1703,7 @@ impl PluginTuiPresentation {
         producer_plugin_id: Option<&str>,
     ) -> Vec<bcode_plugin::PluginVisualAdapterRoute> {
         self.visual_adapter_config
-            .order_routes(self.backend.visual_adapters(
+            .order_routes(self.backend.0.registry().visual_adapters(
                 schema,
                 schema_version,
                 "tui",
@@ -2353,41 +2152,6 @@ impl PluginTuiPresentation {
     }
 }
 
-#[cfg(test)]
-fn test_tui_extensions() -> &'static [bcode_plugin_sdk::tui::StaticPluginTuiExtension] {
-    static EXTENSIONS: std::sync::OnceLock<Vec<bcode_plugin_sdk::tui::StaticPluginTuiExtension>> =
-        std::sync::OnceLock::new();
-    EXTENSIONS.get_or_init(|| {
-        vec![
-            bcode_plugin_sdk::tui::StaticPluginTuiExtension::new(
-                "bcode.filesystem",
-                bcode_filesystem_plugin::filesystem_tui_registry,
-            ),
-            bcode_plugin_sdk::tui::StaticPluginTuiExtension::new(
-                "bcode.git",
-                bcode_git_plugin::git_tui_registry,
-            ),
-            bcode_plugin_sdk::tui::StaticPluginTuiExtension::new(
-                "bcode.question",
-                bcode_question_plugin::question_tui_registry,
-            ),
-            bcode_plugin_sdk::tui::StaticPluginTuiExtension::new(
-                "bcode.shell",
-                bcode_shell_plugin::shell_tui_registry,
-            ),
-            bcode_plugin_sdk::tui::StaticPluginTuiExtension::new(
-                "bcode.vim-edit",
-                bcode_vim_edit_plugin::vim_edit_tui_registry,
-            ),
-        ]
-    })
-}
-
-#[cfg(not(test))]
-const fn test_tui_extensions() -> &'static [bcode_plugin_sdk::tui::StaticPluginTuiExtension] {
-    &[]
-}
-
 fn serialized_artifact_chunk(
     chunk: &PluginTuiArtifactChunk,
 ) -> bcode_plugin_sdk::tui_visual::SerializedTuiArtifactChunk {
@@ -2593,56 +2357,6 @@ fn valid_diagnostic_name(name: &str) -> bool {
         })
 }
 
-/// Load the default local plugin host for TUI client-side services.
-///
-/// # Errors
-///
-/// Returns plugin loading errors from discovery, loading, or activation.
-pub fn load_default_host_with_static_bundled(
-    selection: &bcode_plugin::PluginSelection,
-    static_plugins: &[StaticBundledPlugin],
-) -> Result<PluginHost, PluginLoadError> {
-    // A discovery/activation/compatibility failure is not permission to select a different
-    // bundled implementation. In particular an explicit dynamic selection must fail visibly,
-    // never be replaced with a similarly named static presentation adapter.
-    bcode_plugin_config::load_plugin_host(
-        selection,
-        bcode_plugin::discover_plugins()?,
-        static_plugins,
-        BTreeMap::new(),
-    )
-}
-
-#[cfg(test)]
-fn load_presentation_fallback(
-    selection: &bcode_plugin::PluginSelection,
-    static_plugins: &[StaticBundledPlugin],
-    extensions: &[bcode_plugin_sdk::tui::StaticPluginTuiExtension],
-) -> Result<PluginHost, PluginLoadError> {
-    let selected = bcode_plugin::filter_selected_static_registrations(static_plugins, selection)?;
-    let visual_plugins = selected
-        .into_iter()
-        .filter(|(manifest, _)| {
-            extensions
-                .iter()
-                .find(|extension| extension.plugin_id() == manifest.id)
-                .is_some_and(|extension| {
-                    let registry = extension.registry();
-                    manifest.composer_contributions.iter().any(|contribution| {
-                        registry
-                            .composer_registry()
-                            .supports(&contribution.activation_kind)
-                    }) || manifest.visual_adapters.iter().any(|adapter| {
-                        (adapter.surfaces.is_empty()
-                            || adapter.surfaces.iter().any(|surface| surface == "tui"))
-                            && registry.supports_visual_adapter(&adapter.id, &adapter.schema)
-                    })
-                })
-        })
-        .collect::<Vec<_>>();
-    crate::plugin_tui::fixture::load_static(&visual_plugins)
-}
-
 /// Load persistent presentation state for TUI client-side visual adapters.
 ///
 /// Each selected plugin's frontend comes from where its backend comes from, and is deployed as a
@@ -2760,22 +2474,6 @@ fn frontend_deployments(
         deployments,
         left_out,
     })
-}
-
-/// Load the default local plugin runtime for TUI client-side services.
-///
-/// # Errors
-///
-/// Returns plugin loading errors from discovery, loading, or activation.
-pub fn load_default_runtime_with_static_bundled(
-    static_plugins: &[StaticBundledPlugin],
-) -> Result<PluginRuntimeHost, PluginLoadError> {
-    bcode_plugin_config::load_plugin_runtime_host(
-        &bcode_plugin::PluginSelection::all_enabled(),
-        bcode_plugin::discover_plugins()?,
-        static_plugins,
-        BTreeMap::new(),
-    )
 }
 
 #[cfg(test)]
@@ -3142,6 +2840,20 @@ abi_version = 5
 library = "libcomposer_fixture.dylib"
 "#;
 
+    /// A plugin whose frontend only contributes to the composer.
+    fn composer_plugin() -> StaticBundledPlugin {
+        StaticBundledPlugin::from_definition(COMPOSER_FALLBACK_MANIFEST, || {
+            bcode_plugin_sdk::definition::declared_plugin_definition_with_frontend::<ManifestOnly>(
+                COMPOSER_FALLBACK_MANIFEST,
+                &[],
+                &[],
+                bcode_plugin_sdk::definition::ProductRegistrations::default()
+                    .with_frontend(composer_fallback_registry),
+            )
+            .expect("composer fixture definition")
+        })
+    }
+
     fn composer_fallback_registry() -> PluginTuiRegistry {
         struct Contributor;
         impl bcode_plugin_sdk::composer::PluginComposerContributor for Contributor {
@@ -3171,26 +2883,7 @@ library = "libcomposer_fixture.dylib"
     }
 
     #[test]
-    fn presentation_fallback_retains_composer_only_activation() {
-        let bundled = [StaticBundledPlugin::from_definition(
-            COMPOSER_FALLBACK_MANIFEST,
-            composer_fallback_definition,
-        )];
-        let extensions = [bcode_plugin_sdk::tui::StaticPluginTuiExtension::new(
-            "test.composer-fallback",
-            composer_fallback_registry,
-        )];
-        let host = load_presentation_fallback(
-            &bcode_plugin::PluginSelection::all_enabled(),
-            &bundled,
-            &extensions,
-        )
-        .unwrap();
-        let presentation = PluginTuiPresentation::with_runtime_config_and_extensions(
-            host.into(),
-            bcode_config::TuiVisualAdapterConfig::default(),
-            &extensions,
-        );
+    fn composer_only_frontends_activate() {
         let document = bcode_plugin_sdk::composer::ComposerDocument {
             document_id: "fixture".into(),
             revision: 0,
@@ -3198,52 +2891,31 @@ library = "libcomposer_fixture.dylib"
             cursor: 7,
             selection: None,
         };
+        let presentation = super::fixture::presentation(&[composer_plugin()]);
         let (route, activation) = presentation
             .activate_composer(&document)
             .expect("retained contributor activation");
         drop(presentation);
         assert_eq!(route.plugin_id, "test.composer-fallback");
         assert_eq!(activation.query, "generic");
-        let unsupported = load_presentation_fallback(
-            &bcode_plugin::PluginSelection::all_enabled(),
-            &bundled,
-            &[],
-        )
-        .unwrap();
-        let unsupported = PluginTuiPresentation::with_runtime_config_and_extensions(
-            unsupported.into(),
-            bcode_config::TuiVisualAdapterConfig::default(),
-            &extensions,
-        );
-        assert!(unsupported.activate_composer(&document).is_none());
-        drop(unsupported);
+        // The declaration alone activates nothing.
+        let without_frontend =
+            super::fixture::presentation(&[StaticBundledPlugin::from_definition(
+                COMPOSER_FALLBACK_MANIFEST,
+                composer_fallback_definition,
+            )]);
+        assert!(without_frontend.activate_composer(&document).is_none());
+        drop(without_frontend);
     }
 
     #[test]
-    fn portable_policy_uses_loaded_manifests_not_registered_factories() {
-        let bundled = [StaticBundledPlugin::from_definition(
-            COMPOSER_FALLBACK_MANIFEST,
-            composer_fallback_definition,
-        )];
-        let extensions = [bcode_plugin_sdk::tui::StaticPluginTuiExtension::new(
-            "test.composer-fallback",
-            composer_fallback_registry,
-        )];
-        let host = load_presentation_fallback(
-            &bcode_plugin::PluginSelection::all_enabled(),
-            &bundled,
-            &extensions,
-        )
-        .unwrap();
+    fn portable_policy_names_the_loaded_plugins() {
         let preferences = bcode_config::TuiVisualAdapterConfig {
             preferred: vec!["test.composer-fallback/card".into()],
             disabled: BTreeSet::from(["test.composer-fallback/other".into()]),
         };
-        let presentation = PluginTuiPresentation::with_runtime_config_and_extensions(
-            host.into(),
-            preferences.clone(),
-            &extensions,
-        );
+        let presentation =
+            super::fixture::presentation_with_config(&[composer_plugin()], preferences.clone());
         let policy = presentation.portable_visual_policy();
         assert_eq!(
             policy.enabled_plugins,
@@ -3252,18 +2924,7 @@ library = "libcomposer_fixture.dylib"
         assert_eq!(policy.preferred, preferences.preferred);
         assert_eq!(policy.disabled, preferences.disabled);
         drop(presentation);
-        let empty = PluginHost::default();
-        let presentation = PluginTuiPresentation::with_runtime_config_and_extensions(
-            empty.into(),
-            bcode_config::TuiVisualAdapterConfig::default(),
-            &extensions,
-        );
-        // A registered implementation is not evidence of an enabled plugin.
-        assert!(
-            presentation
-                .registry_factories
-                .contains_key("test.composer-fallback")
-        );
+        let presentation = super::fixture::presentation(&[]);
         assert!(
             presentation
                 .portable_visual_policy()
@@ -3274,50 +2935,19 @@ library = "libcomposer_fixture.dylib"
     }
 
     #[test]
-    fn presentation_fallback_retains_compatible_native_adapters() {
-        let bundled = [StaticBundledPlugin::from_definition(
-            include_str!("../../../plugins/shell-plugin/bcode-plugin.toml"),
-            bcode_shell_plugin::plugin_definition,
-        )];
-        let host = load_presentation_fallback(
-            &bcode_plugin::PluginSelection::all_enabled(),
-            &bundled,
-            test_tui_extensions(),
-        )
-        .unwrap();
-        assert!(
-            host.loaded_plugins()
-                .iter()
-                .any(|plugin| plugin.manifest().id == "bcode.shell")
-        );
-        let presentation = PluginTuiPresentation::from_shared(Arc::new(host));
-        assert!(presentation.registry("bcode.shell").is_some());
-        drop(presentation);
-    }
-
-    #[test]
-    fn presentation_fallback_does_not_admit_plugins_without_compatible_registry() {
-        let bundled = [dynamic_visual_test_plugin()];
-        let host = load_presentation_fallback(
-            &bcode_plugin::PluginSelection::all_enabled(),
-            &bundled,
-            &[],
-        )
-        .unwrap();
-        assert!(host.loaded_plugins().is_empty());
-    }
-
-    #[test]
     fn startup_loading_failure_is_not_replaced_with_a_bundled_presentation_host() {
         let invalid_plugin = StaticBundledPlugin::from_definition(
             "not a valid plugin manifest",
             dynamic_visual_test_definition,
         );
-        let result = load_default_host_with_static_bundled(
+        let refused = load_presentation_in_roots(
             &bcode_plugin::PluginSelection::all_enabled(),
+            bcode_config::TuiVisualAdapterConfig::default(),
             &[invalid_plugin],
-        );
-        assert!(result.is_err());
+            &[],
+        )
+        .is_err();
+        assert!(refused);
     }
 
     fn selected_fixture_instance() -> bcode_plugin::LoadedPlugin {
@@ -3971,7 +3601,6 @@ library = "libcomposer_fixture.dylib"
         })
         .await
         .unwrap();
-        assert!(presentation.registry_factories.is_empty());
         assert!(presentation.registry("test.dynamic-visual").is_some());
         assert_eq!(presentation.frontend_instances.lock().unwrap().len(), 1);
         drop(presentation);
@@ -4328,7 +3957,6 @@ library = "libcomposer_fixture.dylib"
         )
         .await
         .unwrap();
-        assert!(presentation.registry_factories.is_empty());
         let first = presentation.registry("test.dynamic-visual").unwrap();
         let second = presentation.registry("test.dynamic-visual").unwrap();
         assert!(registry_ptr_eq(&first, &second));
@@ -4351,7 +3979,6 @@ library = "libcomposer_fixture.dylib"
             BTreeMap::from([(plugin_id.clone(), Arc::clone(&registry))]),
         )
         .unwrap();
-        assert!(presentation.registry_factories.is_empty());
         assert!(registry_ptr_eq(
             &registry,
             &presentation.registry(&plugin_id).unwrap()
@@ -4457,16 +4084,8 @@ library = "libcomposer_fixture.dylib"
                 bcode_shell_plugin::plugin_definition,
             ),
         ];
-        let selected = bcode_plugin::filter_selected_static_registrations(
+        super::fixture::presentation_with_config(
             &bundled,
-            &bcode_plugin::PluginSelection::all_enabled(),
-        )
-        .expect("select isolated dynamic visual test plugins");
-        let runtime: PluginRuntimeHost = super::fixture::load_static(&selected)
-            .expect("load isolated dynamic visual test plugins")
-            .into();
-        PluginTuiPresentation::with_runtime_config_and_extensions(
-            runtime,
             bcode_config::TuiVisualAdapterConfig {
                 preferred: vec![preferred_adapter.to_owned()],
                 disabled: disabled_adapters
@@ -4474,7 +4093,6 @@ library = "libcomposer_fixture.dylib"
                     .map(|adapter| (*adapter).to_owned())
                     .collect(),
             },
-            test_tui_extensions(),
         )
     }
 
@@ -4905,9 +4523,7 @@ library = "libcomposer_fixture.dylib"
         artifact: std::path::PathBuf,
     ) -> Result<PluginTuiPresentation, PluginLoadError> {
         let backend = discovered_hello_presentation();
-        let super::PresentationPluginBackend::Runtime(runtime) = &backend.backend else {
-            panic!("hello backend must use the production runtime");
-        };
+        let super::PresentationPluginBackend(runtime) = &backend.backend;
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/hello-plugin");
         let manifest = bcode_plugin::read_registered_plugin(&root.join("bcode-plugin.toml"))
@@ -4965,7 +4581,6 @@ library = "libcomposer_fixture.dylib"
         })
         .await
         .unwrap();
-        assert!(presentation.registry_factories.is_empty());
         assert!(presentation.registries.lock().unwrap().is_empty());
         assert_eq!(presentation.frontend_instances.lock().unwrap().len(), 1);
         assert_eq!(presentation.retained_frontends.lock().unwrap().len(), 1);
@@ -5822,9 +5437,7 @@ library = "libcomposer_fixture.dylib"
 
     /// Palette commands the plugin's backend contributes.
     fn presentation_commands(presentation: &PluginTuiPresentation, plugin_id: &str) -> Vec<String> {
-        let PresentationPluginBackend::Runtime(runtime) = &presentation.backend else {
-            panic!("runtime backend")
-        };
+        let PresentationPluginBackend(runtime) = &presentation.backend;
         let commands = runtime
             .registered_command_contributions(&bcode_command::CommandSurface::Palette)
             .into_iter()
@@ -5864,13 +5477,12 @@ library = "libcomposer_fixture.dylib"
         )])
         .expect("admit the selected packaged backend without rewriting its declaration")
         .into();
-        PluginTuiPresentation::with_runtime_config_and_extensions(
+        PluginTuiPresentation::with_runtime_config(
             runtime,
             bcode_config::TuiVisualAdapterConfig {
                 preferred: vec!["example.hello/hello-shell-request-card".to_owned()],
                 disabled: BTreeSet::new(),
             },
-            &[],
         )
     }
 
@@ -6201,63 +5813,6 @@ library = "libcomposer_fixture.dylib"
     }
 
     #[test]
-    fn lazy_registry_receives_current_configuration_before_first_use() {
-        use bcode_plugin_sdk::tui::{
-            PluginTuiPresentationConfiguration, PluginTuiVisualAdapter,
-            PluginTuiVisualRenderContext,
-        };
-        struct ConfiguredAdapter(std::sync::atomic::AtomicBool);
-        impl PluginTuiVisualAdapter for ConfiguredAdapter {
-            fn supports(&self, _kind: &str) -> bool {
-                self.0.load(Ordering::Relaxed)
-            }
-            fn rows(
-                &self,
-                _kind: &str,
-                _payload: &serde_json::Value,
-                _context: &PluginTuiVisualRenderContext,
-            ) -> Vec<Line> {
-                Vec::new()
-            }
-            fn configure(
-                &self,
-                configuration: &PluginTuiPresentationConfiguration,
-            ) -> Result<(), String> {
-                self.0.store(
-                    configuration.config["enabled"].as_bool().unwrap_or(false),
-                    Ordering::Relaxed,
-                );
-                Ok(())
-            }
-        }
-        fn factory() -> PluginTuiRegistry {
-            let mut registry = PluginTuiRegistry::default();
-            registry.register_visual_adapter(
-                ["configured"],
-                Box::new(ConfiguredAdapter(std::sync::atomic::AtomicBool::new(false))),
-            );
-            registry
-        }
-        let mut presentation = test_presentation();
-        presentation
-            .registry_factories
-            .insert("lazy-test".to_owned(), factory);
-        presentation
-            .configure(PluginTuiPresentationConfiguration {
-                version: 1,
-                config: serde_json::json!({"enabled": true}),
-            })
-            .unwrap();
-        let registry = presentation.registry("lazy-test").unwrap();
-        assert!(registry.supports_visual_adapter("configured", "test"));
-        assert!(registry_ptr_eq(
-            &registry,
-            &presentation.registry("lazy-test").unwrap()
-        ));
-        drop(presentation);
-    }
-
-    #[test]
     fn presentation_configuration_updates_retained_registry_and_invalidates_once() {
         use bcode_plugin_sdk::tui::{
             PluginTuiPresentationConfiguration, PluginTuiVisualAdapter,
@@ -6465,12 +6020,11 @@ library = "libcomposer_fixture.dylib"
                 })
             }
         }
-        let presentation = test_presentation();
         let mut registry = PluginTuiRegistry::default();
         registry
             .register_composer_contributor(Box::new(Topics))
             .unwrap();
-        presentation.install_registry_for_test("bcode.shell", registry);
+        let presentation = shell_presentation_with(registry);
         let document = bcode_plugin_sdk::composer::ComposerDocument {
             document_id: "fake-document".into(),
             revision: 0,
@@ -6490,18 +6044,29 @@ library = "libcomposer_fixture.dylib"
         drop(replacement);
     }
 
-    fn test_presentation() -> PluginTuiPresentation {
-        let bundled = [StaticBundledPlugin::from_definition(
+    fn shell_plugin() -> StaticBundledPlugin {
+        StaticBundledPlugin::from_definition(
             include_str!("../../../plugins/shell-plugin/bcode-plugin.toml"),
             bcode_shell_plugin::plugin_definition,
-        )];
-        let selected = bcode_plugin::filter_selected_static_registrations(
-            &bundled,
-            &bcode_plugin::PluginSelection::all_enabled(),
         )
-        .expect("select test plugin");
-        let host = super::fixture::load_static(&selected).expect("load test plugin");
-        PluginTuiPresentation::new(host)
+    }
+
+    fn test_presentation() -> PluginTuiPresentation {
+        super::fixture::presentation(&[shell_plugin()])
+    }
+
+    /// The shell plugin's backend with `registry` instead of its own frontend.
+    fn shell_presentation_with(registry: PluginTuiRegistry) -> PluginTuiPresentation {
+        PluginTuiPresentation::with_runtime_config_and_registries(
+            super::fixture::runtime(
+                &bcode_plugin::PluginSelection::all_enabled(),
+                &[shell_plugin()],
+            )
+            .expect("load shell plugin"),
+            bcode_config::TuiVisualAdapterConfig::default(),
+            BTreeMap::from([("bcode.shell".to_owned(), Arc::new(registry))]),
+        )
+        .expect("shell presentation")
     }
 
     fn deliver_shell_recording_commit(
@@ -6565,14 +6130,7 @@ library = "libcomposer_fixture.dylib"
             include_str!("../../../plugins/git-plugin/bcode-plugin.toml"),
             bcode_git_plugin::plugin_definition,
         )];
-        let selected = bcode_plugin::filter_selected_static_registrations(
-            &bundled,
-            &bcode_plugin::PluginSelection::all_enabled(),
-        )
-        .expect("select Git plugin");
-        let presentation = PluginTuiPresentation::new(
-            super::fixture::load_static(&selected).expect("load Git plugin"),
-        );
+        let presentation = super::fixture::presentation(&bundled);
         let route = presentation
             .visual_route("bcode.git.clone_request", 1, Some("bcode.git"))
             .expect("Git contribution route");
@@ -6686,17 +6244,12 @@ library = "libcomposer_fixture.dylib"
 
     #[test]
     fn artifact_delivery_routes_only_supported_references_and_invalidates_the_owner() {
-        let presentation = test_presentation();
         let mut registry = PluginTuiRegistry::default();
         registry.register_visual_adapter(
             ["shell-run-terminal-card"],
             Box::new(StatefulTestAdapter::default()),
         );
-        presentation
-            .registries
-            .lock()
-            .expect("presentation registries")
-            .insert("bcode.shell".to_owned(), Arc::new(registry));
+        let presentation = shell_presentation_with(registry);
 
         assert!(presentation.accepts_artifact_reference(
             "bcode.shell",
@@ -6766,16 +6319,13 @@ library = "libcomposer_fixture.dylib"
             "clean_output",
             Some("text/plain; charset=utf-8"),
         ));
+        drop(presentation);
         let mut registry = PluginTuiRegistry::default();
         registry.register_visual_adapter(
             ["shell-run-terminal-card"],
             Box::new(StatefulTestAdapter::default()),
         );
-        presentation
-            .registries
-            .lock()
-            .expect("presentation registries")
-            .insert("bcode.shell".to_owned(), Arc::new(registry));
+        let presentation = shell_presentation_with(registry);
 
         let first = presentation.registry("bcode.shell").expect("registry");
         assert_eq!(presentation.revision(), 0);

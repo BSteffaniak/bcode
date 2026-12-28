@@ -734,12 +734,11 @@ impl BmuxApp {
         }
     }
 
-    /// Set the local plugin runtime used for client-side presentation projection.
+    /// Project with the presentation production loads for `plugins`.
     #[cfg(test)]
-    pub fn set_plugin_host(&mut self, host: Arc<bcode_plugin::PluginHost>) {
-        self.plugin_presentation = Some(Arc::new(
-            crate::plugin_tui::PluginTuiPresentation::from_shared(host),
-        ));
+    pub fn load_test_plugins(&mut self, plugins: &[bcode_plugin::StaticBundledPlugin]) {
+        self.plugin_presentation =
+            Some(Arc::new(crate::plugin_tui::fixture::presentation(plugins)));
         self.sync_plugin_structure();
     }
 
@@ -6359,8 +6358,7 @@ mod tests {
                 Ok(())
             }
         }
-        let host = bcode_plugin::PluginHost::default();
-        let presentation = Arc::new(crate::plugin_tui::PluginTuiPresentation::new(host));
+        let presentation = Arc::new(crate::plugin_tui::fixture::presentation(&[]));
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut registry = PluginTuiRegistry::default();
         registry.register_visual_adapter(["test"], Box::new(Capture(Arc::clone(&calls))));

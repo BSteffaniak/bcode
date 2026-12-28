@@ -4759,7 +4759,6 @@ dependencies = [
  "bcode_tui_theme",
  "bcode_tui_transcript",
  "bcode_usage_models",
- "bcode_vim_edit_plugin",
  "bcode_worktree_models",
  "bcode_xray_inspector",
  "bmux_html",

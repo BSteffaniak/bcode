@@ -825,7 +825,7 @@ impl TranscriptScenarioDriver for V2Driver {
         Some(offset(rows.start)..offset(rows.end))
     }
 
-    /// Load the plugins through the production static plugin host and the effective keymap
+    /// Load the plugins through the production presentation and the effective keymap
     /// adapters render and route with (as startup installs them).
     fn load_bundled_plugins(&mut self, plugins: &[super::driver::ScenarioPlugin]) {
         let bundled = plugins
@@ -839,14 +839,7 @@ impl TranscriptScenarioDriver for V2Driver {
                 }
             })
             .collect::<Vec<_>>();
-        let selected = bcode_plugin::filter_selected_static_registrations(
-            &bundled,
-            &bcode_plugin::PluginSelection::all_enabled(),
-        )
-        .expect("bundled plugins select");
-        self.model.chat.app.set_plugin_host(std::sync::Arc::new(
-            crate::plugin_tui::fixture::load_static(&selected).expect("bundled plugins load"),
-        ));
+        self.model.chat.app.load_test_plugins(&bundled);
         let keymap = self.model.settings.keymap().shared_registry();
         self.model.chat.app.set_effective_keymap(keymap);
         self.model.request_full_redraw_for_test();

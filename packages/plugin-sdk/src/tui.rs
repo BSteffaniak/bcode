@@ -3623,51 +3623,6 @@ pub trait PluginTuiSurfaceFactory: Send + Sync {
 /// Factory for one statically linked plugin TUI registry.
 pub type PluginTuiRegistryFactory = fn() -> PluginTuiRegistry;
 
-/// Distribution-provided static TUI extension registration.
-#[derive(Clone, Copy)]
-pub struct StaticPluginTuiExtension {
-    plugin_id: &'static str,
-    registry_factory: PluginTuiRegistryFactory,
-}
-
-impl std::fmt::Debug for StaticPluginTuiExtension {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("StaticPluginTuiExtension")
-            .field("plugin_id", &self.plugin_id)
-            .finish_non_exhaustive()
-    }
-}
-
-impl StaticPluginTuiExtension {
-    /// Register one static plugin's native TUI extension factory.
-    #[must_use]
-    pub const fn new(plugin_id: &'static str, registry_factory: PluginTuiRegistryFactory) -> Self {
-        Self {
-            plugin_id,
-            registry_factory,
-        }
-    }
-
-    /// Return the owning plugin ID.
-    #[must_use]
-    pub const fn plugin_id(self) -> &'static str {
-        self.plugin_id
-    }
-
-    /// Return the native TUI registry factory.
-    #[must_use]
-    pub const fn registry_factory(self) -> PluginTuiRegistryFactory {
-        self.registry_factory
-    }
-
-    /// Construct an independent native TUI registry.
-    #[must_use]
-    pub fn registry(self) -> PluginTuiRegistry {
-        (self.registry_factory)()
-    }
-}
-
 /// Final literal text plus move-only optional ownership from the original response.
 /// Ordinary `tui-frontend` commands carry no responsibility.
 #[derive(Debug)]
@@ -3913,17 +3868,6 @@ impl PluginTuiRegistry {
     pub fn register_factory(&mut self, factory: Box<dyn PluginTuiSurfaceFactory>) {
         self.factories
             .insert(factory.surface_kind().to_string(), factory);
-    }
-
-    /// Register a typed terminal renderer for a renderer-neutral interaction.
-    pub fn register_interactive_surface<C, R>(&mut self)
-    where
-        C: PluginInteraction,
-        R: TerminalInteractionRenderer<C>,
-    {
-        self.register_factory(Box::new(
-            TypedTerminalInteractionSurfaceFactory::<C, R>::new(),
-        ));
     }
 
     /// Register a renderer that can display canonical snapshots without a local controller.

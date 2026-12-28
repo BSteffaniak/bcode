@@ -2,7 +2,6 @@
 
 use std::{
     collections::BTreeMap,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -543,17 +542,11 @@ pub fn session_summary(session_id: SessionId) -> SessionSummary {
     }
 }
 
-fn shell_plugin_host() -> bcode_plugin::PluginHost {
-    let bundled = [bcode_plugin::StaticBundledPlugin::from_definition(
+fn shell_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
         include_str!("../../../plugins/shell-plugin/bcode-plugin.toml"),
         bcode_shell_plugin::plugin_definition,
-    )];
-    let selected = bcode_plugin::filter_selected_static_registrations(
-        &bundled,
-        &bcode_plugin::PluginSelection::all_enabled(),
     )
-    .expect("static shell plugin manifest should parse");
-    crate::plugin_tui::fixture::load_static(&selected).expect("static shell plugin should load")
 }
 
 fn shell_run_artifact() -> bcode_session_models::ToolArtifact {
@@ -3270,7 +3263,7 @@ fn opening_session_view_defers_session_scoped_dispatch() {
 }
 
 #[tokio::test]
-async fn async_session_open_initial_state_preserves_plugin_host() {
+async fn async_session_open_initial_state_preserves_plugins() {
     let (sender, receiver) = crate::history_flow::session_stream_channel();
     let session_id = SessionId::new();
     let mut chat = super::session_flow::ActiveChat {
@@ -3283,7 +3276,7 @@ async fn async_session_open_initial_state_preserves_plugin_host() {
         opening_session_progress: None,
         pending_effects: super::effects::TuiEffectQueue::default(),
     };
-    chat.app.set_plugin_host(Arc::new(filesystem_plugin_host()));
+    chat.app.load_test_plugins(&[filesystem_plugin()]);
 
     super::session_flow::start_switch_session(
         &mut chat,
@@ -3295,7 +3288,7 @@ async fn async_session_open_initial_state_preserves_plugin_host() {
 }
 
 #[tokio::test]
-async fn async_session_open_completion_preserves_plugin_host() {
+async fn async_session_open_completion_preserves_plugins() {
     let (sender, receiver) = crate::history_flow::session_stream_channel();
     let session_id = SessionId::new();
     let mut chat = super::session_flow::ActiveChat {
@@ -3311,7 +3304,7 @@ async fn async_session_open_completion_preserves_plugin_host() {
         opening_session_progress: None,
         pending_effects: super::effects::TuiEffectQueue::default(),
     };
-    chat.app.set_plugin_host(Arc::new(filesystem_plugin_host()));
+    chat.app.load_test_plugins(&[filesystem_plugin()]);
     let (_event_sender, event_receiver) = tokio::sync::broadcast::channel::<SessionEvent>(1);
     let attached = AttachedSessionHistory {
         submissions: Vec::new(),
@@ -3341,7 +3334,7 @@ async fn async_session_open_completion_preserves_plugin_host() {
 }
 
 #[test]
-fn switch_to_draft_session_preserves_plugin_host() {
+fn switch_to_draft_session_preserves_plugins() {
     let (sender, receiver) = crate::history_flow::session_stream_channel();
     let session_id = SessionId::new();
     let mut chat = super::session_flow::ActiveChat {
@@ -3354,7 +3347,7 @@ fn switch_to_draft_session_preserves_plugin_host() {
         opening_session_progress: None,
         pending_effects: super::effects::TuiEffectQueue::default(),
     };
-    chat.app.set_plugin_host(Arc::new(filesystem_plugin_host()));
+    chat.app.load_test_plugins(&[filesystem_plugin()]);
 
     super::session_flow::switch_to_draft_session(&mut chat);
 
@@ -3908,7 +3901,7 @@ fn staged_user_message_does_not_navigate_before_semantic_acceptance() {
         })
         .collect::<Vec<_>>();
     let mut app = BmuxApp::new_with_history(Some(session_id), &history, &[]);
-    app.set_plugin_host(Arc::new(shell_plugin_host()));
+    app.load_test_plugins(&[shell_plugin()]);
     let mut buffer = Buffer::empty(Rect::new(0, 0, 80, 12));
     let mut frame = Frame::new(&mut buffer);
     render::render(&mut app, &mut bmux_tui::paint::PaintCx::new(&mut frame));
@@ -3942,7 +3935,7 @@ fn accepted_markdown_submission_preserves_submitted_user_message_transition() {
         })
         .collect::<Vec<_>>();
     let mut app = BmuxApp::new_with_history(Some(session_id), &history, &[]);
-    app.set_plugin_host(Arc::new(shell_plugin_host()));
+    app.load_test_plugins(&[shell_plugin()]);
     let mut buffer = Buffer::empty(Rect::new(0, 0, 80, 12));
     let mut frame = Frame::new(&mut buffer);
     render::render(&mut app, &mut bmux_tui::paint::PaintCx::new(&mut frame));
@@ -3990,7 +3983,7 @@ fn cleared_submission_does_not_anchor() {
         })
         .collect::<Vec<_>>();
     let mut app = BmuxApp::new_with_history(Some(session_id), &history, &[]);
-    app.set_plugin_host(Arc::new(shell_plugin_host()));
+    app.load_test_plugins(&[shell_plugin()]);
     let mut buffer = Buffer::empty(Rect::new(0, 0, 80, 12));
     let mut frame = Frame::new(&mut buffer);
     render::render(&mut app, &mut bmux_tui::paint::PaintCx::new(&mut frame));
@@ -4162,18 +4155,11 @@ fn transcript_resident_window_keeps_pending_submission_repeating_committed_text(
     drop(app);
 }
 
-fn filesystem_plugin_host() -> bcode_plugin::PluginHost {
-    let bundled = [bcode_plugin::StaticBundledPlugin::from_definition(
+fn filesystem_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
         include_str!("../../../plugins/filesystem-plugin/bcode-plugin.toml"),
         bcode_filesystem_plugin::plugin_definition,
-    )];
-    let selected = bcode_plugin::filter_selected_static_registrations(
-        &bundled,
-        &bcode_plugin::PluginSelection::all_enabled(),
     )
-    .expect("static filesystem plugin manifest should parse");
-    crate::plugin_tui::fixture::load_static(&selected)
-        .expect("static filesystem plugin should load")
 }
 
 fn filesystem_visual_source_colors(
@@ -4212,7 +4198,7 @@ fn filesystem_visual_source_colors(
 fn filesystem_read_and_grep_follow_resolved_bundled_themes() {
     let mut app = BmuxApp::new_with_history(None, &[], &[]);
     disable_theme_transition(&mut app);
-    app.set_plugin_host(Arc::new(filesystem_plugin_host()));
+    app.load_test_plugins(&[filesystem_plugin()]);
     let read = serde_json::json!({
         "path": "src/lib.rs",
         "contents": "let value = 1;\npub fn main() {}",
@@ -4283,7 +4269,7 @@ fn replayed_legacy_shell_artifact_does_not_read_files_during_render() {
         },
     )];
     let mut app = BmuxApp::new_with_history(Some(session_id), &events, &[]);
-    app.set_plugin_host(Arc::new(shell_plugin_host()));
+    app.load_test_plugins(&[shell_plugin()]);
 
     let rendered = render_app_text(&mut app);
     drop(app);

@@ -17,7 +17,6 @@ pub use clierror::CliDiagnosticError;
 mod page_cli;
 mod plugin_cli;
 pub mod plugin_cli_extension;
-pub mod portable_plugin_cli;
 pub mod retired_catalogs;
 mod session_migration_adapter;
 mod theme_check;
