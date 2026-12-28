@@ -860,6 +860,22 @@ async fn codex_approvals_are_all_asked_or_all_refused() {
             "{reason}"
         );
     }
+
+    // Plan has no tool that changes files, so nobody is asked about a patch there.
+    state
+        .sessions
+        .append_agent_changed(session, "plan".to_owned())
+        .await
+        .expect("switch to plan");
+    configure_rules(&state, session, "").await;
+    let on_plan = decide_page(&state, session, CODEX_PLUGIN_ID, &page, &[]).await;
+    assert_eq!(
+        on_plan
+            .iter()
+            .map(|decision| (decision.request_id.as_str(), decision.approved))
+            .collect::<Vec<_>>(),
+        [("patch", false)]
+    );
     drop(state);
 }
 

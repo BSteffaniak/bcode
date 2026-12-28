@@ -138,8 +138,9 @@ agents that it holds for.
 
 * **Codex: everything it asks to approve is refused.** Codex describes its approvals as text that the
   rules cannot read. Without the setting they all wait for you, also where a rule allows or denies the
-  command; only what a tool asks that you [turned off](#tool-enablement) is refused. With it they are
-  all refused, **even what a rule allows**. What Codex does without asking, by its own settings, and the
+  command. Only what a tool asks that the agent [has off](#tool-enablement) is refused: one that you
+  turned off, and patches in `plan`, which changes no files. With the setting they are all refused,
+  **even what a rule allows**. What Codex does without asking, by its own settings, and the
   Bcode tools it uses are not affected.
 * **Codex and Antigravity: the reason comes later.** Their protocols carry no reason with a refusal.
   The agent sees at once only that the call was refused, and the reason at the start of the next
@@ -596,7 +597,7 @@ A tool that you turn off is off in native agents too, wherever [your rules reach
 
 * This holds for `false` in the agent's `tools` and for an entry in `[tools] disabled`. For a native tool both names in a row are aliases, so `false` for either turns it off: `edit = false` with `"filesystem.edit" = true` leaves Bcode's edit tool on and the native one off. That holds too when the native tool itself has a name that Bcode uses, as the ID, the category or a declared alias of a tool, such as `edit`, `read` or `grep`: `true` for one name never undoes `false` for the other. Only a name that belongs to the native tool alone, such as `Edit` or `glob`, decides before both.
 * Bcode's own `filesystem.grep` and `filesystem.find` are tools of their own; turn them off by name too.
-* A tool that is off stays off when Bcode cannot make out what a call is for, such as a search whose path it cannot read.
+* A tool that is off stays off when Bcode cannot make out what a call is for, such as a search whose path it cannot read. That goes for what an agent has off by itself too, as `plan` has everything that changes files.
 * `[tools] default = "none"` does **not** stop native commands, reads and web searches, because you may want just the agent's own tools. To stop them, turn off `shell.run`, `filesystem.read` and `web.search` by name. Native writes, edits and web fetches that no rule matches do need Bcode's tool to be enabled, so `none` denies them unless `enabled` lists it.
 
 An agent whose own `tools` map enables no tool that changes files (`filesystem.write`, `filesystem.edit`, `filesystem.multi_edit` and `vim_edit.apply` are `false` or missing) is also denied the shell equivalents `tee`, `touch`, `cp`, `mv`, `rm`, `mkdir` and `sed -i` in `shell.run`, even where `"*" = "allow"`. The built-in `plan` agent is one.
