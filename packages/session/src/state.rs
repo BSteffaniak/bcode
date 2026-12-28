@@ -85,6 +85,9 @@ pub struct SessionState {
         BTreeMap<bcode_session_models::ModelScopeKey, RememberedReasoning>,
     pub(crate) reasoning_by_model_order: Vec<bcode_session_models::ModelScopeKey>,
     pub(crate) current_agent: Option<String>,
+    /// The agent that the stored events select. `current_agent` differs while somebody chose another
+    /// one and sent nothing since.
+    pub(crate) saved_agent: Option<String>,
     /// Skills activated and not deactivated since, each with the sequence of its last activation, as
     /// of the event before `next_sequence`. `None` when the stored set could not be read.
     pub(crate) active_skills: Option<BTreeMap<bcode_skill_models::SkillId, u64>>,
@@ -163,6 +166,7 @@ impl SessionState {
             reasoning_by_model: BTreeMap::new(),
             reasoning_by_model_order: Vec::new(),
             current_agent: None,
+            saved_agent: None,
             active_skills: Some(BTreeMap::new()),
             latest_compaction_sequence: None,
             context_epoch: 0,
@@ -240,6 +244,7 @@ impl SessionState {
             reasoning_summary: state.reasoning_summary,
             reasoning_by_model: state.reasoning_by_model,
             reasoning_by_model_order: state.reasoning_by_model_order,
+            saved_agent: state.current_agent.clone(),
             current_agent: state.current_agent,
             active_skills,
             latest_compaction_sequence: state.latest_compaction_sequence,
@@ -386,6 +391,7 @@ impl SessionState {
             } => {
                 if let Some(agent_id) = &admission.execution.agent_profile {
                     self.current_agent = Some(agent_id.clone());
+                    self.saved_agent = Some(agent_id.clone());
                 }
                 // A producer's submission still names an untitled session; it is not the user's.
                 self.has_user_message |= admission.origin.is_none();
@@ -483,6 +489,7 @@ impl SessionState {
             }
             SessionEventKind::AgentChanged { agent_id } => {
                 self.current_agent = Some(agent_id.clone());
+                self.saved_agent = Some(agent_id.clone());
             }
             SessionEventKind::SkillActivated { skill_id, .. } => {
                 if let Some(active) = &mut self.active_skills {

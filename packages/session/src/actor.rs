@@ -1639,6 +1639,10 @@ impl SessionHandle {
             .await?
     }
 
+    pub async fn save_current_agent(&self) -> Result<(), SessionError> {
+        self.send(SessionCommand::SaveCurrentAgent).await?
+    }
+
     pub async fn publish_live_event(
         &self,
         event: SessionLiveEventKind,
@@ -2225,6 +2229,7 @@ enum SessionCommand {
         reply: oneshot::Sender<Option<crate::state::RememberedReasoning>>,
     },
     CurrentAgentSelection(oneshot::Sender<Option<String>>),
+    SaveCurrentAgent(oneshot::Sender<Result<(), SessionError>>),
     SetCurrentAgent {
         agent_id: String,
         reply: oneshot::Sender<Result<(), SessionError>>,
@@ -3696,6 +3701,10 @@ impl SessionActor {
                 let _ = reply.send(self.active_skills().await);
                 false
             }),
+            SessionCommand::SaveCurrentAgent(reply) => Box::pin(async move {
+                let _ = reply.send(self.save_current_agent().await);
+                false
+            }),
             SessionCommand::SetCurrentAgent { agent_id, reply } => Box::pin(async move {
                 self.set_current_agent(agent_id);
                 let _ = reply.send(Ok(()));
@@ -3786,7 +3795,19 @@ impl SessionActor {
     }
 
     async fn release_ownership_if_quiescent(&mut self) -> SessionOwnershipRelease {
-        let snapshot = self.ownership_snapshot();
+        let mut snapshot = self.ownership_snapshot();
+        if snapshot.is_quiescent()
+            && let Err(error) = self.save_current_agent().await
+        {
+            // The next load would go on with another agent, which may be allowed more.
+            tracing::warn!(
+                target: "bcode_session::actor",
+                session_id = %self.state.summary.id,
+                %error,
+                "kept a session loaded whose chosen agent could not be stored"
+            );
+            snapshot.database_handle_retained = true;
+        }
         let outcome = if snapshot.is_quiescent() {
             match self.release_database_resources().await {
                 // The connection could not be proven terminal. Report a blocker instead of
@@ -6685,6 +6706,24 @@ impl SessionActor {
     fn set_current_agent(&mut self, agent_id: String) {
         self.state.current_agent = Some(agent_id);
         self.refresh_snapshot();
+    }
+
+    /// Store the chosen agent when no stored event selects it yet.
+    async fn save_current_agent(&mut self) -> Result<(), SessionError> {
+        if self.state.current_agent == self.state.saved_agent {
+            return Ok(());
+        }
+        let (Some(store), Some(agent_id)) = (&self.store, self.state.current_agent.clone()) else {
+            return Ok(());
+        };
+        if !crate::db::session_db_path(&store.root_path(), self.state.summary.id).exists() {
+            return Ok(());
+        }
+        // Choosing an agent is no activity that moves the session up in a list.
+        let activity = self.state.summary.updated_at_ms;
+        self.append_event(SessionEventKind::AgentChanged { agent_id }, None, activity)
+            .await?;
+        Ok(())
     }
 
     fn publish_live_event(&mut self, kind: SessionLiveEventKind) -> Option<SessionLiveEvent> {

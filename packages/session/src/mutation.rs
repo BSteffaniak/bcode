@@ -575,18 +575,44 @@ impl SessionManager {
             .await
     }
 
-    /// Set the current in-memory agent selection for a session.
+    /// Choose the agent of a session.
+    ///
+    /// The choice is a draft while the session stays loaded. It is stored with the next message, with
+    /// [`Self::save_current_agent`], or before the session is unloaded.
     ///
     /// # Errors
     ///
-    /// Returns an error when the session does not exist.
+    /// Returns an error when the session does not exist or cannot be loaded.
     pub async fn set_current_agent(
         &self,
         session_id: SessionId,
         agent_id: String,
     ) -> Result<(), SessionError> {
-        let handle = self.session_handle(session_id).await?;
-        handle.set_current_agent(agent_id).await
+        // Loading a session replaces what an unloaded one was told.
+        self.ensure_session_loaded(session_id).await?;
+        let result = async {
+            self.session_handle(session_id)
+                .await?
+                .set_current_agent(agent_id)
+                .await
+        }
+        .await;
+        self.release_persistent_idle_session_resources(session_id)
+            .await;
+        result
+    }
+
+    /// Store the chosen agent of a session when no stored event selects it yet. Needed before work
+    /// whose input does not carry the agent itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session does not exist or the choice cannot be stored.
+    pub async fn save_current_agent(&self, session_id: SessionId) -> Result<(), SessionError> {
+        self.session_handle(session_id)
+            .await?
+            .save_current_agent()
+            .await
     }
 
     /// Append a model-turn-started event to a session.

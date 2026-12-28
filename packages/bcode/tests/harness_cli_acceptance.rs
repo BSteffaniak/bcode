@@ -1184,6 +1184,8 @@ fn the_conversations_agent_decides_native_approvals_without_asking() {
         !message.trim().is_empty() && message != "Request denied",
         "denial reason reached the native agent: {message}"
     );
+    // The build agent may refuse too, for reasons of its own.
+    assert!(message.contains("plan agent"), "{message}");
 }
 
 #[test]

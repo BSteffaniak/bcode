@@ -1891,6 +1891,7 @@ impl SessionManager {
             reasoning_by_model: BTreeMap::new(),
             reasoning_by_model_order: Vec::new(),
             current_agent: None,
+            saved_agent: None,
             active_skills: Some(BTreeMap::new()),
             latest_compaction_sequence: None,
             context_epoch: 0,
@@ -10133,6 +10134,70 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn a_chosen_agent_survives_unloading_and_a_restart_before_anything_is_sent() {
+        let root = unique_temp_dir();
+        let agent = async |manager: &SessionManager, session_id| {
+            manager
+                .current_runtime_selection(session_id)
+                .await
+                .expect("selection")
+                .agent_id
+        };
+        let changes = async |manager: &SessionManager, session_id| {
+            manager
+                .session_history(session_id)
+                .await
+                .expect("history")
+                .iter()
+                .filter(|event| matches!(event.kind, SessionEventKind::AgentChanged { .. }))
+                .count()
+        };
+        let manager = SessionManager::persistent(&root).expect("manager");
+        let session_id = manager
+            .create_session(None, test_working_directory())
+            .await
+            .expect("session")
+            .id;
+        // Nobody is attached, so every call below unloads the session again.
+        manager
+            .set_current_agent(session_id, "plan".to_owned())
+            .await
+            .expect("choose");
+        assert_eq!(agent(&manager, session_id).await.as_deref(), Some("plan"));
+        assert_eq!(agent(&manager, session_id).await.as_deref(), Some("plan"));
+        assert_eq!(changes(&manager, session_id).await, 1);
+
+        // While somebody is attached, choosing back and forth stores nothing.
+        let client = ClientId::new();
+        let attached = manager
+            .attach_session(session_id, client)
+            .await
+            .expect("attach");
+        for choice in ["build", "plan", "build", "plan"] {
+            manager
+                .set_current_agent(session_id, choice.to_owned())
+                .await
+                .expect("choose");
+            assert_eq!(agent(&manager, session_id).await.as_deref(), Some(choice));
+        }
+        assert_eq!(changes(&manager, session_id).await, 1);
+        manager
+            .set_current_agent(session_id, "build".to_owned())
+            .await
+            .expect("choose");
+        manager
+            .save_current_agent(session_id)
+            .await
+            .expect("store for a message that does not name it");
+        assert_eq!(changes(&manager, session_id).await, 2);
+        drop(attached);
+        drop(manager);
+
+        let restored = SessionManager::persistent(&root).expect("restored manager");
+        assert_eq!(agent(&restored, session_id).await.as_deref(), Some("build"));
     }
 
     #[tokio::test]

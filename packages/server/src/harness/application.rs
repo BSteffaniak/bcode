@@ -288,9 +288,13 @@ impl<'a, S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessAppli
         session_id: SessionId,
         submission: HarnessSubmission,
     ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
-        self.runtime
-            .submit(&self.owner(session_id).await?, submission)
-            .await
+        let owner = self.owner(session_id).await?;
+        // The message does not name the agent whose rules bind the native one, so a restart in the
+        // middle of the turn must find it stored.
+        if let Err(error) = self.state.sessions.save_current_agent(session_id).await {
+            tracing::warn!(target: "bcode_server::harness", %session_id, %error, "the chosen agent of a managed session could not be stored");
+        }
+        self.runtime.submit(&owner, submission).await
     }
 
     /// Answer the exact outstanding native interaction after ordinary application caller admission.

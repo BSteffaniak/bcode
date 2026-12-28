@@ -539,9 +539,14 @@ carry the selected agent in `UserMessage.admission.execution.agent_profile`; acc
 that selection with the message. Queued turns retain their own execution profile. A different
 agent cannot steer an already active turn and is queued as a separate turn instead.
 
+A choice that no message carried yet is stored as one `AgentChanged` event in two cases: before the
+session is unloaded, and before a message goes to a native agent, whose submission does not name the
+agent. Otherwise the session would go on with the agent of its last message, which may be allowed
+more. Choices made in between are not stored.
+
 Runtime and view projections derive the committed selection from accepted inputs. Reopen reads
-the latest input metadata with bounded queries, retaining compatibility with historical
-`AgentChanged` events. The server does not retain a second independent agent-selection cache.
+the latest input metadata and the latest `AgentChanged` event with bounded queries; the later one
+counts. The server does not retain a second independent agent-selection cache.
 Model context projects transition notices only between differing recorded selections; the notices
 are not additional durable messages and do not authorize execution.
 
