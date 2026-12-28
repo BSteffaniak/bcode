@@ -58,6 +58,7 @@ pub async fn approve_external(
     if !matches!(outcome, crate::QuickOnboardingOutcome::Selected(0)) {
         return Ok(false);
     }
+    shell.announce("Connecting…")?;
     bcode_client::BcodeClient::default_endpoint()
         .approve_external_auth(candidate.clone())
         .await
@@ -210,9 +211,7 @@ async fn choose(
     let entries = ordered_entries(
         &observed
             .iter()
-            .map(|candidate| {
-                bcode_session_view::external_projection::harness_display_label(&candidate.plugin_id)
-            })
+            .map(|candidate| (tool_label(candidate), candidate.readiness))
             .collect::<Vec<_>>(),
         &external
             .iter()
@@ -284,18 +283,20 @@ fn agent_choices(
     observed: &[HarnessInstallationCandidate],
     external: &[bcode_provider_auth_models::external::ExternalAuthCandidate],
 ) -> Vec<crate::QuickConnectionChoice> {
+    let catalog = bcode_model_catalog::ModelCatalog::load_bundled().ok();
+    let provider_name = |id: &str| {
+        catalog
+            .as_ref()
+            .and_then(|catalog| catalog.provider(id))
+            .map_or_else(|| id.to_owned(), |provider| provider.display_name.clone())
+    };
     entries
         .iter()
         .map(|entry| match *entry {
             SetupEntry::Native(index) => {
                 let candidate = &observed[index];
                 crate::QuickConnectionChoice {
-                    label: format!(
-                        "Run {}",
-                        bcode_session_view::external_projection::harness_display_label(
-                            &candidate.plugin_id
-                        )
-                    ),
+                    label: format!("Run {}", tool_label(candidate)),
                     detail: format!(
                         "{} · {} · {} · {}",
                         candidate.native_version,
@@ -308,7 +309,11 @@ fn agent_choices(
             SetupEntry::External(index) => {
                 let candidate = &external[index];
                 crate::QuickConnectionChoice {
-                    label: format!("Use {} credentials in Bcode", candidate.application),
+                    label: format!(
+                        "Use {} credentials for {} in Bcode",
+                        candidate.application,
+                        provider_name(&candidate.target.provider_id)
+                    ),
                     detail: format!(
                         "{} ({}) · read in place when Bcode makes requests; never copied, refreshed, or modified",
                         candidate.target.provider_id, candidate.target.method_id
@@ -333,13 +338,20 @@ fn agent_name(application: &str) -> &str {
         .map_or(application, |(agent, _)| agent)
 }
 
-/// Group entries by agent, keeping each agent's native installation before its credentials and
-/// otherwise preserving discovery order.
-fn ordered_entries(native_agents: &[String], external_agents: &[String]) -> Vec<SetupEntry> {
+fn tool_label(candidate: &HarnessInstallationCandidate) -> String {
+    bcode_session_view::external_projection::harness_display_label(&candidate.plugin_id)
+}
+
+/// Put what is signed in first and what cannot be used yet last. Within that, group entries by agent
+/// with its native installation before its credentials, and otherwise keep the discovery order.
+fn ordered_entries(
+    native_agents: &[(String, HarnessCandidateReadiness)],
+    external_agents: &[String],
+) -> Vec<SetupEntry> {
     let entries: Vec<(&str, SetupEntry)> = native_agents
         .iter()
         .enumerate()
-        .map(|(index, agent)| (agent.as_str(), SetupEntry::Native(index)))
+        .map(|(index, (agent, _))| (agent.as_str(), SetupEntry::Native(index)))
         .chain(
             external_agents
                 .iter()
@@ -353,7 +365,7 @@ fn ordered_entries(native_agents: &[String], external_agents: &[String]) -> Vec<
             agents.push(agent);
         }
     }
-    agents
+    let mut ordered: Vec<SetupEntry> = agents
         .iter()
         .flat_map(|agent| {
             entries
@@ -361,7 +373,18 @@ fn ordered_entries(native_agents: &[String], external_agents: &[String]) -> Vec<
                 .filter(move |(other, _)| other == agent)
                 .map(|(_, entry)| *entry)
         })
-        .collect()
+        .collect();
+    ordered.sort_by_key(|entry| match entry {
+        SetupEntry::Native(index) => match native_agents[*index].1 {
+            HarnessCandidateReadiness::ExistingNativeLogin => 0,
+            HarnessCandidateReadiness::Unknown => 1,
+            HarnessCandidateReadiness::LoginRequired => 2,
+            HarnessCandidateReadiness::Unsupported => 3,
+        },
+        // That the file is there does not tell whether it holds a credential for this provider.
+        SetupEntry::External(_) => 1,
+    });
+    ordered
 }
 
 /// A path for display, abbreviating the user's home directory as `~`.
@@ -743,6 +766,8 @@ async fn configure(
     candidate: HarnessInstallationCandidate,
 ) -> Result<bool, CliError> {
     let signed_in = candidate.readiness == HarnessCandidateReadiness::ExistingNativeLogin;
+    // Preparing asks the tool itself, which takes a moment.
+    shell.announce(&format!("Setting up {}…", tool_label(&candidate)))?;
     let client = bcode_client::ManagedSessionClient::default_endpoint();
     let snapshot = client.native_registration_snapshot().await?;
     let (config, existing) = native_catalog_config(&candidate).await?;
@@ -856,8 +881,13 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn setup_entries_group_each_agent_with_native_first() {
-        let native = ["Codex".to_owned(), "Claude Code".to_owned()];
+    fn setup_entries_begin_with_what_is_signed_in_and_group_each_agent() {
+        use HarnessCandidateReadiness::{ExistingNativeLogin, LoginRequired, Unknown};
+        let native = [
+            ("Antigravity".to_owned(), LoginRequired),
+            ("Codex".to_owned(), Unknown),
+            ("Claude Code".to_owned(), ExistingNativeLogin),
+        ];
         let external = [
             "OpenCode".to_owned(),
             agent_name("Codex (ChatGPT sign-in)").to_owned(),
@@ -866,14 +896,46 @@ mod tests {
         assert_eq!(
             ordered_entries(&native, &external),
             [
-                SetupEntry::Native(0),
+                SetupEntry::Native(2),
+                SetupEntry::Native(1),
                 SetupEntry::External(1),
                 SetupEntry::External(2),
-                SetupEntry::Native(1),
                 SetupEntry::External(0),
+                SetupEntry::Native(0),
             ]
         );
         assert_eq!(agent_name("Pi"), "Pi");
+    }
+
+    #[test]
+    fn credentials_of_one_agent_for_several_providers_can_be_told_apart() {
+        use bcode_provider_auth_models::external::{ExternalAuthCandidate, ExternalAuthTarget};
+        let candidate = |provider: &str| ExternalAuthCandidate {
+            binding_id: provider.to_owned(),
+            target: ExternalAuthTarget {
+                plugin_id: "example.provider".to_owned(),
+                provider_id: provider.to_owned(),
+                method_id: "api_key".to_owned(),
+                source_id: "example".to_owned(),
+            },
+            application: "Example".to_owned(),
+            available: true,
+        };
+        let labels: Vec<String> = agent_choices(
+            &[SetupEntry::External(0), SetupEntry::External(1)],
+            &[],
+            &[candidate("openai"), candidate("not-in-the-catalog")],
+        )
+        .into_iter()
+        .map(|choice| choice.label)
+        .collect();
+        assert_eq!(
+            labels,
+            [
+                "Use Example credentials for OpenAI in Bcode",
+                "Use Example credentials for not-in-the-catalog in Bcode",
+            ]
+        );
     }
 
     #[test]

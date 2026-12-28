@@ -293,7 +293,7 @@ impl QuickProgram {
         let title = if let Some(title) = &self.title {
             title
         } else if self.backend_selection {
-            "Execution backend"
+            "Choose what to use"
         } else if self.input.choices.is_empty() {
             "Connect an account"
         } else {

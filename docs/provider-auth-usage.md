@@ -81,8 +81,9 @@ with explicit consent. Nothing is imported into sshenv, copied, refreshed, or re
   through generic daemon plugin calls, not dispatch, and reject external connections explicitly.
   `bcode auth usage` reports auth pools and is unaffected by an external default selection.
 
-The first-run Setup picker groups options by agent: for Codex, "Run Codex" (the native harness,
-using Codex's own sign-in and settings) sits next to "Use Codex credentials in Bcode" (Bcode's agent
+The first-run Setup picker begins with the agents that are signed in, ends with those that need a
+sign-in, and otherwise groups options by agent: for Codex, "Run Codex" (the native harness,
+using Codex's own sign-in and settings) sits next to "Use Codex credentials for OpenAI in Bcode" (Bcode's agent
 reading the approved document in place). Choosing a connection takes one confirmation: Bcode saves
 the provider's recommended model with it and starts a session; `/model` changes the model later.
 Native installations that are already signed in go straight to choosing a model; otherwise setup
