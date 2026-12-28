@@ -4903,7 +4903,8 @@ mod tests {
             let output = Command::new(env::current_exe().expect("test program"))
                 .args([NAME, "--exact", "--nocapture"])
                 .env(ARCHIVE, "bcode.zip")
-                .env("PATH", format!("{path}:/usr/bin:/bin"))
+                // Alone, since macOS has the real tool in /usr/bin.
+                .env("PATH", path)
                 .env("XCRUN_STATUS", status)
                 .env("APPLE_CODESIGN_IDENTITY", "identity")
                 .env("APPLE_ID", "marker-account")
