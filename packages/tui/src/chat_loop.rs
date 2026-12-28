@@ -462,6 +462,8 @@ pub struct ChatLoopState {
     /// The open model switcher.
     pub(crate) model_switcher: Option<super::model_switcher_host::ChatModelSwitcher>,
     pub(crate) model_switcher_generation: u64,
+    /// Models known without asking anybody, once they were read.
+    pub(crate) known_models: Option<std::sync::Arc<super::model_switcher::KnownModels>>,
     /// Switcher work for the root runtime to run.
     pub(crate) model_switcher_work: Vec<super::model_switcher_host::Work>,
     auth_pool_picker: Option<super::auth_pool_picker::AuthPoolPickerApp>,
@@ -579,6 +581,7 @@ impl ChatLoopState {
             closed_surface_origin: None,
             model_switcher: None,
             model_switcher_generation: 0,
+            known_models: None,
             model_switcher_work: Vec::new(),
             auth_pool_picker: None,
             skill_picker: None,

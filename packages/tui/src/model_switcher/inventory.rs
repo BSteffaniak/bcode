@@ -573,6 +573,24 @@ impl Inventory {
         self.sources.insert(key, update.source);
     }
 
+    /// Keep `entry`, which its source does not list any more, as a row that cannot be used.
+    /// `source` is its heading in case the source itself is gone.
+    pub(super) fn keep_vanished(&mut self, mut entry: Entry, source: Source) {
+        let heading = self
+            .sources
+            .entry(source.key.clone())
+            .or_insert_with(|| Source {
+                state: SourceState::Failed("No longer set up".into()),
+                ..source
+            });
+        entry.readiness = Readiness::Unavailable(if heading.state == SourceState::Loading {
+            format!("Not known from {}; it is being asked", heading.title)
+        } else {
+            format!("{} does not offer it any more", heading.title)
+        });
+        self.entries.push(entry);
+    }
+
     /// Keep only local previews while refreshing a source.
     pub fn loading(&mut self, source: Source) {
         self.apply(SourceUpdate {

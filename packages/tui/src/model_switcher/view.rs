@@ -105,12 +105,12 @@ impl SwitcherTheme {
         }
     }
 
-    fn readiness(&self, readiness: &Readiness) -> Span {
-        match readiness {
+    /// What is special about a model that is listed, or nothing: that access is checked when it is
+    /// used holds for most rows, and the details of the selected one say it.
+    fn readiness(&self, readiness: &Readiness) -> Option<Span> {
+        Some(match readiness {
             Readiness::Confirmed => Span::styled("Confirmed", self.component.success),
-            Readiness::Available | Readiness::Listed => {
-                Span::styled("On use", self.component.muted)
-            }
+            Readiness::Available | Readiness::Listed => return None,
             Readiness::Action { fix, .. } => Span::styled(
                 match fix {
                     Fix::Connect => "Connect ›",
@@ -120,7 +120,7 @@ impl SwitcherTheme {
                 self.component.warning,
             ),
             Readiness::Unavailable(_) => Span::styled("Unavailable", self.component.error),
-        }
+        })
     }
 }
 
@@ -378,14 +378,18 @@ fn choice_item(
     if let Some(summary) = entry.summary() {
         spans.push(Span::styled(format!("  {summary}"), theme.muted()));
     }
-    SelectableListItem::rich(id.to_owned(), Line::from_spans(spans)).trailing(
-        Line::from_spans(vec![theme.readiness(&entry.readiness)]),
-        TrailingPlacement {
-            align: TrailingAlign::Right,
-            keep_visible: true,
-            gap: 2,
-        },
-    )
+    let item = SelectableListItem::rich(id.to_owned(), Line::from_spans(spans));
+    match theme.readiness(&entry.readiness) {
+        Some(readiness) => item.trailing(
+            Line::from_spans(vec![readiness]),
+            TrailingPlacement {
+                align: TrailingAlign::Right,
+                keep_visible: true,
+                gap: 2,
+            },
+        ),
+        None => item,
+    }
 }
 
 fn detail_items(switcher: &ModelSwitcher, entry: &Entry) -> Vec<DetailItem> {
@@ -512,7 +516,11 @@ fn compare_table(
                 cell(entry_price(entry, true).map(|micros| {
                     inventory::token_price(currency, bcode_model::ModelTokenPrice { micros })
                 })),
-                Line::from_spans(vec![theme.readiness(&entry.readiness)]),
+                Line::from_spans(vec![
+                    theme
+                        .readiness(&entry.readiness)
+                        .unwrap_or_else(|| Span::styled("—", theme.muted())),
+                ]),
             ])
         })
         .collect();

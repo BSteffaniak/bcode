@@ -96,8 +96,8 @@ fn offscreen_match_survives_resize_but_not_source_removal() {
         );
     }
     picker.apply(catalog(0, 0));
-    assert!(picker.active_entry().is_none());
-    assert_eq!(picker.key(key(KeyCode::Enter)), Outcome::Ignored);
+    assert!(!picker.active_entry().unwrap().readiness.selectable());
+    assert_eq!(picker.key(key(KeyCode::Enter)), Outcome::Redraw);
 }
 
 #[test]

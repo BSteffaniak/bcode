@@ -158,10 +158,11 @@ impl TerminalShell {
                                 .await?,
                         );
                     }
-                    Box::pin(crate::run_model_switcher_in_shell(
+                    Box::pin(crate::execution_picker::run_model_switcher(
                         self,
                         request.current.clone(),
                         request.current_effort.clone(),
+                        request.session_id.is_some(),
                     ))
                     .await?
                 }

@@ -5474,6 +5474,10 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                             ))
                         }));
                 }
+                // Read ahead, so that the first frame of the picker has them.
+                self.loop_state
+                    .model_switcher_work
+                    .push(super::model_switcher_host::Work::Known);
                 for command in self.collect_runtime_work(&handle) {
                     update = update.with_command(command);
                 }

@@ -157,9 +157,12 @@ impl Program for SwitcherScreen {
                 self.switcher.apply(*update);
                 Update::redraw()
             }
-            RuntimeEvent::Message(Message::Discovered) => Update::redraw()
-                .cancel_subscription(SubscriptionKey::new(DISCOVERY))
-                .cancel_subscription(SubscriptionKey::new(ANIMATION)),
+            RuntimeEvent::Message(Message::Discovered) => {
+                self.switcher.discovered();
+                Update::redraw()
+                    .cancel_subscription(SubscriptionKey::new(DISCOVERY))
+                    .cancel_subscription(SubscriptionKey::new(ANIMATION))
+            }
             RuntimeEvent::Message(Message::Approved(result)) => {
                 self.switcher.notify(match result {
                     Ok(()) => Notice {
@@ -236,6 +239,16 @@ pub async fn run_model_switcher_in_shell(
     current: CurrentChoice,
     current_effort: Option<String>,
 ) -> Result<SwitcherExit, TuiError> {
+    run_model_switcher(shell, current, current_effort, false).await
+}
+
+/// [`run_model_switcher_in_shell`], told whether a conversation is open behind it.
+pub async fn run_model_switcher(
+    shell: &mut crate::TerminalShell,
+    current: CurrentChoice,
+    current_effort: Option<String>,
+    in_conversation: bool,
+) -> Result<SwitcherExit, TuiError> {
     let config = crate::setup_steps::load_config()?;
     let theme = crate::theme::resolve_configured_theme(&config.tui, std::path::Path::new("."));
     crate::render::set_chrome_theme(&theme);
@@ -244,7 +257,8 @@ pub async fn run_model_switcher_in_shell(
             .unwrap_or_default();
     let keymap = crate::keymap::BmuxKeyMap::from_config(&config.tui);
     let mut switcher = ModelSwitcher::new(current, choices, keymap);
-    switcher.seed_local();
+    switcher.set_in_conversation(in_conversation);
+    switcher.seed(&crate::model_switcher::KnownModels::read().await);
     switcher.set_current_effort(current_effort);
     let program = SwitcherScreen {
         switcher,
