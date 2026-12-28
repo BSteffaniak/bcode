@@ -105,7 +105,7 @@ fn name_of(profile: &str) -> Option<String> {
     (!profile.is_empty() && profile.bytes().all(plain)).then(|| format!("{PREFIX}{profile}"))
 }
 
-impl<'a> ProviderSignIns<'a> {
+impl ProviderSignIns<'_> {
     /// The sign-ins of this computer. It asks no service.
     ///
     /// # Errors

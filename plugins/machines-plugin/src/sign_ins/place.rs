@@ -89,7 +89,7 @@ struct Packing {
     name: String,
 }
 
-fn failed(error: std::io::Error) -> String {
+fn failed(error: impl std::fmt::Display) -> String {
     format!("could not write a private file: {error}")
 }
 

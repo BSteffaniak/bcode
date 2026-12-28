@@ -276,21 +276,7 @@ enum Operation {
     ///
     /// Use it after a failure, or to change what kind of machine it is. It adds no layers; `apply`
     /// does. Asks before it replaces files that were changed there.
-    Setup {
-        name: String,
-        /// Kind of machine, from the configuration [default: as before].
-        #[arg(long, value_name = "NAME")]
-        profile: Option<String>,
-        /// What Claude Code signs in with there.
-        #[arg(long, value_name = "SIGN_IN")]
-        claude: Option<ClaudeSignIn>,
-        /// How it uses a sign-in of yours: `relay`, `token`, `copy` or `none`. May be repeated.
-        #[arg(long, value_name = "NAME=WAY", value_parser = chosen_ways)]
-        sign_in: Vec<ChosenWays>,
-        /// Do not ask, whatever is replaced.
-        #[arg(long, short)]
-        yes: bool,
-    },
+    Setup(SettingUp),
     /// Send your current configuration, Git identity and credentials to machines again.
     ///
     /// `open` and `start` do this by themselves when something changed. They do not notice new
@@ -388,6 +374,23 @@ enum Operation {
         #[arg(long, short, visible_alias = "discard")]
         yes: bool,
     },
+}
+
+#[derive(Debug, Args)]
+struct SettingUp {
+    name: String,
+    /// Kind of machine, from the configuration [default: as before].
+    #[arg(long, value_name = "NAME")]
+    profile: Option<String>,
+    /// What Claude Code signs in with there.
+    #[arg(long, value_name = "SIGN_IN")]
+    claude: Option<ClaudeSignIn>,
+    /// How it uses a sign-in of yours: `relay`, `token`, `copy` or `none`. May be repeated.
+    #[arg(long, value_name = "NAME=WAY", value_parser = chosen_ways)]
+    sign_in: Vec<ChosenWays>,
+    /// Do not ask, whatever is replaced.
+    #[arg(long, short)]
+    yes: bool,
 }
 
 #[derive(Debug, Args)]
@@ -969,7 +972,7 @@ const fn uses_settings(command: &Operation) -> bool {
         | Operation::Extend { .. }
         | Operation::Rename { .. }
         | Operation::Action(_)
-        | Operation::Setup { .. }
+        | Operation::Setup(_)
         | Operation::Sync { .. }
         | Operation::Apply(_)
         | Operation::Prepare(_)
@@ -1020,11 +1023,11 @@ async fn do_with(
         Operation::Prepare(arguments) => {
             Box::pin(prepare(client, providers, settings, arguments)).await
         }
-        Operation::Add(arguments) => add(providers, settings, arguments).await,
+        Operation::Add(arguments) => Box::pin(add(providers, settings, arguments)).await,
         Operation::List { json } => list(providers, settings, json).await,
         Operation::Sessions { name, json } => sessions(providers, name.as_deref(), json).await,
         Operation::Continue(arguments) => {
-            carry::go_on(client, providers, settings, arguments).await
+            Box::pin(carry::go_on(client, providers, settings, arguments)).await
         }
         Operation::Open(arguments) => {
             Box::pin(open_on(client, providers, settings, *arguments)).await
@@ -1069,16 +1072,7 @@ async fn do_with(
         Operation::Limit(options) => crate::limit::set(providers, options).await,
         Operation::Logout { provider, yes } => service::sign_out(providers, &provider, yes).await,
         Operation::Action(options) => service::act(client, providers, settings, options).await,
-        Operation::Setup {
-            name,
-            profile,
-            claude,
-            sign_in,
-            yes,
-        } => {
-            let chosen = (claude, sign_in);
-            set_up_again(providers, settings, &name, profile.as_deref(), chosen, yes).await
-        }
+        Operation::Setup(options) => Box::pin(set_up_again(providers, settings, options)).await,
         Operation::Sync {
             which,
             as_given,
@@ -1164,24 +1158,21 @@ async fn reuse(providers: &Providers<'_>, name: &str, may: bool) -> Result<(), S
 async fn set_up_again(
     providers: &Providers<'_>,
     settings: &Settings,
-    name: &str,
-    profile: Option<&str>,
-    (claude, ways): (Option<ClaudeSignIn>, Vec<ChosenWays>),
-    yes: bool,
+    options: SettingUp,
 ) -> Result<(), String> {
-    let (provider, machine) = find(providers, name).await?;
+    let (provider, machine) = find(providers, &options.name).await?;
     let (_used, machine) = rest::keep_running(provider, &machine, For::Moment).await?;
     let mut record = record::load(&provider.info.provider_id, &machine).unwrap_or_default();
-    if profile.is_some() {
-        record.profile = settings.profile(profile)?;
+    if options.profile.is_some() {
+        record.profile = settings.profile(options.profile.as_deref())?;
     }
-    record.claude = claude.or(record.claude);
+    record.claude = options.claude.or(record.claude);
     // What was refused is asked again, as the user may want it now.
     record.no_copy.clear();
-    record.ways.extend(ways);
+    record.ways.extend(options.sign_in);
     let wares = Wares::read(settings, provider, record, false).await?;
     wares.may_replace()?;
-    wares.agree(provider, &machine, SET_UP, yes).await?;
+    wares.agree(provider, &machine, SET_UP, options.yes).await?;
     wares.set_up(provider, &machine).await?;
     tell_kept(provider, &machine);
     setup::use_new_settings(provider, &machine).await
@@ -1387,7 +1378,7 @@ pub(crate) async fn started(
     machine: Machine,
 ) -> Result<Machine, String> {
     let machine = wait(provider, machine).await?;
-    refresh_one(client, settings, provider, &machine, None).await;
+    Box::pin(refresh_one(client, settings, provider, &machine, None)).await;
     // It ended with the machine.
     keep_work(client, settings, provider, &machine).await;
     Ok(machine)
@@ -1714,7 +1705,7 @@ impl Wares {
                 harness,
                 ask_unless_quiet(provider),
             );
-            self.sign_ins = Some(settled.await?);
+            self.sign_ins = Some(Box::pin(settled).await?);
         }
         Ok(())
     }
@@ -1830,10 +1821,11 @@ impl Wares {
         let notes: Vec<_> = held.into_iter().chain(share.note.take()).collect();
         share.note = (!notes.is_empty()).then(|| notes.join("\n"));
         let had_github = share.github.as_ref().is_some_and(|github| {
-            let held = record.holds.get(Slot::Github.kind());
-            held.map_or(record.sent.is_some(), |held| {
-                held.contains(&Secret::new(&github.token).fingerprint())
-            })
+            match record.holds.get(Slot::Github.kind()) {
+                Some(held) => held.contains(&Secret::new(&github.token).fingerprint()),
+                // An earlier version did not note which it has.
+                None => record.sent.is_some(),
+            }
         });
         share.may_drop_settings = record.layer.is_none();
         record.sent = Some(share.fingerprint(format!("{sign_in:?}").as_bytes())?);
@@ -1994,7 +1986,7 @@ async fn refresh(
 ) -> Result<(), String> {
     let (provider, machine) = find(providers, name).await?;
     let machine = provider.usable(machine.clone()).unwrap_or(machine);
-    refresh_one(client, settings, provider, &machine, harness).await;
+    Box::pin(refresh_one(client, settings, provider, &machine, harness)).await;
     Ok(())
 }
 
@@ -2029,7 +2021,7 @@ pub(crate) async fn refresh_one(
                 eprintln!("{text}");
             }
             wares.harness = harness.map(str::to_owned);
-            wares.bring_alone(provider, machine).await
+            Box::pin(wares.bring_alone(provider, machine)).await
         }
         Ok(mut wares) => {
             wares.harness = harness.map(str::to_owned);

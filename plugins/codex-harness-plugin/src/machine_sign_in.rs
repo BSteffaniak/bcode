@@ -1,6 +1,6 @@
 //! How machines can use the sign-in of Codex on this computer.
 //!
-//! Codex keeps it in `auth.json`. That of ChatGPT has a refresh token that changes with its use, so
+//! Codex keeps it in `auth.json`. That of `ChatGPT` has a refresh token that changes with its use, so
 //! that `OpenAI` advises against one file on several machines:
 //! <https://learn.chatgpt.com/docs/auth/ci-cd-auth>. An API key does not change.
 use crate::CodexHarnessPlugin;
@@ -141,12 +141,12 @@ fn found(home: &Path) -> FoundSignIn {
     found.state = SignInState::SignedIn;
     let (identity, copy) = match kept {
         Kept::ApiKey(key) => {
-            found.title = "OpenAI API key of Codex".to_owned();
+            "OpenAI API key of Codex".clone_into(&mut found.title);
             let risk = "Whoever gets the key can use it until you delete it at OpenAI";
             (key, offer(SignInWay::Copy, Some(risk), false))
         }
         Kept::ChatGpt { id, email } => {
-            found.title = "ChatGPT sign-in of Codex".to_owned();
+            "ChatGPT sign-in of Codex".clone_into(&mut found.title);
             found.account = email;
             let risk = "Codex renews it where it is used, which can sign out Codex on this \
                         computer and on other machines. OpenAI advises against several copies";

@@ -14,7 +14,7 @@ use crate::{
     setup::{login, remote},
 };
 use bcode_machine_models::{Machine, agent::SignInState};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fmt::Write as _};
 
 /// Separates an answer from what a login shell prints first.
 const MARK: &str = "--- program: ";
@@ -62,7 +62,7 @@ impl Bringing {
             let name = &planned.found.told.name;
             planned.way == Way::Copy && !has(name) && !record.no_copy.contains(name)
         });
-        let new: Vec<_> = new.map(|planned| copy_of(planned)).collect();
+        let new: Vec<_> = new.map(copy_of).collect();
         let said = consent::settle(&new, &where_to(provider, record), ask)?;
         let may = |name: &str| has(name) || said.may.contains(name);
         let mut left = Vec::new();
@@ -264,7 +264,7 @@ impl Bringing {
         let lines = self.plan.left.iter().map(|left| {
             let mut line = format!("{}: {}", left.title, left.why);
             if let Some(fix) = &left.fix {
-                line.push_str(&format!(". Run `{}`", fix.command(machine)));
+                let _ = write!(line, ". Run `{}`", fix.command(machine));
             }
             line
         });

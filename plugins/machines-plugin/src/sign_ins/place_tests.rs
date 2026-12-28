@@ -284,16 +284,10 @@ async fn an_agent_that_is_chosen_later_gets_its_program_and_sign_in_after_one_qu
     assert!(!key.exists() && !program.exists());
 
     let agents = Some("agent");
-    let asked = Bringing::settle(
-        provider,
-        &shared,
-        &mut record,
-        agents,
-        |copies, _| {
-            assert_eq!(copies[0].name, "agent-key");
-            Word::Once
-        },
-    );
+    let asked = Bringing::settle(provider, &shared, &mut record, agents, |copies, _| {
+        assert_eq!(copies[0].name, "agent-key");
+        Word::Once
+    });
     let asked = asked.await.expect("settled");
     asked.bring(provider, &machine, &mut record, false).await;
     assert_eq!(std::fs::read_to_string(&key).expect("key"), SECRET);

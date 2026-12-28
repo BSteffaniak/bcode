@@ -4,7 +4,10 @@ use super::{
     rules::{Choice, Rule, Way, choose, settle},
 };
 use crate::{config::MachinesConfig, credentials::Slot};
-use bcode_machine_models::{KindOfMachines, agent::SignInState};
+use bcode_machine_models::{
+    KindOfMachines,
+    agent::{FoundSignIn, SignInOffer, SignInState},
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One sign-in for one machine.
@@ -119,23 +122,33 @@ pub fn plan(
                         SignInState::Ended => "the sign-in on this computer has ended".to_owned(),
                         SignInState::SignedIn | SignInState::Unknown => why,
                     },
-                    fix: if let Some(there) = &told.sign_in_there {
-                        Some(Fix::There(there.clone()))
-                    } else if signed_in {
-                        let needs_word = offers.iter().any(|offer| {
-                            let way = Way::from(offer.way);
-                            way == Way::Copy && offer.exclusive && offer.missing.is_none()
-                        });
-                        let needs_word = needs_word && rule.copies_to(kind);
-                        let copy = needs_word.then(|| Fix::Copy(told.name.clone()));
-                        fix.map(Fix::Here).or(copy)
-                    } else {
-                        told.sign_in.clone().or(fix).map(Fix::Here)
-                    },
+                    fix: fix_of(told, &offers, fix, rule.copies_to(kind)),
                 });
             }
             Choice::Nothing { .. } => {}
         }
     }
     plan
+}
+
+/// The one thing to do for a sign-in that a machine does not get. `here` is the command that a way
+/// needs, and `may_copy` whether this kind of machine gets copies.
+fn fix_of(
+    told: &FoundSignIn,
+    offers: &[SignInOffer],
+    here: Option<String>,
+    may_copy: bool,
+) -> Option<Fix> {
+    if let Some(there) = &told.sign_in_there {
+        return Some(Fix::There(there.clone()));
+    }
+    if told.state != SignInState::SignedIn {
+        return told.sign_in.clone().or(here).map(Fix::Here);
+    }
+    let ends_others = |offer: &SignInOffer| {
+        Way::from(offer.way) == Way::Copy && offer.exclusive && offer.missing.is_none()
+    };
+    let copy = may_copy && offers.iter().any(ends_others);
+    here.map(Fix::Here)
+        .or_else(|| copy.then(|| Fix::Copy(told.name.clone())))
 }

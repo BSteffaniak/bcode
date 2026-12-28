@@ -1257,6 +1257,7 @@ owner_device = "/home/me/.config/bcode/auth-broker-owner.json"
 claude = "anthropic"  # broker credential for Claude Code
 codex = "chatgpt"     # broker credential for Codex
 github = "github"     # broker credential for Git on github.com
+credentials = { other = "name" }   # for other sign-ins, by their names in `bcode accounts`
 daily_tokens = 5000000  # each machine's limit per UTC day, without cached input
 ```
 
