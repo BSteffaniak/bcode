@@ -761,7 +761,7 @@ run = "npm ci && npm run build"   # in the checkout, ~/web
 [plugins.config."bcode.machines".layers.api]
 needs = ["node"]
 script = "~/machines/api.sh"  # a local file instead
-architecture = "x86_64"       # only for a layer that works on no other processors, such as `aarch64`
+architecture = "x86_64"       # only for a layer that works on no other processors, such as `aarch64` (or `arm64`)
 
 [plugins.config."bcode.machines".profiles.web]
 layers = ["web"]

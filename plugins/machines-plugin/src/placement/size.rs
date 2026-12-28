@@ -6,6 +6,15 @@ use std::{cmp::Ordering, collections::BTreeMap};
 
 const GB: f64 = 1e9;
 
+/// Linux's name for processors, of which some go by two.
+pub fn architecture(name: &str) -> &str {
+    match name {
+        "arm64" => "aarch64",
+        "amd64" => "x86_64",
+        other => other,
+    }
+}
+
 /// What the work needs, with who said so.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Need {
@@ -50,6 +59,9 @@ impl Need {
                 awake
             );
         }
+        if let Some(name) = &mut need.values.architecture {
+            *name = architecture(name).to_owned();
+        }
         need
     }
 
@@ -57,14 +69,15 @@ impl Need {
     ///
     /// # Errors
     /// When the work needs others.
-    pub fn with_layer(mut self, layer: &str, architecture: &str) -> Result<Self, String> {
+    pub fn with_layer(mut self, layer: &str, its: &str) -> Result<Self, String> {
+        let its = architecture(its);
         match &self.values.architecture {
-            Some(wanted) if wanted != architecture => Err(format!(
-                "the layer {layer} is for {architecture}, but the machine is to have {wanted}"
+            Some(wanted) if wanted != its => Err(format!(
+                "the layer {layer} is for {its}, but the machine is to have {wanted}"
             )),
             Some(_) => Ok(self),
             None => {
-                self.values.architecture = Some(architecture.to_owned());
+                self.values.architecture = Some(its.to_owned());
                 let from = format!("layer {layer}");
                 self.from.insert("architecture".to_owned(), from);
                 Ok(self)
@@ -106,16 +119,17 @@ impl Need {
         let has = |wanted: Option<f64>, there: Option<f64>| {
             wanted.is_none_or(|wanted| there.is_some_and(|there| there >= wanted))
         };
-        let is = |wanted: &Option<String>, there: &Option<String>| {
-            wanted
-                .as_ref()
-                .is_none_or(|wanted| there.as_ref() == Some(wanted))
+        let is = |wanted: Option<&str>, there: Option<&str>| {
+            wanted.is_none_or(|wanted| there == Some(wanted))
         };
         has(values.processors, size.processors.map(f64::from))
             && has(values.memory_gb, size.memory_bytes.map(gigabytes))
             && has(values.disk_gb, size.disk_bytes.map(gigabytes))
-            && is(&values.system, &size.system)
-            && is(&values.architecture, &size.architecture)
+            && is(values.system.as_deref(), size.system.as_deref())
+            && is(
+                values.architecture.as_deref().map(architecture),
+                size.architecture.as_deref().map(architecture),
+            )
     }
 
     /// The hours that it will take.
@@ -383,6 +397,30 @@ pub mod tests {
         assert!(error.contains("aarch64"), "{error}");
         let error = layered.with_layer("other", "x86_64").expect_err("both");
         assert!(error.contains("the layer other is for x86_64"), "{error}");
+    }
+
+    #[test]
+    fn processors_with_two_names_are_the_same() {
+        for (one, other) in [("arm64", "aarch64"), ("amd64", "x86_64")] {
+            for (wanted, has) in [(one, other), (other, one), (one, one)] {
+                let values = NeedConfig {
+                    architecture: Some(wanted.to_owned()),
+                    ..NeedConfig::default()
+                };
+                let need = Need::new([("flag", &values)], 1.0);
+                let there = Size {
+                    architecture: Some(has.to_owned()),
+                    ..size("there", 4, 8, None)
+                };
+                let another = Size {
+                    architecture: Some("riscv64".to_owned()),
+                    ..size("another", 4, 8, None)
+                };
+                let told = [another, there];
+                assert_eq!(chosen(&told, &[], &need), Ok("there".to_owned()));
+                need.with_layer("tools", has).expect("the same processors");
+            }
+        }
     }
 
     #[test]

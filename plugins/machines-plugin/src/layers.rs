@@ -160,12 +160,7 @@ fn architecture(name: &str, layer: &LayerConfig) -> Result<Option<String>, Strin
             "the machine layer {name} has an `architecture` that is none, such as `x86_64`"
         ));
     }
-    let same = match &**told {
-        "arm64" => "aarch64",
-        "amd64" => "x86_64",
-        other => other,
-    };
-    Ok(Some(same.to_owned()))
+    Ok(Some(crate::placement::size::architecture(told).to_owned()))
 }
 
 /// The processors that these layers need together, with the first layer that does.
