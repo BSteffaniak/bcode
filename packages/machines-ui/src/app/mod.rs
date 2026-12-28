@@ -42,7 +42,7 @@ use crate::{
     keymap::{Action, Keymap},
     live::Live,
     modal::{Modal, PAUSE},
-    operation::Operation,
+    operation::{Operation, Sent},
     panels::{Pane, Panels},
     rows::{self, Filter, Grouping, Only, Row, Target},
     section::Section,
@@ -264,6 +264,8 @@ pub struct MachinesUi {
     /// Texts that were begun for other agents.
     drafts: BTreeMap<SessionKey, String>,
     pub(crate) operations: Vec<Operation>,
+    /// Messages that no conversation has yet, the first one first.
+    pub(crate) sent: Vec<Sent>,
     /// Work that was described and not started, for when the form is opened again. The last one
     /// comes first.
     begun: Vec<Begun>,
@@ -379,6 +381,7 @@ impl MachinesUi {
             whole: None,
             drafts: BTreeMap::new(),
             operations: Vec::new(),
+            sent: Vec::new(),
             begun: Vec::new(),
             work: None,
             led: None,
@@ -1031,6 +1034,7 @@ impl MachinesUi {
         if let Some(notice) = self.talks.take() {
             self.say(notice, Tone::Note, now);
         }
+        self.leave_out_said(now);
         self.placed = Some(placed);
     }
 

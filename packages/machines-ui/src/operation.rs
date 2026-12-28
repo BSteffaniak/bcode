@@ -2,7 +2,7 @@
 use std::time::Instant;
 
 use crate::host::Outcome;
-use bcode_machines_ui_models::{Command, MachineKey, MachineStatus};
+use bcode_machines_ui_models::{Command, MachineKey, MachineStatus, SessionKey};
 use tokio::sync::oneshot;
 
 /// One command that was given, until it is done or its failure was seen.
@@ -24,6 +24,32 @@ pub struct Operation {
     pub enters: bool,
     /// What came of it and when, while its new machine or its session is not listed yet.
     pub outcome: Option<(Outcome, Instant)>,
+}
+
+/// A message that the conversation does not have yet.
+#[derive(Debug)]
+pub struct Sent {
+    pub session: SessionKey,
+    pub text: String,
+    /// Where the same was said before, if it was ([`crate::Transcript::said`]).
+    pub before: Option<u64>,
+    /// What sends it.
+    pub operation: u64,
+    /// When it had arrived.
+    pub arrived: Option<Instant>,
+}
+
+/// Whether a conversation has this text, of which it may show only the beginning and no control
+/// characters.
+#[must_use]
+pub fn is_same(said: &str, text: &str) -> bool {
+    let words = |text: &str| {
+        let text = text.replace(|letter: char| letter.is_control(), " ");
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let (said, text) = (words(said), words(text));
+    let begins = |begin: &str| !begin.is_empty() && text.starts_with(begin);
+    said == text || said.strip_suffix('…').is_some_and(begins)
 }
 
 impl Operation {

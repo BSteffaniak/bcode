@@ -190,6 +190,13 @@ pub trait Transcript: Send {
     /// Whether nothing of the session was read yet.
     fn is_empty(&self) -> bool;
 
+    /// Where in the session the user said this last, as a number that is higher for what comes later.
+    /// Until a message is there, the panel shows that it is on its way.
+    fn said(&self, text: &str) -> Option<u64> {
+        let _ = text;
+        None
+    }
+
     /// Draw into everything that `cx` may draw on.
     fn paint(&mut self, cx: &mut PaintCx<'_, '_>, now: Instant);
 

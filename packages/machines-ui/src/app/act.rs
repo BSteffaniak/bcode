@@ -13,7 +13,7 @@ use crate::{
     keymap::{Action, Scope},
     live::Phase,
     modal::{Confirm, Deed, Menu, Modal, Offer, Own, PAUSE, Palette, Told},
-    operation::Operation,
+    operation::{Operation, Sent},
     panels::Pane,
     rows::Target,
     section::Section,
@@ -682,6 +682,12 @@ impl MachinesUi {
         let Some(at) = self.operations.iter().position(|one| one.id == id) else {
             return;
         };
+        if result.is_err() {
+            // It is offered again where it was written.
+            self.sent.retain(|one| one.operation != id);
+        } else if let Some(sent) = self.sent.iter_mut().find(|one| one.operation == id) {
+            sent.arrived = Some(now);
+        }
         match result {
             Ok(outcome)
                 if self.operations[at].enters
@@ -745,7 +751,10 @@ impl MachinesUi {
                 let operation = &mut self.operations[at];
                 operation.failure = Some(error.message.clone());
                 operation.cancel = None;
-                let text = format!("{}: {}", operation.name, operation.text());
+                let mut text = format!("{}: {}", operation.name, operation.text());
+                if matches!(operation.command, Command::Message { .. }) {
+                    text.push_str(". What you wrote is still there");
+                }
                 let command = operation.command.clone();
                 self.take_back(&command);
                 self.show_ended(&command, &error.message, true);
@@ -754,6 +763,15 @@ impl MachinesUi {
         }
         self.host.refresh(false);
         self.arrange();
+    }
+
+    /// Forget messages that their conversation has now, or could have by now.
+    pub(super) fn leave_out_said(&mut self, now: Instant) {
+        let talks = &self.talks;
+        self.sent.retain(|one| {
+            let over = (one.arrived).is_some_and(|at| now.saturating_duration_since(at) >= LISTED);
+            !over && talks.said(&one.session, &one.text) <= one.before
+        });
     }
 
     /// Ask again, and offer again what was written, when it did not arrive.
@@ -767,14 +785,18 @@ impl MachinesUi {
                 }
             }
             Command::Message { session, text } => {
+                // What was written since stays too, after it.
+                let with = |since: &str| match since.trim() {
+                    "" => text.clone(),
+                    _ => format!("{text}\n{since}"),
+                };
                 if self.followed.as_ref() == Some(session) {
-                    if typed(&self.composer).trim().is_empty() {
-                        self.composer = crate::form::text_state(text);
-                    }
+                    self.composer = crate::form::text_state(&with(&typed(&self.composer)));
                 } else {
-                    self.drafts
-                        .entry(session.clone())
-                        .or_insert_with(|| text.clone());
+                    let since = self.drafts.get(session).map_or("", |text| text);
+                    let text = with(since);
+                    self.drafts.insert(session.clone(), text);
+                    self.lay_out_texts();
                 }
             }
             _ => {}
@@ -932,6 +954,14 @@ impl MachinesUi {
                 self.writes = self.answered_by_text();
             } else {
                 self.composer = crate::form::text_state("");
+                let sent = Sent {
+                    session: session.clone(),
+                    text: text.clone(),
+                    before: self.talks.said(&session, &text),
+                    operation: self.next_operation,
+                    arrived: None,
+                };
+                self.sent.push(sent);
                 self.give(Command::Message { session, text }, now);
             }
             if let Some(page) = self.pages.get(&self.page) {

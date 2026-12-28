@@ -146,7 +146,18 @@ pub struct PanelView {
     /// Whether an empty row comes before what the panel is for.
     apart: bool,
     page: Page,
+    /// What the user wrote that the conversation does not have yet.
+    sent: Vec<SentView>,
     composer: Option<ComposerView>,
+}
+
+/// A message on its way.
+#[derive(Debug)]
+struct SentView {
+    lines: Vec<Line>,
+    /// At most so many rows of it.
+    rows: u64,
+    how: Line,
 }
 
 /// Where the user writes to an agent.
@@ -293,6 +304,9 @@ impl PanelView {
             Pane::Costs => Page::Facts(costs(ui, machine)),
             Pane::Machine | Pane::Machines => Page::Facts(facts(ui, machine, agent)),
         };
+        if pane.is_conversation() && !view.whole_ask {
+            view.sent = sent(ui, pane, rows, spin);
+        }
         let writable = agent.is_some() && MachinesUi::can_reach(machine);
         let writes = used && ui.focus == Focus::Composer && ui.page == *pane;
         if writes || writable && pane.is_conversation() && rows >= 15 && !view.whole_ask {
@@ -359,6 +373,32 @@ impl PanelView {
             });
         }
     }
+}
+
+/// What is on its way to the agent of this panel, the newest where there is little room.
+fn sent(ui: &MachinesUi, pane: &Pane, rows: u16, spin: &str) -> Vec<SentView> {
+    let styles = &ui.styles;
+    let session = ui.session_of(pane);
+    let all = (ui.sent.iter()).filter(|one| Some(&one.session) == session.as_ref());
+    let all: Vec<_> = all.collect();
+    let (most, rows) = if rows >= 15 { (3, 3) } else { (1, 1) };
+    let shown = all.iter().skip(all.len().saturating_sub(most));
+    shown
+        .map(|one| SentView {
+            lines: (one.text.lines())
+                .map(|line| styled(line.replace(char::is_control, " "), styles.strong()))
+                .collect(),
+            rows,
+            how: if one.arrived.is_some() {
+                styled(
+                    "  ✓ sent, and shown above once the agent begins with it",
+                    styles.success(),
+                )
+            } else {
+                styled(format!("  {spin} being sent"), styles.accent())
+            },
+        })
+        .collect()
 }
 
 /// Where to write to the agent of this panel.
@@ -1134,6 +1174,11 @@ pub fn pane<'a>(ui: &'a MachinesUi, frame: &'a Frame<'a>, pane: &Pane) -> PanelC
     }
     if !view.whole_ask {
         column = column.flex(Flex::from_element(1, page_view(ui, pane, &view.page)));
+    }
+    for one in &view.sent {
+        let symbol = styled("› ", styles.accent().add_modifier(Modifier::BOLD));
+        let text = SizeBox::from_element(beside(symbol, one.lines.clone())).max_height(one.rows);
+        column = (column.child(text)).child_element(one_line(one.how.clone()));
     }
     if let Some(composer) = &view.composer {
         let other = ui.pages.get(pane).filter(|_| !composer.used);

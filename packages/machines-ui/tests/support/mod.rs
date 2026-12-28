@@ -274,6 +274,8 @@ pub struct Drawn {
     pub has_focus: bool,
     pub notice: Option<String>,
     pub is_empty: bool,
+    /// What the user said, by its place in the session.
+    pub said: BTreeMap<u64, String>,
     pub due: Option<Instant>,
 }
 
@@ -310,6 +312,12 @@ impl Transcript for Drawer {
 
     fn is_empty(&self) -> bool {
         self.0.lock().unwrap().is_empty
+    }
+
+    fn said(&self, text: &str) -> Option<u64> {
+        let drawn = self.0.lock().unwrap();
+        let mut said = drawn.said.iter().rev();
+        said.find(|(_, said)| *said == text).map(|(at, _)| *at)
     }
 
     fn paint(&mut self, cx: &mut PaintCx<'_, '_>, _now: Instant) {

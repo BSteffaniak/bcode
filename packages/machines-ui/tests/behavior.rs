@@ -181,7 +181,31 @@ fn a_message_goes_to_the_agent_and_comes_back_when_it_fails() {
         .send(Err(HostError::failed("no route")))
         .expect("waited for");
     panel.settle();
-    assert!(panel.text().contains("quit the loop"));
+    let text = panel.text();
+    assert!(text.contains("quit the loop") && !text.contains("being sent"));
+    assert!(text.contains("no route"), "{text}");
+}
+
+#[test]
+fn a_message_that_failed_and_what_was_written_since_are_both_kept() {
+    let mut one = machine("one");
+    one.agents = vec![agent("a", "Fix the cart", Doing::Working)];
+    let mut panel = Panel::with(fleet(vec![one]), WIDE);
+    panel.keys("m");
+    panel.paste("quit the loop");
+    panel.keys("enter");
+    panel.paste("then run the tests");
+    let given = panel.given().pop().expect("a message");
+    let failed = HostError::failed("no route");
+    given.done.send(Err(failed)).expect("waited for");
+    panel.settle();
+    panel.keys("enter");
+    let commands = panel.commands();
+    assert!(
+        matches!(&commands[..], [Command::Message { text, .. }]
+            if text == "quit the loop\nthen run the tests"),
+        "{commands:?}"
+    );
 }
 
 #[test]

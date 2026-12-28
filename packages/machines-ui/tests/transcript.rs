@@ -3,7 +3,7 @@ mod support;
 
 use std::sync::{Arc, Mutex};
 
-use bcode_machines_ui::TranscriptState;
+use bcode_machines_ui::{Outcome, TranscriptState, models::Doing};
 use bmux_tui::{
     buffer::Buffer,
     event::{MouseButton, MouseEventKind},
@@ -208,4 +208,46 @@ fn two_panels_draw_two_conversations_and_only_what_can_be_seen_is_followed() {
     panel.keys("ctrl+w z ctrl+w 2");
     assert_eq!(followed(), 2);
     assert_eq!(drawn.lock().unwrap().opened.len(), 2);
+}
+
+#[test]
+fn a_message_is_shown_at_once_until_the_conversation_has_it() {
+    for size in [(140, 40), (80, 30), (60, 24)] {
+        let drawn = Arc::<Mutex<Drawn>>::default();
+        // The same was said before.
+        let again = (3, "go on".to_owned());
+        drawn.lock().unwrap().said = [again].into();
+        let mut host = FakeHost::new();
+        host.drawn = Some(Arc::clone(&drawn));
+        let mut panel = Panel::new(host, size);
+        let mut one = support::machine("one");
+        one.agents = vec![support::agent("a", "Fix the cart", Doing::Working)];
+        panel.show(support::fleet(vec![one]));
+        panel.pause();
+        panel.keys("m");
+        panel.paste("go on");
+        panel.keys("enter");
+        let given = panel.given().pop().expect("a message");
+        let text = panel.text();
+        assert!(
+            text.contains("› go on") && text.contains("being sent"),
+            "{text}"
+        );
+
+        given.done.send(Ok(Outcome::default())).expect("waited for");
+        panel.settle();
+        let text = panel.text();
+        assert!(
+            text.contains("› go on") && text.contains("✓ sent"),
+            "{text}"
+        );
+
+        drawn.lock().unwrap().said.insert(9, "go on".to_owned());
+        panel.settle();
+        let text = panel.text();
+        assert!(
+            !text.contains("› go on") && !text.contains("✓ sent"),
+            "{text}"
+        );
+    }
 }

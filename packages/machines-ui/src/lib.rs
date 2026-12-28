@@ -35,5 +35,6 @@ pub use host::{
     Cancel, Feed, FeedEvent, FeedState, HostError, HostFuture, HostTask, MachinesHost, Outcome,
     Progress, Redraw, Transcript, TranscriptState,
 };
+pub use operation::is_same;
 pub use panels::Pane;
 pub use rows::Grouping;

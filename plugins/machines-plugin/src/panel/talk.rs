@@ -4,6 +4,7 @@
 //! what is not known is passed over, and never keeps the rest from being shown.
 use bcode_harness_models::HARNESS_USAGE_LIMIT_DIAGNOSTIC;
 use bcode_machines_ui::models::{Conversation, Entry, Speaker};
+use bcode_session_models::{SessionEvent, SessionEventKind};
 use serde_json::Value;
 
 /// Most entries that are shown of a conversation.
@@ -163,6 +164,24 @@ impl Talk {
         entries.drain(..beyond);
         talk.conversation.earlier = !whole || beyond > 0;
         Some(talk)
+    }
+
+    /// What the user said with this event, if that is what it tells.
+    pub fn said_in(event: &SessionEvent) -> Option<String> {
+        // Others are many, and some are large.
+        let may = matches!(
+            event.kind,
+            SessionEventKind::UserMessage { .. }
+                | SessionEventKind::SubmissionActivated { .. }
+                | SessionEventKind::ExternalSubmissionAccepted { .. }
+                | SessionEventKind::ExternalHarnessOperation { .. }
+        );
+        let event = may.then(|| serde_json::to_value(event).ok()).flatten()?;
+        let mut talk = Self::default();
+        talk.see(&event);
+        let mut entries = talk.conversation.entries.into_iter();
+        let said = entries.find(|entry| entry.speaker == Speaker::Person)?;
+        Some(said.text)
     }
 
     /// The last that was said by the agent.

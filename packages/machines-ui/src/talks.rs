@@ -5,11 +5,12 @@ use std::{
     time::Instant,
 };
 
-use bcode_machines_ui_models::{Conversation, SessionKey};
+use bcode_machines_ui_models::{Conversation, SessionKey, Speaker};
 
 use crate::{
     host::{MachinesHost, Transcript, TranscriptState},
     live::{Live, Phase},
+    operation::is_same,
     panels::Pane,
 };
 
@@ -67,6 +68,21 @@ impl Talks {
     pub fn transcript(&self, pane: &Pane) -> Option<&RefCell<Box<dyn Transcript>>> {
         let drawn = self.drawn.get(pane)?;
         drawn.transcript.as_ref().ok().filter(|_| !drawn.is_plain())
+    }
+
+    /// Where in a session the user said this last, as far as it is shown.
+    pub fn said(&self, session: &SessionKey, text: &str) -> Option<u64> {
+        let shown = (self.drawn.values()).filter(|drawn| drawn.session == *session);
+        let mut drawn = shown.filter(|drawn| !drawn.is_plain()).peekable();
+        if drawn.peek().is_some() {
+            let transcripts = drawn.filter_map(|drawn| drawn.transcript.as_ref().ok());
+            return transcripts.filter_map(|one| one.borrow().said(text)).max();
+        }
+        let entries = &self.of(Some(session)).snapshot()?.entries;
+        let said = entries.iter().filter(|one| one.speaker == Speaker::Person);
+        said.filter(|one| is_same(&one.text, text))
+            .filter_map(|one| one.at)
+            .max()
     }
 
     /// Why this panel shows plain text.

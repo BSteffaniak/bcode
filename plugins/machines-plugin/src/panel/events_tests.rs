@@ -551,12 +551,13 @@ async fn a_transcript_is_followed_only_when_it_is_wanted_and_tells_when_it_canno
     let (machines, _, watch) = watch(machines, true);
     round(&watch).await;
     let watch = Arc::new(watch);
+    let session = SessionId::new();
     let open = |name: &str| {
         let elsewhere = Elsewhere {
             bridges: Arc::default(),
             watch: Arc::clone(&watch),
             machine: key(&watch, name),
-            session: SessionId::new(),
+            session,
             reads: Arc::default(),
         };
         let runtime = tokio::runtime::Handle::current();
@@ -577,6 +578,17 @@ async fn a_transcript_is_followed_only_when_it_is_wanted_and_tells_when_it_canno
     new.set_followed(true);
     polled(&mut new, |one| !one.is_empty()).await;
     assert_eq!(new.state(), TranscriptState::Followed);
+    // It tells where the user said something last.
+    assert_eq!(new.said("go on"), None);
+    let by_user = |sequence| {
+        let mut event = said(session, sequence, "");
+        let client = bcode_session_models::ClientId::new();
+        event["kind"] = json!({"user_message": {"client_id": client, "text": "go on"}});
+        event
+    };
+    let events = [by_user(4), said(session, 5, "go on"), by_user(6)];
+    tell(machines, "new", "o1", &events);
+    polled(&mut new, |one| one.said("go on\n") == Some(6)).await;
     // Without anybody who looks the connection ends, and it is made again for the next.
     new.set_followed(false);
     let asked = |what: &str| {

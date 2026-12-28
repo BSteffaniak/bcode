@@ -1,17 +1,18 @@
 //! A session of a machine as Bcode draws sessions, with the transcript that its terminal interface
 //! lends ([`bcode_plugin_sdk::tui::transcript`]).
-use super::{events::Bridges, watch::Watch};
-use bcode_machines_ui::{Redraw, Transcript, TranscriptState, models::MachineKey};
+use super::{events::Bridges, talk::Talk, watch::Watch};
+use bcode_machines_ui::{Redraw, Transcript, TranscriptState, is_same, models::MachineKey};
 use bcode_plugin_sdk::tui::transcript::{
     ForeignTranscript, TranscriptHistoryFuture, TranscriptLender, TranscriptRequest,
     TranscriptSource, TranscriptUpdate,
 };
-use bcode_session_models::{SessionHistoryQuery, SessionId};
+use bcode_session_models::{SessionEvent, SessionHistoryQuery, SessionId};
 use bmux_tui::{
     event::{Event, EventOutcome, MouseEventKind},
     paint::PaintCx,
 };
 use std::{
+    collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
@@ -19,6 +20,8 @@ use tokio::sync::mpsc;
 
 /// How many groups of updates wait for the panel to take them in.
 const WAITING: usize = 16;
+/// How much of what the user said is known here.
+const MOST_SAID: usize = 32;
 /// Between two looks whether to read again what could not be read.
 const LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
 
@@ -38,6 +41,29 @@ pub struct Reads {
     /// How often the user did something with the transcript.
     acts: u64,
     failed: Option<Failed>,
+    /// The newest that the user said, by its place in the session.
+    said: BTreeMap<u64, String>,
+}
+
+impl Reads {
+    /// Where the user said this last.
+    fn said(&self, text: &str) -> Option<u64> {
+        let mut said = self.said.iter().rev();
+        said.find(|(_, said)| is_same(said, text))
+            .map(|(at, _)| *at)
+    }
+
+    /// Note what the user said with these events.
+    fn note_said<'e>(&mut self, events: impl IntoIterator<Item = &'e SessionEvent>) {
+        for event in events {
+            if let Some(said) = Talk::said_in(event) {
+                self.said.insert(event.sequence, said);
+            }
+        }
+        while self.said.len() > MOST_SAID {
+            self.said.pop_first();
+        }
+    }
 }
 
 /// The last read, which failed.
@@ -93,7 +119,10 @@ impl TranscriptSource for Elsewhere {
                 why: why.clone(),
                 since,
             });
-            from.reads().failed = failed;
+            let mut reads = from.reads();
+            reads.failed = failed;
+            reads.note_said(page.iter().flat_map(|page| &page.events));
+            drop(reads);
             page
         })
     }
@@ -205,6 +234,11 @@ impl Transcript for Lent {
             self.state = state;
         }
         if !all.is_empty() {
+            let recorded = all.iter().filter_map(|update| match update {
+                TranscriptUpdate::Recorded(event) => Some(&**event),
+                _ => None,
+            });
+            self.of.reads().note_said(recorded);
             self.inner.update(all, now);
         }
         self.inner.poll(now) || changed
@@ -216,6 +250,10 @@ impl Transcript for Lent {
 
     fn is_empty(&self) -> bool {
         self.inner.is_empty()
+    }
+
+    fn said(&self, text: &str) -> Option<u64> {
+        self.of.reads().said(text)
     }
 
     fn paint(&mut self, cx: &mut PaintCx<'_, '_>, now: Instant) {
