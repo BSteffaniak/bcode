@@ -160,15 +160,22 @@ pub mod tests {
     use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
     use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
     use futures_util::future::BoxFuture;
-    use std::{path::PathBuf, sync::OnceLock};
+    use std::{cell::Cell, path::PathBuf};
 
-    /// The store of this test, which is one process.
-    pub static FILES: OnceLock<Files> = OnceLock::new();
+    thread_local! {
+        /// The store of this test, which runs on a thread of its own.
+        pub static FILES: Cell<Option<&'static Files>> = const { Cell::new(None) };
+    }
 
     /// A store that is a directory, whose links are files.
     pub struct Files(pub PathBuf);
 
     impl Files {
+        /// Have the only store of this test in a directory.
+        pub fn use_directory(directory: PathBuf) {
+            FILES.set(Some(Box::leak(Box::new(Self(directory)))));
+        }
+
         pub fn store(&self) -> Store<'_> {
             Store {
                 host: self,

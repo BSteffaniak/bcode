@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     find::tests::{Fake, Fakes},
     fleet::Fleet,
-    stores::tests::{FILES, Files},
+    stores::tests::Files,
 };
 
 /// Takes tasks.
@@ -28,7 +28,7 @@ async fn what_does_not_need_each_other_is_done_at_once() {
     reach[1] = format!("sleep 0.5; {}", reach[1]);
     let store = record::directory().with_file_name("store");
     std::fs::create_dir_all(store.join("work")).expect("directory");
-    FILES.get_or_init(|| Files(store));
+    Files::use_directory(store);
     let one = Fake {
         reach,
         delay: Duration::from_millis(300),

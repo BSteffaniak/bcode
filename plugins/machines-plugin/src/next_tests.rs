@@ -8,7 +8,7 @@ use crate::{
     fleet::Fleet,
     next::{Followed, follow, hand_over},
     placement::limits::Commitment,
-    stores::tests::{FILES, Files},
+    stores::tests::Files,
 };
 
 const WORKS: &str = "6e1d0c1a-0a55-4a52-8a3c-0d9f6f3b7a10";
@@ -115,7 +115,7 @@ impl There {
             .args(["-czf", "../work.tar.gz", "home", "sessions"])
             .status();
         assert!(packed.expect("tar").success());
-        FILES.get_or_init(|| Files(store));
+        Files::use_directory(store);
     }
 
     async fn hands_over(&self, at: u64) -> Result<(), String> {
