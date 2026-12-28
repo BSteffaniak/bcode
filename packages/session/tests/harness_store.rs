@@ -5157,28 +5157,53 @@ async fn fork_before(
     source: SessionId,
     sequence: u64,
 ) -> (String, SessionId) {
-    use bcode_session_models as models;
     let snapshot = sessions.session_derivation_snapshot(source).await.unwrap();
     let position = sessions
         .session_derivation_prompt_position(source, snapshot.generation, sequence)
         .await
         .unwrap();
+    let draft = Some(position.text.clone());
+    let fork = derive(
+        sessions,
+        snapshot,
+        position.cutoff_sequence,
+        Some(sequence),
+        draft,
+    );
+    (position.text, fork.await)
+}
+
+/// Copy the whole source, the way the session list does.
+async fn copy(sessions: &SessionManager, source: SessionId) -> SessionId {
+    let snapshot = sessions.session_derivation_snapshot(source).await.unwrap();
+    let last = snapshot.latest_sequence;
+    derive(sessions, snapshot, last, None, None).await
+}
+
+async fn derive(
+    sessions: &SessionManager,
+    source: bcode_session_models::SessionDerivationSourceSnapshot,
+    cutoff_sequence: u64,
+    selected_source_sequence: Option<u64>,
+    initial_draft: Option<String>,
+) -> SessionId {
+    use bcode_session_models as models;
     let operation_id = models::SessionDerivationOperationId::new();
     let outcome = sessions
         .derive_session(models::SessionDerivationRequest {
             version: models::SESSION_DERIVATION_CONTRACT_VERSION,
             operation_id,
             idempotency_key: operation_id.to_string(),
-            source: snapshot,
+            source,
             source_policy: models::SessionDerivationSourcePolicy::StablePrefix,
-            cutoff_sequence: position.cutoff_sequence,
+            cutoff_sequence,
             destination_working_directory: None,
             destination_name: None,
-            initial_draft: Some(position.text.clone()),
+            initial_draft,
             lineage: models::SessionDerivationLineage {
                 producer: "bcode.test".into(),
                 operation_kind: "bcode.test/fork".into(),
-                selected_source_sequence: Some(sequence),
+                selected_source_sequence,
             },
         })
         .await
@@ -5186,12 +5211,25 @@ async fn fork_before(
     let models::SessionDerivationTerminalOutcome::Succeeded { session, .. } = outcome else {
         panic!("fork failed: {outcome:?}");
     };
-    (position.text, session.id)
+    session.id
+}
+
+/// What was said in a session that no native agent owns, in order.
+async fn said_without_a_native_agent(sessions: &SessionManager, id: SessionId) -> Vec<String> {
+    use bcode_session_models::SessionEventKind;
+    let state = sessions.session_external_harness_state(id).await.unwrap();
+    assert!(state.is_none(), "the native session keeps its one owner");
+    (sessions.session_history(id).await.unwrap().into_iter())
+        .filter_map(|event| match event.kind {
+            SessionEventKind::UserMessage { text, .. }
+            | SessionEventKind::AssistantMessage { text } => Some(text),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]
-async fn prompts_delivered_to_a_native_agent_can_be_forked() {
-    use bcode_session_models::SessionEventKind;
+async fn the_conversation_with_a_native_agent_can_be_forked_and_copied() {
     let root = tempfile::tempdir().unwrap();
     let (sessions, owner) = execution_fixture(root.path()).await;
     let mut accepted = page(&owner);
@@ -5281,31 +5319,18 @@ async fn prompts_delivered_to_a_native_agent_can_be_forked() {
     for candidate in listed {
         let (draft, fork) = fork_before(&sessions, owner.session_id, candidate.sequence).await;
         assert_eq!(draft, candidate.preview);
-        let said = sessions
-            .session_history(fork)
-            .await
-            .unwrap()
-            .into_iter()
-            .filter_map(|event| match event.kind {
-                SessionEventKind::UserMessage { text, .. }
-                | SessionEventKind::AssistantMessage { text } => Some(text),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let said = said_without_a_native_agent(&sessions, fork).await;
         if draft == "execution" {
             assert_eq!(said, Vec::<String>::new());
         } else {
             assert_eq!(said, ["execution", "retained offline"]);
         }
-        // The native session keeps its one owner; the fork runs like any other session.
-        assert!(
-            sessions
-                .session_external_harness_state(fork)
-                .await
-                .unwrap()
-                .is_none()
-        );
     }
+    let copied = copy(&sessions, owner.session_id).await;
+    assert_eq!(
+        said_without_a_native_agent(&sessions, copied).await,
+        ["execution", "retained offline", "second prompt"]
+    );
 }
 
 /// What a glance at the fixture's session tells once `kinds` were observed, one page for each.

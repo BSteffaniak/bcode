@@ -106,7 +106,7 @@ impl SessionManager {
 
 /// Selects and adapts the source events of one derivation.
 ///
-/// Without a selected prompt every event passes unchanged.
+/// Without a selected prompt every event passes unchanged, except those of a native agent.
 pub struct PromptFork {
     source: SessionId,
     cutoff: u64,
@@ -119,6 +119,19 @@ pub struct PromptFork {
     open_permissions: Vec<String>,
     /// Latest native text, which a native result usually repeats.
     native_text: Option<String>,
+}
+
+/// Whether an event belongs to a native agent's session, which has only one owner.
+const fn is_native(kind: &SessionEventKind) -> bool {
+    matches!(
+        kind,
+        SessionEventKind::ExternalHarnessOperation { .. }
+            | SessionEventKind::ExternalBackendBound { .. }
+            | SessionEventKind::ExternalSubmissionAccepted { .. }
+            | SessionEventKind::ExternalDeliveryObserved { .. }
+            | SessionEventKind::ExternalObservationRecorded { .. }
+            | SessionEventKind::ExternalInteractionResponded { .. }
+    )
 }
 
 impl PromptFork {
@@ -143,6 +156,10 @@ impl PromptFork {
         // Queued work is the source's to run, exactly once. What it did is in the other events.
         if matches!(event.kind, SessionEventKind::WorkSubmissionChanged { .. }) {
             return Ok(Vec::new());
+        }
+        // The native session stays with the source, also when all of it is copied.
+        if is_native(&event.kind) {
+            return Ok(self.native_conversation(&event.kind));
         }
         if !self.selected {
             return Ok(vec![event.kind.clone()]);
@@ -190,14 +207,6 @@ impl PromptFork {
             }
             SessionEventKind::PermissionResolved { permission_id, .. } => {
                 self.open_permissions.retain(|open| open != permission_id);
-            }
-            SessionEventKind::ExternalHarnessOperation { .. }
-            | SessionEventKind::ExternalBackendBound { .. }
-            | SessionEventKind::ExternalSubmissionAccepted { .. }
-            | SessionEventKind::ExternalDeliveryObserved { .. }
-            | SessionEventKind::ExternalObservationRecorded { .. }
-            | SessionEventKind::ExternalInteractionResponded { .. } => {
-                return Ok(self.native_conversation(&event.kind));
             }
             _ => {}
         }
