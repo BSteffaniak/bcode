@@ -131,9 +131,7 @@ async fn a_new_machine_is_marked_and_has_the_size_that_was_asked_for() {
     let taken = it.sprites.create(&wanted("web")).await.expect_err("taken");
     assert!(taken.message.contains("already"), "{}", taken.message);
     // That one is not touched.
-    assert_eq!(machine.detail, None);
-    let listed = it.sprites.list().await.expect("listed");
-    assert_eq!((listed.len(), &listed[0].id), (1, &machine.id));
+    assert_eq!(it.sprites.list().await.expect("listed"), [machine]);
 }
 
 #[tokio::test]
@@ -141,9 +139,7 @@ async fn a_machine_whose_answer_was_lost_is_found_again() {
     let it = setup();
     it.fake.fail("POST /v1/sprites", Fault::Lose);
     let machine = it.sprites.create(&wanted("web")).await.expect("found");
-    assert_eq!(machine.detail, None);
-    let listed = it.sprites.list().await.expect("listed");
-    assert_eq!((listed.len(), &listed[0].id), (1, &machine.id));
+    assert_eq!(it.sprites.list().await.expect("listed"), [machine]);
     let changed = it.fake.world().changed();
     let creates = |line: &&String| line.starts_with("POST /v1/sprites {");
     assert_eq!(changed.iter().filter(creates).count(), 1);
@@ -192,9 +188,9 @@ async fn one_that_may_be_of_somebody_else_is_neither_taken_nor_removed() {
     let old = it.fake.world().add("bcode-old", "running");
     it.fake.world().wait(60);
     let plain = it.fake.world().add("bcode-plain", "running");
-    let mut world = it.fake.world();
-    world.sprites.get_mut("bcode-plain").expect("it").labels = Vec::new();
-    drop(world);
+    (it.fake.world().sprites.get_mut("bcode-plain"))
+        .expect("it")
+        .labels = Vec::new();
     for (name, look) in [
         ("old", "GET /v1/sprites/bcode-old"),
         ("plain", "GET /v1/sprites/bcode-plain"),
@@ -215,10 +211,8 @@ async fn one_that_may_be_of_somebody_else_is_neither_taken_nor_removed() {
             );
         }
     }
-    let world = it.fake.world();
-    assert!(old.ends_with(&world.get("bcode-old").id));
-    assert!(plain.ends_with(&world.get("bcode-plain").id));
-    drop(world);
+    assert!(old.ends_with(&it.fake.world().get("bcode-old").id));
+    assert!(plain.ends_with(&it.fake.world().get("bcode-plain").id));
 
     // One that was found is most likely ours, but that is not enough to remove it.
     it.fake.fail("POST /v1/sprites", Fault::Lose);
@@ -420,6 +414,7 @@ async fn looking_wakes_none_and_lost_memory_is_told() {
 async fn a_stop_that_ends_the_programs_says_so() {
     let it = setup();
     let id = it.fake.world().add("bcode-web", "running");
+    it.fake.world().now += 300;
     for (reason, told) in [
         ("memory_too_large", "too much memory"),
         ("network_policy", "network policy"),
@@ -438,11 +433,14 @@ async fn a_stop_that_ends_the_programs_says_so() {
         let woken = it.sprites.start(&id, 60).await.expect("started");
         assert!(woken.detail.expect("told").contains("from its disk"));
     }
-    // Nothing of a copy has ended, as nothing ran there before.
+    // There is nothing to tell about a new one, as nothing ran there before.
     let copied = it.sprites.create(&copy("new", &id)).await.expect("copied");
-    assert_eq!(copied.detail, None);
-    let detail = it.sprites.get(&copied.id).await.expect("found").detail;
-    assert!(!detail.expect("told").contains("ended"));
+    let made = it.sprites.create(&wanted("made")).await.expect("created");
+    for new in [copied, made] {
+        assert_eq!(new.detail, None);
+        let later = it.sprites.get(&new.id).await.expect("found");
+        assert_eq!(later.detail, None);
+    }
 }
 
 #[tokio::test]

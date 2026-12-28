@@ -157,8 +157,7 @@ impl World {
                 "cold" => "stopped",
                 other => other,
             };
-            sprite.last_start =
-                json!({ "at_ms": 1, "from": from, "reason": null, "resumed": resumed });
+            sprite.last_start = json!({ "at_ms": date(now).timestamp_millis(), "from": from, "reason": null, "resumed": resumed });
         }
         let kind = if resumed { "sprite_resumed" } else { "vm" };
         json!({ "type": kind, "from": from })
@@ -210,10 +209,11 @@ impl World {
             }
         }
         self.add(&name, "running");
+        let at = date(self.now + 2).timestamp_millis();
         let sprite = self.sprites.get_mut(&name).expect("sprite");
         sprite.config = body["config"].clone();
         sprite.last_start =
-            json!({ "at_ms": 1, "from": "stopped", "reason": null, "resumed": false });
+            json!({ "at_ms": at, "from": "stopped", "reason": null, "resumed": false });
         (201, self.shown(&name).to_string())
     }
 

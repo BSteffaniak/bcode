@@ -42,6 +42,8 @@ pub struct Sprite {
     status: String,
     created_at: String,
     #[serde(default, deserialize_with = "lenient")]
+    created_at_ms: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
     labels: Vec<String>,
     #[serde(default, deserialize_with = "lenient")]
     config: Option<Config>,
@@ -79,6 +81,8 @@ struct SpendLimit {
 
 #[derive(Clone, Debug, Deserialize)]
 struct LastStart {
+    #[serde(default, deserialize_with = "lenient")]
+    at_ms: Option<f64>,
     #[serde(default, deserialize_with = "lenient")]
     from: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
@@ -177,9 +181,13 @@ impl Sprite {
     /// off says that it resumed too, though its programs are gone.
     fn forgot(&self) -> Option<&'static str> {
         let start = self.last_start.as_ref()?;
+        let after = start.at_ms.zip(self.created_at_ms);
+        let is_first = after.is_some_and(|(start, made)| start - made < FIRST_START_MS);
         match (start.from.as_deref()?, start.resumed) {
             ("suspended", Some(true)) => None,
-            // A copy that never ran before starts so too, and cannot be told from others.
+            // Nothing ran on a new one before.
+            ("stopped", _) if is_first => None,
+            // A copy may start so later, too, and cannot be told from others.
             ("stopped", _) => Some("it started from its disk, without any program that ran before"),
             _ => Some("it started from its disk, so programs that ran before have ended"),
         }
@@ -554,6 +562,8 @@ impl Sprites {
 const SIGNED_OUT: &str = "not signed in; use `bcode machine login sprites`";
 /// What to know about one that sleeps without its memory.
 const ENDED: &str = "Fly.io did not keep its memory, so its programs have ended; its disk is kept";
+/// How soon after it was made a sprite starts for the first time. Making one starts it.
+const FIRST_START_MS: f64 = 120_000.0;
 const HOUR: f64 = 3600.0;
 const GIB: f64 = 1_073_741_824.0;
 
