@@ -984,6 +984,12 @@ impl ModelChange {
             .then(|| Self::new(session_id, model.model_id.clone()))
     }
 
+    /// The agent could not be resumed for it. By the next time somebody may have chosen otherwise.
+    fn withdraw(&self) {
+        self.requested
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     fn is_requested(&self) -> bool {
         self.requested.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -1060,6 +1066,9 @@ impl ManagedEntryNotes {
     /// `message` as the reason. Returns the message back when it already was read-only, and
     /// the journey ends instead.
     fn keep_readable(&mut self, message: String) -> Option<String> {
+        if let Some(change) = &self.change {
+            change.withdraw();
+        }
         if self.resume_unavailable.is_some() {
             return Some(message);
         }
@@ -1172,6 +1181,9 @@ async fn run_managed_reopen<W: Write + Send>(
         {
             Ok(prepared) => prepared,
             Err(error) => {
+                if let Some(change) = &notes.change {
+                    change.withdraw();
+                }
                 return Ok(ManagedJourneyEnd::Failed(format!(
                     "The managed conversation could not be attached ({error}). {}",
                     reopen_hint(&ManagedJourneyTarget {
@@ -1787,6 +1799,20 @@ mod managed_reattach_tests {
             other.contains("managed_session_storage_unavailable"),
             "{other}"
         );
+    }
+
+    #[test]
+    fn a_model_whose_resume_failed_is_not_asked_for_on_a_later_visit() {
+        let change = ModelChange::new(SessionId::new(), "other".into());
+        let visit = || ManagedEntryNotes {
+            change: Some(change.clone()),
+            ..ManagedEntryNotes::default()
+        };
+        let mut first = visit();
+        assert!(first.for_entry().change.is_some());
+        assert_eq!(first.keep_readable("not resumed".into()), None);
+        assert!(first.for_entry().change.is_none());
+        assert!(visit().for_entry().change.is_none());
     }
 
     #[tokio::test]
