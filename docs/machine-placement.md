@@ -91,7 +91,11 @@ a fresh look shows all of this, and what is not known counts as no:
 * No agent works, asks or waits there, no message is queued, and no session is open.
 * Nobody uses it in another way: no program there has a terminal, and no command of `shell` or `run` is active. These
   leave a mark on the machine that goes with them. Today's look sees Bcode's own sessions only.
-* No checkout has uncommitted files, stashes, or commits that no remote has.
+* No program runs there but the system's and Bcode's. A machine that is new and set up writes down what runs on it,
+  which is the system's. An agent that Bcode started stays after its turn and does not count, but what it started does.
+  What the system starts later counts too, since nobody can tell it apart. Without that list, the machine is left.
+* The task before was given no instructions of its own, and no other agent, since these stay with the machine.
+* No checkout, nor any worktree of one wherever it is, has uncommitted files, stashes, or commits that no remote has.
 * It has what the work needs, and enough time left. It is extended where its provider can and the limits allow it.
 
 **One that sleeps is woken for it**, when no awake one of that target will do: its place and cost are reserved first,
@@ -479,7 +483,9 @@ From `made` on, the machine counts as [above](#what-counts-at-once) until it is 
   is deleted, and a message says so.
 * **The next target is tried only when it is certain that no machine was made.** A lost answer is not a refusal.
   Without `machine-attempts/v1` every failure is unclear: Bcode stops, names the provider, and creates nothing else for
-  this task.
+  this task until its name is free, as below. Then a start from the queue, which nobody is there to repeat, is tried
+  **once** more, as a new start: the first one goes on to count for limits. After that the user decides with `queue
+  start` or `queue cancel`. A start whose command told the user of the failure is not repeated.
 * **`bcode machine queue release NAME`** gives up a start that stays unclear. It shows the provider's machines, says
   that one may have been made, and frees what was reserved. Without an unclear one, it stops counting the machine of
   that name, for one that was deleted where its provider cannot tell. It refuses while the provider lists that machine.
@@ -501,6 +507,8 @@ the end, while the agent works on:
 4. **When the new one is not ready in the last four minutes**, or nothing is free, the work is saved and the old machine
    ends, as today. It goes on when the new one is ready, or waits at the head of the queue. A message says so and for
    what.
+5. **When it cannot be made, or nobody knows whether it was,** the old machine is not deleted. It is used until its
+   provider ends it, and the saved work goes on once there is another one.
 
 **The name belongs to Bcode's own record**, as two machines exist for a while and a provider takes each name once. The
 new one is made under a free name such as `web-m2`, and the record says that it is to be `web`.
@@ -643,6 +651,10 @@ for this start, the command fails at once and lists the reasons.
 * **When it looks:** when a machine of its own ends, a period or plan renews, or the configuration changed. It
   asks a provider about room only when an entry waits for that, after 1 minute and then up to every 15.
 * **Exactly once:** the entry is claimed under the lock, and goes through the states above.
+* **Not for ever:** after a day, or `wait_hours`, an entry stays but nothing starts it any more, also one that waits for
+  a period or has work that moves on. The next command says so once, and `queue` and `list` always do. `queue start`
+  begins it or lets it wait for as long again.
+* **Limits bind in the background**, also for a place that was typed. Only `queue start` goes past them.
 * **Sign-ins:** the process has no terminal and not the variables of yours. When a credential cannot be read there,
   the entry stays, says so, and `queue start` in a terminal starts it.
 
