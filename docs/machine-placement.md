@@ -629,8 +629,13 @@ A machine that is short of memory or disk stops and starts with a larger size (s
 start, and in the background nobody passes them. One amount per hour holds for all hours of a machine, so that of the
 dearer size counts for those before too. When the machine keeps its size after all, the reservation is as before.
 
-Where its provider cannot do that, its work moves on as above, with the size named, long before the old machine ends.
-Nothing is taken from the old one until the new one is ready. When it cannot be made, the work stays and says why.
+The user agreed to one size at one place for one price. That is compared again before anything is reserved, and before
+the machine stops. When it is dearer or elsewhere, nothing is done and they are asked again.
+
+Where its provider cannot do that, its work moves on as above, with the size named, long before the old machine ends. The
+new one is made only at the target, or else the provider, of the old one, and the start waits when the chosen size costs
+more than was agreed to. Nothing is taken from the old one until the new one is ready and up to date. When it cannot be
+made, the work stays and says why. When the old one ends first, its work moves on without the wish for that size.
 
 ## What is stored
 

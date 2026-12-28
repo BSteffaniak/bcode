@@ -302,7 +302,7 @@ bcode machine send web --now "Stop, use the other API."
 bcode machine answer                  # list what agents ask
 bcode machine answer web ID           # all of one request
 bcode machine answer web ID --approve # or --deny, or --payload answer.json for a question
-bcode machine answer web size-up --approve # a larger size, for which Bcode itself asks; see below
+bcode machine answer web size-up-3f9a21c0 --approve # a larger size, for which Bcode itself asks; see below
 ```
 
 `wait` returns when an agent finishes, fails, ends at a usage limit, is interrupted or asks something, and
@@ -1295,13 +1295,14 @@ really the limit, Bcode notices, says so and offers a larger size:
 
 ```text
 web	boat	running, working, seen 1m ago, 3 programs were killed for lack of memory, of which it has 8.2 GB;
-`bcode machine answer boat/web size-up --approve` gives it the size large
+`bcode machine answer boat/web size-up-3f9a21c0 --approve` gives it the size large, which costs at most 0.30 USD an hour
 ```
 
 `list`, `status` and the control panel tell it, with the memory that the machine really has, which may be more than its
 provider says. It counts as too little when
 
-* a program was killed for lack of memory within the last day
+* programs were killed for lack of memory in two of these looks within the last day; one kill alone, which may be a test
+  that takes all there is, is only told
 * over nine tenths of the memory were in use while everything there waited for memory for a tenth of the last five minutes
 * less than 3 GB of the disk are free, and less than a tenth of it.
 
@@ -1314,12 +1315,16 @@ else. **It costs nothing more without your word:**
 | `size_up` | What happens |
 | --- | --- |
 | `"ask"`, without this setting | It gets the size by itself when that is known to cost no more. Otherwise you are asked. |
-| `"automatic"` | Also by itself when it costs more, up to `size_up_memory_gb` and `size_up_hourly`, of which one has to be there. Beyond them you are asked. |
+| `"automatic"` | Also by itself when it costs more, up to `size_up_memory_gb` and `size_up_hourly`, of which one has to be there. Beyond them, or when nobody knows the price, you are asked. |
 | `"off"` | Nothing happens and nobody asks. It is still told what is short. |
 
 You are also asked whenever the provider says that stopping or starting may lose something. The limits of the
-[rules](#rules) hold for the new size too. The control panel shows the question with what the agents ask. After a no,
-or when it did not work, nobody asks again for a day.
+[rules](#rules) hold for the new size too. The control panel shows the question at the machine. After a no, or when it
+did not work, nobody asks again for a day.
+
+**A yes is for what the question said:** this size, there, for that price. Each question has a name of its own, and an
+answer to an older one does nothing. When the price or the place is another one before the change begins, nothing is done
+and you are asked again. A yes for a machine that is off is kept, and it gets the size when it starts next.
 
 By hand it is one command for every provider:
 
@@ -1330,24 +1335,28 @@ bcode machine start web --size large # one that is off
 bcode machine task web "Run all tests." --size large   # first the size, then the task; the same with `open`
 ```
 
-What an agent on this computer types asks you first when it may cost more, also with `--yes`. It cannot approve that
-either.
+Without a terminal, a size that may cost more or that moves the work needs `--yes`. What an agent on this computer types
+asks you first then, also with `--yes`. It cannot approve that either.
 
 This is what happens then:
 
 1. Agents that work are told that the machine stops soon, and to bring what they do to a point from which it can go on.
-   It stops once none works, after 15 minutes at the latest. A machine that somebody has open is left alone unless you
-   agreed.
+   It stops once none works and nobody has it open, after 15 minutes at the latest. Right before that it is looked at
+   again: one that somebody has open stays on, and you are asked, unless you agreed already. Then its terminals end too.
 2. Work is saved, where that is set up, and what the agents still run is written down.
 3. The machine stops, and starts with the new size and its old disk, for the time that it had left.
 4. The agents go on in the same sessions. One message tells each what changed and which of its commands were cut off.
 
 Each step is written down before it is done, so that another process goes on from there when this computer was off.
 **When a step fails, the machine starts with the size that it had**, and you and its agents are told why. When even
-that fails, it is tried again for a day, and the disk is there.
+that fails, it is tried again for a day, and the disk is there. `list`, `status` and the panel say so until it runs or you
+`stop` it, and its agents hear of it once you start it. Agents that cannot be told at once are told later.
 
 Where the provider cannot change a machine, as with E2B, the work [moves on](#machines-that-run-out-of-time) to a new,
-larger one, which gets ready meanwhile. That needs a store, and what Git ignores does not move, so you are always asked.
+larger one with the same provider, which gets ready meanwhile. That needs a store, and what Git ignores does not move, so
+you are always asked. Until the new one is ready the old one is like any other: it stops when nobody uses it, and its work is
+saved before it ends. Its agents are told only once the new one is right for the work, and when that fails, only one of
+the two is left.
 The old machine is deleted once the new one has everything. The computers you `add` keep their size.
 
 ## Configuration
