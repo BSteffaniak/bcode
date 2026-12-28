@@ -5,6 +5,7 @@ use crate::{
     config::local_path,
     ending::{self, Agreed, Lost},
     find::find,
+    placement::going::For,
     providers::{Provider, Providers},
     rest::{self, Used},
     run::Printed,
@@ -226,9 +227,12 @@ impl Side {
 
     async fn on(provider: &Provider<'_>, machine: Machine) -> Result<Self, String> {
         rest::start_if_stopping(provider, &machine).await?;
-        let (used, machine) = rest::keep_running(provider, &machine).await?;
+        let (used, machine) = rest::keep_running(provider, &machine, For::Moment).await?;
         let reach = provider.reach(&machine.id, false).await?;
-        Ok(Self { reach, _used: used })
+        Ok(Self {
+            reach,
+            _used: Some(used),
+        })
     }
 
     /// Run a script with these names set. A connection may begin in a shell that is no POSIX shell.

@@ -113,7 +113,7 @@ pub fn table(decision: &Decision, need: &Need) -> String {
         for warning in &one.warnings {
             let _ = writeln!(notes, "{name}: against a rule: {warning}");
         }
-        if one.ends.as_deref() != Some("stops") {
+        if one.is_estimated() {
             let _ = writeln!(
                 notes,
                 "{name}: it does not end its machines at their time, so what they cost is estimated"
@@ -155,7 +155,10 @@ fn row(rank: usize, one: &Candidate) -> String {
         one.target.name,
         amount(one.about),
         amount(one.at_most),
-        one.left.as_deref().unwrap_or("not known")
+        match &one.left {
+            Some(left) if one.is_estimated() => format!("{left}, estimated"),
+            left => left.clone().unwrap_or_else(|| "not known".to_owned()),
+        }
     )
 }
 

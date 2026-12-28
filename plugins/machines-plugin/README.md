@@ -665,8 +665,10 @@ need = { processors = 4, memory_gb = 8 }
 * **What providers tell is kept for a moment:** sizes and prices for an hour, what is left of a plan for a minute, and
   room for 20 seconds. When one is slow or fails, what it told last counts for ten more minutes, and the line says
   so. After that it is not known. Signing in and a change of your settings end that at once.
-* **Not yet:** `extend`, `start`, `prepare` and work that moves on count for limits but are never refused by them.
-  `prepare` counts for the configured target too, when that is at the same provider. Machines that are there already
+* **Going on counts too.** `extend`, `start`, and an agent that you `open` or give something to on a machine whose time
+  is over, first reserve the new time. Other commands reserve ten minutes, and again while they run. When a limit
+  forbids it, you get a warning and it goes on; an agent and the process in the background are refused.
+* **Not yet:** `prepare` and work that moves on count for limits but are never refused by them. `prepare` counts for the configured target too, when that is at the same provider. Machines that are there already
   are not used again for a new task.
 * **When a command is interrupted**, what it reserved is given back once it is certain that no machine was made. Until
   then its name is taken, and the next start names it. Where nobody can tell, the name is free again after ten minutes,
@@ -914,6 +916,14 @@ unpublished work, so keep it private. `save_work = true` also saves the work of 
 their disk, for `continue` to copy. Without it, that is done where a service may take back a machine that
 does too little, such as Oracle's free ones, once there is a store. `save_work = false` turns all of this off, and
 `auto_continue = false` leaves going on to you.
+
+**Not every service ends its machines.**
+
+* Where they fall asleep by themselves, the machine knows its end and falls asleep then, also when an agent still
+  works. `open`, `shell` and `run` say so ten minutes before, in a terminal as a notification of that, and end with
+  it. `bcode machine extend NAME --hours 2` goes on. An agent only begins once the machine knows its end.
+* Where a service does not say that it ends them, the process in the background stops machines at their time, while
+  this computer runs. One that would lose its work with that goes on, and you are told.
 
 ## Usage limits
 

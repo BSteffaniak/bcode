@@ -82,7 +82,11 @@ pub async fn attached(
 ) -> Result<std::process::ExitStatus, String> {
     let failed = |error| format!("could not run {}: {error}", reach.program);
     let mut program = tokio::process::Command::new(&reach.program);
-    program.args(&reach.args).args(command);
+    program
+        .args(&reach.args)
+        .args(command)
+        // Whoever stops waiting ends the connection.
+        .kill_on_drop(true);
     if terminal {
         return program.status().await.map_err(failed);
     }

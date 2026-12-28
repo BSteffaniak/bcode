@@ -6,6 +6,7 @@ use crate::{
     cli::{given_text, printable, start_again, stopped, summaries},
     config::Settings,
     look::{self, At},
+    placement::going::For,
     providers::{Provider, Providers},
     record::{self, Named},
     rest,
@@ -156,7 +157,7 @@ pub async fn send(providers: &Providers<'_>, options: Send) -> Result<(), String
         .in_state(&which, &[MachineState::Running])
         .each(|provider, machine| {
             Box::pin(async move {
-                let (_used, machine) = rest::keep_running(provider, &machine).await?;
+                let (_used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
                 let on = &provider.info.provider_id;
                 let mut wanted: Vec<_> = sessions
                     .iter()
@@ -284,7 +285,7 @@ pub async fn go_on(
                 } else {
                     machine
                 };
-                let (_used, machine) = rest::keep_running(provider, &machine).await?;
+                let (_used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
                 let stdin = if text.is_some() { " --stdin" } else { "" };
                 let command = login(&format!(
                     "bcode session go-on --all --json{stdin} 2>&1\necho \"{STATUS}$?\""
@@ -448,7 +449,7 @@ pub async fn answer(providers: &Providers<'_>, options: Answer) -> Result<(), St
         return Err("name the one machine whose agent asked".to_owned());
     }
     let (provider, machine) = crate::find::find(providers, &which.names[0]).await?;
-    let (_used, machine) = rest::keep_running(provider, &machine).await?;
+    let (_used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
     let mut payload = Vec::new();
     let reply = options.reply;
     let kind = if reply.approve || reply.deny {

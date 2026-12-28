@@ -7,7 +7,7 @@ use crate::{
     cli::{Continue, Create, Fresh, able_to_replace, create, now, settings_of},
     config::{MachinesConfig, Settings},
     find::{Answers, Looked, Purpose, find, look_up},
-    placement::starts::Starts,
+    placement::{going::For, starts::Starts},
     providers::{Provider, Providers},
     record::{self, Named, Record},
     rest, setup, stores,
@@ -254,7 +254,7 @@ pub async fn go_on(
         Box::pin(create(client, providers, settings, new)).await?;
     }
     let (owner, machine) = find(providers, &target).await?;
-    let (_used, machine) = rest::keep_running(owner, &machine).await?;
+    let (_used, machine) = rest::keep_running(owner, &machine, For::Agent).await?;
     let restored = work::restore(&store, &work, owner, &machine)
         .await
         .map_err(|error| {
@@ -348,7 +348,7 @@ async fn running(
             "{name} is still there; name the new machine with --as"
         ));
     }
-    let (_used, machine) = rest::keep_running(owner, &machine).await?;
+    let (_used, machine) = rest::keep_running(owner, &machine, For::Moment).await?;
     // That may have changed it.
     let mut record = record::load(&owner.info.provider_id, &machine).unwrap_or_default();
     all_saved(owner, &machine, &mut record).await?;
@@ -414,6 +414,11 @@ fn moves_at(work: &Work, record: &Record) -> u64 {
     record.resting.as_ref().map_or(0, |resting| resting.until)
 }
 
+/// Whether this is that process, or was started by it, so that nobody typed the command.
+pub fn is_background() -> bool {
+    std::env::var_os(WATCHED).is_some()
+}
+
 /// Start the process that moves work on when there is some to wait for. It may have ended since,
 /// as with this computer.
 pub fn wake() {
@@ -423,9 +428,10 @@ pub fn wake() {
         record::with_work().iter().any(moves)
             || (record::known_all().iter()).any(|(_, record)| rest::is_watched(record, now))
             || Starts::here().need_care(now)
+            || !Starts::here().to_end(now).is_empty()
     };
     // What that process starts must not start another one.
-    if std::env::var_os(WATCHED).is_none()
+    if !is_background()
         && waits()
         && let Err(error) = start_watch()
     {
@@ -511,6 +517,8 @@ pub async fn watch() -> Result<(), String> {
                     Some((at, ["rest".to_owned(), known.plugin?, known.id]))
                 }),
         );
+        let ending = Starts::here().to_end(clock).into_iter();
+        tasks.extend(ending.map(|one| (one.at, ["end".to_owned(), one.provider, one.machine])));
         // An update replaced the program: the next one started takes over.
         let has_starts = Starts::here().need_care(clock);
         if tasks.is_empty() && !has_starts || !program.exists() {

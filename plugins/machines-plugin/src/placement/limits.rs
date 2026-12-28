@@ -259,7 +259,7 @@ pub fn check(
     };
     let mut over = None;
     // Each part of its time has to pass in its own period.
-    let mut at = new.awake.first().map_or(now, |(from, _)| *from);
+    let mut at = new.awake.first().map_or(now, |(from, _)| *from).max(now);
     while at < new.ends() {
         let window = period(per, at);
         let own = new.amount_in(&limit.unit, window).map_err(unknown)?;

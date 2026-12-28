@@ -569,6 +569,9 @@ impl Provider<'_> {
         // One that fails to tell has machines that are off, which nothing wakes by accident.
         let found = self.call::<sleep::client::AsleepEndpoint>(&()).await;
         let ids = found.map_or_default(|found| found.ids);
+        for id in &ids {
+            self.note(id, |starts, own| starts.sleeps(own, id, crate::cli::now()));
+        }
         *self.asleep.lock().unwrap_or_else(PoisonError::into_inner) = ids.into_iter().collect();
     }
 
