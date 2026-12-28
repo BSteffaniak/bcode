@@ -26,13 +26,21 @@ pub struct Operation {
     pub outcome: Option<(Outcome, Instant)>,
 }
 
+/// What a conversation told that the user said.
+#[derive(Clone, Copy, Debug)]
+pub struct Known {
+    pub said: Said,
+    /// It was shown as plain text, which counts places in another way than a transcript.
+    pub is_plain: bool,
+}
+
 /// A message that the conversation does not have yet.
 #[derive(Debug)]
 pub struct Sent {
     pub session: SessionKey,
     pub text: String,
     /// Where the same was said before, if it was, as far as that was known.
-    pub before: Option<u64>,
+    pub before: Option<Known>,
     /// When it was written, in seconds since the Unix epoch.
     pub at: u64,
     /// What sends it.
@@ -79,11 +87,17 @@ const CLOCKS: u64 = 60;
 
 impl Sent {
     /// Whether this in its conversation is the message, and not the same text from before.
-    pub fn is(&self, said: Said) -> bool {
-        // Without one, the conversation may not have been known yet.
-        let is_new = || said.at.is_none_or(|at| at + CLOCKS >= self.at);
-        self.before
-            .map_or_else(is_new, |before| said.place > before)
+    pub fn is(&self, now: Known) -> bool {
+        // Without one before, the conversation may not have been known yet.
+        let is_recent = || now.said.at.is_none_or(|at| at + CLOCKS >= self.at);
+        self.before.map_or_else(is_recent, |before| {
+            if before.is_plain == now.is_plain {
+                return now.said.place > before.said.place;
+            }
+            // Only their times mean the same in both.
+            let times = before.said.at.zip(now.said.at);
+            times.map_or_else(is_recent, |(before, now)| now > before)
+        })
     }
 }
 

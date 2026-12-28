@@ -1005,7 +1005,7 @@ impl MachinesUi {
                 let sent = Sent {
                     session: session.clone(),
                     text: text.clone(),
-                    before: (self.talks.said(&session, &text)).map(|said| said.place),
+                    before: self.talks.said(&session, &text),
                     at: self.host.now(),
                     operation: self.next_operation,
                     arrived: None,

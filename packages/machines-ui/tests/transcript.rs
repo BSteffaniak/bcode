@@ -8,7 +8,7 @@ use std::{
 
 use bcode_machines_ui::{
     Outcome, TranscriptState,
-    models::{Doing, Fleet},
+    models::{Conversation, Doing, Entry, Fleet, Speaker},
 };
 use bmux_tui::{
     buffer::Buffer,
@@ -312,4 +312,46 @@ fn a_message_that_arrived_is_shown_for_as_long_as_the_agent_may_not_have_begun_w
     panel.show(with_agent(Doing::Finished));
     assert!(is_shown(&mut panel, 30));
     assert!(!is_shown(&mut panel, 40));
+}
+
+#[test]
+fn a_message_is_told_from_one_before_when_the_conversation_becomes_plain_text_or_a_transcript() {
+    let plain = |at: &[u64]| Conversation {
+        entries: (at.iter())
+            .map(|at| Entry {
+                at: Some(*at),
+                speaker: Speaker::Person,
+                text: "go on".to_owned(),
+            })
+            .collect(),
+        earlier: false,
+    };
+    // The same was said an hour ago, and what is sent now is said in a few seconds.
+    let (before, after) = (NOW - 3600, NOW + 5);
+    for begins_plain in [false, true] {
+        let (mut panel, drawn) = working();
+        let show = |panel: &mut Panel, is_plain: bool, is_there: bool| {
+            let mut told = drawn.lock().unwrap();
+            told.state = is_plain.then(|| TranscriptState::Unable("too old".to_owned()));
+            told.said = [(3, "go on".to_owned())].into();
+            told.said_at = Some(before);
+            if is_there {
+                told.said.insert(9, "go on".to_owned());
+                told.said_at = Some(after);
+            }
+            drop(told);
+            panel.settle();
+            let all = [before, after];
+            panel.say(plain(if is_there { &all } else { &all[..1] }));
+        };
+        show(&mut panel, begins_plain, false);
+        panel.keys("m");
+        panel.paste("go on");
+        panel.keys("enter");
+        assert!(panel.text().contains("being sent"));
+        show(&mut panel, !begins_plain, false);
+        assert!(panel.text().contains("being sent"), "{}", panel.text());
+        show(&mut panel, !begins_plain, true);
+        assert!(!panel.text().contains("being sent"), "{}", panel.text());
+    }
 }
