@@ -31,6 +31,48 @@ use tokio::sync::{mpsc, oneshot};
 
 type HostBinding = Arc<Mutex<Option<bmux_plugin_sdk::definition::PluginHostServices>>>;
 
+/// What dynamically loaded frontends answer on workers, beside their registries.
+#[derive(Clone, Default)]
+pub struct RemoteFrontends {
+    ready: bmux_tui_runtime::InvalidationSignal,
+    status: Arc<Mutex<std::collections::BTreeMap<String, Arc<super::status::RemoteStatus>>>>,
+}
+impl RemoteFrontends {
+    /// Requested whenever an answer waits for the frame loop.
+    pub(super) const fn ready(&self) -> &bmux_tui_runtime::InvalidationSignal {
+        &self.ready
+    }
+
+    /// Set up what the frontend of `plugin` declares.
+    fn register(
+        &self,
+        owner: &ProductExtensions,
+        plugin: &str,
+        declaration: &wire::Descriptor,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<(), String> {
+        if declaration.reports_status {
+            let reporter = super::status::RemoteStatus::start(
+                owner.clone(),
+                plugin.to_owned(),
+                self.ready.clone(),
+                runtime,
+            );
+            self.status
+                .lock()
+                .map_err(|_| "frontend reporters unavailable".to_owned())?
+                .insert(plugin.to_owned(), Arc::new(reporter));
+        }
+        Ok(())
+    }
+
+    /// The status reporter of `plugin`.
+    pub(super) fn status(&self, plugin: &str) -> Option<super::status::StatusReporter> {
+        let reporter = self.status.lock().ok()?.get(plugin).cloned()?;
+        Some(super::status::StatusReporter::Remote(reporter))
+    }
+}
+
 /// Retained views with the plugins that own them.
 pub type PluginViews = Vec<(String, Arc<RetainedFrontend>)>;
 
@@ -39,6 +81,7 @@ pub type PluginViews = Vec<(String, Arc<RetainedFrontend>)>;
 pub struct DynamicFrontendAdapter {
     runtime: tokio::runtime::Handle,
     views: Arc<Mutex<PluginViews>>,
+    remote: RemoteFrontends,
     bindings: Arc<Mutex<std::collections::BTreeMap<String, HostBinding>>>,
     // One lazily allocated budget shared by every selected frontend in this adapter.
     // Ordinary `tui-frontend` paths never initialize it.
@@ -52,6 +95,7 @@ impl DynamicFrontendAdapter {
         Self {
             runtime,
             views: Arc::new(Mutex::new(Vec::new())),
+            remote: RemoteFrontends::default(),
             bindings: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             completion_budget: Arc::new(std::sync::OnceLock::new()),
             completion_records: Arc::new(std::sync::OnceLock::new()),
@@ -98,6 +142,41 @@ impl DynamicFrontendAdapter {
         bindings.insert(plugin.to_owned(), binding);
         drop(bindings);
         Ok(())
+    }
+
+    /// The settlement session of a frontend that negotiated one.
+    fn correlated(
+        &self,
+        owner: &ProductExtensions,
+        descriptor: &ProductExtensionDescriptor,
+    ) -> Result<Option<Arc<CorrelatedFrontend>>, String> {
+        let versions = descriptor
+            .contracts
+            .iter()
+            .filter(|entry| entry.interface == wire::settlement::CONTRACT)
+            .map(|entry| entry.version)
+            .collect::<Vec<_>>();
+        if versions
+            .iter()
+            .any(|version| *version != wire::settlement::VERSION)
+        {
+            return Err("unsupported selected frontend settlement version; no fallback".to_owned());
+        }
+        Ok((!versions.is_empty()).then(|| {
+            Arc::new(CorrelatedFrontend {
+                adapter: self.clone(),
+                owner: owner.clone(),
+                session: uuid::Uuid::new_v4(),
+                sequence: tokio::sync::Mutex::new(0),
+                unresolved: AtomicBool::new(false),
+            })
+        }))
+    }
+
+    /// What the frontends of this adapter answer beside their registries.
+    #[must_use]
+    pub fn remote_frontends(&self) -> RemoteFrontends {
+        self.remote.clone()
     }
 
     /// Return the retained views constructed by this adapter, with the plugins that own them,
@@ -196,7 +275,7 @@ impl CorrelatedFrontend {
     }
 }
 
-async fn invoke(
+pub(super) async fn invoke(
     owner: &ProductExtensions,
     request: wire::Request,
 ) -> Result<wire::Response, String> {
@@ -253,30 +332,9 @@ impl PortableFrontendAdapter for DynamicFrontendAdapter {
             {
                 return Err("selected frontend registry exceeds budget".to_owned());
             }
-            if descriptor.contracts.iter().any(|entry| {
-                entry.interface == wire::settlement::CONTRACT
-                    && entry.version != wire::settlement::VERSION
-            }) {
-                return Err(
-                    "unsupported selected frontend settlement version; no fallback".to_owned(),
-                );
-            }
-            let correlated = descriptor
-                .contracts
-                .iter()
-                .any(|entry| {
-                    entry.interface == wire::settlement::CONTRACT
-                        && entry.version == wire::settlement::VERSION
-                })
-                .then(|| {
-                    Arc::new(CorrelatedFrontend {
-                        adapter: self.clone(),
-                        owner: owner.clone(),
-                        session: uuid::Uuid::new_v4(),
-                        sequence: tokio::sync::Mutex::new(0),
-                        unresolved: AtomicBool::new(false),
-                    })
-                });
+            let correlated = self.correlated(&owner, descriptor)?;
+            self.remote
+                .register(&owner, &descriptor.plugin_id, &declaration, &self.runtime)?;
             let mut registry = PluginTuiRegistry::default();
             registry.register_visual_adapter(
                 ["bcode.frontend.configuration"],

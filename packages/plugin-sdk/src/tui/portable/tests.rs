@@ -41,6 +41,13 @@ fn response_frames_roundtrip_nested_outcomes_and_sequence_payloads() {
         (contract::OP_CLOSE, Response::Applied),
         (contract::OP_PREPARE, Response::Applied),
         (contract::OP_INPUT, Response::Stale { revision: 7 }),
+        (
+            contract::OP_REPORT_STATUS,
+            Response::StatusReport {
+                output: b"\x1b]2;title\x07".to_vec(),
+                leave: vec![0xff, 0],
+            },
+        ),
     ];
     for (operation, response) in responses {
         let frame = response.frame(operation.as_str()).unwrap();
@@ -80,6 +87,34 @@ fn messages_of_a_drain_are_bounded() {
     assert!(messages.iter().all(|message| message.len() <= 1024));
 }
 
+/// A cut report would end within a control sequence, so a longer one is refused by both sides.
+#[test]
+fn an_oversized_status_report_is_refused() {
+    let operation = contract::OP_REPORT_STATUS;
+    let report = |length| Response::StatusReport {
+        output: Vec::new(),
+        leave: vec![b'x'; length],
+    };
+    assert!(
+        report(MAX_STATUS_REPORT_BYTES)
+            .frame(operation.as_str())
+            .is_ok()
+    );
+    assert!(
+        report(MAX_STATUS_REPORT_BYTES + 1)
+            .frame(operation.as_str())
+            .is_err()
+    );
+    let sent = crate::definition::extensions::endpoint_extension_response::<
+        contract::client::ReportStatusEndpoint,
+    >(&contract::StatusReport {
+        output: vec![b'x'; MAX_STATUS_REPORT_BYTES + 1],
+        leave: Vec::new(),
+    })
+    .unwrap();
+    assert!(Response::decode(operation.as_str(), &sent).is_err());
+}
+
 #[test]
 fn requests_roundtrip_as_their_operation_calls() {
     let resource = uuid::Uuid::new_v4();
@@ -103,6 +138,14 @@ fn requests_roundtrip_as_their_operation_calls() {
         },
         Request::Command { id: "run".into() },
         Request::DrainText,
+        Request::ReportStatus {
+            status: PluginTuiSessionStatus {
+                title: Some("界".to_owned()),
+                state: PluginTuiSessionState::Failed {
+                    reason: "no quota".to_owned(),
+                },
+            },
+        },
     ];
     for request in requests {
         let decoded = Request::decode_call(&request.call().unwrap()).unwrap();

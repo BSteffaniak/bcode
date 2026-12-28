@@ -66,4 +66,4 @@ with an error, BMUX drops the report on its own, but the title stays until somet
 
 The TUI side knows nothing of BMUX: a plugin with a terminal frontend registers a
 `PluginTuiStatusReporter`, and declares `tui_frontend = true` if it has no other terminal
-contribution. Dynamically loaded frontends cannot register one yet.
+contribution.

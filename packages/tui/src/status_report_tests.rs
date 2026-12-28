@@ -1,7 +1,6 @@
-use std::cell::Cell;
 use std::io::Write;
-use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bcode_plugin_sdk::tui::{PluginTuiRegistry, PluginTuiSessionStatus, PluginTuiStatusReporter};
 use bcode_session_models::{ModelTurnOutcome, SessionEvent, SessionEventKind, SessionId};
@@ -63,14 +62,14 @@ type        = "native"
 
 /// The terminal of a program that shows Bcode. It never answers, and it can break.
 #[derive(Default)]
-struct Listener {
+pub struct Listener {
     bytes: Vec<u8>,
-    broken: Rc<Cell<bool>>,
+    broken: Arc<AtomicBool>,
 }
 
 impl Write for Listener {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.broken.get() {
+        if self.broken.load(Ordering::Relaxed) {
             return Err(std::io::ErrorKind::BrokenPipe.into());
         }
         self.bytes.extend_from_slice(bytes);
@@ -82,10 +81,8 @@ impl Write for Listener {
     }
 }
 
-/// Reports written since the last call.
-fn reports(terminal: &mut Terminal<&mut Listener>) -> Vec<String> {
-    let output =
-        String::from_utf8_lossy(&std::mem::take(&mut terminal.writer_mut().bytes)).into_owned();
+/// Reports in `output`.
+fn reports(output: &str) -> Vec<String> {
     output
         .split('<')
         .skip(1)
@@ -108,17 +105,22 @@ fn model() -> BcodeRuntimeModel {
     model
 }
 
-fn step(model: &mut BcodeRuntimeModel, terminal: &mut Terminal<&mut Listener>) -> Vec<String> {
+/// Update the program and present its frame. Returns what was written.
+pub fn frame(model: &mut BcodeRuntimeModel, terminal: &mut Terminal<&mut Listener>) -> String {
     model
         .update(bmux_tui_runtime::RuntimeEvent::Message(
             BcodeRuntimeMessage::TelemetryFlushDue,
         ))
         .expect("update");
     let _ = bcode_runtime_presenter(terminal).present(model);
-    reports(terminal)
+    String::from_utf8_lossy(&std::mem::take(&mut terminal.writer_mut().bytes)).into_owned()
 }
 
-fn permission() -> bcode_session_view_models::PermissionView {
+fn step(model: &mut BcodeRuntimeModel, terminal: &mut Terminal<&mut Listener>) -> Vec<String> {
+    reports(&frame(model, terminal))
+}
+
+pub fn permission() -> bcode_session_view_models::PermissionView {
     serde_json::from_value(serde_json::json!({
         "permission_id": "p1",
         "tool_call_id": "call",
@@ -353,11 +355,11 @@ async fn an_exit_is_reported_with_the_last_frame() {
 #[tokio::test]
 async fn a_listener_that_breaks_leaves_the_session_as_it_is() {
     let mut listener = Listener::default();
-    let broken = Rc::clone(&listener.broken);
+    let broken = Arc::clone(&listener.broken);
     let mut terminal = Terminal::new(&mut listener, Rect::new(0, 0, 80, 24));
     let mut model = model();
     assert_eq!(step(&mut model, &mut terminal), ["Some(Idle)"]);
-    broken.set(true);
+    broken.store(true, Ordering::Relaxed);
     model
         .chat
         .app
@@ -367,7 +369,7 @@ async fn a_listener_that_breaks_leaves_the_session_as_it_is() {
         *model.chat.app.activity(),
         ActivityState::PreparingModelRequest
     );
-    broken.set(false);
+    broken.store(false, Ordering::Relaxed);
     model.chat.app.set_activity_for_test(ActivityState::Idle);
     assert_eq!(step(&mut model, &mut terminal), ["Some(Idle)"]);
     drop(terminal);

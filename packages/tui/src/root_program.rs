@@ -50,6 +50,8 @@ pub enum BcodeRuntimeMessage {
     ArtifactFetchCompleted(Box<ActiveArtifactFetchCompletion>),
     /// Plugin surface host invalidation became pending.
     PluginSurfaceInvalidated,
+    /// A dynamically loaded frontend answered.
+    FrontendReady,
     /// Completed Bcode-owned background effect.
     EffectCompleted(Box<TuiEffectResult>),
     /// Model switcher work reported, for the switcher opened as `generation`.
@@ -142,6 +144,7 @@ impl BcodeRuntimeMessage {
             | Self::ArtifactFetchCompleted(_)
             | Self::ComposerSearchCompleted(_)
             | Self::PluginSurfaceInvalidated
+            | Self::FrontendReady
             | Self::EffectCompleted(_)
             | Self::ModelSwitcher { .. }
             | Self::TranscriptV2Visual(_)
@@ -341,6 +344,8 @@ pub struct BcodeRuntimeModel {
     pub exit_requested: bool,
     pub(crate) resurrection: Option<super::resurrection::Publisher>,
     status_report: super::status_report::StatusReport,
+    /// The loaded plugins whose dynamically loaded frontends are waited for.
+    awaited_frontends: std::sync::Weak<super::plugin_tui::PluginTuiPresentation>,
     theme_input_signature: u64,
     theme_reload_at: Instant,
     child_watch_scope: Option<bcode_session_models::SessionActivityWatchScope>,
@@ -1365,6 +1370,7 @@ impl BcodeRuntimeModel {
             exit_requested: false,
             resurrection: None,
             status_report: super::status_report::StatusReport::default(),
+            awaited_frontends: std::sync::Weak::new(),
             theme_input_signature,
             theme_reload_at,
             child_watch_scope: None,
@@ -4247,7 +4253,49 @@ impl BcodeRuntimeModel {
                 bmux_tui_runtime::CommandKey::new("bcode.plugin_surface_invalidation"),
             ));
         }
+        commands.extend(self.await_frontends_command());
         commands
+    }
+
+    /// Wait for the next answer of a dynamically loaded frontend.
+    fn await_frontends_command(
+        &mut self,
+    ) -> Option<bmux_tui_runtime::Command<BcodeRuntimeMessage>> {
+        let plugins = self.chat.app.shared_plugin_presentation()?;
+        let key = bmux_tui_runtime::CommandKey::new("bcode.frontend_ready");
+        let loaded = !std::ptr::eq(
+            self.awaited_frontends.as_ptr(),
+            std::sync::Arc::as_ptr(&plugins),
+        );
+        self.awaited_frontends = std::sync::Arc::downgrade(&plugins);
+        let ready = plugins.frontend_ready();
+        drop(plugins);
+        let Some(ready) = ready else {
+            return loaded.then(|| bmux_tui_runtime::Command::cancel(key));
+        };
+        let answered = async move {
+            ready.wait().await;
+            Some(BcodeRuntimeMessage::FrontendReady)
+        };
+        Some(if loaded {
+            bmux_tui_runtime::Command::replace(key, answered)
+        } else {
+            bmux_tui_runtime::Command::start_if_idle(key, answered)
+        })
+    }
+
+    /// Give the answers of dynamically loaded frontends to what waits for them. The status
+    /// report takes its own after each update.
+    fn handle_frontend_ready(&self) -> super::invalidation::UiInvalidation {
+        if let Some(ready) = self
+            .chat
+            .app
+            .plugin_presentation()
+            .and_then(super::plugin_tui::PluginTuiPresentation::frontend_ready)
+        {
+            let _ = ready.take();
+        }
+        super::invalidation::UiInvalidation::None
     }
 
     fn reconcile_temporal_registry(&mut self) {
@@ -5933,6 +5981,9 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                 } else {
                     super::invalidation::UiInvalidation::None
                 }
+            }
+            bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::FrontendReady) => {
+                self.handle_frontend_ready()
             }
             bmux_tui_runtime::RuntimeEvent::Message(
                 BcodeRuntimeMessage::PluginSurfaceInvalidated,

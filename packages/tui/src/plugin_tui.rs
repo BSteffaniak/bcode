@@ -5,6 +5,7 @@ pub mod dynamic;
 pub(crate) mod fixture;
 mod host;
 pub mod retained;
+pub mod status;
 
 use bcode_plugin::{PluginHost, PluginLoadError, PluginRuntimeHost, StaticBundledPlugin};
 use bcode_plugin_sdk::tui::{
@@ -381,6 +382,8 @@ pub struct PluginTuiPresentation {
     frontend_instances: Mutex<Vec<bcode_plugin::LoadedPlugin>>,
     retained_frontends: Mutex<Vec<Arc<retained::RetainedFrontend>>>,
     selected_frontends: BTreeMap<String, bcode_plugin_sdk::definition::SelectedProductFrontend>,
+    /// What the dynamically loaded ones of them answer beside their registries.
+    remote_frontends: dynamic::RemoteFrontends,
     left_out_frontends: Vec<bcode_plugin_sdk::definition::LeftOutFrontend>,
     configuration_failures: Mutex<BTreeSet<String>>,
     configuration: Mutex<bcode_plugin_sdk::tui::PluginTuiPresentationConfiguration>,
@@ -600,7 +603,7 @@ impl PluginTuiPresentation {
             }
         }
         let adapter = portable.unwrap_or(&built_in);
-        let presentation = handle.block_on(Self::admit_selected_frontends(
+        let mut presentation = handle.block_on(Self::admit_selected_frontends(
             runtime,
             visual_adapter_config,
             instances,
@@ -627,6 +630,7 @@ impl PluginTuiPresentation {
                     message: "dynamic frontend retention failed".to_owned(),
                 })?;
         }
+        presentation.remote_frontends = built_in.remote_frontends();
         Ok(presentation)
     }
 
@@ -1140,6 +1144,7 @@ impl PluginTuiPresentation {
             frontend_instances: Mutex::new(Vec::new()),
             retained_frontends: Mutex::new(Vec::new()),
             selected_frontends: BTreeMap::new(),
+            remote_frontends: dynamic::RemoteFrontends::default(),
             left_out_frontends: Vec::new(),
             configuration_failures: Mutex::new(BTreeSet::new()),
             configuration: Mutex::new(
@@ -1239,12 +1244,26 @@ impl PluginTuiPresentation {
 
     /// What enabled plugins registered to report the shown session's status to the terminal.
     #[must_use]
-    pub fn status_reporters(&self) -> Vec<Arc<dyn bcode_plugin_sdk::tui::PluginTuiStatusReporter>> {
+    pub fn status_reporters(&self) -> Vec<status::StatusReporter> {
         self.frontend_plugin_ids()
             .into_iter()
             .filter(|plugin| self.backend.has_plugin(plugin))
-            .filter_map(|plugin| self.registry(&plugin)?.status_reporter())
+            .filter_map(|plugin| {
+                self.remote_frontends.status(&plugin).or_else(|| {
+                    self.registry(&plugin)?
+                        .status_reporter()
+                        .map(status::StatusReporter::Local)
+                })
+            })
             .collect()
+    }
+
+    /// Tells the frame loop that a dynamically loaded frontend answered, if there is one. The
+    /// frame loop then asks each part that waits for an answer.
+    #[must_use]
+    pub fn frontend_ready(&self) -> Option<bmux_tui_runtime::InvalidationSignal> {
+        self.has_retained_frontends()
+            .then(|| self.remote_frontends.ready().clone())
     }
 
     /// The enabled plugin that declares keymap action `id` in `scope`.
@@ -4662,6 +4681,9 @@ library = "libcomposer_fixture.dylib"
         }
         assert!(buffer.cells().iter().all(|cell| cell.symbol != "H"));
     }
+
+    /// What a frontend registers besides surfaces does the same bundled and installed.
+    mod slots;
 
     const HELLO: &str = "example.hello";
 

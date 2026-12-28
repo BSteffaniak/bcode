@@ -166,7 +166,7 @@ A command line host invokes the `cli_extension` contracts on the same registry.
 
 `with_frontend(factory)` automatically installs exactly one portable adapter
 per selected frontend instance using that same factory and `PluginCreateContext`.
-Backend components do not install or advertise it. The current contract is **`tui-frontend/v7`, version 7**,
+Backend components do not install or advertise it. The current contract is **`tui-frontend/v8`, version 8**,
 declared in `bpdl/tui-frontend.bpdl` and generated into `tui::portable::contract`. A
 component extension call carries the generated client's invocation of one operation
 (`Request::call`); the answer is that operation's response frame (`Response::frame`).
@@ -193,6 +193,11 @@ operation: they stop a frontend's commands at one. So a command that refuses
 (`PluginFrontendCommand::invoke`) or work that fails later (`drain_message`) reaches the
 host as a message, and the commands go on; an error of `drain_text` still means that
 completions are uncertain.
+
+Version 8 carries the registrations that worked only for a bundled frontend before.
+`report-status` asks a status reporter for both the report of a status and the bytes that
+take it back, so that a host which leaves the terminal has them at hand and never waits for
+a plugin.
 
 Version 4 carries each projection as a BMUX embedded plugin surface
 (`bmux_plugin::surface::embedded::EmbeddedSurface`): a `PluginSurface` targeting the

@@ -14,6 +14,8 @@
 /// its renderer-neutral fallback. Version 6 carries terminal input, the resolved host
 /// bindings and an input's event outcome as declared types instead of JSON. Version 7 drains
 /// messages for the user beside frontend text; a refused command is one of them, not a failure.
+/// Version 8 carries what a frontend registers besides surfaces and commands: the status
+/// report of the shown session.
 plugin bcode.tui_frontend version 1;
 
 import tui_input = bmux.tui_input;
@@ -22,7 +24,7 @@ capability TUI_FRONTEND = bcode.tui.frontend;
 
 /// Terminal surface operations. Every operation is a command.
 @capability(TUI_FRONTEND)
-@interface-version(7)
+@interface-version(8)
 interface tui-frontend {
     /// The author registry's declaration. No executable pointers or native layout cross.
     record descriptor {
@@ -32,6 +34,8 @@ interface tui-frontend {
         commands: list<string>,
         /// Keymap actions (a list of `KeymapAction`).
         actions: json,
+        /// Whether `report-status` reports; hosts call it only then.
+        reports_status: bool,
     }
 
     /// Open a surface of a registered kind.
@@ -221,6 +225,37 @@ interface tui-frontend {
         messages: list<string>,
     }
 
+    /// What the session shown in the terminal is doing.
+    variant session-state {
+        /// Ready for the next prompt: nothing ran yet, or the last turn is done.
+        idle,
+        /// A turn or other work runs.
+        working,
+        /// The work waits for the user's answer to this, without the request's arguments.
+        waiting(string),
+        /// Ready for the next prompt, but the last turn failed for this reason.
+        failed(string),
+    }
+
+    /// The session shown in the terminal. Its text is untrusted.
+    @strict
+    record session-status {
+        /// The session's title, once it has one.
+        title: string?,
+        /// What it is doing.
+        state: session-state,
+    }
+
+    /// Complete terminal control sequences, at most 64 KiB each, which neither move the
+    /// cursor nor draw.
+    record status-report {
+        /// Reports the status that was asked about.
+        output: bytes,
+        /// Reports that the session leaves the terminal. The host has it ahead of time, so
+        /// that leaving waits for no plugin.
+        leave: bytes,
+    }
+
     /// Declare the registry.
     command describe() -> descriptor;
 
@@ -264,4 +299,8 @@ interface tui-frontend {
 
     /// Drain frontend text and messages.
     command drain-text() -> drained;
+
+    /// Report the shown session's status to whoever shows the terminal. It needs no surface
+    /// and does not wait for one.
+    command report-status(status: session-status) -> status-report;
 }

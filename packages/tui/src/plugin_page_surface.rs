@@ -1,5 +1,5 @@
 //! Page surfaces: plugin surfaces that mount an HTML page in their region
-//! ([`PluginTuiSurface::page_surface`], `tui-frontend/v7`).
+//! ([`PluginTuiSurface::page_surface`], `tui-frontend/v8`).
 //!
 //! A surface opened through
 //! [`PluginTuiPresentation::open_surface`](crate::plugin_tui::PluginTuiPresentation::open_surface)

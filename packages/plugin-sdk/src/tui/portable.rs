@@ -5,9 +5,9 @@
 use super::{
     BoxedPluginTuiSurface, FocusedTextFieldEdit, FocusedTextFieldSnapshot, PluginTuiAction,
     PluginTuiEventResult, PluginTuiFocusedTextFieldEditResult, PluginTuiPresentationConfiguration,
-    PluginTuiRegistry, PluginTuiRegistryFactory, PluginTuiSurfaceOpenRequest,
-    PluginTuiSurfaceUpdate, PluginTuiSurfaceUpdateSender, PluginTuiTextInputResolver,
-    PluginTuiTheme, TokioPluginTuiHost,
+    PluginTuiRegistry, PluginTuiRegistryFactory, PluginTuiSessionStatus,
+    PluginTuiSurfaceOpenRequest, PluginTuiSurfaceUpdate, PluginTuiSurfaceUpdateSender,
+    PluginTuiTextInputResolver, PluginTuiTheme, TokioPluginTuiHost,
 };
 use crate::definition::{
     PluginCallContext, PluginCreateContext, PluginFuture, PluginResult, ProductComponentExtension,
@@ -47,10 +47,10 @@ pub mod bpdl {
     include!(concat!(env!("OUT_DIR"), "/tui_frontend.rs"));
 }
 
-/// Interface identity, operations and endpoints of `tui-frontend/v7`.
+/// Interface identity, operations and endpoints of `tui-frontend/v8`.
 pub use bpdl::tui_frontend as contract;
 
-/// Independently negotiated terminal surface operation contract, `tui-frontend/v7`
+/// Independently negotiated terminal surface operation contract, `tui-frontend/v8`
 /// ([`contract`]).
 ///
 /// A component extension call carries the generated client's invocation of one operation
@@ -85,9 +85,14 @@ pub use bpdl::tui_frontend as contract;
 /// ([`Response::Text`]). A command that refuses is answered as run, and its reason is such a
 /// message: hosts must not replay a failed operation, so they stop at one. Version 6 peers
 /// are not accepted.
+///
+/// Version 8 adds [`Request::ReportStatus`], the status reporter of a registry
+/// ([`PluginTuiRegistry::register_status_reporter`]). What a registry has is known from its
+/// [`Descriptor`] alone, so this is a version of the contract and not one beside it. Version 7
+/// peers are not accepted.
 pub const TUI_FRONTEND_CONTRACT: &str = contract::INTERFACE_ID_STR;
 /// Registered version of the terminal surface operation contract.
-pub const TUI_FRONTEND_VERSION: u32 = 7;
+pub const TUI_FRONTEND_VERSION: u32 = 8;
 /// Owner named by the plugin surfaces a frontend projects. Hosts scope every
 /// identity to the activation they trust, never to this producer-supplied name.
 const FRONTEND_SURFACE_OWNER: &str = "bcode.frontend";
@@ -95,6 +100,9 @@ const MAX_SURFACES: usize = 128;
 /// Bounds of the messages of one drain; the oldest and longer rests are left out.
 const MAX_MESSAGES: usize = 32;
 const MAX_MESSAGE_BYTES: usize = 1024;
+/// Most bytes of a status report and of the one for leaving. A longer one is refused: cut, it
+/// would end within a control sequence.
+pub const MAX_STATUS_REPORT_BYTES: usize = 64 * 1024;
 const MAX_BYTES: usize = crate::MAX_SERVICE_RESPONSE_BYTES;
 
 /// One configured keymap lookup, including an explicit unbound override.
@@ -151,6 +159,8 @@ pub struct Descriptor {
     pub surfaces: Vec<String>,
     pub commands: Vec<String>,
     pub actions: Vec<keymap::KeymapAction>,
+    /// Whether the registry has a status reporter.
+    pub reports_status: bool,
 }
 
 /// One renderer-owned viewport request. Source and destination geometry stay terminal-local.
@@ -162,7 +172,7 @@ pub struct Viewport {
     pub theme: Option<PluginTuiTheme>,
 }
 
-/// Exact surface operations, each sent as its `tui-frontend/v7` operation. Resource handles
+/// Exact surface operations, each sent as its `tui-frontend/v8` operation. Resource handles
 /// are activation-local, never credentials.
 #[derive(Debug, Clone)]
 pub enum Request {
@@ -222,6 +232,11 @@ pub enum Request {
         id: String,
     },
     DrainText,
+    /// Report the shown session's status (version 8). Needs no turn among the operations of
+    /// surfaces and commands.
+    ReportStatus {
+        status: PluginTuiSessionStatus,
+    },
 }
 
 /// Full scene and controller observations produced outside the receiving frame loop.
@@ -258,6 +273,13 @@ pub enum Response {
         text: Vec<String>,
         /// Safe messages for the user, at most 32 of 1 KiB each.
         messages: Vec<String>,
+    },
+    /// Terminal control sequences, at most [`MAX_STATUS_REPORT_BYTES`] each.
+    StatusReport {
+        /// Reports the status asked about.
+        output: Vec<u8>,
+        /// Reports that the session leaves the terminal, for whenever it does.
+        leave: Vec<u8>,
     },
     EditStatus(Option<PluginTuiFocusedTextFieldEditResult>),
     Applied,
@@ -666,6 +688,29 @@ pub fn extensions_with_settlement(
     (author.clone(), Arc::new(SettlementExtension(author)))
 }
 
+fn describe(registry: &PluginTuiRegistry) -> Descriptor {
+    Descriptor {
+        surfaces: registry.factories.keys().cloned().collect(),
+        commands: registry.frontend_commands.keys().cloned().collect(),
+        actions: registry.keymap_actions.clone(),
+        reports_status: registry.status_reporter.is_some(),
+    }
+}
+
+fn report_status(
+    registry: &PluginTuiRegistry,
+    status: &PluginTuiSessionStatus,
+) -> PluginResult<Response> {
+    let reporter = registry
+        .status_reporter
+        .as_ref()
+        .ok_or_else(|| failure("frontend reports no status"))?;
+    Ok(Response::StatusReport {
+        output: reporter.report(Some(status)),
+        leave: reporter.report(None),
+    })
+}
+
 fn failure(message: &str) -> PluginCommandError {
     PluginCommandError::failed(message)
 }
@@ -854,12 +899,10 @@ impl AuthorFrontend {
             return Err(failure("frontend activation closed"));
         }
         let registry = self.registry()?;
-        if matches!(request, Request::Describe) {
-            return Ok(Response::Descriptor(Descriptor {
-                surfaces: registry.factories.keys().cloned().collect(),
-                commands: registry.frontend_commands.keys().cloned().collect(),
-                actions: registry.keymap_actions.clone(),
-            }));
+        match &request {
+            Request::Describe => return Ok(Response::Descriptor(describe(&registry))),
+            Request::ReportStatus { status } => return report_status(&registry, status),
+            _ => {}
         }
         let mut turn = self.state.lock().await;
         let state = &mut *turn;

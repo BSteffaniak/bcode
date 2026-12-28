@@ -3,7 +3,8 @@ use bcode_plugin_sdk::tui::{
     BoxedPluginTuiSurface, FocusedTextFieldAdapter, FocusedTextFieldEdit,
     FocusedTextFieldEditResult, FocusedTextFieldSnapshot, PluginTuiAction, PluginTuiEventResult,
     PluginTuiFocusedTextFieldEditResult, PluginTuiHost, PluginTuiHostError, PluginTuiRegistry,
-    PluginTuiSurface, PluginTuiSurfaceFactory, PluginTuiSurfaceFuture, PluginTuiSurfaceOpenRequest,
+    PluginTuiSessionState, PluginTuiSessionStatus, PluginTuiStatusReporter, PluginTuiSurface,
+    PluginTuiSurfaceFactory, PluginTuiSurfaceFuture, PluginTuiSurfaceOpenRequest,
     PluginWorkingDocumentFuture,
 };
 use bmux_keyboard::{KeyCode, KeyStroke};
@@ -21,14 +22,37 @@ use std::collections::BTreeMap;
 
 const SOURCE: &str = "H界e\u{301}";
 
-pub(super) fn registry() -> PluginTuiRegistry {
+pub fn registry() -> PluginTuiRegistry {
     let mut registry = PluginTuiRegistry::default();
     registry.register_factory(Box::new(ProbeFactory));
+    registry.register_status_reporter(std::sync::Arc::new(Reporter));
     registry
 }
+
+/// Reports the shown session's status as `OSC 7770 ; hello ; <state> ; <text> BEL`, which
+/// terminals ignore.
+struct Reporter;
+impl PluginTuiStatusReporter for Reporter {
+    fn report(&self, status: Option<&PluginTuiSessionStatus>) -> Vec<u8> {
+        let (state, text) = match status.map(|status| &status.state) {
+            None => ("left", ""),
+            Some(PluginTuiSessionState::Idle) => ("idle", ""),
+            Some(PluginTuiSessionState::Working) => ("working", ""),
+            Some(PluginTuiSessionState::Waiting { reason }) => ("waiting", reason.as_str()),
+            Some(PluginTuiSessionState::Failed { reason }) => ("failed", reason.as_str()),
+        };
+        // The text comes from the session: a control character could end the sequence.
+        let text: String = text
+            .chars()
+            .filter(|character| !character.is_control())
+            .collect();
+        format!("\x1b]7770;hello;{state};{text}\x07").into_bytes()
+    }
+}
+
 struct ProbeFactory;
 impl PluginTuiSurfaceFactory for ProbeFactory {
-    fn surface_kind(&self) -> &str {
+    fn surface_kind(&self) -> &'static str {
         "hello-probe"
     }
     fn open(&self, _request: PluginTuiSurfaceOpenRequest) -> PluginTuiSurfaceFuture {
@@ -189,10 +213,10 @@ fn diagnostic(status: &str, sequence: u64) -> PluginTuiAction {
     }
 }
 impl PluginTuiSurface for Probe {
-    fn id(&self) -> &str {
+    fn id(&self) -> &'static str {
         "hello-probe"
     }
-    fn title(&self) -> &str {
+    fn title(&self) -> &'static str {
         "Hello portable probe"
     }
     fn preferred_height(&mut self, _width: u16) -> u16 {

@@ -374,10 +374,15 @@ A plugin can tell the terminal that Bcode runs in what the session on screen is 
 frontend registers a `bcode_plugin_sdk::tui::PluginTuiStatusReporter`, which turns the title and the
 state (idle, working, waiting for an answer, failed) into bytes for the terminal. The TUI asks for
 them when the status changes, not for each frame, and once more when it leaves the terminal, and
-writes them between two frames. A reporter runs on the UI thread, so it must not block.
+writes them between two frames. A reporter runs on the UI thread, so it must not block, and its
+answer depends only on the status it is given.
 
-The [BMUX integration](../plugins/bmux-plugin/README.md) is such a plugin. Dynamically loaded
-frontends cannot register a reporter yet.
+The reporter of a frontend that is installed as a library runs beside the UI thread instead. The TUI
+goes on and writes the report when it arrives; if the status changed several times meanwhile, only
+the latest one is asked for. What takes the report back comes with it, so leaving does not wait. A
+report is at most 64 KiB; the TUI stops asking a frontend that fails.
+
+The [BMUX integration](../plugins/bmux-plugin/README.md) is such a plugin.
 
 ## One structured answer from a model
 

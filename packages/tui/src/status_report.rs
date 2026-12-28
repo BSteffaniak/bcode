@@ -3,17 +3,16 @@
 //!
 //! The status is compared after each update of the root program. Only a change reaches the
 //! reporters, and their output waits for the next frame, so nothing here waits for a listener.
+//! Nor does it wait for a dynamically loaded frontend: its answer comes with a later update.
 
 use std::sync::{Arc, Weak};
 
-use bcode_plugin_sdk::tui::{
-    PluginTuiSessionState, PluginTuiSessionStatus, PluginTuiStatusReporter,
-};
+use bcode_plugin_sdk::tui::{PluginTuiSessionState, PluginTuiSessionStatus};
 use bcode_session_models::ModelTurnOutcome;
 
 use super::activity::{ActivityState, model_turn_outcome_label};
 use super::chat_loop::ChatLoopState;
-use super::plugin_tui::PluginTuiPresentation;
+use super::plugin_tui::{PluginTuiPresentation, status::StatusReporter};
 use super::session_flow::{ActiveChat, ChatSessionAttachment};
 
 /// What was last reported, and the output that still has to be written.
@@ -21,7 +20,7 @@ use super::session_flow::{ActiveChat, ChatSessionAttachment};
 pub struct StatusReport {
     /// The loaded plugins that `reporters` come from; a configuration reload replaces them.
     plugins: Weak<PluginTuiPresentation>,
-    reporters: Vec<Arc<dyn PluginTuiStatusReporter>>,
+    reporters: Vec<StatusReporter>,
     reported: Option<PluginTuiSessionStatus>,
     output: Vec<u8>,
 }
@@ -36,6 +35,9 @@ impl StatusReport {
             self.reporters = plugins.status_reporters();
             self.plugins = Arc::downgrade(&plugins);
         }
+        for reporter in &self.reporters {
+            self.output.extend(reporter.take_answer());
+        }
         // Until a session is open, its state is not known; the last report stays.
         if self.reporters.is_empty()
             || matches!(chat.attachment, ChatSessionAttachment::Opening { .. })
@@ -47,21 +49,19 @@ impl StatusReport {
             state: session_state(chat, loop_state),
         };
         if self.reported.as_ref() != Some(&status) {
+            for reporter in &self.reporters {
+                self.output.extend(reporter.report(&status));
+            }
             self.reported = Some(status);
-            self.report();
         }
     }
 
     /// Report that the session leaves the terminal, if anything was reported.
     pub fn leave(&mut self) {
         if self.reported.take().is_some() {
-            self.report();
-        }
-    }
-
-    fn report(&mut self) {
-        for reporter in &self.reporters {
-            self.output.extend(reporter.report(self.reported.as_ref()));
+            for reporter in &self.reporters {
+                self.output.extend(reporter.leave());
+            }
         }
     }
 
@@ -141,4 +141,4 @@ fn pending_answer(chat: &ActiveChat, loop_state: &ChatLoopState) -> Option<Strin
 
 #[cfg(test)]
 #[path = "status_report_tests.rs"]
-mod tests;
+pub mod tests;

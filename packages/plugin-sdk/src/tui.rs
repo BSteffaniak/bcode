@@ -3708,9 +3708,14 @@ pub struct PluginTuiSessionStatus {
 /// The host calls it only when the status changed, never for each frame, and on its frame loop:
 /// it must neither block nor do I/O. The host writes the returned bytes to the terminal between
 /// two frames and expects no answer to them. Text of the status is untrusted; escape it.
+///
+/// What it returns depends on nothing but its argument. The host of a dynamically loaded frontend
+/// asks ahead of time what reports that the session leaves, and does not ask about a status that
+/// another one replaced meanwhile.
 pub trait PluginTuiStatusReporter: Send + Sync {
     /// Terminal control sequences that report `status`, or that the session leaves the terminal
-    /// if it is `None`. They must be complete and must not move the cursor or draw.
+    /// if it is `None`. They must be complete and must not move the cursor or draw. A dynamically
+    /// loaded frontend may return at most [`portable::MAX_STATUS_REPORT_BYTES`].
     fn report(&self, status: Option<&PluginTuiSessionStatus>) -> Vec<u8>;
 }
 
@@ -3747,8 +3752,7 @@ impl std::fmt::Debug for PluginTuiRegistry {
 impl PluginTuiRegistry {
     /// Register what reports the shown session's status to the terminal.
     ///
-    /// Register none where nobody listens; the host then does no work for it. Frontends served
-    /// over [`portable::TUI_FRONTEND_CONTRACT`] cannot report a status.
+    /// Register none where nobody listens; the host then does no work for it.
     pub fn register_status_reporter(
         &mut self,
         reporter: std::sync::Arc<dyn PluginTuiStatusReporter>,

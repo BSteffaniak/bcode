@@ -1,4 +1,4 @@
-//! Crossing [`Request`] and [`Response`] as `tui-frontend/v7` operations.
+//! Crossing [`Request`] and [`Response`] as `tui-frontend/v8` operations.
 //!
 //! A request is sent as the generated client's invocation of the operation it is (an
 //! extension call); its answer is that operation's response frame. BMUX terminal input
@@ -8,11 +8,12 @@
 
 use super::contract::{self, client};
 use super::{
-    Binding, Bindings, Descriptor, MAX_MESSAGE_BYTES, Projection, Request, Response, Viewport,
-    keep_latest,
+    Binding, Bindings, Descriptor, MAX_MESSAGE_BYTES, MAX_STATUS_REPORT_BYTES, Projection, Request,
+    Response, Viewport, keep_latest,
 };
 use crate::definition::PluginResult;
 use crate::definition::extensions::{endpoint_extension_call, endpoint_extension_response};
+use crate::tui::{PluginTuiSessionState, PluginTuiSessionStatus};
 use bmux_plugin_sdk::PluginCommandError;
 use bmux_plugin_sdk::TypedServiceEndpoint;
 use serde::Serialize;
@@ -106,7 +107,7 @@ fn from_viewport(viewport: contract::Viewport) -> Option<Viewport> {
 }
 
 impl Request {
-    /// The `tui-frontend/v7` operation this request is sent as.
+    /// The `tui-frontend/v8` operation this request is sent as.
     #[must_use]
     pub const fn operation(&self) -> bmux_plugin_sdk::OperationId {
         match self {
@@ -124,6 +125,7 @@ impl Request {
             Self::Configure { .. } => contract::OP_CONFIGURE,
             Self::Command { .. } => contract::OP_RUN_COMMAND,
             Self::DrainText => contract::OP_DRAIN_TEXT,
+            Self::ReportStatus { .. } => contract::OP_REPORT_STATUS,
         }
     }
 
@@ -237,6 +239,13 @@ impl Request {
                 })
             }
             Self::DrainText => endpoint_extension_call::<client::DrainTextEndpoint>(&()),
+            Self::ReportStatus { status } => {
+                endpoint_extension_call::<client::ReportStatusEndpoint>(
+                    &client::ReportStatusRequest {
+                        status: self::status(status),
+                    },
+                )
+            }
         }
     }
 
@@ -329,10 +338,53 @@ impl Request {
             Some(Self::Command { id: call.id })
         } else if is(contract::OP_DRAIN_TEXT) {
             decoded::<client::DrainTextEndpoint>(frame).map(|()| Self::DrainText)
+        } else if is(contract::OP_REPORT_STATUS) {
+            let call = decoded::<client::ReportStatusEndpoint>(frame)?;
+            Some(Self::ReportStatus {
+                status: from_status(call.status),
+            })
         } else {
             None
         }
     }
+}
+
+fn status(status: &PluginTuiSessionStatus) -> contract::SessionStatus {
+    contract::SessionStatus {
+        title: status.title.clone(),
+        state: match &status.state {
+            PluginTuiSessionState::Idle => contract::SessionState::Idle,
+            PluginTuiSessionState::Working => contract::SessionState::Working,
+            PluginTuiSessionState::Waiting { reason } => {
+                contract::SessionState::Waiting(reason.clone())
+            }
+            PluginTuiSessionState::Failed { reason } => {
+                contract::SessionState::Failed(reason.clone())
+            }
+        },
+    }
+}
+
+fn from_status(status: contract::SessionStatus) -> PluginTuiSessionStatus {
+    PluginTuiSessionStatus {
+        title: status.title,
+        state: match status.state {
+            contract::SessionState::Idle => PluginTuiSessionState::Idle,
+            contract::SessionState::Working => PluginTuiSessionState::Working,
+            contract::SessionState::Waiting(reason) => PluginTuiSessionState::Waiting { reason },
+            contract::SessionState::Failed(reason) => PluginTuiSessionState::Failed { reason },
+        },
+    }
+}
+
+/// A report within its bound. Both sides check it: neither trusts the other's.
+fn status_report(output: Vec<u8>, leave: Vec<u8>) -> PluginResult<contract::StatusReport> {
+    if output.len().max(leave.len()) > MAX_STATUS_REPORT_BYTES {
+        return Err(PluginCommandError::failed(
+            "frontend status report exceeds budget",
+        ));
+    }
+    Ok(contract::StatusReport { output, leave })
 }
 
 /// Messages within the bounds. Both sides apply them: neither trusts the other's.
@@ -398,6 +450,7 @@ impl Response {
                     surfaces: descriptor.surfaces.clone(),
                     commands: descriptor.commands.clone(),
                     actions: json(&descriptor.actions)?,
+                    reports_status: descriptor.reports_status,
                 })
             }
             Self::Opened {
@@ -452,6 +505,12 @@ impl Response {
                     messages: bounded(messages.clone()),
                 })
             }
+            Self::StatusReport { output, leave } if is(contract::OP_REPORT_STATUS) => {
+                endpoint_extension_response::<client::ReportStatusEndpoint>(&status_report(
+                    output.clone(),
+                    leave.clone(),
+                )?)
+            }
             Self::Applied
                 if is(contract::OP_UPDATE)
                     || is(contract::OP_NAVIGATION_FINISHED)
@@ -480,6 +539,7 @@ impl Response {
                 surfaces: descriptor.surfaces,
                 commands: descriptor.commands,
                 actions: value(descriptor.actions).ok_or_else(invalid)?,
+                reports_status: descriptor.reports_status,
             }))
         } else if is(contract::OP_OPEN) {
             let opened = answer::<client::OpenEndpoint>(frame)?;
@@ -525,6 +585,11 @@ impl Response {
                 text: drained.text,
                 messages: bounded(drained.messages),
             })
+        } else if is(contract::OP_REPORT_STATUS) {
+            let report = answer::<client::ReportStatusEndpoint>(frame)?;
+            let contract::StatusReport { output, leave } =
+                status_report(report.output, report.leave)?;
+            Ok(Self::StatusReport { output, leave })
         } else if is(contract::OP_UPDATE)
             || is(contract::OP_NAVIGATION_FINISHED)
             || is(contract::OP_CLOSE)
