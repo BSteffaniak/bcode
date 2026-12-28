@@ -5051,7 +5051,9 @@ async fn require_model_submission_target(
     Ok(())
 }
 
-fn validate_managed_composer_request(request: &SubmitMessageRequest) -> Result<(), ClientError> {
+pub fn validate_managed_composer_request(
+    request: &SubmitMessageRequest,
+) -> Result<(), ClientError> {
     if let Some(retained) = request.managed.as_ref() {
         let bcode_session_models::ExternalHarnessRequestKind::Submit { submission, .. } =
             &retained.kind
@@ -5068,7 +5070,8 @@ fn validate_managed_composer_request(request: &SubmitMessageRequest) -> Result<(
         ) != request.session_id
             || submission.submission_id != request.submission_id.0
             || submission.attempt_id != request.attempt_id
-            || submission.text != request.message
+            // The agent announcement and notes of the host may precede what the user wrote.
+            || !submission.text.ends_with(&request.message)
         {
             return Err(ClientError::Protocol(
                 "Managed composer request changed before dispatch".into(),
