@@ -37,7 +37,7 @@ pub struct Sent {
     pub at: u64,
     /// What sends it.
     pub operation: u64,
-    /// When it had arrived.
+    /// When it had arrived, or when its agent was last seen busy after that.
     pub arrived: Option<Instant>,
 }
 

@@ -19,8 +19,8 @@ use crate::{
     section::Section,
 };
 use bcode_machines_ui_models::{
-    Ability, Answer, AskKind, Command, Ending, Life, MachineKey, MachineStatus, ProviderState,
-    ProviderStatus, QuestionAnswer, SessionKey,
+    Ability, Answer, AskKind, Command, Doing, Ending, Life, MachineKey, MachineStatus,
+    ProviderState, ProviderStatus, QuestionAnswer, SessionKey,
 };
 
 /// How long something that was made is waited for in the list.
@@ -765,10 +765,21 @@ impl MachinesUi {
         self.arrange();
     }
 
-    /// Forget messages that their conversation has now, or could have by now.
+    /// Forget messages that their conversation has now, or could have by now: one that arrived may wait
+    /// for as long as its agent is busy with something else.
     pub(super) fn leave_out_said(&mut self, now: Instant) {
-        let talks = &self.talks;
-        self.sent.retain(|one| {
+        let (talks, fleet) = (&self.talks, &self.fleet);
+        let waits = |session: &SessionKey| {
+            let machine = fleet.machine(&session.machine);
+            let agent = machine.and_then(|machine| machine.agent(&session.session));
+            agent.is_some_and(|agent| {
+                agent.doing.is_busy() || matches!(agent.doing, Doing::Limited | Doing::Unknown)
+            })
+        };
+        self.sent.retain_mut(|one| {
+            if one.arrived.is_some() && waits(&one.session) {
+                one.arrived = Some(now);
+            }
             let over = (one.arrived).is_some_and(|at| now.saturating_duration_since(at) >= LISTED);
             let said = talks.said(&one.session, &one.text);
             !over && !said.is_some_and(|said| one.is(said))

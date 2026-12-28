@@ -1,7 +1,10 @@
 //! The conversation as somebody else draws it, in the area that the panel gives it.
 mod support;
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use bcode_machines_ui::{
     Outcome, TranscriptState,
@@ -285,4 +288,28 @@ fn the_same_text_from_before_is_not_the_message_when_the_conversation_is_loaded_
     tell(9, NOW - 5);
     panel.settle();
     assert!(!panel.text().contains("being sent"), "{}", panel.text());
+}
+
+#[test]
+fn a_message_that_arrived_is_shown_for_as_long_as_the_agent_may_not_have_begun_with_it() {
+    let (mut panel, _drawn) = working();
+    panel.keys("m");
+    panel.paste("then run the tests");
+    panel.keys("enter");
+    let given = panel.given().pop().expect("a message");
+    given.done.send(Ok(Outcome::default())).expect("waited for");
+    panel.settle();
+    let is_shown = |panel: &mut Panel, seconds| {
+        panel.start += Duration::from_secs(seconds);
+        panel.settle();
+        panel.text().contains("✓ sent")
+    };
+    for doing in [Doing::Working, Doing::NeedsAnswer, Doing::Limited] {
+        panel.show(with_agent(doing));
+        assert!(is_shown(&mut panel, 600), "{doing:?}");
+    }
+    // Its conversation has it soon after that, unless it cannot tell.
+    panel.show(with_agent(Doing::Finished));
+    assert!(is_shown(&mut panel, 30));
+    assert!(!is_shown(&mut panel, 40));
 }
