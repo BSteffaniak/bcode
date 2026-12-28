@@ -467,6 +467,12 @@ pub fn wake() {
     }
 }
 
+/// Whether a pause of at most `longest` seconds is over that was to last until then. One that would
+/// last longer began before the clock was set back.
+const fn is_over(until: u64, longest: u64, clock: u64) -> bool {
+    clock >= until || until > clock + longest
+}
+
 /// Have a process look at what waits now. Returns whether it does.
 pub fn look_now() -> bool {
     start(&["machine", "settle"]).is_ok_and(|()| !cfg!(test))
@@ -541,7 +547,8 @@ pub async fn watch() -> Result<(), String> {
             return Ok(());
         }
         settling.retain_mut(|one| matches!(one.try_wait(), Ok(None)));
-        let is_due = has_starts && (clock >= settles || Starts::here().has_left(clock));
+        let is_late = is_over(settles, SETTLE_EVERY, clock) || Starts::here().has_left(clock);
+        let is_due = has_starts && is_late;
         if is_due && settling.len() < MOST_SETTLING {
             settles = clock + SETTLE_EVERY;
             // What it could not find out, the next one does.
@@ -583,7 +590,8 @@ fn tasks(looked: &BTreeMap<String, u64>, clock: u64) -> Vec<(u64, Task)> {
         if !rest::is_watched(&record, clock) {
             return None;
         }
-        let at = rest::due(&record, looked.get(&known.id).copied());
+        let last = looked.get(&known.id).filter(|last| **last <= clock);
+        let at = rest::due(&record, last.copied());
         Some((at, ["rest".to_owned(), known.plugin?, known.id]))
     }));
     let ending = Starts::here().to_end(clock).into_iter();
@@ -615,7 +623,7 @@ impl Running {
         let is_seen_to = self.of.iter().any(|(other, _)| other[2] == task[2]);
         if is_seen_to
             || self.of.len() >= MOST_AT_ONCE
-            || again.is_some_and(|(again, _)| clock < *again)
+            || again.is_some_and(|(again, _)| !is_over(*again, LONGEST_PAUSE, clock))
         {
             return;
         }

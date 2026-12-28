@@ -223,6 +223,7 @@ async fn a_machine_that_somebody_may_need_is_left_alone() {
             Fresher {
                 fresh: &fresh,
                 is_agents: false,
+                is_alone: false,
             },
             None,
             Some(WEB),

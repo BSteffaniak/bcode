@@ -7,6 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(default, deny_unknown_fields)]
 pub struct PlacementConfig {
     pub when_full: WhenFull,
+    /// How many hours a start waits at most until it does not begin by itself any more. A day without
+    /// it.
+    pub wait_hours: Option<f64>,
     pub targets: BTreeMap<String, TargetConfig>,
     pub groups: BTreeMap<String, GroupConfig>,
     /// By repository, such as `github.com/me/web`.
@@ -131,6 +134,9 @@ impl GroupConfig {
     }
 }
 
+/// How long a start waits where nothing else is configured.
+const WAIT_HOURS: f64 = 24.0;
+
 /// How many days of earlier starts count for shares that say nothing else.
 const OVER_DAYS: u32 = 30;
 
@@ -220,6 +226,12 @@ pub struct NeedConfig {
 }
 
 impl PlacementConfig {
+    /// For how many seconds a start waits at most.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // It was checked.
+    pub fn waits_for(&self) -> u64 {
+        (self.wait_hours.unwrap_or(WAIT_HOURS) * 3600.0) as u64
+    }
+
     /// Mistakes that would otherwise show only when a place is chosen.
     ///
     /// # Errors
@@ -230,6 +242,9 @@ impl PlacementConfig {
             limits.try_for_each(|limit| limit.check().map_err(|error| format!("{whose}: {error}")))
         };
         limits("placement.limits", &self.limits)?;
+        if (self.wait_hours).is_some_and(|hours| !is_amount(hours) || hours <= 0.0) {
+            return Err("`wait_hours` has to be more than zero".to_owned());
+        }
         for (name, target) in &self.targets {
             let whose = format!("the target {name}");
             if target.provider.is_empty() {
@@ -531,6 +546,7 @@ mod tests {
                 "more than zero",
             ),
             ("limits = [{ most = 1, unit = \"USD\" }]", "needs `per`"),
+            ("wait_hours = 0", "more than zero"),
             (
                 "limits = [{ most = 1, unit = \"machines\", per = \"day\" }]",
                 "at once",

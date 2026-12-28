@@ -2457,11 +2457,13 @@ struct Sought<'s> {
     without_copy: bool,
 }
 
-/// What a new machine is to be like, and whether an agent says so.
+/// What a new machine is to be like, and who says so.
 #[derive(Clone, Copy)]
 struct Fresher<'f> {
     fresh: &'f Fresh,
     is_agents: bool,
+    /// Nobody is there who could mean to go past a limit.
+    is_alone: bool,
 }
 
 /// Find out where a new machine with this profile may be made. A copy has to be made where the
@@ -2470,13 +2472,13 @@ async fn seek<'s>(
     client: &BcodeClient,
     providers: &Providers<'_>,
     settings: &'s Settings,
-    fresh: Fresher<'_>,
+    asked: Fresher<'_>,
     profile: Option<&str>,
     origin: Option<&str>,
     packs: Option<&Packs<'_>>,
 ) -> Result<Sought<'s>, String> {
     let config = &settings.placement;
-    let Fresher { fresh, is_agents } = fresh;
+    let (fresh, is_agents) = (asked.fresh, asked.is_agents);
     let named = fresh.provider.as_ref().or(fresh.at_provider.as_ref());
     let (snapshot, provider) =
         from_snapshot(providers, fresh.snapshot.clone(), named.cloned()).await?;
@@ -2497,7 +2499,7 @@ async fn seek<'s>(
         on: fresh.on.clone(),
         target: fresh.target.clone(),
         provider: its.clone(),
-        is_agents,
+        obeys: is_agents || asked.is_alone,
     };
     let mut places = placement::places(providers, config, &wish, usual_place).await?;
     if let (Some(name), Some(owner)) = (&snapshot, &provider) {
@@ -2608,6 +2610,7 @@ async fn show_place(
     let asked = Fresher {
         fresh: &fresh,
         is_agents: placement::is_agent(),
+        is_alone: false,
     };
     let sought = seek(client, providers, settings, asked, profile, origin, packs).await?;
     let search = sought.search;
@@ -3039,7 +3042,7 @@ async fn start_with<'a, 'b>(
     let stays = arguments.wait && !is_alone;
     if held.is_none() {
         let urgent = arguments.fresh.urgent && !arguments.by.is_agent;
-        queue::let_others_begin(&Order::new(urgent)).await;
+        queue::let_others_begin(settings, &Order::new(urgent)).await;
     }
     let mut arguments = Some(arguments);
     while let Some(asked) = arguments.take() {
@@ -3126,6 +3129,7 @@ async fn plan<'p, 's>(
         fresh,
         // Nobody typed it when work moves on by itself, so that it obeys the rules.
         is_agents: arguments.by.is_agent || moves.is_some(),
+        is_alone,
     };
     let sought = seek(client, providers, settings, asked, its, origin, packed);
     let mut sought = timing::of("places", sought).await?;
@@ -4153,7 +4157,9 @@ async fn list(providers: &Providers<'_>, json: bool) -> Result<(), String> {
                     work.provider,
                     work::local_time(resting.until)
                 );
-            } else if moves && matches!(next, Next::Waits(_) | Next::NeedsUser(_)) {
+            } else if moves
+                && matches!(next, Next::Waits(_) | Next::Unclear(_) | Next::NeedsUser(_))
+            {
                 println!(
                     "{name}\t{}\tended, and its work waits for a new machine",
                     work.provider
