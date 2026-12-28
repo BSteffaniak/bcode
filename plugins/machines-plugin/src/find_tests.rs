@@ -85,7 +85,7 @@ pub struct Fake {
     pub fails_at_first: usize,
     /// What it declares, when it serves more than the first interface.
     pub offers: Option<Offers>,
-    /// What happens on this computer while it renames a machine.
+    /// What happens on this computer while it renames a machine, or tells its sizes.
     pub meanwhile: Option<fn()>,
     /// It fails to declare anything.
     pub undeclared: bool,
@@ -688,7 +688,10 @@ impl Fakes {
             "sizes" if self.fails_now(&format!("sizes of {}", fake.id), fake.sizes_fail) => {
                 ServiceResponse::error("failed", "sizes are not known".to_owned())
             }
-            "sizes" => said(fake.sizes.as_ref().expect("sizes")),
+            "sizes" => {
+                fake.meanwhile.into_iter().for_each(|happens| happens());
+                said(fake.sizes.as_ref().expect("sizes"))
+            }
             "room" => said(fake.room.as_ref().expect("room")),
             "before-create" | "may-look" | "identify" => Self::answer_before(fake, operation, body),
             "create-once" | "find-attempt" => self.answer_attempt(fake, operation, body),

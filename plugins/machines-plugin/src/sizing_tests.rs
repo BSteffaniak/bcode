@@ -391,6 +391,26 @@ async fn a_yes_is_only_for_the_price_that_was_shown() {
 }
 
 #[tokio::test]
+async fn a_price_that_rose_while_agents_ended_their_work_is_asked_again() {
+    let mut sized = Sized::new(0.3);
+    sized.is_short(NOBODY_IDLE).await;
+    sized.works();
+    assert!(sized.answers(true, NOW + LOOK).is_ok());
+    let told = NOW + 2 * LOOK;
+    assert_eq!(sized.looks("", told).await, Ok(vec![]));
+    assert!(sized.sent().contains("end your turn"));
+    assert_eq!(Sized::start().commitment.hour, Some(0.3), "it is reserved");
+    sized.large_costs(Some(0.4));
+    let looked = sized.looks("", told + sizing::NOTICE).await;
+    assert_eq!(looked, Ok(vec![]), "it does not stop for that");
+    let sent = sized.sent();
+    assert!(sent.contains("its price changed"), "{sent}");
+    is_as_before(&sized, "its price changed");
+    let asked = record().sizing.asks.expect("asked").text;
+    assert!(asked.contains("0.40 USD"), "{asked}");
+}
+
+#[tokio::test]
 async fn a_limit_of_the_user_holds_also_after_a_yes() {
     let sized = Sized::new(0.3);
     sized.is_short(NOBODY_IDLE).await;
@@ -604,6 +624,18 @@ async fn what_a_look_found_does_not_replace_what_the_user_did_meanwhile() {
     assert_eq!(*record().sizing, sizing::Sizing::default());
     let noted = on.found(&web, &record(), |sizing| sizing.quiet_until = 1);
     assert_eq!(noted, Ok(true));
+}
+
+#[tokio::test]
+async fn what_the_user_does_while_a_look_waits_for_the_provider_stays() {
+    // Whether it would be asked for, or done at once.
+    for hour in [0.3, 0.1] {
+        let mut sized = Sized::new(hour);
+        sized.fake().meanwhile = Some(|| Sized::remembers(|record| record.may_rest_until = None));
+        assert_eq!(sized.is_short(NOBODY_IDLE).await, NOTHING);
+        assert_eq!(record().may_rest_until, None);
+        assert_eq!(*record().sizing, sizing::Sizing::default());
+    }
 }
 
 #[tokio::test]
