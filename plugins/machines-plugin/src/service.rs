@@ -9,6 +9,7 @@ use crate::{
     placement::told,
     providers::{Provider, Providers},
     rest,
+    setup::quote,
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
@@ -347,6 +348,41 @@ pub async fn sign_out(providers: &Providers<'_>, name: &str, yes: bool) -> Resul
     Ok(())
 }
 
+/// What to say when a provider is written where the action belongs, with the line that is right.
+fn misplaced_provider(all: &[&Provider<'_>], wanted: &str, options: &Act) -> Option<String> {
+    let has = |action: &str| {
+        (all.iter()).any(|one| one.offers.actions.iter().any(|known| known.id == action))
+    };
+    let is_provider = all.iter().any(|one| one.info.provider_id == wanted);
+    if has(wanted) || !is_provider {
+        return None;
+    }
+    let mut line = "bcode machine action".to_owned();
+    // A machine tells its provider.
+    if !options.words.iter().skip(1).any(|word| !word.contains('=')) {
+        let _ = write!(line, " --provider {wanted}");
+    }
+    if options.yes {
+        line.push_str(" --yes");
+    }
+    for word in &options.words {
+        let is_plain = |letter: char| letter.is_ascii_alphanumeric() || "-_=./:".contains(letter);
+        let _ = if !word.is_empty() && word.chars().all(is_plain) {
+            write!(line, " {word}")
+        } else {
+            write!(line, " {}", quote(word))
+        };
+    }
+    let does = if options.words.is_empty() {
+        "This shows its actions"
+    } else {
+        "Write"
+    };
+    Some(format!(
+        "{wanted} is a provider, and the action comes first. {does}: {line}"
+    ))
+}
+
 /// Run an action that a provider declared, or show all of them.
 pub async fn act(
     client: &BcodeClient,
@@ -375,12 +411,19 @@ pub async fn act(
         }
         return Ok(());
     };
+    if let Some(problem) = misplaced_provider(&all, wanted, &options) {
+        return Err(problem);
+    }
     let (arguments, machines): (Vec<_>, Vec<_>) =
         (options.words.iter()).partition(|word| word.contains('='));
     let machine = match machines[..] {
         [] => None,
         [name] => Some(find(providers, name).await?),
-        _ => return Err("name one machine".to_owned()),
+        [first, second, ..] => {
+            return Err(format!(
+                "an action is for one machine, and {first} and {second} are two"
+            ));
+        }
     };
     // The machine tells whose action is meant.
     let candidates = all.into_iter().filter(|provider| {

@@ -655,6 +655,21 @@ async fn an_action_of_one_provider_is_checked_as_it_declared() {
             "no action",
         ),
         (&["wipe", "port=80"], "--yes"),
+        // The provider stands where the action belongs.
+        (
+            &["one", "publish", "web", "port=80", "who=a b"],
+            "one is a provider, and the action comes first. Write: \
+             bcode machine action publish web port=80 'who=a b'",
+        ),
+        (
+            &["one", "wipe", "port=80", "--yes"],
+            "Write: bcode machine action --provider one --yes wipe port=80",
+        ),
+        (
+            &["two"],
+            "shows its actions: bcode machine action --provider two",
+        ),
+        (&["publish", "web", "db", "port=80"], "web and db are two"),
     ] {
         let error = error(&fakes, &[&["action"], words].concat()).await;
         assert!(error.contains(why), "{words:?}: {error}");
