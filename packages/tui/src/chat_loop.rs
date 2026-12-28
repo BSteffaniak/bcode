@@ -4330,7 +4330,11 @@ pub fn apply_effect_result_with_frontend(
             composer_draft,
             error,
         } => {
+            let read = chat.app.reads_stored_draft();
             apply_draft_status_result(chat, model, composer_draft, error);
+            if read {
+                draft_autosave.mark_dirty_now();
+            }
         }
         TuiEffectResult::SessionStatusLoaded {
             daemon_connected: _,
@@ -6746,6 +6750,11 @@ pub fn start_cancel_turn(chat: &mut ActiveChat, _loop_state: &mut ChatLoopState)
 }
 
 pub fn start_draft_save(chat: &mut ActiveChat, draft_autosave: &mut DraftAutosave) {
+    if chat.app.reads_stored_draft() {
+        // The end of the read arms the timer again.
+        draft_autosave.save_at = None;
+        return;
+    }
     // An in-flight editor is neither a launch-directory draft nor an attached
     // session. Completion re-arms the timer for the committed identity.
     if chat.opening_session_id().is_some() {
