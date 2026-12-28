@@ -265,6 +265,7 @@ A machine that is `asleep` is kept, costs little and wakes when it is used. That
 Commands that name it, such as `run web` and `open web`, wake it. `status`, `list`, `wait`, patterns and
 `--all` never do; they show it as it was last seen or leave it alone. A look at a machine counts as use.
 So `status --watch` and `wait` look only once an hour at one that may fall asleep and where nothing works.
+After their first look, they also leave a machine alone while its provider asks for that, and say why.
 
 The Bcode on the machine tells all of this about its sessions; no file of a harness is read. One that is
 older than `bcode session status` only tells which agents work and which stopped. Pull requests need `gh`

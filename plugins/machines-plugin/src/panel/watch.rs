@@ -18,7 +18,7 @@ use crate::{
     config::Settings,
     find,
     overview::kept_until,
-    providers::{self, Provider, Providers},
+    providers::{self, MAY_LOOK, Provider, Providers},
     record::{self, Record},
 };
 use bcode_client::{BcodeClient, DaemonAvailability};
@@ -53,8 +53,6 @@ const LOOK_SELDOM: Duration = Duration::from_secs(15);
 const CHECKOUTS_EVERY: Duration = Duration::from_mins(1);
 /// Between two questions to a provider that cannot be used, whether it can be by now.
 const RENEW_EVERY: Duration = Duration::from_mins(1);
-/// How long a provider's answer counts whether a machine may be looked at. Some count requests.
-const MAY_LOOK: Duration = Duration::from_mins(1);
 /// Between two reads of a conversation.
 const TALK_EVERY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2000 });
 /// A machine that answered this long ago has not fallen asleep since.

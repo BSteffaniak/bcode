@@ -511,7 +511,14 @@ async fn whoever_watches_does_not_keep_a_machine_awake() {
         asked.filter(|it| it.ends_with(" reach")).count()
     };
     assert_eq!(reached(), 2);
-    let mut second = gather(&providers, &all(), look::LIMIT, Some(&first)).await;
+    let may_look = MayLook::default();
+    let after = |found| {
+        Some(Earlier {
+            found,
+            may_look: &may_look,
+        })
+    };
+    let mut second = gather(&providers, &all(), look::LIMIT, after(&first)).await;
     // Only the one where somebody works anyway.
     assert_eq!(reached(), 1);
     let quiet = |found: &MachinesStatus| {
@@ -523,13 +530,13 @@ async fn whoever_watches_does_not_keep_a_machine_awake() {
     second.observed_at_ms += 5 * MINUTE;
     assert!(shown(&second).contains("as of 5m ago"));
     // After a long time somebody looks again.
-    let mut old = first;
+    let mut old = first.clone();
     for machine in &mut old.machines {
         if let Some(look) = &mut machine.look {
             look.observed_at_ms -= 61 * MINUTE;
         }
     }
-    gather(&providers, &all(), look::LIMIT, Some(&old)).await;
+    gather(&providers, &all(), look::LIMIT, after(&old)).await;
     assert_eq!(reached(), 2);
 
     // The same goes for waiting, which only the busy one is worth.
@@ -644,4 +651,75 @@ async fn an_end_that_comes_while_an_agent_works_is_told() {
         let said = text.contains("bcode machine extend web");
         assert_eq!(said, expected, "{text}");
     }
+}
+
+/// One that works and is to be left alone, and one that works.
+fn one_to_leave() -> Fleet {
+    let mut fleet = Fleet::new(["costs", "web"]);
+    for name in ["costs", "web"] {
+        fleet.agents(name, &[working("Tabs")]);
+        let bcode = "#!/bin/sh\necho x >>\"$HOME/looked\"\ncat \"$HOME/status\"\n";
+        fleet.program(name, "bcode", bcode);
+    }
+    fleet.fake.leaves = Some("costs");
+    fleet
+}
+
+/// How often somebody looked at a machine.
+fn looks(fleet: &Fleet, name: &str) -> usize {
+    let looks = std::fs::read_to_string(fleet.home(name).join("looked"));
+    looks.expect("looks").lines().count()
+}
+
+/// How often its provider was asked whether a machine may be looked at.
+fn questions(fakes: &Fakes) -> usize {
+    let asked = fakes.asked().into_iter();
+    asked.filter(|it| it.ends_with(" may-look")).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_watches_leaves_a_machine_alone_when_its_provider_says_so() {
+    let fleet = one_to_leave();
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let may_look = MayLook::default();
+    // The user asked for this one.
+    let mut found = gather(&providers, &all(), look::LIMIT, None).await;
+    assert_eq!((looks(&fleet, "costs"), questions(&fakes)), (1, 0));
+    for (round, asked) in [(2, 2), (3, 1)] {
+        let before = Some(Earlier {
+            found: &found,
+            may_look: &may_look,
+        });
+        let next = gather(&providers, &all(), look::LIMIT, before).await;
+        found = next;
+        assert_eq!((looks(&fleet, "costs"), looks(&fleet, "web")), (1, round));
+        // That one may be looked at counts for a while.
+        assert_eq!(questions(&fakes), asked);
+    }
+    let text = shown(&found);
+    let line = text.lines().find(|line| line.contains(" costs "));
+    let line = line.expect("a line");
+    assert!(line.starts_with("working"), "{text}");
+    assert_eq!(line.matches("left alone, as it would cost").count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_leaves_a_machine_alone_when_its_provider_says_so() {
+    let fleet = one_to_leave();
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let ends = Some(after(Duration::from_secs(3)));
+    let waited = wait_for(&providers, &all(), ends, SOON).await;
+    let waited = waited.expect("waited");
+    assert_eq!(waited.outcome, WaitOutcome::TimeIsUp);
+    assert_eq!(looks(&fleet, "costs"), 1);
+    assert!(looks(&fleet, "web") > 1);
+    // It does not wait for ever for what it cannot see, and says why.
+    let only = Which::new(&["costs".to_owned()], false);
+    let waited = wait_for(&providers, &only, None, SOON).await;
+    let waited = waited.expect("waited");
+    assert_eq!(waited.outcome, WaitOutcome::Unknown);
+    assert!(waited.problems[0].contains("it would cost something"));
+    assert_eq!(looks(&fleet, "costs"), 2);
 }

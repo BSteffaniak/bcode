@@ -1192,6 +1192,9 @@ impl Provider<'_> {
     }
 }
 
+/// How long a provider's answer counts that a machine may be looked at. Some count requests.
+pub const MAY_LOOK: Duration = Duration::from_mins(1);
+
 /// Between a plugin's identifier, which never has it, and that of one of its entries.
 const ENTRY: char = '/';
 

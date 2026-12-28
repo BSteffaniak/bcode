@@ -5,7 +5,7 @@ use crate::{
     look::{self, At},
     now::by_relevance,
     placement::starts::Starts,
-    providers::{Provider, Providers},
+    providers::{MAY_LOOK, Provider, Providers},
     record, rest, work,
 };
 use bcode_machine_models::{
@@ -25,6 +25,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     io::IsTerminal as _,
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 use tokio::sync::{Notify, Semaphore};
@@ -115,8 +116,13 @@ pub async fn show(providers: &Providers<'_>, options: Status) -> Result<(), Stri
     let which = which(&options.names);
     let mut providers = providers.afresh();
     let mut before = None;
+    let may_look = MayLook::default();
     loop {
-        let found = gather(&providers, &which, look::LIMIT, before.as_ref()).await;
+        let earlier = before.as_ref().map(|found| Earlier {
+            found,
+            may_look: &may_look,
+        });
+        let found = gather(&providers, &which, look::LIMIT, earlier).await;
         let problems = found.problems.clone();
         let text = if options.watch && options.json {
             serde_json::to_string(&found).map_err(|error| error.to_string())? + "\n"
@@ -148,6 +154,80 @@ pub async fn show(providers: &Providers<'_>, options: Status) -> Result<(), Stri
     }
 }
 
+/// Which machines may be looked at again, by provider and identifier, and until when that holds. The
+/// user asked for the first look, and for none of those after it.
+#[derive(Default)]
+struct MayLook(Mutex<BTreeMap<(String, String), Instant>>);
+
+impl MayLook {
+    /// Why this machine is to be left alone now, if so.
+    ///
+    /// # Errors
+    /// Its provider could not say.
+    async fn left_alone(
+        &self,
+        one: &One<'_, '_>,
+        limit: Duration,
+    ) -> Result<Option<String>, String> {
+        let (provider, id) = (one.provider, &one.machine.id);
+        let key = (provider.info.provider_id.clone(), id.clone());
+        let known = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if known()
+            .get(&key)
+            .is_some_and(|until| Instant::now() < *until)
+        {
+            return Ok(None);
+        }
+        let answer = tokio::time::timeout(limit, provider.left_alone(id)).await;
+        let leave = answer.map_err(|_| "its provider did not answer in time".to_owned())??;
+        if leave.is_some() {
+            // An open connection may count as use.
+            provider.channels.end(id);
+        } else {
+            known().insert(key, Instant::now() + MAY_LOOK);
+        }
+        Ok(leave.map(|why| format!("left alone, as {why}")))
+    }
+}
+
+/// What the look before came to.
+#[derive(Clone, Copy)]
+struct Earlier<'e> {
+    found: &'e MachinesStatus,
+    may_look: &'e MayLook,
+}
+
+impl<'e> Earlier<'e> {
+    fn of(&self, one: &One<'_, '_>) -> Option<&'e MachineStatus> {
+        self.found.machines.iter().find(|status| {
+            status.machine.id == one.machine.id && status.provider == one.provider.info.provider_id
+        })
+    }
+}
+
+/// Look at a machine again, unless its provider wants it left alone. It is then shown as before.
+async fn look_once_more(one: One<'_, '_>, limit: Duration, before: Earlier<'_>) -> MachineStatus {
+    if one.machine.state != MachineState::Running {
+        return look_at(one, limit).await;
+    }
+    let why = match before.may_look.left_alone(&one, limit).await {
+        Ok(None) => return look_at(one, limit).await,
+        Ok(Some(why)) => why,
+        Err(problem) => return told_of(&one, Err(problem)),
+    };
+    let earlier = before.of(&one);
+    let earlier = earlier.filter(|status| status.machine.state == MachineState::Running);
+    let Some((mut look, problem)) =
+        earlier.and_then(|status| Some((status.look.clone()?, status.problem.clone())))
+    else {
+        return told_of(&one, Err(why));
+    };
+    if !look.problems.contains(&why) {
+        look.problems.push(why);
+    }
+    status_of(&one, Some(look), problem)
+}
+
 /// Whether nobody needs to look at a machine now: it may fall asleep, and nothing was going on there
 /// at a look that is not old.
 fn may_doze(provider: &Provider<'_>, look: &MachineLook) -> bool {
@@ -160,14 +240,10 @@ fn may_doze(provider: &Provider<'_>, look: &MachineLook) -> bool {
 }
 
 /// What was found before of machines that are left alone now, with the machines as they are now.
-fn left_alone(machines: &mut Vec<One<'_, '_>>, before: &MachinesStatus) -> Vec<MachineStatus> {
+fn dozing(machines: &mut Vec<One<'_, '_>>, before: Earlier<'_>) -> Vec<MachineStatus> {
     let mut kept = Vec::new();
     machines.retain(|one| {
-        let earlier = before.machines.iter().find(|status| {
-            status.machine.id == one.machine.id
-                && status.provider == one.provider.info.provider_id
-                && status.problem.is_none()
-        });
+        let earlier = before.of(one).filter(|status| status.problem.is_none());
         let look = earlier.and_then(|status| status.look.as_ref());
         let look = look.filter(|look| may_doze(one.provider, look));
         let Some(look) = look.filter(|_| one.machine.state == MachineState::Running) else {
@@ -184,7 +260,7 @@ async fn gather(
     providers: &Providers<'_>,
     which: &Which,
     limit: Duration,
-    before: Option<&MachinesStatus>,
+    before: Option<Earlier<'_>>,
 ) -> MachinesStatus {
     let Chosen {
         mut machines,
@@ -194,9 +270,9 @@ async fn gather(
     missing.extend(problems);
     let all = machines.clone();
     let kept = kept_until(&all);
-    let alone = before.map_or_else(Vec::new, |before| left_alone(&mut machines, before));
+    let alone = before.map_or_else(Vec::new, |before| dozing(&mut machines, before));
     let (mut machines, allowances, kept) = join3(
-        look_at_all(machines.clone(), limit),
+        look_at_all(machines.clone(), limit, before),
         allowances(providers),
         kept,
     )
@@ -243,11 +319,18 @@ fn new_one(mut one: One<'_, '_>) -> MachineStatus {
 }
 
 /// All of these machines. Once most of them answered, the others get only a little longer.
-async fn look_at_all(machines: Vec<One<'_, '_>>, limit: Duration) -> Vec<MachineStatus> {
+async fn look_at_all(
+    machines: Vec<One<'_, '_>>,
+    limit: Duration,
+    before: Option<Earlier<'_>>,
+) -> Vec<MachineStatus> {
     let mut looks: Vec<BoxFuture<'_, _>> = Vec::new();
     let (new, machines): (Vec<_>, Vec<_>) = (machines.into_iter()).partition(is_set_up_now);
     for one in machines.iter().cloned() {
-        looks.push(Box::pin(look_at(one, limit)));
+        looks.push(match before {
+            Some(before) => Box::pin(look_once_more(one, limit, before)),
+            None => Box::pin(look_at(one, limit)),
+        });
     }
     let answered = |status: &MachineStatus| status.problem.is_none();
     let (mut found, late) = most(looks, LOOKS_AT_ONCE, answered).await;
@@ -1083,6 +1166,7 @@ async fn wait_for(
         ends,
         turns: Semaphore::new(LOOKS_AT_ONCE),
         hurry: Notify::new(),
+        may_look: MayLook::default(),
     };
     let mut standings: Vec<Option<Standing>> = Vec::new();
     let mut looks: FuturesUnordered<BoxFuture<'_, _>> = FuturesUnordered::new();
@@ -1164,6 +1248,7 @@ struct Round {
     turns: Semaphore,
     /// Something happened, so that everybody looks once more now.
     hurry: Notify,
+    may_look: MayLook,
 }
 
 impl Round {
@@ -1184,7 +1269,9 @@ impl Round {
             .ends
             .map(|ends| ends.saturating_duration_since(Instant::now()));
         let limit = left.map_or(look::LIMIT, |left| left.clamp(SHORTEST_LOOK, look::LIMIT));
-        let (one, seen, events) = look_again(one, seen, limit).await;
+        // The user asked for the first look, which has no pause.
+        let may_look = (!pause.is_zero()).then_some(&self.may_look);
+        let (one, seen, events) = look_again(one, seen, limit, may_look).await;
         (at, one, seen, events)
     }
 }
@@ -1207,6 +1294,7 @@ async fn look_again<'b, 'a>(
     mut one: One<'b, 'a>,
     mut seen: Seen,
     limit: Duration,
+    may_look: Option<&MayLook>,
 ) -> (One<'b, 'a>, Seen, Vec<MachineEvent>) {
     if rest::of(one.provider, &one.machine).is_some() {
         seen.rests = true;
@@ -1223,7 +1311,23 @@ async fn look_again<'b, 'a>(
         one.machine.state = MachineState::Starting;
     }
     if one.machine.state == MachineState::Running {
-        match look::look(one.provider, &one.machine, At::Agents, limit).await {
+        let leave = match may_look {
+            Some(may_look) => may_look.left_alone(&one, limit).await,
+            None => Ok(None),
+        };
+        let looked = match leave {
+            Ok(None) => look::look(one.provider, &one.machine, At::Agents, limit).await,
+            Ok(Some(why)) => {
+                // Where nothing worked, there is nothing to miss.
+                if seen.works() || seen.problem.is_some() {
+                    seen.problem = Some(why);
+                    seen.uncertain += 1;
+                }
+                return (one, seen, Vec::new());
+            }
+            Err(problem) => Err(problem),
+        };
+        match looked {
             Ok(look) => {
                 let events = seen.take(&look).into_iter();
                 let events = events
