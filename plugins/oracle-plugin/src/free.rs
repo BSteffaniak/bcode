@@ -46,6 +46,22 @@ pub struct Used {
     /// Of this month until now, as far as it is billed or can be told from what is there.
     pub processor_hours: Option<f64>,
     pub memory_hours: Option<f64>,
+    /// A disk may count twice: a machine is just getting one, and it is not told yet which.
+    pub is_disk_twice: bool,
+}
+
+impl Used {
+    /// Whether all of it is known, and nothing counts twice.
+    pub fn is_whole(&self) -> bool {
+        let all = [
+            self.processors,
+            self.memory,
+            self.disk,
+            self.processor_hours,
+            self.memory_hours,
+        ];
+        !self.is_disk_twice && all.iter().all(Option::is_some)
+    }
 }
 
 /// A month as the bill has it, which is one of UTC.
@@ -102,7 +118,14 @@ fn taken(instances: &[Instance]) -> (Option<f64>, Option<f64>) {
 struct Part {
     instances: Option<Vec<Instance>>,
     /// Those that count, which are the ones at home.
-    disks: Option<f64>,
+    disks: Option<Disks>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Disks {
+    size: f64,
+    /// As in [`Used`].
+    is_twice: bool,
 }
 
 fn part(cloud: &Cloud, region: &str, compartment: &str) -> Part {
@@ -113,13 +136,13 @@ fn part(cloud: &Cloud, region: &str, compartment: &str) -> Part {
             .as_ref()
             .and_then(|instances| disks(cloud, compartment, instances))
     } else {
-        Some(0.0)
+        Some(Disks::default())
     };
     Part { instances, disks }
 }
 
 /// The disks in a compartment, and those that machines there are just getting.
-fn disks(cloud: &Cloud, compartment: &str, instances: &[Instance]) -> Option<f64> {
+fn disks(cloud: &Cloud, compartment: &str, instances: &[Instance]) -> Option<Disks> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Attachment {
@@ -127,6 +150,7 @@ fn disks(cloud: &Cloud, compartment: &str, instances: &[Instance]) -> Option<f64
     }
     let mut found: Vec<Thing> = cloud.listed("bootVolumes", compartment, "").ok()?;
     let mut coming = 0.0;
+    let mut is_twice = false;
     for one in instances {
         if one.lifecycle_state != "PROVISIONING" {
             continue;
@@ -139,6 +163,7 @@ fn disks(cloud: &Cloud, compartment: &str, instances: &[Instance]) -> Option<f64
         let its: Vec<Attachment> = cloud
             .listed("bootVolumeAttachments", compartment, &filter)
             .ok()?;
+        is_twice |= its.is_empty();
         let is_there = |its: &Attachment| found.iter().any(|disk| disk.id == its.boot_volume_id);
         if !its.iter().any(is_there) {
             coming += one
@@ -149,7 +174,11 @@ fn disks(cloud: &Cloud, compartment: &str, instances: &[Instance]) -> Option<f64
     }
     found.extend(cloud.listed("volumes", compartment, "").ok()?);
     let there = found.iter().filter(|disk| disk.is_there());
-    Some(there.map(|disk| disk.size).sum::<Option<f64>>()? + coming)
+    let there: Option<f64> = there.map(|disk| disk.size).sum();
+    Some(Disks {
+        size: there? + coming,
+        is_twice,
+    })
 }
 
 /// Look at every compartment in every region of the account, whoever made what is there.
@@ -183,7 +212,9 @@ pub fn used(cloud: &Cloud) -> Used {
         (parts(cloud), bill.join().ok().flatten())
     });
     let parts = parts.unwrap_or_else(|| vec![Part::default()]);
-    let disk = parts.iter().map(|part| part.disks).sum();
+    let disks: Option<Vec<Disks>> = parts.iter().map(|part| part.disks).collect();
+    let is_disk_twice = disks.iter().flatten().any(|disks| disks.is_twice);
+    let disk = disks.map(|disks| disks.iter().map(|disks| disks.size).sum());
     let instances: Option<Vec<_>> = parts.into_iter().map(|part| part.instances).collect();
     let instances = instances.map(|instances| instances.concat());
     let on = instances.as_deref().map(taken);
@@ -197,6 +228,7 @@ pub fn used(cloud: &Cloud) -> Used {
         disk,
         processor_hours: hours.map(|(processors, _)| processors),
         memory_hours: hours.map(|(_, memory)| memory),
+        is_disk_twice,
     }
 }
 
@@ -359,48 +391,72 @@ fn pools_with(used: &Used, need: Need, hours_left: Option<f64>) -> Vec<Pool> {
     pools
 }
 
+/// To see whether all that is there now is free.
+pub const NOTHING_MORE: Need = Need {
+    processors: 0.0,
+    memory: 0.0,
+    disk: Some(0.0),
+};
+
+/// Whether something is free.
+#[derive(Debug)]
+pub enum Count {
+    Fits,
+    /// It is too much, with what to tell of that.
+    Over(Failure),
+    /// It is not known how much is used of this.
+    Unknown(String),
+}
+
+/// Whether so much more is free.
+pub fn count(used: &Used, need: Need) -> Count {
+    count_in(&pools(used, need))
+}
+
 /// Whether so much more is free for certain.
 pub fn fits(used: &Used, need: Need) -> Result<(), Failure> {
-    fits_in(&pools(used, need))
+    count(used, need).certain()
 }
 
-/// Whether all that is there now is free for certain.
-pub fn is_free(used: &Used) -> Result<(), Failure> {
-    let disk = Some(0.0);
-    let nothing = Need {
-        disk,
-        ..Need::default()
-    };
-    fits(used, nothing)
+const PAID: &str = "machines that cost money need `paid = true`";
+
+impl Count {
+    fn certain(self) -> Result<(), Failure> {
+        match self {
+            Self::Fits => Ok(()),
+            Self::Over(failure) => Err(failure),
+            Self::Unknown(what) => {
+                let message = format!(
+                    "it is not known how much the account uses of the {what}, so this might cost \
+                     money; {PAID}"
+                );
+                Err(Failure::failed(message).because(Refused::Impossible))
+            }
+        }
+    }
 }
 
-fn fits_in(pools: &[Pool]) -> Result<(), Failure> {
-    const PAID: &str = "machines that cost money need `paid = true`";
-    let over = |pool: &&Pool| {
-        let taken = pool.used.map(|used| used + pool.takes);
-        taken
-            .zip(pool.most)
-            .is_some_and(|(taken, most)| taken > most)
-    };
-    if let Some(pool) = pools.iter().find(over) {
-        let message = format!(
-            "that would not be free: the account uses {:.0} of {:.0} {}, and this takes {:.0} more; \
-             {PAID}",
-            pool.used.unwrap_or_default(),
-            pool.most.unwrap_or_default(),
-            pool.title,
-            pool.takes,
-        );
-        return Err(Failure::failed(message).because(Refused::Limit));
+fn count_in(pools: &[Pool]) -> Count {
+    for pool in pools {
+        let (Some(used), Some(most)) = (pool.used, pool.most) else {
+            continue;
+        };
+        if used + pool.takes <= most {
+            continue;
+        }
+        let told = format!("the account uses {used:.0} of {most:.0} {}", pool.title);
+        let message = if pool.takes > 0.0 {
+            format!(
+                "that would not be free: {told}, and this takes {:.0} more; {PAID}",
+                pool.takes
+            )
+        } else {
+            format!("not all is free: {told}")
+        };
+        return Count::Over(Failure::failed(message).because(Refused::Limit));
     }
-    if let Some(pool) = pools.iter().find(|pool| pool.used.is_none()) {
-        let message = format!(
-            "it is not known how much the account uses of the {}, so this might cost money; {PAID}",
-            pool.title
-        );
-        return Err(Failure::failed(message).because(Refused::Impossible));
-    }
-    Ok(())
+    let unknown = pools.iter().find(|pool| pool.used.is_none());
+    unknown.map_or(Count::Fits, |pool| Count::Unknown(pool.title.clone()))
 }
 
 /// What a machine takes, if it is one of the kind that can be free.
@@ -423,6 +479,7 @@ mod tests {
         disk: Some(0.0),
         processor_hours: Some(0.0),
         memory_hours: Some(0.0),
+        is_disk_twice: false,
     };
     const ALL: Need = Need {
         processors: 2.0,
@@ -432,7 +489,8 @@ mod tests {
 
     fn reason(used: &Used, need: Need, hours_left: f64) -> Option<Refused> {
         let pools = pools_with(used, need, Some(hours_left));
-        fits_in(&pools)
+        count_in(&pools)
+            .certain()
             .err()
             .map(|failure| failure.refused.expect("certain"))
     }
@@ -615,13 +673,13 @@ mod tests {
                 disk: Some(50.0),
                 processor_hours: Some(processors),
                 memory_hours: Some(memory),
+                ..NOTHING
             };
-            let nothing = Need {
-                disk: Some(0.0),
-                ..Need::default()
-            };
-            let pools = pools_with(&used, nothing, Some(month.hours_left));
-            assert!(fits_in(&pools).is_ok(), "{day}: {processors} {memory}");
+            let pools = pools_with(&used, NOTHING_MORE, Some(month.hours_left));
+            assert!(
+                count_in(&pools).certain().is_ok(),
+                "{day}: {processors} {memory}"
+            );
         }
     }
 

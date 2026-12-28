@@ -35,8 +35,11 @@ pub struct Account {
     pub starts_meanwhile: Option<Value>,
     /// A disk that somebody makes while a machine is made.
     pub disk_meanwhile: Option<Value>,
-    /// What no longer answers once a machine is made.
-    pub breaks_meanwhile: Option<String>,
+    /// What no longer answers once a machine is made, and for how many questions.
+    pub breaks_meanwhile: Option<(String, usize)>,
+    /// So many questions about the disk of a new machine come too early.
+    pub unattached: usize,
+    failing: Option<(String, usize)>,
     /// The other region does not answer.
     pub is_away_silent: bool,
     /// Hours of processors and memory that the bill has for the first day of the month.
@@ -123,6 +126,11 @@ impl Account {
         let compartment = asked(query, "compartmentId").expect("a compartment");
         if kind == "bootVolumeAttachments" {
             let id = asked(query, "instanceId").expect("a machine");
+            if self.unattached > 0 {
+                self.unattached -= 1;
+                self.is_being_made = true;
+                return json!([]);
+            }
             let its = self.all("bootVolumes").iter().filter(|one| one["of"] == id);
             return its
                 .map(|one| json!({ "bootVolumeId": one["id"] }))
@@ -204,7 +212,7 @@ impl Account {
             self.add("volumes", disk);
         }
         if let Some(part) = self.breaks_meanwhile.take() {
-            self.broken.push((part, Failure::failed("no")));
+            self.failing = Some(part);
         }
         if self.lost == Some(Lost::Answer) {
             return Err(Failure::failed("Oracle Cloud did not answer"));
@@ -304,6 +312,12 @@ impl Account {
         ])
     }
 
+    fn fails_now(&mut self, named: &str) -> bool {
+        let failing = self.failing.as_mut();
+        let failing = failing.filter(|(part, times)| named.contains(&**part) && *times > 0);
+        failing.map(|(_, times)| *times -= 1).is_some()
+    }
+
     fn answer(&mut self, request: Request<'_>) -> Result<Value, Failure> {
         let address = request.address;
         let rest = address
@@ -318,6 +332,9 @@ impl Account {
         }
         if let Some((_, failure)) = self.broken.iter().find(|(part, _)| named.contains(part)) {
             return Err(failure.clone());
+        }
+        if self.fails_now(&named) {
+            return Err(Failure::failed("no"));
         }
         if self.forbidden.iter().any(|part| named.contains(part)) {
             return Err(missing());

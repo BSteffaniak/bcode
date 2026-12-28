@@ -20,10 +20,11 @@ use bcode_machine_models::{
     MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineDeleted,
     MachineExtendRequest, MachineList, MachineLog, MachineProviderInfo, MachineRequest,
     MachineUsage, Offers, ReclaimRule, RenameRequest, Room, RoomRequest, SignInRequest,
-    SignInState, SignedOut, SizeList, SizesRequest, account, attempts, care, contract,
-    offers as offering, reclaim, room, sign_in, sizes,
+    SignInState, SignedOut, SizeList, SizesRequest, StartRequest, StartResult, account, attempts,
+    care, contract, offers as offering, reclaim, room, sign_in, sizes, starting,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use oracle::Started;
 use std::{
     future::{Future, ready},
     sync::Arc,
@@ -45,6 +46,7 @@ impl Plugin for OraclePlugin {
         d.provide::<dyn sizes::v1::MachineSizes>();
         d.provide::<dyn room::v1::MachineRoom>();
         d.provide::<dyn attempts::v1::MachineAttempts>();
+        d.provide::<dyn starting::v1::MachineStart>();
         d.provide::<dyn reclaim::v1::MachineReclaim>();
     }
 }
@@ -233,6 +235,26 @@ impl attempts::v1::MachineAttempts for OraclePlugin {
     }
 }
 
+impl starting::v1::MachineStart for OraclePlugin {
+    fn start(
+        &self,
+        _cx: &Call,
+        request: StartRequest,
+    ) -> impl Future<Output = author::Result<StartResult>> + Send {
+        let started = self.oracle.start_after(&request.id, request.agreed);
+        ready(answer(started.map(|started| match started {
+            Started::On(machine) => StartResult {
+                started: Some(machine),
+                ask: None,
+            },
+            Started::Asks { why, .. } => StartResult {
+                started: None,
+                ask: Some(why),
+            },
+        })))
+    }
+}
+
 impl reclaim::v1::MachineReclaim for OraclePlugin {
     fn rule(&self, _cx: &Call) -> impl Future<Output = author::Result<ReclaimRule>> + Send {
         ready(Ok(offers::reclaim()))
@@ -281,6 +303,10 @@ bcode_plugin_sdk::declared_plugin!(
         ),
         (
             attempts::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            starting::SERVICE_DESCRIPTOR,
             bcode_machine_models::bpdl::SERVICE_PACKAGES
         ),
         (

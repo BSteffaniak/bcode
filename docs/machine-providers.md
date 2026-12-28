@@ -30,6 +30,7 @@ bundled ones do.
 | `machine-sign-in-page/v1` | The page that a sign-in leads to, so that its address is there where no browser opens. |
 | `machine-projects/v1` | The projects that the service itself puts on a machine, with their directories, so that nobody clones them again. |
 | `machine-spending-limit/v1` | A limit at the service itself, which stops what would cost money: a question that leads the user to it, and a look whether it is set. |
+| `machine-start/v1` | Start a machine of which the user may have to know something first, such as that it might cost money. |
 | `machine-reclaim/v1` | The service may take back machines that do too little. |
 
 `machine-sizes/v1`, `machine-room/v1` and `machine-attempts/v1` are for
@@ -66,8 +67,13 @@ always asks, and stopping then asks too and says that the losses are not known.
 Some things are told by serving their interface alone and have no ability: `machine-allowances/v1`,
 `machine-sign-in/v1`, `machine-sleep/v1`, `machine-sizes/v1`, `machine-room/v1`, `machine-attempts/v1`,
 `machine-notices/v1`, `machine-looks/v1`, `machine-projects/v1`, `machine-sign-in-page/v1`,
-`machine-spending-limit/v1` and `machine-reclaim/v1`.
+`machine-spending-limit/v1`, `machine-start/v1` and `machine-reclaim/v1`.
 Where the service does not tell something, leave it out rather than guess: what is absent is not known.
+
+`loses` holds for every machine and is declared without asking the service. A provider that only finds out at a start
+that the user has to know something serves `machine-start/v1`: it answers with `ask` and starts nothing. `bcode machine`
+then asks in a terminal, with no as the default, and otherwise names `bcode machine start NAME --yes`. After that it asks
+again with `agreed`. `start` of `machine-provider/v1` is for older versions of Bcode, and has to refuse such a start.
 
 A provider whose service may take a machine back because it does too little serves `machine-reclaim/v1`, and says so
 in the `limit` of `create` too. `bcode machine` then saves the work of its machines by itself, when there is a store.
@@ -237,8 +243,8 @@ For the choice of a place:
 place, what it costs, and whether it was made. Here `create` only adds a computer that exists. It has no sizes,
 nobody charges for it, and adding it again finds it on the list.
 
-**What `oracle` tells besides.** It serves `machine-reclaim/v1`, as Oracle takes back free machines that are idle for
-a week. Work there is saved by itself when there is a store.
+**What `oracle` tells besides.** It serves `machine-start/v1`, for when Oracle does not tell what the account
+uses. It serves `machine-reclaim/v1`, as Oracle takes back free machines that are idle for a week. Work there is saved by itself when there is a store.
 
 **What `sprites` lacks for it.** Without `machine-attempts/v1`, nobody can tell for certain that a failed `create` made
 no sprite. So Bcode stops there, and tries no other place.

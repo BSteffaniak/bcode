@@ -4,7 +4,7 @@ mod service;
 use crate::{
     OraclePlugin,
     oci::{Failure, UNSUPPORTED},
-    oracle::Oracle,
+    oracle::{Oracle, Started},
     settings::Settings,
 };
 use bcode_machine_contract_tests::{Given, Lost, Provider, check, check_lost};
@@ -204,6 +204,7 @@ fn provider(given: &Stage) -> Provider {
         .with_sizes(&plugin)
         .with_room(&plugin)
         .with_attempts(&plugin)
+        .with_start(&plugin)
         .with_reclaim(&plugin)
 }
 
@@ -719,12 +720,111 @@ fn a_new_machine_only_stays_when_all_can_be_counted_again() {
     assert_eq!(given.oracle.list().expect("list").machines.len(), 0);
 
     let given = empty(Settings::default());
-    given.fake.account().breaks_meanwhile = Some("usage".to_owned());
-    let (reason, message) = given.refused();
-    assert_eq!(reason, "impossible");
-    assert!(message.contains("deleted again"), "{message}");
-    given.allow_all();
-    assert_eq!(given.oracle.list().expect("list").machines.len(), 0);
+    // One answer that is missing deletes nothing.
+    given.fake.account().breaks_meanwhile = Some(("usage".to_owned(), 2));
+    let made = given.make().expect("made").made.expect("machine");
+    let detail = given.oracle.get(&made.id).expect("there").detail;
+    assert_eq!(detail, None);
+}
+
+#[test]
+fn a_new_machine_that_cannot_be_checked_stays_and_says_so() {
+    let given = empty(Settings::default());
+    given.fake.account().breaks_meanwhile = Some(("usage".to_owned(), 4));
+    let made = given.make().expect("made").made.expect("machine");
+    let says = |given: &Stage| given.oracle.get(&made.id).expect("there").detail;
+    for detail in [made.detail.clone(), says(&given)] {
+        let detail = detail.expect("told");
+        assert!(detail.contains("could not be checked"), "{detail}");
+        assert!(detail.contains("bcode machine delete oracle/contract"));
+    }
+    // The next check fails too, and the one after that does not.
+    assert_ne!(given.oracle.check().expect("checked").problems, [""; 0]);
+    assert!(says(&given).is_some());
+    assert_eq!(given.oracle.check().expect("checked").problems, [""; 0]);
+    assert_eq!(says(&given), None);
+
+    // Too much of something that may count twice is no reason either, and one count is enough that
+    // sees it once.
+    let disk = json!({ "id": "v", "compartmentId": TENANCY, "sizeInGBs": 150 });
+    for (early, is_told) in [(1, false), (3, true)] {
+        let given = empty(Settings::default());
+        given.fake.account().add("volumes", disk.clone());
+        given.fake.account().unattached = early;
+        let made = given.make().expect("made").made.expect("machine");
+        let detail = given.oracle.get(&made.id).expect("there").detail;
+        assert_eq!(detail.is_some(), is_told, "{early}");
+    }
+    // Too much in only some of the counts, while others fail.
+    let given = empty(Settings::default());
+    let mut account = given.fake.account();
+    account.starts_meanwhile = Some(instance("own", "RUNNING", 1, &json!({})));
+    account.breaks_meanwhile = Some(("usage".to_owned(), 1));
+    drop(account);
+    assert!(given.make().expect("made").made.is_some());
+    // A check tells that it is too much.
+    let problems = given.oracle.check().expect("checked").problems;
+    assert!(problems[0].contains("not all is free"), "{problems:?}");
+}
+
+#[test]
+fn a_machine_that_is_there_starts_without_usage_data_when_the_user_agrees() {
+    let given = empty(Settings::default()).with_machines();
+    given.fake.account().broken = vec![("usage".to_owned(), Failure::failed("no"))];
+    let Started::Asks { why, .. } = given.oracle.start_after(OFF, false).expect("asked") else {
+        panic!("started without a word");
+    };
+    assert!(
+        why.contains("might cost money") && why.contains("0.019 USD"),
+        "{why}"
+    );
+    // An older Bcode and a machine that is brought back cannot ask.
+    for failure in [
+        given.oracle.start(OFF).expect_err("refused"),
+        given.oracle.recover(OFF).expect_err("refused"),
+    ] {
+        let command = "`bcode machine start oracle/off --yes`";
+        assert!(failure.message.contains(command), "{}", failure.message);
+    }
+    assert_eq!(given.fake.account().changes, [""; 0]);
+    let started = given.oracle.start_after(OFF, true).expect("started");
+    assert!(matches!(started, Started::On(_)));
+
+    // What is too much for certain is not started, whoever agrees.
+    let given = empty(Settings::default()).with_machines();
+    let mut account = given.fake.account();
+    account.add("instances", instance("more", "RUNNING", 1, &json!({})));
+    account.broken = vec![("usage".to_owned(), Failure::failed("no"))];
+    drop(account);
+    let failure = given.oracle.start_after(OFF, true).err().expect("refused");
+    assert_eq!(failure.refused, Some(Refused::Limit));
+}
+
+#[test]
+fn tidying_stops_where_it_cannot_look_and_says_why() {
+    for part in [
+        "GET natGateways",
+        "GET privateIps",
+        "GET compartments",
+        "DELETE subnets",
+    ] {
+        let given = empty(Settings::default());
+        let made = given.make().expect("made").made.expect("machine");
+        given.fake.account().forbidden = vec![part.to_owned()];
+        given.oracle.delete(&made.id).expect("deleted");
+        given.wait_until("an end of tidying", |given| !given.is_tidying());
+        assert!(!given.is_network_gone(), "{part}");
+        // An empty list tries once more, and leaves it at that.
+        assert_eq!(given.oracle.list().expect("list").machines.len(), 0);
+        given.wait_until("an end of tidying", |given| !given.is_tidying());
+        given.fake.account().forbidden.clear();
+        let problems = given.oracle.check().expect("checked").problems;
+        assert!(problems[0].contains("the network of the machines is still there"));
+        given.oracle.list().expect("list");
+        given.wait_until("the network going", Stage::is_network_gone);
+        given.wait_until("an end of tidying", |given| !given.is_tidying());
+        assert_eq!(given.oracle.check().expect("checked").problems, [""; 0]);
+    }
 }
 
 #[test]

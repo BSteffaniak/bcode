@@ -55,11 +55,11 @@ impl Oracle {
         let money = if settings.paid {
             format!("it may cost money, and so may {NOT_INCLUDED}")
         } else {
-            // Two days of what is free, at the list price, are 1.82 USD.
             format!(
-                "only what is always free is made. Oracle's bill is up to two days late, so what ran in \
-                 these days and is deleted is not counted, which can cost up to 2 USD; {NOT_INCLUDED} \
-                 would cost money too"
+                "only what is always free is made, and {NOT_INCLUDED} would cost money. Oracle's bill \
+                 is up to two days late: the hours of machines that were deleted in that time are not \
+                 counted, and may cost money. For one with 2 processors and 12 GB that ran for two \
+                 whole days that is about 1.82 USD, and more for more or larger ones"
             )
         };
         let create = format!("{money}. It runs until you stop it. {RECLAIM}");
@@ -67,7 +67,7 @@ impl Oracle {
             (Ability::Create, with(create)),
             (
                 Ability::Start,
-                with("it runs until you stop it, and is only started while that is allowed".into()),
+                with("it runs until you stop it, and is only started while that is free, or when you agree".into()),
             ),
             (
                 Ability::Stop,

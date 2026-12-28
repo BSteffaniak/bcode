@@ -30,10 +30,16 @@ Bcode reads the account and region from `~/.oci/config`, and never the key.
 * Oracle's bill comes [up to 48 hours late](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/costanalysisoverview.htm).
   For its last days, A1 machines that are there count as if they had been on all the time, also those that
   are off. A bill without any entry, while such a machine is older than that, is taken as "not known".
-* **What was deleted in these days is not seen until it is billed.** If the rest of the month is used up too, that can cost
-  money: 2 processors and 12 GB are 0.038 USD an hour at the list price, so 1.82 USD for two days.
-* After a machine is made, all is counted again. When something else came meanwhile, or the count fails, the new machine
-  is deleted again.
+* **What was deleted in these days is not seen until it is billed.** When the free hours of the month then run out, the
+  hours that were not seen cost money. For one machine with 2 processors and 12 GB that ran for two whole days, that is
+  about 1.82 USD by the price list (0.038 USD an hour). It is no upper limit: more machines, larger ones that you made
+  yourself, or a bill that comes later than Oracle says cost more.
+* After a machine is made, all is counted again, up to three times. When something else came meanwhile and each count says
+  that it is too much, the new machine is deleted again. When it cannot be counted, the machine stays, and `create` and
+  `list` say so with the command that deletes it. `bcode machine providers --check` counts again.
+* When Oracle does not tell what is used, no new machine is made. One that is there can still be started, so that you
+  get at your work: `bcode machine start` says that it might cost money and asks. Where nobody can answer, it takes
+  `bcode machine start NAME --yes`. What is too much for certain is never started.
 * Traffic is not counted. 10 TB a month out of Oracle Cloud are free.
 * Not seen are processors that other services of Oracle's take, such as container instances, until the bill has them.
   Two computers that make a machine at the same moment each count before the other.
@@ -66,6 +72,8 @@ place, or you try again later.
   was too large. It goes with the last machine. One that broke off is finished by the next machine, or removed.
 * Bcode only adds and removes what it made itself. Rules and routes that you add there stay, and while a machine, a subnet
   or anything else of yours is in the network, all of it stays. Once that is out, the next `bcode machine list` removes it.
+* Removing it goes on in the background. When something cannot be looked at, it stops for this time, `bcode machine
+  providers --check` says why, and the next `bcode machine list` tries again. The network itself costs nothing.
 * SSH is open to every address, as yours may change and nobody else is asked for it. Passwords are off. `ssh_from`
   allows only some networks. **It only holds for machines that are made afterwards**: those that are there keep what they
   were made with, whether that lets more in or less.

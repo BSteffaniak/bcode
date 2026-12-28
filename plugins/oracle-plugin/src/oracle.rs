@@ -1,7 +1,8 @@
 //! The machines of one account, through its `oci` command.
+use crate::placing::{MEMORY_HOUR, PROCESSOR_HOUR};
 use crate::{
     cloud::{Cloud, ELSEWHERE, Instance, MACHINE, OURS, SHAPE, parsed},
-    free::{self, Need},
+    free::{self, Count, NOTHING_MORE, Need},
     network::{self, Left, Place},
     oci::{FAILED, Failure, INSTALL, NOT_FOUND, Oci, SIGNED_OUT, Service, UNSUPPORTED, encoded},
     settings::{Login, NOT_SIGNED_IN, Settings, config_file, has_profile, is_ocid, profile_name},
@@ -43,6 +44,8 @@ const TIDYING: Duration = Duration::from_mins(15);
 const LOOKS: usize = 20;
 /// How long a new machine may be missing in the service's list.
 const LISTED_AFTER: Duration = Duration::from_mins(10);
+/// How often all is counted after a machine was made, before that decides about it.
+const COUNTS: u32 = 3;
 const NOT_ALLOWED: &str = "`oci` is signed in to Oracle Cloud here, but Bcode only uses that account \
      once you say so: `bcode machine login oracle`";
 /// Signs in where that is needed, and then notes that the user allowed the account. It gets a question
@@ -136,6 +139,8 @@ pub struct Oracle {
     pub homes: Mutex<BTreeMap<String, String>>,
     pub signed_out: Arc<AtomicBool>,
     pub is_tidying: AtomicBool,
+    /// Somebody asked for that since it last began.
+    pub is_tidying_wanted: AtomicBool,
 }
 
 impl Default for Oracle {
@@ -158,6 +163,7 @@ impl Default for Oracle {
             homes: Mutex::default(),
             signed_out: Arc::default(),
             is_tidying: AtomicBool::new(false),
+            is_tidying_wanted: AtomicBool::new(false),
         }
     }
 }
@@ -174,6 +180,16 @@ fn note(path: &Path, text: &str) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     io::Write::write_all(&mut file, text.as_bytes())?;
     bcode_confined_fs::persist(file, path).map(drop)
+}
+
+/// What came of a start.
+pub enum Started {
+    On(Machine),
+    /// Nothing, as the user has to know this first.
+    Asks {
+        why: String,
+        name: String,
+    },
 }
 
 /// Whether a program is installed.
@@ -379,12 +395,23 @@ impl Oracle {
         let mut problems = Vec::new();
         problems.extend(cloud.machines().err().map(|failure| failure.message));
         if !settings.paid {
-            let pools = free::pools(&free::used(&cloud), SIZES[1].need(&settings));
+            let used = free::used(&cloud);
+            match free::count(&used, NOTHING_MORE) {
+                Count::Fits => self.all_checked(),
+                Count::Over(failure) => problems.push(failure.message),
+                Count::Unknown(_) => {}
+            }
+            let pools = free::pools(&used, SIZES[1].need(&settings));
             let unknown = pools.iter().filter(|pool| pool.used.is_none());
             problems.extend(unknown.map(|pool| {
                 let title = &pool.title;
                 format!("it is not known how much is used of the {title}, so no machine is made")
             }));
+        }
+        // The file has why its network could not be removed.
+        let network = std::fs::read_to_string(self.network_file(&cloud)).unwrap_or_default();
+        if !network.is_empty() {
+            problems.push(network);
         }
         if !is_installed(&self.ssh) {
             problems.push("install `ssh`, by which machines are reached".to_owned());
@@ -430,9 +457,21 @@ impl Oracle {
         lock().map_err(|error| unsaved(&error))
     }
 
-    /// It is there as long as the network may be, in this account and compartment.
+    /// It is there as long as the network may be, in this account and compartment. It holds why that
+    /// could not be removed, when that is so.
     fn network_file(&self, cloud: &Cloud) -> PathBuf {
         self.state.join("networks").join(cloud.project())
+    }
+
+    /// The files of machines of which it could not be checked whether they are free.
+    fn unchecked(&self) -> PathBuf {
+        self.state.join("unchecked")
+    }
+
+    /// All that is there was counted, and it is free.
+    fn all_checked(&self) {
+        // What stays only says that somebody should check again.
+        let _ = std::fs::remove_dir_all(self.unchecked());
     }
 
     /// The file that says in which account and compartment a machine was made.
@@ -460,6 +499,7 @@ impl Oracle {
         // It is of no use, and does no harm.
         let _ = self.access.forget(id);
         let _ = std::fs::remove_file(self.made_file(id));
+        let _ = std::fs::remove_file(self.unchecked().join(id));
     }
 
     /// How many machines are in another account or compartment than this one, whose machines are these.
@@ -607,13 +647,21 @@ impl Oracle {
             })
         });
         let name = instance.display_name.clone();
+        let name = name
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| "without a name".to_owned());
+        let unchecked = self.unchecked().join(&instance.id).is_file().then(|| {
+            format!(
+                "it could not be checked whether this machine is free: `bcode machine providers \
+                 --check` tries again, and `bcode machine delete oracle/{name}` deletes it"
+            )
+        });
+        let details: Vec<_> = detail.into_iter().chain(unchecked).collect();
         Machine {
             id: instance.id.clone(),
-            name: name
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| "without a name".to_owned()),
+            name,
             state,
-            detail,
+            detail: (!details.is_empty()).then(|| details.join("; ")),
             stops_at: None,
             size: size.map(|size| size.name.to_owned()),
         }
@@ -681,6 +729,18 @@ impl Oracle {
 
     /// Turn a machine on, if that is free like a new one.
     pub fn start(&self, id: &str) -> Result<Machine, Failure> {
+        match self.start_after(id, false)? {
+            Started::On(machine) => Ok(machine),
+            Started::Asks { why, name } => Err(Failure::failed(format!(
+                "{why}; if you mean it, use `bcode machine start oracle/{name} --yes`"
+            ))
+            .because(Refused::Impossible)),
+        }
+    }
+
+    /// The same. When it cannot be told whether it is free, the user decides: what is on the machine
+    /// must not be out of reach because of that. What is too much for certain stays refused.
+    pub fn start_after(&self, id: &str, agreed: bool) -> Result<Started, Failure> {
         let (settings, cloud) = self.open()?;
         let _lock = self.locked()?;
         let instance = self.instance(&cloud, id)?;
@@ -691,16 +751,32 @@ impl Oracle {
                     "it is still stopping; start it in a minute",
                 ));
             }
-            _ => return Ok(self.machine(&cloud, &instance)),
+            _ => return Ok(Started::On(self.machine(&cloud, &instance))),
         }
         if !settings.paid {
             let need = free::need_of(&instance).ok_or_else(|| {
                 let message = "it is no longer of a kind that is free, which needs `paid = true`";
                 Failure::failed(message).because(Refused::Limit)
             })?;
-            free::fits(&free::used(&cloud), need)?;
+            match free::count(&free::used(&cloud), need) {
+                Count::Fits => self.all_checked(),
+                Count::Over(failure) => return Err(failure),
+                Count::Unknown(_) if agreed => {}
+                Count::Unknown(what) => {
+                    let hour = need
+                        .processors
+                        .mul_add(PROCESSOR_HOUR, need.memory * MEMORY_HOUR);
+                    return Ok(Started::Asks {
+                        why: format!(
+                            "it is not known how much the account uses of the {what}, so this \
+                             machine might cost money, by the price list {hour:.3} USD an hour"
+                        ),
+                        name: self.machine(&cloud, &instance).name,
+                    });
+                }
+            }
         }
-        self.act(&cloud, id, "START")
+        self.act(&cloud, id, "START").map(Started::On)
     }
 
     pub fn stop(&self, id: &str) -> Result<Machine, Failure> {
@@ -748,29 +824,65 @@ impl Oracle {
     /// Remove the network beside everything else, as that takes until the last machine is gone. When
     /// this process ends before, the next one that lists the machines goes on.
     pub fn tidy(self: &Arc<Self>, cloud: &Cloud) {
-        if !self.network_file(cloud).is_file() || self.is_tidying.swap(true, Ordering::AcqRel) {
+        if !self.network_file(cloud).is_file() {
+            return;
+        }
+        self.is_tidying_wanted.store(true, Ordering::SeqCst);
+        if self.is_tidying.swap(true, Ordering::SeqCst) {
+            // Whoever does it looks once more, as the last machine may be gone only now.
             return;
         }
         let (oracle, cloud) = (self.clone(), cloud.clone());
         std::thread::spawn(move || {
-            let end = Instant::now() + TIDYING;
-            let mut others = 0;
-            while others < LOOKS && Instant::now() < end {
-                match oracle.tidied(&cloud) {
-                    Ok(Left::Nothing) => break,
-                    Ok(Left::Others) => others += 1,
-                    // The service may not have answered. Then it is tried again.
-                    Ok(Left::Some) | Err(_) => others = 0,
+            loop {
+                while oracle.is_tidying_wanted.swap(false, Ordering::SeqCst) {
+                    oracle.tidy_now(&cloud);
                 }
-                std::thread::sleep(oracle.pause);
+                oracle.is_tidying.store(false, Ordering::SeqCst);
+                // Somebody may have asked right before that, and left it to this one.
+                if !oracle.is_tidying_wanted.load(Ordering::SeqCst)
+                    || oracle.is_tidying.swap(true, Ordering::SeqCst)
+                {
+                    return;
+                }
             }
-            oracle.is_tidying.store(false, Ordering::Release);
         });
     }
 
-    /// Do what can be done now, and tell what is left to do.
+    fn tidy_now(&self, cloud: &Cloud) {
+        let end = Instant::now() + TIDYING;
+        let mut others = 0;
+        while others < LOOKS && Instant::now() < end {
+            match self.tidied(cloud) {
+                // What cannot be looked at now is left for the next list.
+                Ok(Left::Nothing) | Err(_) => return,
+                Ok(Left::Others) => others += 1,
+                Ok(Left::Some) => others = 0,
+            }
+            std::thread::sleep(self.pause);
+        }
+    }
+
+    /// Do what can be done now, and tell what is left to do. Why nothing can be done is noted for
+    /// [`Self::check`].
     fn tidied(&self, cloud: &Cloud) -> Result<Left, Failure> {
         let _lock = self.locked()?;
+        let done = self.tidy_once(cloud);
+        let file = self.network_file(cloud);
+        if file.is_file() {
+            let why = done.as_ref().err().map_or_else(String::new, |failure| {
+                format!(
+                    "the network of the machines is still there, which costs nothing: {}; `bcode \
+                     machine list` tries again to remove it",
+                    failure.message
+                )
+            });
+            note(&file, &why).map_err(|error| unsaved(&error))?;
+        }
+        done
+    }
+
+    fn tidy_once(&self, cloud: &Cloud) -> Result<Left, Failure> {
         let mut machines: Vec<Instance> = cloud.listed("instances", &cloud.compartment, "")?;
         machines.retain(Instance::is_ours);
         if machines.iter().any(|one| !one.is_gone()) {
@@ -829,6 +941,7 @@ impl Oracle {
         };
         if !settings.paid {
             free::fits(&free::used(cloud), size.need(settings))?;
+            self.all_checked();
         }
         let image = cloud.image().map_err(certain)?;
         let domains = cloud.domains().map_err(certain)?;
@@ -888,7 +1001,9 @@ impl Oracle {
         Err(full)
     }
 
-    /// Something else may have been made since it was counted. Then the new one goes again.
+    /// Something else may have been made since it was counted. Then the new one goes again, but only
+    /// when every count is whole and says so: one answer may be missing, or tell of a disk before it
+    /// tells whose that is.
     fn stays_free(
         &self,
         cloud: &Cloud,
@@ -898,25 +1013,40 @@ impl Oracle {
         if settings.paid {
             return Ok(instance);
         }
-        let Err(why) = free::is_free(&free::used(cloud)) else {
-            return Ok(instance);
-        };
-        let is_over = why.refused == Some(Refused::Limit);
-        let reason = if is_over {
-            "something else was started or made meanwhile, so the machine would not be free"
-        } else {
-            "what the account uses could not be counted again, so the machine might not be free"
-        };
+        let mut is_over = true;
+        for count in 0..COUNTS {
+            if count > 0 {
+                std::thread::sleep(self.pause);
+            }
+            let used = free::used(cloud);
+            match free::count(&used, NOTHING_MORE) {
+                Count::Fits => {
+                    self.all_checked();
+                    return Ok(instance);
+                }
+                Count::Over(_) => is_over &= used.is_whole(),
+                Count::Unknown(_) => is_over = false,
+            }
+        }
+        if !is_over {
+            // `machine` tells it from now on.
+            let noted = note(&self.unchecked().join(&instance.id), "");
+            return noted.map(|()| instance).map_err(|error| {
+                let message = format!(
+                    "a machine was made, and it could not be checked whether it is free: {}",
+                    unsaved(&error).message
+                );
+                Failure::new(FAILED, message)
+            });
+        }
+        let reason =
+            "something else was started or made meanwhile, so the machine would not be free";
         cloud.terminate(&instance.id).map_err(|failure| {
             let message = format!("{reason}, and it could not be deleted: {}", failure.message);
             Failure::new(FAILED, message)
         })?;
         self.forget(&instance.id);
-        let refused = if is_over {
-            Refused::Limit
-        } else {
-            Refused::Impossible
-        };
-        Err(Failure::failed(format!("{reason}; it was deleted again")).because(refused))
+        let message = format!("{reason}; it was deleted again");
+        Err(Failure::failed(message).because(Refused::Limit))
     }
 }

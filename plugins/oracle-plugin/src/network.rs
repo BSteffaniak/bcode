@@ -74,10 +74,28 @@ fn ours(cloud: &Cloud) -> Result<Vec<Thing>, Failure> {
     Ok(found)
 }
 
+fn unseen(kind: &str, mut failure: Failure) -> Failure {
+    failure.message = format!("could not look for {kind} in it: {}", failure.message);
+    failure
+}
+
+/// Ask to delete a part. One that is still in use, or an answer that got lost, is seen at the next
+/// step.
+fn removed(cloud: &Cloud, address: &str) -> Result<(), Failure> {
+    match cloud.delete(address) {
+        Err(failure) if failure.refused.is_some() => Err(Failure {
+            message: format!("could not delete a part of it: {}", failure.message),
+            ..failure
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// All parts of a kind in a network, whoever made them.
 fn parts(cloud: &Cloud, kind: &str, network: &str) -> Result<Vec<Thing>, Failure> {
     let filter = format!("&vcnId={}", encoded(network));
-    let mut found: Vec<Thing> = cloud.listed(kind, &cloud.compartment, &filter)?;
+    let found = cloud.listed(kind, &cloud.compartment, &filter);
+    let mut found: Vec<Thing> = found.map_err(|failure| unseen(kind, failure))?;
     found.retain(Thing::is_there);
     Ok(found)
 }
@@ -208,6 +226,9 @@ fn group(
 }
 
 /// Do what can be done now to remove the network, unless anything else is in it.
+///
+/// # Errors
+/// Something could not be looked at or may not be deleted. Asking again at once would not help.
 pub fn remove(cloud: &Cloud) -> Result<Left, Failure> {
     let mut left = Left::Nothing;
     for network in ours(cloud)? {
@@ -243,7 +264,8 @@ fn step(cloud: &Cloud, network: &Thing) -> Result<Left, Failure> {
     // Machines may be in a subnet that belongs to another part of the account.
     let filter = format!("&vcnId={}", encoded(&all.id));
     for compartment in cloud.compartments()? {
-        let subnets: Vec<Thing> = cloud.listed("subnets", &compartment, &filter)?;
+        let subnets = cloud.listed("subnets", &compartment, &filter);
+        let subnets: Vec<Thing> = subnets.map_err(|failure| unseen("subnets", failure))?;
         if subnets.iter().any(|one| one.is_there() && !is_ours(one)) {
             return Ok(Left::Others);
         }
@@ -251,7 +273,8 @@ fn step(cloud: &Cloud, network: &Thing) -> Result<Left, Failure> {
     for (_, subnets) in found.iter().filter(|(kind, _)| *kind == "subnets") {
         for subnet in subnets {
             let path = format!("privateIps?subnetId={}", encoded(&subnet.id));
-            let used: Vec<Value> = cloud.all(&cloud.compute(&path))?;
+            let used = cloud.all(&cloud.compute(&path));
+            let used: Vec<Value> = used.map_err(|failure| unseen("addresses", failure))?;
             if !used.is_empty() {
                 return Ok(Left::Others);
             }
@@ -259,14 +282,17 @@ fn step(cloud: &Cloud, network: &Thing) -> Result<Left, Failure> {
     }
     // Each kind may be in use by those before it, so only one goes in a step.
     let Some((kind, parts)) = found.iter().find(|(_, parts)| !parts.is_empty()) else {
-        cloud.delete(&address)?;
+        removed(cloud, &address)?;
         return Ok(Left::Some);
     };
     for part in parts
         .iter()
         .filter(|part| part.lifecycle_state != "TERMINATING")
     {
-        cloud.delete(&cloud.compute(&format!("{kind}/{}", encoded(&part.id))))?;
+        removed(
+            cloud,
+            &cloud.compute(&format!("{kind}/{}", encoded(&part.id))),
+        )?;
     }
     Ok(Left::Some)
 }

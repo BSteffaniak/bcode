@@ -52,6 +52,12 @@ name         = "Oracle Attempts"
 
 [[services]]
 class        = "service"
+description  = "Starts an Oracle Cloud machine of which nobody knows whether it is free"
+interface_id = "machine-start/v1"
+name         = "Oracle Start"
+
+[[services]]
+class        = "service"
 description  = "When Oracle takes back free machines"
 interface_id = "machine-reclaim/v1"
 name         = "Oracle Reclaim"

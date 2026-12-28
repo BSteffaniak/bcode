@@ -18,8 +18,8 @@ use std::{
 const GB: u64 = 1_000_000_000;
 /// USD for an hour of a processor and of a GB of memory, and for a month of a GB of disk with the
 /// usual speed, from <https://www.oracle.com/cloud/price-list/>.
-const PROCESSOR_HOUR: f64 = 0.01;
-const MEMORY_HOUR: f64 = 0.0015;
+pub const PROCESSOR_HOUR: f64 = 0.01;
+pub const MEMORY_HOUR: f64 = 0.0015;
 const DISK_MONTH: f64 = 0.0425;
 /// Oracle counts a month as so many hours.
 const MONTH_HOURS: f64 = 744.0;
