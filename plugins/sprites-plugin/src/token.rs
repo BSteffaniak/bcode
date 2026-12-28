@@ -11,6 +11,8 @@ use std::{
 
 /// What the token is called at Fly.io.
 pub const CALLED: &str = "Bcode machines";
+/// What the one that reads usage is called there.
+pub const CALLED_FOR_USAGE: &str = "Bcode usage";
 
 /// A token, and whether this plugin made it.
 pub struct Token {
@@ -92,15 +94,6 @@ pub fn forget(saved: &Path) -> Result<(), Failure> {
     }
 }
 
-/// The token that another one was made with.
-#[derive(Debug)]
-pub struct Given {
-    pub id: String,
-    /// The new one goes on without it. A token that was made below another has the other's
-    /// identifier before a colon in its own, and ends with it.
-    pub can_end: bool,
-}
-
 /// What the service calls the token that is used.
 pub async fn id(service: &Service) -> Result<String, Failure> {
     #[derive(Deserialize)]
@@ -111,40 +104,53 @@ pub async fn id(service: &Service) -> Result<String, Failure> {
     Ok(told.id)
 }
 
-/// Have the service make a token that only reaches the sprites of this plugin, and save that. Returns
-/// the given one, which is not kept.
-pub async fn narrow(service: &Service, saved: &Path) -> Result<Given, Failure> {
+/// Have the service make a token that only reaches the sprites of this plugin, and save that. It may
+/// end with the given one, about which Fly.io's documentation contradicts itself.
+pub async fn narrow(service: &Service, saved: &Path) -> Result<(), Failure> {
+    // Without a `ttl` it has no end of its own.
+    let wanted = serde_json::json!({
+        "description": CALLED,
+        "policy": { "name_prefix": PREFIX, "label": LABEL },
+        "privileges": ["sprite.full_access"],
+    });
+    make(service, &wanted, saved).await.map_err(|failure| Failure {
+        message: format!(
+            "it cannot make a token that is only for Bcode's machines, so nothing was saved: {}",
+            failure.message
+        ),
+        ..failure
+    })
+}
+
+/// Have the service make the token that only reads usage, which one that is limited to some sprites
+/// may not. It reads that of the whole organization, and nothing else. `saved` is where the other
+/// token is.
+pub async fn for_usage(service: &Service, saved: &Path) -> Result<(), Failure> {
+    let wanted = serde_json::json!({
+        "description": CALLED_FOR_USAGE,
+        "privileges": ["usage.read"],
+    });
+    make(service, &wanted, &usage_file(saved)).await
+}
+
+/// Where the token that reads usage is, beside the other one.
+pub fn usage_file(saved: &Path) -> PathBuf {
+    saved.with_file_name("sprites-usage-token")
+}
+
+async fn make(service: &Service, wanted: &serde_json::Value, path: &Path) -> Result<(), Failure> {
     #[derive(Deserialize)]
     struct Made {
         id: String,
         token: String,
     }
-    let given = id(service).await?;
-    // Without a `ttl` it is a token of its own, without an end.
-    let wanted = serde_json::json!({
-        "description": CALLED,
-        "policy": { "name_prefix": PREFIX, "label": LABEL },
-        "privileges": ["sprite.full_access", "usage.read"],
-    });
-    let made: Made = service
-        .make("/tokens", &wanted)
-        .await
-        .map_err(|failure| Failure {
-            message: format!(
-                "it cannot make a token that is only for Bcode's machines, so nothing was saved: {}",
-                failure.message
-            ),
-            ..failure
-        })?;
-    if let Err(error) = save(saved, &made.token) {
+    let made: Made = service.make("/tokens", wanted).await?;
+    if let Err(error) = save(path, &made.token) {
         let _ = revoke(service, &made.id).await;
-        let path = saved.display();
+        let path = path.display();
         return Err(Failure::failed(format!("could not write {path}: {error}")));
     }
-    Ok(Given {
-        can_end: made.id != given && !made.id.contains(':'),
-        id: given,
-    })
+    Ok(())
 }
 
 /// End a token, and those that were made from it.

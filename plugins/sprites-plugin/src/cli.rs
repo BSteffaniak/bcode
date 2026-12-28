@@ -4,7 +4,7 @@ use crate::{
     reach::Ssh,
     service::{Failure, Service},
     sprites::ADDRESS,
-    token::{self, Given},
+    token,
 };
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -172,16 +172,18 @@ impl SignIn {
     pub async fn run(&mut self, given: &str) -> Result<(), String> {
         let given = given.trim();
         if !given.is_empty() {
-            return Ok(self.with(given).await.map(drop)?);
+            return Ok(self.with(given).await?);
         }
         let instead = match self.flyctl.token(&mut *self.user)? {
             Ok((token, organization)) => {
-                let done = self.with(&token).await;
-                self.end(&token, done.as_ref().ok(), &organization).await;
-                match done {
-                    Ok(_) => return Ok(()),
-                    Err(Refused::Decided(why)) => return Err(why),
-                    Err(Refused::Token(why)) => Instead {
+                // What Bcode makes with it may end with it, so it stays after a sign-in.
+                let Err(refused) = self.with(&token).await else {
+                    return Ok(());
+                };
+                self.end(&token, &organization).await;
+                match refused {
+                    Refused::Decided(why) => return Err(why),
+                    Refused::Token(why) => Instead {
                         why: format!("The token that flyctl made is of no use: {why}"),
                         organization: Some(organization),
                     },
@@ -200,26 +202,19 @@ impl SignIn {
         self.pasted(instead.organization.as_deref()).await
     }
 
-    /// End the token of `flyctl`, which nobody needs after a sign-in or without one.
-    async fn end(&mut self, token: &str, used: Option<&Given>, organization: &str) {
+    /// End the token of `flyctl` after a sign-in that failed, for which nobody needs it.
+    async fn end(&mut self, token: &str, organization: &str) {
         let ended = async {
             let service = Service::new(&self.address, token.to_owned())?;
-            let id = match used {
-                Some(given) if given.can_end => given.id.clone(),
-                Some(_) => return Err(Failure::failed("Bcode's own would end with it")),
-                None => token::id(&service).await?,
-            };
+            let id = token::id(&service).await?;
             token::revoke(&service, &id).await
         };
         if let Err(failure) = ended.await {
-            let advice = match used {
-                Some(given) if !given.can_end => "Leave it there".to_owned(),
-                _ => format!("Revoke it at {}", page(Some(organization))),
-            };
             self.user.tell(&format!(
-                "The token “{}” is still at Fly.io: {}. {advice}.",
+                "The token “{}” is still at Fly.io: {}. Revoke it at {}.",
                 flyctl::CALLED,
-                failure.message
+                failure.message,
+                page(Some(organization))
             ));
         }
     }
@@ -234,29 +229,17 @@ impl SignIn {
         };
         self.user.tell(&format!(
             "To sign in without flyctl:\n1. Open {page}{whose} and create a token without an expiry or \
-             other limits.\n2. Paste it here."
+             other limits. Keep it there afterwards, as what Bcode makes with it may end with it.\n\
+             2. Paste it here."
         ));
         self.user.show(&page);
         let given = self.user.ask_secret("Token (input hidden): ")?;
         let given = given.trim();
-        let used = self.with(given).await?;
-        // It may be in use elsewhere, too.
-        if used.can_end
-            && self.agrees("Bcode has a token of its own now. End the one that you pasted?")
-        {
-            let service = Service::new(&self.address, given.to_owned());
-            let ended = async { token::revoke(&service?, &used.id).await };
-            if let Err(failure) = ended.await {
-                // The sign-in is done.
-                self.user
-                    .tell(&format!("It was not ended: {}", failure.message));
-            }
-        }
-        Ok(())
+        Ok(self.with(given).await?)
     }
 
-    /// Have a token of Bcode's own made with this one, and save that. Returns the given one.
-    async fn with(&mut self, given: &str) -> Result<Given, Refused> {
+    /// Have Bcode's own tokens made with this one, and save those.
+    async fn with(&mut self, given: &str) -> Result<(), Refused> {
         if !flyctl::is_token(given) {
             return Err(Refused::Token("that is no token".to_owned()));
         }
@@ -275,10 +258,22 @@ impl SignIn {
                 )),
             }
         }
-        let given = token::narrow(&service, &self.saved).await?;
+        token::narrow(&service, &self.saved).await?;
+        // The sign-in is done, so nothing may fail from here on.
+        let usage = async {
+            // One from before may be of another organization.
+            token::forget(&token::usage_file(&self.saved))?;
+            token::for_usage(&service, &self.saved).await
+        };
+        if let Err(failure) = usage.await {
+            self.user.tell(&format!(
+                "`bcode machine usage` will not work, as there is no token for it: {}",
+                failure.message
+            ));
+        }
         // What was made with another token is of no use now, and harmless.
         let _ = self.ssh.forget();
-        Ok(given)
+        Ok(())
     }
 
     /// Ask before a sign-in to another organization is replaced.

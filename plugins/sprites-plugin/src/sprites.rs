@@ -1,5 +1,6 @@
 //! The operations on sprites.
 use crate::{
+    flyctl,
     reach::{Ssh, Target},
     service::{Failure, NOT_FOUND, Repeat, SPENT, Service, UNSUPPORTED},
     token::{self, Token},
@@ -282,6 +283,20 @@ impl Sprites {
         self.signed_in().map(|(service, _)| service)
     }
 
+    /// The API with the token that may read usage, which the saved one for sprites may not.
+    fn usage_service(&self) -> Result<Service, Failure> {
+        let (service, is_own) = self.signed_in()?;
+        if !is_own {
+            return Ok(service);
+        }
+        let token = token::read(&token::usage_file(&self.token))?.ok_or_else(|| {
+            Failure::failed(
+                "this sign-in has no token that reads usage; use `bcode machine login sprites` again",
+            )
+        })?;
+        Service::new(&self.address, token)
+    }
+
     pub async fn sprites(&self) -> Result<Vec<Sprite>, Failure> {
         let mut found = listed(&self.service()?, PREFIX).await?;
         found.retain(|sprite| sprite.is_ours() && !sprite.is_going());
@@ -512,11 +527,15 @@ impl Sprites {
     /// Returns what is still possible then.
     pub fn sign_out(&self) -> Result<String, Failure> {
         token::forget(&self.token)?;
+        token::forget(&token::usage_file(&self.token))?;
         self.ssh.forget()?;
         let left = token::find(&self.token)?.map_or("", |_| "; SPRITE_TOKEN is still set");
         Ok(format!(
-            "the token “{}” is valid until you revoke it at Fly.io{left}",
-            token::CALLED
+            "the tokens “{}” and “{}” are valid until you revoke them at Fly.io, and so is the one \
+             that made them, “{}” or your own, with which they may end{left}",
+            token::CALLED,
+            token::CALLED_FOR_USAGE,
+            flyctl::CALLED
         ))
     }
 
@@ -532,7 +551,7 @@ impl Sprites {
         let sprite = find(&service, id).await?;
         let path = format!("/usage/{}", sprite.name);
         let query = [("start", &*sprite.created_at)];
-        let usage: Usage = service.read(&path, &query).await?;
+        let usage: Usage = self.usage_service()?.read(&path, &query).await?;
         let sum = |part: fn(&Bucket) -> f64| usage.usage.iter().map(part).sum::<f64>();
         let amount = |amount: f64, unit: &str| MachineAmount {
             amount,

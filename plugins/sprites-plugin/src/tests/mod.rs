@@ -5,7 +5,7 @@ use super::*;
 use crate::reach::tests::{carried, replace};
 use crate::{SpritesPlugin, cli};
 use bcode_machine_contract_tests::{Given, Provider, check};
-use fake::{BOUND, Fake, Fault, NARROW, TOKEN};
+use fake::{BOUND, Fake, Fault, NARROW, TOKEN, USAGE};
 use std::{
     io::Write as _,
     os::unix::fs::PermissionsExt as _,
@@ -52,6 +52,7 @@ fn setup() -> Setup {
     let at = |name: &str| directory.path().join(name);
     std::fs::create_dir(at("sprite")).expect("home");
     std::fs::write(at("token"), NARROW).expect("token");
+    std::fs::write(at("sprites-usage-token"), USAGE).expect("token");
     program(&at("ssh"), SSH);
     let ssh = Ssh::new(at("ssh"), at("keys"));
     let mut sprites = Sprites::new(fake.address.clone(), at("token"), ssh);
@@ -584,6 +585,18 @@ async fn usage_is_told_with_an_estimate_of_the_money() {
         asked,
         "GET /v1/usage/bcode-web?start=2026-12-27T02%3A37%3A00.458785Z"
     );
+    // A new sign-in is advised only where it helps.
+    let told = json!({ "error": "not today" });
+    it.fake.fail("GET /v1/usage", Fault::Say(403, None, told));
+    let refused = it.sprites.usage(&id).await.expect_err("refused");
+    assert_eq!(refused.message, "Fly.io says: not today");
+    std::fs::remove_file(it.directory.path().join("sprites-usage-token")).expect("removed");
+    let missing = it.sprites.usage(&id).await.expect_err("no token");
+    assert!(
+        missing
+            .message
+            .contains("`bcode machine login sprites` again")
+    );
 }
 
 #[tokio::test]
@@ -591,7 +604,7 @@ async fn the_given_token_is_replaced_by_a_narrow_one() {
     let it = setup();
     let saved = it.directory.path().join("config/sprites-token");
     let service = Service::new(&it.fake.address, TOKEN.to_owned()).expect("service");
-    let given = token::narrow(&service, &saved).await.expect("signed in");
+    token::narrow(&service, &saved).await.expect("signed in");
     assert_eq!(std::fs::read_to_string(&saved).expect("saved"), NARROW);
     let mode = std::fs::metadata(&saved)
         .expect("file")
@@ -605,10 +618,8 @@ async fn the_given_token_is_replaced_by_a_narrow_one() {
         body["policy"],
         json!({ "name_prefix": PREFIX, "label": LABEL })
     );
-    assert!(given.can_end);
-    token::revoke(&service, &given.id).await.expect("revoked");
     let narrow = Service::new(&it.fake.address, NARROW.to_owned()).expect("service");
-    // The new one outlives it. One that cannot make another is not saved instead.
+    // One that cannot make another is not saved instead.
     let other = it.directory.path().join("other");
     let refused = token::narrow(&narrow, &other).await.expect_err("narrow");
     assert!(refused.message.contains("nothing was saved"));
@@ -640,7 +651,11 @@ async fn without_a_valid_token_the_user_is_told_to_sign_in() {
     let ended = it.sprites.get(&id).await.expect_err("revoked").message;
     let checked = it.sprites.check().await.expect("told");
     assert_eq!(checked.problems, [&*ended]);
-    it.sprites.sign_out().expect("signed out");
+    let left = it.sprites.sign_out().expect("signed out");
+    for name in ["Bcode machines", "Bcode usage", "Bcode sign-in"] {
+        assert!(left.contains(name), "{left}");
+    }
+    assert!(!it.directory.path().join("sprites-usage-token").exists());
     it.fake.world().asked.clear();
     let info = it.sprites.describe();
     let missing = it.sprites.list().await.expect_err("signed out").message;
@@ -778,6 +793,7 @@ async fn the_token_is_nowhere_to_be_seen() {
     .await;
     let log = std::fs::read_to_string(it.directory.path().join("log")).expect("log");
     let info = it.sprites.describe();
+    let used = it.sprites.usage(&id).await;
     it.fake.world().tokens.clear();
     // This service repeats the token in its answer.
     let refused = it.sprites.get(&id).await.expect_err("revoked");
@@ -786,7 +802,7 @@ async fn the_token_is_nowhere_to_be_seen() {
     let echoed = it.sprites.get(&id).await.expect_err("refused");
     assert!(echoed.message.contains("[token]"), "{}", echoed.message);
     let seen = format!(
-        "{reach:?} {} {} {log} {info:?} {refused:?} {echoed:?} {:?} {:?} {:?}",
+        "{reach:?} {} {} {log} {info:?} {used:?} {refused:?} {echoed:?} {:?} {:?} {:?}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
         it.sprites.check().await,

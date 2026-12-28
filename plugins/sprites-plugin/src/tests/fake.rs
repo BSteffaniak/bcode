@@ -16,6 +16,9 @@ pub const NARROW: &str = "fm2_MARKER-narrow";
 /// The one for SSH, which the service makes from that.
 pub const BOUND: &str = "fm2_MARKER-bound";
 
+/// The one that only reads usage.
+pub const USAGE: &str = "fm2_MARKER-usage";
+
 /// What happens to a request instead of the usual.
 #[derive(Clone, Debug)]
 pub enum Fault {
@@ -54,8 +57,6 @@ pub struct World {
     /// Each request, with its body.
     pub asked: Vec<String>,
     pub tokens: BTreeMap<String, String>,
-    /// What it calls the next token, instead of one that stands alone.
-    pub new_id: Option<&'static str>,
     pub deletes_after: u32,
     /// How many more lists show a deleted one, as if nothing had happened.
     pub lists_after: u32,
@@ -298,6 +299,10 @@ impl World {
                 (204, String::new())
             }
             ("POST", ["sprites", name, what]) => self.change(name, what, body),
+            ("GET", ["usage", _]) if token == NARROW => {
+                let told = "token does not allow this request: resource_unspecified";
+                (403, json!({ "error": told }).to_string())
+            }
             ("GET", ["usage", _]) => {
                 let one = json!({
                     "cpu_time_sec": 3600.0,
@@ -323,9 +328,14 @@ impl World {
                     let told = json!({ "error": "token does not allow this request" });
                     return (403, told.to_string());
                 }
-                let id = self.new_id.unwrap_or("narrow").to_owned();
-                self.tokens.insert(NARROW.to_owned(), id.clone());
-                (201, json!({ "id": id, "token": NARROW }).to_string())
+                let (id, new) = if body["privileges"] == json!(["usage.read"]) {
+                    assert!(body["policy"].is_null());
+                    ("usage", USAGE)
+                } else {
+                    ("narrow", NARROW)
+                };
+                self.tokens.insert(new.to_owned(), id.to_owned());
+                (201, json!({ "id": id, "token": new }).to_string())
             }
             ("DELETE", ["tokens", id]) => {
                 let below = format!("{id}:");
@@ -360,6 +370,7 @@ impl Fake {
             tokens: [
                 (TOKEN.to_owned(), "first".to_owned()),
                 (NARROW.to_owned(), "narrow".to_owned()),
+                (USAGE.to_owned(), "usage".to_owned()),
             ]
             .into(),
             ..World::default()

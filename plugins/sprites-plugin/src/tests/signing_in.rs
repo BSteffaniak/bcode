@@ -88,6 +88,7 @@ impl Desk {
         {
             let mut world = it.fake.world();
             world.tokens.remove(NARROW);
+            world.tokens.remove(USAGE);
             world.tokens.insert(PASTED.to_owned(), "pasted".to_owned());
         }
         let at = |name: &str| it.directory.path().join(name);
@@ -158,8 +159,7 @@ impl Desk {
         let seen = self.seen();
         assert!(seen.contains(why), "{seen}");
         assert!(seen.contains(&format!("browser: {page}\n")), "{seen}");
-        assert!(seen.contains("End the one that you pasted?"), "{seen}");
-        // No is the default.
+        // What was made with it may need it.
         assert!(self.is_valid(PASTED));
         assert_eq!(self.saved().as_deref(), Some(NARROW));
     }
@@ -191,7 +191,10 @@ async fn flyctl_makes_the_token_and_nothing_is_asked() {
         assert_eq!(desk.run().await, Ok(()));
         assert_eq!(desk.saved().as_deref(), Some(NARROW));
         assert_eq!(desk.seen(), "");
-        assert!(desk.is_valid(NARROW) && !desk.is_valid(TOKEN));
+        let usage = std::fs::read_to_string(desk.at("config/sprites-usage-token"));
+        assert_eq!(usage.expect("saved"), USAGE);
+        // What was made with it may need it.
+        assert!(desk.is_valid(NARROW) && desk.is_valid(USAGE) && desk.is_valid(TOKEN));
         let create = "tokens create sprites --org acme --name Bcode sign-in";
         assert_eq!(
             desk.calls(),
@@ -340,43 +343,37 @@ async fn another_organization_is_replaced_only_after_a_question() {
 }
 
 #[tokio::test]
-async fn the_token_of_flyctl_is_ended_whatever_comes_of_it() {
-    let mut desk = Desk::new(ONE);
+async fn the_token_of_flyctl_is_ended_after_a_failure() {
     let told = json!({ "error": "not now" });
+    let mut desk = Desk::new(ONE);
     (desk.it.fake).fail("POST", Fault::Say(403, None, told.clone()));
     desk.fails_alone("is of no use").await;
     assert!(!desk.is_valid(TOKEN));
     // The user is told when that fails.
     let mut desk = Desk::new(ONE);
+    (desk.it.fake).fail("POST", Fault::Say(403, None, told.clone()));
     desk.it.fake.fail("DELETE", Fault::Say(403, None, told));
-    assert_eq!(desk.run().await, Ok(()));
+    desk.fails_alone("is of no use").await;
     let seen = desk.seen();
     assert!(
         seen.contains("“Bcode sign-in” is still at Fly.io"),
         "{seen}"
     );
     assert!(seen.contains(&format!("Revoke it at {ACME}.")), "{seen}");
-    // It stays when the new one would end with it.
-    let mut desk = Desk::new(ONE);
-    desk.it.fake.world().new_id = Some("first:2");
-    assert_eq!(desk.run().await, Ok(()));
-    assert!(desk.is_valid(TOKEN) && desk.is_valid(NARROW));
-    assert!(desk.seen().contains("Leave it there"), "{}", desk.seen());
 }
 
 #[tokio::test]
-async fn a_pasted_token_is_ended_only_after_a_question() {
+async fn without_a_token_for_usage_the_rest_works() {
     let mut desk = Desk::new(ONE);
-    desk.sign_in.flyctl.programs.clear();
-    desk.somebody.script().pastes = Some(PASTED);
-    desk.somebody.script().answers = ["y\n"].into();
+    std::fs::create_dir_all(desk.at("config")).expect("directory");
+    desk.write("config/sprites-usage-token", "of another organization");
+    let made = json!({ "id": "narrow", "token": NARROW });
+    (desk.it.fake).fail("POST", Fault::Say(201, None, made));
+    let told = json!({ "error": "not now" });
+    (desk.it.fake).fail("POST", Fault::Say(403, None, told));
     assert_eq!(desk.run().await, Ok(()));
-    assert!(!desk.is_valid(PASTED) && desk.is_valid(NARROW));
-    // There is no question when Bcode's own would end with it.
-    let mut desk = Desk::new(ONE);
-    desk.it.fake.world().new_id = Some("pasted:2");
-    desk.sign_in.flyctl.programs.clear();
-    desk.somebody.script().pastes = Some(PASTED);
-    assert_eq!(desk.run().await, Ok(()));
-    assert!(!desk.seen().contains("End the one"));
+    assert_eq!(desk.saved().as_deref(), Some(NARROW));
+    let seen = desk.seen();
+    assert!(seen.contains("usage` will not work"), "{seen}");
+    assert!(!desk.at("config/sprites-usage-token").exists());
 }
