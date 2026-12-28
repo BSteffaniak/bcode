@@ -35,6 +35,7 @@ pub fn stage_root_submission(
     launch_options: super::TuiLaunchOptions,
     chat: &mut ActiveChat,
     placement: bcode_ipc::PromptPlacement,
+    setting_pending: bool,
 ) -> RootSubmission {
     if chat.opening_session_id().is_some() {
         chat.app
@@ -67,7 +68,10 @@ pub fn stage_root_submission(
         chat.app.clear_pending_submission(&message);
         return RootSubmission::MessageStaged(false);
     }
-    if chat.app.agent_is_starting() || chat.app.has_waiting_messages() || chat.app.awaits_receipt()
+    if chat.app.agent_is_starting()
+        || chat.app.has_waiting_messages()
+        || chat.app.awaits_receipt()
+        || setting_pending
     {
         chat.app.clear_pending_submission(&message);
         chat.app.hold_message(message);
@@ -112,11 +116,13 @@ fn works_without_agent(message: &str) -> bool {
 /// Send the oldest message that was written while the agent started, once the agent can take it.
 ///
 /// One goes out after the other: the next only when the agent answered that it, or its queue, has
-/// the last. If the agent turns out not to run, all go back to the composer.
+/// the last, and none while a changed setting, such as the model, is `setting_pending`. If the agent
+/// turns out not to run, all go back to the composer.
 pub fn release_waiting_message(
     launch_working_directory: &std::path::Path,
     launch_options: super::TuiLaunchOptions,
     chat: &mut ActiveChat,
+    setting_pending: bool,
 ) -> bool {
     let Some(owner) = chat.app.managed_execution_session() else {
         return false;
@@ -128,7 +134,8 @@ pub fn release_waiting_message(
         chat.app.return_waiting_to_composer(None);
         return true;
     }
-    if !chat.app.managed_input_ready()
+    if setting_pending
+        || !chat.app.managed_input_ready()
         || chat.attached_session_id() != Some(owner)
         || !chat.app.stage_waiting_message()
     {

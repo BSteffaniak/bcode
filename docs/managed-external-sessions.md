@@ -989,7 +989,10 @@ A model change is always requested in the open conversation. Leaving a conversat
 native process, so a choice made in a picker outside the conversation (after Setup) opens it again,
 which resumes the process, and requests the change there. A native tool may only remember a model that
 it has answered with. The terminal therefore requests an acknowledged change again after a resume if
-no answer came from that model yet. A refusal names the model that stays in use. Claude Code also takes
+no answer came from that model yet. If the process cannot be resumed, the choice is dropped. If the
+instance is configured differently than the conversation is bound to, the choice opens a new one.
+Messages wait until the outcome of the change is known; unless it is acknowledged, they return to the
+composer. A refusal names the model that stays in use. Claude Code also takes
 full model IDs that it does not list, and checks such an ID itself with a request of one token.
 Cancellation returns to the originating conversation without provider fallback.
 
