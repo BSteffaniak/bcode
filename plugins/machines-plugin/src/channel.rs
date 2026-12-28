@@ -163,28 +163,63 @@ fn lock(state: &Mutex<Heard>) -> MutexGuard<'_, Heard> {
 
 pub struct Channel {
     /// Ends with the channel.
-    _child: Child,
+    child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     errors: Option<Errors>,
 }
 
+/// A connection whose input and output somebody else has. It ends with this.
+pub struct Held {
+    child: Child,
+    errors: Option<Errors>,
+}
+
+impl Held {
+    /// The last line that a connection complained with before it ended, unless it was shown.
+    pub async fn last_words(self) -> Option<String> {
+        let Self { child, errors } = self;
+        let words = errors?.finish().await;
+        drop(child);
+        let words = String::from_utf8_lossy(&words);
+        let line = words.lines().rev().find(|line| !line.trim().is_empty())?;
+        // Text from a machine must not control this terminal.
+        Some(line.trim().replace(char::is_control, " "))
+    }
+}
+
 impl Channel {
     pub fn open(reach: &MachineCommand) -> Result<Self, String> {
-        Self::start(reach, Some(shows()))
+        Self::start(reach, "exec sh", Some(shows()))
     }
 
     /// One that leaves the terminal alone: it prints nothing there and asks nothing.
     pub fn open_quietly(reach: &MachineCommand) -> Result<Self, String> {
-        Self::start(reach, None)
+        Self::start(reach, "exec sh", None)
     }
 
-    fn start(reach: &MachineCommand, shows: Option<Shows>) -> Result<Self, String> {
+    /// The input and output of one command that goes on, with what holds its connection. It leaves
+    /// the terminal alone too.
+    #[cfg(feature = "tui")]
+    pub fn stream(
+        reach: &MachineCommand,
+        command: &str,
+    ) -> Result<(ChildStdin, BufReader<ChildStdout>, Held), String> {
+        let Self {
+            child,
+            stdin,
+            stdout,
+            errors,
+        } = Self::start(reach, command, None)?;
+        Ok((stdin, stdout, Held { child, errors }))
+    }
+
+    fn start(reach: &MachineCommand, run: &str, shows: Option<Shows>) -> Result<Self, String> {
         let failed = |error| format!("could not run {}: {error}", reach.program);
         let mut command = Command::new(&reach.program);
         command
             .args(&reach.args)
-            .arg("exec sh")
+            .arg(run)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -200,7 +235,7 @@ impl Channel {
             return Err(format!("could not run {}", reach.program));
         };
         Ok(Self {
-            _child: child,
+            child,
             stdin,
             stdout: BufReader::new(stdout),
             errors,
@@ -210,18 +245,13 @@ impl Channel {
     /// The last line that a connection complained with before it ended, unless it was shown.
     pub async fn last_words(self) -> Option<String> {
         let Self {
-            _child: child,
+            child,
             stdin,
             stdout,
             errors,
         } = self;
         drop((stdin, stdout));
-        let words = errors?.finish().await;
-        drop(child);
-        let words = String::from_utf8_lossy(&words);
-        let line = words.lines().rev().find(|line| !line.trim().is_empty())?;
-        // Text from a machine must not control this terminal.
-        Some(line.trim().replace(char::is_control, " "))
+        Held { child, errors }.last_words().await
     }
 
     /// Run a command line with this input. Returns whether it succeeded and what it printed, or
@@ -379,7 +409,7 @@ mod tests {
             Box::new(move |part| shown.lock().expect("shown").extend_from_slice(part))
         };
         let seen = || String::from_utf8(std::mem::take(&mut *shown.lock().expect("shown")));
-        let mut channel = Channel::start(&reach, Some(to_test())).expect("channel");
+        let mut channel = Channel::start(&reach, "exec sh", Some(to_test())).expect("channel");
         let ran = channel.run("printf 'no line break' >&2; exit 3", b"").await;
         assert_eq!(ran, Some((false, Vec::new())));
         assert_eq!(seen().as_deref(), Ok("no line break"));
@@ -394,7 +424,7 @@ mod tests {
         // One that ends with its command tells all, and a quiet one tells it to whoever asks.
         for shows in [Some(to_test()), None] {
             let is_quiet = shows.is_none();
-            let mut channel = Channel::start(&reach, shows).expect("channel");
+            let mut channel = Channel::start(&reach, "exec sh", shows).expect("channel");
             assert!(channel.run("echo before >&2", b"").await.expect("ran").0);
             assert_eq!(channel.run("echo why >&2; kill -9 $PPID", b"").await, None);
             let words = channel.last_words().await;

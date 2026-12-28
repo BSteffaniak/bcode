@@ -29,6 +29,7 @@ bcode_machines_ui = { workspace = true, optional = true }
 bcode_machines_ui_models = { workspace = true }
 bcode_plugin_sdk = { workspace = true }
 bcode_project_instructions = { workspace = true }
+bcode_session_bridge = { workspace = true, optional = true }
 bcode_session_models = { workspace = true }
 bcode_tui_theme = { workspace = true, features = [
     "components",
@@ -78,6 +79,7 @@ tui = [
     "bcode_plugin_sdk/tui",
     "dep:bcode_harness_models",
     "dep:bcode_machines_ui",
+    "dep:bcode_session_bridge",
     "dep:bcode_tui_theme",
     "dep:bmux_tui",
 ]

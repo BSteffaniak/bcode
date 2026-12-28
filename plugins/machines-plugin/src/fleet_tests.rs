@@ -26,6 +26,10 @@ case "$*" in
     case "$*" in *--stdin*) cat >>"$HOME/asked"; echo >>"$HOME/asked" ;; esac
     cat "$HOME/goes-on"
     ! grep -q '"problem":"' "$HOME/goes-on" ;;
+"session-bridge --stdio")
+    echo started >>"$HOME/bridges"
+    [ -e "$HOME/bin/bridge" ] || { echo "error: unrecognized subcommand" >&2; exit 2; }
+    exec "$HOME/bin/bridge" ;;
 "session history "*) echo "$*" >>"$HOME/read"; cat "$HOME/history" ;;
 *)
     echo "$*" >>"$HOME/asked"

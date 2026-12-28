@@ -7,7 +7,10 @@ use bcode_machines_ui::models::Life;
 
 /// Follows machines that fall asleep when nobody uses them, unless `sleepless`. Nothing here is
 /// ever given back, as the daemon would not be either.
-fn watch(mut machines: Machines, sleepless: bool) -> (&'static Machines, &'static Fakes, Watch) {
+pub fn watch(
+    mut machines: Machines,
+    sleepless: bool,
+) -> (&'static Machines, &'static Fakes, Watch) {
     // A provider tells which of its machines sleep, also when none does.
     if !sleepless && machines.fake.asleep.is_empty() {
         machines.fake.asleep.push("nobody");
@@ -23,7 +26,7 @@ fn watch(mut machines: Machines, sleepless: bool) -> (&'static Machines, &'stati
 }
 
 /// Do what [`Watch::follow`] does in one round, and return the machines that were asked.
-async fn round(watch: &Watch) -> Vec<String> {
+pub async fn round(watch: &Watch) -> Vec<String> {
     let listed = watch.list().await.expect("list");
     watch.change(|seen| seen.take_list(listed));
     looks(watch).await
@@ -40,7 +43,7 @@ async fn looks(watch: &Watch) -> Vec<String> {
     asked
 }
 
-fn key(watch: &Watch, id: &str) -> MachineKey {
+pub fn key(watch: &Watch, id: &str) -> MachineKey {
     let find = |seen: &Seen| seen.machines.keys().find(|key| key.id == id).cloned();
     watch.read(find).expect("machine")
 }
@@ -58,7 +61,7 @@ fn reached(fakes: &Fakes) -> usize {
 }
 
 /// Let what is due be due now.
-fn let_time_pass(watch: &Watch) {
+pub fn let_time_pass(watch: &Watch) {
     watch.change(|seen| {
         for one in seen.machines.values_mut() {
             one.next_look = one.next_look.map(|_| Instant::now());

@@ -108,6 +108,8 @@ pub struct One {
     next_checkouts: Instant,
     /// When it answered last.
     answered: Option<Instant>,
+    /// How many looks at it succeeded.
+    looks: u64,
     /// Until when an agent may begin with what the user asked for.
     attended: Option<Instant>,
     /// The conversations that were read since the last look.
@@ -190,6 +192,7 @@ impl Seen {
                 next_look: Some(now),
                 next_checkouts: now,
                 answered: None,
+                looks: 0,
                 attended: None,
                 read: BTreeMap::new(),
             });
@@ -240,6 +243,7 @@ impl Seen {
             Ok(Looked::Found(found)) => {
                 one.leave = None;
                 one.reach = Reach::Reached;
+                one.looks += 1;
                 one.answered = Some(Instant::now());
                 one.read.clear();
                 rests = one.may_rest(&found);
@@ -645,6 +649,48 @@ impl Watch {
         Ok(Looked::Found(Box::new(found)))
     }
 
+    /// Whether this machine runs and is not left alone, so that a connection to it may stay. Before
+    /// the first look nobody knows whether its provider wants that.
+    pub fn is_watched(&self, key: &MachineKey) -> bool {
+        self.read(|seen| {
+            seen.machines.get(key).is_some_and(|one| {
+                let runs = one.machine.state == MachineState::Running;
+                runs && !one.is_left_alone() && !matches!(one.reach, Reach::Unasked)
+            })
+        })
+    }
+
+    /// How many looks at this machine succeeded. One that is left alone is only looked at when the
+    /// user asks for it.
+    pub fn looks(&self, key: &MachineKey) -> u64 {
+        self.read(|seen| seen.machines.get(key).map_or(0, |one| one.looks))
+    }
+
+    /// Whether this machine runs, as far as is known.
+    pub fn runs(&self, key: &MachineKey) -> bool {
+        let running = |one: &One| one.machine.state == MachineState::Running;
+        self.read(|seen| seen.machines.get(key).is_some_and(running))
+    }
+
+    /// Look at a machine again now, as when something goes on there.
+    #[cfg(test)]
+    pub fn look_now(&self, key: &MachineKey) {
+        self.change(|seen| {
+            if let Some(one) = seen.machines.get_mut(key) {
+                one.next_look = Some(Instant::now());
+            }
+        });
+    }
+
+    /// It answered just now.
+    pub fn note_answer(&self, key: &MachineKey) {
+        self.change(|seen| {
+            if let Some(one) = seen.machines.get_mut(key) {
+                one.answered = Some(Instant::now());
+            }
+        });
+    }
+
     /// What is to be told of a conversation now, reading it only where that is of use. Nothing
     /// when its machine does not run.
     async fn talk(
@@ -883,4 +929,4 @@ async fn tell<T: Send>(
 
 #[cfg(all(test, unix))]
 #[path = "watch_tests.rs"]
-mod tests;
+pub mod tests;

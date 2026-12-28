@@ -3386,6 +3386,7 @@ dependencies = [
  "bcode_machines_ui_models",
  "bcode_plugin_sdk",
  "bcode_project_instructions",
+ "bcode_session_bridge",
  "bcode_session_models",
  "bcode_tui_theme",
  "bmux_plugin_sdk",

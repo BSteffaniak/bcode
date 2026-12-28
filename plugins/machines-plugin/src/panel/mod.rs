@@ -4,6 +4,8 @@
 //!
 //! * [`look`] and [`talk`] read what is on a machine, over the connection of the commands. Nothing
 //!   has to be installed there but Bcode.
+//! * [`events`] follows sessions over the machine's session bridge, and [`transcript`] draws them as
+//!   Bcode draws its own.
 //! * [`watch`] decides when machines and providers are asked, and keeps what they told.
 //! * [`fleet`] turns that into what the panel shows.
 //! * [`act`] does what is asked for, and [`work`] keeps what takes long, also when the panel is
@@ -14,11 +16,13 @@
 
 mod act;
 mod appearance;
+mod events;
 mod fleet;
 mod host;
 mod look;
 pub mod surface;
 mod talk;
+mod transcript;
 mod watch;
 mod work;
 

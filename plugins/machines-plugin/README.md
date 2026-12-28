@@ -118,6 +118,25 @@ Of a long one it tells how many lines are left, and the arrow keys and the wheel
 else. One of more than 20,000 characters is cut, says so, and is whole in its session. While you write,
 nothing else gets your keys, whatever happens on the machines.
 
+### The conversation
+
+The conversation of an agent is its session, drawn as this Bcode draws your own: Markdown, coloured code,
+diffs, tool cards with what plugins draw, and answers as they are written. What it asks looks as in a
+session too. It begins with the newest part and reads older parts as you scroll up.
+
+Click the conversation to use the keys of a session there, such as those that fold a tool card, or go
+through the cards. The mouse folds cards, selects and copies as in a session. In a session's keys, those that
+the panel has itself stay with the panel.
+
+What a machine shows is not trusted. It cannot start a program, open a link by itself or answer for you. A
+link to the web opens when you activate it. Links to files, sessions and pages of that machine do nothing
+here, as they mean something only there. HTML pages run as in a session, but cannot send a message, open
+anything or keep data. Images and drawn diagrams are left out, and a diagram shows its source.
+
+The panel follows only conversations that somebody looks at, all of one machine over one connection, and
+none of a machine that is asleep or left alone. When the Bcode of a machine is too old for this, the
+conversation is plain text, and a line above it says why. Updating Bcode there is enough.
+
 ### Arrange the panels
 
 Panels move, resize and stack as Bcode's others do. Drag a title beside another panel, or onto its title to

@@ -1,7 +1,9 @@
 //! What the panel needs, from the machines commands and what they reach.
 use super::{
     act,
+    events::Bridges,
     talk::brief,
+    transcript::{self, Elsewhere},
     watch::{Called, Known, Watch},
     work::Works,
 };
@@ -18,13 +20,14 @@ use crate::{
 use bcode_machine_models::{Ability, SnapshotState};
 use bcode_machines_ui::{
     Cancel, ComponentTheme, Feed, FeedEvent, FeedState, HostError, HostFuture, HostTask,
-    MachinesHost, Outcome, Progress, Redraw,
+    MachinesHost, Outcome, Progress, Redraw, Transcript,
     models::{
         Choice, Choices, Command, Configured, Conversation, Credential, Direction, Ending, Fleet,
         MachineKey, Notes, Replaced, SessionKey, Snapshot,
     },
     run::{ExternalCommand, Handoff},
 };
+use bcode_session_models::SessionId;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, PoisonError},
@@ -51,6 +54,7 @@ type Shared<T> = Arc<Mutex<T>>;
 /// The panel's host.
 pub struct Host {
     watch: Arc<Watch>,
+    bridges: Arc<Bridges>,
     works: Arc<Works>,
     runtime: tokio::runtime::Handle,
     theme: Shared<(ComponentTheme, u64)>,
@@ -64,6 +68,7 @@ impl Host {
     pub fn new(runtime: tokio::runtime::Handle, door: Door) -> Self {
         Self {
             watch: Arc::default(),
+            bridges: Arc::default(),
             works: Arc::default(),
             runtime,
             theme: Arc::new(Mutex::new((ComponentTheme::default(), 0))),
@@ -234,15 +239,26 @@ impl MachinesHost for Host {
     }
 
     fn subscribe_conversation(&self, session: SessionKey) -> Result<Feed<Conversation>, HostError> {
-        let id = session
-            .session
-            .parse()
-            .map_err(|_| HostError::failed("this is no session"))?;
+        let id = identifier(&session).ok_or_else(|| HostError::failed("this is no session"))?;
         let (sender, feed) = Feed::channel();
         let watch = Arc::clone(&self.watch);
         self.runtime
             .spawn(watch.follow_conversation(session.machine, id, sender, self.redraw()));
         Ok(feed)
+    }
+
+    fn open_transcript(&self, session: SessionKey) -> Result<Box<dyn Transcript>, Option<String>> {
+        let lender = bcode_plugin_sdk::tui::transcript::lender();
+        let lender = lender.ok_or_else(|| Some("this Bcode cannot draw more here".to_owned()))?;
+        let elsewhere = Elsewhere {
+            bridges: Arc::clone(&self.bridges),
+            watch: Arc::clone(&self.watch),
+            session: identifier(&session).ok_or(None)?,
+            machine: session.machine,
+            reads: Arc::default(),
+        };
+        let transcript = transcript::open(&*lender, elsewhere, &self.runtime, self.redraw());
+        Ok(Box::new(transcript))
     }
 
     fn refresh(&self, everything: bool) {
@@ -406,6 +422,10 @@ impl MachinesHost for Host {
     fn connect_redraw(&self, redraw: Redraw) {
         *self.redraw.lock().unwrap_or_else(PoisonError::into_inner) = Some(redraw);
     }
+}
+
+fn identifier(session: &SessionKey) -> Option<SessionId> {
+    session.session.parse().ok()
 }
 
 /// The name of a repository, by its address.
