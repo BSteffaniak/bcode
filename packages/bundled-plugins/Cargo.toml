@@ -31,6 +31,7 @@ bcode_codex_session_import_plugin       = { workspace = true, optional = true }
 bcode_compressed_session_search_plugin  = { workspace = true, optional = true }
 bcode_default_agents_plugin             = { workspace = true, optional = true }
 bcode_document_plugin                   = { workspace = true, optional = true }
+bcode_e2b_plugin                        = { workspace = true, optional = true }
 bcode_eval_plugin                       = { workspace = true, optional = true }
 bcode_fake_provider_plugin              = { workspace = true, optional = true }
 bcode_feedback_plugin                   = { workspace = true, optional = true }
@@ -162,6 +163,7 @@ static-bundled-document-plugin = [
     "dep:bcode_document_plugin",
     "bcode_document_plugin/tui",
 ]
+static-bundled-e2b-plugin = ["dep:bcode_e2b_plugin"]
 static-bundled-eval-plugin = ["dep:bcode_eval_plugin"]
 static-bundled-fake-provider-plugin = [
     "dep:bcode_fake_provider_plugin",
@@ -257,6 +259,7 @@ static-bundled-plugins-without-lua = [
     "static-bundled-github-machines-plugin",
     "static-bundled-oracle-plugin",
     "static-bundled-s3-store-plugin",
+    "static-bundled-e2b-plugin",
     "static-bundled-sprites-plugin",
     "static-bundled-ssh-plugin",
     "static-bundled-machines-plugin",

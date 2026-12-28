@@ -1,0 +1,53 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Services with E2B's sandbox API as Bcode machines"
+edition     = { workspace = true }
+keywords    = ["bcode", "e2b", "machine", "plugin", "sandbox"]
+license     = { workspace = true }
+name        = "bcode_e2b_plugin"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+base64 = { workspace = true }
+bcode_config = { workspace = true }
+bcode_confined_fs = { workspace = true }
+bcode_machine_models = { workspace = true }
+bcode_model_provider_runtime = { workspace = true }
+bcode_plugin_sdk = { workspace = true }
+bmux_plugin_sdk = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
+clap = { workspace = true, features = ["derive", "std"] }
+reqwest = { workspace = true, features = ["json"] }
+rpassword = { workspace = true }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = [
+    "macros",
+    "rt",
+    "signal",
+    "sync",
+    "time",
+] }
+toml = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["std", "termios"] }
+
+[dev-dependencies]
+bcode_machine_contract_tests = { workspace = true }
+tokio                        = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[features]
+# `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
+# component with one of them; workspace builds never select them.
+default          = []
+dynamic-backend  = []
+dynamic-frontend = []
+fail-on-warnings = []

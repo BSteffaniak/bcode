@@ -41,6 +41,7 @@ members = [
     "plugins/github-review-publisher-plugin",
     "plugins/graphite-plugin",
     "plugins/document-plugin",
+    "plugins/e2b-plugin",
     "plugins/page-plugin",
     "packages/page",
     "packages/page/models",
@@ -341,6 +342,7 @@ bcode_default_agents_plugin             = { version = "0.0.1-alpha.1", default-f
 bcode_desktop_open                      = { version = "0.0.1-alpha.1", default-features = false, path = "packages/desktop-open" }
 bcode_docs_site_ui                      = { version = "0.0.1-alpha.1", default-features = false, path = "packages/docs-site/ui" }
 bcode_document_plugin                   = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/document-plugin" }
+bcode_e2b_plugin                        = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/e2b-plugin" }
 bcode_eval                              = { version = "0.0.1-alpha.1", default-features = false, path = "packages/eval" }
 bcode_eval_models                       = { version = "0.0.1-alpha.1", default-features = false, path = "packages/eval/models" }
 bcode_eval_plugin                       = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/eval-plugin" }

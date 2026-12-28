@@ -1,0 +1,18 @@
+id      = "bcode.e2b"
+name    = "Bcode E2B Machines"
+version = "0.0.1"
+
+[[services]]
+class        = "service"
+description  = "Remote machines of services with E2B's sandbox API, each a provider of its own"
+interface_id = "machine-entries/v1"
+name         = "E2B Machines"
+
+[concurrency]
+max  = 8
+type = "limited"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_e2b_plugin.dylib"
+type        = "native"

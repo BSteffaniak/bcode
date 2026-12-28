@@ -264,6 +264,10 @@ static-bundled-document-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-document-plugin",
 ]
+static-bundled-e2b-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-e2b-plugin",
+]
 static-bundled-eval-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-eval-plugin",

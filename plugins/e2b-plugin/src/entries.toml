@@ -1,0 +1,59 @@
+# The services that are known without any settings. A user's settings are merged over these, and may add
+# others. `config.rs` says what each setting means.
+
+[minitap]
+allow         = ["crates", "github", "llm-apis", "npm", "pypi", "ubuntu"]
+api           = "https://api.machines.minitap.ai"
+at_once_hours = 24
+domain        = "machines.minitap.ai"
+idle_pause    = true
+kept_days     = 30
+key_env       = "MINITAP_MACHINES_API_KEY"
+key_page      = "https://machines.minitap.ai/app/"
+keys_apart    = true
+longest_hours = 24
+name          = "Minitap"
+network       = "listed"
+network_lists = true
+note          = "It wants a payment card, and its terms are for businesses and professionals only"
+open_needs    = "an owner of the account has to allow open Internet access at Minitap first"
+price_list    = "/pricing.json"
+private       = true
+renames       = true
+tells_balance = true
+tells_usage   = true
+template      = "base"
+wakes         = true
+
+[minitap.against_credentials]
+link = "https://www.minitap.ai/terms"
+why  = "Minitap's terms of use forbid uploading production credentials, unless Minitap has agreed in writing."
+
+[minitap.sizes.base]
+disk_gib   = 20
+memory_gib = 2
+processors = 2
+
+[e2b]
+api           = "https://api.e2b.app"
+at_once_hours = 1
+domain        = "e2b.app"
+key_env       = "E2B_API_KEY"
+key_page      = "https://e2b.dev/dashboard?tab=keys"
+longest_hours = 24
+name          = "E2B"
+network       = "open"
+note          = "Its free disk is 10 GB, or 20 GB with the Pro plan: large builds do not fit"
+private       = true
+reboots       = true
+template      = "base"
+
+[e2b.price]
+memory_gib_hour = 0.0162
+processor_hour  = 0.0504
+unit            = "USD"
+
+[e2b.sizes.base]
+disk_gib   = 10
+memory_gib = 0.5
+processors = 2

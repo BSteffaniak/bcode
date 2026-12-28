@@ -170,6 +170,8 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(oracle_plugin());
     #[cfg(feature = "static-bundled-s3-store-plugin")]
     plugins.push(s3_store_plugin());
+    #[cfg(feature = "static-bundled-e2b-plugin")]
+    plugins.push(e2b_plugin());
     #[cfg(feature = "static-bundled-sprites-plugin")]
     plugins.push(sprites_plugin());
     #[cfg(feature = "static-bundled-ssh-plugin")]
@@ -329,6 +331,15 @@ fn s3_store_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_s3_store_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_s3_store_plugin::cli_registration)
+}
+
+#[cfg(feature = "static-bundled-e2b-plugin")]
+fn e2b_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
+        bcode_e2b_plugin::PLUGIN_MANIFEST,
+        bcode_e2b_plugin::plugin_definition,
+    )
+    .with_cli_registration(bcode_e2b_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-sprites-plugin")]

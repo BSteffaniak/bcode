@@ -1947,6 +1947,7 @@ dependencies = [
  "bcode_config",
  "bcode_default_agents_plugin",
  "bcode_document_plugin",
+ "bcode_e2b_plugin",
  "bcode_eval_plugin",
  "bcode_fake_provider_plugin",
  "bcode_feedback_plugin",
@@ -2600,6 +2601,30 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "bcode_e2b_plugin"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "base64 0.22.1",
+ "bcode_config",
+ "bcode_confined_fs",
+ "bcode_machine_contract_tests",
+ "bcode_machine_models",
+ "bcode_model_provider_runtime",
+ "bcode_plugin_sdk",
+ "bmux_plugin_sdk",
+ "chrono",
+ "clap",
+ "reqwest 0.12.28",
+ "rpassword",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 1.2.2+spec-1.1.0",
 ]
 
 [[package]]
