@@ -774,6 +774,7 @@ size = "large"                # also provider, copy_of and hours
   runs in it. Without `run` or `script` the checkout is all it adds. What it builds stays on the
   machine; private repositories need a GitHub sign-in or another credential.
 * Any other layer runs in the home directory with `sh -e`, or with the interpreter its `#!` line names.
+* Each layer is told as it begins, such as `layer web (2 of 3)`, and every two minutes while it runs.
 * A machine notes the layers it has finished and skips them, until the layer or one it needs
   changes. One that failed runs again from its beginning, so let it cope with what is already there.
 

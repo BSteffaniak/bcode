@@ -14,6 +14,7 @@ use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
+    time::Duration,
 };
 
 /// Ends the answer of a machine that already had the layer.
@@ -179,6 +180,25 @@ fn checkout(name: &str, address: &str) -> Result<String, String> {
         .ok_or_else(|| format!("the machine layer {name} has no usable `repository` address"))
 }
 
+/// How often to say that a layer still runs. It may print nothing for long.
+const STILL: Duration = Duration::from_mins(2);
+
+/// Wait for something, and tell each time that so much time has passed, with the minutes until then.
+async fn told_while<T>(
+    what: impl Future<Output = T>,
+    every: Duration,
+    mut tell: impl FnMut(u64),
+) -> T {
+    let begun = tokio::time::Instant::now();
+    let mut what = std::pin::pin!(what);
+    loop {
+        match tokio::time::timeout(every, &mut what).await {
+            Ok(done) => return done,
+            Err(_) => tell(begun.elapsed().as_secs() / 60),
+        }
+    }
+}
+
 /// Run the layers in order. What they print is shown.
 pub async fn apply(
     provider: &Provider<'_>,
@@ -186,13 +206,17 @@ pub async fn apply(
     layers: &[Layer],
     run: Run,
 ) -> Result<(), String> {
-    for layer in layers {
+    for (at, layer) in layers.iter().enumerate() {
         let name = &layer.name;
-        eprintln!("{}: layer {name}", machine.name);
+        let step = format!("layer {name} ({} of {})", at + 1, layers.len());
+        eprintln!("{}: {step}", machine.name);
         let command = login(&command(layer, run));
-        let output = remote(provider, machine, &command, &layer.script)
-            .await
-            .map_err(|error| format!("the layer {name} did not finish: {error}"))?;
+        let ran = remote(provider, machine, &command, &layer.script);
+        let output = told_while(ran, STILL, |minutes| {
+            eprintln!("{}: {step} still runs, for {minutes} minutes", machine.name);
+        })
+        .await
+        .map_err(|error| format!("the layer {name} did not finish: {error}"))?;
         if output.trim_end().ends_with(PRESENT) {
             eprintln!("{}: layer {name} is already there", machine.name);
         }
@@ -256,6 +280,19 @@ echo {key} >"$note"
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_long_step_is_told_now_and_then() {
+        let mut told = 0;
+        let long = tokio::time::sleep(Duration::from_millis(500));
+        told_while(long, Duration::from_millis(50), |_| told += 1).await;
+        assert!(told > 1, "{told}");
+        told_while(async {}, Duration::from_millis(50), |_| {
+            panic!("it is done")
+        })
+        .await;
+    }
+
     use std::{
         io::Write as _,
         path::Path,
