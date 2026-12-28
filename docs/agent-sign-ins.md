@@ -25,6 +25,7 @@ credential, this one finds, places and removes what an agent signs in with.
 * `pack` writes what one way needs into an empty private directory, and answers with shell scripts that
   place it, check it and remove it on a machine. A secret is only ever in that directory. It is in no
   answer, argument or log.
+* `settings` packs the settings of an agent in the same way, only those known to hold no secret.
 
 | Way | What the machine has | Ended by |
 | --- | --- | --- |
@@ -68,8 +69,8 @@ command that allows it is told.
 | Codex, ChatGPT | `relay`, exclusive `copy` | OpenAI: "[Do not share the same file across concurrent jobs or multiple machines](https://learn.chatgpt.com/docs/auth/ci-cd-auth.md)". Access tokens exist for [Enterprise workspaces](https://learn.chatgpt.com/docs/auth.md) that allow them |
 | Codex, API key | `relay`, `copy` | a key does not rotate |
 | OpenCode | `copy` of keys, also of OpenCode Go; exclusive `copy` of OAuth | OpenCode [refreshes OAuth tokens](https://opencode.ai/v2/docs/cli/providers) where they are |
-| Antigravity | `copy` of a Gemini API key; else one login on the machine | Google [documents](https://antigravity.google/docs/cli/install) the keyring, a key and ADC, and no way to move a sign-in. Its [terms](https://antigravity.google/terms) forbid using the token outside its own program |
-| Providers of Bcode | `relay`, `copy` of keys | a key does not rotate |
+| Antigravity | none; one login on each machine | Google [documents](https://antigravity.google/docs/cli/install) the keyring, a key and ADC, and no way to move a sign-in. Its [terms](https://antigravity.google/terms) forbid using the token outside its own program |
+| Providers of Bcode | `copy` of keys | a key does not rotate. Their ChatGPT sign-in does, and stays where it is |
 
 ## `bcode accounts`
 
@@ -81,13 +82,7 @@ It asks no service unless `--check` is given.
 
 * No published interface changes. A plugin that only serves `machine-credential/v1` goes on to work.
 * Files on machines stay where they are, so that older versions of Bcode can still replace and remove them.
+  For that, the plugins of GitHub and Claude Code serve their sign-ins and ways through the contract, and the
+  rules hold for them, but the machines plugin still places, replaces and ends these two itself. It knows
+  these two by name, and no other.
 * An older Bcode ignores the new records. A newer one takes over what an older one placed.
-
-## Steps
-
-1. Both contracts, and the kinds that the bundled providers declare.
-2. The rules, and the choice of a way.
-3. Placing, checking and removing; `github` and `claude` move over.
-4. Codex, OpenCode, Antigravity and Bcode's own providers.
-5. `--harness` installs the program and brings its sign-in, also later.
-6. `bcode accounts`, and its interface for the panel.

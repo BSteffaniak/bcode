@@ -121,8 +121,17 @@ async fn show(shown: &Shown) -> Result<(), String> {
     if list.accounts.is_empty() {
         println!("No enabled plugin has sign-ins of agents.");
     }
-    for account in &list.accounts {
+    let (none, some): (Vec<_>, Vec<_>) = list.accounts.iter().partition(|one| is_nowhere(one));
+    for account in some {
         println!("{}", text_of(account));
+    }
+    if !none.is_empty() {
+        println!("Not signed in");
+    }
+    for account in none {
+        let fix = account.fix.as_deref().unwrap_or_default();
+        let line = format!("  {}  {}  {fix}", account.name, account.title);
+        println!("{}", printable_lines(line.trim_end()));
     }
     Ok(())
 }
@@ -224,11 +233,13 @@ fn lacks(all: &All, config: &MachinesConfig, found: &Found, allowed: bool) -> Op
         return (planned.way == Way::Copy && !allowed).then(|| not_allowed(name));
     }
     plan.left.retain(|left| left.name == *name);
-    let left = plan.left.pop()?;
-    let fix = left
-        .there
-        .map(|there| crate::sign_ins::bring::on("MACHINE", &there))
-        .or(left.fix);
+    let Some(left) = plan.left.pop() else {
+        // What no agent needs is not missed on machines, but can be signed in to.
+        let signed_out = found.told.state != SignInState::SignedIn;
+        let sign_in = found.told.sign_in.clone().filter(|_| signed_out);
+        return sign_in.map(|sign_in| ("nobody is signed in".to_owned(), Some(sign_in)));
+    };
+    let fix = left.fix.map(|fix| fix.command("MACHINE"));
     Some((left.why, fix))
 }
 
@@ -346,6 +357,13 @@ async fn try_one(
     }
     provider.leave(&machine.id);
     tried
+}
+
+/// Whether nobody is signed in to it, neither here nor on a machine.
+const fn is_nowhere(account: &Account) -> bool {
+    matches!(account.state, AccountState::SignedOut)
+        && account.token.is_none()
+        && account.machines.is_empty()
 }
 
 /// An account for people.

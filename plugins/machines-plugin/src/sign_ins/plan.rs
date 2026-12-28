@@ -16,16 +16,36 @@ pub struct Planned {
     pub broker: Option<String>,
 }
 
+/// What the user can do so that a machine has a sign-in.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Fix {
+    /// Run a command on this computer.
+    Here(String),
+    /// Run a command on the machine.
+    There(String),
+    /// Take a copy, though copies of it end each other. Only the user can want that.
+    Copy(String),
+}
+
+impl Fix {
+    /// The command to run on this computer, for a machine of this name.
+    pub fn command(&self, machine: &str) -> String {
+        match self {
+            Self::Here(command) => command.clone(),
+            // It has a terminal there.
+            Self::There(command) => format!("bcode machine run {machine} {command}"),
+            Self::Copy(name) => format!("bcode machine setup {machine} --sign-in {name}=copy"),
+        }
+    }
+}
+
 /// One that the machine does not get, though the user may expect it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Left {
     pub name: String,
     pub title: String,
     pub why: String,
-    /// A command on this computer.
-    pub fix: Option<String>,
-    /// A command on the machine.
-    pub there: Option<String>,
+    pub fix: Option<Fix>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -99,12 +119,19 @@ pub fn plan(
                         SignInState::Ended => "the sign-in on this computer has ended".to_owned(),
                         SignInState::SignedIn | SignInState::Unknown => why,
                     },
-                    fix: if signed_in || told.sign_in_there.is_some() {
-                        fix
+                    fix: if let Some(there) = &told.sign_in_there {
+                        Some(Fix::There(there.clone()))
+                    } else if signed_in {
+                        let needs_word = offers.iter().any(|offer| {
+                            let way = Way::from(offer.way);
+                            way == Way::Copy && offer.exclusive && offer.missing.is_none()
+                        });
+                        let needs_word = needs_word && rule.copies_to(kind);
+                        let copy = needs_word.then(|| Fix::Copy(told.name.clone()));
+                        fix.map(Fix::Here).or(copy)
                     } else {
-                        told.sign_in.clone().or(fix)
+                        told.sign_in.clone().or(fix).map(Fix::Here)
                     },
-                    there: told.sign_in_there.clone(),
                 });
             }
             Choice::Nothing { .. } => {}

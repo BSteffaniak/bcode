@@ -74,7 +74,9 @@ Machines cannot do that, so Bcode asks for one that lasts. GitHub may still set 
 when the sign-in is made and in the list, and `open` and `start` tell of a credential that ends within
 two weeks.
 
-Other credentials do not come from here and are not listed: this computer's own `gh` sign-in, which
+Other credentials do not come from here and are not listed. `bcode accounts` shows all
+[sign-ins](../plugins/machines-plugin/README.md#sign-ins), these two included, and which machines have them.
+Beside those there are this computer's own `gh` sign-in, which private
 machines may get as long as you saved none for them and none was ended, what the [settings](../plugins/machines-plugin/README.md#other-credentials)
 name, and the access that a broker gives.
 
@@ -86,6 +88,8 @@ name, and the access that a broker gives.
 | `machines/credentials` in Bcode's state directory | what is known of each, by its fingerprint, without the secret. Under `secrets`, those that were replaced and are still valid, so that they can be ended |
 | `~/.config/bcode/machine/credentials/github` on a machine, and the settings of `gh` | its copy for Git and `gh` |
 | `env` in Claude Code's `settings.json` on a machine | its copy for Claude Code |
+| `~/.config/bcode/machine/sign-ins` on a machine | what it got of other sign-ins, and how each is taken back |
+| `machines/credentials/copies.json` in Bcode's state directory | the names of the sign-ins that you allowed to be copied |
 
 Only you can read these files. On a machine, every program that you run there can. A snapshot, and a copy
 of a machine that was not [prepared](../plugins/machines-plugin/README.md) for that, has the credentials that the machine had: they stay in

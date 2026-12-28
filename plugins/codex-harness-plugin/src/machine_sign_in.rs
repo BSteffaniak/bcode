@@ -95,7 +95,8 @@ fn found(home: &Path) -> FoundSignIn {
         ends_at: None,
         fingerprint: None,
         sign_in: Some("codex login".to_owned()),
-        sign_in_there: None,
+        // https://learn.chatgpt.com/docs/auth: for a computer without a browser.
+        sign_in_there: Some("codex login --device-auth".to_owned()),
         ways: Vec::new(),
     };
     let offer = |way, risk: Option<&str>, exclusive| SignInOffer {

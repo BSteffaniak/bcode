@@ -13,6 +13,12 @@ for provider-owned fallback; preparation neither retries turns nor interprets pr
 CLI verification applies this at each typed `BlockingModelProviderInvoker::run_turn`, including
 all prompt-cache scenario rounds, rather than relying only on the configured profile.
 
+## Accounts of all agents
+
+This page is about Bcode's own providers. `bcode accounts` lists the sign-ins of every agent and provider, here
+and on [machines](../plugins/machines-plugin/README.md#sign-ins), and serves the same as `accounts/v1`. It tells
+whether one made for machines is used up, but no percentages: those come from the operation below.
+
 ## Using credentials from other coding agents
 
 Bcode can use credentials that another coding agent already keeps on the machine, in place and

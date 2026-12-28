@@ -444,6 +444,7 @@ A new machine starts with your setup:
   files listed goes along.
 * **Your instructions** for agents, when you configured some; see below.
 * **Git's name and email**, from your global Git settings.
+* **Sign-ins of agents**, their programs and settings; see [below](#sign-ins).
 * **GitHub**, for `git` and `gh`; see below.
 * **Claude Code's token**, when you saved one; see below.
 * **Other credentials**, only those you list.
@@ -532,6 +533,76 @@ echo "Work in German." | bcode machine create work --instructions -
   taken off the machine. Agents that already run keep what they were told when they began.
 * What `--instructions` gave stays with the machine, and with the one that goes on with its work.
 
+### Sign-ins
+
+What is signed in here works on your machines too. You do nothing for it: `create`, `open` and `task`
+bring what the agents there need. `--harness codex` also installs Codex on a machine that lacks it, now
+or later, and brings its sign-in and its model.
+
+```text
+$ bcode accounts
+codex  ChatGPT sign-in of Codex
+  here      signed in, me@example.com
+  missing   relay: no broker has it; copy: copies of it end each other
+  run       bcode machine run MACHINE codex login --device-auth
+bcode-openrouter  OpenRouter key of Bcode
+  here      signed in
+  on        web (copy)
+Not signed in
+  bcode-xai  xAI in Bcode  bcode auth login xai --profile xai
+```
+
+`bcode accounts` shows each sign-in: whose it is, which machines have it, what is missing and the one
+command that changes that. It asks nobody. `--check` also asks the services and the machines that run.
+`--json` is for scripts.
+
+A machine can use a sign-in in three ways:
+
+| Way | What the machine has |
+| --- | --- |
+| `relay` | access to your [broker](../auth-broker-plugin/README.md), which keeps the secret |
+| `token` | a credential that was made for machines |
+| `copy` | the same secret as this computer |
+
+It gets the first that works. A **copy goes only to private machines**, which are those that nobody but you
+can get at: boats, sprites and computers you `add`. GitHub's runners get none. Before the first copy you see
+what goes where, and choose once, always or never. Without a terminal nothing is copied, and you are told
+what to run:
+
+```sh
+bcode accounts allow codex     # copy it without asking
+bcode accounts forbid codex    # ask again; copies that are there stay
+```
+
+Your rules decide otherwise, for all sign-ins with `"*"` or for one:
+
+```toml
+[plugins.config."bcode.machines".sign_ins."*"]
+ways = ["relay", "token", "copy"]   # in this order. This is the default
+copy_to = ["private"]               # or also "shared"; "kept" and "temporary" work too
+
+[plugins.config."bcode.machines".sign_ins.codex]
+ways = ["relay"]                    # no copy of this one
+
+[plugins.config."bcode.machines".profiles.review.sign_ins."*"]
+ways = []                           # nothing on these
+```
+
+They can also be in `providers.NAME`, and `--sign-in codex=copy` or `--sign-in codex=none` says it for one
+machine. What a rule no longer gives is taken off the machine with the next `open`, `sync` or `setup`.
+
+| Sign-in | On machines |
+| --- | --- |
+| Codex with ChatGPT | through the broker. Codex renews it with its use, so that copies can sign each other out, and OpenAI [advises against them](https://learn.chatgpt.com/docs/auth/ci-cd-auth). Without a broker, sign in once on the machine as shown, without a browser there. A copy is made only when a rule or `--sign-in` names `codex` |
+| Codex with an API key | a copy |
+| OpenCode | a copy of its keys, also of OpenCode Go. Other accounts are renewed where they are used and are copied only when you name `opencode-accounts` |
+| Keys of Bcode's own providers | a copy in the vault there |
+| Antigravity | sign in once on each machine: `bcode machine run web agy login --no-browser`. Google has no way to move a sign-in, and its [terms](https://antigravity.google/terms) forbid using it outside its own program |
+| Claude Code and GitHub | see below |
+
+Of an agent's settings, machines only get what is known to hold no secret, such as its model. What is set on
+the machine stays.
+
 ### GitHub
 
 Sign in once for all machines:
@@ -550,8 +621,9 @@ they get the new one. `credentials replace github` gives them another one and en
 valid, and machines keep it until your settings are sent to them again. See
 [Credentials of machines](../../docs/machine-credentials.md).
 
-Without it, machines get this computer's `gh` sign-in, but only when it could do no more than work on
-code. One that can delete repositories or administer an organization stays here, and `create` says
+Without it, private machines get a copy of this computer's `gh` sign-in once you allowed that, but only when
+it could do no more than work on code. Others, such as GitHub's runners, get none unless a
+[rule](#sign-ins) allows it. One that can delete repositories or administer an organization stays here, and `create` says
 so. Once a sign-in for machines was ended, they no longer get this computer's by themselves: sign in again with
 `github-login`, or choose `github = "host"`. A broker that names a `github` credential comes before both sign-ins. `github` decides otherwise: `"machine"` requires the separate one, `"host"` sends this
 computer's whatever it can do, `"broker"` uses the broker, and `"none"` sends nothing.
@@ -839,7 +911,8 @@ agent = { model = "sonnet" }
 * Without a `harness`, Bcode's own agent works, with the model of the machine's Bcode configuration
   unless you name one. `provider` says which plugin has that model, where several do. A level that
   names a `harness` does not keep an earlier `model`.
-* The tool must be installed and signed in there. On a new machine it may answer slowly at first, so
+* The tool is installed there and [signed in](#sign-ins) where that can be done without you; otherwise you are
+  told the one command that is missing. On a new machine it may answer slowly at first, so
   Bcode tries for some minutes, but never gives a task twice. When a task cannot begin, the machine
   stays, and you are told how to give the task later, and whether an agent may have it already.
 * The Bcode there must have `bcode session start`, which the release v0.0.1-alpha.1 has not. Without it
@@ -1169,6 +1242,7 @@ git = { name = "Me", email = "me@example.com" }   # instead of your own
 git_author = true     # or `false` for none; `true` also requires both to be known
 github = "machine"    # or "host", "broker" or "none"; see above
 claude = "subscription"   # or "broker" or "none"; see below
+sign_ins = { "*" = { ways = ["relay", "token", "copy"], copy_to = ["private"] } }   # see above
 setup = "/home/me/machine-setup.sh"   # local script, run on each new machine
 save_work = true      # or `false`; by default for machines that can go for good
 reuse = true          # a task may use an idle machine of its project again; see above

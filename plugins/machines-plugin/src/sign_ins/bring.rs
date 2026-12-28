@@ -3,7 +3,7 @@ use super::{
     consent::{self, Copy, Word},
     found::{self, All, Program},
     place::{self, Works},
-    plan::{Left, Plan, plan},
+    plan::{Fix, Left, Plan, plan},
     rules::Way,
 };
 use crate::{
@@ -74,8 +74,7 @@ impl Bringing {
                     name: told.name.clone(),
                     title: told.title.clone(),
                     why: "it would be a copy, which you have not allowed".to_owned(),
-                    fix: Some(format!("bcode accounts allow {}", told.name)),
-                    there: None,
+                    fix: Some(Fix::Here(format!("bcode accounts allow {}", told.name))),
                 });
             }
             goes
@@ -264,20 +263,13 @@ impl Bringing {
     pub fn lacks(&self, machine: &str) -> Vec<String> {
         let lines = self.plan.left.iter().map(|left| {
             let mut line = format!("{}: {}", left.title, left.why);
-            if let Some(there) = &left.there {
-                line.push_str(&format!(". Sign in there with `{}`", on(machine, there)));
-            } else if let Some(fix) = &left.fix {
-                line.push_str(&format!(". Run `{fix}`"));
+            if let Some(fix) = &left.fix {
+                line.push_str(&format!(". Run `{}`", fix.command(machine)));
             }
             line
         });
         lines.collect()
     }
-}
-
-/// The command that runs one on a machine, with a terminal.
-pub fn on(machine: &str, command: &str) -> String {
-    format!("bcode machine run {machine} {command}")
 }
 
 fn copy_of(planned: &super::plan::Planned) -> Copy {

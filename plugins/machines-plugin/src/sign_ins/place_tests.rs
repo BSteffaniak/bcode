@@ -4,13 +4,18 @@ use crate::{
     config::Settings,
     fleet::Fleet,
     providers::{Host, Providers},
-    sign_ins::{found, plan::plan},
+    sign_ins::{
+        bring::Bringing,
+        consent::Word,
+        found,
+        plan::{Fix, plan},
+    },
 };
 use bcode_machine_models::{
     KindOfMachines,
     agent::{
-        self, AgentDescription, FoundSignIn, FoundSignIns, PackedSignIn, SignInOffer, SignInState,
-        client as agent_api,
+        self, AgentDescription, AgentProgram, FoundSignIn, FoundSignIns, PackedSettings,
+        PackedSignIn, SignInOffer, SignInState, client as agent_api,
     },
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
@@ -72,8 +77,15 @@ impl Host for Agent {
         .expect("request");
         Box::pin(ready(match &*request.operation {
             "describe" => said(&AgentDescription {
-                programs: Vec::new(),
+                programs: vec![AgentProgram {
+                    harness: "agent".to_owned(),
+                    title: "Agent".to_owned(),
+                    there: "[ -e ~/.agent-installed ]".to_owned(),
+                    install: Some("echo x >>~/.agent-installed".to_owned()),
+                    by_hand: None,
+                }],
             }),
+            "settings" => said(&PackedSettings { packed: None }),
             "find" => said(&FoundSignIns {
                 sign_ins: vec![told("agent-key", "one"), told("../bad", "x")],
             }),
@@ -244,4 +256,103 @@ async fn a_copy_goes_only_to_machines_that_use_it() {
     assert_eq!(gets(named, &PRIVATE, &[]), (1, 0));
     let none = "sign_ins.agent-key.ways = []";
     assert_eq!(gets(none, &PRIVATE, &["other"]), (0, 0));
+}
+
+/// The kind of the machines of these tests is not told, so that a rule has to allow copies there.
+const SHARED: &str = "sign_ins.agent-key.copy_to = ['private', 'shared']";
+
+#[tokio::test]
+async fn an_agent_that_is_chosen_later_gets_its_program_and_sign_in_after_one_question() {
+    let directory = tempfile::tempdir().expect("directory");
+    crate::record::use_directory(directory.path().join("machines"));
+    let (agent, fleet) = (Agent::default(), Fleet::new(["web"]));
+    let fakes = Both::new(&agent, &fleet);
+    let providers = fakes.providers();
+    let provider = providers.wanted("one").await.expect("provider");
+    let machine = crate::find::tests::machine("web", "web");
+    let config = |text: &str| Settings::of(text).unplaced(None).expect("settings");
+    let shared = config(SHARED);
+    let home = fleet.home("web");
+    let (key, program) = (home.join(".agent/key"), home.join(".agent-installed"));
+    let mut record = crate::record::Record::default();
+    let not_asked = |_: &[crate::sign_ins::consent::Copy], _: &str| panic!("asked again");
+
+    // No agent is chosen: nothing is needed, and nothing is asked.
+    let none = Bringing::settle(provider, &shared, &mut record, None, not_asked);
+    let none = none.await.expect("settled");
+    none.bring(provider, &machine, &mut record, false).await;
+    assert!(!key.exists() && !program.exists());
+
+    let agents = Some("agent");
+    let asked = Bringing::settle(
+        provider,
+        &shared,
+        &mut record,
+        agents,
+        |copies, _| {
+            assert_eq!(copies[0].name, "agent-key");
+            Word::Once
+        },
+    );
+    let asked = asked.await.expect("settled");
+    asked.bring(provider, &machine, &mut record, false).await;
+    assert_eq!(std::fs::read_to_string(&key).expect("key"), SECRET);
+    assert!(program.exists() && asked.lacks("web").is_empty());
+
+    // The answer and the agent stay with the machine.
+    let again = Bringing::settle(provider, &shared, &mut record, None, not_asked);
+    let again = again.await.expect("settled");
+    again.bring(provider, &machine, &mut record, true).await;
+    assert!(key.exists());
+    assert_eq!(std::fs::read_to_string(&program).expect("once"), "x\n");
+
+    // A rule that gives it no more takes it back.
+    let rule = config("sign_ins.agent-key.ways = []");
+    let gone = Bringing::settle(provider, &rule, &mut record, None, not_asked);
+    let gone = gone.await.expect("settled");
+    gone.bring(provider, &machine, &mut record, false).await;
+    assert!(!key.exists() && record.sign_ins.is_empty());
+}
+
+#[tokio::test]
+async fn a_copy_that_was_refused_is_not_made_and_told_with_the_command_that_allows_it() {
+    let directory = tempfile::tempdir().expect("directory");
+    crate::record::use_directory(directory.path().join("machines"));
+    let (agent, fleet) = (Agent::default(), Fleet::new(["web"]));
+    let fakes = Both::new(&agent, &fleet);
+    let providers = fakes.providers();
+    let provider = providers.wanted("one").await.expect("provider");
+    let machine = crate::find::tests::machine("web", "web");
+    let config = Settings::of(SHARED).unplaced(None).expect("settings");
+    let mut record = crate::record::Record::default();
+    let no = Bringing::settle(provider, &config, &mut record, Some("agent"), |_, _| {
+        Word::No
+    });
+    let no = no.await.expect("settled");
+    no.bring(provider, &machine, &mut record, false).await;
+    assert!(!fleet.home("web").join(".agent/key").exists());
+    let lacks = no.lacks("web").join(" ");
+    assert!(lacks.contains("bcode accounts allow agent-key"), "{lacks}");
+}
+
+#[tokio::test]
+async fn what_ends_other_copies_is_only_offered_as_a_command() {
+    let agent = Agent::default();
+    let mut all = found::ask(&agent, &["plugin.agent".to_owned()]).await;
+    let config = Settings::of("").unplaced(None).expect("settings");
+    let fix = |all: &found::All| {
+        let harnesses = ["agent".to_owned()].into();
+        let plan = plan(all, &config, &BTreeMap::new(), &PRIVATE, &harnesses);
+        assert!(plan.gets.is_empty());
+        plan.left[0].fix.as_ref().expect("a fix").command("web")
+    };
+    all.sign_ins[0].told.ways[0].exclusive = true;
+    let copy = "bcode machine setup web --sign-in agent-key=copy";
+    assert_eq!(fix(&all), copy);
+    // To sign in there harms nothing, so it comes first.
+    all.sign_ins[0].told.sign_in_there = Some("agent login".to_owned());
+    assert_eq!(
+        fix(&all),
+        Fix::There("agent login".to_owned()).command("web")
+    );
 }
