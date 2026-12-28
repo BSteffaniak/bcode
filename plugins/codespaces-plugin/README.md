@@ -114,7 +114,9 @@ What this cannot see either:
 * GitHub tells what was used late, sometimes by hours, and until then nothing at all. So Bcode notes how long it saw
   each codespace run, and counts that when GitHub tells less. It does not know of what ran while this computer did
   not look.
-* A codespace that somebody stops and starts again elsewhere within ten minutes counts as one that ran on.
+* When a codespace that ran may have been started again elsewhere, Bcode counts all of its 12 hours. Only one that
+  somebody stops and starts again before it could stop by itself counts as one that ran on, unless GitHub tells a new
+  start.
 * Two computers that make a machine in the same moment do not wait for each other.
 * When GitHub's answer is lost, a machine may appear a little later, and a second one be allowed meanwhile.
 

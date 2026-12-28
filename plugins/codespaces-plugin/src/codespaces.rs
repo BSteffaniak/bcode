@@ -34,8 +34,9 @@ const MOST: usize = 48;
 const MOST_NAMED: usize = MOST - " [bcode 12345678]".len();
 /// Of what GitHub returns at once, the most there can be.
 const PAGE: usize = 100;
-/// How long one may take to be off before it can start again, and how often to look.
-const STOPPING: (Duration, Duration) = (Duration::from_mins(2), Duration::from_secs(2));
+/// How long one may take to be off before it can start again, and how often to look. It took more than
+/// two minutes, and whoever asks waits for five.
+const STOPPING: (Duration, Duration) = (Duration::from_mins(4), Duration::from_secs(2));
 /// Where a codespace keeps what happened as it was made, which `gh codespace logs` reads too.
 const LOG: &str = "/workspaces/.codespaces/.persistedshare/creation.log";
 
@@ -105,7 +106,8 @@ pub struct Codespace {
     retention_expires_at: Option<String>,
     #[serde(default)]
     retention_period_minutes: Option<u64>,
-    /// When it was started last, as GitHub describes this. It may move while it is used.
+    /// The "last known time this codespace was started", as GitHub describes it. It was seen to stay
+    /// while a codespace is used. Whether every start moves it is not certain.
     #[serde(default)]
     last_used_at: Option<String>,
     #[serde(default)]
@@ -272,7 +274,10 @@ impl Codespace {
                 let moved = (self.state == "Moved").then_some("GitHub says that it was moved");
                 (MachineState::Stopped, notice.or(moved).map(str::to_owned))
             }
-            "ShuttingDown" => (MachineState::Stopping, None),
+            "ShuttingDown" => (
+                MachineState::Stopping,
+                Some("GitHub is still shutting it down, which can take some minutes".to_owned()),
+            ),
             "Failed" => (
                 MachineState::Failed,
                 Some("GitHub could not make it; see https://github.com/codespaces".to_owned()),
@@ -505,6 +510,7 @@ impl Codespaces {
 
     /// The time without use after which it stops stays as it was when it was made.
     pub async fn start(&self, id: &str) -> Result<Machine, Failure> {
+        let until = tokio::time::Instant::now() + STOPPING.0;
         let _alone = self.alone().await?;
         let all = self.all().await?;
         let one = found(&all, id)?;
@@ -517,7 +523,6 @@ impl Codespaces {
         }
         self.pays_if_own(one, Use::Start, &all).await?;
         // GitHub takes one that is stopping for one that runs, and answers 409.
-        let until = tokio::time::Instant::now() + STOPPING.0;
         let mut machine = machine;
         loop {
             if machine.state != MachineState::Stopping {

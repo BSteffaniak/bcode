@@ -387,6 +387,14 @@ async fn a_machine_that_ran_for_long_takes_less_of_what_is_left() {
     let unseen = || std::fs::remove_file(fake.at("home/seen.json")).expect("removed");
     unseen();
     started(10);
+    // Nobody knows whether that is its last start.
+    codespaces.create(&wanted()).await.expect_err("too little");
+    unseen();
+    let (from, until) = (now() - 10 * 3600, now() - 60);
+    let run =
+        serde_json::json!({"payer": "me", "cores": 2, "from": from, "until": until, "told": 0.0});
+    let runs = serde_json::json!({ format!("mine-1 {from}"): run });
+    fake.put("home/seen.json", &runs.to_string());
     codespaces.create(&wanted()).await.expect("enough");
     // GitHub stops all of them after 12 hours, so this was not its start.
     unseen();
