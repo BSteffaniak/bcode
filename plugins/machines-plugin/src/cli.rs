@@ -3671,7 +3671,7 @@ pub(crate) async fn give_task(
 }
 
 /// A machine with the project that the user is in.
-struct Begun<'b, 'a> {
+struct Beginning<'b, 'a> {
     made: Made<'b, 'a>,
     /// What was chosen for this task alone, with the directory to begin in unless another one is
     /// configured.
@@ -3684,7 +3684,7 @@ async fn begin<'a, 'b>(
     providers: &'b Providers<'a>,
     settings: &Settings,
     new: Create,
-) -> Result<Option<Begun<'b, 'a>>, String> {
+) -> Result<Option<Beginning<'b, 'a>>, String> {
     let here = timing::of("project here", Here::read(Path::new("."))).await;
     let chosen = new.fresh.agent.clone();
     let new = Create {
@@ -3698,7 +3698,7 @@ async fn begin<'a, 'b>(
         return Ok(None);
     };
     match made.bring(client, settings, &here, chosen).await {
-        Ok(agent) => Ok(Some(Begun { made: *made, agent })),
+        Ok(agent) => Ok(Some(Beginning { made: *made, agent })),
         Err(error) => {
             made.finish()?;
             Err(error)
