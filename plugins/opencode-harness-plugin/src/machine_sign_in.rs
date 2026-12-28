@@ -270,13 +270,13 @@ const CHECK: &str = "command -v opencode >/dev/null || exit 3\n\
 /// Where a machine has it.
 const THERE: &str = "d=\"${XDG_DATA_HOME:-$HOME/.local/share}/opencode\"\n";
 
-/// Signs out of the database there what was imported into it, or taken over from a file, and nothing
-/// that the user connected. It fails when one may still be in it.
-fn sign_out(names: &[String]) -> String {
+/// Signs out of the database there what came from here, by one command for each integration, and
+/// nothing that the user connected. It fails when one may still be in it.
+fn sign_out(each: impl IntoIterator<Item = String>) -> String {
     let mut script =
         format!("{THERE}[ -e \"$d/opencode.db\" ] || exit 0\n{ACCOUNTS_THERE}\nbad=0\n");
-    for name in names {
-        let _ = writeln!(script, "sign_out {name} || bad=1");
+    for command in each {
+        let _ = writeln!(script, "{command} || bad=1");
     }
     script.push_str("exit $bad\n");
     script
@@ -324,9 +324,20 @@ async fn exported(here: &Here, names: &[String], directory: &Path) -> author::Re
     }
     Ok(PackedSignIn {
         place,
-        remove: sign_out(names),
+        remove: sign_out(names.iter().map(|name| format!("sign_out {name}"))),
         check: None,
         renew_by: None,
+    })
+}
+
+/// The secrets of an account, one line for each as JSON has it.
+fn secrets(account: &Value) -> String {
+    let all = ["key", "refresh", "access", "token"].into_iter();
+    let all = all.filter_map(|name| account[name].as_str().filter(|text| !text.is_empty()));
+    all.fold(String::new(), |mut lines, secret| {
+        let json = Value::from(secret).to_string();
+        let _ = writeln!(lines, "{}", json.trim_matches('"'));
+        lines
     })
 }
 
@@ -343,18 +354,27 @@ fn filed(here: &Here, names: &[String], directory: &Path) -> author::Result<Pack
         target: "${XDG_DATA_HOME:-$HOME/.local/share}/opencode/auth.json",
         identity: None,
     };
-    let mut place = format!(
+    let place = format!(
         "{THERE}if [ -e \"$d/opencode.db\" ]; then\n\
          echo 'OpenCode there has a database, and the one here has none; update the one here' >&2\n\
          exit 1\nfi\n{}",
         file.place()
     );
-    for name in names {
-        let _ = writeln!(place, ": >\"$SIGN_IN_DIRECTORY/{name}.placed\"");
+    let mut commands = Vec::new();
+    for (name, account) in &accounts {
+        // Only this tells the account later from one that the user connected.
+        let secrets = secrets(account);
+        let changes = if is_key(account) && !secrets.is_empty() {
+            ""
+        } else {
+            " changes"
+        };
+        std::fs::write(directory.join(format!("{name}.known")), secrets).map_err(failed)?;
+        commands.push(format!("taken_over {name}{changes}"));
     }
     Ok(PackedSignIn {
         place,
-        remove: file.remove() + &sign_out(names),
+        remove: file.remove() + &sign_out(commands),
         check: None,
         renew_by: None,
     })

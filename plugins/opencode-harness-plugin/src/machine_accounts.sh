@@ -80,8 +80,13 @@ import() {
     of "$1" "$after" >"$f.placed"
 }
 
-# Sign out the accounts of the integration $1 that were imported. Where that was interrupted, or
-# OpenCode took them over from a file, nobody noted which: one alone is it.
+# Sign out the account $2 of the integration $1.
+log_out() {
+    opencode --standalone auth logout "$1" "$2" </dev/null >/dev/null 2>&1
+}
+
+# Sign out the accounts of the integration $1 that were imported. Where that was interrupted, nobody
+# noted which: one alone is it.
 sign_out() {
     f="$SIGN_IN_DIRECTORY/$1"
     [ -e "$f.placed" ] || return 0
@@ -97,8 +102,30 @@ sign_out() {
         bad=0
         while IFS= read -r id; do
             [ -n "$id" ] && printf '%s\n' "$now" | grep -qxF -e "$id" || continue
-            opencode --standalone auth logout "$1" "$id" </dev/null >/dev/null 2>&1 || bad=1
+            log_out "$1" "$id" || bad=1
         done
         exit $bad
     } && rm -f "$f.placed"
+}
+
+# Sign out the account of the integration $1 that OpenCode took over from the file that was placed. It
+# is the one that still has a secret of that file, as the user may have connected another one since.
+# With $2 its secrets may have changed, so that nobody can tell.
+taken_over() {
+    f="$SIGN_IN_DIRECTORY/$1.known"
+    [ -e "$f" ] || return 0
+    now=$(accounts) || return 1
+    now=$(of "$1" "$now")
+    [ -n "$now" ] || return 0
+    unclear="OpenCode there has an account of $1, and nobody can tell whether it came from here. If it \
+did, sign it out there with: opencode auth logout $1"
+    case "$now" in *'
+'*) echo "$unclear" >&2; return 1 ;; esac
+    has=$(opencode --standalone auth export "$1" </dev/null 2>/dev/null) || return 1
+    if printf '%s\n' "$has" | grep -qF -f "$f"; then
+        log_out "$1" "$now"
+    elif [ -n "$2" ]; then
+        echo "$unclear" >&2
+        return 1
+    fi
 }

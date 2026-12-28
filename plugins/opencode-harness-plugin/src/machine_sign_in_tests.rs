@@ -149,7 +149,7 @@ async fn keys_of_a_file_go_to_a_machine_without_the_accounts_that_are_renewed() 
     let packed = pack(&here.here(), &request(KEYS, &machine))
         .await
         .expect("packed");
-    assert!(!format!("{packed:?}").contains("secret"));
+    assert!(!format!("{packed:?}").contains("secret-"));
     assert!(machine.run(&packed.place));
     let placed = machine.read("data/opencode/auth.json").expect("placed");
     assert!(placed.contains("secret-new") && !placed.contains("secret-refresh"));
@@ -159,15 +159,25 @@ async fn keys_of_a_file_go_to_a_machine_without_the_accounts_that_are_renewed() 
     // The version there took the file over into its database.
     assert!(machine.run(&packed.place));
     machine.write("data/opencode/opencode.db", "");
-    machine.write("data/opencode/account-opencode-go@1", "secret");
+    machine.write("data/opencode/account-opencode-go@1", "\"secret-new\"");
     machine.write("data/opencode/account-mine@2", "mine");
     assert!(machine.run(&packed.remove));
     assert_eq!(machine.accounts(), [("mine@2".into(), "mine".into())]);
+    // The user signed that one out and connected their own since.
+    let own = [("opencode-go@3".to_owned(), "mine".to_owned())];
+    std::fs::remove_file(machine.path("data/opencode/account-mine@2")).expect("removed");
+    machine.write("data/opencode/account-opencode-go@3", "mine");
+    assert!(machine.run(&packed.remove));
+    assert_eq!(machine.accounts(), own);
+    // With both, nobody can tell them apart.
+    machine.write("data/opencode/account-opencode-go@4", "secret-new");
+    assert!(!machine.run(&packed.remove));
+    assert_eq!(machine.accounts().len(), 2);
     assert!(!machine.run(&packed.place), "it would not be read");
 
     // Alone in the file, the others can be copied, and another account is another one.
     let alone = |id: &str| {
-        let account = format!(r#"{{"type":"oauth","refresh":"r","accountId":"{id}"}}"#);
+        let account = format!(r#"{{"type":"oauth","refresh":"a-secret","accountId":"{id}"}}"#);
         here.write(
             "data/opencode/auth.json",
             &format!(r#"{{"someone":{account}}}"#),
@@ -178,6 +188,18 @@ async fn keys_of_a_file_go_to_a_machine_without_the_accounts_that_are_renewed() 
     assert!(one.ways[0].missing.is_none());
     alone("b");
     assert_ne!(here.told().await[1].fingerprint, one.fingerprint);
+
+    // One that is renewed there has other secrets then, so that it is not known to be the user's.
+    let machine = Computer::new();
+    let packed = pack(&here.here(), &request(ACCOUNTS, &machine)).await;
+    let packed = packed.expect("packed");
+    assert!(machine.run(&packed.place));
+    machine.write("data/opencode/opencode.db", "");
+    machine.write("data/opencode/account-someone@1", "renewed");
+    assert!(!machine.run(&packed.remove), "it may still be there");
+    assert_eq!(machine.accounts().len(), 1);
+    std::fs::remove_file(machine.path("data/opencode/account-someone@1")).expect("signed out");
+    assert!(machine.run(&packed.remove));
 }
 
 const GONE: [(String, String); 0] = [];
