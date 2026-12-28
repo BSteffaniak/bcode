@@ -111,6 +111,8 @@ pub struct Waits {
     /// When the user moved it to the front.
     pub first: Option<u64>,
     pub urgent: bool,
+    /// Work moves on to it from a machine that ends, which is before everything else.
+    pub is_for_work: bool,
     /// A command waits for it, and it is given up when that ends.
     pub is_attended: bool,
     /// Why it could not even be tried in the background.
@@ -158,15 +160,57 @@ impl Waits {
     }
 }
 
-/// Who goes first: what the user moved to the front, then what is urgent, then as they came.
+/// Who goes first: work that moves on, what the user moved to the front, then what is urgent, then as
+/// they came.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Order(u8, std::cmp::Reverse<u64>, u64, String);
 
 impl Order {
     /// That of one that just begins.
     pub const fn new(urgent: bool) -> Self {
-        let class = if urgent { 1 } else { 2 };
+        let class = if urgent { 2 } else { 3 };
         Self(class, std::cmp::Reverse(0), u64::MAX, String::new())
+    }
+}
+
+/// The machine whose work goes on where a start makes one.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Moves {
+    pub provider: String,
+    pub machine: String,
+    /// What the user knows it as, and then the new one.
+    pub name: String,
+    /// Nobody gave it that name.
+    pub is_unnamed: bool,
+}
+
+impl Moves {
+    pub fn is_from(&self, provider: &str, id: &str) -> bool {
+        self.provider == provider && self.machine == id
+    }
+}
+
+/// How far the machine is that work moves on to.
+#[derive(Clone, Debug)]
+pub enum Next {
+    /// Nobody asked for one.
+    Unasked,
+    /// It waits for a place, unless there is none at all, for this reason.
+    Waits(Option<String>),
+    Starting,
+    /// It could not be set up in the background, for this reason.
+    NeedsUser(String),
+    /// It is set up, and nothing else uses it.
+    Ready(Box<Start>),
+    /// The user gave it up, or it ended.
+    Gone,
+}
+
+impl Next {
+    /// Whether it is asked for and not there yet.
+    pub const fn is_coming(&self) -> bool {
+        matches!(self, Self::Waits(_) | Self::Starting | Self::NeedsUser(_))
     }
 }
 
@@ -254,16 +298,20 @@ pub struct Start {
     pub cancels: bool,
     /// Set for one that waits or did.
     pub waits: Option<Waits>,
+    /// Whose work goes on there, until it does.
+    pub moves: Option<Moves>,
 }
 
 impl Start {
     pub fn order(&self) -> Order {
         let waits = self.waits.as_ref();
         let first = waits.and_then(|waits| waits.first);
-        let class = match (first, waits.is_some_and(|waits| waits.urgent)) {
-            (Some(_), _) => 0,
-            (None, true) => 1,
-            (None, false) => 2,
+        let is = |of: fn(&Waits) -> bool| waits.is_some_and(of);
+        let class = match first {
+            _ if is(|waits| waits.is_for_work) => 0,
+            Some(_) => 1,
+            None if is(|waits| waits.urgent) => 2,
+            None => 3,
         };
         let first = std::cmp::Reverse(first.unwrap_or_default());
         let number = waits.map_or(u64::MAX, |waits| waits.number);
@@ -376,6 +424,23 @@ impl Start {
         clock.at_least_since(self.since) >= SHOWN_AFTER
     }
 
+    fn next(&self) -> Next {
+        match self.state {
+            State::Waiting => {
+                let waits = self.waits.as_ref();
+                Next::Waits(waits.and_then(|waits| waits.problem.clone()))
+            }
+            State::Made if self.tries >= MOST_TRIES => {
+                Next::NeedsUser(self.note.clone().unwrap_or_default())
+            }
+            State::Chosen | State::Asked | State::Made | State::Giving => Next::Starting,
+            State::Done if self.machine.is_some() && self.commitment.gone.is_none() => {
+                Next::Ready(Box::new(self.clone()))
+            }
+            State::Done | State::Refused | State::Cancelled => Next::Gone,
+        }
+    }
+
     /// Whether the user means it.
     fn is_called(&self, name: &str) -> bool {
         self.id == name || Named::new(name).is(&self.commitment.provider, &self.name)
@@ -477,6 +542,39 @@ impl Ledger {
         })
     }
 
+    /// The machine that the work of this one moves on to.
+    pub fn next_of(&self, provider: &str, id: &str) -> Next {
+        let is_it = |start: &&Start| {
+            let moves = start.moves.as_ref();
+            moves.is_some_and(|moves| moves.is_from(provider, id))
+        };
+        let next = self.starts.iter().rev().find(is_it);
+        next.map_or(Next::Unasked, Start::next)
+    }
+
+    /// The machine that a place is asked for because of, while it runs.
+    pub fn runs(&self, provider: &str, id: &str, now: u64) -> Option<&Start> {
+        self.of(provider, id)
+            .filter(|start| start.commitment.gone.is_none() && start.commitment.is_awake(now))
+    }
+
+    /// The start that made this machine.
+    pub fn of(&self, provider: &str, id: &str) -> Option<&Start> {
+        self.starts.iter().rev().find(|start| {
+            start.machine.as_deref() == Some(id) && start.commitment.provider == provider
+        })
+    }
+
+    /// The same without one of them, as it will be when that has ended.
+    pub fn without(&self, id: &str) -> Self {
+        let mut starts = self.starts.clone();
+        starts.retain(|start| start.id != id);
+        Self {
+            starts,
+            unread: self.unread.clone(),
+        }
+    }
+
     /// Those that wait, the first one first.
     pub fn queue(&self) -> Vec<&Start> {
         let waiting = self.starts.iter();
@@ -499,7 +597,9 @@ impl Ledger {
     pub fn kept_from(&self, order: &Order, now: u64) -> BTreeMap<String, String> {
         let mut kept = BTreeMap::new();
         for start in self.queue().into_iter().rev() {
-            if start.order() >= *order || start.at + KEPT_AFTER > now {
+            // The end of the machine that its work is on does not wait.
+            let is_for_work = start.waits.as_ref().is_some_and(|waits| waits.is_for_work);
+            if start.order() >= *order || !is_for_work && start.at + KEPT_AFTER > now {
                 continue;
             }
             for place in (start.waits.iter().flat_map(|waits| &waits.at))
@@ -618,6 +718,9 @@ impl Held {
         let _alone = self.starts.alone()?;
         if let Some(now) = self.starts.load(&self.start.id) {
             self.start.cancels |= now.cancels;
+            if now.moves.is_none() {
+                self.start.moves = None;
+            }
             if let (Some(mine), Some(now)) = (&mut self.start.waits, &now.waits) {
                 mine.first = now.first;
             }
@@ -1015,6 +1118,7 @@ impl Starts {
                     true
                 }
                 (State::Made, _) => start.is_left() || start.cancels,
+                (State::Done, _) => start.moves.is_some(),
                 (State::Refused, Some(attempt)) => {
                     attempt.look_until.is_some_and(|until| until > now)
                 }
@@ -1114,6 +1218,82 @@ impl Starts {
         let start = ledger.queue().into_iter().find(|it| it.is_called(name))?;
         let held = self.take(&start.id)?;
         (held.start.state == State::Waiting).then_some(held)
+    }
+
+    /// Ask for a machine that work moves on to, once.
+    pub fn move_on(&self, start: Start) -> Result<(), String> {
+        let Some(moves) = start.moves.clone() else {
+            return Ok(());
+        };
+        let asked = self.reserve(0, |ledger| {
+            let next = ledger.next_of(&moves.provider, &moves.machine);
+            let waits = Waits {
+                number: ledger.next_number(),
+                is_for_work: true,
+                ..Waits::default()
+            };
+            let start = Start {
+                state: State::Waiting,
+                waits: Some(waits),
+                ..start
+            };
+            ((), matches!(next, Next::Unasked).then_some(start))
+        });
+        asked.map(drop)
+    }
+
+    /// The work of this machine does not move on. Gives up what is not made yet, and returns the
+    /// machine that is ready for nothing.
+    pub fn stays(&self, provider: &str, id: &str) -> Result<Option<Start>, String> {
+        let _alone = self.alone()?;
+        let mut ready = None;
+        for mut start in self.read().starts {
+            let moves = start.moves.as_ref();
+            if !moves.is_some_and(|moves| moves.is_from(provider, id)) {
+                continue;
+            }
+            let is_ready = matches!(start.next(), Next::Ready(_));
+            start.cancels |= !is_ready;
+            if is_ready {
+                // It is forgotten once it is deleted.
+                ready = Some(start);
+                continue;
+            }
+            start.moves = None;
+            self.write(&start)?;
+        }
+        Ok(ready)
+    }
+
+    /// A machine has the work of the one before it, and its name.
+    pub fn took_over(
+        &self,
+        next: &Start,
+        old: Option<&Start>,
+        note: Option<&str>,
+    ) -> Result<(), String> {
+        let Some(id) = &next.machine else {
+            return Ok(());
+        };
+        self.follow(&next.commitment.provider, id, |start| {
+            if let Some(moves) = start.moves.take() {
+                start.name = moves.name;
+            }
+            start.note = note.map(str::to_owned);
+            if let Some(old) = old {
+                start.tasks = old.tasks;
+            }
+        })
+    }
+
+    /// Those whose machine is gone from here though its work was to move on to them.
+    pub fn orphans(&self) -> Vec<Moves> {
+        let starts = self.read().starts.into_iter();
+        starts
+            .filter(|start| !matches!(start.state, State::Refused | State::Cancelled))
+            .filter_map(|start| start.moves)
+            .filter(|moves| !crate::record::is_known(&moves.provider, &moves.machine))
+            .collect()
     }
 
     /// Move one that waits to the front.
@@ -1261,10 +1441,7 @@ impl Starts {
 
     /// The start that made this machine.
     pub fn of_machine(&self, provider: &str, id: &str) -> Option<Start> {
-        let is_it = |start: &Start| {
-            start.machine.as_deref() == Some(id) && start.commitment.provider == provider
-        };
-        self.read().starts.into_iter().rfind(is_it)
+        self.read().of(provider, id).cloned()
     }
 
     /// Have a machine run from now until then, if `judge` allows what it takes with that. It gets

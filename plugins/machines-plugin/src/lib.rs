@@ -30,6 +30,7 @@ mod install;
 mod layers;
 mod limit;
 mod look;
+mod next;
 mod overview;
 mod packs;
 #[cfg(feature = "tui")]

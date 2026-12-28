@@ -8,10 +8,10 @@
 //! The process that moves work on (see `carry`) looks at each machine now and then. What the
 //! sessions wait for is known to the Bcode there, which also goes on with them.
 use crate::{
-    carry,
     cli::{settings_of, start_again, stopped, wait},
     config::{MachinesConfig, Settings},
     idle::{self, Idle},
+    next,
     placement::{
         going::{self, For, Moment},
         starts::Starts,
@@ -534,7 +534,8 @@ async fn stop_for_limit(
     if provider.info.disposable {
         let id = &provider.info.provider_id;
         let rests = Some(in_use);
-        return carry::hand_over(client, providers, settings, id, &machine.id, rests, now).await;
+        let moves = next::hand_over(client, providers, settings, id, &machine.id, rests, now);
+        return Box::pin(moves).await;
     }
     rest(provider, machine, until_reset(&in_use, now)).await
 }

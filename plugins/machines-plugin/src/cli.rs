@@ -13,7 +13,7 @@ use crate::{
     find::{Looked, Purpose, all_machines, find, look_up, missing},
     held, install,
     layers::{self, Layer},
-    look, overview,
+    look, next, overview,
     packs::Packs,
     placement::{
         self, Meaning, Places, Search, Wish,
@@ -22,7 +22,10 @@ use crate::{
         going::{self, For},
         show,
         size::Need,
-        starts::{CANCELLED, Failure, Held, Ledger, Order, SetUp, Start, Starts, State, Waits},
+        starts::{
+            CANCELLED, Failure, Held, Ledger, Moves, Next, Order, SetUp, Start, Starts, State,
+            Waits,
+        },
         used::Earlier,
     },
     providers::{self, Begun, Provider, Providers},
@@ -561,6 +564,18 @@ pub(crate) struct Anew {
     pub new: bool,
 }
 
+/// What the user typed of where a machine runs and how large it is.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub(crate) struct Typed {
+    /// A target or a group.
+    pub target: Option<String>,
+    pub provider: Option<String>,
+    pub size: Option<String>,
+    pub project: Option<String>,
+    pub need: Needs,
+}
+
 /// What the work needs of a machine.
 #[derive(Clone, Debug, Default, Args, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
@@ -1073,7 +1088,7 @@ async fn see_to(
     match command {
         Operation::HandOver { provider, machine } => {
             let (provider, machine) = (&*provider, &*machine);
-            carry::hand_over(client, providers, settings, provider, machine, None, now()).await
+            next::hand_over(client, providers, settings, provider, machine, None, now()).await
         }
         Operation::Rest { plugin, machine } => {
             rest::look(client, providers, settings, &plugin, &machine, now()).await
@@ -2846,6 +2861,8 @@ struct Plan<'p, 's> {
     layers: Vec<Layer>,
     packs: Option<Packs<'p>>,
     sought: Sought<'s>,
+    /// The work that goes on there.
+    moves: Option<Moves>,
     /// Nobody is there who could answer or read.
     is_alone: bool,
 }
@@ -2975,7 +2992,8 @@ async fn start_with<'a, 'b>(
     let stays = arguments.wait && !is_alone;
     let mut arguments = Some(arguments);
     while let Some(asked) = arguments.take() {
-        let mut plan = plan(client, providers, settings, asked, is_alone).await?;
+        let moves = held.as_ref().and_then(|held| held.start.moves.clone());
+        let mut plan = plan(client, providers, settings, asked, moves, is_alone).await?;
         if let Some(made) = Box::pin(plan.begin(providers, held, &mut decided)).await? {
             return Ok(Outcome::Made(Box::new(made)));
         }
@@ -2993,6 +3011,7 @@ async fn plan<'p, 's>(
     providers: &Providers<'_>,
     settings: &'s Settings,
     mut arguments: Create,
+    moves: Option<Moves>,
     is_alone: bool,
 ) -> Result<Plan<'p, 's>, String> {
     for path in std::mem::take(&mut arguments.fresh.instructions) {
@@ -3023,10 +3042,12 @@ async fn plan<'p, 's>(
     let packed = packs.as_ref();
     let asked = Fresher {
         fresh,
-        is_agents: arguments.by.is_agent,
+        // Nobody typed it when work moves on by itself, so that it obeys the rules.
+        is_agents: arguments.by.is_agent || moves.is_some(),
     };
     let mut sought = seek(client, providers, settings, asked, its, origin, packed).await?;
-    sought.search.is_unnamed = arguments.name.is_none();
+    sought.search.is_unnamed =
+        (moves.as_ref()).map_or_else(|| arguments.name.is_none(), |moves| moves.is_unnamed);
     Ok(Plan {
         client,
         settings,
@@ -3036,6 +3057,7 @@ async fn plan<'p, 's>(
         layers,
         packs,
         sought,
+        moves,
         is_alone,
     })
 }
@@ -3107,7 +3129,13 @@ impl Plan<'_, '_> {
             let has_others = decision.ranked.len() > 1;
             let candidate = decision.ranked.swap_remove(0);
             let name = chosen.start.name.clone();
-            eprintln!("{name} on {}", chosen.start.why);
+            match &self.moves {
+                Some(moves) => eprintln!(
+                    "{} moves on from {} to {}",
+                    moves.name, moves.provider, chosen.start.why
+                ),
+                None => eprintln!("{name} on {}", chosen.start.why),
+            }
             for warning in &candidate.warnings {
                 eprintln!("{name}: that is against a rule: {warning}");
             }
@@ -3154,6 +3182,36 @@ impl Plan<'_, '_> {
         };
         let is_taken = |name: &str| taken.contains(name) || of_starts(name);
         Ok(free_name(self.arguments.origin.as_deref(), is_taken))
+    }
+
+    /// What the user typed of the place, for the machine that this one's work moves on to.
+    fn typed(&self) -> Typed {
+        let (fresh, places) = (&self.arguments.fresh, &self.sought.search.places);
+        let mut typed = Typed {
+            size: fresh.size.clone(),
+            project: fresh.project.clone(),
+            need: fresh.need.clone(),
+            ..Typed::default()
+        };
+        let named = [
+            &fresh.on,
+            &fresh.target,
+            &fresh.provider,
+            &fresh.at_provider,
+        ];
+        if named.iter().all(|name| name.is_none()) {
+            return typed;
+        }
+        let only = places.targets.first().filter(|only| only.is_configured);
+        if fresh.at_provider.is_none() {
+            let target = only.map(|only| only.name.clone());
+            typed.target = places.group.clone().or(target);
+        }
+        if typed.target.is_none() {
+            let its = places.targets.first().map(|only| &only.settings.provider);
+            typed.provider = fresh.at_provider.as_ref().or(its).cloned();
+        }
+        typed
     }
 
     /// Decide, and reserve the first place if there is one.
@@ -3318,6 +3376,7 @@ impl Plan<'_, '_> {
             stays_on: fresh.idle.stay_on == Some(true),
             project: target.settings.project.clone(),
             target: target.is_configured.then(|| target.name.clone()),
+            typed: Some(self.typed()),
             origin: self.arguments.origin.clone(),
             ..Record::default()
         };
@@ -3954,11 +4013,8 @@ async fn wait_within(
 
 async fn list(providers: &Providers<'_>, json: bool) -> Result<(), String> {
     let answers = all_machines(providers).await;
-    let left: Vec<_> = ended(&answers)
-        .await
-        .into_iter()
-        .map(|(work, record)| (work, record.moving.is_some(), record.resting))
-        .collect();
+    let left = ended(&answers).await;
+    let ledger = Starts::here().read();
     let whole = answers.check_whole();
     let machines = answers.machines;
     let ones: Vec<_> = (machines.iter())
@@ -3993,21 +4049,33 @@ async fn list(providers: &Providers<'_>, json: bool) -> Result<(), String> {
         for (provider, machine) in machines {
             let days = kept(provider, &machine).map(|until| until.saturating_sub(now()) / 86_400);
             let days = days.map_or_else(String::new, |days| format!(", kept for {days} more days"));
+            let its = ledger.of(&provider.info.provider_id, &machine.id);
+            let moves = its.and_then(|start| start.moves.as_ref());
+            let name = moves.map_or_else(
+                || machine.name.clone(),
+                |moves| format!("{}, being prepared as {}", moves.name, machine.name),
+            );
             println!(
-                "{}\t{}\t{}{days}{}",
-                machine.name,
+                "{name}\t{}\t{}{days}{}",
                 provider.info.provider_id,
                 provider.status(&machine),
                 noted(provider, &machine)
             );
         }
-        for (work, moves, resting) in left {
+        for (work, record) in left {
+            let (moves, resting) = (record.moving.is_some(), record.resting);
+            let next = ledger.next_of(&work.provider, &work.machine);
             let name = &work.name;
             if let Some(resting) = resting.filter(|resting| moves && now() < resting.until) {
                 println!(
                     "{name}\t{}\tended, goes on at {} after a usage limit",
                     work.provider,
                     work::local_time(resting.until)
+                );
+            } else if moves && matches!(next, Next::Waits(_) | Next::NeedsUser(_)) {
+                println!(
+                    "{name}\t{}\tended, and its work waits for a new machine",
+                    work.provider
                 );
             } else if moves {
                 println!(
@@ -4021,7 +4089,7 @@ async fn list(providers: &Providers<'_>, json: bool) -> Result<(), String> {
                 );
             }
         }
-        let waiting = queue::shown(&queue::view(&Starts::here().read(), now()), false);
+        let waiting = queue::shown(&queue::view(&ledger, now()), false);
         if !waiting.is_empty() {
             print!("\nWaiting to start:\n{waiting}");
         }
@@ -4188,12 +4256,12 @@ async fn open(
             remind(provider, &machine).await;
             return Ok(());
         }
-        let Some(shown) = carry::follow(providers, provider, &machine).await? else {
+        let Some(next) = next::follow(providers, provider, &machine).await? else {
             remind(provider, &machine).await;
             return closed;
         };
-        name = format!("{}/{}", provider.info.provider_id, machine.name);
-        session = shown;
+        name = next.name;
+        session = next.shown;
     }
 }
 
@@ -4798,3 +4866,7 @@ mod place_tests;
 #[cfg(test)]
 #[path = "queue_tests.rs"]
 mod queue_tests;
+
+#[cfg(test)]
+#[path = "next_tests.rs"]
+mod next_tests;

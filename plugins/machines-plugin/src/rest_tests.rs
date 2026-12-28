@@ -167,7 +167,8 @@ async fn look_with(
     let client = BcodeClient::default_endpoint_without_runtime_context();
     fakes.asked();
     let providers = fakes.providers();
-    let looked = look(&client, &providers, settings, "plugin.one", "a", now).await;
+    let looked = look(&client, &providers, settings, "plugin.one", "a", now);
+    let looked = Box::pin(looked).await;
     let mut asked = fakes.asked();
     asked.retain(|asked| {
         ["start", "stop", "delete"]
@@ -402,7 +403,7 @@ async fn a_machine_that_keeps_nothing_saves_its_work_until_the_reset() {
     assert_eq!(after.moving.expect("moving").limited, resting.sessions);
     // Until then nothing else happens.
     let client = BcodeClient::default_endpoint_without_runtime_context();
-    carry::hand_over(&client, &providers, &settings, "one", "a", None, NOW + 1)
+    next::hand_over(&client, &providers, &settings, "one", "a", None, NOW + 1)
         .await
         .expect("waits");
     let asked = fakes.asked();
@@ -434,7 +435,12 @@ async fn a_machine_with_work_that_cannot_be_saved_is_not_deleted() {
     there.write("states", &format!("{WAITS} running\n"));
     let client = BcodeClient::default_endpoint_without_runtime_context();
     let settings = Settings::default();
-    let hand_over = || carry::hand_over(&client, &providers, &settings, "one", "a", None, NOW);
+    let soon = NOW + 2 * HOUR - 60;
+    let hand_over = || {
+        let moves = next::hand_over(&client, &providers, &settings, "one", "a", None, soon);
+        Box::pin(moves)
+    };
+    hand_over().await.expect("a new machine is asked for");
     let error = hand_over().await.expect_err("kept");
     assert!(error.contains("web is not deleted"), "{error}");
     assert_eq!(there.asked(), ["saved"]);

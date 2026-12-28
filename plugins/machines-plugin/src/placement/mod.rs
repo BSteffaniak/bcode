@@ -24,7 +24,7 @@ use decide::{By, Chosen, Decision, Facts, Question, Target, Told};
 use futures_util::future::{join, join_all};
 use limits::Commitment;
 use size::Need;
-use starts::{Held, Ledger, Order, Start, Starts, Waits};
+use starts::{Held, Ledger, Moves, Order, Start, Starts, Waits};
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -375,7 +375,7 @@ impl Search<'_> {
 
     /// Decide by what these starts reserve.
     pub fn decide(&self, ledger: &Ledger) -> Decision {
-        self.decide_on(&self.question, ledger)
+        self.decide_on(&self.question, ledger, &self.told)
     }
 
     /// The same with every place that can make a machine at all, as if nothing were against it.
@@ -384,7 +384,7 @@ impl Search<'_> {
             chosen: Chosen::Typed,
             ..self.question.clone()
         };
-        self.decide_on(&question, ledger)
+        self.decide_on(&question, ledger, &self.told)
     }
 
     /// Whether a machine of this target has what the work needs, by the size that it was made with.
@@ -401,11 +401,16 @@ impl Search<'_> {
             && self.question.need.is_met_by(its)
     }
 
-    fn decide_on(&self, question: &Question, ledger: &Ledger) -> Decision {
+    fn decide_on(
+        &self,
+        question: &Question,
+        ledger: &Ledger,
+        told: &BTreeMap<String, Told>,
+    ) -> Decision {
         let facts = Facts {
             question,
             config: self.config,
-            told: &self.told,
+            told,
             commitments: &ledger.commitments(),
             unread: &ledger.unread,
             kept: &ledger.kept_from(&self.order, question.now),
@@ -451,13 +456,45 @@ impl Search<'_> {
         Ok((decision?, held))
     }
 
+    /// Whether the place that the work is on is the best one, and only missing because the machine
+    /// there still has it. The new one takes it when that ends.
+    fn waits_for_its_own(&self, ledger: &Ledger, moves: &Moves, decision: &Decision) -> bool {
+        let old = ledger.runs(&moves.provider, &moves.machine, self.question.now);
+        let Some(old) = old else {
+            return false;
+        };
+        let its = old.commitment.target.as_ref().unwrap_or(&moves.provider);
+        let is_missing = decision.removed.iter().any(|one| {
+            one.target.name == *its && one.reason.kind.later() == Some(limits::Later::Place)
+        });
+        if !is_missing {
+            return false;
+        }
+        let mut told = self.told.clone();
+        if let Some(told) = told.get_mut(its) {
+            // The service counts the old one too.
+            told.room = None;
+            if told.was_full.take() == Some(true) {
+                told.cannot = None;
+            }
+        }
+        let then = self.decide_on(&self.question, &ledger.without(&old.id), &told);
+        then.ranked
+            .first()
+            .is_some_and(|first| first.target.name == *its)
+    }
+
     /// The same for a start that waited. It is [`Chosen`](starts::State::Chosen) once it has a place.
     ///
     /// # Errors
     /// When nothing can be written, or it was given up.
     pub fn reserve_for(&self, held: &mut Held) -> Result<Decision, String> {
         held.decide(|ledger, start| {
-            let decision = self.decide(ledger);
+            let mut decision = self.decide(ledger);
+            let moves = start.moves.as_ref();
+            if moves.is_some_and(|moves| self.waits_for_its_own(ledger, moves, &decision)) {
+                decision.ranked.clear();
+            }
             let start = self.at_first(&decision, start.clone());
             (decision, start)
         })

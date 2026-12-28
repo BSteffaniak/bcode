@@ -4,18 +4,21 @@
 //! computer: a process in the background waits until a machine is about to end. When this computer
 //! was off then, it goes on with what the machine saved last.
 use crate::{
-    cli::{Continue, Create, Fresh, able_to_replace, create, now, settings_of},
+    cli::{Continue, Create, Fresh, Typed, create, now, settings_of},
     config::{MachinesConfig, Settings},
     find::{Answers, Looked, Purpose, find, look_up},
-    placement::{going::For, starts::Starts},
+    next,
+    placement::{
+        going::For,
+        starts::{Next, Starts},
+    },
     providers::{Provider, Providers},
     record::{self, Named, Record},
-    rest, setup, stores,
-    work::{self, InUse, Work},
+    rest, stores,
+    work::{self, Work},
 };
 use bcode_client::BcodeClient;
-use bcode_machine_models::{Machine, MachineState};
-use bcode_session_models::SessionId;
+use bcode_machine_models::Machine;
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
@@ -25,8 +28,6 @@ use std::{
 
 /// How long the work of a machine that ended is kept, in seconds.
 const ENDED_LAST: u64 = 30 * 24 * 60 * 60;
-/// Seconds before its end at which a machine's work moves on. Saving a large one takes a while.
-const EARLY: u64 = 4 * 60;
 /// Seconds after its end in which work still moves on by itself. Later it would be a surprise.
 const LATE: u64 = 24 * 60 * 60;
 /// Set for the process that waits, and for what it starts.
@@ -225,23 +226,20 @@ pub async fn go_on(
     let name = &arguments.name;
     let gone = ended_work(providers, Named::new(name), record::with_work()).await?;
     let has_ended = gone.is_some();
-    let (work, record) = match gone {
+    let (work, mut record) = match gone {
         Some(gone) => gone,
         None => running(providers, name, arguments.target.is_some()).await?,
     };
+    if has_ended {
+        // What the background would do, the user does.
+        next::give_up(client, settings, providers, &work.provider, &work.machine).await?;
+    }
     let target = target_of(&arguments);
+    if Named::new(&target).provider.is_some() {
+        // It stays with the provider that was named.
+        record.typed = None;
+    }
     let there = match look_up(providers, &target, Purpose::Use).await? {
-        // An attempt to move this work on failed before the new machine was set up.
-        Looked::Found(owner, machine)
-            if record.moving.is_some()
-                && owner.info.disposable
-                && owner.info.provider_id
-                    == *arguments.provider.as_ref().unwrap_or(&work.provider)
-                && record::load(&owner.info.provider_id, &machine).is_none() =>
-        {
-            owner.delete(&machine.id).await?;
-            false
-        }
         Looked::Found(..) => true,
         Looked::Missing(_) => false,
     };
@@ -259,31 +257,14 @@ pub async fn go_on(
     }
     let (owner, machine) = find(providers, &target).await?;
     let (_used, machine) = rest::keep_running(owner, &machine, For::Agent).await?;
-    let restored = work::restore(&store, &work, owner, &machine)
+    let there = (owner, &machine);
+    let failed = put_back(&store, &work, there, &target)
         .await
         .map_err(|error| {
-            format!(
-                "{target} did not get the work of {name}, which is still saved: {error}\n\
-                 Try again with `bcode machine continue {name} --as {target}`."
-            )
+            format!("{error}\nTry again with `bcode machine continue {name} --as {target}`.")
         })?;
-    for path in &restored.checkouts {
-        eprintln!("{target}: ~/{path} is as it was");
-    }
-    if !restored.unsaved.is_empty() {
-        eprintln!(
-            "{target}: {} may lack files or changes, which {name} could not save",
-            work::in_home(&restored.unsaved)
-        );
-    }
-    if let Some(home) = &restored.missing_home {
-        eprintln!("{target}: sessions will not find their directories, which were in {home}");
-    }
-    if !restored.failed.is_empty() {
-        return Err(format!(
-            "{target}: could not put back {}. What was saved of it is there in ~/unrestored.",
-            restored.failed.join(", ")
-        ));
+    if !failed.is_empty() {
+        return Err(lacking(&target, &failed));
     }
     if has_ended {
         if let Some(in_use) = &record.moving {
@@ -314,9 +295,45 @@ pub async fn go_on(
     Ok(())
 }
 
+/// Put saved work onto a machine, which the user knows as `target`. Returns the checkouts for which
+/// that failed.
+pub async fn put_back(
+    store: &stores::Store<'_>,
+    work: &Work,
+    (owner, machine): (&Provider<'_>, &Machine),
+    target: &str,
+) -> Result<Vec<String>, String> {
+    let name = &work.name;
+    let restored = work::restore(store, work, owner, machine)
+        .await
+        .map_err(|error| {
+            format!("{target} did not get the work of {name}, which is still saved: {error}")
+        })?;
+    for path in &restored.checkouts {
+        eprintln!("{target}: ~/{path} is as it was");
+    }
+    if !restored.unsaved.is_empty() {
+        eprintln!(
+            "{target}: {} may lack files or changes, which {name} could not save",
+            work::in_home(&restored.unsaved)
+        );
+    }
+    if let Some(home) = &restored.missing_home {
+        eprintln!("{target}: sessions will not find their directories, which were in {home}");
+    }
+    Ok(restored.failed)
+}
+
+pub fn lacking(target: &str, failed: &[String]) -> String {
+    format!(
+        "{target}: could not put back {}. What was saved of it is there in ~/unrestored.",
+        failed.join(", ")
+    )
+}
+
 /// Have a machine save its work now. Returns whether that was everything in its checkouts, and tells
 /// what was not when that changed.
-async fn all_saved(
+pub async fn all_saved(
     owner: &Provider<'_>,
     machine: &Machine,
     record: &mut Record,
@@ -367,25 +384,37 @@ pub fn like(
     asked: Continue,
     name: String,
 ) -> Create {
+    let is_there = |name: &String| {
+        let placement = &settings.placement;
+        placement.targets.contains_key(name) || placement.groups.contains_key(name)
+    };
     // The limits of its target count the next one too.
-    let targets = &settings.placement.targets;
-    let target = record.target.clone().filter(|name| {
-        let target = targets.get(name);
-        asked.provider.is_none() && target.is_some_and(|target| target.provider == work.provider)
+    let its = record.target.clone().filter(|name| {
+        let target = settings.placement.targets.get(name);
+        target.is_some_and(|target| target.provider == work.provider)
     });
+    let same_place = || Typed {
+        provider: its.is_none().then(|| work.provider.clone()),
+        target: its.clone(),
+        project: record.project.clone(),
+        ..Typed::default()
+    };
+    // Without anything typed, the rules decide again. A size or project of one provider is not for
+    // another.
+    let typed = match (&asked.provider, &record.typed) {
+        (Some(_), _) => Typed::default(),
+        (None, Some(typed)) if typed.target.as_ref().is_none_or(is_there) => typed.clone(),
+        (None, _) => same_place(),
+    };
     let fresh = Fresh {
         profile: record.profile.clone(),
         with: record.with.clone(),
         plain: record.plain,
-        // A size or project of one provider is not for another.
-        size: asked.size,
-        project: asked
-            .project
-            .or_else(|| record.project.clone().filter(|_| asked.provider.is_none())),
-        provider: asked
-            .provider
-            .or_else(|| target.is_none().then(|| work.provider.clone())),
-        target,
+        size: asked.size.or(typed.size),
+        project: asked.project.or(typed.project),
+        provider: asked.provider.or(typed.provider),
+        target: typed.target,
+        need: typed.need,
         hours: asked.hours.or(record.hours),
         claude: record.claude,
         agent: record.agent.clone(),
@@ -403,19 +432,10 @@ pub fn like(
 }
 
 /// Whether work waits that moves on by itself.
-fn is_waiting(work: &Work, record: &Record, now: u64) -> bool {
+fn is_waiting(work: &Work, record: &Record, next: &Next, now: u64) -> bool {
     let end = (record.resting.as_ref()).map_or(work.ends, |resting| resting.until.max(work.ends));
-    record.moves_on && now < end + LATE
-}
-
-/// When work moves on: shortly before its machine ends, or, when it left the machine because of a
-/// usage limit, after the reset.
-fn moves_at(work: &Work, record: &Record) -> u64 {
-    if record.moving.is_none() {
-        return work.ends.saturating_sub(EARLY);
-    }
-    // One that was interrupted goes on right away.
-    record.resting.as_ref().map_or(0, |resting| resting.until)
+    // One that waits for its machine goes on however long that takes.
+    record.moves_on && (now < end + LATE || next.is_coming() || matches!(next, Next::Ready(_)))
 }
 
 /// Whether this is that process, or was started by it, so that nobody typed the command.
@@ -428,7 +448,11 @@ pub fn is_background() -> bool {
 pub fn wake() {
     let waits = || {
         let now = now();
-        let moves = |(work, record): &(Work, Record)| is_waiting(work, record, now);
+        let ledger = Starts::here().read();
+        let moves = |(work, record): &(Work, Record)| {
+            let next = ledger.next_of(&work.provider, &work.machine);
+            is_waiting(work, record, &next, now)
+        };
         record::with_work().iter().any(moves)
             || (record::known_all().iter()).any(|(_, record)| rest::is_watched(record, now))
             || Starts::here().need_care(now)
@@ -501,41 +525,19 @@ pub async fn watch() -> Result<(), String> {
         return Ok(());
     }
     let program = std::env::current_exe().map_err(error)?;
-    // When to try again after a failure, and how long to wait after another one.
-    let mut failed: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut running = Running::default();
     // When to look again at what became of starts.
     let mut settles = 0;
     // What sees to starts may set a machine up, so that nothing waits for it.
     let mut settling: Vec<tokio::process::Child> = Vec::new();
-    // When each running machine was last looked at for usage limits.
-    let mut looked: BTreeMap<String, u64> = BTreeMap::new();
     loop {
         // Time goes on while this computer sleeps, so this looks at the clock.
         let clock = now();
-        let mut tasks: Vec<(u64, [String; 3])> = record::with_work()
-            .into_iter()
-            .filter(|(work, record)| is_waiting(work, record, clock))
-            .map(|(work, record)| {
-                let at = moves_at(&work, &record);
-                (at, ["hand-over".to_owned(), work.provider, work.machine])
-            })
-            .collect();
-        tasks.extend(
-            record::known_all()
-                .into_iter()
-                .filter_map(|(known, record)| {
-                    if !rest::is_watched(&record, clock) {
-                        return None;
-                    }
-                    let at = rest::due(&record, looked.get(&known.id).copied());
-                    Some((at, ["rest".to_owned(), known.plugin?, known.id]))
-                }),
-        );
-        let ending = Starts::here().to_end(clock).into_iter();
-        tasks.extend(ending.map(|one| (one.at, ["end".to_owned(), one.provider, one.machine])));
+        running.collect(clock);
+        let tasks = tasks(&running.looked, clock);
         // An update replaced the program: the next one started takes over.
         let has_starts = Starts::here().need_care(clock);
-        if tasks.is_empty() && !has_starts || !program.exists() {
+        if tasks.is_empty() && running.is_empty() && !has_starts || !program.exists() {
             return Ok(());
         }
         settling.retain_mut(|one| matches!(one.try_wait(), Ok(None)));
@@ -549,216 +551,109 @@ pub async fn watch() -> Result<(), String> {
             settling.extend(settle);
         }
         for (due, task) in tasks {
-            let key = task.join(" ");
-            let again = failed.get(&key).map_or(0, |(again, _)| *again);
-            if now() < due.max(again) {
-                continue;
-            }
-            // A process of its own starts the daemon when needed.
-            let done = tokio::process::Command::new(&program)
-                .arg("machine")
-                .args(&task)
-                .status()
-                .await
-                .is_ok_and(|status| status.success());
-            if done {
-                failed.remove(&key);
-                let [kind, _, machine] = task;
-                if kind == "rest" {
-                    looked.insert(machine, now());
-                }
-            } else {
-                let pause = failed
-                    .get(&key)
-                    .map_or(30, |(_, pause)| (pause * 2).min(LONGEST_PAUSE));
-                failed.insert(key, (now() + pause, pause));
+            if clock >= due {
+                running.begin(&program, task, clock);
             }
         }
         tokio::time::sleep(POLL).await;
     }
 }
 
-/// Who is busy on a machine that runs, if anyone is. `rests` tells what waits there when that is
-/// known.
-async fn in_use_there(
-    owner: &Provider<'_>,
-    machine: &Machine,
-    record: &Record,
-    rests: Option<InUse>,
-) -> Result<Option<InUse>, String> {
-    if machine.state != MachineState::Running {
-        return Ok(None);
-    }
-    let in_use = match (&record.moving, rests) {
-        (Some(before), _) => before.clone(),
-        (None, Some(rests)) => rests,
-        (None, None) => work::in_use(owner, machine).await?,
-    };
-    // Someone may still begin before it ends.
-    Ok((!in_use.is_empty()).then_some(in_use))
-}
+/// A command for one machine: what it does, and the words that name the machine.
+type Task = [String; 3];
 
-/// Delete a machine on which these are busy, once its work is saved. Returns whether it did. One
-/// that could not save everything stays until its provider ends it.
-async fn leave(
-    settings: &Settings,
-    (owner, machine): (&Provider<'_>, &Machine),
-    record: &mut Record,
-    in_use: InUse,
-    for_limit: bool,
-    now: u64,
-) -> Result<bool, String> {
-    let name = &machine.name;
-    let kept = || {
-        format!(
-            "{name} is not deleted, since not all of its work is saved. It moves on once it is, or after {name} ended"
-        )
-    };
-    // First while everything goes on: agents are not interrupted for a machine that stays.
-    if record.moving.is_none() && !all_saved(owner, machine, record).await? {
-        return if for_limit { Ok(false) } else { Err(kept()) };
-    }
-    let waits = rest::until_reset(&in_use, now).is_some();
-    if waits {
-        eprintln!("{name}: saving its work until the usage limit is reset");
-    } else {
-        eprintln!("{name}: moving on to a new machine");
-    }
-    let stops = in_use.shown.is_none() && !in_use.limited.is_empty();
-    // Noted before anything changes, so that another attempt goes on from here.
-    record.moving = Some(in_use);
-    record::save(owner, machine, record)?;
-    work::pause(owner, machine, stops).await?;
-    if !all_saved(owner, machine, record).await? {
-        if waits {
-            // Nothing was interrupted, so it waits there as before.
-            record.moving = None;
-            record::save(owner, machine, record)?;
-            work::start_bcode(owner, machine).await?;
-        }
-        return Err(kept());
-    }
-    let (_, config) = settings_of(settings, owner, machine)?;
-    setup::disconnect(owner, machine, &config).await?;
-    owner.delete(&machine.id).await?;
-    Ok(true)
-}
-
-/// Move the work of a machine on, if someone or something is busy there. When all of it waits for a
-/// usage limit, it is saved now and goes on after the reset. With `rests`, which tells what waits
-/// there, that is why it moves.
-pub async fn hand_over(
-    client: &BcodeClient,
-    providers: &Providers<'_>,
-    settings: &Settings,
-    provider: &str,
-    id: &str,
-    rests: Option<InUse>,
-    now: u64,
-) -> Result<(), String> {
-    let Some((work, mut record)) = record::with_work()
-        .into_iter()
-        .find(|(work, _)| work.provider == provider && work.machine == id)
-    else {
-        return Ok(());
-    };
-    let recorded = match &record.plugin {
-        Some(plugin) => providers.of(plugin).await,
-        None => None,
-    };
-    let owner = match recorded {
-        Some(owner) => owner,
-        None => (providers.all().await.into_iter())
-            .find(|owner| owner.info.provider_id == provider)
-            .ok_or_else(|| format!("{provider} is not enabled"))?,
-    };
-    if let Some(problem) = &owner.info.problem {
-        return Err(format!("{provider} is not ready: {problem}"));
-    }
-    if let Some(machine) = owner.look_up(id).await? {
-        let for_limit = rests.is_some();
-        let Some(in_use) = in_use_there(owner, &machine, &record, rests).await? else {
-            return Ok(());
-        };
-        // Until it ends, its work is better there than nowhere.
-        able_to_replace(client, providers, settings, owner, &record).await?;
-        let there = (owner, &machine);
-        if !leave(settings, there, &mut record, in_use, for_limit, now).await? {
-            return Ok(());
-        }
-    } else if record.moving.is_none() {
-        // It ended while this computer was off.
-        let store = stores::choose(client, settings.store.as_deref())
-            .await?
-            .ok_or("saved work is in a store, and none is ready")?;
-        let in_use = work::were_in_use(&store, &work).await?;
-        // It is still there for `continue`.
-        record.moves_on = !in_use.is_empty();
-        record.moving = (!in_use.is_empty()).then_some(in_use);
-        record::save_for(&work, &record)?;
-        if record.moving.is_none() {
-            return Ok(());
+/// What there is to do for machines, now or later, with when. `looked` is when each running one was
+/// last looked at for usage limits.
+fn tasks(looked: &BTreeMap<String, u64>, clock: u64) -> Vec<(u64, Task)> {
+    let ledger = Starts::here().read();
+    let hand_over = |provider: String, machine: String| ["hand-over".to_owned(), provider, machine];
+    let mut tasks = Vec::new();
+    for (work, record) in record::with_work() {
+        let next = ledger.next_of(&work.provider, &work.machine);
+        if is_waiting(&work, &record, &next, clock) {
+            let at = next::moves_at(&work, &record, &next);
+            tasks.push((at, hand_over(work.provider, work.machine)));
         }
     }
-    let moving = record.moving.as_ref();
-    if let Some(resting) = moving.and_then(|in_use| rest::until_reset(in_use, now)) {
-        eprintln!(
-            "{}: its work goes on at {}, after the usage limit",
-            work.name,
-            work::local_time(resting.until)
-        );
-        // The process that waits asks again then.
-        record.resting = Some(resting);
-        return record::save_for(&work, &record);
-    }
-    let arguments = Continue {
-        name: format!("{}/{}", work.provider, work.name),
-        // Whoever has work saved wants it to go on, and nobody is there to ask.
-        yes: true,
-        ..Continue::default()
-    };
-    go_on(client, providers, settings, arguments).await
+    // The machine before these was deleted.
+    let orphans = Starts::here().orphans().into_iter();
+    tasks.extend(orphans.map(|moves| (0, hand_over(moves.provider, moves.machine))));
+    let known = record::known_all().into_iter();
+    tasks.extend(known.filter_map(|(known, record)| {
+        if !rest::is_watched(&record, clock) {
+            return None;
+        }
+        let at = rest::due(&record, looked.get(&known.id).copied());
+        Some((at, ["rest".to_owned(), known.plugin?, known.id]))
+    }));
+    let ending = Starts::here().to_end(clock).into_iter();
+    tasks.extend(ending.map(|one| (one.at, ["end".to_owned(), one.provider, one.machine])));
+    tasks
 }
 
-/// After a connection ended: wait for the machine that this one's work moves on to. Returns the
-/// session that was shown, or nothing when the work does not move on.
-pub async fn follow(
-    providers: &Providers<'_>,
-    provider: &Provider<'_>,
-    machine: &Machine,
-) -> Result<Option<Option<SessionId>>, String> {
-    let id = &provider.info.provider_id;
-    let mut told = false;
-    loop {
-        match record::load(id, machine) {
-            Some(Record {
-                moving: Some(InUse { .. }),
-                ..
-            }) => {
-                if !told {
-                    eprintln!(
-                        "{} reached its time limit. Its work moves on to a new machine, which \
-                         opens here when it is ready.",
-                        machine.name
-                    );
-                    told = true;
+/// How many machines are seen to at once.
+const MOST_AT_ONCE: usize = 8;
+
+/// The commands that run now, each for another machine: one that takes long holds up no other, whose
+/// time may be over meanwhile.
+#[derive(Default)]
+struct Running {
+    of: Vec<(Task, tokio::process::Child)>,
+    /// When to try again after a failure, and how long to wait after another one.
+    failed: BTreeMap<String, (u64, u64)>,
+    /// When each running machine was last looked at for usage limits.
+    looked: BTreeMap<String, u64>,
+}
+
+impl Running {
+    const fn is_empty(&self) -> bool {
+        self.of.is_empty()
+    }
+
+    fn begin(&mut self, program: &std::path::Path, task: Task, clock: u64) {
+        let again = self.failed.get(&task.join(" "));
+        let is_seen_to = self.of.iter().any(|(other, _)| other[2] == task[2]);
+        if is_seen_to
+            || self.of.len() >= MOST_AT_ONCE
+            || again.is_some_and(|(again, _)| clock < *again)
+        {
+            return;
+        }
+        // A process of its own starts the daemon when needed.
+        let begun = tokio::process::Command::new(program)
+            .arg("machine")
+            .args(&task)
+            .spawn();
+        match begun {
+            Ok(child) => self.of.push((task, child)),
+            Err(_) => self.fails(&task, clock),
+        }
+    }
+
+    fn fails(&mut self, task: &Task, clock: u64) {
+        let key = task.join(" ");
+        let pause = self
+            .failed
+            .get(&key)
+            .map_or(30, |(_, pause)| (pause * 2).min(LONGEST_PAUSE));
+        self.failed.insert(key, (clock + pause, pause));
+    }
+
+    /// Note what came of those that are done.
+    fn collect(&mut self, clock: u64) {
+        for (task, mut child) in std::mem::take(&mut self.of) {
+            match child.try_wait() {
+                Ok(None) => self.of.push((task, child)),
+                Ok(Some(status)) if status.success() => {
+                    self.failed.remove(&task.join(" "));
+                    let [kind, _, machine] = task;
+                    if kind == "rest" {
+                        self.looked.insert(machine, clock);
+                    }
                 }
-            }
-            Some(_) => return Ok(None),
-            // Forgotten once the new one has everything.
-            None => {
-                // It stays with its provider, and others may have one of the same name.
-                providers.mean_only(None);
-                let (owner, new) = find(providers, &format!("{id}/{}", machine.name)).await?;
-                if new.id == machine.id {
-                    return Ok(None);
-                }
-                let shown =
-                    record::load(&owner.info.provider_id, &new).and_then(|record| record.shown);
-                return Ok(Some(shown));
+                _ => self.fails(&task, clock),
             }
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
@@ -858,10 +753,11 @@ mod tests {
         let fakes = Fakes::new([("one", has("new")), ("two", has("other"))]);
         let providers = fakes.providers();
         let one = providers.of("plugin.one").await.expect("provider");
-        let followed = follow(&providers, one, &machine("old", "web")).await;
-        assert_eq!(followed, Ok(Some(None)));
+        let followed = next::follow(&providers, one, &machine("old", "web")).await;
+        let name = "one/web".to_owned();
+        assert_eq!(followed, Ok(Some(next::Followed { name, shown: None })));
         let two = providers.of("plugin.two").await.expect("provider");
-        let followed = follow(&providers, two, &machine("other", "web")).await;
+        let followed = next::follow(&providers, two, &machine("other", "web")).await;
         assert_eq!(followed, Ok(None), "it is still the same machine");
     }
 
@@ -922,6 +818,24 @@ mod tests {
             ..Continue::default()
         };
         assert_eq!(place(&next(&with("one"), asked)), (None, two));
+        // Of a later version, which tells what the user typed: that, or whatever the rules say then.
+        let typed = |typed: Typed| Record {
+            typed: Some(typed),
+            project: Some("of one".to_owned()),
+            ..record.clone()
+        };
+        let goes = |record: &Record| {
+            let asked = Continue::default();
+            let new = like(&with("one"), record, &work, asked, "next".to_owned());
+            assert_eq!(new.fresh.project, None, "that is for its provider");
+            place(&new)
+        };
+        assert_eq!(goes(&typed(Typed::default())), (None, None));
+        let near = Typed {
+            target: Some("near".to_owned()),
+            ..Typed::default()
+        };
+        assert_eq!(goes(&typed(near)), (Some("near".to_owned()), None));
         let next = usual;
         assert_eq!(next.fresh.profile, record.profile);
         assert_eq!(next.fresh.with, record.with);

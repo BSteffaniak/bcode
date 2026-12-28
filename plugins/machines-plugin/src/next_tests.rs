@@ -1,0 +1,346 @@
+//! Work that moves on while its machine is still there.
+use super::place_tests::{seller, size};
+use super::queue_tests::{change, looks, start};
+use super::several_tests::{does_with, exits_with};
+use super::*;
+use crate::{
+    find::tests::{Fakes, machine},
+    fleet::Fleet,
+    next::{Followed, follow, hand_over},
+    placement::limits::Commitment,
+    stores::tests::{FILES, Files},
+};
+
+const WORKS: &str = "6e1d0c1a-0a55-4a52-8a3c-0d9f6f3b7a10";
+
+/// Its sessions are the lines of `~/states`, and it notes what it is told.
+const BCODE: &str = r#"#!/bin/sh
+case "$1 $2" in
+"session list")
+    while read -r id state; do
+        printf '{"parent_id":null,"id":"%s","updated_at_ms":1000}\n' "$id"
+    done <"$HOME/states" ;;
+"session activity") sed -n "s/^$3 \(.*\)/$3\t[\"\1\"]/p" "$HOME/states" ;;
+"cancel "*) sed -i "/^$2 /d" "$HOME/states" ;;
+"send "*) cat >/dev/null; echo "$2" >>"$HOME/sent" ;;
+esac
+"#;
+
+/// A machine called `web` at `one` whose agent works, with places for other machines at `one` and
+/// `two`. `one` keeps nothing.
+struct There {
+    fleet: Fleet,
+    fakes: Fakes,
+    settings: Settings,
+    ends: u64,
+}
+
+impl There {
+    /// `typed` is what the user typed of its place.
+    fn new(settings: &str, typed: Typed) -> Self {
+        let mut fleet = Fleet::new(["a", "web-m2", "web-m3"]);
+        for name in ["a", "web-m2", "web-m3"] {
+            fleet.program(name, "bcode", BCODE);
+            fleet.write(name, "states", "");
+            // As its own program does, which puts the work into the store.
+            let save = fleet.home(name).join(".local/state/bcode/work/save");
+            std::fs::create_dir_all(save.parent().expect("parent")).expect("directory");
+            std::fs::write(save, "echo saved >>\"$HOME/saved\"\n").expect("save");
+        }
+        fleet.write("a", "states", &format!("{WORKS} running\n"));
+        let reach = std::mem::take(&mut fleet.fake.reach);
+        let mut one = seller(vec![size("a", 4, 0.5)]);
+        one.reach.clone_from(&reach);
+        one.disposable = true;
+        let mut own = machine("a", "web");
+        let ends = now() + 10 * 60;
+        own.stops_at = Some(ends);
+        one.machines = vec![own];
+        let mut two = seller(vec![size("a", 4, 0.1)]);
+        two.reach = reach;
+        let there = Self {
+            fleet,
+            fakes: Fakes::new([("one", one), ("two", two)]),
+            settings: Settings::of(settings),
+            ends,
+        };
+        there.saved_work();
+        let work = Work {
+            provider: "one".to_owned(),
+            machine: "a".to_owned(),
+            name: "web".to_owned(),
+            file: "work.tar.gz".to_owned(),
+            ends,
+        };
+        let record = Record {
+            name: Some("web".to_owned()),
+            plugin: Some("plugin.one".to_owned()),
+            target: typed.target.clone(),
+            typed: Some(typed),
+            work: Some(work.clone()),
+            moves_on: true,
+            ..Record::default()
+        };
+        record::save_for(&work, &record).expect("saved");
+        let made = Start {
+            state: State::Done,
+            machine: Some("a".to_owned()),
+            commitment: Commitment {
+                provider: "one".to_owned(),
+                target: record.target,
+                awake: vec![(now() - 600, ends)],
+                ..Commitment::default()
+            },
+            is_unnamed: true,
+            tasks: 1,
+            ..Start::new("web", now() - 600)
+        };
+        let made = Starts::here().reserve(0, |_| ((), Some(made)));
+        drop(made.expect("written"));
+        there
+    }
+
+    /// What the machine saved, with one session.
+    fn saved_work(&self) {
+        let store = record::directory().with_file_name("store");
+        let work = store.join("work");
+        std::fs::create_dir_all(work.join("sessions/one")).expect("directory");
+        std::fs::write(
+            work.join("home"),
+            self.fleet.home("a").display().to_string(),
+        )
+        .expect("home");
+        let packed = std::process::Command::new("tar")
+            .current_dir(&work)
+            .args(["-czf", "../work.tar.gz", "home", "sessions"])
+            .status();
+        assert!(packed.expect("tar").success());
+        FILES.get_or_init(|| Files(store));
+    }
+
+    async fn hands_over(&self, at: u64) -> Result<(), String> {
+        let client = BcodeClient::default_endpoint_without_runtime_context();
+        let providers = self.fakes.providers();
+        let settings = &self.settings;
+        let done = hand_over(&client, &providers, settings, "one", "a", None, at);
+        Box::pin(done).await
+    }
+
+    /// The background looks. Here the machine is left as its provider made it.
+    async fn settles(&self) {
+        for start in Starts::here().read().starts {
+            if start.moves.is_some() && start.wanted.is_some() {
+                change(&start.name, |start| {
+                    start.wanted.as_mut().expect("wanted").no_setup = true;
+                    start.waits.as_mut().expect("waits").looked = 0;
+                });
+            }
+        }
+        looks(&self.settings, &self.fakes).await;
+    }
+
+    async fn does(&self, words: &[&str]) -> Result<(), String> {
+        does_with(&self.settings, &self.fakes, words).await
+    }
+
+    /// Which machine a name means.
+    async fn means(&self, name: &str) -> Option<String> {
+        let providers = self.fakes.providers();
+        let found = find(&providers, name).await.ok();
+        found.map(|(_, machine)| machine.id)
+    }
+
+    fn sent(&self, name: &str) -> String {
+        std::fs::read_to_string(self.fleet.home(name).join("sent")).unwrap_or_default()
+    }
+
+    /// Whether the new machine got what the old one saved.
+    fn has_work(&self, name: &str) -> bool {
+        let sessions = self.fleet.home(name).join(".local/state/bcode/sessions");
+        sessions.join("one").exists()
+    }
+
+    fn goes_on(&self) -> bool {
+        let states = std::fs::read_to_string(self.fleet.home("a").join("states"));
+        !states.expect("states").is_empty()
+    }
+}
+
+/// Bound to one target.
+fn at(target: &str) -> Typed {
+    Typed {
+        target: Some(target.to_owned()),
+        ..Typed::default()
+    }
+}
+
+const NEAR: &str = "[placement.targets.near]\nprovider = \"one\"\n\
+                    limits = [{ most = 1, unit = \"machines\" }]\n\
+                    [placement.targets.far]\nprovider = \"two\"\n";
+const NOTHING: [&str; 0] = [];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_moves_on_once_its_new_machine_is_ready() {
+    let there = There::new("", Typed::default());
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    assert_eq!(
+        there.hands_over(now()).await,
+        Ok(()),
+        "it is asked for once"
+    );
+    assert_eq!(start("web-m2").state, State::Waiting);
+    there.settles().await;
+    // By the rules, which takes it to the cheaper place.
+    assert_eq!(there.fakes.changes(), ["create web-m2 None"]);
+    assert!(there.goes_on(), "nobody was interrupted yet");
+    assert_eq!(there.means("web").await.as_deref(), Some("a"));
+    assert_eq!(there.means("web-m2").await.as_deref(), Some("web-m2"));
+
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    assert_eq!(there.fakes.changes(), ["delete a"]);
+    assert!(there.has_work("web-m2") && !there.goes_on());
+    assert_eq!(there.sent("web-m2"), format!("{WORKS}\n"));
+    assert_eq!(there.means("web").await.as_deref(), Some("web-m2"));
+    assert_eq!(there.means("two/web").await.as_deref(), Some("web-m2"));
+    assert_eq!(there.means("web-m2").await, None, "it has one name");
+    assert!(!record::is_known("one", "a"));
+    let new = start("web");
+    assert!(new.is_unnamed && new.moves.is_none() && new.tasks == 1);
+    let note = new.note.expect("note");
+    assert!(note.contains("from one to two"), "{note}");
+
+    let error = there.does(&["create", "--no-setup", "web"]).await;
+    assert!(error.expect_err("taken").contains("already a machine"));
+
+    // A terminal goes on there.
+    let providers = there.fakes.providers();
+    let one = providers.of("plugin.one").await.expect("provider");
+    let followed = follow(&providers, one, &machine("a", "web")).await;
+    let name = "two/web".to_owned();
+    assert_eq!(followed, Ok(Some(Followed { name, shown: None })));
+    // Nothing is left to do.
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    there.settles().await;
+    assert_eq!(there.fakes.changes(), NOTHING);
+    assert!(!Starts::here().need_care(now()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_that_stays_at_its_place_takes_the_one_of_its_old_machine() {
+    // It is bound to that target, or the target is the best one of a group.
+    for (settings, typed) in [
+        (NEAR.to_owned(), at("near")),
+        (
+            format!("{NEAR}[placement.groups.all]\nof = [\"near\", \"far\"]"),
+            at("all"),
+        ),
+    ] {
+        let _ = std::fs::remove_dir_all(record::directory());
+        // What the user configured for other machines.
+        let settings = format!("target = \"near\"\n{settings}");
+        let there = There::new(&settings, typed);
+        change("web", |start| {
+            start.commitment.target = Some("near".to_owned());
+        });
+        there.hands_over(now()).await.expect("asked for");
+        there.settles().await;
+        there.hands_over(now()).await.expect("waits");
+        assert_eq!(there.fakes.changes(), NOTHING);
+        assert!(there.goes_on());
+        assert_eq!(start("web-m2").waits.expect("waits").at[0].target, "near");
+
+        // In its last minutes the work is saved, and the machine makes room.
+        there.hands_over(there.ends - 200).await.expect("left");
+        assert_eq!(there.fakes.changes(), ["delete a"]);
+        // Nobody else takes that place before it.
+        let words = ["create", "--no-setup", "other"];
+        let other = exits_with(&there.settings, &there.fakes, &words).await;
+        assert_eq!(other, Ok(WAITS));
+        there.settles().await;
+        assert_eq!(there.fakes.changes(), ["create web-m2 None"]);
+        assert!(!there.has_work("web-m2"));
+        there.hands_over(there.ends).await.expect("moved");
+        assert!(there.has_work("web-m2"));
+        assert_eq!(there.sent("web-m2"), format!("{WORKS}\n"));
+        assert_eq!(there.means("web").await.as_deref(), Some("web-m2"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_got_the_work_is_told_once_whatever_fails_after_that() {
+    let mut there = There::new("", Typed::default());
+    there.hands_over(now()).await.expect("asked for");
+    there.settles().await;
+    there.fakes.changes();
+    there.fakes.plugins.get_mut("one").expect("one").keeps_all = Some("not now");
+    for _ in 0..2 {
+        let error = there.hands_over(now()).await.expect_err("it stays");
+        assert!(error.contains("not now"), "{error}");
+        // Both are there, and the name means one of them.
+        assert_eq!(there.means("web").await.as_deref(), Some("web-m2"));
+        assert_eq!(there.means("web-before").await.as_deref(), Some("a"));
+    }
+    there.fakes.plugins.get_mut("one").expect("one").keeps_all = None;
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    assert_eq!(there.fakes.changes(), ["delete a"]);
+    assert_eq!(there.sent("web-m2"), format!("{WORKS}\n"));
+    // The next one has another name at its provider.
+    let (_, record) = record::after("one", "a").expect("record");
+    assert_eq!(record.there.as_deref(), Some("web-m2"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_machine_that_nobody_needs_is_given_up() {
+    // Nobody is busy any more, or the user deleted the old one.
+    for deletes in [false, true] {
+        let _ = std::fs::remove_dir_all(record::directory());
+        let there = There::new("", Typed::default());
+        there.hands_over(now()).await.expect("asked for");
+        there.settles().await;
+        assert_eq!(there.fakes.changes(), ["create web-m2 None"]);
+        there.fleet.write("a", "states", "");
+        if deletes {
+            assert_eq!(there.does(&["delete", "web", "--yes"]).await, Ok(()));
+            assert_eq!(there.fakes.changes(), ["delete a"]);
+            assert!(Starts::here().need_care(now()));
+        } else {
+            // Somebody may still begin.
+            there.hands_over(now()).await.expect("waits");
+            assert_eq!(there.fakes.changes(), NOTHING);
+        }
+        there.hands_over(there.ends - 200).await.expect("given up");
+        assert_eq!(there.fakes.changes(), ["delete web-m2"]);
+        assert!(!Starts::here().need_care(now()));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_stays_when_its_new_machine_is_given_up_or_cannot_be_made() {
+    let there = There::new("", Typed::default());
+    there.hands_over(now()).await.expect("asked for");
+    assert_eq!(there.does(&["queue", "cancel", "web-m2"]).await, Ok(()));
+    for at in [now(), there.ends - 200] {
+        assert_eq!(there.hands_over(at).await, Ok(()));
+        assert!(there.goes_on());
+    }
+    let (_, record) = record::with_work().remove(0);
+    assert!(!record.moves_on, "the user goes on with it by hand");
+    there.settles().await;
+    assert_eq!(there.fakes.changes(), NOTHING);
+
+    let _ = std::fs::remove_dir_all(record::directory());
+    let there = There::new(
+        "",
+        Typed {
+            // It is not enabled any more.
+            provider: Some("three".to_owned()),
+            ..Typed::default()
+        },
+    );
+    there.hands_over(now()).await.expect("asked for");
+    there.settles().await;
+    let error = there.hands_over(there.ends - 200).await;
+    assert!(error.expect_err("stays").contains("cannot be made"));
+    assert!(there.goes_on(), "it is better there than nowhere");
+    assert_eq!(there.fakes.changes(), NOTHING);
+}
