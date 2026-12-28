@@ -638,21 +638,25 @@ async fn a_pending_request_shows_without_a_complete_lifecycle_stream() {
         name: "worktree_create".into(),
         arguments: serde_json::json!({}),
     };
-    let cancel = crate::TurnCancelState::default();
-    let mut asking = Box::pin(crate::request_tool_permission(
-        &state,
-        session,
-        &call,
-        "worktree_create",
-        "bcode.worktree",
-        &cancel,
-        crate::PermissionPolicyContext::default(),
-    ));
-    let permission = loop {
-        tokio::select! { biased;
-            answer = &mut asking => panic!("nobody answered yet: {answer}"),
-            () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+    // A task of its own: it holds the registry's lock while it stores the request.
+    let asking = tokio::spawn({
+        let state = std::sync::Arc::clone(&state);
+        async move {
+            crate::request_tool_permission(
+                &state,
+                session,
+                &call,
+                "worktree_create",
+                "bcode.worktree",
+                &crate::TurnCancelState::default(),
+                crate::PermissionPolicyContext::default(),
+            )
+            .await
         }
+    });
+    let permission = loop {
+        assert!(!asking.is_finished(), "nobody answered yet");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         if let Some(pending) = crate::interaction_operations::list_permissions(&state)
             .await
             .pop()
@@ -672,7 +676,7 @@ async fn a_pending_request_shows_without_a_complete_lifecycle_stream() {
         )
         .await
     );
-    assert!(asking.await);
+    assert!(asking.await.unwrap());
     assert_eq!(states().await.states, [SessionActivityState::Unknown]);
 
     crate::interaction_operations::register_pending_tool_exchange(
