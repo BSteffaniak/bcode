@@ -8,6 +8,12 @@ credential_delivery = "invocation"
 
 [[services]]
 class        = "service"
+description  = "What machines can use of the sign-in of Claude Code"
+interface_id = "agent-sign-in/v1"
+name         = "Claude Code on machines"
+
+[[services]]
+class        = "service"
 description  = "Typed native Claude Code lifecycle; not a model provider or Bcode tool executor"
 interface_id = "harness/v1"
 name         = "Claude Code managed sessions"

@@ -13,6 +13,7 @@ mod environment;
 mod execution;
 mod live;
 mod machine_credentials;
+mod machine_sign_in;
 mod model_selection;
 mod native_calls;
 mod normalize;
@@ -538,6 +539,7 @@ impl Plugin for ClaudeCodePlugin {
         d.provide::<dyn bcode_harness_models::contract::v1::Harness>()
             .provide::<dyn bcode_harness_models::candidates_contract::v1::HarnessCandidates>()
             .provide::<dyn bcode_harness_models::models_contract::v1::HarnessModels>()
+            .provide::<dyn bcode_machine_models::agent::v1::AgentSignIn>()
             .provide::<dyn bcode_harness_models::terminal_auth_contract::v1::HarnessTerminalAuth>()
             .provide::<dyn bcode_harness_models::tool_queue_contract::v1::HarnessToolQueue>()
             .provide::<dyn bcode_harness_models::recovery_contract::v1::HarnessRecovery>()
@@ -2432,6 +2434,10 @@ bcode_plugin_sdk::declared_plugin!(
     ClaudeCodePlugin,
     manifest = include_str!("../bcode-plugin.toml"),
     provides = [
+        (
+            bcode_machine_models::agent::SERVICE_DESCRIPTOR,
+            bcode_machine_models::agent_bpdl::SERVICE_PACKAGES
+        ),
         (
             bcode_harness_models::contract::SERVICE_DESCRIPTOR,
             bcode_harness_models::bpdl::SERVICE_PACKAGES

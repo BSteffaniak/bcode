@@ -4,6 +4,12 @@ version = "0.0.1"
 
 [[services]]
 class        = "service"
+description  = "What machines can use of the sign-ins of OpenCode"
+interface_id = "agent-sign-in/v1"
+name         = "OpenCode on machines"
+
+[[services]]
+class        = "service"
 description  = "OpenCode sessions, each with a private server on the loopback address"
 interface_id = "harness/v1"
 name         = "OpenCode managed sessions"

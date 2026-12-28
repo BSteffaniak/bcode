@@ -4,6 +4,12 @@ version = "0.0.1"
 
 [[services]]
 class        = "service"
+description  = "What machines can have of Antigravity"
+interface_id = "agent-sign-in/v1"
+name         = "Antigravity on machines"
+
+[[services]]
+class        = "service"
 description  = "Native Antigravity ACP managed session backend"
 interface_id = "harness/v1"
 name         = "Antigravity managed sessions"

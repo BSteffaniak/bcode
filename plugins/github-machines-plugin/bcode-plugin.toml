@@ -4,6 +4,12 @@ version = "0.0.1"
 
 [[services]]
 class        = "service"
+description  = "What machines can use of the sign-in to GitHub"
+interface_id = "agent-sign-in/v1"
+name         = "GitHub on machines"
+
+[[services]]
+class        = "service"
 description  = "Remote machines on GitHub Actions runners"
 interface_id = "machine-provider/v1"
 name         = "GitHub Machines"

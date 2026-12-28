@@ -6,6 +6,7 @@
 mod cli;
 mod credentials;
 mod github;
+mod machine_sign_in;
 mod pipe;
 
 use bcode_machine_models::{
@@ -13,8 +14,12 @@ use bcode_machine_models::{
     KeptMachines, KindOfMachines, LogRequest, Machine, MachineCommand, MachineCommandRequest,
     MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList, MachineLog,
     MachineProviderInfo, MachineRequest, MachineUsage, Offers, RenameRequest, Room, RoomRequest,
-    SignInRequest, SignInState, SignedOut, SizeList, SizesRequest, account, actions, attempts,
-    care, contract,
+    SignInRequest, SignInState, SignedOut, SizeList, SizesRequest, account, actions,
+    agent::{
+        self, AgentDescription, FoundSignIns, PackRequest, PackedSettings, PackedSignIn,
+        SettingsRequest,
+    },
+    attempts, care, contract,
     credential::{
         self, CredentialCheck, CredentialCheckRequest, CredentialCreateRequest, CredentialKind,
         CredentialRevokeRequest, CredentialRevoked, CredentialSteps,
@@ -41,6 +46,7 @@ impl Plugin for GithubMachinesPlugin {
         d.provide::<dyn actions::v1::MachineActions>();
         d.provide::<dyn sign_in::v1::MachineSignIn>();
         d.provide::<dyn credential::v1::MachineCredential>();
+        d.provide::<dyn agent::v1::AgentSignIn>();
         d.provide::<dyn sizes::v1::MachineSizes>();
         d.provide::<dyn room::v1::MachineRoom>();
         d.provide::<dyn attempts::v1::MachineAttempts>();
@@ -237,6 +243,40 @@ impl credential::v1::MachineCredential for GithubMachinesPlugin {
     }
 }
 
+impl agent::v1::AgentSignIn for GithubMachinesPlugin {
+    fn describe(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<AgentDescription>> + Send {
+        ready(Ok(AgentDescription {
+            programs: Vec::new(),
+        }))
+    }
+
+    fn find(&self, _cx: &Call) -> impl Future<Output = author::Result<FoundSignIns>> + Send {
+        ready(Ok(machine_sign_in::find("gh".as_ref())))
+    }
+
+    fn pack(
+        &self,
+        _cx: &Call,
+        _request: PackRequest,
+    ) -> impl Future<Output = author::Result<PackedSignIn>> + Send {
+        ready(Err(author::Error::service(
+            "machine_unsupported",
+            "whoever keeps the credentials of machines places this one",
+        )))
+    }
+
+    fn settings(
+        &self,
+        _cx: &Call,
+        _request: SettingsRequest,
+    ) -> impl Future<Output = author::Result<PackedSettings>> + Send {
+        ready(Ok(PackedSettings { packed: None }))
+    }
+}
+
 impl sizes::v1::MachineSizes for GithubMachinesPlugin {
     fn sizes(
         &self,
@@ -306,6 +346,10 @@ bcode_plugin_sdk::declared_plugin!(
     GithubMachinesPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
     provides = [
+        (
+            bcode_machine_models::agent::SERVICE_DESCRIPTOR,
+            bcode_machine_models::agent_bpdl::SERVICE_PACKAGES
+        ),
         (
             kind::SERVICE_DESCRIPTOR,
             bcode_machine_models::bpdl::SERVICE_PACKAGES

@@ -4,6 +4,12 @@ version = "0.0.1"
 
 [[services]]
 class        = "service"
+description  = "What machines can use of the sign-in of Codex"
+interface_id = "agent-sign-in/v1"
+name         = "Codex on machines"
+
+[[services]]
+class        = "service"
 description  = "Native Codex app-server managed session backend"
 interface_id = "harness/v1"
 name         = "Codex managed sessions"
@@ -40,11 +46,11 @@ name         = "Host-issued ordinary-tool queue"
 
 [managed_tools]
 covered_tools = [
-  "shell.run",
-  "filesystem.write",
-  "filesystem.edit",
-  "filesystem.multi_edit",
-  "web.search",
+    "shell.run",
+    "filesystem.write",
+    "filesystem.edit",
+    "filesystem.multi_edit",
+    "web.search",
 ]
 
 # Native tool rows show their main argument in the transcript.

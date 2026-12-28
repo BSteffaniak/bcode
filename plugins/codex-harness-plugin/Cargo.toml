@@ -22,15 +22,19 @@ dynamic-frontend = []
 fail-on-warnings = []
 
 [dependencies]
+base64                       = { workspace = true }
 bcode_harness_models         = { workspace = true }
+bcode_machine_models         = { workspace = true }
 bcode_model_provider_runtime = { workspace = true }
 bcode_plugin_sdk             = { workspace = true }
 bcode_provider_auth_models   = { workspace = true }
 bmux_plugin_sdk              = { workspace = true }
 serde                        = { workspace = true, features = ["derive", "std"] }
 serde_json                   = { workspace = true }
+sha2                         = { workspace = true }
 thiserror                    = { workspace = true }
 tokio                        = { workspace = true, features = ["rt", "time"] }
+toml                         = { workspace = true }
 uuid                         = { workspace = true, features = ["v4"] }
 zeroize                      = { workspace = true }
 
