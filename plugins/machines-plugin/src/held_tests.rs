@@ -214,3 +214,142 @@ async fn a_machine_loses_them_unless_nobody_could_say() {
     assert_eq!(does_with(&settings, &forbidden, &sync).await, Ok(()));
     assert_eq!(on(&fleet, "web"), [false; 3]);
 }
+
+/// A machine called `new`, as it is after it was made from a disk with both sign-ins.
+fn with_sign_ins(fleet: &Fleet) {
+    let claude =
+        serde_json::json!({"model": "opus", "env": {"CLAUDE_CODE_OAUTH_TOKEN": claude_token()}});
+    for directory in [".claude", ".config/bcode/machine/credentials"] {
+        std::fs::create_dir_all(fleet.home("new").join(directory)).expect("directory");
+    }
+    fleet.write("new", ".claude/settings.json", &claude.to_string());
+    fleet.write(
+        "new",
+        ".config/bcode/machine/credentials/github",
+        "gho_machines",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_from_a_snapshot_loses_what_came_with_it() {
+    // This computer has none that could be held back, so only the snapshot brings some.
+    let _ = std::fs::remove_dir_all(crate::claude::directory());
+    let mut fleet = Fleet::new(["new"]);
+    fleet.fake.machines.clear();
+    fleet.fake = fleet.fake.offering(&bcode_machine_models::Ability::ALL);
+    let create = ["create", "new", "--snapshot", "base", "--yes"];
+    let bare = [&create[..], &["--no-setup"]].concat();
+    let quiet = "git_author = false\ngithub = \"none\"\n";
+    for (against, text, stays) in [
+        (Ok(None), quiet.to_owned(), true),
+        (Ok(Some(forbids())), quiet.to_owned(), false),
+        (
+            Ok(Some(forbids())),
+            format!("{quiet}inherit = false\n"),
+            false,
+        ),
+        (Err("not now"), quiet.to_owned(), false),
+    ] {
+        with_sign_ins(&fleet);
+        let speaks = against != Ok(None);
+        let fakes = place(&mut fleet, against);
+        let settings = Settings::of(&text);
+        // Without being set up it would keep them.
+        let refused = does_with(&settings, &fakes, &bare).await;
+        assert_eq!(refused.is_err(), speaks, "{refused:?}");
+        let made = fakes.changes();
+        assert_eq!(made.is_empty(), speaks, "{made:?}");
+        assert!(on(&fleet, "new")[0]);
+
+        assert_eq!(does_with(&settings, &fakes, &create).await, Ok(()));
+        assert_eq!(on(&fleet, "new"), [stays, false, false], "{text}");
+        let settings = std::fs::read_to_string(fleet.home("new").join(".claude/settings.json"));
+        assert!(settings.expect("settings").contains("opus"));
+        let id = machine("new", "new").id;
+        record::forget("one", &id).expect("forgotten");
+    }
+}
+
+#[tokio::test]
+async fn a_profile_does_not_replace_what_was_named_for_the_place() {
+    let fakes = place(&mut Fleet::new(["web"]), Ok(Some(forbids())));
+    let source = async |text: &str| {
+        let kept = given(&fakes, &format!("github = \"none\"\n{text}"), None).await;
+        let npm = kept.config.credentials.get("npm").filter(|npm| npm.enabled);
+        npm.map(|npm| npm.from.command.clone().expect("command"))
+    };
+    let general = "[credentials.npm]\nfrom = { command = \"general\" }\nto = { env = \"A\" }\n";
+    let profile =
+        "[profiles.web.credentials.npm]\nfrom = { command = \"profile\" }\nto = { env = \"A\" }\n";
+    let named = "[providers.one]\ncredentials.npm.enabled = true\n";
+    let own =
+        "[providers.one.credentials.npm]\nfrom = { command = \"own\" }\nto = { env = \"A\" }\n";
+    for (text, expected) in [
+        (format!("{general}{profile}"), None),
+        (format!("{general}{named}{profile}"), Some("general")),
+        (format!("{general}{own}{profile}"), Some("own")),
+        // It replaces nothing where nobody else says where it comes from.
+        (format!("{named}{profile}"), Some("profile")),
+        (
+            format!("{general}{own}[profiles.web.credentials.npm]\nenabled = false\n"),
+            None,
+        ),
+    ] {
+        assert_eq!(source(&text).await.as_deref(), expected, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn keys_in_the_settings_that_go_along_are_told() {
+    let directory = tempfile::tempdir().expect("directory");
+    let file = directory.path().join("bcode.toml");
+    std::fs::write(&file, "[tool.one]\napi_key = \"hush\"\n").expect("file");
+    let config = MachinesConfig {
+        inherit: Some(false),
+        github: Some(GithubSignIn::None),
+        config: vec![file.clone()],
+        ..MachinesConfig::default()
+    };
+    let keys = async || {
+        let share = crate::share::Share::read(&config, &[], &[])
+            .await
+            .expect("share");
+        share.written_keys().expect("keys")
+    };
+    assert_eq!(keys().await, ["tool.one.api_key"]);
+    let told = async |against, keys: &[String]| {
+        let fakes = place(&mut Fleet::new(["web"]), against);
+        let providers = fakes.providers();
+        told_of_keys(providers.named("one").await.expect("provider"), keys)
+    };
+    let text = told(Ok(Some(forbids())), &keys().await)
+        .await
+        .expect("told");
+    assert!(
+        text.contains("tool.one.api_key") && text.contains("Its terms forbid them."),
+        "{text}"
+    );
+    assert!(!text.contains("hush"), "{text}");
+    assert_eq!(told(Ok(None), &keys().await).await, None);
+    std::fs::write(&file, "[tool.one]\napi_key_env = \"NAME\"\n").expect("file");
+    assert_eq!(told(Ok(Some(forbids())), &keys().await).await, None);
+}
+
+#[tokio::test]
+async fn one_that_is_there_already_goes_away_though_nobody_chose_anything() {
+    let _ = std::fs::remove_dir_all(crate::claude::directory());
+    let claude = async |against, text| {
+        let fakes = place(&mut Fleet::new(["web"]), against);
+        given(&fakes, text, None).await.claude
+    };
+    for text in ["", "[profiles.web]\ninherit = false\n"] {
+        assert_eq!(
+            claude(Ok(Some(forbids())), text).await,
+            Some(SignIn::None),
+            "{text}"
+        );
+        // Such a machine keeps what it has.
+        assert_eq!(claude(Err("not now"), text).await, None, "{text}");
+        assert_eq!(claude(Ok(None), text).await, None, "{text}");
+    }
+}

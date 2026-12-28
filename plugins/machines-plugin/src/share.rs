@@ -9,6 +9,7 @@ use crate::{
     github::{self, Github},
     providers::Provider,
     setup::{archive, home_paths, login, quote, remote},
+    written,
 };
 use base64::Engine as _;
 use bcode_config::ConfigLoadOverrides;
@@ -157,6 +158,28 @@ impl Share {
         let chosen = github::choose(config).await?;
         (share.github, share.note) = (chosen.github, chosen.note);
         Ok(share)
+    }
+
+    /// The settings of Bcode that go along and look like they hold a key, by their names.
+    pub fn written_keys(&self) -> Result<Vec<String>, String> {
+        let Some(configuration) = &self.configuration else {
+            return Ok(Vec::new());
+        };
+        let mut names = written::keys(&configuration.settings);
+        for entry in &configuration.entries {
+            let name = Path::new(entry.file_name().unwrap_or_default());
+            walk(entry, name, DEPTH, &mut |name, file| {
+                if file.extension().is_some_and(|kind| kind == "toml") {
+                    // One that is no text holds no setting either.
+                    let text = String::from_utf8(fs::read(file)?).unwrap_or_default();
+                    let keys = written::keys(&text).into_iter();
+                    names.extend(keys.map(|key| format!("{key} in {}", name.display())));
+                }
+                Ok(())
+            })
+            .map_err(|error| format!("could not read {}: {error}", entry.display()))?;
+        }
+        Ok(names)
     }
 
     /// Run the commands that print credentials.
@@ -736,7 +759,7 @@ pub fn setting_names(settings: &str) -> Vec<String> {
     names
 }
 
-fn key_path(above: &str, name: &str) -> String {
+pub fn key_path(above: &str, name: &str) -> String {
     if name.contains(|letter: char| !letter.is_alphanumeric() && letter != '_' && letter != '-') {
         format!("{above}\"{name}\"")
     } else {

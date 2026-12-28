@@ -543,7 +543,15 @@ credentials.npm.enabled = true
 Only the settings of that provider do this, not the general ones, a profile or `--claude`. A machine that got one
 earlier loses it. `"none"` stays none, and the broker works as everywhere, since a machine only has access of its own
 to it. When a provider cannot say whether credentials may go there, new machines get none, and others keep what they
-have. Files that you list in `files` or `config` are sent as they are: leave out those that hold a key.
+have. A profile can turn off what is named there, and not send another one in its place: `github` is then the one for
+machines, and a credential comes from where the settings of the provider, or else the general ones, take it.
+
+A new machine loses what came with a copied disk. So `create` refuses `--no-setup` with a copy or a snapshot there.
+
+Three things are sent as they are, with any key written in them: Bcode's own settings with the files beside them, the
+files in `config`, and those in `files`. `create` tells you when Bcode's settings or `config` hold what looks like a key.
+Put it into an environment variable or a saved sign-in, or set `inherit = false` for that provider. Nothing looks into
+`files`: leave out those that hold a key.
 
 ## Where machines run
 

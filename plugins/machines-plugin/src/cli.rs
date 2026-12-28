@@ -1360,6 +1360,15 @@ impl Wares {
             keep_given(settings, provider, &mut record, chosen)?;
         }
         let mut wares = Self::read(settings, provider, record, chosen).await?;
+        if provider.concern.is_some() {
+            if !provider.info.existing {
+                // Whether or not anything speaks against it, a new machine has nothing to lose.
+                wares.sign_in.get_or_insert(SignIn::None);
+            }
+            if let Some(told) = held::told_of_keys(provider, &wares.share.written_keys()?) {
+                eprintln!("{}", printable_lines(&told));
+            }
+        }
         wares.share.complete().await?;
         Ok(wares)
     }
@@ -2717,6 +2726,9 @@ impl Plan<'_, '_> {
         };
         // A missing credential shows before there is a machine.
         let wares = if self.arguments.no_setup {
+            if source.is_some() || self.sought.snapshot.is_some() {
+                held::may_stay_as_copied(provider)?;
+            }
             None
         } else {
             Some(Wares::read_new(settings, provider, record, is_elsewhere).await?)

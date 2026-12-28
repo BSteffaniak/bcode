@@ -192,6 +192,13 @@ pub struct CredentialSource {
     pub file: Option<PathBuf>,
 }
 
+impl CredentialSource {
+    /// Whether it names any.
+    pub const fn is_given(&self) -> bool {
+        self.command.is_some() || self.env.is_some() || self.file.is_some()
+    }
+}
+
 /// Where a credential goes: at least one of `env`, `file` and `git`.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]

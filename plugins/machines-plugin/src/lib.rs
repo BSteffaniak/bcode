@@ -45,6 +45,7 @@ mod talk;
 mod task;
 mod unsaved;
 mod work;
+mod written;
 
 use bcode_command::{
     CommandAction, CommandContribution, CommandEffect, CommandList, CommandOwner, CommandSurface,
