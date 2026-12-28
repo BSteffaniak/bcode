@@ -259,6 +259,7 @@ mod tests {
                 told: &self.told,
                 commitments: &self.starts,
                 unread: &[],
+                kept: &BTreeMap::new(),
             };
             let targets: Vec<_> = (self.config.targets_of(group).into_iter())
                 .map(|(name, settings)| Target {

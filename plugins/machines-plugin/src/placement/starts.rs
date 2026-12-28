@@ -3,8 +3,9 @@
 //! One file is the reservation and the record, so these cannot disagree. No service is asked while
 //! the lock for all of them is held.
 use super::{
+    decide::WaitsFor,
     going::{SLEEPS, STOPS},
-    limits::Commitment,
+    limits::{Commitment, Later},
     size::Need,
     used::{Reading, Used},
 };
@@ -15,7 +16,7 @@ use crate::{
 };
 use bcode_machine_models::{LATE_SECONDS, Machine, MachineCreateRequest, Refused};
 use serde::{Deserialize, Serialize};
-use std::{fs::File, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, fs::File, path::PathBuf, time::Duration};
 
 const VERSION: u32 = 1;
 /// How long nobody may create a machine after it was asked for, in seconds.
@@ -92,6 +93,81 @@ pub enum State {
     Refused,
     /// The user gave it up. One that was made is deleted.
     Cancelled,
+    /// Nothing is reserved, and it begins by itself once there is a place.
+    Waiting,
+}
+
+/// What a start waits for, and how it is in the queue.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Waits {
+    /// The places that it could take, once what is against each has passed.
+    pub at: Vec<WaitsFor>,
+    /// How many came before it, among those that waited then.
+    pub number: u64,
+    /// When that was last seen, and how many seconds later services are asked again.
+    pub looked: u64,
+    pub pause: u64,
+    /// When the user moved it to the front.
+    pub first: Option<u64>,
+    pub urgent: bool,
+    /// A command waits for it, and it is given up when that ends.
+    pub is_attended: bool,
+    /// Why it could not even be tried in the background.
+    pub problem: Option<String>,
+}
+
+/// The first and the longest pause before services are asked for a place again, in seconds.
+const PAUSES: (u64, u64) = (60, 15 * 60);
+/// How long a start waits for a place until later ones leave the next one to it, in seconds.
+const KEPT_AFTER: u64 = 60 * 60;
+
+impl Waits {
+    fn is_for_a_place(&self) -> bool {
+        self.at.iter().any(|one| one.later == Later::Place)
+    }
+
+    /// Whether it may be possible now. `changed` is when the last machine of this computer ended, or
+    /// its settings were changed.
+    fn is_due(&self, changed: u64, now: u64) -> bool {
+        let has_passed = |one: &WaitsFor| match one.later {
+            Later::Place => false,
+            Later::Period { until } | Later::Plan { until } => {
+                (self.looked..now + 1).contains(&until)
+            }
+        };
+        // Without either, nobody knows what it waits for.
+        let asks = self.is_for_a_place() || self.problem.is_some() || self.at.is_empty();
+        self.looked == 0
+            || self.looked <= changed && changed <= now
+            || self.at.iter().any(has_passed)
+            || asks && self.looked + self.pause <= now
+    }
+
+    /// It is still not possible.
+    pub fn go_on(&mut self, at: Vec<WaitsFor>, problem: Option<String>, changed: u64, now: u64) {
+        let is_same = self.looked > changed && self.pause > 0;
+        self.pause = if is_same {
+            (self.pause * 2).min(PAUSES.1)
+        } else {
+            PAUSES.0
+        };
+        self.at = at;
+        self.problem = problem;
+        self.looked = now;
+    }
+}
+
+/// Who goes first: what the user moved to the front, then what is urgent, then as they came.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Order(u8, std::cmp::Reverse<u64>, u64, String);
+
+impl Order {
+    /// That of one that just begins.
+    pub const fn new(urgent: bool) -> Self {
+        let class = if urgent { 1 } else { 2 };
+        Self(class, std::cmp::Reverse(0), u64::MAX, String::new())
+    }
 }
 
 /// What a provider was asked for once.
@@ -176,9 +252,28 @@ pub struct Start {
     pub note: Option<String>,
     /// The user gives it up while a process works on it.
     pub cancels: bool,
+    /// Set for one that waits or did.
+    pub waits: Option<Waits>,
 }
 
 impl Start {
+    pub fn order(&self) -> Order {
+        let waits = self.waits.as_ref();
+        let first = waits.and_then(|waits| waits.first);
+        let class = match (first, waits.is_some_and(|waits| waits.urgent)) {
+            (Some(_), _) => 0,
+            (None, true) => 1,
+            (None, false) => 2,
+        };
+        let first = std::cmp::Reverse(first.unwrap_or_default());
+        let number = waits.map_or(u64::MAX, |waits| waits.number);
+        Order(class, first, number, self.id.clone())
+    }
+
+    fn is_attended(&self) -> bool {
+        (self.waits.as_ref()).is_some_and(|waits| waits.is_attended)
+    }
+
     /// A new one with an identifier that no other has.
     pub fn new(name: &str, at: u64) -> Self {
         let id = uuid::Uuid::new_v4().simple().to_string();
@@ -197,8 +292,14 @@ impl Start {
     pub fn ask(&mut self, clock: Clock, project: Option<String>, is_attempt: bool) {
         self.state = State::Asked;
         self.since = clock;
+        // One that waited may have been asked for before, and that name is used up.
+        let name = if self.waits.is_some() {
+            Self::new("", 0).id
+        } else {
+            self.id.clone()
+        };
         self.attempt = is_attempt.then(|| Attempt {
-            name: self.id.clone(),
+            name,
             create_before: clock.wall + CREATE_WITHIN,
             project,
             asked: clock,
@@ -254,10 +355,15 @@ impl Start {
     /// Whether limits count what it reserved or its machine used.
     pub const fn counts(&self) -> bool {
         match self.state {
-            State::Refused => false,
+            State::Refused | State::Waiting => false,
             State::Cancelled => self.machine.is_some(),
             _ => true,
         }
+    }
+
+    /// Whether nothing else may be made of its name.
+    pub fn has_name(&self, now: u64) -> bool {
+        self.state == State::Waiting || self.may_exist(now)
     }
 
     /// Whether the background finishes it, now or later.
@@ -278,6 +384,8 @@ impl Start {
     /// Whether nothing has to be remembered of it any more.
     fn is_past(&self, now: u64, remember: u64) -> bool {
         let costs = match self.state {
+            // Somebody has to be told first.
+            State::Done if self.note.is_some() => self.at,
             State::Refused => self.at,
             // Nobody will ever know. By then even a disk that is kept would have been noticed.
             State::Asked if self.attempt.is_none() => self.commitment.ends(),
@@ -369,11 +477,79 @@ impl Ledger {
         })
     }
 
+    /// Those that wait, the first one first.
+    pub fn queue(&self) -> Vec<&Start> {
+        let waiting = self.starts.iter();
+        let mut waiting: Vec<_> = waiting
+            .filter(|start| start.state == State::Waiting)
+            .collect();
+        waiting.sort_by_key(|start| start.order());
+        waiting
+    }
+
+    /// The number of the next one that waits.
+    pub fn next_number(&self) -> u64 {
+        let numbers = self.queue().into_iter();
+        let numbers = numbers.filter_map(|start| Some(start.waits.as_ref()?.number));
+        numbers.max().map_or(0, |last| last + 1)
+    }
+
+    /// The places that are kept for starts before this one, which have waited for long, with their
+    /// names.
+    pub fn kept_from(&self, order: &Order, now: u64) -> BTreeMap<String, String> {
+        let mut kept = BTreeMap::new();
+        for start in self.queue().into_iter().rev() {
+            if start.order() >= *order || start.at + KEPT_AFTER > now {
+                continue;
+            }
+            for place in (start.waits.iter().flat_map(|waits| &waits.at))
+                .filter(|one| one.later == Later::Place)
+                .filter_map(|one| one.place.as_ref())
+            {
+                kept.insert(place.clone(), start.name.clone());
+            }
+        }
+        kept
+    }
+
+    /// When the last machine of this computer ended, or its settings were changed.
+    fn changed(&self, now: u64) -> u64 {
+        let ends = self.starts.iter().filter(|start| start.counts());
+        let ends = ends.map(|start| start.commitment.ends());
+        let ends = ends.filter(|ends| *ends <= now).max();
+        ends.unwrap_or_default()
+            .max(super::told::settings_changed())
+    }
+
+    /// Those that wait and may be possible now, with the ones before them that wait for a place too:
+    /// what is asked again for one may be good for these.
+    pub fn due(&self, now: u64) -> Vec<&Start> {
+        let changed = self.changed(now);
+        let queue = self.queue();
+        let of = |start: &Start, is: &dyn Fn(&Waits) -> bool| start.waits.as_ref().is_some_and(is);
+        let is_due = |start: &&Start| of(start, &|waits| waits.is_due(changed, now));
+        let Some(last) = queue.iter().rposition(is_due) else {
+            return Vec::new();
+        };
+        let asks = queue[..=last]
+            .iter()
+            .any(|start| is_due(start) && of(start, &|waits| waits.is_for_a_place()));
+        let mut due = queue[..=last].to_vec();
+        due.retain(|start| is_due(start) || asks && of(start, &Waits::is_for_a_place));
+        due
+    }
+
     /// Nothing else is making a machine of this name.
     ///
     /// # Errors
     /// When something is, or nobody knows whether it did.
     pub fn is_unused(&self, name: &str, now: u64) -> Result<(), String> {
+        if self.queue().iter().any(|start| start.name == name) {
+            return Err(format!(
+                "a machine called {name} waits in the queue already. `bcode machine queue` shows it, \
+                 and `bcode machine queue cancel {name}` gives it up."
+            ));
+        }
         let is_open = |start: &&Start| {
             matches!(start.state, State::Chosen | State::Asked | State::Made)
                 && start.name == name
@@ -396,6 +572,8 @@ impl Ledger {
 pub enum Failure {
     /// There certainly is none, so that another place may be tried.
     Refused(String),
+    /// The same, as the service has no place now.
+    Full(String),
     /// There may be one, and nobody can find out.
     Unclear(String),
     /// Another place would not help, or there is a machine.
@@ -412,7 +590,7 @@ impl Failure {
     /// What to tell about the start of this machine.
     pub fn about(self, name: &str) -> String {
         match self {
-            Self::Refused(text) | Self::Other(text) => text,
+            Self::Refused(text) | Self::Full(text) | Self::Other(text) => text,
             Self::Unclear(text) => format!(
                 "{text}\nNobody knows whether {name} was made: look for it with `bcode machine \
                  list`. Limits count it until `bcode machine queue release {name}`. Without that, \
@@ -440,6 +618,9 @@ impl Held {
         let _alone = self.starts.alone()?;
         if let Some(now) = self.starts.load(&self.start.id) {
             self.start.cancels |= now.cancels;
+            if let (Some(mine), Some(now)) = (&mut self.start.waits, &now.waits) {
+                mine.first = now.first;
+            }
             // Whatever was done with its machine meanwhile was noted there. Only how far the start is
             // is told by whoever works on it.
             if now.machine.is_some() {
@@ -454,6 +635,7 @@ impl Held {
                     tried: mine.tried,
                     note: mine.note,
                     cancels: mine.cancels,
+                    waits: mine.waits,
                     ..now
                 };
             }
@@ -470,7 +652,7 @@ impl Held {
     pub fn finish(&mut self) -> Result<(), String> {
         let is_made = self.start.machine.is_some();
         let state = match self.start.state {
-            State::Chosen => State::Refused,
+            State::Chosen | State::Waiting => State::Refused,
             State::Asked if !is_made => return Ok(()),
             State::Refused | State::Done | State::Cancelled => return Ok(()),
             State::Asked | State::Made | State::Giving => State::Done,
@@ -478,6 +660,51 @@ impl Held {
         self.start.wanted = None;
         self.start.set_up = None;
         self.turn(state)
+    }
+
+    /// Put one that was in the queue back into it, for it certainly has no machine.
+    pub fn wait_again(&mut self) -> Result<(), String> {
+        let start = &mut self.start;
+        // Its service may still show a machine late, and then somebody deletes it.
+        if let Some(attempt) = start.attempt.take_if(|it| it.look_until.is_some()) {
+            let mut late = Start::new(&start.name, start.at);
+            late.state = State::Refused;
+            late.commitment = start.commitment.clone();
+            late.attempt = Some(attempt);
+            self.starts.write(&late)?;
+        }
+        start.attempt = None;
+        start.commitment = Commitment::default();
+        start.set_up = None;
+        self.turn(State::Waiting)
+    }
+
+    /// The same for one that had a place and lost it with its process, so that it is looked at soon.
+    fn begin_again(&mut self) -> Result<(), String> {
+        self.start.waits.get_or_insert_default().looked = 0;
+        self.wait_again()
+    }
+
+    /// Reserve for one that waits, or note again what it waits for, with what is reserved now. Nobody
+    /// else can decide meanwhile.
+    pub fn decide<T>(
+        &mut self,
+        decide: impl FnOnce(&Ledger, &Start) -> (T, Option<Start>),
+    ) -> Result<T, String> {
+        let alone = self.starts.alone()?;
+        let ledger = self.starts.read();
+        let (decision, start) = decide(&ledger, &self.start);
+        drop(ledger);
+        if let Some(start) = start {
+            let now = self.starts.load(&self.start.id);
+            if now.is_some_and(|now| now.cancels) {
+                return Err(CANCELLED.to_owned());
+            }
+            self.start = start;
+            self.starts.write(&self.start)?;
+        }
+        drop(alone);
+        Ok(decision)
     }
 
     /// Whether the user gave it up since.
@@ -577,6 +804,7 @@ impl Held {
         }
         match tried {
             Tried::Made(machine) => Ok(machine),
+            Tried::Refused(Refused::Full, why) => Err(Failure::Full(why)),
             Tried::Refused(_, why) | Tried::Unclear(_, why) => Err(Failure::Refused(why)),
         }
     }
@@ -783,7 +1011,9 @@ impl Starts {
             .starts
             .iter()
             .any(|start| match (&start.state, &start.attempt) {
-                (State::Chosen | State::Giving, _) | (State::Asked, Some(_)) => true,
+                (State::Chosen | State::Giving | State::Waiting, _) | (State::Asked, Some(_)) => {
+                    true
+                }
                 (State::Made, _) => start.is_left() || start.cancels,
                 (State::Refused, Some(attempt)) => {
                     attempt.look_until.is_some_and(|until| until > now)
@@ -807,6 +1037,7 @@ impl Starts {
                         .and_then(|it| it.look_until)
                         .is_some_and(|until| until > clock.wall)
                 }
+                State::Waiting => start.cancels || start.is_attended(),
                 State::Done | State::Cancelled => false,
             };
             if looks
@@ -842,9 +1073,64 @@ impl Starts {
             .collect()
     }
 
-    /// Whether there are such starts.
+    /// Whether there is something to do in the background now: such starts, and those that waited
+    /// long enough.
     pub fn has_left(&self, now: u64) -> bool {
-        !self.left_behind(now).is_empty()
+        let ledger = self.read();
+        let mut due = ledger.due(now).into_iter();
+        due.any(|start| !start.is_attended()) || !self.left_behind(now).is_empty()
+    }
+
+    /// Those that wait and may be possible now, in their order. A command sees to its own.
+    pub fn due(&self, now: u64) -> Vec<Held> {
+        let ledger = self.read();
+        let due = ledger.due(now).into_iter();
+        due.filter(|start| !start.is_attended())
+            .filter_map(|start| self.take(&start.id))
+            .filter(|held| held.start.state == State::Waiting)
+            .collect()
+    }
+
+    /// Only one process decides about those that wait. Nothing when another one does.
+    pub fn deciding(&self) -> Option<File> {
+        let file = File::create(self.directory.join("queue.lock")).ok()?;
+        file.try_lock().ok()?;
+        Some(file)
+    }
+
+    /// Whether one that comes before this may be possible now, and somebody will see to it.
+    pub fn is_due_before(&self, order: &Order, now: u64) -> bool {
+        let ledger = self.read();
+        let mut due = ledger.due(now).into_iter();
+        due.any(|start| {
+            // One whose command ended is given up.
+            start.order() < *order && (!start.is_attended() || self.take(&start.id).is_none())
+        })
+    }
+
+    /// One that waits, unless a process sees to it.
+    pub fn waiting(&self, name: &str) -> Option<Held> {
+        let ledger = self.read();
+        let start = ledger.queue().into_iter().find(|it| it.is_called(name))?;
+        let held = self.take(&start.id)?;
+        (held.start.state == State::Waiting).then_some(held)
+    }
+
+    /// Move one that waits to the front.
+    ///
+    /// # Errors
+    /// When none of this name waits.
+    pub fn move_first(&self, name: &str, now: u64) -> Result<(), String> {
+        let _alone = self.alone()?;
+        let ledger = self.read();
+        let queue = ledger.queue();
+        let start = queue.iter().find(|start| start.is_called(name));
+        let mut start = (*start.ok_or_else(|| format!("nothing called {name} waits"))?).clone();
+        // Two in the same second: the later one is before.
+        let before = queue.iter().filter_map(|it| it.waits.as_ref()?.first).max();
+        let first = before.map_or(now, |before| now.max(before + 1));
+        start.waits.get_or_insert_default().first = Some(first);
+        self.write(&start)
     }
 
     /// What the user was not told yet. It is told once.
@@ -876,7 +1162,7 @@ impl Starts {
             ));
         }
         starts.retain(|start| {
-            matches!(start.state, State::Chosen | State::Made)
+            matches!(start.state, State::Waiting | State::Chosen | State::Made)
                 || start.state == State::Asked && start.attempt.is_some()
         });
         if starts.is_empty() {
@@ -1157,13 +1443,19 @@ async fn settle_one(
 ) -> Result<(), String> {
     let was = held.start.state;
     match was {
-        State::Chosen if held.start.cancels => return held.clear_up(None).await,
+        State::Chosen | State::Waiting if held.start.cancels || held.start.is_attended() => {
+            return held.clear_up(None).await;
+        }
+        // Nothing was asked for, so that it can begin again.
+        State::Chosen if held.start.waits.is_some() => {
+            return held.begin_again();
+        }
         State::Chosen => {
             held.start.wanted = None;
             return held.turn(State::Refused);
         }
         // Its own process did so meanwhile.
-        State::Done | State::Cancelled => return Ok(()),
+        State::Done | State::Cancelled | State::Waiting => return Ok(()),
         State::Giving => {
             let name = &held.start.name;
             held.start.note = Some(format!(
@@ -1195,6 +1487,13 @@ async fn settle_one(
             return held.save();
         }
         held.settle(&tried)?;
+    }
+    if held.start.state == State::Refused && held.start.waits.is_some() && !held.start.cancels {
+        return if held.start.is_attended() {
+            Ok(())
+        } else {
+            held.begin_again()
+        };
     }
     if held.start.cancels && held.start.state == State::Made {
         let provider = providers.named(&held.start.commitment.provider).await?;

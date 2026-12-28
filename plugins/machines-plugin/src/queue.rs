@@ -1,72 +1,186 @@
-//! Starts that no command works on any more: what the background does with them, and the commands
-//! that the user has for them.
+//! Starts that wait for a place, and those that no command works on any more: what the background
+//! does with them, and the commands that the user has for them.
 use super::{
-    Create, Made, Queue, SetUp, Settings, Untaken, Wares, equip, note_end, now, packed,
-    printable_lines, start_task, unpack, wait, wanted_layers,
+    By, Create, Made, Outcome, Queue, QueueOptions, SetUp, Settings, Untaken, WAITS, Wares, equip,
+    note_end, now, packed, printable, printable_lines, start_task, start_with, unpack, wait,
+    wanted_layers,
 };
 use crate::{
-    carry::keep_work,
-    placement::starts::{CANCELLED, Held, MOST_TRIES, Starts, State},
+    carry::{self, keep_work},
+    config::AgentConfig,
+    placement::{
+        self,
+        limits::Later,
+        starts::{CANCELLED, Held, Ledger, MOST_TRIES, Order, Start, Starts, State, Waits},
+        told,
+    },
     providers::{Provider, Providers},
     record,
+    work::local_time,
 };
 use bcode_client::BcodeClient;
-use bcode_machine_models::Machine;
-use futures_util::future::join_all;
+use bcode_machine_models::{
+    MACHINES_QUEUE_VERSION, Machine, MachinesQueue, QueuedFor, QueuedReason, QueuedStart,
+    QueuedState,
+};
+use futures_util::{
+    future::BoxFuture,
+    stream::{FuturesUnordered, StreamExt as _},
+};
+use std::{collections::BTreeSet, fmt::Write as _, time::Duration};
+use tokio::sync::oneshot;
 
-/// Finish the starts whose command ended before their machine was ready, all at once.
-pub(super) async fn finish_all(
+/// What nobody may be surprised by.
+const ONLY_WHILE: &str =
+    "While this computer is off, or after it started and before Bcode was used, nothing begins.";
+
+/// See to all starts that no command works on: finish those whose machine is there, and begin those
+/// that waited, where that is possible now.
+///
+/// They are decided about one after the other, in their order, and then made all at once.
+pub(super) async fn look(client: &BcodeClient, providers: &Providers<'_>, settings: &Settings) {
+    let starts = Starts::here();
+    let mut running: FuturesUnordered<BoxFuture<'_, ()>> = FuturesUnordered::new();
+    for held in starts.left_behind(now()) {
+        running.push(Box::pin(finish(client, providers, settings, held)));
+    }
+    if let Some(deciding) = starts.deciding() {
+        let due = starts.due(now());
+        let waits = due.iter().filter_map(|held| held.start.waits.as_ref());
+        ask_anew(settings, waits);
+        for held in due {
+            let (tell, mut decided) = oneshot::channel();
+            running.push(Box::pin(begin(client, providers, settings, held, tell)));
+            loop {
+                tokio::select! {
+                    // It ended without a place when nobody tells it any more.
+                    _ = &mut decided => break,
+                    Some(()) = running.next() => {}
+                }
+            }
+        }
+        drop(deciding);
+    }
+    while running.next().await.is_some() {}
+}
+
+/// What services told of their places before is not good enough for those that wait for one.
+fn ask_anew<'w>(settings: &Settings, waits: impl Iterator<Item = &'w Waits>) {
+    let at = waits.flat_map(|waits| &waits.at);
+    let targets = &settings.placement.targets;
+    let providers: BTreeSet<_> = at
+        .filter(|one| one.later == Later::Place)
+        .map(|one| {
+            let target = targets.get(&one.target);
+            target.map_or(&*one.target, |target| &*target.provider)
+        })
+        .collect();
+    for provider in providers {
+        told::forget_room(provider);
+    }
+}
+
+/// Begin one that waited, if there is a place for it by now.
+async fn begin(
     client: &BcodeClient,
     providers: &Providers<'_>,
     settings: &Settings,
+    held: Held,
+    decided: oneshot::Sender<()>,
 ) {
-    let left = Starts::here().left_behind(now()).into_iter();
-    let each = left.map(async |mut held| {
-        if let Err(error) = Box::pin(go_on(client, providers, settings, &mut held)).await {
-            eprintln!("{}: {}", held.start.name, printable_lines(&error));
+    let name = held.start.name.clone();
+    let wanted = held.start.wanted.clone().unwrap_or_default();
+    let asked = Create::clone(&wanted);
+    let mut held = Some(held);
+    let begun = start_with(client, providers, settings, asked, &mut held, Some(decided));
+    match Box::pin(begun).await {
+        Ok(Outcome::Waits) => {}
+        Ok(Outcome::Made(mut made)) => {
+            if let Err(failure) = hand_over(settings, &mut made, &wanted).await {
+                eprintln!("{name}: {}", printable_lines(&failure.text));
+                if let Some(held) = made.held {
+                    note(held, &name, failure);
+                }
+            }
         }
-    });
-    join_all(each).await;
+        Err(error) => {
+            eprintln!("{name}: {}", printable_lines(&error));
+            if let Some(held) = held {
+                note(held, &name, error.into());
+            }
+        }
+    }
 }
 
-/// Go on with one, and note why it fails.
+/// Note why a start failed in the background, so that it goes on from where it is.
+fn note(mut held: Held, name: &str, failure: Untaken) {
+    let has_machine = held.start.machine.is_some();
+    let noted = match held.start.state {
+        // Its service has to be asked what became of it, which is done elsewhere.
+        State::Asked | State::Done | State::Cancelled => Ok(()),
+        _ if !failure.is_certain => {
+            // The user is told, and nobody sends it again.
+            held.start.note = Some(failure.text);
+            held.finish()
+        }
+        State::Made | State::Giving if has_machine => {
+            held.start.note = Some(failure.text);
+            held.start.tries += 1;
+            held.start.tried = now();
+            held.turn(State::Made)
+        }
+        // Nothing was made for it, so that it waits on.
+        _ => {
+            name.clone_into(&mut held.start.name);
+            let waits = held.start.waits.get_or_insert_default();
+            let problem = Some(failure.text);
+            waits.go_on(Vec::new(), problem, told::settings_changed(), now());
+            held.wait_again()
+        }
+    };
+    if let Err(error) = noted {
+        eprintln!("{name}: {error}");
+    }
+}
+
+async fn finish(client: &BcodeClient, providers: &Providers<'_>, settings: &Settings, held: Held) {
+    let name = held.start.name.clone();
+    if let Err(error) = go_on(client, providers, settings, held).await {
+        eprintln!("{name}: {}", printable_lines(&error));
+    }
+}
+
+/// Go on with one whose machine is there, and note why it fails.
 async fn go_on(
     client: &BcodeClient,
     providers: &Providers<'_>,
     settings: &Settings,
-    held: &mut Held,
+    held: Held,
 ) -> Result<(), String> {
-    let done = Box::pin(finish_one(client, providers, settings, held)).await;
+    let name = held.start.name.clone();
+    let mut held = Some(held);
+    let done = Box::pin(finish_one(client, providers, settings, &mut held)).await;
     let Err(failure) = done else {
         return Ok(());
     };
-    if held.start.state == State::Cancelled {
-        return Ok(());
+    let text = failure.text.clone();
+    if let Some(held) = held {
+        note(held, &name, failure);
     }
-    held.start.note = Some(failure.text.clone());
-    if failure.is_certain {
-        held.start.tries += 1;
-        held.start.tried = now();
-        // It may have been about to be given its task.
-        held.turn(State::Made)?;
-    } else {
-        // The user is told, and nobody sends it again.
-        held.finish()?;
-    }
-    Err(failure.text)
+    Err(text)
 }
 
 /// Set a machine up that was made for a command that ended, and give its task to an agent. All but
-/// the last can be repeated.
+/// the last can be repeated. What fails leaves the start in `slot`.
 async fn finish_one(
     client: &BcodeClient,
     providers: &Providers<'_>,
     settings: &Settings,
-    held: &mut Held,
+    slot: &mut Option<Held>,
 ) -> Result<(), Untaken> {
-    let name = held.start.name.clone();
-    let wanted = held.start.wanted.clone();
-    let wanted = wanted.ok_or_else(|| "nobody knows what it was made for".to_owned())?;
+    let nobody = || "nobody knows what it was made for".to_owned();
+    let held = slot.as_mut().ok_or_else(nobody)?;
+    let wanted = held.start.wanted.clone().ok_or_else(nobody)?;
     let provider = providers.named(&held.start.commitment.provider).await?;
     let id = held.start.machine.clone().unwrap_or_default();
     let Some(machine) = provider.look_up(&id).await? else {
@@ -82,39 +196,52 @@ async fn finish_one(
         client, settings, provider, &machine, &wanted, set_up,
     ))
     .await?;
-    if held.is_cancelled() {
-        held.clear_up(Some(provider)).await?;
-        return Err(CANCELLED.to_owned().into());
-    }
     let claim = record::claim(&provider.info.provider_id, &machine.id);
-    let made = Made {
+    let mut made = Made {
         provider,
         machine,
         claim,
         is_again: false,
-        held: None,
+        held: slot.take(),
     };
+    let done = hand_over(settings, &mut made, &wanted).await;
+    *slot = made.held;
+    done
+}
+
+/// Do what is left once a machine is ready: bring the project, and give the task to an agent.
+async fn hand_over(
+    settings: &Settings,
+    made: &mut Made<'_, '_>,
+    wanted: &Create,
+) -> Result<(), Untaken> {
+    let chosen = wanted.fresh.agent.clone();
+    let cancelled = made.held.as_ref().is_some_and(Held::is_cancelled);
     let agent = match &wanted.here {
-        Some(here) => {
-            let chosen = wanted.fresh.agent.clone();
-            made.bring(settings, here, chosen).await?
-        }
-        None => crate::config::AgentConfig::default(),
+        Some(here) if !cancelled => made.bring(settings, here, chosen).await?,
+        _ => AgentConfig::default(),
     };
+    let (provider, is_again) = (made.provider, made.is_again);
+    let name = made.machine.name.clone();
+    let Some(held) = &mut made.held else {
+        return Ok(());
+    };
+    // That may have been another machine than the one that was to be made.
+    if is_again {
+        held.start.name.clone_from(&name);
+    }
     let Some(task) = &wanted.task else {
-        eprintln!("{name}: it is ready");
         held.start.note = Some("it is ready, though its command had ended".to_owned());
         return Ok(held.finish()?);
     };
-    if let Err(error) = held.gives() {
+    if held.gives().is_err() {
         held.clear_up(Some(provider)).await?;
-        return Err(error.into());
+        return Err(CANCELLED.to_owned().into());
     }
     let file = wanted.task_file.as_deref();
     start_task(settings, provider, &made.machine, agent, task, file).await?;
     held.start.note = Some(format!(
-        "its agent has the task, though its command had ended. Look at it with `bcode machine open \
-         {name}`"
+        "its agent has the task. Look at it with `bcode machine open {name}`"
     ));
     Ok(held.finish()?)
 }
@@ -146,34 +273,344 @@ async fn set_up_again(
     Ok(())
 }
 
-/// The commands for starts.
+/// Let those that wait and may be possible now go first, for a moment.
+pub(super) async fn let_others_begin(order: &Order) {
+    const POLL: Duration = Duration::from_millis(300);
+    let starts = Starts::here();
+    let is_due = || starts.is_due_before(order, now());
+    if !is_due() || !carry::look_now() {
+        return;
+    }
+    for _ in 0..100 {
+        tokio::time::sleep(POLL).await;
+        if !is_due() {
+            return;
+        }
+    }
+}
+
+/// Wait in the terminal until it may be possible for this start. ctrl+c ends the process, and with
+/// that gives its place up.
+///
+/// # Errors
+/// When somebody gave it up.
+pub(super) async fn wait_for_turn(settings: &Settings, held: &mut Held) -> Result<(), String> {
+    const POLL: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 2 });
+    let starts = Starts::here();
+    // One that comes before and never gets its turn does not hold this one up for ever.
+    let mut others = 0;
+    loop {
+        tokio::time::sleep(POLL.max(Duration::from_millis(20))).await;
+        // The user may have moved it.
+        let ledger = starts.read();
+        let Some(own) = ledger.starts.iter().find(|it| it.id == held.start.id) else {
+            return Err(CANCELLED.to_owned());
+        };
+        if own.cancels {
+            held.clear_up(None).await?;
+            return Err(format!("{}: {CANCELLED}", held.start.name));
+        }
+        let now = now();
+        if !ledger.due(now).iter().any(|start| start.id == own.id) {
+            continue;
+        }
+        if others < 30 && starts.is_due_before(&own.order(), now) {
+            others += 1;
+            continue;
+        }
+        held.start.waits.clone_from(&own.waits);
+        ask_anew(settings, own.waits.iter());
+        return Ok(());
+    }
+}
+
+const fn milliseconds(seconds: u64) -> u64 {
+    seconds.saturating_mul(1000)
+}
+
+/// What waits and what is not done, as programs get it.
+pub(super) fn view(ledger: &Ledger, now: u64) -> MachinesQueue {
+    let others = ledger.starts.iter().filter(|start| match start.state {
+        State::Chosen | State::Giving => true,
+        State::Asked => start.may_exist(now),
+        State::Made => start.wanted.is_some(),
+        State::Waiting | State::Done | State::Refused | State::Cancelled => false,
+    });
+    let starts = ledger.queue().into_iter().chain(others);
+    MachinesQueue {
+        version: MACHINES_QUEUE_VERSION,
+        observed_at_ms: milliseconds(now),
+        starts: starts.map(|start| one(ledger, start, now)).collect(),
+    }
+}
+
+fn one(ledger: &Ledger, start: &Start, now: u64) -> QueuedStart {
+    let unknown = Waits::default();
+    let waits = start.waits.as_ref().unwrap_or(&unknown);
+    let is_waiting = start.state == State::Waiting;
+    let mut expected: Option<(u64, Option<String>)> = None;
+    let at = waits.at.iter().filter(|_| is_waiting);
+    let waits_for = at.map(|one| {
+        let (kind, until) = match one.later {
+            Later::Place => (QueuedFor::Place, None),
+            Later::Period { until } => (QueuedFor::Period, Some(until)),
+            Later::Plan { until } => (QueuedFor::Plan, Some(until)),
+        };
+        let passes = until.map(|until| (until, None));
+        let passes = passes.or_else(|| next_to_end(ledger, &one.target, now));
+        if let Some(passes) = passes
+            && expected.as_ref().is_none_or(|(at, _)| passes.0 < *at)
+        {
+            expected = Some(passes);
+        }
+        QueuedReason {
+            target: one.target.clone(),
+            why: one.why.clone(),
+            waits_for: kind,
+            until_ms: until.map(milliseconds),
+        }
+    });
+    let waits_for = waits_for.collect();
+    let state = match start.state {
+        State::Waiting => QueuedState::Waiting,
+        State::Made if start.tries >= MOST_TRIES => QueuedState::NeedsUser,
+        _ => QueuedState::Starting,
+    };
+    let task = start
+        .wanted
+        .as_ref()
+        .and_then(|wanted| wanted.task.as_ref());
+    let task = task.and_then(|task| task.lines().find(|line| !line.trim().is_empty()));
+    let (expected_at, expected_after) = expected.unzip();
+    QueuedStart {
+        id: start.id.clone(),
+        name: start.name.clone(),
+        state,
+        since_ms: milliseconds(start.at),
+        urgent: waits.urgent,
+        attended: is_waiting && waits.is_attended,
+        repository: start.repository.clone(),
+        task: task.map(|line| line.trim().chars().take(80).collect()),
+        waits_for,
+        expected_at_ms: expected_at.map(milliseconds),
+        expected_after: expected_after.flatten(),
+        problem: if is_waiting {
+            waits.problem.clone()
+        } else {
+            start.note.clone()
+        },
+    }
+}
+
+/// The machine of this computer at this target that ends first, with when it does.
+fn next_to_end(ledger: &Ledger, target: &str, now: u64) -> Option<(u64, Option<String>)> {
+    let is_there = |start: &&Start| {
+        let of = &start.commitment;
+        start.may_exist(now)
+            && of.is_awake(now)
+            && (of.target.as_deref() == Some(target) || of.provider == target)
+    };
+    let there = ledger.starts.iter().filter(is_there);
+    let first = there.min_by_key(|start| start.commitment.ends())?;
+    Some((first.commitment.ends(), Some(first.name.clone())))
+}
+
+/// What a queue looks like for people. One that is only being started is told where `all` are.
+pub(super) fn shown(queue: &MachinesQueue, all: bool) -> String {
+    let mut text = String::new();
+    let mut waiting = 0;
+    for start in &queue.starts {
+        let name = printable(&start.name);
+        let _ = match start.state {
+            QueuedState::Waiting => {
+                waiting += 1;
+                let since = local_time(start.since_ms / 1000);
+                let mut more = String::new();
+                if start.urgent {
+                    more.push_str(", urgent");
+                }
+                if start.attended {
+                    more.push_str(", for a command in a terminal");
+                }
+                writeln!(text, "{waiting}. {name}\twaits since {since}{more}")
+            }
+            QueuedState::Starting if all => writeln!(text, "{name}\tis being started"),
+            QueuedState::Starting => continue,
+            QueuedState::NeedsUser => writeln!(
+                text,
+                "{name}\tis there, but not ready: go on with `bcode machine queue start {name}`"
+            ),
+        };
+        if let Some(task) = start.task.as_ref().filter(|_| all) {
+            let _ = writeln!(text, "   “{}”", printable(task));
+        }
+        for one in &start.waits_for {
+            let until = one.until_ms.map_or_else(String::new, |until| {
+                format!(", until {}", local_time(until / 1000))
+            });
+            let why = printable(&one.why);
+            let _ = writeln!(text, "   {}: {why}{until}", printable(&one.target));
+        }
+        if let Some(at) = start
+            .expected_at_ms
+            .filter(|_| start.waits_for.len() > 1 || start.expected_after.is_some())
+        {
+            let after = start.expected_after.as_ref();
+            let after = after.map_or_else(String::new, |machine| {
+                format!(", when {} ends", printable(machine))
+            });
+            let at = local_time(at / 1000);
+            let _ = writeln!(text, "   expected by {at}{after}, or earlier");
+        }
+        if let Some(problem) = &start.problem {
+            let problem = printable_lines(problem).replace('\n', "\n   ");
+            let _ = writeln!(text, "   {problem}");
+            if start.state == QueuedState::Waiting {
+                let _ = writeln!(
+                    text,
+                    "   `bcode machine queue start {name}` tries it in your terminal"
+                );
+            }
+        }
+    }
+    if waiting > 0 {
+        let _ = writeln!(text, "{ONLY_WHILE}");
+    }
+    text
+}
+
+/// What the user reads when a start has to wait.
+pub(super) fn told(start: &Start) -> String {
+    let ledger = Starts::here().read();
+    let place = ledger.queue().iter().position(|it| it.id == start.id);
+    let place = match place.unwrap_or_default() {
+        0 => "the first".to_owned(),
+        at => format!("number {}", at + 1),
+    };
+    let mut text = String::new();
+    let waits = start.waits.iter().flat_map(|waits| &waits.at);
+    for one in waits {
+        let _ = writeln!(text, "{}: {}", one.target, one.why);
+    }
+    let name = &start.name;
+    let is_attended = (start.waits.as_ref()).is_some_and(|waits| waits.is_attended);
+    let then = if is_attended {
+        "It begins here once there is a place, and ctrl+c gives that up.".to_owned()
+    } else {
+        format!(
+            "It begins by itself. {ONLY_WHILE} See `bcode machine queue`, or give it up with `bcode \
+             machine queue cancel {name}`."
+        )
+    };
+    let _ = write!(text, "{name} waits, {place} in the queue. {then}");
+    text
+}
+
+/// The commands for starts. Returns the exit status.
 pub(super) async fn run(
     client: &BcodeClient,
     providers: &Providers<'_>,
     settings: &Settings,
-    command: Queue,
-) -> Result<(), String> {
-    match command {
-        Queue::Start { name } => {
-            let left = Starts::here().left(&name);
-            let mut held = left.ok_or_else(|| {
-                format!("nothing called {name} waits, unless a process works on it just now")
+    options: QueueOptions,
+) -> Result<u8, String> {
+    let starts = Starts::here();
+    let is_agent = placement::is_agent();
+    match options.command {
+        None => {
+            // What commands left behind that ended is no longer in it.
+            starts.settle(providers, false).await;
+            let queue = view(&starts.read(), now());
+            if options.json {
+                let text = serde_json::to_string_pretty(&queue);
+                println!("{}", text.map_err(|error| error.to_string())?);
+            } else if queue.starts.is_empty() {
+                println!("Nothing waits.");
+            } else {
+                print!("{}", shown(&queue, true));
+            }
+        }
+        Some(Queue::Move { .. }) if is_agent => {
+            return Err("only you can move a start to the front, and not an agent".to_owned());
+        }
+        Some(Queue::Move { name, .. }) => {
+            starts.move_first(&name, now())?;
+            println!("{name}: it is the first in the queue");
+        }
+        Some(Queue::Start { name }) => {
+            if let Some(held) = starts.waiting(&name) {
+                return start_now(client, providers, settings, held).await;
+            }
+            let mut held = starts.left(&name).ok_or_else(|| {
+                format!("nothing called {name} waits, unless a command works on it just now")
             })?;
             // Whoever is here sees what goes wrong.
             held.start.tries = MOST_TRIES;
-            Box::pin(go_on(client, providers, settings, &mut held)).await?;
-            println!("{}", held.start.name);
-            held.start.note = None;
-            held.save()
+            let name = held.start.name.clone();
+            Box::pin(go_on(client, providers, settings, held)).await?;
+            // That is told already.
+            starts.notes();
+            println!("{name}");
         }
-        Queue::Cancel { name } => {
-            let starts = Starts::here();
+        Some(Queue::Cancel { name }) => {
             starts.cancel(&name)?;
             starts.settle(providers, false).await;
             println!("{name}: cancelled");
-            Ok(())
         }
         // It needs no provider first.
-        Queue::Release { .. } => Ok(()),
+        Some(Queue::Release { .. }) => {}
     }
+    Ok(0)
+}
+
+/// Begin one that waits now, also past a limit unless an agent says so. Returns the exit status.
+async fn start_now(
+    client: &BcodeClient,
+    providers: &Providers<'_>,
+    settings: &Settings,
+    held: Held,
+) -> Result<u8, String> {
+    let wanted = held.start.wanted.clone().unwrap_or_default();
+    let name = held.start.name.clone();
+    let asked = Create {
+        by: By {
+            is_agent: wanted.by.is_agent || placement::is_agent(),
+            insists: true,
+            never_waits: false,
+        },
+        // It goes on waiting in the background.
+        wait: false,
+        ..Create::clone(&wanted)
+    };
+    let mut held = Some(held);
+    let begun = start_with(client, providers, settings, asked, &mut held, None);
+    let failure = match Box::pin(begun).await {
+        Ok(Outcome::Waits) => {
+            if let Some(held) = &held {
+                eprintln!("{}", printable_lines(&told(&held.start)));
+            }
+            return Ok(WAITS);
+        }
+        Ok(Outcome::Made(mut made)) => {
+            let done = hand_over(settings, &mut made, &wanted).await;
+            held = made.held;
+            match done {
+                Ok(()) => {
+                    // That is told already.
+                    if let Some(mut held) = held {
+                        held.start.note = None;
+                        held.save()?;
+                    }
+                    println!("{}", made.machine.name);
+                    return Ok(0);
+                }
+                Err(failure) => failure,
+            }
+        }
+        Err(error) => error.into(),
+    };
+    let text = failure.text.clone();
+    if let Some(held) = held {
+        note(held, &name, failure);
+    }
+    Err(text)
 }

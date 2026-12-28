@@ -21,8 +21,10 @@ pub struct PlacementConfig {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum WhenFull {
-    /// Ask whether to go past a limit. Without a terminal it fails.
+    /// It waits, and starts by itself.
     #[default]
+    Queue,
+    /// Ask whether to wait or to go past a limit. Without a terminal it waits.
     Ask,
     Fail,
 }

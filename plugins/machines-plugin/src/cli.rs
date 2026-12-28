@@ -18,11 +18,11 @@ use crate::{
     placement::{
         self, Meaning, Places, Search, Wish,
         config::{NeedConfig, WhenFull},
-        decide::{Candidate, Decision, Kind, Question, Target},
+        decide::{self, Candidate, Decision, Kind, Question, Target},
         going::{self, For},
         show,
         size::Need,
-        starts::{CANCELLED, Failure, Held, Ledger, SetUp, Start, Starts},
+        starts::{CANCELLED, Failure, Held, Ledger, Order, SetUp, Start, Starts, State, Waits},
         used::Earlier,
     },
     providers::{self, Begun, Provider, Providers},
@@ -50,6 +50,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::oneshot;
 
 pub(crate) const DEFAULT_HOURS: f64 = 2.0;
 const POLL: Duration = Duration::from_secs(3);
@@ -110,9 +111,10 @@ enum Operation {
         #[arg(long)]
         never: bool,
     },
-    /// See to starts of machines that are not finished.
-    #[command(subcommand)]
-    Queue(Queue),
+    /// Show what waits for a place to run and for what, or see to it.
+    ///
+    /// What waits begins by itself while this computer is on and Bcode was used since it started.
+    Queue(QueueOptions),
     /// Show what machines and the agents on them do, those that need somebody first.
     ///
     /// Of a machine that cannot be reached, the last look from this computer is shown with its age.
@@ -453,6 +455,25 @@ pub(crate) struct Create {
     /// The project that is brought there, and where an agent begins.
     #[arg(skip)]
     pub here: Option<Here>,
+    /// Wait here while there is no place, in place of leaving that to the background. ctrl+c gives
+    /// its place in the queue up.
+    #[arg(long)]
+    pub wait: bool,
+    /// Who wants it, and how much.
+    #[arg(skip)]
+    pub by: By,
+}
+
+/// Who wants a machine, and how much.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct By {
+    /// An agent asked for it, so that it obeys every limit.
+    pub is_agent: bool,
+    /// The user wants it now, also past a limit.
+    pub insists: bool,
+    /// It fails when there is no place, whatever is configured.
+    pub never_waits: bool,
 }
 
 /// What a new machine is like.
@@ -583,6 +604,10 @@ pub(crate) struct Task {
     /// Read what to do from this file. `-` is standard input.
     #[arg(long, value_name = "FILE")]
     pub file: Option<PathBuf>,
+    /// Wait here while there is no place for a new machine, in place of leaving that to the
+    /// background. ctrl+c gives its place in the queue up.
+    #[arg(long)]
+    pub wait: bool,
     #[command(flatten)]
     pub fresh: Fresh,
 }
@@ -610,8 +635,25 @@ struct Place {
     fresh: Fresh,
 }
 
+#[derive(Debug, Args)]
+struct QueueOptions {
+    /// Print it as JSON, in a form that keeps its meaning.
+    #[arg(long)]
+    json: bool,
+    #[command(subcommand)]
+    command: Option<Queue>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Queue {
+    /// Let one that waits go before the others.
+    Move {
+        /// Its name.
+        name: String,
+        /// To the front.
+        #[arg(long, required = true)]
+        first: bool,
+    },
     /// Give up a start of which nobody knows whether a machine was made.
     ///
     /// Limits no longer count what was reserved for it. Look at its provider whether there is a
@@ -620,7 +662,8 @@ enum Queue {
         /// The machine's name, as in `web` or `boat/web`, or the identifier that a message named.
         name: String,
     },
-    /// Go on with a machine that was made, but could not be set up in the background.
+    /// Start one that waits now, also past a limit, or go on with one that the background could not
+    /// set up.
     Start {
         /// The machine's name, as in `web` or `boat/web`.
         name: String,
@@ -775,9 +818,10 @@ async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> 
         }
         Operation::Watch => Some(carry::watch().await),
         // Only for a machine that was made its provider has to be asked.
-        Operation::Queue(Queue::Release { ref name }) => {
-            release(name).map(|did| did.then_some(())).transpose()
-        }
+        Operation::Queue(QueueOptions {
+            command: Some(Queue::Release { ref name }),
+            ..
+        }) => release(name).map(|did| did.then_some(())).transpose(),
         _ => None,
     };
     if let Some(done) = done {
@@ -799,7 +843,11 @@ async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> 
         std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
         placement::is_agent(),
     );
-    if let Operation::Queue(Queue::Release { name }) = &command {
+    if let Operation::Queue(QueueOptions {
+        command: Some(Queue::Release { name }),
+        ..
+    }) = &command
+    {
         let told = stop_counting(&providers, name).await?;
         println!("{}", printable_lines(&told));
         return Ok(0);
@@ -815,9 +863,7 @@ async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> 
     if let Operation::Wait(arguments) = command {
         return overview::wait(&providers, arguments).await;
     }
-    run_with(&client, &providers, &settings, command)
-        .await
-        .map(|()| 0)
+    run_with(&client, &providers, &settings, command).await
 }
 
 /// Whether a command that lacks only a sign-in may begin one. An agent's commands also run in a
@@ -847,11 +893,11 @@ fn settings_for(
 /// Whether [`run_with`] gives the settings to this command.
 const fn uses_settings(command: &Operation) -> bool {
     match command {
+        Operation::Queue(options) => matches!(options.command, Some(Queue::Start { .. })),
         Operation::List { .. }
         | Operation::Sessions { .. }
         | Operation::Status(_)
         | Operation::Wait(_)
-        | Operation::Queue(Queue::Release { .. } | Queue::Cancel { .. })
         | Operation::Reuse { .. }
         | Operation::Settle
         | Operation::End { .. }
@@ -887,7 +933,6 @@ const fn uses_settings(command: &Operation) -> bool {
         | Operation::Prepare(_)
         | Operation::Continue(_)
         | Operation::Watch
-        | Operation::Queue(Queue::Start { .. })
         | Operation::HandOver { .. }
         | Operation::GoOn(_)
         | Operation::Rest { .. }
@@ -896,12 +941,13 @@ const fn uses_settings(command: &Operation) -> bool {
     }
 }
 
+/// Returns the exit status.
 async fn run_with(
     client: &BcodeClient,
     providers: &Providers<'_>,
     settings: &Settings,
     command: Operation,
-) -> Result<(), String> {
+) -> Result<u8, String> {
     match command {
         Operation::Create(arguments) => {
             Box::pin(create(client, providers, settings, *arguments)).await
@@ -909,6 +955,21 @@ async fn run_with(
         Operation::Task(arguments) => {
             Box::pin(give_task(client, providers, settings, *arguments)).await
         }
+        Operation::Queue(options) => {
+            Box::pin(queue::run(client, providers, settings, options)).await
+        }
+        command => (do_with(client, providers, settings, command).await).map(|()| 0),
+    }
+}
+
+/// Do what succeeds or fails.
+async fn do_with(
+    client: &BcodeClient,
+    providers: &Providers<'_>,
+    settings: &Settings,
+    command: Operation,
+) -> Result<(), String> {
+    match command {
         Operation::Reuse { name, never } => reuse(providers, &name, !never).await,
         Operation::Place(place) => Box::pin(show_place(client, providers, settings, *place)).await,
         Operation::Apply(arguments) => apply(providers, settings, arguments).await,
@@ -982,16 +1043,18 @@ async fn run_with(
         Operation::Credentials(arguments) => Box::pin(credentials::run(providers, arguments)).await,
         Operation::ClaudeToken { forget } => save(providers, Slot::Claude, &forget).await,
         Operation::GithubLogin { forget } => save(providers, Slot::Github, &forget).await,
-        Operation::Queue(command) => {
-            Box::pin(queue::run(client, providers, settings, command)).await
-        }
         Operation::Settle => {
             Starts::here().settle(providers, true).await;
-            queue::finish_all(client, providers, settings).await;
+            Box::pin(queue::look(client, providers, settings)).await;
             Ok(())
         }
         // Handled above.
-        Operation::Watch | Operation::End { .. } | Operation::Wait(_) => Ok(()),
+        Operation::Create(_)
+        | Operation::Task(_)
+        | Operation::Queue(_)
+        | Operation::Watch
+        | Operation::End { .. }
+        | Operation::Wait(_) => Ok(()),
         Operation::HandOver { .. } | Operation::Rest { .. } => {
             Box::pin(see_to(client, providers, settings, command)).await
         }
@@ -2112,6 +2175,7 @@ async fn make_to_prepare(
         is_unnamed: false,
         told: BTreeMap::new(),
         starts: Starts::here(),
+        order: Order::new(false),
     };
     search
         .ask(providers, &[Ability::Create], origin.as_deref())
@@ -2367,18 +2431,26 @@ struct Sought<'s> {
     without_copy: bool,
 }
 
+/// What a new machine is to be like, and whether an agent says so.
+#[derive(Clone, Copy)]
+struct Fresher<'f> {
+    fresh: &'f Fresh,
+    is_agents: bool,
+}
+
 /// Find out where a new machine with this profile may be made. A copy has to be made where the
 /// original is.
 async fn seek<'s>(
     client: &BcodeClient,
     providers: &Providers<'_>,
     settings: &'s Settings,
-    fresh: &Fresh,
+    fresh: Fresher<'_>,
     profile: Option<&str>,
     origin: Option<&str>,
     packs: Option<&Packs<'_>>,
 ) -> Result<Sought<'s>, String> {
     let config = &settings.placement;
+    let Fresher { fresh, is_agents } = fresh;
     let named = fresh.provider.as_ref().or(fresh.at_provider.as_ref());
     let (snapshot, provider) =
         from_snapshot(providers, fresh.snapshot.clone(), named.cloned()).await?;
@@ -2391,16 +2463,15 @@ async fn seek<'s>(
         (_, provider) => provider,
     };
     let is_there = (provider.as_deref()).is_some_and(|owner| leads_to.contains(owner));
+    // The panel names one, and a snapshot is only at its own. What is configured there goes on to
+    // hold.
+    let is_open = fresh.on.is_none() && fresh.target.is_none() && !is_there;
+    let its = if is_open { &provider } else { &fresh.provider };
     let wish = Wish {
         on: fresh.on.clone(),
         target: fresh.target.clone(),
-        // The panel names one, and a snapshot is only at its own. What is configured there goes on
-        // to hold.
-        provider: if fresh.on.is_none() && fresh.target.is_none() && !is_there {
-            provider.clone()
-        } else {
-            fresh.provider.clone()
-        },
+        provider: its.clone(),
+        is_agents,
     };
     let mut places = placement::places(providers, config, &wish, usual_place).await?;
     if let (Some(name), Some(owner)) = (&snapshot, &provider) {
@@ -2458,7 +2529,7 @@ async fn seek<'s>(
         },
         repository,
         now: now(),
-        urgent: fresh.urgent && !placement::is_agent(),
+        urgent: fresh.urgent && !is_agents,
         chosen: places.chosen,
         moves_on: false,
         size: fresh.size.clone(),
@@ -2471,6 +2542,7 @@ async fn seek<'s>(
         is_unnamed: false,
         told: BTreeMap::new(),
         starts: Starts::here(),
+        order: Order::new(fresh.urgent && !is_agents),
     };
     let does = making(source.is_some(), snapshot.is_some());
     search.ask(providers, &does, origin).await;
@@ -2507,7 +2579,11 @@ async fn show_place(
     let origin = origin.as_deref();
     let profile = profile.as_deref();
     let packs = packs.as_ref();
-    let sought = seek(client, providers, settings, &fresh, profile, origin, packs).await?;
+    let asked = Fresher {
+        fresh: &fresh,
+        is_agents: placement::is_agent(),
+    };
+    let sought = seek(client, providers, settings, asked, profile, origin, packs).await?;
     let search = sought.search;
     let decision = search.decide(&search.starts.read());
     let new = Create {
@@ -2635,7 +2711,7 @@ pub(crate) async fn create(
     providers: &Providers<'_>,
     settings: &Settings,
     mut arguments: Create,
-) -> Result<(), String> {
+) -> Result<u8, String> {
     if arguments.origin.is_none() {
         arguments.origin = origin().await;
     }
@@ -2643,7 +2719,10 @@ pub(crate) async fn create(
     let task = the_task(arguments.task.take(), file.as_deref())?;
     arguments.task.clone_from(&task);
     let took_over = arguments.layer.is_some();
-    let mut made = Box::pin(make(client, providers, settings, arguments)).await?;
+    let made = Box::pin(make(client, providers, settings, arguments)).await?;
+    let Outcome::Made(mut made) = made else {
+        return Ok(WAITS);
+    };
     // They came from the machine whose work goes on here, and not from this command.
     if took_over {
         tell_kept(made.provider, &made.machine);
@@ -2653,7 +2732,7 @@ pub(crate) async fn create(
         let chosen = AgentConfig::default();
         made.give(settings, chosen, &task, file.as_deref()).await?;
     }
-    made.finish()
+    made.finish().map(|()| 0)
 }
 
 /// The name of the snapshot to create a machine from, and the provider, which is that of the
@@ -2767,6 +2846,8 @@ struct Plan<'p, 's> {
     layers: Vec<Layer>,
     packs: Option<Packs<'p>>,
     sought: Sought<'s>,
+    /// Nobody is there who could answer or read.
+    is_alone: bool,
 }
 
 /// A machine that is ready for its task.
@@ -2847,97 +2928,72 @@ impl Made<'_, '_> {
     }
 }
 
+/// What became of a start.
+enum Outcome<'b, 'a> {
+    Made(Box<Made<'b, 'a>>),
+    /// It waits in the queue, and the user was told.
+    Waits,
+}
+
+/// The exit status of a command whose start waits.
+const WAITS: u8 = 4;
+
 /// Have a machine that is ready: one that is there already where that will do, else a new one where
-/// there is a place, which is set up.
+/// there is a place, which is set up. Without a place, it waits.
 async fn make<'a, 'b>(
     client: &BcodeClient,
     providers: &'b Providers<'a>,
     settings: &Settings,
+    mut arguments: Create,
+) -> Result<Outcome<'b, 'a>, String> {
+    arguments.by.is_agent = placement::is_agent();
+    let mut held = None;
+    let made = Box::pin(start_with(
+        client, providers, settings, arguments, &mut held, None,
+    ))
+    .await;
+    if made.is_err()
+        && let Some(mut held) = held
+    {
+        // The user is told why.
+        held.finish()?;
+    }
+    made
+}
+
+/// The same, for the start in `held` if that waited already. In the background there is `decided`,
+/// which is told once a place is reserved. What an error leaves is in `held`.
+async fn start_with<'a, 'b>(
+    client: &BcodeClient,
+    providers: &'b Providers<'a>,
+    settings: &Settings,
     arguments: Create,
-) -> Result<Made<'b, 'a>, String> {
-    let mut plan = plan(client, providers, settings, arguments).await?;
-    let is_unnamed = plan.arguments.name.is_none();
-    let reuses = again::is_wanted(settings, &plan.arguments, plan.profile.as_deref());
-    let (taken, mut again) = if is_unnamed {
-        let answers = crate::find::asked(providers).await;
-        let project = plan.sought.search.question.repository.as_deref();
-        let again = reuses.then(|| Again::new(&answers, plan.profile.as_deref(), project));
-        (names(answers), again)
-    } else {
-        (BTreeSet::new(), None)
-    };
-    loop {
-        // The place before may have taken its time.
-        let now = now();
-        plan.sought.search.question.now = now;
-        if let Some(again) = &mut again
-            && let Some(made) = Box::pin(plan.use_again(again)).await?
-        {
-            return Ok(made);
+    held: &mut Option<Held>,
+    mut decided: Option<oneshot::Sender<()>>,
+) -> Result<Outcome<'b, 'a>, String> {
+    let is_alone = decided.is_some();
+    let stays = arguments.wait && !is_alone;
+    let mut arguments = Some(arguments);
+    while let Some(asked) = arguments.take() {
+        let mut plan = plan(client, providers, settings, asked, is_alone).await?;
+        if let Some(made) = Box::pin(plan.begin(providers, held, &mut decided)).await? {
+            return Ok(Outcome::Made(Box::new(made)));
         }
-        let wanted = Some(Box::new(plan.arguments.clone()));
-        let (mut decision, held) = plan.sought.search.reserve(wanted, |ledger| {
-            if let Some(name) = &plan.arguments.name {
-                return given_name(ledger, name, now);
-            }
-            let of_starts = |name: &str| {
-                let mut starts = ledger.starts.iter();
-                starts.any(|start| start.name == name && start.may_exist(now))
-            };
-            let is_taken = |name: &str| taken.contains(name) || of_starts(name);
-            Ok(free_name(plan.arguments.origin.as_deref(), is_taken))
-        })?;
-        let Some(mut held) = held else {
-            let origin = plan.arguments.origin.as_deref();
-            let search = &mut plan.sought.search;
-            if !search.ask_again(providers, &decision, origin).await {
-                go_past(settings, search, &decision)?;
-            }
-            continue;
-        };
-        let has_others = decision.ranked.len() > 1;
-        let candidate = decision.ranked.swap_remove(0);
-        let name = held.start.name.clone();
-        eprintln!("{name} on {}", held.start.why);
-        for warning in &candidate.warnings {
-            eprintln!("{name}: that is against a rule: {warning}");
-        }
-        let made = plan
-            .make_on(providers, &candidate, &mut held, has_others)
-            .await;
-        // Another task that begins now must not take it for one that is idle.
-        let claim = made
-            .as_ref()
-            .ok()
-            .and_then(|(provider, machine)| record::claim(&provider.info.provider_id, &machine.id));
-        if made.is_err() {
-            held.finish()?;
-        }
-        match made {
-            Ok((provider, machine)) => {
-                return Ok(Made {
-                    provider,
-                    machine,
-                    claim,
-                    is_again: false,
-                    held: Some(held),
-                });
-            }
-            Err(Failure::Refused(why)) if has_others => {
-                eprintln!("{name}: {why}. Trying the next place");
-                let target = &candidate.target.name;
-                plan.sought.search.refuse(target, why);
-            }
-            Err(failure) => return Err(failure.about(&name)),
+        if stays && let Some(held) = held {
+            queue::wait_for_turn(settings, held).await?;
+            arguments = Some(plan.arguments);
         }
     }
+    Ok(Outcome::Waits)
 }
+
 /// Find out all that a new machine is made of, and where it may be.
 async fn plan<'p, 's>(
     client: &'p BcodeClient,
     providers: &Providers<'_>,
     settings: &'s Settings,
     mut arguments: Create,
+    is_alone: bool,
 ) -> Result<Plan<'p, 's>, String> {
     for path in std::mem::take(&mut arguments.fresh.instructions) {
         arguments.told.push(given_text(&path)?);
@@ -2945,7 +3001,9 @@ async fn plan<'p, 's>(
     if let Some(name) = &arguments.name {
         check_name(name)?;
     }
-    look_back(providers).await;
+    if !is_alone {
+        look_back(providers).await;
+    }
     let fresh = &arguments.fresh;
     let profile = profile_for(
         providers,
@@ -2963,7 +3021,11 @@ async fn plan<'p, 's>(
     let origin = arguments.origin.as_deref();
     let its = profile.as_deref();
     let packed = packs.as_ref();
-    let mut sought = seek(client, providers, settings, fresh, its, origin, packed).await?;
+    let asked = Fresher {
+        fresh,
+        is_agents: arguments.by.is_agent,
+    };
+    let mut sought = seek(client, providers, settings, asked, its, origin, packed).await?;
     sought.search.is_unnamed = arguments.name.is_none();
     Ok(Plan {
         client,
@@ -2974,7 +3036,16 @@ async fn plan<'p, 's>(
         layers,
         packs,
         sought,
+        is_alone,
     })
+}
+
+/// Tell whoever waits for it that a place is reserved.
+fn tell(decided: &mut Option<oneshot::Sender<()>>) {
+    if let Some(decided) = decided.take() {
+        // Nobody may wait for it any more.
+        let _ = decided.send(());
+    }
 }
 
 /// The names of all machines that this computer knows of.
@@ -2986,35 +3057,203 @@ fn names(answers: crate::find::Answers<'_, '_>) -> BTreeSet<String> {
     machines.chain(record::names()).collect()
 }
 
-/// Ask whether to go past a limit when nothing else is left.
-///
-/// # Errors
-/// When it is not to be, with what is in the way.
-fn go_past(
-    settings: &Settings,
-    search: &mut Search<'_>,
-    decision: &Decision,
-) -> Result<(), String> {
-    let nothing = decision.nothing();
-    let mut limited = decision.removed.iter();
-    let limited = limited.find(|one| matches!(one.reason.kind, Kind::Limit { .. }));
-    let asks = settings.placement.when_full == WhenFull::Ask && !placement::is_agent();
-    let Some(limited) = limited.filter(|_| asks) else {
-        return Err(nothing);
-    };
-    let target = printable(&limited.target.name);
-    let question = format!(
-        "{}\nMake it on {target} all the same?",
-        printable_lines(&nothing)
-    );
-    if !ending::confirm(&question)? {
-        return Err(nothing);
-    }
-    search.insist(&limited.target);
-    Ok(())
-}
-
 impl Plan<'_, '_> {
+    /// Have a machine that is ready, unless there is no place and the start waits, which is in `held`
+    /// then.
+    async fn begin<'a, 'b>(
+        &mut self,
+        providers: &'b Providers<'a>,
+        held: &mut Option<Held>,
+        decided: &mut Option<oneshot::Sender<()>>,
+    ) -> Result<Option<Made<'b, 'a>>, String> {
+        if let Some(waited) = held.as_ref() {
+            self.sought.search.order = waited.start.order();
+        } else {
+            queue::let_others_begin(&self.sought.search.order).await;
+        }
+        let reuses = again::is_wanted(self.settings, &self.arguments, self.profile.as_deref());
+        let (taken, mut again) = if self.arguments.name.is_none() {
+            let answers = crate::find::asked(providers).await;
+            let project = self.sought.search.question.repository.as_deref();
+            let again = reuses.then(|| Again::new(&answers, self.profile.as_deref(), project));
+            (names(answers), again)
+        } else {
+            (BTreeSet::new(), None)
+        };
+        loop {
+            // The place before may have taken its time.
+            self.sought.search.question.now = now();
+            if let Some(again) = &mut again
+                && let Some(mut made) = Box::pin(self.use_again(again)).await?
+            {
+                tell(decided);
+                made.held = held.take();
+                return Ok(Some(made));
+            }
+            let mut decision = self.reserve(held, &taken)?;
+            let Some(chosen) = (held.as_mut()).filter(|held| held.start.state == State::Chosen)
+            else {
+                let origin = self.arguments.origin.as_deref();
+                let search = &mut self.sought.search;
+                if search.ask_again(providers, &decision, origin).await
+                    || self.goes_past(&decision, held.is_some())?
+                {
+                    continue;
+                }
+                self.wait(&decision, held, &taken)?;
+                return Ok(None);
+            };
+            tell(decided);
+            let has_others = decision.ranked.len() > 1;
+            let candidate = decision.ranked.swap_remove(0);
+            let name = chosen.start.name.clone();
+            eprintln!("{name} on {}", chosen.start.why);
+            for warning in &candidate.warnings {
+                eprintln!("{name}: that is against a rule: {warning}");
+            }
+            let made = self.make_on(providers, &candidate, chosen, has_others);
+            let (why, was_full) = match Box::pin(made).await {
+                Ok((provider, machine)) => {
+                    // Another task that begins now must not take it for one that is idle.
+                    let claim = record::claim(&provider.info.provider_id, &machine.id);
+                    return Ok(Some(Made {
+                        provider,
+                        machine,
+                        claim,
+                        is_again: false,
+                        held: held.take(),
+                    }));
+                }
+                Err(Failure::Refused(why)) if has_others => (why, false),
+                Err(Failure::Full(why)) => (why, true),
+                Err(failure) => return Err(failure.about(&name)),
+            };
+            if has_others {
+                eprintln!("{name}: {why}. Trying the next place");
+            }
+            if chosen.start.waits.is_some() {
+                chosen.wait_again()?;
+            } else {
+                chosen.finish()?;
+                *held = None;
+            }
+            let target = &candidate.target.name;
+            self.sought.search.refuse(target, why, was_full);
+        }
+    }
+
+    /// The name of the new machine: the one that was given, else one that is free.
+    fn name(&self, ledger: &Ledger, taken: &BTreeSet<String>) -> Result<String, String> {
+        let now = self.sought.search.question.now;
+        if let Some(name) = &self.arguments.name {
+            return given_name(ledger, name, now);
+        }
+        let of_starts = |name: &str| {
+            let mut starts = ledger.starts.iter();
+            starts.any(|start| start.name == name && start.has_name(now))
+        };
+        let is_taken = |name: &str| taken.contains(name) || of_starts(name);
+        Ok(free_name(self.arguments.origin.as_deref(), is_taken))
+    }
+
+    /// Decide, and reserve the first place if there is one.
+    fn reserve(
+        &self,
+        held: &mut Option<Held>,
+        taken: &BTreeSet<String>,
+    ) -> Result<Decision, String> {
+        let search = &self.sought.search;
+        if let Some(waited) = held {
+            return search.reserve_for(waited);
+        }
+        let wanted = Some(Box::new(self.arguments.clone()));
+        let (decision, new) = search.reserve(wanted, |ledger| self.name(ledger, taken))?;
+        *held = new;
+        Ok(decision)
+    }
+
+    /// Whether to go past a limit, as nothing else is left. One that waited is not asked about again.
+    ///
+    /// # Errors
+    /// When the user wants neither that nor to wait, with what is in the way.
+    fn goes_past(&mut self, decision: &Decision, waited: bool) -> Result<bool, String> {
+        let search = &mut self.sought.search;
+        let is_typed = search.question.chosen == decide::Chosen::Typed;
+        if std::mem::take(&mut self.arguments.by.insists)
+            && !self.arguments.by.is_agent
+            && !is_typed
+        {
+            search.insist_on_any();
+            return Ok(true);
+        }
+        let mut limited = decision.removed.iter();
+        let limited = limited.find(|one| matches!(one.reason.kind, Kind::Limit { .. }));
+        let asks = self.settings.placement.when_full == WhenFull::Ask
+            && !(self.arguments.by.is_agent || self.is_alone || waited)
+            && std::io::stdin().is_terminal();
+        let Some(limited) = limited.filter(|_| asks) else {
+            return Ok(false);
+        };
+        let nothing = decision.nothing();
+        let question = format!(
+            "{}\nMake it on {} all the same?",
+            printable_lines(&nothing),
+            printable(&limited.target.name)
+        );
+        if ending::confirm(&question)? {
+            search.insist(&limited.target);
+            return Ok(true);
+        }
+        let may_wait = !decision.waits_for().is_empty();
+        if may_wait && ending::confirm("Wait until there is a place?")? {
+            return Ok(false);
+        }
+        Err(nothing)
+    }
+
+    /// Have the start wait, as there is no place now.
+    ///
+    /// # Errors
+    /// When waiting would not help, or is not wanted, with what is in the way.
+    fn wait(
+        &self,
+        decision: &Decision,
+        held: &mut Option<Held>,
+        taken: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        let (search, asked) = (&self.sought.search, &self.arguments);
+        let at = decision.waits_for();
+        let fails = self.settings.placement.when_full == WhenFull::Fail && !asked.wait;
+        if at.is_empty() || held.is_none() && (fails || asked.by.never_waits) {
+            return Err(decision.nothing());
+        }
+        let has_own_settings = !config::overrides().is_empty();
+        if has_own_settings && !asked.wait && held.is_none() {
+            return Err(format!(
+                "{}\nIt does not wait in the background, which does not know the settings that only \
+                 this command was given. `--wait` waits here.",
+                decision.nothing()
+            ));
+        }
+        let changed = placement::told::settings_changed();
+        if let Some(waited) = held {
+            let waits = waited.start.waits.get_or_insert_default();
+            waits.go_on(at, None, changed, now());
+            return waited.save();
+        }
+        let mut waits = Waits {
+            urgent: search.question.urgent,
+            is_attended: asked.wait,
+            ..Waits::default()
+        };
+        waits.go_on(at, None, changed, now());
+        let wanted = Box::new(asked.clone());
+        let new = search.wait(wanted, waits, |ledger| self.name(ledger, taken))?;
+        eprintln!("{}", printable_lines(&queue::told(&new.start)));
+        *held = Some(new);
+        Ok(())
+    }
+
     /// Take a machine that is there already, if one comes before a new one.
     async fn use_again<'b, 'a>(
         &self,
@@ -3243,8 +3482,13 @@ pub(crate) async fn give_task(
     providers: &Providers<'_>,
     settings: &Settings,
     arguments: Task,
-) -> Result<(), String> {
-    let Task { words, file, fresh } = arguments;
+) -> Result<u8, String> {
+    let Task {
+        words,
+        file,
+        wait,
+        fresh,
+    } = arguments;
     let (name, text) = whom(words, file.is_some())?;
     let is_named = name.is_some();
     let task = the_task(text, file.as_deref())?.ok_or("there is no task")?;
@@ -3253,10 +3497,15 @@ pub(crate) async fn give_task(
             fresh,
             task: Some(task.clone()),
             task_file: file.clone(),
+            wait,
             ..Create::default()
         };
-        let Beginning { mut made, agent } = Box::pin(begin(client, providers, settings, new)).await?;
-        return made.give(settings, agent, &task, file.as_deref()).await;
+        let begun = Box::pin(begin(client, providers, settings, new)).await?;
+        let Some(Beginning { mut made, agent }) = begun else {
+            return Ok(WAITS);
+        };
+        let given = made.give(settings, agent, &task, file.as_deref());
+        return given.await.map(|()| 0);
     };
     let (provider, machine) = find(providers, &name).await.map_err(|error| {
         if is_named && file.is_none() {
@@ -3278,6 +3527,7 @@ pub(crate) async fn give_task(
         file.as_deref(),
     )
     .await
+    .map(|()| 0)
     .map_err(|error| error.text)
 }
 
@@ -3289,13 +3539,13 @@ struct Beginning<'b, 'a> {
     agent: AgentConfig,
 }
 
-/// Have a machine for the project that the user is in.
+/// Have a machine for the project that the user is in, unless that waits.
 async fn begin<'a, 'b>(
     client: &BcodeClient,
     providers: &'b Providers<'a>,
     settings: &Settings,
     new: Create,
-) -> Result<Beginning<'b, 'a>, String> {
+) -> Result<Option<Beginning<'b, 'a>>, String> {
     let here = Here::read(Path::new(".")).await;
     let chosen = new.fresh.agent.clone();
     let new = Create {
@@ -3304,9 +3554,12 @@ async fn begin<'a, 'b>(
         here: Some(here.clone()),
         ..new
     };
-    let mut made = Box::pin(make(client, providers, settings, new)).await?;
+    let made = Box::pin(make(client, providers, settings, new)).await?;
+    let Outcome::Made(mut made) = made else {
+        return Ok(None);
+    };
     match made.bring(settings, &here, chosen).await {
-        Ok(agent) => Ok(Beginning { made, agent }),
+        Ok(agent) => Ok(Some(Beginning { made: *made, agent })),
         Err(error) => {
             made.finish()?;
             Err(error)
@@ -3336,9 +3589,12 @@ async fn open_on(
     }
     let new = Create {
         fresh,
+        // It is wanted here.
+        wait: true,
         ..Create::default()
     };
-    let mut begun = Box::pin(begin(client, providers, settings, new)).await?;
+    let begun = Box::pin(begin(client, providers, settings, new)).await?;
+    let mut begun = begun.ok_or("there is no machine yet")?;
     begun.made.finish()?;
     let (provider, machine) = (begun.made.provider, &begun.made.machine);
     let name = format!("{}/{}", provider.info.provider_id, machine.name);
@@ -3764,6 +4020,10 @@ async fn list(providers: &Providers<'_>, json: bool) -> Result<(), String> {
                     work.provider
                 );
             }
+        }
+        let waiting = queue::shown(&queue::view(&Starts::here().read(), now()), false);
+        if !waiting.is_empty() {
+            print!("\nWaiting to start:\n{waiting}");
         }
     }
     whole

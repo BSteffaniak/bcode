@@ -24,7 +24,7 @@ use decide::{By, Chosen, Decision, Facts, Question, Target, Told};
 use futures_util::future::{join, join_all};
 use limits::Commitment;
 use size::Need;
-use starts::{Held, Ledger, Start, Starts};
+use starts::{Held, Ledger, Order, Start, Starts, Waits};
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -63,6 +63,8 @@ pub struct Wish {
     pub on: Option<String>,
     pub target: Option<String>,
     pub provider: Option<String>,
+    /// An agent wants it, so that it obeys the rules as what is configured does.
+    pub is_agents: bool,
 }
 
 /// The places that are considered.
@@ -189,6 +191,7 @@ async fn place_on(
         on: None,
         target,
         provider,
+        is_agents: false,
     })
 }
 
@@ -228,8 +231,7 @@ pub async fn places(
     } else {
         configured
     };
-    // What an agent types obeys the rules, as what is configured does.
-    let chosen = if is_typed && !is_agent() {
+    let chosen = if is_typed && !wish.is_agents {
         Chosen::Typed
     } else {
         Chosen::Only
@@ -331,6 +333,8 @@ pub struct Search<'s> {
     pub is_unnamed: bool,
     pub told: BTreeMap<String, Told>,
     pub starts: Starts,
+    /// Where it is among those that wait.
+    pub order: Order,
 }
 
 impl Search<'_> {
@@ -404,6 +408,7 @@ impl Search<'_> {
             told: &self.told,
             commitments: &ledger.commitments(),
             unread: &ledger.unread,
+            kept: &ledger.kept_from(&self.order, question.now),
         };
         let by = match &self.places.group {
             Some(group) => By::Group(group),
@@ -427,39 +432,101 @@ impl Search<'_> {
         let remember = self.config.shares_count_for();
         let (decision, held) = self.starts.reserve(remember, |ledger| {
             let decision = self.decide(ledger);
-            let first = decision.ranked.first();
-            let Some(first) = first.filter(|first| !self.is_late(&first.target)) else {
-                return (Ok(decision), None);
+            let name = match self.first(&decision) {
+                Some(_) => name(ledger),
+                None => return (Ok(decision), None),
             };
-            let name = match name(ledger) {
-                Ok(name) => name,
-                Err(error) => return (Err(error), None),
-            };
-            let removed = decision.removed.iter();
-            let removed = removed.map(|one| (one.target.name.clone(), one.reason.text.clone()));
-            let start = Start {
-                why: show::line(first, &decision.why),
-                need: self.question.need.clone(),
-                removed: removed.collect(),
-                repository: self.question.repository.clone(),
-                profile: self.profile.clone(),
-                size: Some(first.size.value.clone()),
-                is_unnamed: self.is_unnamed,
-                wanted,
-                until: Some(first.commitment.ends()),
-                // Nobody has to do anything where it is not known, but it is said.
-                ends: Some(first.ends.clone().unwrap_or_default()),
-                commitment: Commitment {
-                    available: (decision.ranked.iter())
-                        .map(|one| one.target.name.clone())
-                        .collect(),
-                    ..first.commitment.clone()
-                },
-                ..Start::new(&name, self.question.now)
-            };
-            (Ok(decision), Some(start))
+            match name {
+                Ok(name) => {
+                    let start = Start {
+                        wanted,
+                        ..Start::new(&name, self.question.now)
+                    };
+                    let start = self.at_first(&decision, start);
+                    (Ok(decision), start)
+                }
+                Err(error) => (Err(error), None),
+            }
         })?;
         Ok((decision?, held))
+    }
+
+    /// The same for a start that waited. It is [`Chosen`](starts::State::Chosen) once it has a place.
+    ///
+    /// # Errors
+    /// When nothing can be written, or it was given up.
+    pub fn reserve_for(&self, held: &mut Held) -> Result<Decision, String> {
+        held.decide(|ledger, start| {
+            let decision = self.decide(ledger);
+            let start = self.at_first(&decision, start.clone());
+            (decision, start)
+        })
+    }
+
+    /// Note a new start that waits, unless its place is there by now. `name` gives it one that is
+    /// free.
+    ///
+    /// # Errors
+    /// When nothing can be written, or there is no name.
+    pub fn wait(
+        &self,
+        wanted: Box<crate::cli::Create>,
+        waits: Waits,
+        name: impl FnOnce(&Ledger) -> Result<String, String>,
+    ) -> Result<Held, String> {
+        let (error, held) = self.starts.reserve(0, |ledger| match name(ledger) {
+            Ok(name) => {
+                let start = Start {
+                    state: starts::State::Waiting,
+                    wanted: Some(wanted),
+                    waits: Some(Waits {
+                        number: ledger.next_number(),
+                        ..waits
+                    }),
+                    repository: self.question.repository.clone(),
+                    profile: self.profile.clone(),
+                    need: self.question.need.clone(),
+                    is_unnamed: self.is_unnamed,
+                    ..Start::new(&name, self.question.now)
+                };
+                (None, Some(start))
+            }
+            Err(error) => (Some(error), None),
+        })?;
+        held.ok_or_else(|| error.unwrap_or_default())
+    }
+
+    /// The place that a start takes, unless it has [to be asked again](Self::ask_again).
+    fn first<'d>(&self, decision: &'d Decision) -> Option<&'d decide::Candidate> {
+        let first = decision.ranked.first();
+        first.filter(|first| !self.is_late(&first.target))
+    }
+
+    /// A start with what is reserved at the first place.
+    fn at_first(&self, decision: &Decision, start: Start) -> Option<Start> {
+        let first = self.first(decision)?;
+        let removed = decision.removed.iter();
+        let removed = removed.map(|one| (one.target.name.clone(), one.reason.text.clone()));
+        Some(Start {
+            state: starts::State::Chosen,
+            why: show::line(first, &decision.why),
+            need: self.question.need.clone(),
+            removed: removed.collect(),
+            repository: self.question.repository.clone(),
+            profile: self.profile.clone(),
+            size: Some(first.size.value.clone()),
+            is_unnamed: self.is_unnamed,
+            until: Some(first.commitment.ends()),
+            // Nobody has to do anything where it is not known, but it is said.
+            ends: Some(first.ends.clone().unwrap_or_default()),
+            commitment: Commitment {
+                available: (decision.ranked.iter())
+                    .map(|one| one.target.name.clone())
+                    .collect(),
+                ..first.commitment.clone()
+            },
+            ..start
+        })
     }
 
     fn is_late(&self, target: &Target) -> bool {
@@ -495,10 +562,10 @@ impl Search<'_> {
     }
 
     /// This place failed, so that another one is taken.
-    pub fn refuse(&mut self, target: &str, why: String) {
+    pub fn refuse(&mut self, target: &str, why: String, was_full: bool) {
         if let Some(told) = self.told.get_mut(target) {
             told.cannot = Some(why);
-            told.was_tried = true;
+            told.was_full = Some(was_full);
             // It may have told that there is room.
             let target = self.places.targets.iter().find(|one| one.name == target);
             if let Some(target) = target {
@@ -507,11 +574,16 @@ impl Search<'_> {
         }
     }
 
+    /// Go to the best place, as the user says so, whatever is against it.
+    pub const fn insist_on_any(&mut self) {
+        self.places.chosen = Chosen::Typed;
+        self.question.chosen = Chosen::Typed;
+    }
+
     /// Go to this place, as the user says so, whatever is against it.
     pub fn insist(&mut self, target: &Target) {
         self.places.targets = vec![target.clone()];
-        self.places.chosen = Chosen::Typed;
-        self.question.chosen = Chosen::Typed;
+        self.insist_on_any();
     }
 }
 

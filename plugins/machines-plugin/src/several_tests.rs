@@ -10,6 +10,11 @@ pub(super) async fn does(fakes: &Fakes, words: &[&str]) -> Result<(), String> {
 }
 
 pub async fn does_with(settings: &Settings, fakes: &Fakes, words: &[&str]) -> Result<(), String> {
+    exits_with(settings, fakes, words).await.map(drop)
+}
+
+/// The exit status.
+pub async fn exits_with(settings: &Settings, fakes: &Fakes, words: &[&str]) -> Result<u8, String> {
     let words = std::iter::once("machine").chain(words.iter().copied());
     let cli = Cli::try_parse_from(words).expect("command");
     let client = BcodeClient::default_endpoint_without_runtime_context();

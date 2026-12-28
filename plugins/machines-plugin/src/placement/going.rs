@@ -81,6 +81,8 @@ fn against(
         told: &[(target.name.clone(), told)].into(),
         commitments: &others,
         unread: &ledger.unread,
+        // It has its place, or only takes it back.
+        kept: &std::collections::BTreeMap::new(),
     };
     decide::against_going_on(&facts, &target, new)
 }

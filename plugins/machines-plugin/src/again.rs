@@ -434,7 +434,9 @@ fn places(search: &Search<'_>) -> Vec<(Target, bool)> {
     let decision = search.decide(&ledger);
     let is_full = |decision: &Decision, name: &str| {
         let mut removed = decision.removed.iter();
-        removed.any(|one| one.target.name == name && matches!(one.reason.kind, Kind::Limit { .. }))
+        removed.any(|one| {
+            one.target.name == name && matches!(one.reason.kind, Kind::Limit { .. } | Kind::Full)
+        })
     };
     let has_room = |name: &str| decision.ranked.iter().any(|one| one.target.name == name);
     let ranked = search.decide_without_limits(&ledger).ranked.into_iter();
