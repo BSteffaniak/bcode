@@ -90,7 +90,7 @@ After that, an hour costs $0.09 for each processor, and a GB $0.07 a month. Thes
 Bcode counts every machine until GitHub stops it, 12 hours after its start. What is left has to last for this one
 and for all others of the account that run, before a machine is made, started or used. So a new one of the usual size
 needs 24 free core-hours, and one with 8 processors 96. While Bcode checks that and GitHub makes the machine, other
-commands of this computer wait.
+commands of this computer wait, for four minutes at most.
 
 A machine is also refused when GitHub does not tell what is left or who would pay, or when an organization would.
 One that already runs can still be used when only the balance is not known, so that you can save your work. Bcode's

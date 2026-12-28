@@ -1,7 +1,7 @@
 //! What Bcode needs to choose where a machine runs, and to make it at most once.
 use crate::{
     account::{Account, CORE_HOUR, COST_UNKNOWN, GB_MONTH},
-    codespaces::{Codespace, Codespaces, cores_of, mark, shortened, size_of},
+    codespaces::{ASKING, Codespace, Codespaces, cores_of, mark, shortened, size_of},
     gh::{Failure, MISSING, NOT_PAID, NOT_SIGNED_IN, UNSUPPORTED},
     offers::CORES,
     place::{BLANK, Place},
@@ -148,7 +148,10 @@ impl Codespaces {
             name: shortened(&request.machine.name),
             ..request.machine.clone()
         };
-        let start = match self.prepared(&wanted, Some(&mark(&request.attempt))).await {
+        let left = || Duration::from_secs(request.create_before.saturating_sub(now()));
+        let until = tokio::time::Instant::now() + left().min(ASKING);
+        let mark = mark(&request.attempt);
+        let start = match self.prepared(&wanted, Some(&mark), until).await {
             Ok(start) => start,
             // Nothing was asked for yet.
             Err(failure) => {
@@ -160,11 +163,11 @@ impl Codespaces {
                 return refuse(reason, &failure.message);
             }
         };
-        let left = request.create_before.saturating_sub(now());
-        if left == 0 {
+        let left = left();
+        if left.is_zero() {
             return refuse(Refused::None, "it was too late to make a machine");
         }
-        match self.begin(&start, Duration::from_secs(left)).await {
+        match self.begin(&start, left).await {
             Ok(machine) => Ok(AttemptResult::made(machine)),
             Err(failure) => match refused(&failure) {
                 Some(reason) => refuse(reason, &failure.message),

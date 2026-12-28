@@ -14,11 +14,12 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::{
-    fs::File,
+    fs::{File, TryLockError},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
+use tokio::time::Instant;
 
 /// The shortest and the longest time without use after which GitHub stops a codespace, in minutes.
 const IDLE: (u64, u64) = (5, 240);
@@ -34,9 +35,14 @@ const MOST: usize = 48;
 const MOST_NAMED: usize = MOST - " [bcode 12345678]".len();
 /// Of what GitHub returns at once, the most there can be.
 const PAGE: usize = 100;
-/// How long one may take to be off before it can start again, and how often to look. It took more than
-/// two minutes, and whoever asks waits for five.
-const STOPPING: (Duration, Duration) = (Duration::from_mins(4), Duration::from_secs(2));
+/// Whoever asks waits for five minutes. So GitHub is asked for a machine within four, whatever comes
+/// before that: other commands of this computer, checks, and one that is still stopping, which took
+/// more than two.
+pub const ASKING: Duration = Duration::from_mins(4);
+/// How long GitHub has to answer the latest question.
+const ANSWERING: Duration = Duration::from_secs(50);
+/// How often to look whether one that is stopping is off, and whether another command is done.
+const LOOKING: (Duration, Duration) = (Duration::from_secs(2), Duration::from_millis(200));
 /// Where a codespace keeps what happened as it was made, which `gh codespace logs` reads too.
 const LOG: &str = "/workspaces/.codespaces/.persistedshare/creation.log";
 
@@ -317,6 +323,26 @@ pub struct Start {
     _alone: Option<File>,
 }
 
+/// Until when GitHub is asked for a machine that is wanted now.
+fn latest() -> Instant {
+    Instant::now() + ASKING
+}
+
+/// How long to wait for the answer to what is asked for now, and until then at the latest.
+fn answer(until: Instant) -> Duration {
+    let left = (until + ANSWERING).saturating_duration_since(Instant::now());
+    left.min(CREATING)
+}
+
+/// What only asks, and is given up when it takes longer.
+async fn in_time<T>(
+    until: Instant,
+    asked: impl Future<Output = Result<T, Failure>>,
+) -> Result<T, Failure> {
+    let late = |_| Failure::failed("GitHub took too long to answer");
+    tokio::time::timeout_at(until, asked).await.map_err(late)?
+}
+
 /// A word in the command that OpenSSH gives to a shell. It replaces what follows a `%` itself.
 fn in_command(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''").replace('%', "%%"))
@@ -405,6 +431,7 @@ impl Codespaces {
         &self,
         request: &MachineCreateRequest,
         attempt: Option<&str>,
+        until: Instant,
     ) -> Result<Start, Failure> {
         let unsupported = |message: &str| Failure::new(UNSUPPORTED, message);
         if request.copy_of.is_some() {
@@ -456,7 +483,7 @@ impl Codespaces {
         })?;
         // Before there is something that costs money and cannot be reached.
         self.key().await?;
-        let alone = self.alone().await?;
+        let alone = self.alone(until).await?;
         let all = self.all().await?;
         self.pays(kind.cpus, Use::Create, None, &all).await?;
         let mut body = serde_json::json!({
@@ -484,41 +511,51 @@ impl Codespaces {
     }
 
     pub async fn create(&self, request: &MachineCreateRequest) -> Result<Machine, Failure> {
-        let start = self.prepared(request, None).await?;
-        self.begin(&start, CREATING).await
+        let until = latest();
+        let start = in_time(until, self.prepared(request, None, until)).await?;
+        self.begin(&start, answer(until)).await
     }
 
     /// Wait until no other process on this computer checks what is left and then uses it, and keep
     /// them out while the file is open. Two could count on the same hours otherwise.
-    async fn alone(&self) -> Result<Option<File>, Failure> {
+    async fn alone(&self, until: Instant) -> Result<Option<File>, Failure> {
         if (self.settings)()?.allow_paid {
             return Ok(None);
         }
-        let home = self.home.clone();
-        let lock = move || {
-            bcode_confined_fs::create_private_dir_all(&home)?;
-            let file = File::create(home.join("lock"))?;
-            file.lock()?;
-            Ok(file)
-        };
-        let locked = tokio::task::spawn_blocking(lock).await;
-        let locked = locked.map_err(std::io::Error::other).flatten();
         let failed =
             |error: std::io::Error| Failure::failed(format!("{}: {error}", self.home.display()));
-        locked.map(Some).map_err(failed)
+        bcode_confined_fs::create_private_dir_all(&self.home).map_err(failed)?;
+        let file = File::create(self.home.join("lock")).map_err(failed)?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(file)),
+                Err(TryLockError::Error(error)) => return Err(failed(error)),
+                Err(TryLockError::WouldBlock) if Instant::now() + LOOKING.1 > until => {
+                    return Err(Failure::failed(
+                        "another command on this computer is still creating or starting a codespace; \
+                         try again when it is done",
+                    ));
+                }
+                Err(TryLockError::WouldBlock) => tokio::time::sleep(LOOKING.1).await,
+            }
+        }
     }
 
-    async fn turn(&self, id: &str, how: &str) -> Result<Machine, Failure> {
+    async fn turn(&self, id: &str, how: &str, limit: Duration) -> Result<Machine, Failure> {
         let path = format!("user/codespaces/{id}/{how}");
-        let turned = self.gh.call("POST", &path, None, CREATING).await?;
+        let turned = self.gh.call("POST", &path, None, limit).await?;
         parsed::<Codespace>(&turned).map(|one| one.machine())
     }
 
     /// The time without use after which it stops stays as it was when it was made.
     pub async fn start(&self, id: &str) -> Result<Machine, Failure> {
-        let until = tokio::time::Instant::now() + STOPPING.0;
-        let _alone = self.alone().await?;
-        let all = self.all().await?;
+        self.start_by(id, latest()).await
+    }
+
+    /// Start it, and ask GitHub for that until then at the latest.
+    pub async fn start_by(&self, id: &str, until: Instant) -> Result<Machine, Failure> {
+        let _alone = self.alone(until).await?;
+        let all = in_time(until, self.all()).await?;
         let one = found(&all, id)?;
         let machine = one.machine();
         if matches!(
@@ -527,24 +564,23 @@ impl Codespaces {
         ) {
             return Ok(machine);
         }
-        self.pays_if_own(one, Use::Start, &all).await?;
+        in_time(until, self.pays_if_own(one, Use::Start, &all)).await?;
         // GitHub takes one that is stopping for one that runs, and answers 409.
         let mut machine = machine;
         loop {
             if machine.state != MachineState::Stopping {
-                match self.turn(id, "start").await {
-                    Err(failure) if failure.status == Some(409) => {
-                        if tokio::time::Instant::now() > until {
-                            return Err(failure);
-                        }
-                    }
+                match self.turn(id, "start", answer(until)).await {
+                    Err(failure) if failure.status == Some(409) => {}
                     turned => return turned,
                 }
-            } else if tokio::time::Instant::now() > until {
-                return Err(Failure::failed("GitHub is still stopping it"));
             }
-            tokio::time::sleep(STOPPING.1).await;
-            machine = self.get(id).await?;
+            if Instant::now() + LOOKING.0 > until {
+                return Err(Failure::failed(
+                    "GitHub is still stopping it; try again in some minutes",
+                ));
+            }
+            tokio::time::sleep(LOOKING.0).await;
+            machine = in_time(until, self.get(id)).await?;
             if matches!(
                 machine.state,
                 MachineState::Running | MachineState::Starting
@@ -578,7 +614,7 @@ impl Codespaces {
         ) {
             return Ok(machine);
         }
-        self.turn(id, "stop").await
+        self.turn(id, "stop", CREATING).await
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), Failure> {

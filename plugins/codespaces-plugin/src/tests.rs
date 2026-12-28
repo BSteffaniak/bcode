@@ -820,6 +820,33 @@ async fn one_that_is_still_stopping_starts_once_it_is_off() {
 }
 
 #[tokio::test]
+async fn a_start_ends_in_time_whatever_it_waits_for() {
+    let fake = Fake::new();
+    let codespaces = fake.codespaces();
+    let within = |millis| tokio::time::Instant::now() + Duration::from_millis(millis);
+    let starts = || {
+        let calls = fake.calls();
+        calls.iter().filter(|call| call.contains("/start")).count()
+    };
+    // Another command is at it.
+    std::fs::create_dir(fake.at("home")).expect("made");
+    let other = std::fs::File::create(fake.at("home/lock")).expect("lock");
+    other.lock().expect("locked");
+    let refused = codespaces.start_by("off-1", within(500)).await;
+    let message = refused.expect_err("too late").message;
+    assert!(message.contains("another command"), "{message}");
+    assert_eq!(starts(), 0);
+    other.unlock().expect("unlocked");
+    // GitHub still stops it, and there is no time to ask again.
+    fake.put("still-on", "");
+    let refused = codespaces.start_by("off-1", within(1900)).await;
+    let message = refused.expect_err("too late").message;
+    assert!(message.contains("still stopping"), "{message}");
+    assert_eq!(starts(), 1);
+    codespaces.start("off-1").await.expect("started");
+}
+
+#[tokio::test]
 async fn the_repository_is_where_github_put_it() {
     let fake = Fake::new();
     let projects = fake.codespaces().projects("runs-1").await.expect("told");
