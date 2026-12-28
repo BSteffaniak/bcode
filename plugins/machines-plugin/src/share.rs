@@ -9,6 +9,7 @@ use crate::{
     github::{self, Github},
     providers::Provider,
     setup::{archive, home_paths, login, quote, remote},
+    sign_ins::older::Copies,
     written,
 };
 use base64::Engine as _;
@@ -95,6 +96,8 @@ pub struct Share {
     email: Option<String>,
     configuration: Option<Configuration>,
     pub github: Option<Github>,
+    /// Whether that is a copy which the user did not name.
+    pub is_copy: bool,
     /// What there is to say about the sign-in to GitHub.
     pub note: Option<String>,
     /// The machine may have settings that it was created with and that are not in here.
@@ -132,6 +135,7 @@ impl Share {
         config: &MachinesConfig,
         instructions: &[String],
         layers: &[&str],
+        copies: Copies,
     ) -> Result<Self, String> {
         let inherits = config.inherits();
         let author = config.git_author != Some(false);
@@ -155,8 +159,9 @@ impl Share {
                 }
             }
         }
-        let chosen = github::choose(config).await?;
+        let chosen = github::choose(config, copies).await?;
         (share.github, share.note) = (chosen.github, chosen.note);
+        share.is_copy = chosen.is_copy;
         Ok(share)
     }
 

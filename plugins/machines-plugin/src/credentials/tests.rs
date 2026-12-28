@@ -537,6 +537,12 @@ async fn an_exposed_one_ends_first_and_then_goes_from_machines() {
     assert_eq!(service.asked_to_end(), Vec::<String>::new());
 }
 
+/// Of a machine that may get a copy.
+const COPIES: crate::sign_ins::older::Copies = crate::sign_ins::older::Copies {
+    allowed: true,
+    by_rule: false,
+};
+
 /// What new machines get, where this computer has its own sign-in too.
 async fn sign_in_of_new_ones(choice: Option<crate::config::GithubSignIn>) -> Option<String> {
     let config = crate::config::MachinesConfig {
@@ -548,7 +554,7 @@ async fn sign_in_of_new_ones(choice: Option<crate::config::GithubSignIn>) -> Opt
         login: None,
     };
     let here = async { Ok(Some((own, true))) };
-    let chosen = crate::github::choose_with(&config, here).await;
+    let chosen = crate::github::choose_with(&config, COPIES, here).await;
     chosen.expect("a choice").github.map(|github| github.token)
 }
 
@@ -558,7 +564,7 @@ async fn why_machines_get_no_sign_in_is_returned() {
     let service = Service::new(&fleet, Slot::Github);
     let note = async |here| {
         let config = crate::config::MachinesConfig::default();
-        let chosen = crate::github::choose_with(&config, async { here }).await;
+        let chosen = crate::github::choose_with(&config, COPIES, async { here }).await;
         let chosen = chosen.expect("a choice");
         assert!(chosen.github.is_none());
         chosen.note

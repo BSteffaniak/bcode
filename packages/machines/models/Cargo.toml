@@ -22,6 +22,7 @@ bcode_bpdl_build = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+tempfile   = { workspace = true }
 
 [features]
 default          = []

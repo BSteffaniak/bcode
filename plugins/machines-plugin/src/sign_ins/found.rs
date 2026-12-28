@@ -1,0 +1,156 @@
+//! What the enabled plugins have sign-ins for, and which of them this computer has.
+use crate::{
+    cli::{printable, printable_lines},
+    providers::{DESCRIBE_LIMIT, Host, call},
+};
+use bcode_machine_models::agent::{
+    AgentProgram, FoundSignIn, PackRequest, PackedSettings, PackedSignIn, SettingsRequest,
+    client as api,
+};
+use futures_util::future::{join, join_all};
+use std::collections::BTreeSet;
+
+/// The longest name of a sign-in. It is part of paths on machines.
+const LONGEST: usize = 64;
+
+/// One sign-in, with the plugin that owns it.
+#[derive(Clone, Debug)]
+pub struct Found {
+    plugin: String,
+    pub told: FoundSignIn,
+}
+
+/// The same of an agent's program.
+#[derive(Clone, Debug)]
+pub struct Program {
+    plugin: String,
+    pub told: AgentProgram,
+}
+
+/// Everything that plugins told.
+#[derive(Clone, Debug, Default)]
+pub struct All {
+    pub sign_ins: Vec<Found>,
+    pub programs: Vec<Program>,
+    /// Why something may be missing.
+    pub problems: Vec<String>,
+}
+
+/// Whether this can be part of a path and of a shell command without a quote.
+pub fn is_name(name: &str) -> bool {
+    let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
+    !name.is_empty() && name.len() <= LONGEST && !name.starts_with('-') && name.bytes().all(plain)
+}
+
+/// Texts of a plugin as they may be shown in a terminal.
+fn shown(mut told: FoundSignIn) -> FoundSignIn {
+    let clean = |text: Option<String>| text.as_deref().map(printable);
+    told.title = printable(&told.title);
+    told.reason = clean(told.reason);
+    told.account = clean(told.account);
+    told.sign_in = clean(told.sign_in);
+    told.sign_in_there = clean(told.sign_in_there);
+    for way in &mut told.ways {
+        way.risk = clean(way.risk.take());
+        way.missing = clean(way.missing.take());
+        way.fix = clean(way.fix.take());
+    }
+    told
+}
+
+/// Ask every plugin at once. One that fails or is slow hides none of the others.
+pub async fn ask(host: &dyn Host, plugins: &[String]) -> All {
+    let answers = join_all(plugins.iter().map(|plugin| async move {
+        let both = join(
+            call::<api::DescribeEndpoint>(host, plugin, &()),
+            call::<api::FindEndpoint>(host, plugin, &()),
+        );
+        (plugin, tokio::time::timeout(DESCRIBE_LIMIT, both).await)
+    }))
+    .await;
+    let mut all = All::default();
+    let mut names = BTreeSet::new();
+    let mut harnesses = BTreeSet::new();
+    for (plugin, answer) in answers {
+        let Ok((described, found)) = answer else {
+            all.problems.push(format!("{plugin} did not answer"));
+            continue;
+        };
+        let mut problem = |message: &str| {
+            all.problems
+                .push(format!("{plugin}: {}", printable_lines(message)));
+        };
+        match described {
+            Ok(described) => {
+                for told in described.programs {
+                    if harnesses.insert(told.harness.clone()) {
+                        let plugin = plugin.clone();
+                        all.programs.push(Program { plugin, told });
+                    }
+                }
+            }
+            Err(error) => problem(&error.message),
+        }
+        match found {
+            Ok(found) => {
+                for told in found.sign_ins {
+                    if !is_name(&told.name) {
+                        problem("it has a sign-in whose name cannot be used");
+                    } else if names.insert(told.name.clone()) {
+                        all.sign_ins.push(Found {
+                            plugin: plugin.clone(),
+                            told: shown(told),
+                        });
+                    } else {
+                        problem(&format!("another plugin has the sign-in {}", told.name));
+                    }
+                }
+            }
+            Err(error) => problem(&error.message),
+        }
+    }
+    all
+}
+
+impl All {
+    /// The program that a harness runs.
+    pub fn program(&self, harness: &str) -> Option<&Program> {
+        let mut programs = self.programs.iter();
+        programs.find(|program| program.told.harness == harness)
+    }
+
+    /// The sign-in of this name.
+    pub fn sign_in(&self, name: &str) -> Option<&Found> {
+        self.sign_ins.iter().find(|found| found.told.name == name)
+    }
+}
+
+impl Program {
+    /// Have the plugin write the settings that machines may have.
+    pub async fn settings(
+        &self,
+        host: &dyn Host,
+        directory: String,
+    ) -> Result<PackedSettings, String> {
+        let request = SettingsRequest {
+            harness: self.told.harness.clone(),
+            directory,
+        };
+        let request = api::SettingsRequest { request };
+        let packed = call::<api::SettingsEndpoint>(host, &self.plugin, &request).await;
+        packed.map_err(|error| printable_lines(&error.message))
+    }
+}
+
+impl Found {
+    /// Have the plugin write what a machine needs.
+    pub async fn pack(
+        &self,
+        host: &dyn Host,
+        request: PackRequest,
+    ) -> Result<PackedSignIn, String> {
+        let request = api::PackRequest { request };
+        let packed = call::<api::PackEndpoint>(host, &self.plugin, &request).await;
+        packed.map_err(|error| format!("{}: {}", self.told.title, printable_lines(&error.message)))
+    }
+}

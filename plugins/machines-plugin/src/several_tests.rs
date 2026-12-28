@@ -245,6 +245,9 @@ fn a_machine_without_a_note_gets_one_only_when_nothing_can_go_away_unseen() {
                 ..Record::default()
             },
             given: given.to_owned(),
+            harness: None,
+            had_github: false,
+            sign_ins: None,
         };
         wares.note_none(agreed);
         wares.record.layer

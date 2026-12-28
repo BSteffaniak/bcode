@@ -97,6 +97,7 @@ fn everything() -> Share {
             token: "gho_secret".to_owned(),
             login: Some("me".to_owned()),
         }),
+        is_copy: false,
         note: None,
         credentials: vec![
             credential(
@@ -378,7 +379,7 @@ async fn unusable_instructions_show_before_there_is_a_machine() {
             instructions: vec![path],
             ..MachinesConfig::default()
         };
-        Share::read(&config, &[], &[]).await
+        Share::read(&config, &[], &[], Copies::default()).await
     };
     assert!(read(None).await.is_err());
     assert!(read(Some(&[0xff])).await.is_err());
@@ -666,7 +667,9 @@ async fn settings_of_one_machine_alone_stay_with_it() {
             github: Some(config::GithubSignIn::None),
             ..MachinesConfig::default()
         };
-        let share = Share::read(&config, &[], layers).await.expect("share");
+        let share = Share::read(&config, &[], layers, Copies::default())
+            .await
+            .expect("share");
         let settings = share
             .configuration
             .map_or_else(String::new, |it| it.settings);

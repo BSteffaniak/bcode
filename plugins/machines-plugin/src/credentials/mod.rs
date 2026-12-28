@@ -28,7 +28,8 @@ use bcode_machine_models::{
 use clap::{Args, Subcommand};
 use futures_util::future::BoxFuture;
 use ledger::{Entry, How};
-use placed::{Has, Holder, Secret, Standing, Swapped, survey, swap};
+pub use placed::Secret;
+use placed::{Has, Holder, Standing, Swapped, survey, swap};
 pub use placed::{Slot, given, giving};
 use serde::Serialize;
 use std::{

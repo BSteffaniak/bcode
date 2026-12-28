@@ -2,6 +2,7 @@
 use crate::{
     config::{GithubSignIn, MachinesConfig},
     credentials::{self, Slot},
+    sign_ins::older::Copies,
 };
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, process::Stdio};
@@ -50,28 +51,41 @@ pub struct Chosen {
     pub github: Option<Github>,
     /// Why they get none, where the user may expect one.
     pub note: Option<String>,
+    /// Whether it is this computer's own, which the user did not name.
+    pub is_copy: bool,
 }
 
 impl From<Option<Github>> for Chosen {
     fn from(github: Option<Github>) -> Self {
-        Self { github, note: None }
+        Self {
+            github,
+            ..Self::default()
+        }
     }
 }
 
 /// Settle the sign-in. The broker, when there is one, is set up elsewhere.
-pub async fn choose(config: &MachinesConfig) -> Result<Chosen, String> {
-    choose_with(config, here()).await
+pub async fn choose(config: &MachinesConfig, copies: Copies) -> Result<Chosen, String> {
+    choose_with(config, copies, here()).await
 }
 
 /// The same, where `here` is this computer's sign-in and whether it is an ordinary one.
 pub async fn choose_with(
     config: &MachinesConfig,
+    copies: Copies,
     here: impl Future<Output = Result<Option<(Github, bool)>, String>>,
 ) -> Result<Chosen, String> {
     let none = |note: String| {
         Ok(Chosen {
-            github: None,
             note: Some(format!("GitHub: {note}")),
+            ..Chosen::default()
+        })
+    };
+    let copy = |github| {
+        Ok(Chosen {
+            github: Some(github),
+            note: None,
+            is_copy: true,
         })
     };
     match config.github {
@@ -84,6 +98,11 @@ pub async fn choose_with(
             "no GitHub sign-in for machines is saved; run `bcode machine github-login` first"
                 .to_owned()
         }),
+        Some(GithubSignIn::Host) if copies.by_rule => match here.await {
+            Ok(Some((github, _))) => copy(github),
+            Ok(None) => none("`gh` is not signed in here".to_owned()),
+            Err(error) => none(format!("machines are not signed in: {error}")),
+        },
         Some(GithubSignIn::Host) => here
             .await?
             .map(|(github, _)| Some(github).into())
@@ -102,7 +121,12 @@ pub async fn choose_with(
             }
             // Without one, machines work as before, so nothing here stops them.
             match here.await {
-                Ok(Some((github, true))) => Ok(Some(github).into()),
+                Ok(Some((github, true))) if copies.allowed => copy(github),
+                Ok(Some((_, true))) => none(
+                    "this kind of machine gets no copy of your sign-in here. Run `bcode machine \
+                     github-login` once for a sign-in that machines use."
+                        .to_owned(),
+                ),
                 Ok(Some((_, false))) => none(
                     "your sign-in here may do more than work on code, such as administer your \
                      account, so machines do not get it. Run `bcode machine github-login` once for \
@@ -267,12 +291,19 @@ mod tests {
             github: Some(github),
             ..MachinesConfig::default()
         };
-        assert_eq!(choose(&config(GithubSignIn::None)).await, Ok(None.into()));
-        assert!(choose(&config(GithubSignIn::Broker)).await.is_err());
+        assert_eq!(
+            choose(&config(GithubSignIn::None), Copies::default()).await,
+            Ok(None.into())
+        );
+        assert!(
+            choose(&config(GithubSignIn::Broker), Copies::default())
+                .await
+                .is_err()
+        );
         let untrusted = MachinesConfig {
             inherit: Some(false),
             ..MachinesConfig::default()
         };
-        assert_eq!(choose(&untrusted).await, Ok(None.into()));
+        assert_eq!(choose(&untrusted, Copies::default()).await, Ok(None.into()));
     }
 }

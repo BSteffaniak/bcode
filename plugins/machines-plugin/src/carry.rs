@@ -14,13 +14,15 @@ use crate::{
     },
     providers::{Provider, Providers},
     record::{self, Named, Record},
-    rest, stores,
+    rest,
+    sign_ins::rules::Way,
+    stores,
     work::{self, Work},
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::Machine;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
     process::Stdio,
     time::Duration,
@@ -417,6 +419,7 @@ pub fn like(
         need: typed.need,
         hours: asked.hours.or(record.hours),
         claude: record.claude,
+        sign_in: record.ways.clone().into_iter().collect(),
         agent: record.agent.clone(),
         yes: asked.yes,
         ..Fresh::default()
@@ -426,9 +429,20 @@ pub fn like(
         fresh,
         told: record.instructions.clone(),
         layer: record.layer.clone(),
+        harnesses: record.harnesses.clone(),
+        may_copy: allowed_copies(record),
         origin: record.origin.clone(),
         ..Create::default()
     }
+}
+
+/// The sign-ins of which a machine was allowed a copy. The one that goes on with its work may have
+/// them too.
+fn allowed_copies(record: &Record) -> BTreeSet<String> {
+    let placed = record.sign_ins.iter();
+    let copied = placed.filter(|(_, placed)| placed.way == Some(Way::Copy));
+    let copied = copied.map(|(name, _)| name.clone());
+    copied.chain(record.may_copy.iter().cloned()).collect()
 }
 
 /// Whether work waits that moves on by itself.

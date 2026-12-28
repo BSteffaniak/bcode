@@ -8,7 +8,7 @@ use crate::{
     claude::{self, ClaudeSignIn, SignIn},
     config::{self, AgentConfig, MachinesConfig, Settings},
     copy,
-    credentials::{self, Slot},
+    credentials::{self, Secret, Slot},
     ending::{self, Agreed, Lost},
     find::{Answers, Looked, Purpose, all_machines, find, look_up, missing},
     held, install,
@@ -32,6 +32,12 @@ use crate::{
     record::{self, Claim, Named, Record},
     rest, run, service, setup,
     share::{self, Share},
+    sign_ins::{
+        bring::{Bringing, where_to},
+        consent,
+        older::{self, Copies},
+        rules::{ChosenWays, chosen_ways},
+    },
     stores, talk,
     task::{self, NotGiven},
     timing, unsaved,
@@ -278,6 +284,9 @@ enum Operation {
         /// What Claude Code signs in with there.
         #[arg(long, value_name = "SIGN_IN")]
         claude: Option<ClaudeSignIn>,
+        /// How it uses a sign-in of yours: `relay`, `token`, `copy` or `none`. May be repeated.
+        #[arg(long, value_name = "NAME=WAY", value_parser = chosen_ways)]
+        sign_in: Vec<ChosenWays>,
         /// Do not ask, whatever is replaced.
         #[arg(long, short)]
         yes: bool,
@@ -444,6 +453,11 @@ pub(crate) struct Create {
     /// Settings that a machine before it was given alone.
     #[arg(skip)]
     pub layer: Option<String>,
+    /// The harnesses whose agents worked on it, and the copies of sign-ins that it was allowed.
+    #[arg(skip)]
+    pub harnesses: BTreeSet<String>,
+    #[arg(skip)]
+    pub may_copy: BTreeSet<String>,
     /// Give this task to an agent there when the machine is ready.
     #[arg(long, value_name = "TEXT", conflicts_with_all = ["task_file", "no_setup"])]
     pub task: Option<String>,
@@ -536,6 +550,10 @@ pub(crate) struct Fresh {
     /// broker].
     #[arg(long, value_name = "SIGN_IN")]
     pub claude: Option<ClaudeSignIn>,
+    /// How it uses a sign-in of yours: `relay` through your broker, `token` made for machines, `copy`
+    /// or `none`. `bcode accounts` shows their names. May be repeated.
+    #[arg(long, value_name = "NAME=WAY", value_parser = chosen_ways)]
+    pub sign_in: Vec<ChosenWays>,
     /// File whose text every agent there is given, besides those in the configuration. `-` is
     /// standard input. May be repeated.
     #[arg(long, value_name = "FILE")]
@@ -1055,8 +1073,12 @@ async fn do_with(
             name,
             profile,
             claude,
+            sign_in,
             yes,
-        } => set_up_again(providers, settings, &name, profile.as_deref(), claude, yes).await,
+        } => {
+            let chosen = (claude, sign_in);
+            set_up_again(providers, settings, &name, profile.as_deref(), chosen, yes).await
+        }
         Operation::Sync {
             which,
             as_given,
@@ -1138,13 +1160,13 @@ async fn reuse(providers: &Providers<'_>, name: &str, may: bool) -> Result<(), S
     Ok(())
 }
 
-/// Set a machine up again, with another profile or sign-in of Claude Code if one is given.
+/// Set a machine up again, with another profile or other sign-ins if any are given.
 async fn set_up_again(
     providers: &Providers<'_>,
     settings: &Settings,
     name: &str,
     profile: Option<&str>,
-    claude: Option<ClaudeSignIn>,
+    (claude, ways): (Option<ClaudeSignIn>, Vec<ChosenWays>),
     yes: bool,
 ) -> Result<(), String> {
     let (provider, machine) = find(providers, name).await?;
@@ -1154,6 +1176,9 @@ async fn set_up_again(
         record.profile = settings.profile(profile)?;
     }
     record.claude = claude.or(record.claude);
+    // What was refused is asked again, as the user may want it now.
+    record.no_copy.clear();
+    record.ways.extend(ways);
     let wares = Wares::read(settings, provider, record, false).await?;
     wares.may_replace()?;
     wares.agree(provider, &machine, SET_UP, yes).await?;
@@ -1362,7 +1387,7 @@ pub(crate) async fn started(
     machine: Machine,
 ) -> Result<Machine, String> {
     let machine = wait(provider, machine).await?;
-    refresh_one(client, settings, provider, &machine).await;
+    refresh_one(client, settings, provider, &machine, None).await;
     // It ended with the machine.
     keep_work(client, settings, provider, &machine).await;
     Ok(machine)
@@ -1587,6 +1612,12 @@ pub(crate) struct Wares {
     given: String,
     /// Whether a machine that has something already may be sent this in place of it.
     may_be_sent: bool,
+    /// A harness that was chosen for what is about to be done there.
+    harness: Option<String>,
+    /// Whether it may have a copy of the sign-in to GitHub, as one that got it before.
+    had_github: bool,
+    /// What its agents get, once that is settled.
+    sign_ins: Option<Bringing>,
 }
 
 /// The settings that a machine gets only because this command was given them, as TOML.
@@ -1648,8 +1679,108 @@ impl Wares {
                 eprintln!("{}", printable_lines(&told));
             }
         }
-        wares.share.complete().await?;
+        wares.complete(provider).await?;
         Ok(wares)
+    }
+
+    /// The same for a machine that others are copied from. It gets the programs of agents, and is
+    /// signed out in the end.
+    async fn read_to_prepare(
+        settings: &Settings,
+        provider: &Provider<'_>,
+        mut record: Record,
+        chosen: bool,
+    ) -> Result<Self, String> {
+        keep_given(settings, provider, &mut record, chosen)?;
+        let mut wares = Self::read(settings, provider, record, chosen).await?;
+        let programs = Bringing::programs(provider, &wares.config, &wares.record).await;
+        wares.sign_ins = Some(programs);
+        wares.complete(provider).await?;
+        Ok(wares)
+    }
+
+    /// Run the commands that print credentials, and settle with the user what is copied. Doing it
+    /// again asks nothing.
+    async fn complete(&mut self, provider: &Provider<'_>) -> Result<(), String> {
+        self.share.complete().await?;
+        self.agree_to_github(provider)?;
+        if self.sign_ins.is_none() {
+            let harness = self.harness.as_deref();
+            let (config, record) = (&self.config, &mut self.record);
+            let settled = Bringing::settle(
+                provider,
+                config,
+                record,
+                harness,
+                ask_unless_quiet(provider),
+            );
+            self.sign_ins = Some(settled.await?);
+        }
+        Ok(())
+    }
+
+    /// Ask before this computer's sign-in to GitHub is copied, unless the user named it or the machine
+    /// had it before.
+    fn agree_to_github(&mut self, provider: &Provider<'_>) -> Result<(), String> {
+        let name = Slot::Github.kind();
+        let Some(github) = self.share.github.as_ref().filter(|_| self.share.is_copy) else {
+            return Ok(());
+        };
+        if self.had_github || self.record.may_copy.contains(name) {
+            return Ok(());
+        }
+        if !self.record.no_copy.contains(name) {
+            let copy = consent::Copy {
+                name: name.to_owned(),
+                title: "GitHub sign-in of `gh`".to_owned(),
+                account: github.login.clone(),
+                risk: Some("Whoever gets it can change your repositories".to_owned()),
+            };
+            let machine = where_to(provider, &self.record);
+            let said = consent::settle(&[copy], &machine, ask_unless_quiet(provider))?;
+            if said.may.contains(name) {
+                self.record.may_copy.insert(name.to_owned());
+                return Ok(());
+            }
+            if said.refused.is_empty() {
+                eprintln!(
+                    "{machine}: Git is not signed in, because that would copy your sign-in to \
+                     GitHub. Allow it with `bcode accounts allow {name}`."
+                );
+                // So that this is settled the next time.
+                self.record.sent = None;
+            }
+            self.record.no_copy.extend(said.refused);
+        }
+        self.share.github = None;
+        Ok(())
+    }
+
+    /// Bring what the agents need there, and tell what they lack.
+    async fn bring(&mut self, provider: &Provider<'_>, machine: &Machine, again: bool) {
+        let bringing = self.sign_ins.take().unwrap_or_default();
+        let record = &mut self.record;
+        Box::pin(bringing.bring(provider, machine, record, again)).await;
+        if again || self.harness.is_some() {
+            for text in bringing.lacks(&machine.name) {
+                eprintln!("{}: {}", machine.name, printable_lines(&text));
+            }
+        }
+    }
+
+    /// The same for a machine that has everything else.
+    async fn bring_alone(
+        mut self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+    ) -> Result<(), String> {
+        let before = self.record.clone();
+        self.complete(provider).await?;
+        self.bring(provider, machine, false).await;
+        if self.record == before {
+            return Ok(());
+        }
+        record::save(provider, machine, &self.record)
     }
 
     /// The same as [`Self::look`], and tell the user about it.
@@ -1683,18 +1814,27 @@ impl Wares {
         if config.broker.is_none() {
             config.broker = provider.own_broker().await?;
         }
+        let copies: Copies = older::apply(&mut config, &record, &provider.kind)?;
+        // Last, so that no rule sends what has to stay here.
         let (sign_in, held) = held::settle(settings, provider, &mut config, record.claude).await?;
         let given = given(provider, &record, &config, chosen)?;
         let mut share = Share::read(
             &config,
             &record.instructions,
             &[record.layer.as_deref().unwrap_or_default(), &given],
+            copies,
         )
         .await?;
         let is_unsure = (provider.concern.as_ref()).is_some_and(|concern| concern.is_unsure);
         let may_be_sent = !(is_unsure && held.is_some());
         let notes: Vec<_> = held.into_iter().chain(share.note.take()).collect();
         share.note = (!notes.is_empty()).then(|| notes.join("\n"));
+        let had_github = share.github.as_ref().is_some_and(|github| {
+            let held = record.holds.get(Slot::Github.kind());
+            held.map_or(record.sent.is_some(), |held| {
+                held.contains(&Secret::new(&github.token).fingerprint())
+            })
+        });
         share.may_drop_settings = record.layer.is_none();
         record.sent = Some(share.fingerprint(format!("{sign_in:?}").as_bytes())?);
         Ok(Self {
@@ -1704,6 +1844,9 @@ impl Wares {
             record,
             given,
             may_be_sent,
+            harness: None,
+            had_github,
+            sign_ins: None,
         })
     }
 
@@ -1756,7 +1899,7 @@ impl Wares {
     }
 
     async fn set_up(mut self, provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
-        self.share.complete().await?;
+        self.complete(provider).await?;
         if self.config.broker.is_some() {
             let name = record::new_broker_name(provider, machine);
             // Later nobody could tell this name from the identifier, also when what follows fails.
@@ -1782,8 +1925,9 @@ impl Wares {
             let (installed, given) = join(install, settings).await;
             installed.and(given)?;
         }
-        let finish = setup::finish(provider, machine, config, sign_in);
+        let finish = setup::finish(provider, machine, config, sign_in, self.sign_ins.as_ref());
         timing::of("access", finish).await?;
+        self.bring(provider, machine, true).await;
         Box::pin(credentials::given(provider, machine, &mut self.record)).await;
         self.note_none(false);
         record::save(provider, machine, &self.record)
@@ -1813,7 +1957,7 @@ impl Wares {
         agreed: &Agreed,
     ) -> Result<bool, String> {
         self.may_replace()?;
-        self.share.complete().await?;
+        self.complete(provider).await?;
         let shares = self.shares(provider, machine);
         self.giving(provider, machine)?;
         let whole = !shares || self.share.send(provider, machine, agreed).await?;
@@ -1829,6 +1973,7 @@ impl Wares {
         if shares {
             setup::use_new_settings(provider, machine).await?;
         }
+        self.bring(provider, machine, false).await;
         Box::pin(credentials::given(provider, machine, &mut self.record)).await;
         record::save(provider, machine, &self.record)?;
         Ok(whole)
@@ -1838,17 +1983,18 @@ impl Wares {
 /// What a question says is done when a machine is set up.
 const SET_UP: (&str, &str) = ("Set up", "sent");
 
-/// Bring a running machine up to date before it is used. Whatever goes wrong with that is shown,
-/// and the machine is used as it is.
+/// Bring a running machine up to date before it is used, by an agent of `harness` if one is chosen.
+/// Whatever goes wrong with that is shown, and the machine is used as it is.
 async fn refresh(
     client: &BcodeClient,
     providers: &Providers<'_>,
     settings: &Settings,
     name: &str,
+    harness: Option<&str>,
 ) -> Result<(), String> {
     let (provider, machine) = find(providers, name).await?;
     let machine = provider.usable(machine.clone()).unwrap_or(machine);
-    refresh_one(client, settings, provider, &machine).await;
+    refresh_one(client, settings, provider, &machine, harness).await;
     Ok(())
 }
 
@@ -1857,6 +2003,7 @@ pub(crate) async fn refresh_one(
     settings: &Settings,
     provider: &Provider<'_>,
     machine: &Machine,
+    harness: Option<&str>,
 ) {
     let name = &machine.name;
     let _used = rest::using(&provider.info.provider_id, &machine.id);
@@ -1877,13 +2024,15 @@ pub(crate) async fn refresh_one(
     }
     let sent = record.sent.clone();
     let result = match Wares::read(settings, provider, record, false).await {
-        Ok(wares) if wares.record.sent == sent => {
+        Ok(mut wares) if wares.record.sent == sent => {
             if let Some(text) = kept_briefly(name, &wares.record) {
                 eprintln!("{text}");
             }
-            Ok(())
+            wares.harness = harness.map(str::to_owned);
+            wares.bring_alone(provider, machine).await
         }
-        Ok(wares) => {
+        Ok(mut wares) => {
+            wares.harness = harness.map(str::to_owned);
             eprintln!("{name}: sending what changed in your settings");
             let sent = wares.send(provider, machine, &Agreed::nothing()).await;
             if sent == Ok(true) {
@@ -2334,7 +2483,7 @@ async fn prepare(
         profile,
         ..Record::default()
     };
-    let wares = Wares::read_new(settings, owner, record, provider.is_some()).await?;
+    let mut wares = Wares::read_to_prepare(settings, owner, record, provider.is_some()).await?;
     let lifetime_seconds = lifetime(hours.or(wares.config.hours))?;
     let does = preparing(owner, known.as_ref().map(|it| &it.1), lifetime_seconds)?;
     ending::agree_told(&does, ("Prepare", "prepared"), &[(owner, &name)], yes)?;
@@ -2367,9 +2516,10 @@ async fn prepare(
     let (config, sign_in) = (&wares.config, wares.sign_in.as_ref());
     let mut result = setup::send(owner, &machine, config, &wares.share, sign_in).await;
     if result.is_ok() {
-        result = setup::finish(owner, &machine, config, sign_in).await;
+        result = setup::finish(owner, &machine, config, sign_in, None).await;
     }
     if result.is_ok() {
+        wares.bring(owner, &machine, true).await;
         result = layers::apply(owner, &machine, &layers, runs(again)).await;
     }
     if result.is_ok() && installed.is_err() {
@@ -3178,6 +3328,20 @@ fn tell(decided: &mut Option<oneshot::Sender<()>>) {
     }
 }
 
+/// Asks about copies, unless the control panel has the screen.
+fn ask_unless_quiet(
+    provider: &Provider<'_>,
+) -> impl FnOnce(&[consent::Copy], &str) -> consent::Word + use<> {
+    let is_quiet = provider.channels.are_quiet();
+    move |copies, machine| {
+        if is_quiet {
+            consent::Word::Nobody
+        } else {
+            consent::ask(copies, machine)
+        }
+    }
+}
+
 /// The names of all machines that this computer knows of.
 fn names(answers: Answers<'_, '_>) -> BTreeSet<String> {
     let machines = answers
@@ -3486,6 +3650,9 @@ impl Plan<'_, '_> {
             instructions: self.arguments.told.clone(),
             layer: self.arguments.layer.clone(),
             agent: fresh.agent.clone(),
+            ways: fresh.sign_in.iter().cloned().collect(),
+            harnesses: self.arguments.harnesses.clone(),
+            may_copy: self.arguments.may_copy.clone(),
             plain: fresh.plain || self.sought.snapshot.is_some(),
             hours: fresh.hours.or(placed.hours),
             stays_on: fresh.idle.stay_on == Some(true),
@@ -3683,7 +3850,7 @@ pub(crate) async fn give_task(
     rest::start_if_stopping(provider, &machine).await?;
     let reached_for = For::Agent;
     let (_used, machine) = rest::keep_running(provider, &machine, reached_for).await?;
-    refresh(client, providers, settings, &name).await?;
+    refresh(client, providers, settings, &name, fresh.agent.harness()).await?;
     start_task(
         settings,
         provider,
@@ -3750,7 +3917,7 @@ async fn open_on(
         // Its settings are sent before it is shown, and it has to run for that.
         let (provider, machine) = find(providers, &name).await?;
         rest::start_if_stopping(provider, &machine).await?;
-        refresh(client, providers, settings, &name).await?;
+        refresh(client, providers, settings, &name, fresh.agent.harness()).await?;
         return open(providers, &name, at, session).await;
     }
     let new = Create {

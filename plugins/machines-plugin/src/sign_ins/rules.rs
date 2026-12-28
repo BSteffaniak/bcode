@@ -72,6 +72,28 @@ pub struct Rule {
     pub copy_to: Option<Vec<Trait>>,
 }
 
+/// The ways that one machine may use a sign-in in, by its name.
+pub type ChosenWays = (String, Vec<Way>);
+
+/// Read `NAME=WAY`, where several ways are separated by commas.
+///
+/// # Errors
+/// When it is not that.
+pub fn chosen_ways(text: &str) -> Result<ChosenWays, String> {
+    let (name, ways) = text
+        .split_once('=')
+        .ok_or("say NAME=WAY, as in `codex=copy`")?;
+    if ways == "none" {
+        return Ok((name.to_owned(), Vec::new()));
+    }
+    let all = [Way::Relay, Way::Token, Way::Copy];
+    let ways = ways.split(',').map(|word| {
+        let way = all.into_iter().find(|way| way.name() == word);
+        way.ok_or_else(|| format!("{word} is none of relay, token, copy and none"))
+    });
+    Ok((name.to_owned(), ways.collect::<Result<_, _>>()?))
+}
+
 /// The rule that holds for one sign-in.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Settled {
@@ -79,6 +101,27 @@ pub struct Settled {
     copy_to: Vec<Trait>,
     /// Whether the user chose the ways for this sign-in, and not for all.
     is_named: bool,
+}
+
+impl Settled {
+    /// Whether the user chose the ways for this sign-in.
+    pub const fn is_named(&self) -> bool {
+        self.is_named
+    }
+
+    pub const fn allows_any(&self) -> bool {
+        !self.ways.is_empty()
+    }
+
+    /// The allowed ways, the preferred one first.
+    pub fn ways(&self) -> &[Way] {
+        &self.ways
+    }
+
+    /// Whether this kind of machine may get a copy.
+    pub fn copies_to(&self, kind: &KindOfMachines) -> bool {
+        self.copy_to.iter().any(|one| one.is_of(kind))
+    }
 }
 
 /// Settle the rule for a sign-in: its own over the one for all, over the default. A machine that
@@ -141,7 +184,7 @@ pub fn choose(
         } else if let Some(missing) = &offer.missing {
             fix = fix.or_else(|| offer.fix.clone());
             Some(missing.clone())
-        } else if *way == Way::Copy && !rule.copy_to.iter().any(|one| one.is_of(kind)) {
+        } else if *way == Way::Copy && !rule.copies_to(kind) {
             Some("this kind of machine gets no copies".to_owned())
         } else if *way == Way::Copy && offer.exclusive && !rule.is_named {
             Some("copies of it end each other".to_owned())
@@ -181,6 +224,7 @@ mod tests {
             exclusive: false,
             missing: None,
             fix: None,
+            credential: None,
         }
     }
 

@@ -6,6 +6,7 @@ use crate::{
     config::AgentConfig,
     providers::Provider,
     rest::Resting,
+    sign_ins::{place::Placed, rules::Way},
     work::{InUse, Work},
 };
 use bcode_machine_models::Machine;
@@ -93,6 +94,16 @@ pub struct Record {
     /// Fingerprints of the credentials that it has, by their kind. Nothing is known of a kind that
     /// is missing, as in records of earlier versions.
     pub holds: BTreeMap<String, BTreeSet<String>>,
+    /// The sign-ins of agents that were placed there, by name, and as `settings-HARNESS` the settings
+    /// of those agents.
+    pub sign_ins: BTreeMap<String, Placed>,
+    /// The ways that were chosen for sign-ins on this machine alone.
+    pub ways: BTreeMap<String, Vec<Way>>,
+    /// The harnesses whose programs are known to be there.
+    pub harnesses: BTreeSet<String>,
+    /// The sign-ins of which the user allowed this machine a copy, and those of which they did not.
+    pub may_copy: BTreeSet<String>,
+    pub no_copy: BTreeSet<String>,
     /// It is off until a usage limit is reset.
     pub resting: Option<Resting>,
     /// UNIX-seconds time until which it is looked at for that, or for its use, when it should be.

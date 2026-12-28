@@ -130,6 +130,9 @@ pub mod agent_bpdl {
 /// Interface identity, operations and endpoints of `agent-sign-in/v1`.
 pub use agent_bpdl::agent_sign_in as agent;
 
+mod placed_files;
+pub use placed_files::PlacedFile;
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;

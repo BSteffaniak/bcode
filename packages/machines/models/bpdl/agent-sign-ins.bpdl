@@ -55,6 +55,9 @@ interface agent-sign-in {
         @default missing: string?,
         /// The command that supplies what is missing.
         @default fix: string?,
+        /// Only for `token`: the kind of credential of `machine-credential` that it uses. Whoever
+        /// keeps those knows whether there is one, and places it, so that `pack` is not asked for it.
+        @default credential: string?,
     }
 
     /// How a sign-in on this computer is, as far as this computer can tell.
@@ -75,7 +78,7 @@ interface agent-sign-in {
         name: string,
         /// What it is called, as in `ChatGPT sign-in of Codex`.
         title: string,
-        /// The harnesses that use it.
+        /// The harnesses that use it. Empty when it is not for one agent, as that of Git.
         @default harnesses: list<string>,
         /// How it is.
         state: sign-in-state,
@@ -89,6 +92,8 @@ interface agent-sign-in {
         @default fingerprint: string?,
         /// The one command that signs in here.
         @default sign_in: string?,
+        /// The command that signs in on a machine itself, for one that cannot be used elsewhere.
+        @default sign_in_there: string?,
         /// The ways, the safest first.
         @default ways: list<sign-in-offer>,
     }
@@ -120,7 +125,8 @@ interface agent-sign-in {
 
     /// What was packed. Each script is for a POSIX shell on the machine. The variable
     /// `SIGN_IN_DIRECTORY` holds the path of the directory's copy there, which stays until the sign-in
-    /// is removed. Doing any of it twice does no harm.
+    /// is removed, and `BROKER_DEVICE` that of the file with which the machine signs in at the broker.
+    /// Doing any of it twice does no harm.
     record packed-sign-in {
         /// Puts it where the agent reads it, and leaves alone what the user has there.
         place: string,
@@ -132,6 +138,21 @@ interface agent-sign-in {
         @default renew_by: u64?,
     }
 
+    /// Names the agent whose settings to pack.
+    @strict
+    record settings-request {
+        /// Its harness.
+        harness: string,
+        /// As in `pack-request`.
+        directory: string,
+    }
+
+    /// Settings of an agent, as they are packed.
+    record packed-settings {
+        /// Absent when there is nothing to send.
+        @default packed: packed-sign-in?,
+    }
+
     /// What the plugin has sign-ins for. It asks no service.
     command describe() -> agent-description;
 
@@ -140,4 +161,8 @@ interface agent-sign-in {
 
     /// Write what a machine needs for one way into the directory.
     command pack(request: pack-request) -> packed-sign-in;
+
+    /// Write the settings of an agent that any machine may have into the directory, such as its model
+    /// and the models that the user added. Only those that are known to hold no secret are written.
+    command settings(request: settings-request) -> packed-settings;
 }

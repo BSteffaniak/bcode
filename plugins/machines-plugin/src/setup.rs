@@ -8,6 +8,7 @@ use crate::{
     providers::{Provider, seconds},
     record,
     share::{self, Share},
+    sign_ins::{bring::Bringing, place},
 };
 use bcode_broker_models::BrokerGrantRequest;
 use bcode_machine_models::Machine;
@@ -259,11 +260,10 @@ pub async fn finish(
     machine: &Machine,
     config: &MachinesConfig,
     sign_in: Option<&SignIn>,
+    sign_ins: Option<&Bringing>,
 ) -> Result<(), String> {
     if let Some(settings) = &config.broker
-        && [&settings.claude, &settings.codex, &settings.github]
-            .iter()
-            .all(|credential| credential.is_none())
+        && !settings.names_any()
     {
         return Err("the broker settings name no credential to use".to_owned());
     }
@@ -272,13 +272,11 @@ pub async fn finish(
     let claude = broker_settings
         .and_then(|settings| settings.claude.as_ref())
         .filter(|_| sign_in == Some(&SignIn::Broker));
-    let codex = broker_settings
-        .and_then(|settings| settings.codex.as_ref())
-        .filter(|_| config.inherits());
     let github = broker_settings
         .and_then(|settings| settings.github.as_ref())
         .filter(|_| github::brokered(config));
-    let mut credentials: Vec<_> = [claude, codex, github].into_iter().flatten().collect();
+    let mut credentials: Vec<_> = [claude, github].into_iter().flatten().collect();
+    credentials.extend(sign_ins.into_iter().flat_map(Bringing::broker_credentials));
     credentials.sort();
     credentials.dedup();
     if let Some(settings) = broker_settings.filter(|_| !credentials.is_empty()) {
@@ -293,8 +291,11 @@ pub async fn finish(
         // A login shell may print greetings first.
         let key = output.lines().next_back().unwrap_or_default();
         admit(provider, machine, settings, &name, key, &credentials).await?;
-        let connect = connect_command(claude, codex, github);
-        remote(provider, machine, &login(&connect), &[]).await?;
+        // Other agents are pointed at it by what brings their sign-ins.
+        if claude.is_some() || github.is_some() {
+            let connect = connect_command(claude, github);
+            remote(provider, machine, &login(&connect), &[]).await?;
+        }
     }
     if let Some(script) = &config.setup {
         let script = config::local_path(script)?;
@@ -368,6 +369,7 @@ pub async fn sign_out(
     // A stopped machine may keep its programs, and with them what they signed in with.
     let stop = login("bcode server stop >/dev/null 2>&1 || :");
     remote(provider, machine, &stop, &[]).await?;
+    place::remove_all(provider, machine).await?;
     share::remove(provider, machine).await?;
     claude::apply(provider, machine, &SignIn::None).await?;
     if let Some(note) = disconnect(provider, machine, config).await? {
@@ -510,17 +512,9 @@ fn init_command(url: &str, name: &str) -> String {
     )
 }
 
-fn connect_command(
-    claude: Option<&String>,
-    codex: Option<&String>,
-    github: Option<&String>,
-) -> String {
+fn connect_command(claude: Option<&String>, github: Option<&String>) -> String {
     let mut command = format!("bcode auth-broker connect --device {IDENTITY}");
-    for (option, credential) in [
-        ("--claude", claude),
-        ("--codex", codex),
-        ("--github", github),
-    ] {
+    for (option, credential) in [("--claude", claude), ("--github", github)] {
         if let Some(credential) = credential {
             let _ = write!(command, " {option} {}", quote(credential));
         }
@@ -642,12 +636,12 @@ mod tests {
 
     #[test]
     fn connecting_names_only_the_tools_that_use_the_broker() {
-        let [plan, chat, git] = ["plan", "chat gpt", "git"].map(str::to_owned);
-        assert!(connect_command(Some(&plan), None, None).ends_with(".json\" --claude 'plan'"));
+        let [plan, git] = ["the plan", "git"].map(str::to_owned);
+        assert!(connect_command(Some(&plan), None).ends_with(".json\" --claude 'the plan'"));
         assert!(
-            connect_command(None, Some(&chat), Some(&git))
-                .ends_with(".json\" --codex 'chat gpt' --github 'git'")
+            connect_command(Some(&plan), Some(&git))
+                .ends_with(".json\" --claude 'the plan' --github 'git'")
         );
-        assert!(connect_command(None, None, None).ends_with(".json\""));
+        assert!(connect_command(None, None).ends_with(".json\""));
     }
 }

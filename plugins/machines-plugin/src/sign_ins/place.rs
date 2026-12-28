@@ -1,0 +1,294 @@
+//! Placing sign-ins on a machine and taking them back.
+//!
+//! Each has a directory there, with what its plugin packed and the scripts that place, check and
+//! remove it. So it can be taken back later without its plugin, which may be disabled or changed.
+use super::{
+    found::{Program, is_name},
+    plan::Planned,
+    rules::Way,
+};
+use crate::{
+    providers::Provider,
+    setup::{archive, login, remote},
+};
+use bcode_machine_models::{
+    Machine,
+    agent::{BrokerAccess, PackRequest, PackedSignIn, SignInWay},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use std::{collections::BTreeMap, fmt::Write as _};
+
+/// Where they are on a machine.
+const DIRECTORY: &str = "d=\"$HOME/.config/bcode/machine/sign-ins\"";
+/// Separates an answer from what a login shell prints first.
+const MARK: &str = "--- sign-ins ---";
+/// What a check exits with when the program that signs in is not there.
+const NO_PROGRAM: &str = "3";
+
+/// Runs one of the scripts of the sign-in `$n`.
+const SCRIPT: &str = "run() { SIGN_IN_DIRECTORY=\"$d/$n/files\" \
+                      BROKER_DEVICE=\"$HOME/.config/bcode/auth-broker-device.json\" \
+                      sh \"$d/$n/$1\" </dev/null; }";
+
+/// Takes back the sign-in `$n`, when it is there.
+const TAKE_BACK: &str = "if [ -d \"$d/$n\" ]; then if [ -e \"$d/$n/remove\" ]; then run remove; fi; \
+                         rm -rf \"$d/$n\"; fi";
+
+/// What a machine got.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Placed {
+    /// Absent for settings.
+    pub way: Option<Way>,
+    /// Another one differs in this.
+    pub mark: String,
+    /// UNIX-seconds time by which it has to be placed again.
+    pub renew_by: Option<u64>,
+}
+
+/// Whether an agent can sign in with what it got.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Works {
+    Yes,
+    No,
+    /// Its program is not there, or its plugin has no check.
+    Untried,
+}
+
+impl From<Way> for SignInWay {
+    fn from(way: Way) -> Self {
+        match way {
+            Way::Relay => Self::Relay,
+            Way::Token => Self::Token,
+            Way::Copy => Self::Copy,
+        }
+    }
+}
+
+/// Without anything that means something to a shell.
+fn clean(text: &str) -> String {
+    text.replace(|letter: char| !letter.is_ascii_alphanumeric(), "_")
+}
+
+/// Changes when a machine has to get another one: with the sign-in, its way and the broker's
+/// credential.
+pub fn mark(planned: &Planned) -> String {
+    let parts = [
+        Some(planned.way.name()),
+        planned.found.told.fingerprint.as_deref(),
+        planned.broker.as_deref(),
+    ];
+    let parts = parts.map(|part| part.map_or_else(String::new, clean));
+    parts.join("-")
+}
+
+/// A private directory of this computer, in which one is packed.
+struct Packing {
+    directory: tempfile::TempDir,
+    name: String,
+}
+
+fn failed(error: std::io::Error) -> String {
+    format!("could not write a private file: {error}")
+}
+
+impl Packing {
+    fn new(name: &str) -> Result<Self, String> {
+        // Only its user can read a temporary directory.
+        let directory = tempfile::tempdir().map_err(failed)?;
+        let packing = Self {
+            directory,
+            name: name.to_owned(),
+        };
+        bcode_confined_fs::create_private_dir_all(&packing.files()).map_err(failed)?;
+        Ok(packing)
+    }
+
+    fn files(&self) -> std::path::PathBuf {
+        self.directory.path().join(&self.name).join("files")
+    }
+
+    /// Changes with what is packed. Only for what holds no secret.
+    fn fingerprint(&self, packed: &PackedSignIn) -> std::io::Result<String> {
+        let mut digest = Sha256::new();
+        digest.update(&packed.place);
+        let mut names: Vec<_> = std::fs::read_dir(self.files())?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<_, _>>()?;
+        names.sort();
+        for name in names {
+            let text = std::fs::read(name)?;
+            digest.update(text.len().to_le_bytes());
+            digest.update(text);
+        }
+        let digest = digest.finalize();
+        Ok(digest.iter().take(8).fold(String::new(), |mut text, byte| {
+            let _ = write!(text, "{byte:02x}");
+            text
+        }))
+    }
+
+    /// Send it. What was there before of this name goes first, and what cannot be placed leaves
+    /// nothing behind.
+    async fn send(
+        self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+        packed: &PackedSignIn,
+        mark: &str,
+    ) -> Result<(), String> {
+        let one = self.directory.path().join(&self.name);
+        for (file, text) in [
+            ("place", Some(&*packed.place)),
+            ("remove", Some(&*packed.remove)),
+            ("check", packed.check.as_deref()),
+            ("mark", Some(mark)),
+        ] {
+            if let Some(text) = text {
+                std::fs::write(one.join(file), text).map_err(failed)?;
+            }
+        }
+        let name = &self.name;
+        let archive = archive(self.directory.path(), &[name]).await?;
+        let command = format!(
+            "set -e; umask 077; {DIRECTORY}; n={name}; {SCRIPT}; mkdir -p \"$d\"; {TAKE_BACK}; \
+             tar -xf - -C \"$d\"; if ! run place; then run remove || :; rm -rf \"$d/$n\"; exit 1; fi"
+        );
+        remote(provider, machine, &login(&command), &archive)
+            .await
+            .map(drop)
+    }
+}
+
+/// Have the plugin pack a sign-in, and place it.
+pub async fn place(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    planned: &Planned,
+) -> Result<Placed, String> {
+    let told = &planned.found.told;
+    let packing = Packing::new(&told.name)?;
+    let broker = planned.broker.clone();
+    let request = PackRequest {
+        name: told.name.clone(),
+        way: planned.way.into(),
+        directory: packing.files().display().to_string(),
+        broker: broker.map(|credential| BrokerAccess { credential }),
+    };
+    let packed = planned.found.pack(provider.sign_ins().0, request).await?;
+    let mark = mark(planned);
+    let sent = packing.send(provider, machine, &packed, &mark).await;
+    sent.map_err(|error| format!("{} was not placed: {error}", told.title))?;
+    Ok(Placed {
+        way: Some(planned.way),
+        mark,
+        renew_by: packed.renew_by,
+    })
+}
+
+/// The name under which the settings of an agent are placed.
+pub fn settings_name(harness: &str) -> String {
+    format!("settings-{harness}")
+}
+
+/// Send the settings of an agent that every machine may have, unless it has these `before`. Returns
+/// what it has now, if anything.
+pub async fn send_settings(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    program: &Program,
+    before: Option<&Placed>,
+) -> Result<Option<Placed>, String> {
+    let name = settings_name(&program.told.harness);
+    if !is_name(&name) {
+        return Err("unexpected name of a harness".to_owned());
+    }
+    let packing = Packing::new(&name)?;
+    let directory = packing.files().display().to_string();
+    let settings = program.settings(provider.sign_ins().0, directory).await?;
+    let Some(packed) = settings.packed else {
+        if before.is_some() {
+            remove(provider, machine, &name).await?;
+        }
+        return Ok(None);
+    };
+    let mark = packing.fingerprint(&packed).map_err(failed)?;
+    if let Some(before) = before.filter(|before| before.mark == mark) {
+        return Ok(Some(before.clone()));
+    }
+    packing.send(provider, machine, &packed, &mark).await?;
+    Ok(Some(Placed {
+        way: None,
+        mark,
+        renew_by: None,
+    }))
+}
+
+/// Take back one that a machine got. It is no error when it is not there.
+pub async fn remove(provider: &Provider<'_>, machine: &Machine, name: &str) -> Result<(), String> {
+    if !is_name(name) {
+        return Err("unexpected name of a sign-in".to_owned());
+    }
+    let command = format!("set -e; {DIRECTORY}; n={name}; {SCRIPT}; {TAKE_BACK}");
+    remote(provider, machine, &login(&command), &[])
+        .await
+        .map(drop)
+}
+
+/// Take back all of them, as before a machine is copied.
+pub async fn remove_all(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+    let command = format!(
+        "set -e; {DIRECTORY}; {SCRIPT}; for one in \"$d\"/*; do [ -d \"$one\" ] || continue; \
+         n=${{one##*/}}; {TAKE_BACK}; done"
+    );
+    remote(provider, machine, &login(&command), &[])
+        .await
+        .map(drop)
+}
+
+/// The sign-ins that a machine got from here and has now, with their marks.
+pub async fn there(
+    provider: &Provider<'_>,
+    machine: &Machine,
+) -> Result<BTreeMap<String, String>, String> {
+    let command = format!(
+        "echo '{MARK}'; {DIRECTORY}; for one in \"$d\"/*; do [ -e \"$one/mark\" ] || continue; \
+         echo \"${{one##*/}} $(cat \"$one/mark\")\"; done"
+    );
+    let answer = remote(provider, machine, &login(&command), &[]).await?;
+    let (_, answer) = (answer.rsplit_once(MARK)).ok_or("unexpected output from the machine")?;
+    let pairs = answer
+        .lines()
+        .filter_map(|line| line.trim().split_once(' '));
+    Ok(pairs
+        .filter(|(name, _)| is_name(name))
+        .map(|(name, mark)| (name.to_owned(), mark.to_owned()))
+        .collect())
+}
+
+/// Try on the machine whether its agent can sign in.
+pub async fn check(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    name: &str,
+) -> Result<Works, String> {
+    if !is_name(name) {
+        return Err("unexpected name of a sign-in".to_owned());
+    }
+    let command = format!(
+        "{DIRECTORY}; n={name}; {SCRIPT}; if [ -e \"$d/$n/check\" ]; then run check >/dev/null 2>&1; \
+         echo '{MARK}'\"$?\"; else echo '{MARK}{NO_PROGRAM}'; fi"
+    );
+    let answer = remote(provider, machine, &login(&command), &[]).await?;
+    match answer.rsplit_once(MARK).map(|(_, status)| status.trim()) {
+        Some("0") => Ok(Works::Yes),
+        Some(NO_PROGRAM) => Ok(Works::Untried),
+        Some(_) => Ok(Works::No),
+        None => Err("unexpected output from the machine".to_owned()),
+    }
+}
+
+#[cfg(all(test, unix))]
+#[path = "place_tests.rs"]
+mod tests;

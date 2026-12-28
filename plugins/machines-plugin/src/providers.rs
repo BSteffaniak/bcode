@@ -24,7 +24,7 @@ use bcode_machine_models::{
     MachineState, MachineUsage, NoticeRequest, Offered, Offers, Project, Refused, RenameRequest,
     Room, RoomRequest, SignInPage, SignInRequest, SizeList, SizesRequest, Snapshot,
     SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest, StartRequest, StartResult,
-    account::client as account_api, actions::client as actions_api, allowances, attempts,
+    account::client as account_api, actions::client as actions_api, agent, allowances, attempts,
     care::client as care_api, contract, contract::client as api, credential, entries, kind, looks,
     notices, offers, offers::client as offers_api, projects, reclaim, room, sign_in, sign_in_page,
     sizes, sleep, snapshots::client as snapshots_api, spending_limit, starting,
@@ -84,6 +84,8 @@ pub struct Providers<'a> {
     credentials: Vec<String>,
     /// The plugin that knows the user's own broker.
     broker: Option<String>,
+    /// The plugins that have sign-ins of agents.
+    sign_ins: Vec<String>,
     /// How long one may take to list its machines.
     pub list_limit: Duration,
     /// By plugin, those of providers that were asked before or may be asked.
@@ -119,7 +121,7 @@ type Plugin = (String, BTreeSet<String>);
 
 impl<'a> Providers<'a> {
     pub fn new(host: &'a dyn Host, plugins: impl IntoIterator<Item = Plugin>) -> Self {
-        let (mut of_machines, mut credentials) = (Vec::new(), Vec::new());
+        let (mut of_machines, mut credentials, mut sign_ins) = (Vec::new(), Vec::new(), Vec::new());
         let mut broker = None;
         for (plugin_id, serves) in plugins {
             if serves.contains(credential::INTERFACE_ID_STR) {
@@ -127,6 +129,10 @@ impl<'a> Providers<'a> {
             }
             if serves.contains(broker_access::INTERFACE_ID_STR) {
                 broker = Some(plugin_id.clone());
+            }
+
+            if serves.contains(agent::INTERFACE_ID_STR) {
+                sign_ins.push(plugin_id.clone());
             }
             if serves.contains(contract::INTERFACE_ID_STR) {
                 of_machines.push(((plugin_id, serves), Asked::default()));
@@ -137,6 +143,7 @@ impl<'a> Providers<'a> {
             plugins: of_machines,
             credentials,
             broker,
+            sign_ins,
             list_limit: LIST_LIMIT,
             channels: BTreeMap::new(),
             only: Mutex::default(),
@@ -152,6 +159,7 @@ impl<'a> Providers<'a> {
             list_limit: self.list_limit,
             credentials: self.credentials.clone(),
             broker: self.broker.clone(),
+            sign_ins: self.sign_ins.clone(),
             ..Self::new(self.host, plugins)
         }
     }
@@ -159,6 +167,11 @@ impl<'a> Providers<'a> {
     /// The plugins that serve kinds of credentials, with what reaches them.
     pub fn credentials(&self) -> (&'a dyn Host, &[String]) {
         (self.host, &self.credentials)
+    }
+
+    /// The plugins that have sign-ins of agents, with what reaches them.
+    pub fn sign_ins(&self) -> (&'a dyn Host, &[String]) {
+        (self.host, &self.sign_ins)
     }
 
     /// From now on, a name with its provider stands for the machine of this identifier alone, or for
@@ -298,6 +311,7 @@ impl<'a> Providers<'a> {
                 kind,
                 is_described: info.is_ok(),
                 host: self.host,
+                sign_ins: self.sign_ins.clone(),
                 plugin_id: plugin_id.to_owned(),
                 // One that cannot even say this must not stop the others.
                 info: info.map_or_else(
@@ -413,6 +427,8 @@ pub enum Begun {
 /// One provider plugin.
 pub struct Provider<'a> {
     host: &'a dyn Host,
+    /// The plugins that have sign-ins of agents, for its machines.
+    sign_ins: Vec<String>,
     plugin_id: String,
     /// The plugin that knows the user's own broker.
     broker: Option<String>,
@@ -452,6 +468,11 @@ pub fn seconds(limit: Duration) -> String {
 }
 
 impl Provider<'_> {
+    /// The plugins that have sign-ins of agents, with what reaches them.
+    pub fn sign_ins(&self) -> (&dyn Host, &[String]) {
+        (self.host, &self.sign_ins)
+    }
+
     pub fn plugin_id(&self) -> &str {
         &self.plugin_id
     }
