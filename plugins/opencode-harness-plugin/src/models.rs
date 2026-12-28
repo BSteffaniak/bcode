@@ -7,7 +7,7 @@ use bcode_harness_models::{
     HarnessModelsRequestKind, HarnessModelsResponse, HarnessModelsResponseKind,
     HarnessSessionTarget, MAX_HARNESS_MODELS,
 };
-use bcode_plugin_sdk::NativeServiceContext;
+use bcode_plugin_sdk::ProductInvocationContext;
 use bmux_plugin_sdk::author;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -179,7 +179,7 @@ impl OpenCodeHarness {
     pub fn serve_models(
         &self,
         request: &HarnessModelsRequest,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
     ) -> author::Result<HarnessModelsResponse> {
         self.refuse_released()?;
         let kind = self
@@ -202,7 +202,7 @@ impl OpenCodeHarness {
     fn invoke_models(
         &self,
         request: &HarnessModelsRequest,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
     ) -> Result<HarnessModelsResponseKind, OpenCodeError> {
         let config = Config::from_context(context)?;
         config.validate_instance(&request.instance)?;

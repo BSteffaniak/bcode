@@ -65,10 +65,11 @@ impl Config {
     /// # Errors
     /// * `Configuration` if they do not have this shape.
     pub fn from_context(
-        context: &bcode_plugin_sdk::NativeServiceContext,
+        context: &bcode_plugin_sdk::ProductInvocationContext,
     ) -> Result<Self, OpenCodeError> {
         let mut config = context
-            .config_or_default::<Self>()
+            .config
+            .typed_or_default::<Self>()
             .map_err(|_| OpenCodeError::Configuration)?;
         config.state_root.clone_from(&context.config.state_root);
         Ok(config)

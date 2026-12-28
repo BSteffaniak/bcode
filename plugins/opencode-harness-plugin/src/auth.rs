@@ -8,7 +8,7 @@ use bcode_harness_models::{
     HarnessLoginPlan, HarnessLoginReply, HarnessLoginRequest, HarnessNativeLoginState,
     HarnessSupportLevel,
 };
-use bcode_plugin_sdk::NativeServiceContext;
+use bcode_plugin_sdk::ProductInvocationContext;
 use bcode_provider_auth_models::managed::{
     AuthCustodyMode, AuthNamespace, AuthReadiness, ManagedAuthStatus,
 };
@@ -132,7 +132,7 @@ fn login_plan(
 /// * Refuses invalid requests, and instances whose `OpenCode` is missing or too old.
 pub fn prepare_login(
     request: &HarnessLoginRequest,
-    context: &NativeServiceContext,
+    context: &ProductInvocationContext,
 ) -> author::Result<HarnessLoginReply> {
     if request.validate().is_err() {
         return Err(author::Error::service(

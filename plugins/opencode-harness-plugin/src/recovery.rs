@@ -6,7 +6,7 @@ use bcode_harness_models::{
     HARNESS_RECOVERY_SCHEMA_VERSION, HarnessOpenRequest, HarnessRecoveryRequest,
     HarnessRecoveryRequestKind, HarnessRecoveryResponse, HarnessRecoveryResponseKind,
 };
-use bcode_plugin_sdk::NativeServiceContext;
+use bcode_plugin_sdk::ProductInvocationContext;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -25,7 +25,7 @@ impl OpenCodeHarness {
         &self,
         operation: &str,
         request: HarnessRecoveryRequest,
-        context: &NativeServiceContext,
+        context: &ProductInvocationContext,
     ) -> Result<HarnessRecoveryResponse, OpenCodeError> {
         request.validate().map_err(|_| OpenCodeError::Protocol)?;
         let config = config::Config::from_context(context)?;

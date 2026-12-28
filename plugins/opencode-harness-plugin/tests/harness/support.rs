@@ -16,10 +16,7 @@ use bcode_harness_models::{
     ManagedToolQueueResponse, ManagedToolQueueScope, ManagedToolResponse,
 };
 use bcode_opencode_harness_plugin::OpenCodeHarness;
-use bcode_plugin_sdk::{
-    InvocationHostPort, NativeServiceContext, PluginConfigContext, ServiceBridge,
-    ServiceCancellation, ServiceEventEmitter, ServiceRequest, TransientProgressLimits,
-};
+use bcode_plugin_sdk::{PluginConfigContext, ProductInvocationContext};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -28,24 +25,14 @@ use tempfile::TempDir;
 /// Long enough for a loaded machine. A test that passes never waits this long.
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
-fn context(config: &Value, state_root: PathBuf) -> NativeServiceContext {
-    NativeServiceContext {
-        plugin_id: "bcode.opencode-harness".into(),
-        request: ServiceRequest {
-            interface_id: String::new(),
-            operation: String::new(),
-            payload: Vec::new(),
-        },
+fn context(config: &Value, state_root: PathBuf) -> ProductInvocationContext {
+    ProductInvocationContext {
         config: PluginConfigContext {
             config: config.clone(),
             state_root: Some(state_root),
             ..PluginConfigContext::default()
         },
-        events: ServiceEventEmitter::default(),
-        cancellation: ServiceCancellation::default(),
-        bridge: ServiceBridge::default(),
-        host: InvocationHostPort::default(),
-        transient_progress_limits: TransientProgressLimits::default(),
+        ..ProductInvocationContext::default()
     }
 }
 
@@ -84,7 +71,7 @@ impl Bcode {
         }
     }
 
-    fn context(&self) -> NativeServiceContext {
+    fn context(&self) -> ProductInvocationContext {
         context(&self.config, self.directory.path().join("state"))
     }
 
