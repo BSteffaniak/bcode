@@ -1318,6 +1318,39 @@ async fn text_goes_into_the_next_view_once_and_newer_text_replaces_it() {
 }
 
 #[tokio::test]
+async fn what_is_typed_between_two_views_goes_into_the_next_one() {
+    let typed = || {
+        vec![
+            Event::Paste(" and three".into()),
+            enter(),
+            Event::Paste("four".into()),
+        ]
+    };
+    let (session_id, carried, _) = left_with_one_in_doubt();
+    carried.add_typed(typed());
+    let mut left = carried.take().unwrap();
+    let typed = left.take_typed();
+    carried.put(left);
+    let BcodeRuntimeModel {
+        chat,
+        settings,
+        loop_state,
+        ..
+    } = next_view(session_id, &carried, Vec::new(), Some(GENERATION));
+    let mut model = crate::runtime::managed_root_model(*chat, settings, *loop_state, Some(typed));
+    // "one" still is in doubt, so what was sent since waits behind it.
+    assert_eq!(waiting(&model), ["two and three"]);
+    assert_eq!(model.chat.app.composer().text(), "four");
+    assert_eq!(submissions(&mut model.chat), NOTHING);
+    drop(model);
+
+    // Before the first view of a journey the keys were meant for something else.
+    let first = crate::runtime::Carried::default();
+    first.add_typed(vec![enter()]);
+    assert!(first.take().is_none());
+}
+
+#[tokio::test]
 async fn a_message_in_doubt_is_asked_for_again_with_the_same_identities() {
     use bcode_harness_models::HarnessDeliveryState::NativeAccepted;
     let (session_id, carried, id) = left_with_one_in_doubt();

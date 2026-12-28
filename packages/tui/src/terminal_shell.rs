@@ -41,6 +41,8 @@ pub struct TerminalShell {
     presentation_cache: Option<crate::runtime::PresentationCacheScope>,
     guard: Option<TerminalGuard<Stdout>>,
     stop_requested: bool,
+    /// What was typed while the last wait went on.
+    typed: Vec<Event>,
     // Retain a failed wait's presentation/cleanup independently from its operation result.
     // No fresh terminal may replace uncertain output authority.
     screen_error: Option<TuiError>,
@@ -195,6 +197,7 @@ impl TerminalShell {
             presentation_cache: Some(crate::runtime::PresentationCacheScope::enter()),
             guard: Some(TerminalGuard::enter(io::stdout())?),
             stop_requested: false,
+            typed: Vec::new(),
             screen_error: None,
             handoff_blocked: false,
             chat_opened: false,
@@ -663,6 +666,7 @@ impl TerminalShell {
                 let Some(entry) = Box::pin(self.managed_entry(client, session_id)).await? else {
                     return Ok(());
                 };
+                carried.add_typed(self.take_typed());
                 entry
             };
             let ManagedEntry {
@@ -939,13 +943,21 @@ impl TerminalShell {
         self.stop_requested = false;
         let mut terminal = self.terminal()?;
         let mut input = bmux_tui_runtime::ManagedTerminalInput::start(32);
+        let mut typed = Vec::new();
         let (result, stop, presentation_error) =
-            wait_operation(&mut terminal, &mut input, label, future).await;
+            wait_operation(&mut terminal, &mut input, &mut typed, label, future).await;
+        drop(terminal);
+        self.typed = typed;
         let cleanup = presentation_error.map_or(Ok(()), Err);
         self.stop_requested = stop || cleanup.is_err();
         // Preserve committed work for reconciliation even if the screen failed.
         self.screen_error = cleanup.err();
         result.map(Some)
+    }
+
+    /// Take what was typed while the last [`Self::wait`] went on, for the view that follows it.
+    pub(crate) fn take_typed(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.typed)
     }
 
     /// Show a caller-normalized, secret-safe error until an explicit recovery choice.
@@ -1082,6 +1094,7 @@ const WAIT_SCREEN_GRACE: std::time::Duration = std::time::Duration::from_millis(
 async fn wait_operation<T, W: std::io::Write>(
     terminal: &mut Terminal<&mut W>,
     input: &mut bmux_tui_runtime::ManagedTerminalInput,
+    typed: &mut Vec<Event>,
     label: &str,
     future: impl Future<Output = Result<T, TuiError>>,
 ) -> (Result<T, TuiError>, bool, Option<TuiError>) {
@@ -1116,7 +1129,8 @@ async fn wait_operation<T, W: std::io::Write>(
                                 input_open = false;
                             }
                             None => { stop = true; input_open = false; }
-                            _ => {}
+                            Some(Ok(Some(event))) => keep_typed(typed, event),
+                            Some(Ok(None)) => {}
                         },
                         () = std::future::ready(()) => break,
                     }
@@ -1134,7 +1148,8 @@ async fn wait_operation<T, W: std::io::Write>(
                     input_open = false;
                 }
                 None => { stop = true; input_open = false; }
-                _ => {}
+                Some(Ok(Some(event))) => keep_typed(typed, event),
+                Some(Ok(None)) => {}
             },
             _ = ticks.tick(), if paint => {
                 let status = if stop { "Finishing initialization safely before closing…" } else { label };
@@ -1155,6 +1170,14 @@ async fn wait_operation<T, W: std::io::Write>(
         stop || presentation_error.is_some(),
         presentation_error,
     )
+}
+
+/// Keep a key or pasted text that this screen has no use for. A held key must not grow it for ever.
+fn keep_typed(typed: &mut Vec<Event>, event: Event) {
+    const MOST: usize = 4096;
+    if matches!(event, Event::Key(_) | Event::Paste(_)) && typed.len() < MOST {
+        typed.push(event);
+    }
 }
 
 async fn read_recovery<W: std::io::Write>(
@@ -1434,14 +1457,19 @@ mod tests {
         let mut terminal = Terminal::new(&mut writer, Rect::new(0, 0, 40, 4));
         let mut input = bmux_tui_runtime::ManagedTerminalInput::from_events([]);
         let attempts = std::cell::Cell::new(0);
-        let (result, stopped, screen_error) =
-            wait_operation(&mut terminal, &mut input, "Loading…", async {
+        let (result, stopped, screen_error) = wait_operation(
+            &mut terminal,
+            &mut input,
+            &mut Vec::new(),
+            "Loading…",
+            async {
                 attempts.set(attempts.get() + 1);
                 // Outlast the grace period so the progress screen paints.
                 tokio::time::sleep(WAIT_SCREEN_GRACE * 2).await;
                 Ok(17)
-            })
-            .await;
+            },
+        )
+        .await;
         assert_eq!(result.unwrap(), 17);
         assert_eq!(attempts.get(), 1);
         assert!(stopped);
@@ -1475,8 +1503,14 @@ mod tests {
         let mut input = bmux_tui_runtime::ManagedTerminalInput::from_events([Err(
             io::Error::other("reader failed"),
         )]);
-        let (result, stopped, screen_error) =
-            wait_operation(&mut terminal, &mut input, "Loading…", async { Ok(23) }).await;
+        let (result, stopped, screen_error) = wait_operation(
+            &mut terminal,
+            &mut input,
+            &mut Vec::new(),
+            "Loading…",
+            async { Ok(23) },
+        )
+        .await;
         assert_eq!(result.unwrap(), 23);
         assert!(stopped);
         assert!(screen_error.unwrap().to_string().contains("reader failed"));
@@ -1523,8 +1557,12 @@ mod tests {
             let mut input = bmux_tui_runtime::ManagedTerminalInput::from_events([Ok(Some(
                 Event::Key(KeyStroke::simple(KeyCode::Escape)),
             ))]);
-            let (result, stopped, _screen_error) =
-                wait_operation(&mut terminal, &mut input, "Opening review…", async {
+            let (result, stopped, _screen_error) = wait_operation(
+                &mut terminal,
+                &mut input,
+                &mut Vec::new(),
+                "Opening review…",
+                async {
                     attempts.set(attempts.get() + 1);
                     // Do not commit until the same foreground terminal has presented the
                     // stop request. This proves input/progress remain live during preparation.
@@ -1534,8 +1572,9 @@ mod tests {
                         .expect("progress writer alive");
                     committed.set(true);
                     Err::<(), _>(std::io::Error::other("offline loader failed after commit").into())
-                })
-                .await;
+                },
+            )
+            .await;
             assert!(result.is_err());
             assert!(stopped);
             assert!(committed.get());
@@ -1586,12 +1625,17 @@ mod tests {
         let mut bytes = Vec::new();
         let mut terminal = Terminal::new(&mut bytes, Rect::new(0, 0, 40, 4));
         let mut input = bmux_tui_runtime::ManagedTerminalInput::from_events([]);
-        let (result, _stopped, screen_error) =
-            wait_operation(&mut terminal, &mut input, "Loading chat", async {
+        let (result, _stopped, screen_error) = wait_operation(
+            &mut terminal,
+            &mut input,
+            &mut Vec::new(),
+            "Loading chat",
+            async {
                 tokio::time::sleep(WAIT_SCREEN_GRACE / 5).await;
                 Ok(5)
-            })
-            .await;
+            },
+        )
+        .await;
         assert_eq!(result.unwrap(), 5);
         assert!(screen_error.is_none());
         drop(terminal);
@@ -1610,10 +1654,40 @@ mod tests {
         let mut input = bmux_tui_runtime::ManagedTerminalInput::from_events([Ok(Some(
             Event::Key(KeyStroke::simple(KeyCode::Escape)),
         ))]);
-        let (result, stopped, _screen_error) =
-            wait_operation(&mut terminal, &mut input, "Loading…", async { Ok(17) }).await;
+        let (result, stopped, _screen_error) = wait_operation(
+            &mut terminal,
+            &mut input,
+            &mut Vec::new(),
+            "Loading…",
+            async { Ok(17) },
+        )
+        .await;
         assert_eq!(result.unwrap(), 17);
         assert!(stopped);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_is_typed_during_a_wait_is_kept_in_order() {
+        let mut bytes = Vec::new();
+        let mut terminal = Terminal::new(&mut bytes, Rect::new(0, 0, 80, 24));
+        let key = |code| Event::Key(bmux_keyboard::KeyStroke::simple(code));
+        let typed_keys = [
+            key(KeyCode::Char('q')),
+            Event::Paste("text".into()),
+            key(KeyCode::Enter),
+        ];
+        let mut input = bmux_tui_runtime::ManagedTerminalInput::from_events(
+            typed_keys.clone().map(|event| Ok(Some(event))),
+        );
+        let mut typed = Vec::new();
+        let (result, _, _) =
+            wait_operation(&mut terminal, &mut input, &mut typed, "Loading…", async {
+                tokio::time::sleep(WAIT_SCREEN_GRACE * 2).await;
+                Ok(17)
+            })
+            .await;
+        assert_eq!(result.unwrap(), 17);
+        assert_eq!(typed, typed_keys);
     }
 
     #[test]
