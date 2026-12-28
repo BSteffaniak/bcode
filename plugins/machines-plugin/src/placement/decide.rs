@@ -666,7 +666,7 @@ fn counted(facts: &Facts<'_>, target: &Target, told: &Told, candidate: &Candidat
             place: Some(place),
             ..Reason::new(
                 Kind::Limit { later },
-                format!("{whom} has waited there for long and gets the next place"),
+                format!("the next place there is for {whom}, which has waited for it"),
             )
         });
     }

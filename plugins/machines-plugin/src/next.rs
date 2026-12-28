@@ -1,0 +1,593 @@
+//! The machine that work moves on to when its own ends.
+//!
+//! It is chosen, made and set up while the agents work on, as a start like any other: what is
+//! written of it survives a restart, and one that waits for a place is before all others. Only then
+//! is the work saved and put there. The old machine has its name until the new one has the work.
+use crate::{
+    carry::{all_saved, forget_work, lacking, like, put_back},
+    cli::{Continue, able_to_replace, settings_of},
+    config::Settings,
+    find::find,
+    placement::{
+        going::For,
+        starts::{Moves, Next, Start, Starts, State},
+    },
+    providers::{Provider, Providers},
+    record::{self, Known, Record, TookOver},
+    rest, setup, stores,
+    work::{self, InUse, Work},
+};
+use bcode_client::BcodeClient;
+use bcode_machine_models::{Machine, MachineState};
+use bcode_session_models::SessionId;
+use std::{fmt::Write as _, time::Duration};
+
+/// Seconds before the end of a machine at which the one after it is chosen.
+const CHOOSE: u64 = 15 * 60;
+/// Seconds before its end at which its work is saved, whether or not the next one is ready. Saving a
+/// large one takes a while.
+const EARLY: u64 = 4 * 60;
+
+/// When there is something to do for work that moves on.
+pub fn moves_at(work: &Work, record: &Record, next: &Next) -> u64 {
+    // What left its machine because of a usage limit goes on after the reset.
+    let resting = record.resting.as_ref().map_or(0, |resting| resting.until);
+    match (next, &record.moving) {
+        (Next::Unasked, None) => work.ends.saturating_sub(CHOOSE),
+        (Next::Unasked, Some(_)) | (Next::Ready(_) | Next::Gone, _) => resting,
+        (_, None) => work.ends.saturating_sub(EARLY),
+        // The new machine is seen to elsewhere.
+        (_, Some(_)) => u64::MAX,
+    }
+}
+
+/// A name for the new machine at its provider, which takes each name once.
+fn free_name(name: &str, is_taken: impl Fn(&str) -> bool) -> String {
+    // Room for the number. Providers may allow less than Bcode does.
+    let base: String = name.chars().take(40).collect();
+    let mut number = 2_u64;
+    loop {
+        let new = format!("{base}-m{number}");
+        if !is_taken(&new) {
+            return new;
+        }
+        number += 1;
+    }
+}
+
+/// Ask for a machine that this work moves on to. The background makes it.
+fn ask_for(settings: &Settings, work: &Work, record: &Record, now: u64) -> Result<(), String> {
+    let starts = Starts::here();
+    let ledger = starts.read();
+    let old = ledger.of(&work.provider, &work.machine);
+    let known = record::known_all();
+    let is_taken = |name: &str| {
+        let mut starts = ledger.starts.iter();
+        starts.any(|start| start.name == name && start.has_name(now))
+            || known.iter().any(|(_, record)| {
+                record.its_name() == Some(name) || record.there.as_deref() == Some(name)
+            })
+    };
+    let name = free_name(&work.name, is_taken);
+    let asked = Continue {
+        // Whoever has work saved wants it to go on, and nobody is there to ask.
+        yes: true,
+        ..Continue::default()
+    };
+    let wanted = like(settings, record, work, asked, name.clone());
+    let start = Start {
+        repository: (wanted.origin.as_deref()).and_then(crate::placement::repository),
+        profile: record.profile.clone(),
+        need: old.map_or_default(|old| old.need.clone()),
+        is_unnamed: old.is_some_and(|old| old.is_unnamed),
+        moves: Some(Moves {
+            provider: work.provider.clone(),
+            machine: work.machine.clone(),
+            name: work.name.clone(),
+            is_unnamed: old.is_some_and(|old| old.is_unnamed),
+        }),
+        wanted: Some(Box::new(wanted)),
+        ..Start::new(&name, now)
+    };
+    starts.move_on(start)?;
+    eprintln!(
+        "{}: its work moves on to a new machine, which gets ready while this one runs",
+        work.name
+    );
+    Ok(())
+}
+
+/// The work of a machine does not move on, so that nobody needs the one after it.
+pub async fn give_up(
+    client: &BcodeClient,
+    settings: &Settings,
+    providers: &Providers<'_>,
+    provider: &str,
+    id: &str,
+) -> Result<(), String> {
+    let starts = Starts::here();
+    let Some(ready) = starts.stays(provider, id)? else {
+        return Ok(());
+    };
+    let owner = providers.named(&ready.commitment.provider).await?;
+    let id = ready.machine.clone().unwrap_or_default();
+    if let Some(machine) = owner.look_up(&id).await? {
+        let (record, config) = settings_of(settings, owner, &machine)?;
+        setup::disconnect(owner, &machine, &config).await?;
+        owner.delete(&id).await?;
+        match record.and_then(|record| record.work) {
+            Some(work) => forget_work(client, settings, &work).await?,
+            None => record::forget(&owner.info.provider_id, &id)?,
+        }
+        eprintln!("{}: nothing moves on to it, so it is deleted", machine.name);
+    }
+    starts.is_gone(&owner.info.provider_id, &id, crate::cli::now())?;
+    starts.took_over(&ready, None, None)
+}
+
+/// Who is busy on a machine that runs, if anyone is. `rests` tells what waits there when that is
+/// known.
+async fn in_use_there(
+    owner: &Provider<'_>,
+    machine: &Machine,
+    record: &Record,
+    rests: Option<InUse>,
+) -> Result<Option<InUse>, String> {
+    if machine.state != MachineState::Running {
+        return Ok(None);
+    }
+    let in_use = match (&record.moving, rests) {
+        (Some(before), _) => before.clone(),
+        (None, Some(rests)) => rests,
+        (None, None) => work::in_use(owner, machine).await?,
+    };
+    // Someone may still begin before it ends.
+    Ok((!in_use.is_empty()).then_some(in_use))
+}
+
+/// Have a machine on which these are busy save its work and end what they do. Returns whether it did,
+/// so that nothing is lost with it. One that could not save everything stays until its provider ends
+/// it.
+async fn leave(
+    (owner, machine): (&Provider<'_>, &Machine),
+    record: &mut Record,
+    in_use: InUse,
+    for_limit: bool,
+    now: u64,
+) -> Result<bool, String> {
+    let name = &machine.name;
+    let kept = || {
+        format!(
+            "{name} is not deleted, since not all of its work is saved. It moves on once it is, or \
+             after {name} ended"
+        )
+    };
+    // First while everything goes on: agents are not interrupted for a machine that stays.
+    if record.moving.is_none() && !all_saved(owner, machine, record).await? {
+        return if for_limit { Ok(false) } else { Err(kept()) };
+    }
+    let waits = rest::until_reset(&in_use, now).is_some();
+    if waits {
+        eprintln!("{name}: saving its work until the usage limit is reset");
+    } else {
+        eprintln!("{name}: saving its work, which moves on to a new machine");
+    }
+    let stops = in_use.shown.is_none() && !in_use.limited.is_empty();
+    // Noted before anything changes, so that another attempt goes on from here.
+    record.moving = Some(in_use);
+    record::save(owner, machine, record)?;
+    work::pause(owner, machine, stops).await?;
+    if !all_saved(owner, machine, record).await? {
+        if waits {
+            // Nothing was interrupted, so it waits there as before.
+            record.moving = None;
+            record::save(owner, machine, record)?;
+            work::start_bcode(owner, machine).await?;
+        }
+        return Err(kept());
+    }
+    Ok(true)
+}
+
+/// Delete a machine whose work is saved or elsewhere.
+async fn end(
+    settings: &Settings,
+    (owner, machine): (&Provider<'_>, &Machine),
+) -> Result<(), String> {
+    let (_, config) = settings_of(settings, owner, machine)?;
+    setup::disconnect(owner, machine, &config).await?;
+    owner.delete(&machine.id).await
+}
+
+/// Move the work of a machine on, if someone or something is busy there. When all of it waits for a
+/// usage limit, it is saved now and goes on after the reset. With `rests`, which tells what waits
+/// there, that is why it moves.
+///
+/// The background calls this again whenever something may have changed.
+pub async fn hand_over(
+    client: &BcodeClient,
+    providers: &Providers<'_>,
+    settings: &Settings,
+    provider: &str,
+    id: &str,
+    rests: Option<InUse>,
+    now: u64,
+) -> Result<(), String> {
+    let of_it = |(work, _): &(Work, Record)| work.provider == provider && work.machine == id;
+    let Some((work, mut record)) = record::with_work().into_iter().find(of_it) else {
+        return give_up(client, settings, providers, provider, id).await;
+    };
+    let recorded = match &record.plugin {
+        Some(plugin) => providers.of(plugin).await,
+        None => None,
+    };
+    let owner = match recorded {
+        Some(owner) => owner,
+        None => (providers.all().await.into_iter())
+            .find(|owner| owner.info.provider_id == provider)
+            .ok_or_else(|| format!("{provider} is not enabled"))?,
+    };
+    if let Some(problem) = &owner.info.problem {
+        return Err(format!("{provider} is not ready: {problem}"));
+    }
+    let moving = Moving {
+        client,
+        providers,
+        settings,
+        work: &work,
+    };
+    let old = owner.look_up(id).await?;
+    if let Some((known, _)) = record::after(provider, id) {
+        let old = old.as_ref().map(|machine| (owner, machine));
+        return moving.finish(record, old, &known).await;
+    }
+    if let Some(machine) = &old {
+        let there = (owner, machine);
+        return Box::pin(moving.before_its_end(there, record, rests, now)).await;
+    }
+    if record.moving.is_none() {
+        // It ended while this computer was off.
+        let store = stores::choose(client, settings.store.as_deref())
+            .await?
+            .ok_or("saved work is in a store, and none is ready")?;
+        let in_use = work::were_in_use(&store, &work).await?;
+        // It is still there for `continue`.
+        record.moves_on = !in_use.is_empty();
+        record.moving = (!in_use.is_empty()).then_some(in_use);
+        record::save_for(&work, &record)?;
+        if record.moving.is_none() {
+            return give_up(client, settings, providers, provider, id).await;
+        }
+    }
+    moving.after_its_end(record, now).await
+}
+
+/// Work that moves on.
+struct Moving<'m, 'a> {
+    client: &'m BcodeClient,
+    providers: &'m Providers<'a>,
+    settings: &'m Settings,
+    work: &'m Work,
+}
+
+impl Moving<'_, '_> {
+    fn next(&self) -> Next {
+        let ledger = Starts::here().read();
+        ledger.next_of(&self.work.provider, &self.work.machine)
+    }
+
+    async fn give_up(&self) -> Result<(), String> {
+        let Work {
+            provider, machine, ..
+        } = self.work;
+        give_up(
+            self.client,
+            self.settings,
+            self.providers,
+            provider,
+            machine,
+        )
+        .await
+    }
+
+    /// All of it waits for a usage limit, so that it needs no machine until then.
+    async fn rest(&self, record: &mut Record, resting: rest::Resting) -> Result<(), String> {
+        self.give_up().await?;
+        eprintln!(
+            "{}: its work goes on at {}, after the usage limit",
+            self.work.name,
+            work::local_time(resting.until)
+        );
+        // The process that waits asks again then.
+        record.resting = Some(resting);
+        record::save_for(self.work, record)
+    }
+
+    /// What is done while the old machine is there.
+    async fn before_its_end(
+        &self,
+        there: (&Provider<'_>, &Machine),
+        mut record: Record,
+        rests: Option<InUse>,
+        now: u64,
+    ) -> Result<(), String> {
+        let work = self.work;
+        let (owner, machine) = there;
+        let for_limit = rests.is_some();
+        let has_time = record.moving.is_none() && now + EARLY < work.ends;
+        let next = self.next();
+        let in_use = in_use_there(owner, machine, &record, rests).await?;
+        // It was given more time, or nobody is busy there any more.
+        let is_over = !for_limit && record.moving.is_none() && now + CHOOSE + 60 < work.ends;
+        let Some(in_use) = in_use.filter(|_| !is_over) else {
+            if !matches!(next, Next::Unasked) && (is_over || !has_time) {
+                return self.give_up().await;
+            }
+            return Ok(());
+        };
+        let resting = rest::until_reset(&in_use, now);
+        if for_limit || resting.is_some() {
+            if has_time && !for_limit {
+                return Ok(());
+            }
+            // Until it ends, its work is better there than nowhere.
+            let Self {
+                client,
+                providers,
+                settings,
+                ..
+            } = self;
+            able_to_replace(client, providers, settings, owner, &record).await?;
+            if !leave(there, &mut record, in_use, for_limit, now).await? {
+                return Ok(());
+            }
+            end(settings, there).await?;
+            return match resting {
+                Some(resting) => self.rest(&mut record, resting).await,
+                None => ask_for(settings, work, &record, now),
+            };
+        }
+        let name = &work.name;
+        let stays = |why: &str| {
+            Err(format!(
+                "{name} goes on until it ends, as its new machine cannot be made: {why}"
+            ))
+        };
+        match next {
+            Next::Unasked => ask_for(self.settings, work, &record, now),
+            Next::Ready(next) => {
+                leave(there, &mut record, in_use, false, now).await?;
+                self.onto(record, Some(there), &next).await
+            }
+            Next::Gone => self.stops(record),
+            _ if has_time => Ok(()),
+            Next::Waits(Some(why)) | Next::NeedsUser(why) => stays(&why),
+            Next::Waits(None) | Next::Starting => {
+                leave(there, &mut record, in_use, false, now).await?;
+                end(self.settings, there).await?;
+                eprintln!(
+                    "{name}: its work is saved, and goes on once its new machine is ready. See \
+                     `bcode machine queue`"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// What is done once the old machine is gone.
+    async fn after_its_end(&self, mut record: Record, now: u64) -> Result<(), String> {
+        let moving = record.moving.as_ref();
+        if let Some(resting) = moving.and_then(|in_use| rest::until_reset(in_use, now)) {
+            return self.rest(&mut record, resting).await;
+        }
+        match self.next() {
+            Next::Unasked => ask_for(self.settings, self.work, &record, now),
+            Next::Ready(next) => self.onto(record, None, &next).await,
+            Next::Gone => self.stops(record),
+            Next::Waits(_) | Next::Starting | Next::NeedsUser(_) => Ok(()),
+        }
+    }
+
+    /// The user gave the new machine up, or it is gone, so that nothing moves by itself.
+    fn stops(&self, mut record: Record) -> Result<(), String> {
+        let name = &self.work.name;
+        eprintln!(
+            "{name}: its new machine was given up, so its work does not move on by itself. \
+             `bcode machine continue {name}` does that once it ended"
+        );
+        record.moves_on = false;
+        record::save_for(self.work, &record)
+    }
+
+    /// Put the work onto the new machine, which has the name of the old one from then on.
+    async fn onto(
+        &self,
+        record: Record,
+        old: Option<(&Provider<'_>, &Machine)>,
+        next: &Start,
+    ) -> Result<(), String> {
+        let work = self.work;
+        let starts = Starts::here();
+        let provider = self.providers.named(&next.commitment.provider).await?;
+        let own = &*provider.info.provider_id;
+        let id = next.machine.as_deref().unwrap_or_default();
+        let Some(machine) = provider.look_up(id).await? else {
+            starts.is_gone(own, id, crate::cli::now())?;
+            return Err(format!("the new machine of {} is gone", work.name));
+        };
+        let store = stores::choose(self.client, self.settings.store.as_deref())
+            .await?
+            .ok_or("saved work is in a store, and none is ready")?;
+        let (_used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
+        let failed = put_back(&store, work, (provider, &machine), &work.name).await?;
+        let in_use = record.moving.clone().unwrap_or_default();
+        let mut new = record::load(own, &machine).unwrap_or_default();
+        new.there = Some(machine.name.clone());
+        new.called = Some(work.name.clone());
+        if let Some(its) = &mut new.work {
+            its.name.clone_from(&work.name);
+        }
+        new.shown = in_use.shown;
+        new.reuse = record.reuse;
+        new.stays_on = record.stays_on;
+        new.took_over = Some(TookOver {
+            provider: work.provider.clone(),
+            machine: work.machine.clone(),
+            untold: in_use.working,
+            lacks: failed,
+        });
+        let machine = Machine {
+            name: work.name.clone(),
+            ..machine
+        };
+        // From here on the name means the new one.
+        record::save(provider, &machine, &new)?;
+        let known = Known {
+            provider: own.to_owned(),
+            id: machine.id,
+            plugin: Some(provider.plugin_id().to_owned()),
+        };
+        self.finish(record, old, &known).await
+    }
+
+    /// The new machine has the work: tell its agents to go on, and leave nothing of the old one.
+    async fn finish(
+        &self,
+        mut old_record: Record,
+        old: Option<(&Provider<'_>, &Machine)>,
+        known: &Known,
+    ) -> Result<(), String> {
+        let work = self.work;
+        let name = &work.name;
+        let plugin = known.plugin.as_deref().unwrap_or_default();
+        let provider = self.providers.of(plugin).await;
+        let provider = provider.ok_or_else(|| format!("{plugin} is not enabled"))?;
+        let own = &*provider.info.provider_id;
+        let Some(machine) = provider.look_up(&known.id).await? else {
+            // Its work is still saved, for another one.
+            return record::forget(own, &known.id);
+        };
+        let mut new = record::load(own, &machine).unwrap_or_default();
+        while let Some(session) = new.took_over.as_mut().and_then(|it| it.untold.pop()) {
+            record::save(provider, &machine, &new)?;
+            // Its work is there, so that the others and the user go on.
+            if let Err(error) = work::resume(provider, &machine, &[session]).await {
+                eprintln!("{name}: could not tell session {session} to go on: {error}");
+            }
+        }
+        let limited = old_record.moving.as_ref().map(|it| it.limited.is_empty());
+        if limited == Some(false) {
+            // It goes on with these by itself.
+            work::start_bcode(provider, &machine).await?;
+        }
+        if let Some(there) = old {
+            end(self.settings, there).await?;
+        }
+        let starts = Starts::here();
+        let ledger = starts.read();
+        let next = ledger.of(own, &machine.id);
+        if let Some(next) = next.filter(|next| next.moves.is_some()) {
+            let before = ledger.of(&work.provider, &work.machine);
+            let mut note = format!("its work went on from {} to {}", work.provider, next.why);
+            let lacks = new.took_over.iter().flat_map(|it| &it.lacks);
+            let lacks: Vec<_> = lacks.cloned().collect();
+            if !lacks.is_empty() {
+                note = format!("{note}\n{}", lacking(name, &lacks));
+            }
+            starts.took_over(next, before, Some(&note))?;
+        }
+        // The new machine has saved the same before this is gone.
+        let has_all = new.took_over.as_ref().is_none_or(|it| it.lacks.is_empty());
+        if has_all && all_saved(provider, &machine, &mut new).await? {
+            return forget_work(self.client, self.settings, work).await;
+        }
+        // It went on, so it does not again by itself.
+        old_record.moves_on = false;
+        old_record.moving = None;
+        old_record.resting = None;
+        record::save_for(work, &old_record)?;
+        eprintln!("{name}: what it saved before is kept too");
+        Ok(())
+    }
+}
+
+/// The machine that a terminal goes on with.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Followed {
+    /// With its provider.
+    pub name: String,
+    /// The session that was shown.
+    pub shown: Option<SessionId>,
+}
+
+/// After a connection ended: wait for the machine that this one's work moves on to. Returns nothing
+/// when the work does not move on.
+pub async fn follow(
+    providers: &Providers<'_>,
+    provider: &Provider<'_>,
+    machine: &Machine,
+) -> Result<Option<Followed>, String> {
+    let id = &provider.info.provider_id;
+    let mut told = None;
+    loop {
+        if let Some((known, record)) = record::after(id, &machine.id)
+            && let Some(plugin) = &known.plugin
+            && let Some(owner) = providers.of(plugin).await
+        {
+            // It may be with another provider.
+            providers.mean_only(None);
+            let name = record.its_name().unwrap_or(&machine.name);
+            return Ok(Some(Followed {
+                name: format!("{}/{name}", owner.info.provider_id),
+                shown: record.shown,
+            }));
+        }
+        match record::load(id, machine) {
+            Some(Record {
+                moving: Some(InUse { .. }),
+                ..
+            }) => {
+                let now = waits_for(id, &machine.id);
+                if told.as_ref() != Some(&now) {
+                    eprintln!(
+                        "{} reached its time limit. Its work moves on to a new machine, which \
+                         opens here when it is ready.{now}",
+                        machine.name
+                    );
+                    told = Some(now);
+                }
+            }
+            Some(_) => return Ok(None),
+            // Forgotten once the new one has everything.
+            None => {
+                // The user went on with it by hand. Others may have one of the same name.
+                providers.mean_only(None);
+                let (owner, new) = find(providers, &format!("{id}/{}", machine.name)).await?;
+                if new.id == machine.id {
+                    return Ok(None);
+                }
+                let id = &owner.info.provider_id;
+                return Ok(Some(Followed {
+                    name: format!("{id}/{}", new.name),
+                    shown: record::load(id, &new).and_then(|record| record.shown),
+                }));
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// What the new machine waits for, if it does, one line each.
+fn waits_for(provider: &str, id: &str) -> String {
+    let starts = Starts::here().read().starts;
+    let waits = starts.iter().filter(|start| {
+        let moves = start.moves.as_ref();
+        start.state == State::Waiting && moves.is_some_and(|moves| moves.is_from(provider, id))
+    });
+    let waits = waits.filter_map(|start| start.waits.as_ref());
+    let mut text = String::new();
+    for one in waits.flat_map(|waits| &waits.at) {
+        let _ = write!(text, "\nIt waits for a place. {}: {}", one.target, one.why);
+    }
+    text
+}

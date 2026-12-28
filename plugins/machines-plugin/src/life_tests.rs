@@ -246,6 +246,15 @@ async fn a_machine_is_not_given_up_for_one_that_its_provider_would_refuse() {
         };
         record::save_for(&work, &record).expect("saved");
     };
+    // The new machine is asked for first, and the background finds out that there can be none.
+    let refused = async |settings: &str, fakes: &Fakes, id: &str| {
+        let settings = Settings::of(settings);
+        for words in [&["hand-over", "one", id][..], &["settle"]] {
+            assert_eq!(does_with(&settings, fakes, words).await, Ok(()));
+        }
+        let refused = does_with(&settings, fakes, &["hand-over", "one", id]).await;
+        refused.expect_err("refused")
+    };
     let is_moving = |id: &str| {
         let record = record::load("one", &machine(id, id)).expect("record");
         record.moving.is_some()
@@ -254,15 +263,15 @@ async fn a_machine_is_not_given_up_for_one_that_its_provider_would_refuse() {
     let mut silent = fleet("over-silent");
     silent.fake.undeclared = true;
     remember("over-silent", None);
-    let refused = error(&silent.fakes(), &["hand-over", "one", "over-silent"]).await;
-    assert!(refused.contains("did not tell what it can do"), "{refused}");
+    let why = refused("", &silent.fakes(), "over-silent").await;
+    assert!(why.contains("did not tell what it can do"), "{why}");
     assert!(!is_moving("over-silent"));
 
     let mut short = fleet("over-short");
     short.fake.told(Ability::Create).longest_seconds = Some(3 * 3600);
     remember("over-short", Some(4.0));
-    let refused = error(&short.fakes(), &["hand-over", "one", "over-short"]).await;
-    assert!(refused.contains("at most 3 hours"), "{refused}");
+    let why = refused("", &short.fakes(), "over-short").await;
+    assert!(why.contains("at most 3 hours"), "{why}");
     assert!(!is_moving("over-short"));
 
     // It would copy one, which the provider no longer does.
@@ -270,15 +279,16 @@ async fn a_machine_is_not_given_up_for_one_that_its_provider_would_refuse() {
     fixed.fake.machines.push(machine("base", "base"));
     fixed.fake.told(Ability::Copy).missing = Some("no copies today".to_owned());
     remember("over-fixed", None);
-    let settings = Settings::of("copy_of = \"base\"\n");
-    let fakes = fixed.fakes();
-    let refused = does_with(&settings, &fakes, &["hand-over", "one", "over-fixed"]).await;
-    let refused = refused.expect_err("refused");
-    assert!(refused.contains("no copies today"), "{refused}");
+    let why = refused("copy_of = \"base\"\n", &fixed.fakes(), "over-fixed").await;
+    assert!(why.contains("no copies today"), "{why}");
     assert!(!is_moving("over-fixed"));
 
     // Nothing else held them back. This one has no program that saves its work.
     remember("over-short", Some(3.0));
+    let given_up = Starts::here().stays("one", "over-short");
+    assert!(given_up.expect("written").is_none(), "nothing was made");
+    let hand_over = &["hand-over", "one", "over-short"];
+    assert_eq!(does(&short.fakes(), hand_over).await, Ok(()));
     let failed = error(&short.fakes(), &["hand-over", "one", "over-short"]).await;
     assert!(failed.contains("could not save its work"), "{failed}");
     // Agents go on there until their work is saved.

@@ -38,6 +38,10 @@ pub struct QueuedStart {
     /// Whether it goes before those that are not urgent.
     #[serde(default)]
     pub urgent: bool,
+    /// The machine whose work goes on there. That goes before everything else, and the new machine is
+    /// called so once it has the work.
+    #[serde(default)]
+    pub moves_on_from: Option<String>,
     /// Whether a command waits for it in a terminal, and gives it up when that ends.
     #[serde(default)]
     pub attended: bool,

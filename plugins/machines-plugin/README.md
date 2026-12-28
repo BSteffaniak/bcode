@@ -694,8 +694,8 @@ need = { processors = 4, memory_gb = 8 }
 * **Going on counts too.** `extend`, `start`, and an agent that you `open` or give something to on a machine whose time
   is over, first reserve the new time. Other commands reserve ten minutes, and again while they run. When a limit
   forbids it, you get a warning and it goes on; an agent and the process in the background are refused.
-* **Not yet:** `prepare` and work that moves on count for limits but are never refused by them. `prepare` counts for
-  the configured target too, when that is at the same provider.
+* **Not yet:** `prepare` counts for limits but is never refused by them. It counts for the configured target too, when
+  that is at the same provider.
 * **When a command is interrupted** after it asked for a machine, the background goes on: it sets the machine up and
   gives the task, which is never sent twice. When that fails twice, the next command says what is missing, and `bcode
   machine queue start NAME` goes on in your terminal. `bcode machine queue cancel NAME` gives it up and deletes a machine
@@ -732,8 +732,9 @@ bcode machine queue cancel web-3
   Otherwise the command fails at once and says why.
 * **`create` and `task` exit with 4 when they wait**, so that `create web && open web` does not go on. `--wait` waits
   in the terminal, as `open` always does, and ctrl+c gives the place in the queue up.
-* **Order:** what you moved to the front, then `--urgent`, then as they came. One that cannot begin yet does not hold up
-  the others. Once it has waited an hour for a place, though, it gets the next one there.
+* **Order:** work that [moves on](#machines-that-run-out-of-time), what you moved to the front, then `--urgent`, then
+  as they came. One that cannot begin yet does not hold up the others. Once it has waited an hour for a place, though,
+  it gets the next one there.
 * **Bcode looks again** when one of your machines ends, a period or plan begins anew, or you change your settings.
   Providers are asked for a place only while something waits for one, after a minute and then less often, up to every
   15 minutes. `task` also takes a machine of the project that has become idle.
@@ -954,10 +955,19 @@ when something changed, and twice shortly before the end.
   Bcode, Claude Code and Codex. What Git ignores is not, nor is anything outside of checkouts.
   Checkouts in hidden, `target` or `node_modules` directories are not looked for. When the home
   directory is itself a checkout, new files in it are only saved once they are staged.
-* **Work in progress moves on by itself.** When an agent is working or a session is open as the end
-  comes near, a machine like it takes over under the same name: agents are told to go on, and `open`
-  shows the session there. A machine that nobody uses just ends. When the provider could not make another
-  one like it, it is used until its end, and its saved work waits.
+* **Work in progress moves on by itself.** When an agent is working or a session is open fifteen minutes
+  before the end, Bcode chooses a place for the next machine and gets it ready, while the agent works
+  on. Then the work moves there: agents are told to go on, and `open` shows the session there. A machine
+  that nobody uses just ends.
+* **The name moves with it.** `web` means the old machine until the new one has the work. Until then
+  `list` shows the new one as “web, being prepared as web-m2”. Its provider goes on calling it `web-m2`.
+* **Where it goes** is what you typed with `--on`, `--target`, `--provider`, `--size` and the like, else
+  your rules decide again, also from free to paid. It always obeys your limits. When only the old
+  machine is in the way at the best place, the new one takes over from it there.
+* **When the new one is not ready** four minutes before the end, the work is saved and goes on later.
+  It is before all else in the [queue](#when-all-is-full). When none can be made at all, the old machine
+  is used until its end, and its saved work waits. `bcode machine queue cancel web-m2` leaves the
+  work where it is.
 * **This computer moves it.** It has the sign-ins, so machines need no right to create others. A small
   process waits in the background for as long as there are such machines; Bcode and every
   `bcode machine` command start it when needed. When this computer was off at the end, it goes on as

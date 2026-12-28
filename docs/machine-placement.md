@@ -510,6 +510,7 @@ new one is made under a free name such as `web-m2`, and the record says that it 
 * Until then `list` shows the new one as "web, being prepared", and no command takes it for `web`. Later it is
   listed as `web`, with the provider's name in its details. Other computers and the service show `web-m2`.
 * `create web` is refused while the record has a `web`, under whatever name its machine runs.
+* The new one has the name and the work before the old one is deleted. Should that fail, the old one is `web-before`.
 * A move that is repeated deletes or goes on with only the machine that its own record names. Today it goes by the name.
 
 **What a person typed with `--on`, `--target` or `--provider` binds the successor too**, such as `--on runners`: it
@@ -632,7 +633,7 @@ past its limit, and nothing; without a terminal it is queued.
 target is removed for something else, such as 64 processors that no size has, or a cost above what an empty limit has
 for this start, the command fails at once and lists the reasons.
 
-* **Order:** work that moves on, then urgent work (`--urgent`), then as they came. An entry that cannot start now does
+* **Order:** work that moves on, what the user moved to the front, then urgent work (`--urgent`), then as they came. An entry that cannot start now does
   not hold up others.
 * **Held back:** when an entry has waited an hour for a place, later ones do not get the next one in that pool, so
   that a large one is not passed for ever. For an entry that waits for a period or a plan nothing is held back.
@@ -693,12 +694,10 @@ sleep in the rest. Here Sprites cost 8 × (1.6 × 0.0385 + 4 × 0.021875 + 20 ×
 3. `task "PROMPT"`, `open` and `create` without a name, `--on`, and the order without any rules. Targets, need from
    flags and configuration, the size by that need, ends and hard rules, `order`, reservations, records, `place`, and
    their use in `extend`, `start` and when work moves on, with the choice before the pause. When all is full, `ask`
-   and `fail`. *Done, except for: the use in `extend`, `start` and when work moves on; the file `ends` for machines that
-   sleep, which the Sprites plugin writes itself when it creates, starts or extends one; finishing the setup of an interrupted start in the background, of which a message tells instead; and keeping
-   the providers' last answers in `told.json`.*
+   and `fail`. *Done.*
 4. An idle or sleeping machine again, `cheapest`, `shares`, nested groups, and what earlier tasks used, also for the
-   size.
-5. The queue, which is the default from then on.
+   size. *Done.*
+5. The queue, which is the default from then on. *Done.*
 6. The judge, with the sizes that it may take, and the tool for sessions' agents.
 7. The control panel: "Automatic", targets, prices and what is free in the form; limits, use and the queue.
 

@@ -7,6 +7,7 @@ use crate::{
         starts::{Attempt, Clock, Starts},
         used::Reading,
     },
+    record::Called,
     service,
 };
 use bcode_client::BcodeClient;
@@ -535,6 +536,11 @@ impl Provider<'_> {
         }
     }
 
+    /// One of its machines, under the name that it has on this computer.
+    fn here(&self, machine: Machine) -> Machine {
+        Called::on(&self.info.provider_id).name(told(machine))
+    }
+
     pub async fn machines(&self) -> Result<MachineList, String> {
         let now = crate::cli::now();
         let known = Starts::here().listed(&self.info.provider_id, Clock::now());
@@ -555,7 +561,9 @@ impl Provider<'_> {
                 });
             }
         }
-        list.machines = list.machines.into_iter().map(told).collect();
+        let called = Called::on(&self.info.provider_id);
+        let machines = list.machines.into_iter().map(told);
+        list.machines = machines.map(|machine| called.name(machine)).collect();
         self.see_asleep(&list.machines).await;
         Ok(list)
     }
@@ -619,7 +627,7 @@ impl Provider<'_> {
             }
             Ok(machine) => {
                 self.see_asleep(std::slice::from_ref(&machine)).await;
-                Ok(Some(told(machine)))
+                Ok(Some(self.here(machine)))
             }
             Err(error) if error.code == "machine_not_found" => Ok(None),
             Err(error) => Err(self.says(&error.message)),
@@ -631,7 +639,7 @@ impl Provider<'_> {
         let get = api::GetRequest { request };
         let machine = self.call::<api::GetEndpoint>(&get).await?;
         self.see_asleep(std::slice::from_ref(&machine)).await;
-        Ok(told(machine))
+        Ok(self.here(machine))
     }
 
     pub async fn create(&self, request: MachineCreateRequest) -> Result<Machine, String> {
@@ -846,7 +854,7 @@ impl Provider<'_> {
             .call::<api::ExtendEndpoint>(&api::ExtendRequest { request })
             .await?;
         self.runs(id, lifetime_seconds);
-        Ok(told(machine))
+        Ok(self.here(machine))
     }
 
     /// Start a machine, unless the provider first wants the user to know something, such as that it
@@ -889,7 +897,7 @@ impl Provider<'_> {
                 .await?
         };
         self.runs(&id, lifetime_seconds);
-        Ok(Begun::On(told(started)))
+        Ok(Begun::On(self.here(started)))
     }
 
     fn runs(&self, id: &str, seconds: u64) {
@@ -906,7 +914,7 @@ impl Provider<'_> {
             .await?;
         self.note(id, |starts, own| starts.is_off(own, id, crate::cli::now()));
         crate::placement::told::forget_room(&self.info.provider_id);
-        Ok(told(machine))
+        Ok(self.here(machine))
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), String> {
@@ -979,7 +987,7 @@ impl Provider<'_> {
         let request = MachineRequest { id: id.to_owned() };
         self.call::<care_api::RecoverEndpoint>(&care_api::RecoverRequest { request })
             .await
-            .map(told)
+            .map(|machine| self.here(machine))
     }
 
     pub async fn usage(&self, id: &str) -> Result<MachineUsage, String> {

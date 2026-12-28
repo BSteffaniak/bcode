@@ -1,5 +1,5 @@
 //! The enabled services that keep files for machines.
-use crate::providers::call;
+use crate::providers::{Host, call};
 use bcode_client::BcodeClient;
 use bcode_machine_models::store::{
     self, FileLinksRequest, FileReadRequest, FileStoreInfo, FileWriteRequest, FilesDeleteRequest,
@@ -9,7 +9,7 @@ use bmux_plugin_sdk::TypedServiceEndpoint;
 
 /// One store plugin.
 pub struct Store<'a> {
-    client: &'a BcodeClient,
+    host: &'a dyn Host,
     plugin_id: String,
     info: FileStoreInfo,
 }
@@ -73,7 +73,7 @@ impl Store<'_> {
         &self,
         request: &E::Request,
     ) -> Result<E::Response, String> {
-        call::<E>(self.client, &self.plugin_id, request)
+        call::<E>(self.host, &self.plugin_id, request)
             .await
             .map_err(|error| format!("{}: {}", self.info.display_name, error.message))
     }
@@ -88,6 +88,10 @@ pub async fn choose<'a>(
     if named == Some("none") {
         return Ok(None);
     }
+    #[cfg(test)]
+    if let Some(files) = tests::FILES.get() {
+        return Ok(Some(files.store()));
+    }
     let services = client
         .plugin_services()
         .await
@@ -101,7 +105,7 @@ pub async fn choose<'a>(
             .await
             .map_err(|error| format!("{}: {}", service.plugin_id, error.message))?;
         stores.push(Store {
-            client,
+            host: client,
             plugin_id: service.plugin_id,
             info,
         });
@@ -150,8 +154,76 @@ fn choose_index(stores: &[&FileStoreInfo], named: Option<&str>) -> Result<Option
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use bcode_machine_models::store::{FileContent, FileLinks, FilesChanged};
+    use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
+    use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
+    use futures_util::future::BoxFuture;
+    use std::{path::PathBuf, sync::OnceLock};
+
+    /// The store of this test, which is one process.
+    pub static FILES: OnceLock<Files> = OnceLock::new();
+
+    /// A store that is a directory, whose links are files.
+    pub struct Files(pub PathBuf);
+
+    impl Files {
+        pub fn store(&self) -> Store<'_> {
+            Store {
+                host: self,
+                plugin_id: "files".to_owned(),
+                info: FileStoreInfo {
+                    store_id: "files".to_owned(),
+                    display_name: "Files".to_owned(),
+                    problem: None,
+                },
+            }
+        }
+
+        fn answer(&self, operation: &str, body: &[u8]) -> Vec<u8> {
+            let path = |name: &str| self.0.join(name);
+            let answer = match operation {
+                "read" => {
+                    let wanted: api::ReadRequest = decode_service_message(body).expect("read");
+                    let content = std::fs::read_to_string(path(&wanted.request.name)).ok();
+                    encode_service_message(&FileContent { content })
+                }
+                "links" => {
+                    let wanted: api::LinksRequest = decode_service_message(body).expect("links");
+                    let names = wanted.request.names.iter();
+                    let links = names.map(|name| format!("file://{}", path(name).display()));
+                    encode_service_message(&FileLinks {
+                        links: links.collect(),
+                    })
+                }
+                "delete" => {
+                    let wanted: api::DeleteRequest = decode_service_message(body).expect("delete");
+                    for name in &wanted.request.names {
+                        let _ = std::fs::remove_file(path(name));
+                    }
+                    encode_service_message(&FilesChanged { count: 1 })
+                }
+                other => panic!("{other} was not expected"),
+            };
+            answer.expect("answer")
+        }
+    }
+
+    impl Host for Files {
+        fn invoke(&self, _: String, request: ServiceRequest) -> BoxFuture<'_, ServiceResponse> {
+            let (interface, identity) = (store::INTERFACE_ID_STR, store::SERVICE_CONTRACT);
+            let body = service_contract::decode_for(interface, identity, &request.payload);
+            let answer = self.answer(&request.operation, body.expect("request"));
+            let payload = service_contract::encode_response(&answer);
+            Box::pin(async {
+                ServiceResponse {
+                    payload,
+                    error: None,
+                }
+            })
+        }
+    }
 
     #[test]
     fn a_store_is_used_when_ready_and_never_guessed() {

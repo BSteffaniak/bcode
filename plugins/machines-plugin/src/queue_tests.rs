@@ -76,7 +76,7 @@ fn left(name: &str, state: State, change: impl FnOnce(&mut Start)) -> String {
     id
 }
 
-fn start(name: &str) -> Start {
+pub(super) fn start(name: &str) -> Start {
     let mut starts = Starts::here().read().starts;
     starts.retain(|start| start.name == name);
     // Those that made nothing stay as records.
@@ -193,7 +193,7 @@ async fn a_start_that_is_given_up_leaves_no_machine() {
 }
 
 /// Change what is noted of a start.
-fn change(name: &str, change: impl FnOnce(&mut Start)) {
+pub(super) fn change(name: &str, change: impl FnOnce(&mut Start)) {
     let mut start = start(name);
     change(&mut start);
     let file = Starts::here()
@@ -232,7 +232,7 @@ async fn waits(settings: &Settings, fakes: &Fakes, words: &[&str]) {
 }
 
 /// Have the background look, as several processes at once.
-async fn looks(settings: &Settings, fakes: &Fakes) {
+pub(super) async fn looks(settings: &Settings, fakes: &Fakes) {
     let words = &["settle"];
     let (one, two, three) = tokio::join!(
         Box::pin(does_with(settings, fakes, words)),
@@ -501,7 +501,7 @@ async fn a_large_start_is_passed_by_small_ones_but_not_for_ever() {
     free(&mut fakes, 1.0);
     assert_eq!(small(&fakes, "small2").await, Ok(WAITS));
     let why = &start("small2").waits.expect("waits").at[0].why;
-    assert!(why.contains("large has waited"), "{why}");
+    assert!(why.contains("for large, which has waited"), "{why}");
     // Whoever types the place means it.
     let words = ["create", "--no-setup", "small3", "--on", "near"];
     assert_eq!(exits_with(&settings, &fakes, &words).await, Ok(0));

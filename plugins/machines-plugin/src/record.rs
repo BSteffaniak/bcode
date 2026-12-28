@@ -2,6 +2,7 @@
 //! ask for more than it was given.
 use crate::{
     claude::ClaudeSignIn,
+    cli::Typed,
     config::AgentConfig,
     providers::Provider,
     rest::Resting,
@@ -17,11 +18,36 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The machine whose work another one took over.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct TookOver {
+    pub provider: String,
+    pub machine: String,
+    /// The sessions that are still to be told to go on. Each is told at most once.
+    pub untold: Vec<SessionId>,
+    /// Checkouts that could not be put back, so that what was saved is kept.
+    pub lacks: Vec<String>,
+}
+
+impl TookOver {
+    fn is_of(&self, provider: &str, id: &str) -> bool {
+        self.provider == provider && self.machine == id
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Record {
     /// Name of the machine.
     pub name: Option<String>,
+    /// What it is called here, where its provider has it under another name: two machines exist for
+    /// a while when work moves on, and a provider takes each name once.
+    pub called: Option<String>,
+    /// That name.
+    pub there: Option<String>,
+    /// Which machine it goes on for.
+    pub took_over: Option<TookOver>,
     /// Plugin of its provider.
     pub plugin: Option<String>,
     /// UNIX-seconds time after which it is gone, for one that keeps nothing.
@@ -50,6 +76,9 @@ pub struct Record {
     pub project: Option<String>,
     /// The configured target that it was made at.
     pub target: Option<String>,
+    /// What the user typed of its place and size, which holds for the one that its work moves on to.
+    /// Nobody noted that in records of earlier versions.
+    pub typed: Option<Typed>,
     pub origin: Option<String>,
     /// Where it saves its work, when it does.
     pub work: Option<Work>,
@@ -330,6 +359,64 @@ pub fn save(provider: &Provider<'_>, machine: &Machine, record: &Record) -> Resu
     write(&provider.info.provider_id, &machine.id, &record)
 }
 
+/// Whether there is a record of the machine.
+pub fn is_known(provider: &str, id: &str) -> bool {
+    file(provider, id).exists()
+}
+
+/// The machine that took over the work of this one, with its record.
+pub fn after(provider: &str, id: &str) -> Option<(Known, Record)> {
+    all_in(&directory()).find(|(_, record)| {
+        (record.took_over.as_ref()).is_some_and(|before| before.is_of(provider, id))
+    })
+}
+
+/// What machines are called here whose provider has them under other names.
+pub struct Called {
+    provider: String,
+    records: Vec<(Known, Record)>,
+}
+
+impl Called {
+    pub fn on(provider: &str) -> Self {
+        let mut records = known_all();
+        records.retain(|(known, record)| {
+            record.took_over.is_some() || known.provider == safe(provider)
+        });
+        Self {
+            provider: provider.to_owned(),
+            records,
+        }
+    }
+
+    /// The machine under the name that it has here.
+    pub fn name(&self, mut machine: Machine) -> Machine {
+        let its = safe(&self.provider);
+        let own = (self.records.iter())
+            .find(|(known, _)| known.provider == its && known.id == machine.id);
+        let Some((_, own)) = own else {
+            return machine;
+        };
+        if let Some(called) = own.called.as_ref().filter(|it| **it != machine.name) {
+            let there = format!("called {} there", machine.name);
+            machine.detail = Some(match machine.detail {
+                Some(detail) => format!("{detail}, {there}"),
+                None => there,
+            });
+            machine.name.clone_from(called);
+        }
+        // The other one has its name from the moment that it has the work.
+        let is_over = own.moving.is_some()
+            && (self.records.iter())
+                .filter_map(|(_, record)| record.took_over.as_ref())
+                .any(|before| before.is_of(&self.provider, &machine.id));
+        if is_over {
+            machine.name.push_str("-before");
+        }
+        machine
+    }
+}
+
 /// Note which credentials a machine has, if there is a record of it.
 pub fn note_holds(
     provider: &Provider<'_>,
@@ -410,6 +497,8 @@ pub fn rename(provider: &Provider<'_>, old: &Machine, new: &Machine) -> Result<b
     if new.id != old.id {
         record.broker = record.broker.or(broker);
     }
+    record.called = None;
+    record.there = None;
     if let Some(work) = &mut record.work {
         new.name.clone_into(&mut work.name);
         new.id.clone_into(&mut work.machine);

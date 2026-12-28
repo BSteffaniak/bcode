@@ -231,6 +231,11 @@ async fn hand_over(
         held.start.name.clone_from(&name);
     }
     let Some(task) = &wanted.task else {
+        if held.start.moves.is_some() {
+            // Whoever sees to the old one goes on from here.
+            held.start.note = None;
+            return Ok(held.finish()?);
+        }
         held.start.note = Some("it is ready, though its command had ended".to_owned());
         return Ok(held.finish()?);
     };
@@ -388,6 +393,7 @@ fn one(ledger: &Ledger, start: &Start, now: u64) -> QueuedStart {
         state,
         since_ms: milliseconds(start.at),
         urgent: waits.urgent,
+        moves_on_from: start.moves.as_ref().map(|moves| moves.name.clone()),
         attended: is_waiting && waits.is_attended,
         repository: start.repository.clone(),
         task: task.map(|line| line.trim().chars().take(80).collect()),
@@ -426,6 +432,9 @@ pub(super) fn shown(queue: &MachinesQueue, all: bool) -> String {
                 waiting += 1;
                 let since = local_time(start.since_ms / 1000);
                 let mut more = String::new();
+                if let Some(before) = &start.moves_on_from {
+                    let _ = write!(more, ", for the work of {}", printable(before));
+                }
                 if start.urgent {
                     more.push_str(", urgent");
                 }
@@ -434,7 +443,13 @@ pub(super) fn shown(queue: &MachinesQueue, all: bool) -> String {
                 }
                 writeln!(text, "{waiting}. {name}\twaits since {since}{more}")
             }
-            QueuedState::Starting if all => writeln!(text, "{name}\tis being started"),
+            QueuedState::Starting if all => match &start.moves_on_from {
+                Some(before) => {
+                    let before = printable(before);
+                    writeln!(text, "{name}\tis being started for the work of {before}")
+                }
+                None => writeln!(text, "{name}\tis being started"),
+            },
             QueuedState::Starting => continue,
             QueuedState::NeedsUser => writeln!(
                 text,

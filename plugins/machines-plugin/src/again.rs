@@ -197,7 +197,8 @@ impl There<'_, '_> {
             };
             return Err(told.into());
         }
-        if self.record.moving.is_some() {
+        let is_prepared = (self.start.as_ref()).is_some_and(|start| start.moves.is_some());
+        if self.record.moving.is_some() || is_prepared {
             return Err("its work moves on".into());
         }
         // Without a record nobody knows what it was set up with.
