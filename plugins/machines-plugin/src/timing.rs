@@ -7,7 +7,14 @@ use std::{
 
 /// When this command began, if it is measured.
 static BEGUN: OnceLock<Instant> = OnceLock::new();
+#[cfg(not(test))]
 static STEPS: Mutex<Vec<Step>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+thread_local! {
+    /// Every test runs on a thread of its own, and all of them may run in one process.
+    static STEPS: Mutex<Vec<Step>> = const { Mutex::new(Vec::new()) };
+}
 
 /// One step, by the time since the beginning.
 #[derive(Clone, Debug)]
@@ -15,6 +22,16 @@ struct Step {
     what: &'static str,
     from: Duration,
     to: Duration,
+}
+
+fn with_steps<T>(use_them: impl FnOnce(&mut Vec<Step>) -> T) -> T {
+    let locked = |steps: &Mutex<Vec<Step>>| {
+        use_them(&mut steps.lock().unwrap_or_else(PoisonError::into_inner))
+    };
+    #[cfg(not(test))]
+    return locked(&STEPS);
+    #[cfg(test)]
+    STEPS.with(locked)
 }
 
 /// Measure from now on.
@@ -30,8 +47,7 @@ pub async fn of<F: Future>(what: &'static str, step: F) -> F::Output {
     let from = begun.elapsed();
     let done = step.await;
     let to = begun.elapsed();
-    let mut steps = STEPS.lock().unwrap_or_else(PoisonError::into_inner);
-    steps.push(Step { what, from, to });
+    with_steps(|steps| steps.push(Step { what, from, to }));
     done
 }
 
@@ -40,7 +56,7 @@ pub fn tell() {
     let Some(begun) = BEGUN.get() else {
         return;
     };
-    let steps = std::mem::take(&mut *STEPS.lock().unwrap_or_else(PoisonError::into_inner));
+    let steps = with_steps(std::mem::take);
     if !steps.is_empty() {
         eprintln!("{}", line(steps, begun.elapsed()));
     }
@@ -60,8 +76,7 @@ fn line(mut steps: Vec<Step>, all: Duration) -> String {
 /// Whether two steps ran at once.
 #[cfg(test)]
 pub fn overlap(one: &str, other: &str) -> bool {
-    let steps = STEPS.lock().unwrap_or_else(PoisonError::into_inner);
-    let of = |name: &str| steps.iter().find(|step| step.what == name).cloned();
+    let of = |name: &str| with_steps(|steps| steps.iter().find(|step| step.what == name).cloned());
     let (one, other) = (of(one).expect("step"), of(other).expect("step"));
     one.from < other.to && other.from < one.to
 }
