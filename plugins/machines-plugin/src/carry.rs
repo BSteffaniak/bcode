@@ -252,7 +252,9 @@ pub async fn go_on(
         if let Some(provider) = new.provider.filter(|provider| *provider != work.provider) {
             asked.provider = Some(provider.to_owned());
         }
-        let new = like(settings, &record, &work, asked, new.name.to_owned());
+        let mut new = like(settings, &record, &work, asked, new.name.to_owned());
+        // What follows needs the machine.
+        new.by.never_waits = true;
         Box::pin(create(client, providers, settings, new)).await?;
     }
     let (owner, machine) = find(providers, &target).await?;
@@ -441,29 +443,37 @@ pub fn wake() {
     }
 }
 
+/// Have a process look at what waits now. Returns whether it does.
+pub fn look_now() -> bool {
+    start(&["machine", "settle"]).is_ok_and(|()| !cfg!(test))
+}
+
 /// Start the process that moves work on, unless it runs.
 fn start_watch() -> Result<(), String> {
+    start(&["machine", "watch"])
+        .map_err(|error| format!("its work will not move on by itself: {error}"))
+}
+
+/// Start Bcode in the background, with this command.
+fn start(words: &[&str]) -> std::io::Result<()> {
     // The program of a test runs tests, whatever it is told.
     if cfg!(test) {
         return Ok(());
     }
-    let start = || {
-        let log = record::directory().join("watch.log");
-        let log = OpenOptions::new().create(true).append(true).open(log)?;
-        let mut command = std::process::Command::new(std::env::current_exe()?);
-        command
-            .args(["machine", "watch"])
-            .env(WATCHED, "1")
-            // It goes on for the user, also when an agent's command started it.
-            .env_remove("BCODE_SESSION_ID")
-            .current_dir(std::path::MAIN_SEPARATOR_STR)
-            .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log);
-        outlive_terminal(&mut command);
-        command.spawn().map(drop)
-    };
-    start().map_err(|error: std::io::Error| format!("its work will not move on by itself: {error}"))
+    let log = record::directory().join("watch.log");
+    let log = OpenOptions::new().create(true).append(true).open(log)?;
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command
+        .args(words)
+        .env(WATCHED, "1")
+        // It goes on for the user, also when an agent's command started it.
+        .env_remove("BCODE_SESSION_ID")
+        .current_dir(std::path::MAIN_SEPARATOR_STR)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    outlive_terminal(&mut command);
+    command.spawn().map(drop)
 }
 
 /// Closing the terminal does not end what `command` starts.

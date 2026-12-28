@@ -517,6 +517,7 @@ async fn a_machine_that_gets_a_task_is_not_stopped() {
     let task = Task {
         words: vec!["web".to_owned(), "Do it.".to_owned()],
         file: None,
+        wait: false,
         fresh: Fresh::default(),
     };
     // Until its agent has the task, all sessions there wait for the limit.
@@ -530,7 +531,7 @@ async fn a_machine_that_gets_a_task_is_not_stopped() {
         stopped
     };
     let (result, stopped) = tokio::join!(giver, watcher);
-    assert_eq!((result, stopped.as_slice()), (Ok(()), &[][..]));
+    assert_eq!((result, stopped.as_slice()), (Ok(0), &[][..]));
     assert_eq!(look_at(&fakes, NOW).await, ["plugin.one stop"]);
 
     // Whoever comes just after that is told, although it ran when it was looked up.

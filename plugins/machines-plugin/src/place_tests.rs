@@ -50,7 +50,7 @@ pub(super) fn seller(sizes: Vec<Size>) -> Fake {
     fake
 }
 
-fn full() -> Room {
+pub(super) fn full() -> Room {
     Room {
         pools: vec![Pool {
             id: "all".to_owned(),
@@ -747,7 +747,7 @@ async fn work_moves_on_after_a_failure_that_nobody_can_look_into() {
                 .contains("queue release moved1")
         );
     }
-    assert_eq!(moves(&fakes).await, Ok(()));
+    assert_eq!(moves(&fakes).await, Ok(0));
     assert_eq!(fakes.changes(), ["create moved1"]);
     // Limits still count the first one, and whoever makes another one is told of it.
     let ledger = Starts::here().read();

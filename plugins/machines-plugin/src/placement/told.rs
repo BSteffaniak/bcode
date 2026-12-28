@@ -113,6 +113,14 @@ pub fn forget(provider: &str) {
     }
 }
 
+/// Another machine takes a place there, or gives one back.
+pub fn forget_room(provider: &str) {
+    if file().exists() {
+        let about = format!("{provider} {} ", About::Room.word());
+        change(|answers| answers.retain(|key, _| !key.starts_with(&about)));
+    }
+}
+
 /// When the user last changed the settings, which may change what providers tell.
 pub fn settings_changed() -> u64 {
     let files = crate::config::user_files().into_iter();

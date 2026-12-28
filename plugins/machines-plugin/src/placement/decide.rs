@@ -2,13 +2,14 @@
 //! providers told and what is promised already, so that tests can repeat a decision.
 use super::group::Ranking;
 use super::{
-    config::{LimitConfig, PlacementConfig, TargetConfig, Way},
+    config::{LimitConfig, MACHINES, PlacementConfig, TargetConfig, Way},
     going::{SLEEPS, STOPS},
-    limits::{self, Commitment, hours, number},
+    limits::{self, Commitment, Later, hours, number},
     size::{self, Need, by_cost},
 };
 use crate::choose::fits;
 use bcode_machine_models::{MachineAllowance, Room, Size, SizeList};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// A place that is considered.
@@ -53,8 +54,8 @@ pub struct Told {
     pub old_since: Option<u64>,
     /// It tells sizes, but did not in time.
     pub is_late: bool,
-    /// It was tried, and there is no machine.
-    pub was_tried: bool,
+    /// It was tried, and there is no machine: whether its service has no place now.
+    pub was_full: Option<bool>,
 }
 
 /// Who chose the places that are considered.
@@ -94,14 +95,39 @@ pub enum Kind {
     Rule,
     /// The user configured it for other work.
     NotFor,
-    /// Something that is counted. Whether it passes by itself.
-    Limit { later: bool },
+    /// Something that is counted, with what it passes after by itself, if anything.
+    Limit { later: Option<Later> },
+    /// The service had no place when it was asked for a machine.
+    Full,
+}
+
+impl Kind {
+    /// What a start can wait for.
+    pub const fn later(self) -> Option<Later> {
+        match self {
+            Self::Limit { later } => later,
+            Self::Full => Some(Later::Place),
+            Self::Cannot | Self::Rule | Self::NotFor => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Reason {
     pub kind: Kind,
     pub text: String,
+    /// What has no place, for one that can be waited for: a pool of a service, or a limit.
+    pub place: Option<String>,
+}
+
+impl Reason {
+    const fn new(kind: Kind, text: String) -> Self {
+        Self {
+            kind,
+            text,
+            place: None,
+        }
+    }
 }
 
 /// A target that is left out.
@@ -144,6 +170,16 @@ pub struct Candidate {
     pub commitment: Commitment,
 }
 
+/// Why a target cannot be used yet.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WaitsFor {
+    pub target: String,
+    pub why: String,
+    pub later: Later,
+    /// What has no place, where that is what it waits for.
+    pub place: Option<String>,
+}
+
 /// All of it.
 #[derive(Clone, Debug, Default)]
 pub struct Decision {
@@ -155,6 +191,20 @@ pub struct Decision {
 }
 
 impl Decision {
+    /// What a start can wait for, by the places that could be taken then.
+    pub fn waits_for(&self) -> Vec<WaitsFor> {
+        let each = self.removed.iter();
+        each.filter_map(|one| {
+            Some(WaitsFor {
+                target: one.target.name.clone(),
+                why: one.reason.text.clone(),
+                later: one.reason.kind.later()?,
+                place: one.reason.place.clone(),
+            })
+        })
+        .collect()
+    }
+
     /// Why there is no place, with what can be done about it.
     pub fn nothing(&self) -> String {
         if let [only] = &self.removed[..] {
@@ -181,6 +231,8 @@ pub struct Facts<'f> {
     pub commitments: &'f [Commitment],
     /// Starts of which it is not known what they reserve.
     pub unread: &'f [String],
+    /// The places that are kept for a start that has waited for long, with its name.
+    pub kept: &'f BTreeMap<String, String>,
 }
 
 impl Candidate {
@@ -348,24 +400,27 @@ fn judge(facts: &Facts<'_>, target: &Target) -> Result<Candidate, (Reason, bool)
     };
     let is_free = candidate.about.is_some_and(|about| about <= 0.0);
     if let Some(cannot) = &told.cannot {
-        let reason = Reason {
-            kind: Kind::Cannot,
-            text: cannot.clone(),
+        let reason = if told.was_full == Some(true) {
+            Reason {
+                place: places_of(facts, target, told).into_iter().next(),
+                ..Reason::new(Kind::Full, cannot.clone())
+            }
+        } else {
+            Reason::new(Kind::Cannot, cannot.clone())
         };
-        return Err((reason, is_free && told.was_tried));
+        return Err((reason, is_free && told.was_full.is_some()));
     }
     let mut warnings = Vec::new();
-    let unfit = unfit.map(|text| Reason {
-        kind: Kind::Rule,
-        text,
-    });
-    let reasons = unfit
-        .into_iter()
+    let unfit = unfit.map(|text| Reason::new(Kind::Rule, text));
+    let mut reasons: Vec<_> = (unfit.into_iter())
         .chain(rules(question, target, told, &candidate))
-        .chain(counted(facts, target, told, &candidate));
+        .chain(counted(facts, target, told, &candidate))
+        .collect();
+    // Nobody waits for something that would not help.
+    reasons.sort_by_key(|reason| reason.kind.later().is_some());
     for reason in reasons {
         let is_a_warning = match question.chosen {
-            Chosen::Typed => reason.kind != Kind::Cannot,
+            Chosen::Typed => !matches!(reason.kind, Kind::Cannot | Kind::Full),
             Chosen::Only => reason.kind == Kind::Rule,
             Chosen::Rules => false,
         };
@@ -565,7 +620,7 @@ fn limits_of<'f>(
 /// Rules about what a target is for.
 fn rules(question: &Question, target: &Target, told: &Told, candidate: &Candidate) -> Vec<Reason> {
     let mut reasons = Vec::new();
-    let mut against = |kind: Kind, text: String| reasons.push(Reason { kind, text });
+    let mut against = |kind: Kind, text: String| reasons.push(Reason::new(kind, text));
     if let Some(why) = &candidate.size.may_end_early
         && !question.moves_on
     {
@@ -602,10 +657,17 @@ fn rules(question: &Question, target: &Target, told: &Told, candidate: &Candidat
 fn counted(facts: &Facts<'_>, target: &Target, told: &Told, candidate: &Candidate) -> Vec<Reason> {
     let mut reasons = Vec::new();
     let question = facts.question;
-    if let Some(full) = full(facts, target, told) {
+    reasons.extend(full(facts, target, told));
+    let kept = places_of(facts, target, told).into_iter();
+    let kept = kept.filter_map(|place| Some((facts.kept.get(&place)?, place)));
+    if let Some((whom, place)) = kept.take(1).next() {
+        let later = Some(Later::Place);
         reasons.push(Reason {
-            kind: Kind::Limit { later: true },
-            text: full,
+            place: Some(place),
+            ..Reason::new(
+                Kind::Limit { later },
+                format!("{whom} has waited there for long and gets the next place"),
+            )
         });
     }
     // What others take of it may be all that seems to be left.
@@ -614,21 +676,23 @@ fn counted(facts: &Facts<'_>, target: &Target, told: &Told, candidate: &Candidat
         && candidate.commitment.plan_per_hour > 0.0;
     let is_planned = known && candidate.planned_hours >= question.need.hours;
     if target.settings.within_plan && !is_planned {
-        let renews = allowance.is_some_and(|allowance| allowance.renews_at.is_some());
+        let renews = allowance.and_then(|allowance| allowance.renews_at);
         reasons.push(if known {
-            Reason {
-                kind: Kind::Limit { later: renews },
-                text: format!(
+            Reason::new(
+                Kind::Limit {
+                    later: renews.map(|until| Later::Plan { until }),
+                },
+                format!(
                     "the plan pays for {} of {} hours",
                     number(candidate.planned_hours),
                     number(question.need.hours)
                 ),
-            }
+            )
         } else {
-            Reason {
-                kind: Kind::Limit { later: false },
-                text: "it is not known whether the plan pays for it".to_owned(),
-            }
+            Reason::new(
+                Kind::Limit { later: None },
+                "it is not known whether the plan pays for it".to_owned(),
+            )
         });
     }
     reasons.extend(within_limits(facts, target, &candidate.commitment));
@@ -640,30 +704,57 @@ fn within_limits(facts: &Facts<'_>, target: &Target, new: &Commitment) -> Vec<Re
     let (mut reasons, question) = (Vec::new(), facts.question);
     let limits = limits_of(facts, target);
     if let ([id, ..], false) = (facts.unread, limits.is_empty()) {
-        reasons.push(Reason {
-            kind: Kind::Limit { later: false },
-            text: format!(
+        reasons.push(Reason::new(
+            Kind::Limit { later: None },
+            format!(
                 "it has a limit, and a later Bcode wrote what it reserved, which cannot be read; \
                  `bcode machine queue release {id}` leaves that out"
             ),
-        });
+        ));
     }
     for (whose, limit, covered) in limits {
         let passes = limits::check(limit, &covered, new, question.now, question.urgent);
         if let Err(over) = passes {
             reasons.push(Reason {
-                kind: Kind::Limit {
-                    later: over.passes_later,
-                },
-                text: format!("{whose}{}", over.why),
+                place: (limit.unit == MACHINES).then(|| limit_place(&whose, target)),
+                ..Reason::new(
+                    Kind::Limit { later: over.later },
+                    format!("{whose}{}", over.why),
+                )
             });
         }
     }
     reasons
 }
 
-/// Why one of the pools that a machine takes from has no room, if one has none.
-fn full(facts: &Facts<'_>, target: &Target, told: &Told) -> Option<String> {
+/// How a limit of machines at once is told from others.
+fn limit_place(whose: &str, target: &Target) -> String {
+    if whose.is_empty() {
+        format!("limit of {}", target.name)
+    } else {
+        format!("limit of {whose}")
+    }
+}
+
+fn pool_place(target: &Target, pool: &str) -> String {
+    format!("pool {}/{pool}", target.settings.provider)
+}
+
+/// All that a machine of this target takes a place of. The first is that of its service.
+fn places_of(facts: &Facts<'_>, target: &Target, told: &Told) -> Vec<String> {
+    let pools = told.room.iter().flat_map(|room| &room.pools);
+    let mut places: Vec<_> = pools.map(|pool| pool_place(target, &pool.id)).collect();
+    if places.is_empty() {
+        places.push(pool_place(target, ""));
+    }
+    let limits = limits_of(facts, target).into_iter();
+    let limits = limits.filter(|(_, limit, _)| limit.unit == MACHINES);
+    places.extend(limits.map(|(whose, ..)| limit_place(&whose, target)));
+    places
+}
+
+/// What one of the pools that a machine takes from lacks room for, if one does.
+fn full(facts: &Facts<'_>, target: &Target, told: &Told) -> Option<Reason> {
     for (at, pool) in told.room.as_ref()?.pools.iter().enumerate() {
         // What the user set for the first pool of a target holds for all that take from it.
         let mut places = None::<f64>;
@@ -711,6 +802,17 @@ fn full(facts: &Facts<'_>, target: &Target, told: &Told) -> Option<String> {
         } else {
             &*pool.unit
         };
+        // One that never has as much is not waited for.
+        let fits = most.is_none_or(|most| pool.takes + keep_free <= most);
+        let is_full = |text: String| Reason {
+            place: Some(pool_place(target, &pool.id)),
+            ..Reason::new(
+                Kind::Limit {
+                    later: fits.then_some(Later::Place),
+                },
+                text,
+            )
+        };
         // It told that before these were asked for.
         let since: f64 = (facts.commitments.iter())
             .filter(|one| one.provider == target.settings.provider)
@@ -720,23 +822,23 @@ fn full(facts: &Facts<'_>, target: &Target, told: &Told) -> Option<String> {
         if let (Some(most), Some(used)) = (most, pool.used.map(|used| used + since)) {
             if used + pool.takes + keep_free > most {
                 let least = if pool.complete { "" } else { "at least " };
-                return Some(format!(
+                return Some(is_full(format!(
                     "{least}{} of {} {what} are taken ({}){}",
                     number(used),
                     number(most),
                     pool.title,
                     kept()
-                ));
+                )));
             }
         } else if let Some(free) = pool.free.map(|free| (free - since).max(0.0))
             && free < pool.takes + keep_free
         {
-            return Some(format!(
+            return Some(is_full(format!(
                 "{} {what} are free ({}){}",
                 number(free),
                 pool.title,
                 kept()
-            ));
+            )));
         }
     }
     None
@@ -817,6 +919,7 @@ mod tests {
             told: &told,
             commitments,
             unread: &[],
+            kept: &BTreeMap::new(),
         };
         decide(&facts, &targets, by)
     }
@@ -824,7 +927,7 @@ mod tests {
     /// Whether something in the way passes by itself.
     fn may_pass(decision: &Decision) -> bool {
         let mut removed = decision.removed.iter();
-        removed.any(|one| one.reason.kind == Kind::Limit { later: true })
+        removed.any(|one| one.reason.kind.later().is_some())
     }
 
     fn names(decision: &Decision) -> Vec<&str> {
@@ -965,7 +1068,7 @@ mod tests {
             typed.ranked[0].warnings
         );
         let only = with(Chosen::Only, "github.com/me/web");
-        assert_eq!(only.removed[0].reason.kind, Kind::Limit { later: false });
+        assert_eq!(only.removed[0].reason.kind, Kind::Limit { later: None });
         let rules = with(Chosen::Rules, "github.com/you/web");
         assert_eq!(rules.removed[0].reason.kind, Kind::NotFor);
     }
@@ -1004,7 +1107,7 @@ mod tests {
         let mut partly = market().remove(3).1;
         partly.allowance.as_mut().expect("plan").used_per_hour = None;
         for silent in [Told::default(), unknown, partly] {
-            refuses(&within, &silent, Kind::Limit { later: false });
+            refuses(&within, &silent, Kind::Limit { later: None });
         }
         // What a provider says of itself only warns.
         let mut bound = told(vec![size("s", 4, 8, None)]);
@@ -1052,7 +1155,7 @@ mod tests {
         // The service itself may say so, when it is asked for the machine.
         let refused = Told {
             cannot: Some("it is full".to_owned()),
-            was_tried: true,
+            was_full: Some(false),
             ..told(vec![size("f", 4, 8, Some(0.0))])
         };
         let full = line(&refused, true, true);
@@ -1260,6 +1363,7 @@ mod tests {
             told: &told,
             commitments: &[],
             unread: &["b12".to_owned()],
+            kept: &BTreeMap::new(),
         };
         let decision = decide(&facts, &targets, By::Written);
         assert_eq!(names(&decision), ["b"]);

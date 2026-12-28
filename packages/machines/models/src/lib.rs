@@ -6,7 +6,8 @@
 //!
 //! It also holds separate contracts for services that keep files for machines, [`store`], and for
 //! those whose credentials machines get, [`credential`], and the
-//! state of machines and their agents, [`MachinesStatus`], that the machine commands tell.
+//! state of machines and their agents, [`MachinesStatus`], and what waits for one, [`MachinesQueue`],
+//! that the machine commands tell.
 
 /// The contract generated from `bpdl/machine-provider.bpdl`.
 #[allow(
@@ -24,11 +25,13 @@ pub mod bpdl {
 mod attempt;
 mod losses;
 mod offered;
+mod queue;
 mod status;
 
 pub use attempt::{LATE_SECONDS, Refused, is_attempt};
 pub use losses::{Ending, Losses};
 pub use offered::{Ability, Offered};
+pub use queue::*;
 pub use status::*;
 
 pub use bpdl::machine_account::{AccountCheck, SignInRequest, SignedOut};

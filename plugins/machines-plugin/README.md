@@ -590,6 +590,7 @@ bcode machine create --memory 16 --system linux   # what the work needs; the pro
   With a `directory` in the settings of the [agent](#tasks), the agent begins there instead and nothing is cloned.
 * **One word or two:** `task web "Fix it."` gives the task to the machine `web`, `task "Fix it."` to a new one. A
   task of a single word is refused, as it is more likely a machine's name without a task.
+* **When all is full**, the start [waits](#when-all-is-full) and begins by itself.
 * **When a place refuses**, or a machine there does not start within ten minutes, the next one is tried. That
   happens only when it is certain that no machine is left there. After a lost answer Bcode looks for the machine first.
 * **An idle machine of the project is used again** by `task "TASK"` and `open`, before a new one at the same place; see
@@ -629,7 +630,7 @@ A **target** is a provider with bounds, and a **group** ranks targets or other g
 target = "usual"              # a target or group, in place of `provider`; also in a profile
 
 [plugins.config."bcode.machines".placement]
-when_full = "ask"             # whether to go past a limit, when nothing else is left; or "fail"
+when_full = "queue"           # wait and begin by itself; or "ask", also about going past a limit, or "fail"
 
 [plugins.config."bcode.machines".placement.groups.usual]
 of = ["runners", "plan", "paid"]
@@ -698,14 +699,50 @@ need = { processors = 4, memory_gb = 8 }
 * **When a command is interrupted** after it asked for a machine, the background goes on: it sets the machine up and
   gives the task, which is never sent twice. When that fails twice, the next command says what is missing, and `bcode
   machine queue start NAME` goes on in your terminal. `bcode machine queue cancel NAME` gives it up and deletes a machine
-  that was made. What is reserved is given back once it is certain that no machine was made. Until then its name is taken, and the next start names it. Where nobody can tell, the name is free again after ten minutes,
-  when the provider lists no such machine, and `bcode machine queue release NAME` gives up what is reserved.
+  that was made. What is reserved is given back once it is certain that no machine was made. Until then its name is
+  taken, and the next start names it. Where nobody can tell, the name is free again after ten minutes, when the
+  provider lists no such machine, and `bcode machine queue release NAME` gives up what is reserved.
 * **A machine that is deleted elsewhere** no longer counts once its provider lists all its machines without it, and
   counts again when it is listed again. Where a provider cannot list all, `queue release NAME` stops counting it
   in the same way.
 * **Machines of another account** of a provider do not count while you are signed in to this one.
 * **The control panel** keeps to these rules at every provider that the settings lead to. Another one that you choose
   there counts as typed.
+
+### When all is full
+
+A start waits when everything that it could use is full for now, and begins by itself later:
+
+```text
+$ bcode machine task "The tabs jump when a file is closed. Fix it."
+runners: 15 of 20 places are taken (jobs of me), and 5 stay free
+plan: the plan pays for 1.5 of 2 hours
+web-3 waits, the first in the queue. It begins by itself. While this computer is off, or after it started and before
+Bcode was used, nothing begins. See `bcode machine queue`, or give it up with `bcode machine queue cancel web-3`.
+```
+
+```text
+bcode machine queue                  # what waits, for what, and when that is expected; also in `list`
+bcode machine queue move web-3 --first
+bcode machine queue start web-3      # now, also past a limit
+bcode machine queue cancel web-3
+```
+
+* **Only what passes by itself is waited for:** a place, a new period of a limit, or a plan that is filled up again.
+  Otherwise the command fails at once and says why.
+* **`create` and `task` exit with 4 when they wait**, so that `create web && open web` does not go on. `--wait` waits
+  in the terminal, as `open` always does, and ctrl+c gives the place in the queue up.
+* **Order:** what you moved to the front, then `--urgent`, then as they came. One that cannot begin yet does not hold up
+  the others. Once it has waited an hour for a place, though, it gets the next one there.
+* **Bcode looks again** when one of your machines ends, a period or plan begins anew, or you change your settings.
+  Providers are asked for a place only while something waits for one, after a minute and then less often, up to every
+  15 minutes. `task` also takes a machine of the project that has become idle.
+* **Each begins once**, also when this computer restarts or a process ends halfway.
+* When a start needs something that the background does not have, such as a sign-in that only your terminal can read,
+  it stays and says so. `queue start` goes on in your terminal.
+* A command that is given settings of its own by `BCODE_CONFIG_TOML` does not wait in the background, which does
+  not know them. It fails then, or waits with `--wait`.
+* `queue --json` prints the versioned type `MachinesQueue`.
 
 ## Tasks
 

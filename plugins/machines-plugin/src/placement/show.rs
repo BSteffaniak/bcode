@@ -1,6 +1,6 @@
 //! What a decision looks like, for people.
 use super::{
-    decide::{Candidate, Decision, Kind},
+    decide::{Candidate, Decision},
     limits::number,
     size::Need,
 };
@@ -123,7 +123,7 @@ pub fn table(decision: &Decision, need: &Need) -> String {
     blocks.push(notes);
     let mut removed = String::new();
     for one in &decision.removed {
-        let later = if one.reason.kind == (Kind::Limit { later: true }) {
+        let later = if one.reason.kind.later().is_some() {
             "; this passes by itself"
         } else {
             ""

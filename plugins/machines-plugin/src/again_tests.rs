@@ -121,6 +121,9 @@ async fn gets(settings: &str, fakes: &Fakes, words: &[&str]) -> Result<Got, Stri
         ..Create::default()
     };
     let made = Box::pin(make(&client, &providers, &settings, new)).await?;
+    let Outcome::Made(made) = made else {
+        return Err("it waits".to_owned());
+    };
     Ok(Got {
         name: made.machine.name,
         is_again: made.is_again,
@@ -217,7 +220,10 @@ async fn a_machine_that_somebody_may_need_is_left_alone() {
             &client,
             &providers,
             &settings,
-            &fresh,
+            Fresher {
+                fresh: &fresh,
+                is_agents: false,
+            },
             None,
             Some(WEB),
             None,

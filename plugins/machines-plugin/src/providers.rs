@@ -905,6 +905,7 @@ impl Provider<'_> {
             .call::<api::StopEndpoint>(&api::StopRequest { request })
             .await?;
         self.note(id, |starts, own| starts.is_off(own, id, crate::cli::now()));
+        crate::placement::told::forget_room(&self.info.provider_id);
         Ok(told(machine))
     }
 
@@ -914,6 +915,7 @@ impl Provider<'_> {
         self.call::<api::DeleteEndpoint>(&api::DeleteRequest { request })
             .await?;
         self.note(id, |starts, own| starts.is_gone(own, id, crate::cli::now()));
+        crate::placement::told::forget_room(&self.info.provider_id);
         Ok(())
     }
 

@@ -1,15 +1,17 @@
 //! Starts that wait, and those whose command ended.
-use super::place_tests::{seller, size};
-use super::several_tests::does_with;
+use super::place_tests::{full, seller, size};
+use super::several_tests::{does_with, exits_with};
 use super::*;
 use crate::{
     find::tests::{Attempts, Fake, Fakes, machine},
     fleet::Fleet,
     placement::{
         limits::Commitment,
+        limits::Later,
         starts::{Clock, State},
     },
 };
+use bcode_machine_models::{QueuedState, Refused};
 
 /// Takes tasks, and notes each.
 const BCODE: &str = r#"#!/bin/sh
@@ -75,8 +77,11 @@ fn left(name: &str, state: State, change: impl FnOnce(&mut Start)) -> String {
 }
 
 fn start(name: &str) -> Start {
-    let mut starts = Starts::here().read().starts.into_iter();
-    starts.rfind(|start| start.name == name).expect("start")
+    let mut starts = Starts::here().read().starts;
+    starts.retain(|start| start.name == name);
+    // Those that made nothing stay as records.
+    starts.sort_by_key(|start| start.state != State::Refused);
+    starts.pop().expect("start")
 }
 
 async fn does(fakes: &Fakes, words: &[&str]) -> Result<(), String> {
@@ -185,4 +190,414 @@ async fn a_start_that_is_given_up_leaves_no_machine() {
     for name in ["giving", "made", "nothing"] {
         assert!(does(&fakes, &["queue", "cancel", name]).await.is_err());
     }
+}
+
+/// Change what is noted of a start.
+fn change(name: &str, change: impl FnOnce(&mut Start)) {
+    let mut start = start(name);
+    change(&mut start);
+    let file = Starts::here()
+        .directory()
+        .join(format!("{}.json", start.id));
+    std::fs::write(file, serde_json::to_string(&start).expect("start")).expect("written");
+}
+
+/// Time goes by for one that waits.
+fn later(name: &str, seconds: u64) {
+    change(name, |start| {
+        start.at -= seconds;
+        start.waits.as_mut().expect("waits").looked -= seconds;
+    });
+}
+
+/// Whether the service has a place.
+fn has_room(fakes: &mut Fakes, has_room: bool) {
+    let mut room = full();
+    room.pools[0].used = Some(if has_room { 0.0 } else { 20.0 });
+    placement::told::forget_room("one");
+    fakes.plugins.get_mut("one").expect("one").room = Some(room);
+}
+
+/// Rules with one target, which has this.
+fn near(rule: &str) -> Settings {
+    Settings::of(&format!(
+        "target = \"near\"\n[placement.targets.near]\nprovider = \"one\"\n{rule}"
+    ))
+}
+
+/// A start in the queue that asks for a machine of this name, with a task.
+async fn waits(settings: &Settings, fakes: &Fakes, words: &[&str]) {
+    let words = [&["create", "--no-setup"], words].concat();
+    assert_eq!(exits_with(settings, fakes, &words).await, Ok(WAITS));
+}
+
+/// Have the background look, as several processes at once.
+async fn looks(settings: &Settings, fakes: &Fakes) {
+    let words = &["settle"];
+    let (one, two, three) = tokio::join!(
+        Box::pin(does_with(settings, fakes, words)),
+        Box::pin(does_with(settings, fakes, words)),
+        Box::pin(does_with(settings, fakes, words)),
+    );
+    assert_eq!((one, two, three), (Ok(()), Ok(()), Ok(())));
+}
+
+fn queue_now() -> Vec<String> {
+    let queue = queue::view(&Starts::here().read(), now()).starts;
+    let waiting = queue.into_iter();
+    let waiting = waiting.filter(|one| one.state == QueuedState::Waiting);
+    waiting.map(|one| one.name).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waits_begins_by_itself_in_order_and_once() {
+    let fleet = homes(["web", "api"]);
+    let mut fakes = fleet.fakes();
+    let settings = near("");
+    has_room(&mut fakes, false);
+    let give = async |name: &str| {
+        // `create` gives a task only to a machine that it set up.
+        waits(&settings, &fakes, &[name]).await;
+        change(name, |start| {
+            start.wanted.as_mut().expect("wanted").task = Some(format!("Do {name}."));
+        });
+    };
+    give("web").await;
+    give("api").await;
+    assert_eq!(queue_now(), ["web", "api"]);
+    let view = queue::view(&Starts::here().read(), now());
+    assert_eq!(view.starts[0].task.as_deref(), Some("Do web."));
+    assert!(view.starts[0].waits_for[0].why.contains("20 of 20"));
+    assert_eq!(does_with(&settings, &fakes, &["queue"]).await, Ok(()));
+    assert_eq!(does_with(&settings, &fakes, &["list"]).await, Ok(()));
+    // Its name is taken, and nothing is reserved for it.
+    let twice = does_with(&settings, &fakes, &["create", "web"]).await;
+    assert!(twice.expect_err("taken").contains("waits in the queue"));
+    assert_eq!(Starts::here().read().commitments(), []);
+
+    // Too early, and then still without a place.
+    has_room(&mut fakes, true);
+    looks(&settings, &fakes).await;
+    assert_eq!(queue_now(), ["web", "api"]);
+    has_room(&mut fakes, false);
+    later("web", 70);
+    later("api", 70);
+    fakes.asked();
+    looks(&settings, &fakes).await;
+    assert_eq!(queue_now(), ["web", "api"]);
+    let asked = fakes.asked();
+    assert!(asked.contains(&"plugin.one room".to_owned()), "{asked:?}");
+    let pause = |name| start(name).waits.expect("waits").pause;
+    assert_eq!((pause("web"), pause("api")), (120, 120), "asked less often");
+
+    has_room(&mut fakes, true);
+    later("web", 130);
+    later("api", 130);
+    for _ in 0..3 {
+        looks(&settings, &fakes).await;
+    }
+    assert_eq!(fakes.changes(), ["create web None", "create api None"]);
+    for name in ["web", "api"] {
+        assert_eq!(tasks(&fleet, name), format!("Do {name}.\n"));
+        assert_eq!(start(name).state, State::Done);
+    }
+    assert!(queue_now().is_empty() && !Starts::here().need_care(now()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_waited_begins_once_whenever_its_process_ends() {
+    let fleet = homes(["chosen", "asked", "made", "lost"]);
+    let mut fakes = fleet.fakes();
+    let settings = near("");
+    has_room(&mut fakes, true);
+    let waited = |start: &mut Start| {
+        start.waits = Some(Waits {
+            looked: now(),
+            pause: 60,
+            ..Waits::default()
+        });
+    };
+    left("chosen", State::Chosen, waited);
+    let asked = left("asked", State::Asked, waited);
+    left("made", State::Made, waited);
+    // The answer was lost, and there is no machine.
+    left("lost", State::Asked, |start| {
+        waited(start);
+        let attempt = start.attempt.as_mut().expect("attempt");
+        attempt.asked.steady -= 2000;
+        attempt.create_before -= 2000;
+    });
+    fakes.appear("one", &asked, machine("asked", "asked"));
+    let one = fakes.plugins.get_mut("one").expect("one");
+    one.machines = vec![machine("made", "made")];
+    looks(&settings, &fakes).await;
+    for _ in 0..3 {
+        looks(&settings, &fakes).await;
+    }
+    for name in ["chosen", "asked", "made", "lost"] {
+        assert_eq!(tasks(&fleet, name), "Do it.\n", "{name}");
+        assert_eq!(start(name).state, State::Done);
+    }
+    let mut made = fakes.changes();
+    made.sort();
+    assert_eq!(made, ["create chosen None", "create lost None"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_that_is_full_is_waited_for_with_a_new_attempt() {
+    let mut fake = seller(vec![size("a", 4, 0.1)]);
+    fake.refuses = Some(Refused::Full);
+    let mut fakes = Fakes::new([("one", fake)]);
+    let settings = Settings::default();
+    waits(&settings, &fakes, &["full1"]).await;
+    let id = start("full1").id;
+    later("full1", 70);
+    looks(&settings, &fakes).await;
+    assert_eq!(queue_now(), ["full1"]);
+    assert_eq!(start("full1").attempt, None);
+    // Another reason is told at once.
+    fakes.plugins.get_mut("one").expect("one").refuses = Some(Refused::Impossible);
+    let words = ["create", "--no-setup", "full2"];
+    let error = exits_with(&settings, &fakes, &words).await;
+    assert!(error.expect_err("impossible").contains("it says no"));
+    fakes.plugins.get_mut("one").expect("one").refuses = None;
+    later("full1", 130);
+    looks(&settings, &fakes).await;
+    assert_eq!(fakes.changes(), ["create full1 None"]);
+    assert_eq!(start("full1").id, id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_what_passes_by_itself_is_waited_for() {
+    let fakes = Fakes::new([("one", seller(vec![size("a", 4, 0.5)]))]);
+    let create = async |settings: &Settings, words: &[&str]| {
+        let words = [&["create", "--no-setup"], words].concat();
+        exits_with(settings, &fakes, &words).await
+    };
+    let dear = near("limits = [{ most = 3, urgent = 2.5, unit = \"USD\", per = \"month\" }]");
+    let error = create(&dear, &["only1"]).await.expect_err("too dear");
+    assert!(error.contains("`--urgent` may use those"), "{error}");
+    let error = create(&dear, &["only1", "--hours", "9"]).await;
+    assert!(!error.expect_err("too dear").contains("--urgent"));
+    let elsewhere = near("repositories = [\"github.com/nobody/*\"]");
+    assert!(create(&elsewhere, &["only1"]).await.is_err());
+    // Both have to pass, and one never does.
+    let both = near("within_plan = true\nlimits = [{ most = 1, unit = \"machines\" }]");
+    assert!(create(&both, &["only1"]).await.is_err());
+    let fails =
+        near("limits = [{ most = 1, unit = \"machines\" }]\n[placement]\nwhen_full = \"fail\"");
+    assert_eq!(create(&fails, &["only1"]).await, Ok(0));
+    assert!(create(&fails, &["only2"]).await.is_err());
+    assert_eq!(queue_now(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_period_a_machine_that_ends_and_new_settings_let_it_begin() {
+    let fakes = Fakes::new([("one", seller(vec![size("a", 4, 0.5)]))]);
+    let day = near("limits = [{ most = 2, unit = \"hours\", per = \"day\" }]");
+    let create = async |settings: &Settings, name: &str| {
+        let words = ["create", "--no-setup", "--hours", "2", name];
+        exits_with(settings, &fakes, &words).await
+    };
+    // Two hours may reach into the next day, which is a period of its own.
+    assert_eq!(create(&day, "per1").await, Ok(0));
+    assert_eq!(create(&day, "per2").await, Ok(WAITS));
+    let until = |name: &str| match start(name).waits.expect("waits").at[0].later {
+        Later::Period { until } => until,
+        other => panic!("{other:?}"),
+    };
+    assert!(until("per2") > now());
+    looks(&day, &fakes).await;
+    assert_eq!(queue_now(), ["per2"], "nothing changed");
+    // The next day.
+    change("per1", |start| {
+        for span in &mut start.commitment.awake {
+            *span = (span.0 - 3 * 86_400, span.1 - 3 * 86_400);
+        }
+    });
+    change("per2", |start| {
+        let waits = start.waits.as_mut().expect("waits");
+        waits.looked -= 100;
+        waits.at[0].later = Later::Period { until: now() - 10 };
+    });
+    looks(&day, &fakes).await;
+    assert_eq!(start("per2").state, State::Done);
+
+    // The limit is of machines at once now.
+    let few = near("limits = [{ most = 1, unit = \"machines\" }]");
+    assert_eq!(create(&few, "per3").await, Ok(WAITS));
+    looks(&few, &fakes).await;
+    assert_eq!(queue_now(), ["per3"]);
+    later("per3", 5);
+    let view = queue::view(&Starts::here().read(), now()).starts;
+    assert_eq!(view[0].expected_after.as_deref(), Some("per2"));
+    assert_eq!(
+        does_with(&few, &fakes, &["delete", "per2", "--yes"]).await,
+        Ok(())
+    );
+    looks(&few, &fakes).await;
+    assert_eq!(start("per3").state, State::Done);
+
+    assert_eq!(create(&few, "per4").await, Ok(WAITS));
+    let more = near("limits = [{ most = 2, unit = \"machines\" }]");
+    later("per4", 70);
+    looks(&more, &fakes).await;
+    assert_eq!(start("per4").state, State::Done);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn urgent_work_and_what_the_user_moves_go_first() {
+    let mut fakes = Fakes::new([("one", seller(vec![size("a", 4, 0.1)]))]);
+    let settings = near("");
+    has_room(&mut fakes, false);
+    for words in [&["o1"][..], &["o2"], &["o3", "--urgent"], &["o4"]] {
+        waits(&settings, &fakes, words).await;
+    }
+    assert_eq!(queue_now()[0], "o3");
+    for name in ["o4", "o2"] {
+        let words = ["queue", "move", name, "--first"];
+        assert_eq!(does_with(&settings, &fakes, &words).await, Ok(()));
+    }
+    assert_eq!(queue_now(), ["o2", "o4", "o3", "o1"]);
+    let gone = does_with(&settings, &fakes, &["queue", "cancel", "o4"]).await;
+    assert_eq!(gone, Ok(()));
+    assert!(
+        does_with(&settings, &fakes, &["queue", "move", "o4", "--first"])
+            .await
+            .is_err()
+    );
+    has_room(&mut fakes, true);
+    for name in ["o1", "o2", "o3"] {
+        later(name, 70);
+    }
+    looks(&settings, &fakes).await;
+    let made = fakes.changes();
+    assert_eq!(made, ["create o2 None", "create o3 None", "create o1 None"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_start_is_passed_by_small_ones_but_not_for_ever() {
+    let mut fakes = Fakes::new([("one", seller(vec![size("a", 4, 0.1)]))]);
+    let settings = near("");
+    let free = |fakes: &mut Fakes, takes: f64| {
+        let mut room = full();
+        room.pools[0].used = Some(14.0);
+        room.pools[0].takes = takes;
+        placement::told::forget_room("one");
+        fakes.plugins.get_mut("one").expect("one").room = Some(room);
+    };
+    // The service counts processors, and this one needs eight of the six that are free.
+    free(&mut fakes, 8.0);
+    waits(&settings, &fakes, &["large"]).await;
+    free(&mut fakes, 1.0);
+    let small = async |fakes: &Fakes, name: &str| {
+        exits_with(&settings, fakes, &["create", "--no-setup", name]).await
+    };
+    assert_eq!(small(&fakes, "small1").await, Ok(0));
+    later("large", 3700);
+    free(&mut fakes, 8.0);
+    looks(&settings, &fakes).await;
+    assert_eq!(queue_now(), ["large"], "there is no place for it yet");
+    free(&mut fakes, 1.0);
+    assert_eq!(small(&fakes, "small2").await, Ok(WAITS));
+    let why = &start("small2").waits.expect("waits").at[0].why;
+    assert!(why.contains("large has waited"), "{why}");
+    // Whoever types the place means it.
+    let words = ["create", "--no-setup", "small3", "--on", "near"];
+    assert_eq!(exits_with(&settings, &fakes, &words).await, Ok(0));
+    // One that waits for a period holds nobody up.
+    change("large", |start| {
+        let until = now() + 9000;
+        start.waits.as_mut().expect("waits").at[0].later = Later::Period { until };
+    });
+    assert_eq!(small(&fakes, "small4").await, Ok(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_waits_gives_its_place_up_when_it_ends() {
+    let mut fakes = Fakes::new([("one", seller(vec![size("a", 4, 0.1)]))]);
+    let settings = near("");
+    has_room(&mut fakes, false);
+    let moment = Duration::from_millis(400);
+    let words = ["create", "--no-setup", "here1", "--wait"];
+    {
+        let ends = tokio::time::timeout(moment, exits_with(&settings, &fakes, &words));
+        assert!(ends.await.is_err(), "it waits");
+    }
+    // As when its process is gone.
+    looks(&settings, &fakes).await;
+    assert_eq!(start("here1").state, State::Cancelled);
+    assert!(!Starts::here().need_care(now()));
+
+    // The background leaves one alone whose command is there, and the command goes on by itself.
+    let words = ["create", "--no-setup", "here2", "--wait"];
+    let waits = exits_with(&settings, &fakes, &words);
+    let others = async {
+        while queue_now() != ["here2"] {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        looks(&settings, &fakes).await;
+        assert_eq!(queue_now(), ["here2"]);
+        does_with(&settings, &fakes, &["queue", "cancel", "here2"]).await
+    };
+    let (ended, cancelled) = tokio::join!(waits, others);
+    assert_eq!(cancelled, Ok(()));
+    assert!(ended.expect_err("given up").contains("cancelled"));
+    assert_eq!(fakes.changes(), Vec::<String>::new());
+
+    let few = near("limits = [{ most = 1, unit = \"machines\" }]");
+    has_room(&mut fakes, true);
+    let first = exits_with(&few, &fakes, &["create", "--no-setup", "first"]).await;
+    assert_eq!(first, Ok(0));
+    let words = ["create", "--no-setup", "here3", "--wait"];
+    let waits = exits_with(&few, &fakes, &words);
+    let others = async {
+        while queue_now() != ["here3"] {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        does_with(&few, &fakes, &["delete", "first", "--yes"]).await
+    };
+    assert_eq!(tokio::join!(waits, others), (Ok(0), Ok(())));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_starts_one_past_a_limit_and_an_agent_does_not() {
+    let fakes = Fakes::new([("one", seller(vec![size("a", 4, 0.1)]))]);
+    let few = near("limits = [{ most = 1, unit = \"machines\" }]");
+    let words = ["create", "--no-setup", "now1"];
+    assert_eq!(exits_with(&few, &fakes, &words).await, Ok(0));
+    waits(&few, &fakes, &["now2"]).await;
+    change("now2", |start| {
+        start.wanted.as_mut().expect("wanted").by.is_agent = true;
+    });
+    let start_now = async || exits_with(&few, &fakes, &["queue", "start", "now2"]).await;
+    assert_eq!(start_now().await, Ok(WAITS));
+    change("now2", |start| {
+        start.wanted.as_mut().expect("wanted").by.is_agent = false;
+    });
+    assert_eq!(start_now().await, Ok(0));
+    assert_eq!(start("now2").state, State::Done);
+    assert!(start_now().await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_background_cannot_do_is_told_and_waits_on() {
+    let mut fakes = Fakes::new([("one", seller(vec![size("a", 4, 0.1)]))]);
+    has_room(&mut fakes, false);
+    waits(&near(""), &fakes, &["odd"]).await;
+    later("odd", 70);
+    // Its profile is no longer in the settings.
+    change("odd", |start| {
+        start.wanted.as_mut().expect("wanted").fresh.profile = Some("gone".to_owned());
+    });
+    has_room(&mut fakes, true);
+    looks(&near(""), &fakes).await;
+    let view = queue::view(&Starts::here().read(), now());
+    let problem = view.starts[0].problem.as_deref().expect("problem");
+    assert!(problem.contains("gone"), "{problem}");
+    assert!(queue::shown(&view, false).contains("queue start odd"));
+    let again = near("[profiles.gone]");
+    later("odd", 130);
+    looks(&again, &fakes).await;
+    assert_eq!(start("odd").state, State::Done);
 }

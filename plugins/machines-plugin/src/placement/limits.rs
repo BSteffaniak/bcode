@@ -191,12 +191,24 @@ pub fn period(period: Period, at: u64) -> (u64, u64) {
     })
 }
 
+/// What passes by itself, so that a start can wait for it.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "for")]
+pub enum Later {
+    /// Until a machine ends that takes the place.
+    Place,
+    /// Until a period of a limit ends, in absolute UNIX seconds.
+    Period { until: u64 },
+    /// Until a plan is filled up again.
+    Plan { until: u64 },
+}
+
 /// Why a limit stops a start.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Over {
     pub why: String,
-    /// It would pass once others have ended or a new period began.
-    pub passes_later: bool,
+    /// What it would pass after, if anything.
+    pub later: Option<Later>,
 }
 
 /// How a limit is written in a sentence.
@@ -247,16 +259,13 @@ pub fn check(
         }
         return Err(Over {
             why: format!("{} run, and the limit is {limit_is}", number(awake)),
-            passes_later: allowed >= 1.0,
+            later: (allowed >= 1.0).then_some(Later::Place),
         });
     }
     let Some(per) = limit.per else {
         return Ok(());
     };
-    let unknown = |why: String| Over {
-        why,
-        passes_later: false,
-    };
+    let unknown = |why: String| Over { why, later: None };
     let mut over = None;
     // Each part of its time has to pass in its own period.
     let mut at = new.awake.first().map_or(now, |(from, _)| *from).max(now);
@@ -274,8 +283,13 @@ pub fn check(
         }
         // Not even alone.
         if own > allowed + NEARLY {
+            let way = if own > limit.most + NEARLY {
+                ""
+            } else {
+                "; `--urgent` may use those"
+            };
             return Err(unknown(format!(
-                "it can take {} {} alone, and the limit is {limit_is}",
+                "it can take {} {} alone, and the limit is {limit_is}{way}",
                 number(own),
                 limit.unit
             )));
@@ -288,7 +302,7 @@ pub fn check(
                     limit.unit,
                     number(own)
                 ),
-                passes_later: true,
+                later: Some(Later::Period { until: window.1 }),
             });
         }
         at = window.1;
@@ -389,7 +403,7 @@ mod tests {
         let covered = [&used, &runs, &new];
         let over = check(&limit, &covered, &new, now, false).expect_err("once more");
         assert!(
-            over.passes_later && over.why.contains("kept for urgent work"),
+            over.later.is_some() && over.why.contains("kept for urgent work"),
             "{over:?}"
         );
         assert_eq!(check(&limit, &covered, &new, now, true), Ok(()));
@@ -430,14 +444,14 @@ mod tests {
         let now = at("2026-11-21T00:00:00Z");
         let new = sprite(now, 100);
         let over = check(&usd(20.0, 5.0), &[], &new, now, false).expect_err("alone");
-        assert!(!over.passes_later, "{over:?}");
+        assert!(over.later.is_none(), "{over:?}");
         let unknown = Commitment {
             hour: None,
             ..sprite(now, 1)
         };
         let over = check(&usd(20.0, 0.0), &[], &unknown, now, false).expect_err("not known");
         assert!(
-            !over.passes_later && over.why.contains("not known"),
+            over.later.is_none() && over.why.contains("not known"),
             "{over:?}"
         );
         // What is free passes in every unit.
@@ -463,7 +477,7 @@ mod tests {
         let ended = sprite(now - 2 * HOUR, 1);
         assert_eq!(check(&limit, &[&ended], &new, now, false), Ok(()));
         let over = check(&limit, &[&new], &new, now, false).expect_err("one runs");
-        assert!(over.passes_later);
+        assert!(over.later.is_some());
         let planned = Commitment {
             planned: 3 * HOUR,
             keeps_disk: false,
