@@ -1011,7 +1011,8 @@ because its output cannot be recorded, waiting messages return to the composer. 
 return to the composer, before what was written since. If a delivery is uncertain, only the later ones
 return. Until the agent is ready the text is stored as the draft of the directory, so that closing
 Bcode does not lose it. It is stored only after the draft of the directory was read, because that read
-would otherwise bring the waiting messages back as an old draft.
+would otherwise bring the waiting messages back as an old draft. If the conversation ends
+before that, the stored draft stays, and what was written is added to it.
 
 A start that fails, or a session that cannot be opened, leaves the text in a conversation that has no
 agent. It sends nothing until a model is chosen, also after the picker or Setup was closed without a
