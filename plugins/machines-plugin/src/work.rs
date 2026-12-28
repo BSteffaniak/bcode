@@ -584,6 +584,63 @@ mod tests {
     }
 
     #[test]
+    fn a_project_outside_of_the_home_directory_is_saved_and_found_again() {
+        let directory = tempfile::tempdir().expect("directory");
+        let directory = directory.path().canonicalize().expect("path");
+        let [old, new] = ["old", "new"].map(|name| directory.join(name));
+        std::fs::create_dir(&old).expect("home");
+        std::fs::create_dir(&new).expect("home");
+        let set_up = r#"set -e
+            git config --file "$HOME/id" user.name a; git config --file "$HOME/id" user.email a@b
+            export GIT_CONFIG_GLOBAL="$HOME/id"
+            git init -q --bare -b main ../origin
+            mkdir ../service; git clone -q ../origin ../service/web 2>/dev/null
+            ln -s "$(cd ../service/web && pwd -P)" web
+            mkdir -p .local/state/bcode; echo web >.local/state/bcode/linked-projects
+            cd web; echo one >one; git add .; git commit -qm first; git push -q origin main 2>/dev/null
+            echo new >new; git worktree add -q -b side ../side 2>/dev/null; echo side >../side/two"#;
+        sh(&old, set_up, "");
+        let look = concat!(include_str!("checkouts.sh"), "checkouts");
+        assert_eq!(
+            sh(&old, look, ""),
+            "web\n../service/side\n".replace("../", &up(&old))
+        );
+        let link = format!("file://{}/saved", directory.display());
+        let start = start_script(0).replace("nohup sh", ": ");
+        let links = format!("{link}\nfile://{}/in-use", directory.display());
+        sh(&old, &start, &links);
+        sh(&old, "echo >.local/state/bcode/work/in_use", "");
+        assert_eq!(sh(&old, "sh .local/state/bcode/work/save once", ""), "");
+        // The other machine has nothing like it.
+        std::fs::rename(directory.join("service"), directory.join("gone")).expect("moved");
+        let result = restored(&sh(&new, RESTORE, &format!("{link}\n")));
+        assert_eq!(result.failed, Vec::<String>::new());
+        assert_eq!(sh(&new, "cat web/new", ""), "new\n");
+        let there = directory.join("service");
+        for (file, text) in [("web/new", "new\n"), ("side/two", "side\n")] {
+            assert_eq!(
+                std::fs::read_to_string(there.join(file)).expect("found"),
+                text
+            );
+        }
+        // Where that place cannot be made, all is in the home directory.
+        std::fs::rename(&there, directory.join("gone too")).expect("moved");
+        std::fs::write(&there, "in the way").expect("written");
+        let other = directory.join("other");
+        std::fs::create_dir(&other).expect("home");
+        let result = restored(&sh(&other, RESTORE, &format!("{link}\n")));
+        assert_eq!(result.failed, Vec::<String>::new());
+        assert_eq!(sh(&other, "cat web/new side/two", ""), "new\nside\n");
+    }
+
+    /// The way from a home directory to the root, and to this test's directory.
+    fn up(home: &Path) -> String {
+        let root = "../".repeat(home.components().count() - 1);
+        let parent = home.parent().expect("parent").display().to_string();
+        format!("{root}{}/", parent.trim_start_matches('/'))
+    }
+
+    #[test]
     fn a_home_directory_that_is_a_checkout_is_saved_but_overwrites_nothing() {
         let directory = tempfile::tempdir().expect("directory");
         let directory = directory.path().canonicalize().expect("path");

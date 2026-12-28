@@ -12,12 +12,12 @@ use bcode_machine_models::{
     KeptMachine, LimitAnswer, LimitCheck, LimitRequest, LimitResult, LimitState, LogRequest,
     Machine, MachineAllowance, MachineCommand, MachineCommandRequest, MachineCreateRequest,
     MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, MachineState,
-    MachineUsage, NoticeRequest, Offered, Offers, Refused, RenameRequest, Room, RoomRequest,
-    SignInPage, SignInRequest, SizeList, SizesRequest, Snapshot, SnapshotCreateRequest,
-    SnapshotRequest, SnapshotSaveRequest, account::client as account_api,
+    MachineUsage, NoticeRequest, Offered, Offers, Project, Refused, RenameRequest, Room,
+    RoomRequest, SignInPage, SignInRequest, SizeList, SizesRequest, Snapshot,
+    SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest, account::client as account_api,
     actions::client as actions_api, allowances, attempts, care::client as care_api, contract,
     contract::client as api, credential, kind, looks, notices, offers,
-    offers::client as offers_api, room, sign_in, sign_in_page, sizes, sleep,
+    offers::client as offers_api, projects, room, sign_in, sign_in_page, sizes, sleep,
     snapshots::client as snapshots_api, spending_limit,
 };
 use bcode_plugin_sdk::{ServiceError, ServiceRequest, ServiceResponse};
@@ -744,6 +744,19 @@ impl Provider<'_> {
         let request = spending_limit::client::CheckRequest { request };
         self.call::<spending_limit::client::CheckEndpoint>(&request)
             .await
+    }
+
+    /// The projects that its service put on a machine, unless it does no such thing.
+    pub async fn projects(&self, id: &str) -> Result<Vec<Project>, String> {
+        if !self.serves.contains(projects::INTERFACE_ID_STR) {
+            return Ok(Vec::new());
+        }
+        let request = MachineRequest { id: id.to_owned() };
+        let request = projects::client::ProjectsRequest { request };
+        let told = self
+            .call::<projects::client::ProjectsEndpoint>(&request)
+            .await?;
+        Ok(told.projects)
     }
 
     /// The page that its sign-in leads to, where it tells one.

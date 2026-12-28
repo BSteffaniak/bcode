@@ -44,6 +44,7 @@ pub use bpdl::machine_notices::{NoticeRequest, Notices};
 pub use bpdl::machine_offers::{
     MachineAbility, MachineAction, MachineChoice, MachineParameter, Offers,
 };
+pub use bpdl::machine_projects::{Project, ProjectList};
 /// Interface identity, operations and endpoints of `machine-provider/v1`, which every provider
 /// serves, and of the optional interfaces beside it.
 pub use bpdl::machine_provider as contract;
@@ -67,9 +68,9 @@ pub use bpdl::{
     machine_account as account, machine_actions as actions, machine_allowances as allowances,
     machine_attempts as attempts, machine_care as care, machine_kind as kind,
     machine_looks as looks, machine_notices as notices, machine_offers as offers,
-    machine_room as room, machine_sign_in as sign_in, machine_sign_in_page as sign_in_page,
-    machine_sizes as sizes, machine_sleep as sleep, machine_snapshots as snapshots,
-    machine_spending_limit as spending_limit,
+    machine_projects as projects, machine_room as room, machine_sign_in as sign_in,
+    machine_sign_in_page as sign_in_page, machine_sizes as sizes, machine_sleep as sleep,
+    machine_snapshots as snapshots, machine_spending_limit as spending_limit,
 };
 
 /// The contract of services that keep files for machines, generated from `bpdl/file-store.bpdl`.
@@ -188,6 +189,11 @@ mod tests {
                 "machine-looks",
                 crate::looks::SERVICE_CONTRACT,
                 "37e7c79da1b7962576856c5df25a259e36c78427442068d1793dd3a2683a8abd",
+            ),
+            (
+                "machine-projects",
+                crate::projects::SERVICE_CONTRACT,
+                "98a8dbda459529ff3218f65f20228f08149c4f38d3e08c489408327324e5aced",
             ),
             (
                 "machine-sign-in-page",

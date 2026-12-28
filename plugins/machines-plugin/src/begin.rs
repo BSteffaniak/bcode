@@ -118,6 +118,45 @@ impl Here {
     }
 }
 
+/// Use the projects that the service itself put on a new machine, wherever they are. Everything else
+/// looks for them in the home directory, so there is a link. Without it, they are cloned as elsewhere.
+pub async fn link_projects(provider: &Provider<'_>, machine: &Machine) {
+    let said = |error: String| {
+        eprintln!(
+            "{}: a project that may be there already is not used: {error}",
+            machine.name
+        );
+    };
+    let projects = match provider.projects(&machine.id).await {
+        Ok(projects) => projects,
+        Err(error) => return said(error),
+    };
+    for project in projects {
+        let Some(name) = checkout_name(&project.repository) else {
+            continue;
+        };
+        if !project.directory.starts_with('/') || project.directory.contains(char::is_control) {
+            continue;
+        }
+        let command = login(&link_command(&project.directory, &name));
+        if let Err(error) = remote(provider, machine, &command, &[]).await {
+            said(error);
+        }
+    }
+}
+
+/// Links to a checkout from the home directory, unless something is there, and notes that for
+/// whoever looks for checkouts.
+fn link_command(directory: &str, name: &str) -> String {
+    let (directory, name) = (quote(directory), quote(name));
+    format!(
+        "cd && [ -e {directory}/.git ] && [ ! -e {name} ] && [ ! -L {name} ] || exit 0\n\
+         notes=${{XDG_STATE_HOME:-$HOME/.local/state}}/bcode\n\
+         ln -s {directory} {name} && mkdir -p \"$notes\" &&\n\
+         printf '%s\\n' {name} >>\"$notes/linked-projects\""
+    )
+}
+
 const NO_BRANCH: &str = "BCODE_NO_BRANCH";
 
 /// Clones the repository unless it is there, and goes to the branch. Whatever is there already stays:
@@ -246,6 +285,47 @@ mod tests {
             Some("1 commit and 1 changed file")
         );
         assert_eq!(Here::default().left_behind(), None);
+    }
+
+    #[test]
+    fn a_project_that_is_there_already_is_not_cloned_again() {
+        let directory = tempfile::tempdir().expect("directory");
+        let at = |name: &str| directory.path().join(name);
+        for name in ["origin", "home"] {
+            std::fs::create_dir(at(name)).expect("directory");
+        }
+        run(&at("origin"), &["init", "-q"]);
+        run(
+            &at("origin"),
+            &["commit", "-q", "--allow-empty", "-m", "one"],
+        );
+        let address = at("origin").display().to_string();
+        run(directory.path(), &["clone", "-q", &address, "it's there"]);
+        let link = |place: &str| {
+            let done = Command::new("sh")
+                .env("HOME", at("home"))
+                .env_remove("XDG_STATE_HOME")
+                .args(["-c", &link_command(&at(place).display().to_string(), "web")])
+                .status();
+            assert!(done.expect("sh").success());
+        };
+        // It is cloned when there is none after all.
+        link("nowhere");
+        assert!(!at("home/web").is_symlink());
+        for _ in 0..2 {
+            link("it's there");
+            assert_eq!(
+                std::fs::read_link(at("home/web")).expect("a link"),
+                at("it's there")
+            );
+        }
+        let branch = Some("main");
+        assert_eq!(
+            bring(&at("home"), "/nowhere", branch),
+            (true, String::new())
+        );
+        let notes = std::fs::read_to_string(at("home/.local/state/bcode/linked-projects"));
+        assert_eq!(notes.expect("noted"), "web\n");
     }
 
     #[test]

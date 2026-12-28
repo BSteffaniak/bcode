@@ -1,6 +1,6 @@
 //! The `bcode machine` commands.
 use crate::{
-    begin::{Here, free_name},
+    begin::{self, Here, free_name},
     care,
     carry::{self, ended, forget_work, keep_work},
     choose::{AT_ONCE, Chosen, LOOKS_AT_ONCE, One, Which, at_once, choose, is_pattern},
@@ -2782,6 +2782,10 @@ impl Plan<'_, '_> {
         };
         tell_new(provider, &machine);
         note_end(&self.sought.search.starts, provider_id, &machine);
+        // Before anything that would clone it again.
+        if wares.is_some() {
+            begin::link_projects(provider, &machine).await;
+        }
         if let Some(packs) = self.packs.as_ref().filter(|_| source.is_none()) {
             unpack(packs, provider, &machine).await;
         }

@@ -581,8 +581,9 @@ bcode machine create --on boat       # a target, a group or a provider; also wit
 bcode machine create --memory 16 --system linux   # what the work needs; the provider's size follows from it
 ```
 
-* **`task "TASK"` and `open` bring the project** that you are in: they clone its remote, unless a layer brought it,
-  and go to your branch when the remote has it. Commits and changes that are only here are not sent, and you are told so.
+* **`task "TASK"` and `open` bring the project** that you are in: they clone its remote, unless a layer or the
+  service brought it, and go to your branch when the remote has it. Commits and changes that are only here are not
+  sent, and you are told so.
   With a `directory` in the settings of the [agent](#tasks), the agent begins there instead and nothing is cloned.
 * **One word or two:** `task web "Fix it."` gives the task to the machine `web`, `task "Fix it."` to a new one. A
   task of a single word is refused, as it is more likely a machine's name without a task.

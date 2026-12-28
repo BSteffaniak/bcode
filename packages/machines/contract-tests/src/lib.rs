@@ -14,7 +14,7 @@ use bcode_machine_models::{
     MachineProviderInfo, MachineRequest, MachineState, NoticeRequest, Offered, Offers,
     RenameRequest, SignInRequest, SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest,
     account, actions, allowances, attempts, care, contract, credential, kind, looks, notices,
-    offers, room, sign_in, sign_in_page, sizes, sleep, snapshots, spending_limit,
+    offers, projects, room, sign_in, sign_in_page, sizes, sleep, snapshots, spending_limit,
 };
 use bmux_plugin_sdk::author::Error;
 use std::{collections::BTreeSet, fmt::Debug, sync::Arc};
@@ -43,6 +43,7 @@ pub struct Provider {
     looks: Option<looks::v1::Client>,
     spending_limit: Option<spending_limit::v1::Client>,
     sign_in_page: Option<sign_in_page::v1::Client>,
+    projects: Option<projects::v1::Client>,
     manifest: String,
 }
 
@@ -68,6 +69,7 @@ impl Provider {
             looks: None,
             spending_limit: None,
             sign_in_page: None,
+            projects: None,
             manifest: manifest.to_owned(),
         }
     }
@@ -163,6 +165,13 @@ impl Provider {
     #[must_use]
     pub fn with_notices<P: notices::v1::MachineNotices>(mut self, plugin: &Arc<P>) -> Self {
         self.notices = Some(notices::v1::Client::direct(plugin.clone()));
+        self
+    }
+
+    /// Its service puts projects on machines.
+    #[must_use]
+    pub fn with_projects<P: projects::v1::MachineProjects>(mut self, plugin: &Arc<P>) -> Self {
+        self.projects = Some(projects::v1::Client::direct(plugin.clone()));
         self
     }
 
@@ -328,6 +337,7 @@ fn interfaces(provider: &Provider, offered: Offered<'_>) {
             sign_in_page::INTERFACE_ID_STR,
             provider.sign_in_page.is_some(),
         ),
+        (projects::INTERFACE_ID_STR, provider.projects.is_some()),
     ];
     let served = served.into_iter().filter(|(_, serves)| *serves);
     assert_eq!(named, served.map(|(id, _)| id).collect::<BTreeSet<_>>());
@@ -514,6 +524,14 @@ async fn notices_are_lines(provider: &Provider, given: Given<'_>) {
         };
         let told = client.before_create(nothing).await.expect("told");
         told.lines.iter().for_each(|line| is_line(line));
+    }
+    if let Some(client) = &provider.projects {
+        let told = client.projects(request(given.running)).await;
+        for project in told.expect("told of the projects").projects {
+            is_line(&project.repository);
+            is_line(&project.directory);
+            assert!(project.directory.starts_with('/'), "{}", project.directory);
+        }
     }
     if let Some(client) = &provider.looks {
         let answer = client.may_look(request(given.running)).await;

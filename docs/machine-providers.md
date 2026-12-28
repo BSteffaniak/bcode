@@ -28,6 +28,7 @@ bundled ones do.
 | `machine-notices/v1` | What to know before a machine is made, such as which secrets of the account it gets. |
 | `machine-looks/v1` | Whether a machine may be looked at when nobody asked for it. |
 | `machine-sign-in-page/v1` | The page that a sign-in leads to, so that its address is there where no browser opens. |
+| `machine-projects/v1` | The projects that the service itself puts on a machine, with their directories, so that nobody clones them again. |
 | `machine-spending-limit/v1` | A limit at the service itself, which stops what would cost money: a question that leads the user to it, and a look whether it is set. |
 
 `machine-sizes/v1`, `machine-room/v1` and `machine-attempts/v1` are for [choosing where a machine runs](machine-placement.md). Nothing asks them yet.
@@ -62,7 +63,7 @@ always asks, and stopping then asks too and says that the losses are not known.
 
 Some things are told by serving their interface alone and have no ability: `machine-allowances/v1`,
 `machine-sign-in/v1`, `machine-sleep/v1`, `machine-sizes/v1`, `machine-room/v1`, `machine-attempts/v1`,
-`machine-notices/v1`, `machine-looks/v1`, `machine-sign-in-page/v1` and `machine-spending-limit/v1`.
+`machine-notices/v1`, `machine-looks/v1`, `machine-projects/v1`, `machine-sign-in-page/v1` and `machine-spending-limit/v1`.
 Where the service does not tell something, leave it out rather than guess: what is absent is not known.
 
 A provider that can `sign-in` should serve `machine-sign-in/v1`. When `describe` has a problem and `state`
@@ -135,6 +136,8 @@ a name that the service keeps with the machine, such as a label, and `find-attem
   `machine-sign-in-page/v1`. Bcode always prints the address on a line of its own, and opens a browser only where the
   user sees one. `show_web_page` of `bcode_desktop_open` does both, for any command.
 * Return promptly. A machine may be `starting`; it is asked for with `get` until it is ready.
+* A service that puts a project on its machines tells that in `machine-projects/v1`. Bcode links to it from the home
+  directory, where layers, tasks and saved work look for projects. When nothing is there after all, it is cloned.
 * `stopped` means that `start` works. While that is not so yet, the machine is `stopping`, for which Bcode waits. Where
   the service cannot tell the two apart, `start` waits itself.
 * A machine that sleeps is `stopped` in `machine-provider/v1`, and `asleep` of `machine-sleep/v1` names it. No

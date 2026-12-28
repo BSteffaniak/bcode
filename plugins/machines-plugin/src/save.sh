@@ -29,6 +29,9 @@ checkout() {
     printf '%s\n' "$1" >"$2/path"
     own=$(git rev-parse --absolute-git-dir) || return 1
     common=$(cd "$(git rev-parse --git-common-dir)" && pwd -P) || return 1
+    # Sessions name it in full, so that it has to be found there too when only a link is here.
+    place=$(pwd -P)
+    case "$place/" in "$home"/*) ;; *) printf '%s\n' "$place" >"$2/place" ;; esac
     git remote get-url origin >"$2/url" 2>/dev/null
     git symbolic-ref -q --short HEAD >"$2/branch"
     head=$(git rev-parse -q --verify HEAD)
@@ -63,6 +66,13 @@ checkout() {
         git bundle create "$2/bundle" --branches '--glob=refs/bcode/*' --not --remotes 2>/dev/null
     else
         main=$(dirname "$common")
+        case "$main/" in "$home"/*) ;; *)
+            # It is known by the link to it.
+            while IFS= read -r link; do
+                [ "$(cd "$home/$link" 2>/dev/null && pwd -P)" != "$main" ] || { main=$home/$link; break; }
+            done <"$d/found"
+            ;;
+        esac
         printf '%s\n' "${main#"$home"/}" >"$2/main"
         git bundle create "$2/bundle" refs/bcode/work --not --remotes 2>/dev/null
     fi

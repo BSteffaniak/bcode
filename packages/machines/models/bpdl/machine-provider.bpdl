@@ -776,6 +776,25 @@ interface machine-looks {
     command may-look(request: machine-provider.machine-request) -> look-answer;
 }
 
+/// Projects that the service itself puts on a machine, so that nobody clones them again.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-projects {
+    record project {
+        /// Address of its Git remote, such as `https://example.com/me/web`.
+        repository: string,
+        /// Where its checkout is there, as an absolute path.
+        directory: string,
+    }
+
+    record project-list {
+        projects: list<project>,
+    }
+
+    /// The projects on a new machine that runs. One that is not there after all does no harm.
+    command projects(request: machine-provider.machine-request) -> project-list;
+}
+
 /// The web page that a sign-in leads to, so that it can be shown where no browser opens.
 @capability(MACHINES)
 @interface-version(1)

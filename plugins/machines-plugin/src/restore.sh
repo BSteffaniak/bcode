@@ -19,6 +19,18 @@ put_back() {
     # Files that are in the home directory now could be overwritten, even without Git listing them.
     [ "$path" != . ] || return 1
     at=$home/$path
+    case "$path" in
+    ../*)
+        # A worktree outside of the home directory. It goes there again where that is possible.
+        at=$(cat "$1/place")
+        parent=$(dirname "$at")
+        if [ ! -e "$at" ] && ! { mkdir -p "$parent" 2>/dev/null && [ -w "$parent" ]; }; then
+            path=$(basename "$at")
+            at=$home/$path
+            [ ! -e "$at" ] || return 1
+        fi
+        ;;
+    esac
     branch=$(cat "$1/branch")
     head=$(cat "$1/head")
     main=$at
@@ -61,6 +73,11 @@ put_back() {
     git read-tree --reset -u "$(cat "$1/all")" && git read-tree "$(cat "$1/staged")" || return 1
     git update-index -q --refresh
     git for-each-ref --format='delete %(refname)' refs/bcode/ | git update-ref --stdin
+    [ -f "$1/place" ] && place=$(cat "$1/place") && [ ! -e "$place" ] || return 0
+    # It was outside of the home directory. Sessions name it by that.
+    { mkdir -p "$(dirname "$place")" && ln -s "$at" "$place"; } 2>/dev/null ||
+        { sudo -n mkdir -p "$(dirname "$place")" && sudo -n ln -s "$at" "$place"; } 2>/dev/null ||
+        echo "$place cannot be made here, so begin sessions of ~/$path anew"
 }
 
 for kind in checkout worktree; do

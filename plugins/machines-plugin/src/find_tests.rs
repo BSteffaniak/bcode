@@ -8,7 +8,7 @@ use bcode_machine_models::{
     Notices, Offers, Refused, RenameRequest, Room, SignInState, SignedOut, SizeList,
     SleepingMachines, Snapshot, SnapshotCreateRequest, SnapshotList, SnapshotSaveRequest,
     SnapshotState, account, actions, allowances, attempts, care, contract, contract::client as api,
-    kind, looks, notices, offers, room, sign_in, sizes, sleep, snapshots, spending_limit,
+    kind, looks, notices, offers, projects, room, sign_in, sizes, sleep, snapshots, spending_limit,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
@@ -143,7 +143,7 @@ impl Fake {
 }
 
 /// The interfaces beside the first, with their identities.
-const OPTIONAL: [(&str, &[u8]); 15] = [
+const OPTIONAL: [(&str, &[u8]); 16] = [
     (kind::INTERFACE_ID_STR, kind::SERVICE_CONTRACT),
     (allowances::INTERFACE_ID_STR, allowances::SERVICE_CONTRACT),
     (sleep::INTERFACE_ID_STR, sleep::SERVICE_CONTRACT),
@@ -158,6 +158,7 @@ const OPTIONAL: [(&str, &[u8]); 15] = [
     (attempts::INTERFACE_ID_STR, attempts::SERVICE_CONTRACT),
     (notices::INTERFACE_ID_STR, notices::SERVICE_CONTRACT),
     (looks::INTERFACE_ID_STR, looks::SERVICE_CONTRACT),
+    (projects::INTERFACE_ID_STR, projects::SERVICE_CONTRACT),
     (
         spending_limit::INTERFACE_ID_STR,
         spending_limit::SERVICE_CONTRACT,
@@ -309,6 +310,7 @@ impl Fakes {
                 notices::INTERFACE_ID_STR => fake.notice.is_some(),
                 looks::INTERFACE_ID_STR => fake.leaves.is_some(),
                 spending_limit::INTERFACE_ID_STR => fake.limit.is_some(),
+                projects::INTERFACE_ID_STR => false,
                 _ => fake.offers.is_some(),
             });
             let serves = serves.map(|(interface, _)| *interface);
