@@ -6,10 +6,12 @@ use crate::{
     setup::{login, quote, remote},
 };
 use bcode_machine_models::Machine;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// The checkout that a command runs in.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
 pub struct Here {
     /// Address of its remote, without any sign-in that it holds.
     pub origin: Option<String>,

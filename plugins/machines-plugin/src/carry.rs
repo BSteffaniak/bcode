@@ -34,6 +34,8 @@ const WATCHED: &str = "BCODE_MACHINE_WATCH";
 const POLL: Duration = Duration::from_secs(20);
 /// Seconds between two looks at what became of starts whose command ended.
 const SETTLE_EVERY: u64 = 10 * 60;
+/// How many processes see to starts at once. Each does so with all that nobody else works on.
+const MOST_SETTLING: usize = 4;
 /// Longest pause between attempts that fail, in seconds.
 const LONGEST_PAUSE: u64 = 15 * 60;
 
@@ -493,6 +495,8 @@ pub async fn watch() -> Result<(), String> {
     let mut failed: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     // When to look again at what became of starts.
     let mut settles = 0;
+    // What sees to starts may set a machine up, so that nothing waits for it.
+    let mut settling: Vec<tokio::process::Child> = Vec::new();
     // When each running machine was last looked at for usage limits.
     let mut looked: BTreeMap<String, u64> = BTreeMap::new();
     loop {
@@ -524,13 +528,15 @@ pub async fn watch() -> Result<(), String> {
         if tasks.is_empty() && !has_starts || !program.exists() {
             return Ok(());
         }
-        if has_starts && clock >= settles {
+        settling.retain_mut(|one| matches!(one.try_wait(), Ok(None)));
+        let is_due = has_starts && (clock >= settles || Starts::here().has_left(clock));
+        if is_due && settling.len() < MOST_SETTLING {
             settles = clock + SETTLE_EVERY;
+            // What it could not find out, the next one does.
             let settle = tokio::process::Command::new(&program)
                 .args(["machine", "settle"])
-                .status();
-            // What it could not find out, the next one does.
-            let _ = settle.await;
+                .spawn();
+            settling.extend(settle);
         }
         for (due, task) in tasks {
             let key = task.join(" ");

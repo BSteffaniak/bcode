@@ -9,8 +9,9 @@ use super::{
     used::{Reading, Used},
 };
 use crate::{
+    cli::Create,
     providers::{LIST_LIMIT, Provider, Providers, Tried},
-    record::Named,
+    record::{Named, Record},
 };
 use bcode_machine_models::{LATE_SECONDS, Machine, MachineCreateRequest, Refused};
 use serde::{Deserialize, Serialize};
@@ -84,9 +85,13 @@ pub enum State {
     Asked,
     /// The machine is known.
     Made,
+    /// Written before an agent is given the task, which is never sent a second time.
+    Giving,
     Done,
     /// There is no machine.
     Refused,
+    /// The user gave it up. One that was made is deleted.
+    Cancelled,
 }
 
 /// What a provider was asked for once.
@@ -103,6 +108,23 @@ pub struct Attempt {
     /// A machine may still show up late, so somebody has to look.
     pub look_until: Option<u64>,
 }
+
+/// How a machine is set up once it is made, so that another process can go on with that.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct SetUp {
+    /// What it is noted as. Without it, the machine is left as its provider made it.
+    pub record: Option<Record>,
+    /// Another place than the usual one was named.
+    pub is_elsewhere: bool,
+    /// Packed layers are unpacked first.
+    pub unpacks: bool,
+}
+
+/// How often the background tries to finish a start before it is left to the user.
+pub const MOST_TRIES: u32 = 2;
+/// How long it waits after a failure of that, in seconds.
+const TRY_AGAIN_AFTER: u64 = 60;
 
 /// One start of a machine.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -144,6 +166,16 @@ pub struct Start {
     pub ends: Option<String>,
     /// Until when it was last to run, which stays when it sleeps meanwhile.
     pub until: Option<u64>,
+    /// What was asked for, with the task. Kept until nothing is left to do.
+    pub wanted: Option<Box<Create>>,
+    pub set_up: Option<SetUp>,
+    /// How often finishing it failed in the background, and when it did last.
+    pub tries: u32,
+    pub tried: u64,
+    /// What the user has to know of it, and was not told yet.
+    pub note: Option<String>,
+    /// The user gives it up while a process works on it.
+    pub cancels: bool,
 }
 
 impl Start {
@@ -216,7 +248,21 @@ impl Start {
     /// Whether its machine may be there, or will be.
     pub fn may_exist(&self, now: u64) -> bool {
         let is_there = self.commitment.keeps_disk || self.commitment.is_awake(now);
-        self.state != State::Refused && self.commitment.left().is_none() && is_there
+        self.counts() && self.commitment.left().is_none() && is_there
+    }
+
+    /// Whether limits count what it reserved or its machine used.
+    pub const fn counts(&self) -> bool {
+        match self.state {
+            State::Refused => false,
+            State::Cancelled => self.machine.is_some(),
+            _ => true,
+        }
+    }
+
+    /// Whether the background finishes it, now or later.
+    fn is_left(&self) -> bool {
+        self.state == State::Made && self.wanted.is_some() && self.tries < MOST_TRIES
     }
 
     /// Whether its provider's list must show the machine by now, if there is one.
@@ -235,7 +281,9 @@ impl Start {
             State::Refused => self.at,
             // Nobody will ever know. By then even a disk that is kept would have been noticed.
             State::Asked if self.attempt.is_none() => self.commitment.ends(),
-            State::Done if self.commitment.left().is_some() || !self.commitment.keeps_disk => {
+            State::Done | State::Cancelled
+                if self.commitment.left().is_some() || !self.commitment.keeps_disk =>
+            {
                 self.commitment.ends()
             }
             _ => return false,
@@ -293,7 +341,7 @@ impl Ledger {
     /// The same of some of them.
     pub fn counting<'s>(starts: impl Iterator<Item = &'s Start>) -> Vec<Commitment> {
         let clock = Clock::now();
-        let counting = starts.filter(|start| start.state != State::Refused);
+        let counting = starts.filter(|start| start.counts());
         counting
             .map(|start| Commitment {
                 // After that its provider tells of it, if it was made.
@@ -375,6 +423,9 @@ impl Failure {
     }
 }
 
+/// What a command ends with whose start was given up elsewhere.
+pub const CANCELLED: &str = "it was cancelled";
+
 /// A start that this process works on. Others leave it alone while it does.
 #[derive(Debug)]
 pub struct Held {
@@ -387,20 +438,30 @@ pub struct Held {
 impl Held {
     pub fn save(&mut self) -> Result<(), String> {
         let _alone = self.starts.alone()?;
-        // Whatever was done with its machine meanwhile was noted there.
-        if let Some(now) = self
-            .starts
-            .load(&self.start.id)
-            .filter(|now| now.machine.is_some())
-        {
-            self.start.machine = now.machine;
-            self.start.name = now.name;
-            self.start.commitment = now.commitment;
+        if let Some(now) = self.starts.load(&self.start.id) {
+            self.start.cancels |= now.cancels;
+            // Whatever was done with its machine meanwhile was noted there. Only how far the start is
+            // is told by whoever works on it.
+            if now.machine.is_some() {
+                let mine = std::mem::take(&mut self.start);
+                self.start = Start {
+                    state: mine.state,
+                    since: mine.since,
+                    attempt: mine.attempt,
+                    wanted: mine.wanted,
+                    set_up: mine.set_up,
+                    tries: mine.tries,
+                    tried: mine.tried,
+                    note: mine.note,
+                    cancels: mine.cancels,
+                    ..now
+                };
+            }
         }
         self.starts.write(&self.start)
     }
 
-    fn turn(&mut self, state: State) -> Result<(), String> {
+    pub fn turn(&mut self, state: State) -> Result<(), String> {
         self.start.state = state;
         self.save()
     }
@@ -408,12 +469,44 @@ impl Held {
     /// Nothing more is to be done, whether or not all went well: the user was told.
     pub fn finish(&mut self) -> Result<(), String> {
         let is_made = self.start.machine.is_some();
-        match self.start.state {
-            State::Chosen => self.turn(State::Refused),
-            State::Asked if !is_made => Ok(()),
-            State::Refused | State::Done => Ok(()),
-            State::Asked | State::Made => self.turn(State::Done),
+        let state = match self.start.state {
+            State::Chosen => State::Refused,
+            State::Asked if !is_made => return Ok(()),
+            State::Refused | State::Done | State::Cancelled => return Ok(()),
+            State::Asked | State::Made | State::Giving => State::Done,
+        };
+        self.start.wanted = None;
+        self.start.set_up = None;
+        self.turn(state)
+    }
+
+    /// Whether the user gave it up since.
+    pub fn is_cancelled(&self) -> bool {
+        self.start.cancels || (self.starts.load(&self.start.id)).is_some_and(|now| now.cancels)
+    }
+
+    /// Note that the task is about to be given, which happens once.
+    ///
+    /// # Errors
+    /// When the user gave the start up, or nothing can be written.
+    pub fn gives(&mut self) -> Result<(), String> {
+        self.turn(State::Giving)?;
+        if self.start.cancels {
+            self.turn(State::Made)?;
+            return Err(CANCELLED.to_owned());
         }
+        Ok(())
+    }
+
+    /// Leave no machine behind, as the user gave the start up.
+    pub async fn clear_up(&mut self, provider: Option<&Provider<'_>>) -> Result<(), String> {
+        if let (Some(provider), Some(id)) = (provider, &self.start.machine) {
+            provider.delete(id).await?;
+        }
+        self.start.wanted = None;
+        self.start.set_up = None;
+        self.start.note = None;
+        self.turn(State::Cancelled)
     }
 
     /// Have the provider make the machine, which it is asked for at most once.
@@ -430,6 +523,10 @@ impl Held {
         let its = provider.knows_attempts();
         self.start.ask(Clock::now(), request.project.clone(), its);
         self.save()?;
+        if self.start.cancels {
+            self.turn(State::Cancelled)?;
+            return Err(Failure::Other(CANCELLED.to_owned()));
+        }
         // This process may be ended from now on, and then somebody else has to look.
         crate::carry::wake();
         let mut tried = match &self.start.attempt {
@@ -686,7 +783,8 @@ impl Starts {
             .starts
             .iter()
             .any(|start| match (&start.state, &start.attempt) {
-                (State::Chosen, _) | (State::Asked, Some(_)) => true,
+                (State::Chosen | State::Giving, _) | (State::Asked, Some(_)) => true,
+                (State::Made, _) => start.is_left() || start.cancels,
                 (State::Refused, Some(attempt)) => {
                     attempt.look_until.is_some_and(|until| until > now)
                 }
@@ -700,16 +798,16 @@ impl Starts {
         let clock = Clock::now();
         for start in self.read().starts {
             let looks = match start.state {
-                State::Chosen | State::Asked => true,
+                State::Chosen | State::Asked | State::Giving => true,
                 // In the background nobody would read about it.
-                State::Made => !late,
+                State::Made => !late || start.cancels,
                 State::Refused => {
                     let attempt = start.attempt.as_ref();
                     late && attempt
                         .and_then(|it| it.look_until)
                         .is_some_and(|until| until > clock.wall)
                 }
-                State::Done => false,
+                State::Done | State::Cancelled => false,
             };
             if looks
                 && let Some(held) = self.take(&start.id)
@@ -731,6 +829,82 @@ impl Starts {
         made.is_some_and(|start| self.take(&start.id).is_none())
     }
 
+    /// The starts whose machine is there but not ready, and that no process works on.
+    pub fn left_behind(&self, now: u64) -> Vec<Held> {
+        let is_due = |start: &Start| {
+            start.is_left() && (start.tries == 0 || start.tried + TRY_AGAIN_AFTER <= now)
+        };
+        let starts = self.read().starts.into_iter();
+        starts
+            .filter(is_due)
+            .filter_map(|start| self.take(&start.id))
+            .filter(|held| is_due(&held.start))
+            .collect()
+    }
+
+    /// Whether there are such starts.
+    pub fn has_left(&self, now: u64) -> bool {
+        !self.left_behind(now).is_empty()
+    }
+
+    /// What the user was not told yet. It is told once.
+    pub fn notes(&self) -> Vec<(String, String)> {
+        let starts = self.read().starts.into_iter();
+        let mut notes = Vec::new();
+        for start in starts.filter(|start| start.state == State::Done && start.note.is_some()) {
+            if let Some(mut held) = self.take(&start.id)
+                && let Some(note) = held.start.note.take()
+                && held.save().is_ok()
+            {
+                notes.push((held.start.name.clone(), note));
+            }
+        }
+        notes
+    }
+
+    /// Give up the starts of this name that are not done. Whoever works on one clears it up, and
+    /// [`Self::settle`] does where nobody does.
+    ///
+    /// # Errors
+    /// When there is none, or its agent has the task.
+    pub fn cancel(&self, name: &str) -> Result<(), String> {
+        let starts = self.read().starts.into_iter();
+        let mut starts: Vec<_> = starts.filter(|start| start.is_called(name)).collect();
+        if starts.iter().any(|start| start.state == State::Giving) {
+            return Err(format!(
+                "{name} is given its task just now. `bcode machine delete {name}` ends it"
+            ));
+        }
+        starts.retain(|start| {
+            matches!(start.state, State::Chosen | State::Made)
+                || start.state == State::Asked && start.attempt.is_some()
+        });
+        if starts.is_empty() {
+            return Err(format!("nothing called {name} waits or is being started"));
+        }
+        let _alone = self.alone()?;
+        for start in starts {
+            if let Some(mut now) = self.load(&start.id) {
+                now.cancels = true;
+                self.write(&now)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A machine of this name that is not ready and that no process works on.
+    pub fn left(&self, name: &str) -> Option<Held> {
+        let mut starts = self.read().starts.into_iter();
+        let is_left = |start: &Start| start.state == State::Made && start.wanted.is_some();
+        starts
+            .find_map(|start| {
+                (is_left(&start) && start.is_called(name))
+                    .then(|| self.take(&start.id))
+                    .flatten()
+            })
+            .filter(|held| is_left(&held.start))
+    }
+
     /// Starts of which nobody knows yet whether they made a machine, and that no process works on.
     pub fn unclear(&self, now: u64) -> Vec<Start> {
         let starts = self.read().starts.into_iter();
@@ -748,7 +922,7 @@ impl Starts {
         let starts = self.read().starts.into_iter();
         starts
             .filter(|start| {
-                matches!(start.state, State::Made | State::Done)
+                matches!(start.state, State::Made | State::Giving | State::Done)
                     && start.commitment.provider == provider
                     && start.commitment.gone.is_none()
                     && start.is_shown(clock)
@@ -766,7 +940,7 @@ impl Starts {
     pub fn made(&self, name: &str, now: u64) -> Vec<Start> {
         let mut starts = self.read().starts;
         starts.retain(|start| {
-            matches!(start.state, State::Made | State::Done)
+            matches!(start.state, State::Made | State::Giving | State::Done)
                 && start.is_called(name)
                 && start.may_exist(now)
         });
@@ -983,9 +1157,22 @@ async fn settle_one(
 ) -> Result<(), String> {
     let was = held.start.state;
     match was {
-        State::Chosen => return held.turn(State::Refused),
+        State::Chosen if held.start.cancels => return held.clear_up(None).await,
+        State::Chosen => {
+            held.start.wanted = None;
+            return held.turn(State::Refused);
+        }
         // Its own process did so meanwhile.
-        State::Done => return Ok(()),
+        State::Done | State::Cancelled => return Ok(()),
+        State::Giving => {
+            let name = &held.start.name;
+            held.start.note = Some(format!(
+                "Bcode ended while it gave its agent the task, and does not send it twice. Look at \
+                 `bcode machine sessions {name}`. If none has it, give it with `bcode machine task \
+                 {name} \"TASK\"`."
+            ));
+            return held.finish();
+        }
         State::Asked | State::Made | State::Refused => {}
     }
     if was != State::Made {
@@ -1008,6 +1195,22 @@ async fn settle_one(
             return held.save();
         }
         held.settle(&tried)?;
+    }
+    if held.start.cancels && held.start.state == State::Made {
+        let provider = providers.named(&held.start.commitment.provider).await?;
+        return held.clear_up(Some(provider)).await;
+    }
+    if held.start.state == State::Made && held.start.wanted.is_some() {
+        if !in_background && held.start.tries >= MOST_TRIES {
+            let why = held.start.note.as_deref().unwrap_or("it failed twice");
+            eprintln!(
+                "{0}: its machine is there, but not ready: {why}\nIt costs what it costs until its \
+                 end. Go on with `bcode machine queue start {0}`, or delete it with `bcode machine \
+                 queue cancel {0}`.",
+                held.start.name
+            );
+        }
+        return Ok(());
     }
     if held.start.state == State::Made && !in_background {
         if !left_halfway(providers, &held).await? {
