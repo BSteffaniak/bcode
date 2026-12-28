@@ -4,7 +4,7 @@ expression: "screen(&mut cart((width, height)))"
 ---
  Machines ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1                            ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
-┌ 10 machines, 9 on, by state ─────────────────────────────────────────────────┐
+┌ 10 machines, 9 on, by state ─────────────────────────────────────────┤ ▾ ⤢ ├─┐
 │  Machine            State       Now                          For  Left  Disk │
 │ needs somebody 6                                                             │
 │  ? cart             needs you   shell: cargo publish --dry…   4m    3h       │
@@ -19,15 +19,17 @@ expression: "screen(&mut cart((width, height)))"
 │ working 1                                                                    │
 │  ● search           working     Edit src/search.rs            4m    3h   93% │
 │                                                                              │
-│ on, without work 2                                                           │
+│ without work 2                                                               │
 │  ◐ fresh            changing    its disk arrives                    3h       │
 │  ○ tower            idle        ready for a task                             │
 │                                                                              │
 │ off 1                                                                        │
 │  ■ archive          stopped     off, its disk is kept                        │
 │                                                                              │
+│                                                                              │
+│                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
-┌ cart ────────────────────────────────────────────────────────────────────────┐
+┌ Conversation │ Work │ Load │ Machine │ Costs ────────────────────────── cart ┐
 │ ? needs you  Fix the cart total                                              │
 │ claude-code · opus · fix/cart · ~/shop                                       │
 │ boat.dev · rust · 4 cpu · stops in 3h 20m                                    │
@@ -37,12 +39,10 @@ expression: "screen(&mut cart((width, height)))"
 │ │ cargo publish --dry-run --package shop-cart                               ││
 │ │  Allow a   Always A   Deny d                                              ││
 │ ╰───────────────────────────────────────────────────────────────────────────╯│
-│  Conversation  Work  Load  Machine                                           │
-│                                                                             ││
 │ ▸ Read src/cart.rs                                                          ││
 │ ▸ Edit src/cart.rs                                                          ││
 │                                                                             ││
-│ ✗ cargo test: 1 failed                                                      ┃│
+│ ✗ cargo test: 1 failed                                                      ││
 │                                                                             ┃│
 │ ● One test expected the old rounding.                                       ┃│
 │                                                                             ┃│

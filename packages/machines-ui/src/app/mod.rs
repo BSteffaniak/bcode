@@ -1,5 +1,6 @@
 //! [`MachinesUi`]: the panel as a component that any loop can drive.
 mod act;
+mod arrange;
 mod ask;
 mod care;
 mod forms;
@@ -15,8 +16,8 @@ use std::{
 };
 
 use bcode_machines_ui_models::{
-    AgentStatus, Ask, Choices, Conversation, Credential, Doing, Fleet, Life, MachineKey,
-    MachineStatus, Notes, OffUntil, ProviderState, Reach, Replaced, SessionKey, Standing,
+    AgentStatus, Ask, Choices, Credential, Doing, Fleet, Life, MachineKey, MachineStatus, Notes,
+    OffUntil, ProviderState, Reach, Replaced, SessionKey, Standing,
 };
 use bmux_keyboard::KeyStroke;
 use bmux_tui::{
@@ -26,10 +27,7 @@ use bmux_tui::{
 };
 use bmux_tui_components::{
     button::ButtonState,
-    panel_layout::{
-        Direction, PanelLayout, PanelLayoutOptions, PanelSpec, Size as Cells, Target as Place,
-        panel, row,
-    },
+    panel_layout::Arrangement as Placed,
     scroll_view::{ScrollExtent, ScrollViewState},
     selectable_list::SelectableListState,
     tab_bar::TabBarState,
@@ -45,9 +43,11 @@ use crate::{
     live::Live,
     modal::{Modal, PAUSE},
     operation::Operation,
+    panels::{Pane, Panels},
     rows::{self, Filter, Grouping, Row, Target},
     section::Section,
     styles::Styles,
+    talks::Talks,
     view::{self, Arrangement, Click, Frame},
 };
 
@@ -66,7 +66,7 @@ pub enum Focus {
     /// The list of machines.
     #[default]
     List,
-    /// The details beside it.
+    /// A panel about a machine or an agent.
     Detail,
     /// The text for the agent.
     Composer,
@@ -74,44 +74,23 @@ pub enum Focus {
     Filter,
 }
 
-/// The two panes.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum Pane {
-    List,
-    Detail,
+/// How a panel is being read.
+#[derive(Default)]
+pub struct PageState {
+    pub scroll: Cell<ScrollViewState>,
+    /// Where a conversation is being read.
+    pub place: RefCell<Option<view::Place>>,
+    /// What was begun to be written there, while the keys are for another panel.
+    pub text: RefCell<TextInputState>,
 }
 
-/// A page of the details.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Tab {
-    /// What the agent and the user said.
-    #[default]
-    Conversation,
-    /// Checkouts with what is only there.
-    Work,
-    /// Processor, memory and disk over time.
-    Load,
-    /// What the machine is.
-    Machine,
-}
-
-impl Tab {
-    /// Every tab, in order.
-    pub const ALL: [Self; 4] = [Self::Conversation, Self::Work, Self::Load, Self::Machine];
-
-    /// Its label.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Conversation => "Conversation",
-            Self::Work => "Work",
-            Self::Load => "Load",
-            Self::Machine => "Machine",
-        }
-    }
-
-    pub(crate) fn index(self) -> usize {
-        Self::ALL.iter().position(|tab| *tab == self).unwrap_or(0)
+impl PageState {
+    /// Show the newest of a conversation and the beginning of everything else.
+    pub fn begin(&self, pane: &Pane) {
+        let mut state = ScrollViewState::default();
+        state.set_follow_bottom(pane.is_conversation());
+        self.scroll.set(state);
+        *self.place.borrow_mut() = None;
     }
 }
 
@@ -221,8 +200,11 @@ pub struct MachinesUi {
     pub(crate) fleet: Fleet,
     /// Requests that were answered here, until a snapshot is without them.
     answered: BTreeSet<String>,
-    pub(crate) conversation: Live<Conversation>,
+    pub(crate) talks: Talks,
+    /// The agent that the keys are for.
     followed: Option<SessionKey>,
+    /// The agent that is shown for the selection.
+    shown: Option<SessionKey>,
     /// What can be chosen now, or why that is not known. Without it, it is still being read.
     pub(crate) choices: Option<Result<Choices, String>>,
     /// Brings it, again when something changed.
@@ -249,7 +231,8 @@ pub struct MachinesUi {
 
     pub(crate) section: Section,
     pub(crate) focus: Focus,
-    pub(crate) tab: Tab,
+    /// The panel about a machine or an agent that is used, or was last.
+    pub(crate) page: Pane,
     pub(crate) draft: Draft,
     pub(crate) composer: RefCell<TextInputState>,
     /// The question that the text answers. Otherwise it is a message.
@@ -289,13 +272,18 @@ pub struct MachinesUi {
     pub(crate) list: Cell<SelectableListState>,
     pub(crate) reveal: Cell<bool>,
     pub(crate) tabs: RefCell<TabBarState>,
-    pub(crate) scroll: [Cell<ScrollViewState>; Tab::ALL.len()],
-    /// Where the conversation is being read.
-    pub(crate) place: RefCell<Option<view::Place>>,
+    /// The first panel that has a tab, where not all of them have room.
+    pub(crate) first_tab: usize,
+    /// How each panel about a machine or an agent is being read.
+    pub(crate) pages: BTreeMap<Pane, PageState>,
     pub(crate) ask_scroll: Cell<ScrollViewState>,
     /// How long the request is, and how much of it was shown.
     pub(crate) ask_extent: Cell<ScrollExtent>,
-    pub(crate) panels: RefCell<PanelLayout<Pane>>,
+    pub(crate) panels: Panels,
+    /// Conversations with a panel of their own since an earlier start, until their agent is seen.
+    remembered: BTreeSet<SessionKey>,
+    /// Where the last frame has each panel.
+    pub(crate) placed: Option<Placed<Pane>>,
     pub(crate) buttons: Vec<Cell<ButtonState>>,
 
     completions: (mpsc::Sender<Completion>, mpsc::Receiver<Completion>),
@@ -306,36 +294,6 @@ pub struct MachinesUi {
     unpainted: bool,
     pending: Vec<KeyStroke>,
     pub(crate) born: Instant,
-}
-
-/// The list and what is selected there, whose widths the user may change.
-fn sides() -> PanelLayout<Pane> {
-    PanelLayout::new(row([
-        panel(Pane::List).size(Cells::Weight(11)),
-        panel(Pane::Detail).size(Cells::Weight(9)),
-    ]))
-    .with_spec(
-        &Pane::List,
-        PanelSpec::new()
-            .min(30, 6)
-            .closable(false)
-            .minimizable(false),
-    )
-    .with_spec(
-        &Pane::Detail,
-        PanelSpec::new()
-            .min(34, 8)
-            .closable(false)
-            .minimizable(false),
-    )
-    .relocate_below(
-        &Pane::Detail,
-        Arrangement::SIDE_BY_SIDE,
-        Place::Edge {
-            of: Pane::List,
-            side: Direction::Down,
-        },
-    )
 }
 
 impl std::fmt::Debug for MachinesUi {
@@ -371,8 +329,9 @@ impl MachinesUi {
             live,
             fleet: Fleet::default(),
             answered: BTreeSet::new(),
-            conversation: Live::default(),
+            talks: Talks::default(),
             followed: None,
+            shown: None,
             choices: None,
             choices_feed: Live::default(),
             grouping: Grouping::default(),
@@ -388,7 +347,7 @@ impl MachinesUi {
             marked: BTreeSet::new(),
             section: Section::default(),
             focus: Focus::List,
-            tab: Tab::default(),
+            page: Pane::Conversation,
             draft: Draft::default(),
             composer: text_state(""),
             writes: None,
@@ -416,11 +375,13 @@ impl MachinesUi {
             list: Cell::new(SelectableListState::new(None)),
             reveal: Cell::new(false),
             tabs: RefCell::new(TabBarState::new(Some(0))),
-            scroll: Default::default(),
-            place: RefCell::default(),
+            first_tab: 0,
+            pages: BTreeMap::new(),
             ask_scroll: Cell::default(),
             ask_extent: Cell::default(),
-            panels: RefCell::new(sides()),
+            panels: Panels::new(host.layout_file()),
+            placed: None,
+            remembered: BTreeSet::new(),
             buttons: (0..BUTTONS).map(|_| Cell::default()).collect(),
             completions: mpsc::channel(),
             arrived: Vec::new(),
@@ -430,7 +391,12 @@ impl MachinesUi {
             born: now,
             host,
         };
-        ui.follow_end();
+        if let Some(front) = ui.panels.in_front().into_iter().next() {
+            ui.page = front;
+        }
+        ui.remembered = ui.panels.own().into_iter().collect();
+        ui.keep_pages();
+        ui.begin_pages();
         ui.look_up_choices();
         ui
     }
@@ -441,22 +407,70 @@ impl MachinesUi {
         self.focus
     }
 
-    /// The selected machine.
-    #[must_use]
-    pub fn selected_machine(&self) -> Option<&MachineStatus> {
-        rows::machine_of(&self.fleet, self.selected.as_ref()?)
+    /// What the keys are for: the agent of the panel that is used, or else what is selected.
+    pub(crate) fn subject(&self) -> Option<Target> {
+        match (self.focus, &self.page) {
+            (Focus::Detail | Focus::Composer, Pane::Own(session)) => Some(Target::Agent(
+                session.machine.clone(),
+                session.session.clone(),
+            )),
+            _ => self.selected.clone(),
+        }
     }
 
-    /// The selected agent. Of a selected machine that is the one that was the most urgent when it
-    /// was selected.
+    /// Whether the keys are for the agent of a panel of its own.
+    pub(crate) const fn uses_own(&self) -> bool {
+        matches!(self.focus, Focus::Detail | Focus::Composer) && matches!(self.page, Pane::Own(_))
+    }
+
+    /// The machine that the keys are for: the selected one, or that of the conversation that is used.
+    #[must_use]
+    pub fn selected_machine(&self) -> Option<&MachineStatus> {
+        rows::machine_of(&self.fleet, &self.subject()?)
+    }
+
+    /// The agent that the keys are for. Of a selected machine that is the one that was the most
+    /// urgent when it was selected.
     #[must_use]
     pub fn selected_agent(&self) -> Option<&AgentStatus> {
-        let machine = self.selected_machine()?;
-        match (self.selected.as_ref()?, &self.lead) {
+        self.agent_of(&self.subject()?)
+    }
+
+    fn agent_of(&self, target: &Target) -> Option<&AgentStatus> {
+        let machine = rows::machine_of(&self.fleet, target)?;
+        match (target, &self.lead) {
             (Target::Agent(_, session), _) => machine.agent(session),
             (_, Some((key, session))) if *key == machine.key => machine.agent(session),
             _ => machine.leading_agent(),
         }
+    }
+
+    /// The machine and the agent that a panel is about.
+    pub(crate) fn about(&self, pane: &Pane) -> (Option<&MachineStatus>, Option<&AgentStatus>) {
+        let own = match pane {
+            Pane::Own(session) => Some(Target::Agent(
+                session.machine.clone(),
+                session.session.clone(),
+            )),
+            _ => None,
+        };
+        own.as_ref()
+            .or(self.selected.as_ref())
+            .map_or((None, None), |target| {
+                (rows::machine_of(&self.fleet, target), self.agent_of(target))
+            })
+    }
+
+    /// The session whose conversation a panel shows.
+    pub(crate) fn session_of(&self, pane: &Pane) -> Option<SessionKey> {
+        if let Pane::Own(session) = pane {
+            return Some(session.clone());
+        }
+        let (machine, agent) = self.about(pane);
+        Some(SessionKey {
+            machine: machine?.key.clone(),
+            session: agent?.id.clone(),
+        })
     }
 
     /// The marked machines.
@@ -581,7 +595,7 @@ impl MachinesUi {
     /// Collect what the host brought. Returns whether to draw a frame, which takes it in.
     pub fn poll(&mut self, now: Instant) -> bool {
         let machines = self.live.poll();
-        let conversation = self.conversation.poll();
+        let conversation = self.talks.poll();
         let choices = self.choices_feed.poll();
         self.arrived.extend(self.completions.1.try_iter());
         machines
@@ -605,7 +619,7 @@ impl MachinesUi {
         if choices || machines {
             self.renew_work();
         }
-        self.conversation.take();
+        self.talks.take();
         for completion in std::mem::take(&mut self.arrived) {
             self.complete(completion, now);
         }
@@ -760,6 +774,7 @@ impl MachinesUi {
         }
         self.fleet = fleet;
         self.leave_out_answered();
+        self.drop_gone_panels();
         self.arrange();
     }
 
@@ -837,9 +852,14 @@ impl MachinesUi {
             .position(|row| row.target(&self.fleet).as_ref() == Some(selected))
     }
 
-    /// Follow the conversation of what is selected now.
+    /// Take the text, the request and the pages of what is selected or used now.
     pub(crate) fn selection_changed(&mut self) {
         self.follow_lead();
+        let shown = self.session_of(&Pane::Conversation);
+        if shown != self.shown && !(shown.is_none() && self.holds()) {
+            self.shown = shown;
+            self.begin_pages();
+        }
         let session = self.session();
         // A text for an agent that is gone stays where it is written, until the user leaves it.
         if session != self.followed && !(session.is_none() && self.holds()) {
@@ -851,18 +871,26 @@ impl MachinesUi {
                     self.drafts.insert(before, text);
                 }
             }
-            let begun = session.as_ref().and_then(|key| self.drafts.remove(key));
-            self.composer = text_state(&begun.unwrap_or_default());
-            self.conversation = Live::default();
-            if let Some(session) = &session {
-                self.conversation
-                    .subscribe(self.host.subscribe_conversation(session.clone()));
-            }
-            self.follow_end();
+            let begun = session.as_ref().and_then(|key| self.drafts.get(key));
+            self.composer = text_state(begun.map_or("", |text| text));
+            self.ask_scroll.set(ScrollViewState::default());
             self.followed = session;
+            self.lay_out_texts();
         }
         let ask = self.ask().cloned();
         self.draft.follow(ask.as_ref());
+    }
+
+    /// Show in every conversation what was begun to be written there.
+    fn lay_out_texts(&self) {
+        for (pane, page) in &self.pages {
+            if pane.is_conversation() {
+                let session = self.session_of(pane);
+                let begun = session.and_then(|session| self.drafts.get(&session));
+                let text = text_state(begun.map_or("", |text| text));
+                page.text.swap(&text);
+            }
+        }
     }
 
     /// Choose the agent to show for a selected machine, unless that was done already.
@@ -884,15 +912,27 @@ impl MachinesUi {
         self.lead = shown.map(|agent| (key.clone(), agent.id.clone()));
     }
 
-    /// Show the newest of the conversation and the beginning of everything else.
-    fn follow_end(&self) {
-        for (tab, scroll) in Tab::ALL.iter().zip(&self.scroll) {
-            let mut state = ScrollViewState::default();
-            state.set_follow_bottom(*tab == Tab::Conversation);
-            scroll.set(state);
+    /// Read everything about the selection from its beginning, and its conversation from the end.
+    fn begin_pages(&self) {
+        for (pane, page) in &self.pages {
+            if !matches!(pane, Pane::Own(_)) {
+                page.begin(pane);
+            }
         }
-        *self.place.borrow_mut() = None;
-        self.ask_scroll.set(ScrollViewState::default());
+    }
+
+    /// Have a page for every panel, and none for those that are gone.
+    pub(super) fn keep_pages(&mut self) {
+        let panes = self.panels.layout.borrow().keys();
+        self.pages.retain(|pane, _| panes.contains(pane));
+        for pane in panes {
+            if pane != Pane::Machines && !self.pages.contains_key(&pane) {
+                let page = PageState::default();
+                page.begin(&pane);
+                self.pages.insert(pane, page);
+            }
+        }
+        self.lay_out_texts();
     }
 
     pub(crate) fn say(&mut self, text: impl Into<String>, tone: Tone, now: Instant) {
@@ -907,6 +947,7 @@ impl MachinesUi {
     fn moves(&self) -> bool {
         self.operations.iter().any(Operation::runs)
             || matches!(self.live.phase(), crate::live::Phase::Loading)
+            || self.talks.is_reading()
     }
 
     /// When the next frame is due without any event.
@@ -920,8 +961,9 @@ impl MachinesUi {
         [read, ends].into_iter().flatten().chain([tick]).min()
     }
 
-    /// Bring the state of the panes and lists in line with that of the panel.
-    fn prepare(&self, size: Size) {
+    /// Bring the state of the panels and lists in line with that of the whole, and follow the
+    /// conversations that this frame shows.
+    fn prepare(&mut self, size: Size, now: Instant) {
         let row = self.position();
         self.table.borrow_mut().set_selected(row);
         self.table
@@ -931,31 +973,68 @@ impl MachinesUi {
         list.set_selected(row);
         list.set_focused(row);
         self.list.set(list);
-        self.tabs.borrow_mut().set_selected(Some(self.tab.index()));
-        let arrangement = Arrangement::of(size.width, size.height);
-        // Without a machine there is nothing to tell beside the list.
-        let single = arrangement == Arrangement::Single
-            || (self.fleet.machines.is_empty() && self.operations.is_empty());
-        let mut panels = self.panels.borrow_mut();
-        let options = PanelLayoutOptions {
-            focus_only_below: single.then_some(u16::MAX),
-            bare_when_alone: true,
-            ..PanelLayoutOptions::default()
-        };
-        if *panels.options() != options {
-            panels.set_options(options);
-        }
-        let _ = panels.focus(&self.pane());
-        let _ = panels.drain_events();
-        drop(panels);
         self.show_chosen();
+        let pane = self.pane();
+        self.panels.fit(self.is_single(size), &self.page);
+        self.panels.show(&pane);
+        self.follow_panels(now);
+        let body = view::body_area(self, size);
+        let placed = self.panels.layout.borrow_mut().arrange_in(body).clone();
+        let tabs = self.panels.open();
+        let tab = tabs.iter().position(|pane| *pane == self.page);
+        self.first_tab = view::first_tab(self, tab.unwrap_or_default(), size.width);
+        let tab = tab.map(|tab| tab - self.first_tab);
+        self.tabs.borrow_mut().set_selected(tab);
+        let visible: BTreeSet<_> = placed
+            .panels
+            .iter()
+            .filter(|one| one.key.is_conversation() && !one.shape.minimized())
+            .filter(|_| !view::is_too_small(size))
+            .filter_map(|one| self.session_of(&one.key))
+            .collect();
+        let belongs = (self.shown.iter().cloned())
+            .chain(self.panels.own())
+            .collect();
+        self.talks.follow(&visible, &belongs, &*self.host);
+        self.talks.poll();
+        self.talks.take();
+        self.placed = Some(placed);
     }
 
-    pub(crate) const fn pane(&self) -> Pane {
+    /// Whether only one panel has room.
+    pub(crate) fn is_single(&self, size: Size) -> bool {
+        // Without a machine there is nothing to tell beside the list.
+        Arrangement::of(size.width, size.height) == Arrangement::Single
+            || (self.fleet.machines.is_empty()
+                && self.operations.is_empty()
+                && self.panels.own().is_empty())
+    }
+
+    /// The same at the last frame.
+    pub(crate) fn was_single(&self) -> bool {
+        self.placed.as_ref().is_some_and(|placed| placed.focus_only)
+    }
+
+    /// The panel that has the keyboard.
+    pub(crate) fn pane(&self) -> Pane {
         match self.focus {
-            Focus::List | Focus::Filter => Pane::List,
-            Focus::Detail | Focus::Composer => Pane::Detail,
+            Focus::List | Focus::Filter => Pane::Machines,
+            Focus::Detail | Focus::Composer => self.page.clone(),
         }
+    }
+
+    /// The panel that shows how the selection is and what it asks: its conversation where that is
+    /// in front, and otherwise the first other one about it.
+    pub(crate) fn bearer(&self) -> Option<&Pane> {
+        let placed = self.placed.as_ref()?;
+        let about = |pane: &Pane| !matches!(pane, Pane::Machines | Pane::Own(_));
+        let shown = placed.panels.iter().filter(|one| !one.shape.minimized());
+        let mut shown = shown.map(|one| &one.key).filter(|pane| about(pane));
+        let first = shown.next()?;
+        let mut others = std::iter::once(first).chain(shown);
+        others
+            .find(|pane| **pane == Pane::Conversation)
+            .or(Some(first))
     }
 
     /// Draw the panel into the whole area of `cx`. Pointer events must come in its coordinates.
@@ -969,7 +1048,7 @@ impl MachinesUi {
             return;
         }
         self.follow_theme();
-        self.prepare(size);
+        self.prepare(size, now);
         self.ask_extent.set(ScrollExtent::default());
         let (retained, dialog, asked) = {
             let frame = Frame::new(self, size, now);

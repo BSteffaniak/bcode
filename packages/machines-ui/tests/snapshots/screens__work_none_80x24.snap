@@ -18,7 +18,7 @@ expression: screen(&mut panel)
  w│    plans                                                               │ │
   │    boat.dev · xlarge, 16 processors, 32 GB, at 5.6 times the rate, on  │ │%
   │    the largest plans                                                   │ │
- o│    GitHub Actions · as configured                       price not known│ │
+ w│    GitHub Actions · as configured                       price not known│ │
   │    GitHub Actions · ubuntu-24.04, Linux, the usual one                 │ │
   │    GitHub Actions · ubuntu-24.04-arm, Linux on ARM                     │ │
   │    GitHub Actions · macos-15, macOS on Apple silicon                   │ │

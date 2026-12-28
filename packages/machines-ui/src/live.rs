@@ -59,6 +59,24 @@ impl<T> Live<T> {
         }
     }
 
+    /// Follow this feed from now on, and show what is known until it brings something.
+    pub fn resume(&mut self, subscribe: Result<Feed<T>, HostError>) {
+        let known = self.snapshot.take();
+        self.subscribe(subscribe);
+        self.snapshot = known;
+        if let Some(error) = self.error.clone() {
+            self.state = FeedState::Disconnected { reason: error };
+        }
+    }
+
+    /// Follow nothing, and keep what is known.
+    pub fn rest(&mut self) {
+        self.poll();
+        self.take();
+        self.feed = None;
+        self.state = FeedState::Live;
+    }
+
     /// Drain pending events, at most 256 a call. A closed feed becomes disconnected. Returns
     /// whether something waits for [`Self::take`].
     pub fn poll(&mut self) -> bool {

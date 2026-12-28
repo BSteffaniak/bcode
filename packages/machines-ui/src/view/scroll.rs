@@ -54,13 +54,13 @@ struct Rest<'a> {
 
 impl<'a> ScrollArea<'a> {
     pub fn new(
-        id: &'static str,
+        id: impl Into<LayoutId>,
         state: &'a Cell<ScrollViewState>,
         styles: ScrollbarStyles,
         child: Element<'a>,
     ) -> Self {
         Self {
-            id: LayoutId::new(id),
+            id: id.into(),
             child,
             state,
             styles,

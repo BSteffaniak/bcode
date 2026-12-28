@@ -8,19 +8,19 @@ use bmux_tui::{
     event::{Event, EventOutcome, MouseButton, MouseEvent, MouseEventKind},
 };
 use bmux_tui_components::{
-    panel_layout::PanelEvent,
     scroll_view::{ScrollViewOutcome, ScrollViewState},
     text_input::{TextInputControl, TextInputOutcome},
 };
 
-use super::{Focus, MachinesUi, Pane, Response, Tab, Tone, care::suit_deeds};
+use super::{Focus, MachinesUi, Response, Tone, care::suit_deeds};
 use crate::{
     form::{Control, Field, TEXT, text_state, typed},
     keymap::{Action, Resolution, Scope},
-    modal::{Deed, Modal, NotesView, Offer, Told},
+    modal::{Deed, Menu, Modal, NotesView, Offer, Told},
+    panels::Pane,
     rows::{Row, Target},
     section::Section,
-    view::{self, Arrangement, Click, Frame},
+    view::{self, Click, Frame},
 };
 
 /// Rows that the page keys move.
@@ -48,7 +48,10 @@ impl MachinesUi {
         if self.too_small() && !matches!(event, Event::Resize(_)) {
             return self.unseen_event(event);
         }
-        let response = self.seen_event(event, now);
+        let mut response = self.seen_event(event, now);
+        // Whatever was done, the text and the request are those of the panel that is used now.
+        self.follow_subject();
+        response.redraw |= self.follow_panels(now);
         self.unpainted |= response.redraw;
         self.alone = matches!(&self.modal, Some(Modal::Palette(palette)) if palette.alone);
         response
@@ -111,6 +114,7 @@ impl MachinesUi {
             pane,
             Scope::Machine,
             Scope::View,
+            Scope::Panels,
             Scope::Global,
         ];
         // Without a request the keys of answers are free for the others, and tell what is missing.
@@ -127,8 +131,14 @@ impl MachinesUi {
         match self.keymap.resolve(scopes, &self.pending) {
             Resolution::Pending => Response::HANDLED,
             Resolution::Unmatched => {
+                // What began with a key of the panel is not for somebody else.
+                let began = self.pending.len() > 1;
                 self.pending.clear();
-                Response::IGNORED
+                if began {
+                    Response::HANDLED
+                } else {
+                    Response::IGNORED
+                }
             }
             Resolution::Action(action) => {
                 self.pending.clear();
@@ -174,7 +184,7 @@ impl MachinesUi {
         match self.form_action(stroke) {
             Some(Action::Submit) => self.send(now),
             Some(Action::Cancel) => self.focus = Focus::Detail,
-            Some(Action::NextField | Action::PreviousField) => self.focus = Focus::List,
+            Some(Action::NextField | Action::PreviousField) => self.go_to(Pane::Machines),
             _ => {
                 TextInputControl::new(&TEXT).handle_key(&mut self.composer.borrow_mut(), stroke);
             }
@@ -448,14 +458,10 @@ impl MachinesUi {
             Action::PageDown => self.move_selection(PAGE),
             Action::Top => self.select_row(0, true),
             Action::Bottom => self.select_row(self.rows.len().saturating_sub(1), false),
-            Action::Details => self.focus = Focus::Detail,
-            Action::List => self.focus = Focus::List,
-            Action::NextPane => {
-                self.focus = match self.pane() {
-                    Pane::List => Focus::Detail,
-                    Pane::Detail => Focus::List,
-                };
-            }
+            Action::Details => self.go_to(self.page.clone()),
+            Action::List => self.go_to(Pane::Machines),
+            Action::NextPane => self.step_panel(true),
+            Action::PreviousPane => self.step_panel(false),
             Action::Mark => {
                 self.toggle_mark();
                 self.move_selection(1);
@@ -463,18 +469,20 @@ impl MachinesUi {
             Action::MarkAll => self.mark_all(),
             Action::ScrollUp => self.scroll_by(-1),
             Action::ScrollDown => self.scroll_by(1),
-            Action::ScrollPageUp => self.scroll_by(-PAGE),
-            Action::ScrollPageDown => self.scroll_by(PAGE),
+            Action::ScrollPageUp => self.scroll_by(-self.page_rows()),
+            Action::ScrollPageDown => self.scroll_by(self.page_rows()),
+            Action::ScrollTop => self.scroll_by(-isize::MAX),
             Action::ScrollEnd => {
-                if !self.scroll_request(i64::MAX) {
-                    let scroll = &self.scroll[self.tab.index()];
-                    let mut state = scroll.get();
+                if !self.scroll_request(i64::MAX)
+                    && let Some(page) = self.pages.get(&self.page)
+                {
+                    let mut state = page.scroll.get();
                     state.set_follow_bottom(true);
-                    scroll.set(state);
+                    page.scroll.set(state);
                 }
             }
-            Action::NextTab => self.step_tab(1),
-            Action::PreviousTab => self.step_tab(Tab::ALL.len() - 1),
+            Action::NextTab => self.step_tab(true),
+            Action::PreviousTab => self.step_tab(false),
             Action::Filter => self.focus = Focus::Filter,
             Action::Group => {
                 self.grouping = self.grouping.next();
@@ -494,8 +502,10 @@ impl MachinesUi {
 
     /// Undo the last thing that narrows the view.
     fn back(&mut self) {
-        if self.focus == Focus::Detail {
-            self.focus = Focus::List;
+        if self.panels.layout.borrow_mut().restore_maximized() {
+            // One step at a time.
+        } else if self.focus == Focus::Detail {
+            self.go_to(Pane::Machines);
         } else if !self.marked.is_empty() {
             self.marked.clear();
         } else {
@@ -505,12 +515,24 @@ impl MachinesUi {
         }
     }
 
-    fn step_tab(&mut self, by: usize) {
-        self.tab = Tab::ALL[(self.tab.index() + by) % Tab::ALL.len()];
+    /// Rows of a page of what the keys scroll, with one that stays to go on reading from.
+    fn page_rows(&self) -> isize {
+        let request = self.ask_extent.get();
+        if request.max_offset() > 0 && self.request_panel() == self.page {
+            let rows = request.viewport.saturating_sub(1);
+            return isize::try_from(rows).unwrap_or(PAGE).max(1);
+        }
+        let placed = self.placed.as_ref();
+        let place = placed.and_then(|placed| placed.panel(&self.page));
+        let rows = place.map_or(0, |place| place.rect.height.saturating_sub(4));
+        isize::try_from(rows).unwrap_or(PAGE).max(1)
     }
 
     /// Scroll what is asked, as far as there is more of it that way.
     fn scroll_request(&self, rows: i64) -> bool {
+        if self.request_panel() != self.page {
+            return false;
+        }
         let mut state = self.ask_scroll.get();
         let extent = self.ask_extent.get();
         let moved = extent.scroll_by(&mut state, rows) != ScrollViewOutcome::Ignored;
@@ -523,11 +545,13 @@ impl MachinesUi {
     }
 
     fn scroll_by(&self, rows: isize) {
-        if self.scroll_request(i64::try_from(rows).unwrap_or(0)) {
+        if self.scroll_request(i64::try_from(rows).unwrap_or(i64::MIN)) {
             return;
         }
-        let scroll = &self.scroll[self.tab.index()];
-        let mut state = scroll.get();
+        let Some(page) = self.pages.get(&self.page) else {
+            return;
+        };
+        let mut state = page.scroll.get();
         let offset = state.vertical_offset();
         let amount = u64::try_from(rows.unsigned_abs()).unwrap_or(u64::MAX);
         state.set_vertical_offset(if rows < 0 {
@@ -535,7 +559,7 @@ impl MachinesUi {
         } else {
             offset.saturating_add(amount)
         });
-        scroll.set(state);
+        page.scroll.set(state);
     }
 
     fn toggle_mark(&mut self) {
@@ -649,8 +673,8 @@ impl MachinesUi {
             // What was under the pointer may be elsewhere now.
             return Response::REDRAW;
         }
-        // Dragging a divider goes on wherever the pointer is.
-        let dragging = self.panels.borrow().divider_dragging().is_some();
+        // Dragging a side or a panel goes on wherever the pointer is.
+        let dragging = self.panels.layout.borrow().gesture_active();
         if press == Some(MouseButton::Left) && !dragging {
             let click = self
                 .retained
@@ -697,16 +721,19 @@ impl MachinesUi {
                     // Marks are for this only when it is on one of them.
                     let marked = (self.selected_machine())
                         .is_some_and(|machine| self.marked.contains(&machine.key));
-                    self.open_palette(true, !marked);
+                    self.open_palette(Menu::Possible, !marked);
                 } else if on_mark || mouse.modifiers.ctrl {
                     self.toggle_mark();
-                } else if again
-                    && Arrangement::of(self.retained.size.width, self.retained.size.height)
-                        == Arrangement::Single
-                {
-                    // Where the details are not beside the list, a second click shows them.
-                    self.focus = Focus::Detail;
+                } else if again && self.was_single() {
+                    // Where nothing is beside the list, a second click shows the conversation.
+                    self.go_to(self.page.clone());
                 }
+                return Response::REDRAW;
+            }
+            if button == MouseButton::Right {
+                // Beside the machines it is about the panel there.
+                self.go_to_point(mouse.position);
+                self.open_palette(Menu::Panels, false);
                 return Response::REDRAW;
             }
         }
@@ -777,22 +804,16 @@ impl MachinesUi {
         let after = self.tabs.borrow().selected();
         let mut changed = after != before;
         if after != before
-            && let Some(tab) = after.and_then(|index| Tab::ALL.get(index))
+            && let Some(tab) =
+                after.and_then(|index| self.panels.open().into_iter().nth(self.first_tab + index))
         {
-            self.tab = *tab;
-            self.focus = Focus::Detail;
+            self.go_to(tab);
         }
-        let events = self.panels.borrow_mut().drain_events();
-        for event in events {
+        changed |= self.follow_panels(now);
+        let refusal = self.panels.layout.borrow_mut().take_refusal();
+        if let Some(refusal) = refusal {
+            self.say(refusal.message(), Tone::Refused, now);
             changed = true;
-            if let PanelEvent::Focused(Some(pane)) = event
-                && pane != self.pane()
-            {
-                self.focus = match pane {
-                    Pane::List => Focus::List,
-                    Pane::Detail => Focus::Detail,
-                };
-            }
         }
         Response {
             handled: changed || outcome.is_handled(),
@@ -811,6 +832,11 @@ impl MachinesUi {
             Click::Filter => self.focus = Focus::Filter,
             Click::Composer if self.focus == Focus::Composer => {}
             Click::Composer => self.begin_text(),
+            Click::Go(pane) => self.go_to(pane.clone()),
+            Click::Write(pane) => {
+                self.go_to(pane.clone());
+                self.begin_text();
+            }
             Click::Act(action) => return self.act(*action, now),
             Click::Option(option) => self.choose_option(*option, now),
             Click::SendMarked => self.choose_marked(now),

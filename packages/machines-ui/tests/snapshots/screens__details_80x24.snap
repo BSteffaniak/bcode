@@ -6,14 +6,14 @@ expression: screen(&mut panel)
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
  ? needs you  Fix the cart total
  claude-code · opus · fix/cart · ~/shop
- boat.dev · rust · 4 cpu · stops in 3h 20m
+ cart · boat.dev · rust · 4 cpu · stops in 3h 20m
  load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%
  ╭─────────────────────────────────────────────────────────────────────────────╮
  │ ? May it use shell?                                                         │
  │ cargo publish --dry-run --package shop-cart                                 │
  │  Allow a   Always A   Deny d                                                │
  ╰─────────────────────────────────────────────────────────────────────────────╯
-  Conversation  Work  Load  Machine
+  Conversation  Work  Load  Machine  Costs
  ▸ Read src/cart.rs                                                            │
  ▸ Edit src/cart.rs                                                            │
                                                                                │

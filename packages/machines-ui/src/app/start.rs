@@ -7,7 +7,7 @@ use bcode_machines_ui_models::{
 };
 
 use super::{
-    Focus, MachinesUi, Tab, Target, Tone,
+    Focus, MachinesUi, Target, Tone,
     forms::{NAMES, is_name, nothing, task_fields},
 };
 use crate::{
@@ -16,6 +16,7 @@ use crate::{
     keymap::Action,
     modal::{Modal, Purpose},
     operation::Operation,
+    panels::Pane,
     text,
 };
 
@@ -600,7 +601,7 @@ impl MachinesUi {
 
     /// Whether the user still looks at what this is about, and does nothing else.
     pub(super) fn looks_at(&self, operation: &Operation) -> bool {
-        let is_it = self.selected == Some(Target::New(operation.id))
+        let is_it = (self.selected == Some(Target::New(operation.id)) && !self.uses_own())
             || (self.selected_machine()).is_some_and(|machine| operation.is_about(machine));
         is_it && self.modal.is_none() && matches!(self.focus, Focus::List | Focus::Detail)
     }
@@ -648,8 +649,7 @@ impl MachinesUi {
             None if !has_task => self.leave_for(self.host.open_machine(machine)),
             // Its conversation is beside the list.
             _ => {
-                self.tab = Tab::Conversation;
-                self.focus = Focus::Detail;
+                self.reveal(Pane::Conversation);
             }
         }
     }

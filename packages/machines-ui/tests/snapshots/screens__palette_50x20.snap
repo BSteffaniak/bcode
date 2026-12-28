@@ -9,16 +9,16 @@ expression: screen(&mut panel)
  │  └─────────────────────────────────────────┘ │┃
  │   Allow what the agent asks for          a ┃ │┃
  │   Allow it, now and from now on          A ┃ │┃
- │   Deny it                                d ┃ │┃
+ │   Deny it                                d │ │┃
  │   Show the whole request, or less of it  v │ │┃
  │   Write to the agent                     m │ │┃
  │   Open the whole session                 o │ │┃
- │   Interrupt the agent                    i │ │┃
+ │   Keep this conversation in a panel of … w │ │┃
+ │   Interrupt the agent                    i │ ││
  │   Give a new task…                       t │ ││
  │   Open a shell                           s │ ││
  │   Start work on a new machine…           c │ ││
  │   Extend the time left…                  e │ ││
  │   Stop                                   x │ ││
- │   Let agents go on that a usage limit s… U │ ││
  ╰──────────────────────────────────────────────╯│
 ⏎ run · esc leave

@@ -26,7 +26,7 @@ use crate::{
     app::MachinesUi,
     form::{Control, Field, Spot, TEXT},
     keymap::{Action, Scope},
-    modal::{Confirm, Deed, Losses, Modal, NotesView, Offer, Told},
+    modal::{Confirm, Deed, Losses, Menu, Modal, NotesView, Offer, Told},
     styles::{Styles, glyph},
 };
 
@@ -99,10 +99,11 @@ impl<'a> DialogView<'a> {
         };
         Some(match ui.modal.as_ref()? {
             Modal::Palette(palette) => Self {
-                title: match ui.aim() {
-                    aim if aim.is_empty() => title("What to do"),
-                    aim if palette.possible_only => title(&aim),
-                    aim => title(&format!("What to do: {aim}")),
+                title: match (palette.menu, ui.aim()) {
+                    (Menu::Panels, _) => title("Panels"),
+                    (_, aim) if aim.is_empty() => title("What to do"),
+                    (Menu::Possible, aim) => title(&aim),
+                    (Menu::All, aim) => title(&format!("What to do: {aim}")),
                 },
                 content: Content::Palette(
                     ui.offers(palette)

@@ -225,7 +225,7 @@ pub fn rows(
                 } else if machine.life.is_off() {
                     (3, "off".to_owned())
                 } else {
-                    (2, "on, without work".to_owned())
+                    (2, "without work".to_owned())
                 }
             }
             Grouping::Provider => (0, provider_name(fleet, machine).to_owned()),

@@ -18,11 +18,11 @@ expression: "screen(&mut cart((width, height)))"
  working 1
   ● search            working     Edit src/search.rs             4m    3h   93%
 
- on, without work 2
+ without work 2
   ◐ fresh             changing    its disk arrives                     3h
   ○ tower             idle        ready for a task
 
  off 1
   ■ archive           stopped     off, its disk is kept
 
- for cart │ : all actions · ? help · a allow · d deny · ⏎ details · m write · o…
+ for cart │ : all actions · ? help · a allow · d deny · ⏎ conversation · m writ…

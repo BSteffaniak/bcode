@@ -6,7 +6,7 @@
 //!   [`MachinesHost::spawn`]. Nothing here may block. What was given with
 //!   [`MachinesHost::carry_out`] goes on when the panel is closed, until its [`Cancel`] tells
 //!   otherwise.
-use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
+use std::{collections::BTreeMap, future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
 use bcode_machines_ui_models::{
     Choices, Command, Conversation, Credential, Ending, Fleet, MachineKey, Notes, Replaced,
@@ -148,6 +148,12 @@ pub trait MachinesHost: Send + Sync {
     /// The user's keys by scope, as in `[tui.keybindings.scopes]`.
     fn keymap_overrides(&self) -> BTreeMap<String, BTreeMap<String, String>> {
         BTreeMap::new()
+    }
+
+    /// The file in which the panel remembers where the user put its parts. It belongs to the user's
+    /// state, and to nothing else. Without one they are as at first each time.
+    fn layout_file(&self) -> Option<PathBuf> {
+        None
     }
 
     /// UNIX seconds.

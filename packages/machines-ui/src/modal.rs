@@ -67,6 +67,17 @@ pub struct Own {
     pub machines: Vec<MachineKey>,
 }
 
+/// Which actions a list has.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Menu {
+    /// All, also with why something cannot be done now.
+    All,
+    /// What can be done now with the machine under the pointer.
+    Possible,
+    /// What can be done now with the panels.
+    Panels,
+}
+
 /// Every action, to be found by typing.
 #[derive(Debug)]
 pub struct Palette {
@@ -78,21 +89,20 @@ pub struct Palette {
     pub list: Cell<SelectableListState>,
     /// The selection moved with the keyboard since the last frame.
     pub reveal: Cell<bool>,
-    /// Only what can be done now, as for a menu at a machine.
-    pub possible_only: bool,
+    pub menu: Menu,
     /// For the machine under the pointer, whatever is marked.
     pub alone: bool,
 }
 
 impl Palette {
-    pub fn new(aimed: Vec<MachineKey>, possible_only: bool, alone: bool) -> Self {
+    pub fn new(aimed: Vec<MachineKey>, menu: Menu, alone: bool) -> Self {
         Self {
             query: text_state(""),
             chosen: None,
             aimed,
             list: Cell::new(SelectableListState::new(None)),
             reveal: Cell::new(true),
-            possible_only,
+            menu,
             alone,
         }
     }

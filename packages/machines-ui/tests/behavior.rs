@@ -1389,7 +1389,7 @@ fn a_long_request_is_read_with_the_keyboard() {
     panel.keys("tab pagedown");
     let text = panel.text();
     assert!(
-        text.contains("│ line-11.") && !text.contains("│ line-1."),
+        text.contains("│ line-8.") && !text.contains("│ line-1."),
         "{text}"
     );
     panel.keys("shift+g");
@@ -1401,11 +1401,11 @@ fn a_long_request_is_read_with_the_keyboard() {
     // It gets the place of everything below it, and gives it back.
     panel.keys("v");
     let text = panel.text();
-    assert!(!text.contains("Conversation"), "{text}");
+    assert!(!text.contains("Write to the agent"), "{text}");
     assert!(text.matches("line-").count() > 20, "{text}");
     assert!(text.contains("Allow a"), "{text}");
     panel.keys("v");
-    assert!(panel.text().contains("Conversation"));
+    assert!(panel.text().contains("Write to the agent"));
 }
 
 #[test]
@@ -1667,7 +1667,7 @@ fn machines_that_are_on_are_apart_from_those_that_are_off() {
     let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what}: {text}"));
     assert!(text.contains("3 machines, 2 on"), "{text}");
     assert!(
-        at("on, without work 1") < at("spare") && at("spare") < at("off 1"),
+        at("without work 1") < at("spare") && at("spare") < at("off 1"),
         "{text}"
     );
 }

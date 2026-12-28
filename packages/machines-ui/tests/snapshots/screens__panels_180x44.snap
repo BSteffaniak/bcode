@@ -1,0 +1,48 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+ Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished   ● 1 working   ◐ 1 changing   ○ 1 idle   ■ 1 stopped                                     ● live
+ boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
+┌ 10 machines, 9 on, by state ────────────────────────────────────────────────────────────────────┐┌ Conversation │ Work │ Load │ Machine │ Costs ─────────────── tests ─┤ ▾ ⤢ × ├─┐
+│  Machine                    State       Now                                     For  Left  Disk ││ ? needs you  Speed up the tests                                               │
+│ needs somebody 6                                                                                ││ claude-code · opus · fix/tests · ~/shop                                       │
+│  ? cart                     needs you   shell: cargo publish --dry-run --pack…   4m    3h       ││ boat.dev · rust · 4 cpu · stops in 3h 20m                                     │
+│  ? tests                    needs you   Which database should the tests use?     4m    3h       ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%                     │
+│  ✗ login                    failed      the model is overloaded                  4m    3h       ││ ╭────────────────────────────────────────────────────────────────────────────╮│
+│  ! far                      no contact  connection timed out                     4m    3h       ││ │ ? Question 1 of 2                                                          ││
+│  ◌ docs                     silent      cargo doc                               25m    3h       ││ │ Which database should the tests use?                                       ││
+│  ✓ duo                      finished    2 agents  ╭ Panels ──────────────────────────────────────────────────────────────────╮ory                                               ││
+│    ✓ Review the API         finished              │  ┌─────────────────────────────────────────────────────────────────────┐ │ion                                               ││
+│    ● Add a search field     working     Edit src/s│  │ type to find an action                                              │ │ds: m                                             ││
+│                                                   │  └─────────────────────────────────────────────────────────────────────┘ │──────────────────────────────────────────────────╯│
+│ working 1                                         │   Keep this conversation in a panel of its own                        w  │session                                            │
+│  ● search                   working     Edit src/s│   Show the work: checkouts and pull requests                       ^w 3  │he cart.                                           │
+│                                                   │   Show the load: processor, memory and disk                        ^w 4  │                                                   │
+│ without work 2                                    │   Show what the machine is                                         ^w 5  │e. I will sum first and round once at the end, as  │
+│  ◐ fresh                    changing    its disk a│   Show the costs                                                   ^w 6  │                                                   │
+│  ○ tower                    idle        ready for │   Move the panel to the left                                       ^w H  │                                                   │
+│                                                   │   Move the panel down                                              ^w J  │                                                   │
+│ off 1                                             │   Move the panel up                                                ^w K  │                                                   │
+│  ■ archive                  stopped     off, its d│   Move the panel to the right                                      ^w L  │                                                   │
+│                                                   │   Make the panel wider                                             ^w >  │                                                   │
+│                                                   │   Make the panel narrower                                          ^w <  │                                                   │
+│                                                   │   Make the panel taller                                            ^w +  │ rounding.                                         │
+│                                                   │   Make the panel shorter                                           ^w -  │                                                   │
+│                                                   │   Give the panel its usual size                                    ^w =  │                                                   │
+│                                                   │   Maximize the panel, or restore it                                ^w z  │                                                   │
+│                                                   │   Minimize the panel, or restore it                                ^w m  │                                                   │
+│                                                   │   Close the panel                                                  ^w c  │                                                   │
+│                                                   │   Arrange all panels as at first                                      0  │                                                   │
+│                                                   ╰──────────────────────────────────────────────────────────────────────────╯                                                   │
+│                                                                                                 ││                                                                               │
+│                                                                                                 ││                                                                               │
+│                                                                                                 ││                                                                               │
+│                                                                                                 ││                                                                               │
+│                                                                                                 ││                                                                               │
+│                                                                                                 ││ ┌────────────────────────────────────────────────────────────────────────────┐│
+│                                                                                                 ││ │ Answer in your own words (m)                                               ││
+│                                                                                                 ││ └────────────────────────────────────────────────────────────────────────────┘│
+└─────────────────────────────────────────────────────────────────────────────────────────────────┘└───────────────────────────────────────────────────────────────────────────────┘
+ ✓ The panels are as at first
+⏎ run · esc leave

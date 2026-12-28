@@ -41,6 +41,10 @@ pub struct Given {
 pub struct FakeHost {
     pub fleet: Results<Fleet>,
     pub conversation: Results<Conversation>,
+    /// What a conversation is known to be when it is followed.
+    pub known: Mutex<Option<Conversation>>,
+    /// Where the panels are remembered.
+    pub layout: Option<std::path::PathBuf>,
     pub followed: Mutex<Vec<SessionKey>>,
     pub given: Mutex<Vec<Given>>,
     pub opened: Mutex<Vec<String>>,
@@ -67,6 +71,8 @@ impl FakeHost {
         Self {
             fleet: Mutex::default(),
             conversation: Mutex::default(),
+            known: Mutex::default(),
+            layout: None,
             followed: Mutex::default(),
             given: Mutex::default(),
             opened: Mutex::default(),
@@ -109,6 +115,10 @@ impl MachinesHost for FakeHost {
         NOW
     }
 
+    fn layout_file(&self) -> Option<std::path::PathBuf> {
+        self.layout.clone()
+    }
+
     fn subscribe_fleet(&self) -> Result<Feed<Fleet>, HostError> {
         if self.offline {
             return Err(HostError::failed("no daemon answers"));
@@ -120,6 +130,9 @@ impl MachinesHost for FakeHost {
 
     fn subscribe_conversation(&self, session: SessionKey) -> Result<Feed<Conversation>, HostError> {
         let (sender, feed) = Feed::channel();
+        if let Some(known) = self.known.lock().unwrap().clone() {
+            sender.try_send(FeedEvent::Snapshot(known)).expect("room");
+        }
         self.conversation.lock().unwrap().push(sender);
         self.followed.lock().unwrap().push(session);
         Ok(feed)
@@ -310,20 +323,28 @@ impl Panel {
         }));
     }
 
-    /// Show this in the conversation that is followed now.
+    /// This is what the conversation is that is followed now, or that is followed next.
     pub fn say(&mut self, conversation: Conversation) {
-        let sender = self
-            .host
-            .conversation
-            .lock()
-            .unwrap()
-            .last()
-            .cloned()
-            .expect("a conversation is followed");
-        sender
-            .try_send(FeedEvent::Snapshot(conversation))
-            .expect("the feed has room");
+        let sender = self.host.conversation.lock().unwrap().last().cloned();
+        if let Some(sender) = sender.filter(|sender| !sender.is_closed()) {
+            let said = FeedEvent::Snapshot(conversation.clone());
+            sender.try_send(said).expect("the feed has room");
+        }
+        *self.host.known.lock().unwrap() = Some(conversation);
         self.settle();
+    }
+
+    /// The sessions that are followed now.
+    pub fn followed(&self) -> Vec<String> {
+        let senders = self.host.conversation.lock().unwrap();
+        let sessions = self.host.followed.lock().unwrap();
+        let followed = senders.iter().zip(&*sessions);
+        let mut followed: Vec<_> = followed
+            .filter(|(sender, _)| !sender.is_closed())
+            .map(|(_, session)| session.session.clone())
+            .collect();
+        followed.sort();
+        followed
     }
 
     pub fn lines(&mut self) -> Vec<String> {

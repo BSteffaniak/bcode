@@ -4,7 +4,7 @@ expression: screen(&mut panel)
 ---
  Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished  ● 1 ◐ 1 ○ 1 ■ 1              ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
-┌ 10 machines, 9 on, by state ───────────────────────────────────┐┌ cart ──────────────────────────────────────────────┐
+┌ 10 machines, 9 on, by state ───────────────────────────┤ ▾ ⤢ ├─┐┌ Conversation │ Work │ Load │ Machine │ Costs ──────┐
 │ needs somebody 6                                               ││ ? needs you  Fix the cart total                    │
 │  ? cart                                           needs you 4m ││ claude-code · opus · fix/cart · ~/shop             │
 │    shell: cargo publish --dry-run --package shop-cart · 3h lef…││ boat.dev · rust · 4 cpu · stops in 3h 20m          │
@@ -14,21 +14,21 @@ expression: screen(&mut panel)
 │    the model is overloaded · 3h left · fix/login               ││ │ cargo publish --dry-run --package shop-cart     ││
 │  ! far                                           no contact 4m ││ │  Allow a   Always A   Deny d                    ││
 │    connection timed out · 3h left · fix/old                    ││ ╰─────────────────────────────────────────────────╯│
-│  ◌ docs                                             silent 25m ││  Conversation  Work  Load  Machine                 │
-│    cargo doc · 3h left · fix/docs                              ││ Earlier: o opens the whole session                 │
-│  ✓ duo                                                finished ││ › Please fix the total of the cart.                │
-│    2 agents · 3h left                                          ││                                                    │
-│    ✓ Review the API                                finished 4m ││ ● The total rounds each line. I will sum first and │
-│    fix/done         ╭ Add layers to cart ──────────────────────────────────────────────────────╮e invoice does.      │
+│  ◌ docs                                             silent 25m ││ Earlier: o opens the whole session                 │
+│    cargo doc · 3h left · fix/docs                              ││ › Please fix the total of the cart.                │
+│  ✓ duo                                                finished ││                                                    │
+│    2 agents · 3h left                                          ││ ● The total rounds each line. I will sum first and │
+│    ✓ Review the API                                finished 4m ││   round once at the end, as the invoice does.      │
+│    fix/done         ╭ Add layers to cart ──────────────────────────────────────────────────────╮                     │
 │    ● Add a search fi│  Layers                                                                  │                     │
 │    Edit src/search.r│  › ☐ node  installs node                                                 │                     │
 │ working 1           │                                                                          │                     │
 │  ● search           │   Add   Leave                                                            │                     │
 │    Edit src/search.r╰──────────────────────────────────────────────────────────────────────────╯                     │
-│ on, without work 2                                             ││                                                    │
-│  ◐ fresh                                              changing ││ ● One test expected the old rounding.              │
-│    its disk arrives · 3h left                                  ││                                                    │
-│  ○ tower                                                  idle ││   I corrected it.                                  │
+│ without work 2                                                 ││ ● One test expected the old rounding.              │
+│  ◐ fresh                                              changing ││                                                    │
+│    its disk arrives · 3h left                                  ││   I corrected it.                                  │
+│  ○ tower                                                  idle ││                                                    │
 │    ready for a task                                            ││                                                    │
 │ off 1                                                          ││                                                    │
 │  ■ archive                                             stopped ││                                                    │

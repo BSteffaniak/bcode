@@ -4,7 +4,7 @@ expression: screen(&mut panel)
 ---
  Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished  ● 1 ◐ 1 ○ 1 ■ 1              ● live
  boat.dev 38h left, la╭ Keys and symbols ────────────────────────────────────────────────────────╮
-┌ 10 machines, 9 on, b│  Answer an agent                                                       ┃ │─────────────────────┐
+┌ 10 machines, 9 on, b│  Answer an agent                                                       ┃ │achine │ Costs ──────┐
 │ needs somebody 6    │    a          Allow what the agent asks for                            ┃ │l                    │
 │  ? cart             │    A          Allow it, now and from now on                            ┃ │· ~/shop             │
 │    shell: cargo publ│    d          Deny it                                                  ┃ │s in 3h 20m          │
@@ -13,31 +13,31 @@ expression: screen(&mut panel)
 │  ✗ login            │                                                                        ┃ │                    ││
 │    the model is over│  Machines and agents                                                   ┃ │ckage shop-cart     ││
 │  ! far              │    m          Write to the agent                                       ┃ │                    ││
-│    connection timed │    o          Open the whole session                                   ┃ │────────────────────╯│
-│  ◌ docs             │    i          Interrupt the agent                                      ┃ │hine                 │
-│    cargo doc · 3h le│    t          Give a new task…                                         ┃ │sion                 │
-│  ✓ duo              │    s          Open a shell                                             ┃ │cart.                │
-│    2 agents · 3h lef│    c          Start work on a new machine…                             │ │                     │
-│    ✓ Review the API │    e          Extend the time left…                                    │ │I will sum first and │
-│    fix/done         │    x          Stop                                                     │ │e invoice does.      │
-│    ● Add a search fi│    S          Start…                                                   │ │                     │
-│    Edit src/search.r│    U          Let agents go on that a usage limit stopped              │ │                     │
-│ working 1           │    u          Send settings and sign-ins again                         │ │                     │
-│  ● search           │    l          Add layers…                                              │ │                     │
-│    Edit src/search.r│    f          Copy files to it or from it…                             │ │                     │
-│ on, without work 2  │    R          Rename…                                                  │ │                     │
-│  ◐ fresh            │    B          Bring back one that does not answer                      │ │unding.              │
-│    its disk arrives │    L          What it used, and what was written down about it         │ │                     │
-│  ○ tower            │    C          Keep a snapshot of its disk…                             │ │                     │
-│    ready for a task │    X          Delete a snapshot…                                       │ │                     │
-│ off 1               │    T          See, replace or revoke the credentials of machines…      │ │                     │
-│  ■ archive          │    D          Delete…                                                  │ │                     │
-│    off, its disk is │    K          Cancel what is being done, or dismiss its failure        │ │                     │
+│    connection timed │    o          Open the whole session                                   │ │────────────────────╯│
+│  ◌ docs             │    w          Keep this conversation in a panel of its own             │ │sion                 │
+│    cargo doc · 3h le│    i          Interrupt the agent                                      │ │cart.                │
+│  ✓ duo              │    t          Give a new task…                                         │ │                     │
+│    2 agents · 3h lef│    s          Open a shell                                             │ │I will sum first and │
+│    ✓ Review the API │    c          Start work on a new machine…                             │ │e invoice does.      │
+│    fix/done         │    e          Extend the time left…                                    │ │                     │
+│    ● Add a search fi│    x          Stop                                                     │ │                     │
+│    Edit src/search.r│    S          Start…                                                   │ │                     │
+│ working 1           │    U          Let agents go on that a usage limit stopped              │ │                     │
+│  ● search           │    u          Send settings and sign-ins again                         │ │                     │
+│    Edit src/search.r│    l          Add layers…                                              │ │                     │
+│ without work 2      │    f          Copy files to it or from it…                             │ │unding.              │
+│  ◐ fresh            │    R          Rename…                                                  │ │                     │
+│    its disk arrives │    B          Bring back one that does not answer                      │ │                     │
+│  ○ tower            │    L          What it used, and what was written down about it         │ │                     │
+│    ready for a task │    C          Keep a snapshot of its disk…                             │ │                     │
+│ off 1               │    X          Delete a snapshot…                                       │ │                     │
+│  ■ archive          │    T          See, replace or revoke the credentials of machines…      │ │                     │
+│    off, its disk is │    D          Delete…                                                  │ │                     │
+│                     │    K          Cancel what is being done, or dismiss its failure        │ │                     │
 │                     │                                                                        │ │                     │
-│                     │  The list                                                              │ │                     │
+│                     │  The list of machines                                                  │ │                     │
 │                     │    k          Previous                                                 │ │                     │
-│                     │    j          Next                                                     │ │                     │
-│                     │    pageup     Ten up                                                   │ │────────────────────┐│
+│                     │    j          Next                                                     │ │────────────────────┐│
 │                     │                                                                          │                    ││
 │                     │   Close                                                                  │────────────────────┘│
 └─────────────────────╰──────────────────────────────────────────────────────────────────────────╯─────────────────────┘

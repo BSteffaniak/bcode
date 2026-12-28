@@ -19,18 +19,21 @@ pub mod keymap;
 mod live;
 mod modal;
 mod operation;
+mod panels;
 mod rows;
 pub mod run;
 mod section;
 mod styles;
+mod talks;
 pub mod text;
 mod view;
 
-pub use app::{Focus, MachinesUi, Response, Tab};
+pub use app::{Focus, MachinesUi, Response};
 pub use bcode_machines_ui_models as models;
 pub use bmux_tui_components::theme::ComponentTheme;
 pub use host::{
     Cancel, Feed, FeedEvent, FeedState, HostError, HostFuture, HostTask, MachinesHost, Outcome,
     Progress, Redraw,
 };
+pub use panels::Pane;
 pub use rows::Grouping;

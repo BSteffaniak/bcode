@@ -16,8 +16,8 @@ expression: screen(&mut panel)
  │  Machines and agents                       │ │┃
  │    m          Write to the agent           │ ││
  │    o          Open the whole session       │ ││
- │    i          Interrupt the agent          │ ││
- │    t          Give a new task…             │ ││
+ │    w          Keep this conversation in a  │ ││
+ │  panel of its own                          │ ││
  │                                              ││
  │   Close                                      ││
  ╰──────────────────────────────────────────────╯│

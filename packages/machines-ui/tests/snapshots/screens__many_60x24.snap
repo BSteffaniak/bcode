@@ -24,5 +24,5 @@ expression: "screen(&mut cart((width, height)))"
  working 1                                                 │
   ● search                                      working 4m │
     Edit src/search.rs · 3h left · disk 93% · fix/search   │
- on, without work 2                                        │
- for cart │ : all actions · ? help · a allow · d deny · ⏎ d…
+ without work 2                                            │
+ for cart │ : all actions · ? help · a allow · d deny · ⏎ c…

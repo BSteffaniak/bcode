@@ -3,6 +3,7 @@
 //! [`Frame`] owns the content of one frame, which the components of [`tree`] borrow. The tree is
 //! laid out once, and that layout is kept: what is drawn, where clicks go and what the pointer
 //! does to a component all come from it.
+mod conversation;
 mod detail;
 mod dialog;
 mod frame;
@@ -19,25 +20,21 @@ use bmux_tui::{
     composition::{Column, Flex, HitArea, Overlay, Row, SizeBox, Surface, TextBlock},
     event::{Event, EventOutcome},
     focus::FocusScopeId,
-    geometry::Size,
+    geometry::{Rect, Size},
     paint::PaintCx,
     text::{Line, Span, Text, TextWrap},
 };
 use bmux_tui_components::{
     button::{ButtonComponent, ButtonState},
     key_hint_bar::{KeyHintBarComponent, KeyHintBarPolicy},
-    panel_layout::{PanelChrome, PanelFeatures, PanelKeymap, PanelLayoutComponent},
+    panel_layout::{ControlsShown, PanelChrome, PanelFeatures, PanelKeymap, PanelLayoutComponent},
 };
 
+pub use detail::first_tab;
 pub use frame::Frame;
 pub use scroll::Place;
 
-use crate::{
-    app::{MachinesUi, Pane},
-    keymap::Action,
-    section::Section,
-    styles::Styles,
-};
+use crate::{app::MachinesUi, keymap::Action, panels::Pane, section::Section, styles::Styles};
 
 /// The list as a table.
 pub const TABLE: &str = "machines.table";
@@ -50,12 +47,12 @@ pub const ASK: &str = "machines.ask";
 /// Cells before the state of a machine, where it is marked.
 pub const MARK_WIDTH: u16 = 2;
 
-/// How the list and the details share the screen.
+/// How the machines and what is about one of them share the screen, before the user moves anything.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Arrangement {
     /// Beside each other.
     Beside,
-    /// The details below the list.
+    /// One below the other.
     Below,
     /// One at a time.
     Single,
@@ -92,6 +89,10 @@ pub enum Click {
     Only(Standing),
     Filter,
     Composer,
+    /// Go to this panel.
+    Go(Pane),
+    /// Write in this conversation.
+    Write(Pane),
     Act(Action),
     /// Choose this option of the question.
     Option(usize),
@@ -298,20 +299,30 @@ fn body<'a>(ui: &'a MachinesUi, frame: &'a Frame<'a>) -> Element<'a> {
     }
 }
 
-/// The list of machines and the details of the selected one.
+/// The part of the screen that the panels have: all but the header above them, and a message and
+/// the keys below.
+pub fn body_area(ui: &MachinesUi, size: Size) -> Rect {
+    let above = 1 + u16::from(frame::shows_providers(ui, size));
+    let below = 1 + u16::from(ui.toast.is_some());
+    Rect::new(
+        0,
+        above,
+        size.width,
+        size.height.saturating_sub(above + below),
+    )
+}
+
+/// The panels, where the user put them.
 fn machines<'a>(ui: &'a MachinesUi, frame: &'a Frame<'a>) -> Element<'a> {
-    let panels = PanelLayoutComponent::new("machines.panels", &ui.panels)
-        .features(
-            PanelFeatures::layout_only()
-                .resize(true)
-                .maximize(true)
-                .double_click_maximize(true)
-                .click_to_focus(true),
-        )
+    let panels = PanelLayoutComponent::new("machines.panels", &ui.panels.layout)
+        .features(PanelFeatures::all().controls(ControlsShown::FocusedOrHovered))
         .chrome(PanelChrome::from(ui.styles.theme))
+        // The panel's own keymap runs the commands, so that users can change their keys.
         .keymap(PanelKeymap::empty())
-        .panel(Pane::List, list::pane(ui, frame))
-        .panel(Pane::Detail, detail::pane(ui, frame));
+        .contents(|pane| match pane {
+            Pane::Machines => list::pane(ui, frame),
+            pane => detail::pane(ui, frame, pane),
+        });
     Element::new(panels)
 }
 

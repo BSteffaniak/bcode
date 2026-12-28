@@ -18,10 +18,12 @@ pub enum Scope {
     Machine,
     /// The list of machines.
     List,
-    /// The details beside it.
+    /// The panels about the selected one.
     Detail,
     /// What is shown of the machines, in the list and the details.
     View,
+    /// Where panels are, and how large.
+    Panels,
     /// Everywhere outside text entry, whatever is shown.
     Global,
     /// Text entry and dialogs.
@@ -30,12 +32,13 @@ pub enum Scope {
 
 impl Scope {
     /// Every scope, in help order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Answer,
         Self::Machine,
         Self::List,
         Self::Detail,
         Self::View,
+        Self::Panels,
         Self::Global,
         Self::Form,
     ];
@@ -49,6 +52,7 @@ impl Scope {
             Self::List => "machines.list",
             Self::Detail => "machines.detail",
             Self::View => "machines.view",
+            Self::Panels => "machines.panels",
             Self::Global => "machines.global",
             Self::Form => "machines.form",
         }
@@ -60,9 +64,10 @@ impl Scope {
         match self {
             Self::Answer => "Answer an agent",
             Self::Machine => "Machines and agents",
-            Self::List => "The list",
-            Self::Detail => "The details",
+            Self::List => "The list of machines",
+            Self::Detail => "The panels about a machine",
             Self::View => "What is shown",
+            Self::Panels => "Arrange the panels",
             Self::Global => "Everywhere",
             Self::Form => "Text and dialogs",
         }
@@ -127,6 +132,7 @@ actions! {
 
     Message => Machine, "message", "Write to the agent", ["m"];
     Open => Machine, "open", "Open the whole session", ["o"];
+    OwnPanel => Machine, "own-panel", "Keep this conversation in a panel of its own", ["w"];
     Interrupt => Machine, "interrupt", "Interrupt the agent", ["i"];
     Task => Machine, "task", "Give a new task…", ["t"];
     Shell => Machine, "shell", "Open a shell", ["s"];
@@ -153,7 +159,7 @@ actions! {
     PageDown => List, "page-down", "Ten down", ["pagedown"];
     Top => List, "top", "First", ["home", "g g"];
     Bottom => List, "bottom", "Last", ["end", "shift+g"];
-    Details => List, "details", "Go to the details", ["enter", "right"];
+    Details => List, "details", "Go to what the agent says", ["enter", "right"];
     Mark => List, "mark", "Mark for an action on several machines", ["space"];
     MarkAll => List, "mark-all", "Mark all shown, or none", ["*"];
 
@@ -161,7 +167,8 @@ actions! {
     ScrollDown => Detail, "scroll-down", "Scroll down", ["j", "down"];
     ScrollPageUp => Detail, "scroll-page-up", "Scroll a page up", ["pageup"];
     ScrollPageDown => Detail, "scroll-page-down", "Scroll a page down", ["pagedown"];
-    ScrollEnd => Detail, "scroll-end", "Follow the end", ["end", "shift+g"];
+    ScrollTop => Detail, "scroll-top", "Go to the beginning", ["home", "g g"];
+    ScrollEnd => Detail, "scroll-end", "Go to the end, and follow it", ["end", "shift+g"];
     Write => Detail, "write", "Write to the agent", ["enter"];
     List => Detail, "list", "Back to the list", ["left"];
 
@@ -169,10 +176,39 @@ actions! {
     Group => View, "group", "Group by state, provider, profile or repository", ["b"];
     NextWaiting => View, "next-waiting", "Next one that needs somebody", ["n"];
     BackFromSearch => View, "back-from-search", "Back to where that search began", ["p"];
-    NextTab => View, "next-tab", "Next tab of the details", ["]"];
-    PreviousTab => View, "previous-tab", "Previous tab of the details", ["["];
-    NextPane => View, "next-pane", "Other side", ["tab", "shift+tab"];
+    NextTab => View, "next-tab", "Next tab", ["]"];
+    PreviousTab => View, "previous-tab", "Previous tab", ["["];
+    NextPane => View, "next-pane", "Next panel", ["tab"];
+    PreviousPane => View, "previous-pane", "Previous panel", ["shift+tab"];
     Back => View, "back", "Back, or clear marks and filter", ["escape"];
+
+    ShowMachines => Panels, "show-machines", "Show the machines", ["ctrl+w 1"];
+    ShowConversation => Panels, "show-conversation", "Show the conversation", ["ctrl+w 2"];
+    ShowWork => Panels, "show-work", "Show the work: checkouts and pull requests", ["ctrl+w 3"];
+    ShowLoad => Panels, "show-load", "Show the load: processor, memory and disk", ["ctrl+w 4"];
+    ShowMachine => Panels, "show-machine", "Show what the machine is", ["ctrl+w 5"];
+    ShowCosts => Panels, "show-costs", "Show the costs", ["ctrl+w 6"];
+    FocusLeft => Panels, "focus-left", "Go to the panel on the left", ["ctrl+w h", "ctrl+w left"];
+    FocusDown => Panels, "focus-down", "Go to the panel below", ["ctrl+w j", "ctrl+w down"];
+    FocusUp => Panels, "focus-up", "Go to the panel above", ["ctrl+w k", "ctrl+w up"];
+    FocusRight => Panels, "focus-right", "Go to the panel on the right", ["ctrl+w l", "ctrl+w right"];
+    FocusNext => Panels, "focus-next", "Go to the next panel", ["ctrl+w w"];
+    FocusPrevious => Panels, "focus-previous", "Go to the previous panel", ["ctrl+w shift+w"];
+    MoveLeft => Panels, "move-left", "Move the panel to the left", ["ctrl+w shift+h"];
+    MoveDown => Panels, "move-down", "Move the panel down", ["ctrl+w shift+j"];
+    MoveUp => Panels, "move-up", "Move the panel up", ["ctrl+w shift+k"];
+    MoveRight => Panels, "move-right", "Move the panel to the right", ["ctrl+w shift+l"];
+    Wider => Panels, "wider", "Make the panel wider", ["ctrl+w >"];
+    Narrower => Panels, "narrower", "Make the panel narrower", ["ctrl+w <"];
+    Taller => Panels, "taller", "Make the panel taller", ["ctrl+w +"];
+    Shorter => Panels, "shorter", "Make the panel shorter", ["ctrl+w -"];
+    UsualSize => Panels, "usual-size", "Give the panel its usual size", ["ctrl+w ="];
+    Maximize => Panels, "maximize", "Maximize the panel, or restore it", ["ctrl+w z", "ctrl+w o"];
+    Minimize => Panels, "minimize", "Minimize the panel, or restore it", ["ctrl+w m"];
+    Close => Panels, "close", "Close the panel", ["ctrl+w c", "ctrl+w q"];
+    NextStacked => Panels, "next-stacked", "Next tab of this panel", ["ctrl+w t"];
+    PreviousStacked => Panels, "previous-stacked", "Previous tab of this panel", ["ctrl+w shift+t"];
+    UsualLayout => Panels, "usual-layout", "Arrange all panels as at first", ["0", "ctrl+w shift+r"];
 
     Palette => Global, "palette", "Everything there is to do", [":", "ctrl+p"];
     Help => Global, "help", "Keys and symbols", ["?"];
@@ -367,7 +403,10 @@ mod tests {
         for scope in [Scope::Answer, Scope::List, Scope::Detail] {
             for action in Action::ALL.iter().filter(|action| action.scope() == scope) {
                 for other in Action::ALL.iter().filter(|other| {
-                    matches!(other.scope(), Scope::Machine | Scope::View | Scope::Global)
+                    matches!(
+                        other.scope(),
+                        Scope::Machine | Scope::View | Scope::Panels | Scope::Global
+                    )
                 }) {
                     for key in action.defaults() {
                         assert!(

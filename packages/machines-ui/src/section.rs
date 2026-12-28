@@ -25,9 +25,12 @@ impl Section {
     /// The section whose keys these are. Nothing when they are those of all.
     pub const fn of(scope: Scope) -> Option<Self> {
         match scope {
-            Scope::Answer | Scope::Machine | Scope::List | Scope::Detail | Scope::View => {
-                Some(Self::Machines)
-            }
+            Scope::Answer
+            | Scope::Machine
+            | Scope::List
+            | Scope::Detail
+            | Scope::View
+            | Scope::Panels => Some(Self::Machines),
             Scope::Global | Scope::Form => None,
         }
     }

@@ -1,0 +1,48 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+ Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished   ● 1 working   ◐ 1 changing   ○ 1 idle   ■ 1 stopped                                     ● live
+ boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
+┌ Load ──────────────────────────────────────────────────────────────────────────────────── tests ┐┌ Conversation │ Work │ Mach…──┤ ▾ ⤢ ├─┐┌ Fix the cart total ───────────── cart ┐
+│ ? needs you  Speed up the tests                                                                 ││ needs somebody 6                     ││ ? needs you  Fix the cart total       │
+│ claude-code · opus · fix/tests · ~/shop                                                         ││  ? cart                 needs you 4m ││ claude-code · opus · fix/cart · ~/shop│
+│ boat.dev · rust · 4 cpu · stops in 3h 20m                                                       ││    shell: cargo publish --dry-run --…││ boat.dev · rust · 4 cpu · stops in 3h…│
+│ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%                                       ││  ? tests                needs you 4m ││ ? shell: cargo publish --dry-run --pa…│
+│ ╭──────────────────────────────────────────────────────────────────────────────────────────────╮││    Which database should the tests u…││                                       │
+│ │ ? Question 1 of 2                                                                            │││  ✗ login                   failed 4m ││ Earlier: o opens the whole session    │
+│ │ Which database should the tests use?                                                         │││    the model is overloaded · 3h left…││ › Please fix the total of the cart.   │
+│ │ 1 SQLite  fast and in memory                                                                 │││  ! far                 no contact 4m ││                                       │
+│ │ 2 Postgres  as in production                                                                 │││    connection timed out · 3h left · …││ ● The total rounds each line. I will  │
+│ │ or answer in your own words: m                                                               │││  ◌ docs                   silent 25m ││   sum first and round once at the     │
+│ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯││    cargo doc · 3h left · fix/docs    ││   end, as the invoice does.           │
+│ Load  41% of its processors                                                                     ││  ✓ duo                      finished ││                                       │
+│ 100% ┤                                          ⡀                                               ││    2 agents · 3h left                ││ ▸ Read src/cart.rs                    │
+│      │           ⣀⣀⡤⠤⠤⠒⠒⠋⠒⣄           ⢀⣀⣀⠤⠤⠔⠒⠊⠉⠉⠘⠢⢄         ⣀⣀⡠⠤⠔⠒⠒⠢⡀            ⢀⣀⣀⠤⠤⠔⠒⠚⠉⠑⠤⡀   ││    ✓ Review the API      finished 4m ││ ▸ Edit src/cart.rs                    │
+│      │ ⢀⣀⣀⠤⠤⠖⠒⠊⠉⠉          ⠙⠢⣀⣀⡤⠤⠔⠒⠒⠉⠉⠁           ⠈⠑⢆⠤⠤⠔⠒⠊⠉⠉        ⠈⠑⢄⡀⣀⣀⡠⠤⠴⠒⠒⠉⠉⠁          ⠈⠲⢄ ││    fix/done                          ││                                       │
+│   0% ┤⠉⠁                                                               ⠉                        ││    ● Add a search field   working 4m ││ ✗ cargo test: 1 failed                │
+│      └┬───────────────────────────────────────────────────────────────────────────────────────┬ ││    Edit src/search.rs · fix/search   ││                                       │
+│    19m ago                                                                                  now ││ working 1                            ││ ● One test expected the old rounding. │
+│ Memory  37%, 3G of 8G                                                                           ││  ● search                 working 4m ││                                       │
+│ 100% ┤                                                                                          ││    Edit src/search.rs · 3h left · di…││   I corrected it.                     │
+│      │                                                                                          ││ without work 2                       ││                                       │
+│      │⡠⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠔⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠊⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉ ││  ◐ fresh                    changing ││                                       │
+│   0% ┤                                                                                          ││    its disk arrives · 3h left        ││                                       │
+│      └┬───────────────────────────────────────────────────────────────────────────────────────┬ ││  ○ tower                        idle ││                                       │
+│    19m ago                                                                                  now ││    ready for a task                  ││                                       │
+│ Disk  35%, 35G of 100G                                                                          ││ off 1                                ││                                       │
+│ 100% ┤                                                                                          ││  ■ archive                   stopped ││                                       │
+│      │                                                                                          ││    off, its disk is kept             ││                                       │
+│      │⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤ ││                                      ││                                       │
+│   0% ┤                                                                                          ││                                      ││                                       │
+│      └┬───────────────────────────────────────────────────────────────────────────────────────┬ ││                                      ││                                       │
+│    19m ago                                                                                  now ││                                      ││                                       │
+│                                                                                                 ││                                      ││                                       │
+│                                                                                                 ││                                      ││                                       │
+│                                                                                                 ││                                      ││                                       │
+│                                                                                                 ││                                      ││ ┌────────────────────────────────────┐│
+│                                                                                                 ││                                      ││ │ Write to the agent                 ││
+│                                                                                                 ││                                      ││ └────────────────────────────────────┘│
+└─────────────────────────────────────────────────────────────────────────────────────────────────┘└──────────────────────────────────────┘└───────────────────────────────────────┘
+ ✓ "Fix the cart total" stays in a panel of its own. Now choose another agent
+ for tests │ : all actions · ? help · m write · o open · t task · c create · tab next panel · i interrupt · e extend · ␣ mark · / filter · q quit

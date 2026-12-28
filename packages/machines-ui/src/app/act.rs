@@ -6,16 +6,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Asked, Completion, Focus, MachinesUi, Pane, Response, Tab, Tone};
+use super::{Asked, Completion, Focus, MachinesUi, Response, Tone};
 use crate::{
     form::typed,
     host::{Cancel, HostFuture, Outcome},
     keymap::{Action, Scope},
-    modal::{Confirm, Deed, Modal, Offer, Own, PAUSE, Palette, Told},
+    modal::{Confirm, Deed, Menu, Modal, Offer, Own, PAUSE, Palette, Told},
     operation::Operation,
+    panels::Pane,
     rows::Target,
     section::Section,
-    view::Arrangement,
 };
 use bcode_machines_ui_models::{
     Ability, Answer, AskKind, Command, Ending, Life, MachineKey, MachineStatus, ProviderState,
@@ -81,6 +81,8 @@ impl MachinesUi {
                 Some(_) => Some("where it began is not shown now"),
                 None => Some("nothing was searched for"),
             },
+            Action::OwnPanel => self.panel_refusal(action),
+            _ if action.scope() == Scope::Panels => self.panel_refusal(action),
             _ => None,
         };
         refusal.map(str::to_owned)
@@ -190,6 +192,7 @@ impl MachinesUi {
                 let moves = matches!(action.scope(), Scope::List | Scope::Detail | Scope::Form);
                 self.section.has(action.scope())
                     && (!moves || matches!(action, Action::Mark | Action::MarkAll))
+                    && self.belongs_in(palette.menu, *action)
             })
             .filter(|action| !matches!(action, Action::Palette | Action::Back))
             .map(|action| Offer {
@@ -199,9 +202,14 @@ impl MachinesUi {
                 deed: Deed::Usual(action),
             });
         let mut offers: Vec<_> = usual
-            .chain(self.own_offers(palette.possible_only))
             .chain(
-                (!palette.possible_only)
+                (palette.menu != Menu::Panels)
+                    .then(|| self.own_offers(palette.menu == Menu::Possible))
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(
+                (palette.menu == Menu::All)
                     .then(|| self.account_offers())
                     .into_iter()
                     .flatten(),
@@ -210,7 +218,7 @@ impl MachinesUi {
                 let title = offer.title.to_lowercase();
                 query.split_whitespace().all(|word| title.contains(word))
             })
-            .filter(|offer| !palette.possible_only || offer.refusal.is_none())
+            .filter(|offer| palette.menu == Menu::All || offer.refusal.is_none())
             .collect();
         // The very words that were typed come before titles that only have them somewhere.
         let phrase = query.trim();
@@ -219,6 +227,37 @@ impl MachinesUi {
             (offer.refusal.is_some(), !literal)
         });
         offers
+    }
+
+    /// Whether an action is to be found in this list. Going from panel to panel needs none.
+    fn belongs_in(&self, menu: Menu, action: Action) -> bool {
+        let goes = matches!(
+            action,
+            Action::NextTab
+                | Action::PreviousTab
+                | Action::NextPane
+                | Action::PreviousPane
+                | Action::FocusLeft
+                | Action::FocusDown
+                | Action::FocusUp
+                | Action::FocusRight
+                | Action::FocusNext
+                | Action::FocusPrevious
+                | Action::NextStacked
+                | Action::PreviousStacked
+        );
+        let about_panels = action.scope() == Scope::Panels || action == Action::OwnPanel;
+        match menu {
+            Menu::All => !goes,
+            Menu::Possible => !goes && action.scope() != Scope::Panels,
+            Menu::Panels => {
+                let shown = Pane::shown_by(action).is_some_and(|pane| {
+                    let placed = self.placed.as_ref();
+                    placed.is_some_and(|placed| placed.shows(&pane))
+                });
+                about_panels && !goes && !shown
+            }
+        }
     }
 
     /// What the providers declare themselves: for the machines an action is for, and in the
@@ -278,6 +317,7 @@ impl MachinesUi {
     pub(super) const fn is_aimed(action: Action) -> bool {
         match action {
             Action::Create
+            | Action::OwnPanel
             | Action::DeleteSnapshot
             | Action::Credentials
             | Action::WholeRequest => false,
@@ -314,9 +354,12 @@ impl MachinesUi {
             Action::AllowAlways => self.answer(&Answer::Allow { remember: true }, now),
             Action::Deny => self.answer(&Answer::Deny, now),
             Action::Message | Action::Write => {
-                self.tab = Tab::Conversation;
+                if !self.uses_own() {
+                    self.page = Pane::Conversation;
+                }
                 self.begin_text();
             }
+            Action::OwnPanel => self.open_own_panel(now),
             Action::WholeRequest => self.show_whole(),
             Action::Open => {
                 if let Some(session) = self.session() {
@@ -372,19 +415,20 @@ impl MachinesUi {
                 self.look_up_choices();
                 self.say("Looking again…", Tone::Note, now);
             }
-            Action::Palette => self.open_palette(false, false),
+            Action::Palette => self.open_palette(Menu::All, false),
             Action::Help => self.show(Modal::Help(Cell::default())),
             Action::Quit => return self.quit(now),
+            _ if action.scope() == Scope::Panels => self.arrange_panels(action, now),
             _ => self.navigate(action),
         }
         Response::REDRAW
     }
 
-    /// Show the actions: those that are `possible` now, or all. They are for the selected machine
-    /// `alone`, or for the marked ones where there are any.
-    pub(super) fn open_palette(&mut self, possible: bool, alone: bool) {
+    /// Show these actions. They are for the selected machine `alone`, or for the marked ones where
+    /// there are any.
+    pub(super) fn open_palette(&mut self, menu: Menu, alone: bool) {
         self.alone = alone;
-        let palette = Palette::new(self.those(|_| true), possible, alone);
+        let palette = Palette::new(self.those(|_| true), menu, alone);
         self.show(Modal::Palette(Box::new(palette)));
         self.choose_first();
     }
@@ -415,7 +459,7 @@ impl MachinesUi {
             _ => None,
         };
         // There the keys scroll it.
-        self.focus = Focus::Detail;
+        self.go_to(self.request_panel());
     }
 
     /// Keys of the machines that an action is for and that it can be done with.
@@ -497,7 +541,7 @@ impl MachinesUi {
 
     /// The newest operation of the selected row.
     pub(crate) fn operation_here(&self) -> Option<&Operation> {
-        let selected = self.selected.as_ref()?;
+        let selected = &self.subject()?;
         self.operations.iter().rev().find(|operation| {
             matches!(selected, Target::New(id) if *id == operation.id)
                 || self
@@ -740,10 +784,8 @@ impl MachinesUi {
         // Otherwise it is about to be shown or read, which its buttons tell.
         let shown = self.asked.as_ref().map(|(asked, _)| asked);
         if !self.unpainted && shown != Some(&asking) {
-            let size = self.retained.size;
-            let single = Arrangement::of(size.width, size.height) == Arrangement::Single;
-            if single && self.pane() == Pane::List {
-                self.focus = Focus::Detail;
+            if !self.uses_own() && self.bearer().is_none() {
+                self.reveal(self.request_panel());
                 self.say("Read it before you answer", Tone::Note, now);
             } else {
                 self.refuse("the request is not on the screen yet", now);
@@ -838,7 +880,9 @@ impl MachinesUi {
 
     /// Write to the agent that is shown, which stays the same until the text is left.
     pub(super) fn begin_text(&mut self) {
+        let _ = self.panels.layout.borrow_mut().reveal(&self.page);
         self.focus = Focus::Composer;
+        self.follow_subject();
         self.writes = self.answered_by_text();
         self.told = None;
     }
@@ -881,9 +925,9 @@ impl MachinesUi {
                 self.composer = crate::form::text_state("");
                 self.give(Command::Message { session, text }, now);
             }
-            let mut state = bmux_tui_components::scroll_view::ScrollViewState::default();
-            state.set_follow_bottom(true);
-            self.scroll[Tab::Conversation.index()].set(state);
+            if let Some(page) = self.pages.get(&self.page) {
+                page.begin(&self.page);
+            }
         } else {
             let why = "the agent cannot be reached now. What you wrote stays here";
             self.refuse(why, now);

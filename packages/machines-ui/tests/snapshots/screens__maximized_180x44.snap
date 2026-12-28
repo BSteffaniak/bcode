@@ -1,0 +1,48 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+ Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished   ● 1 working   ◐ 1 changing   ○ 1 idle   ■ 1 stopped                                     ● live
+ boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
+┌ Conversation │ Work │ Machines │ Machine │ Costs ────────────────────────────────────────────────────────────────────────────────────────────────────────────── tests ─┤ ▾ ⤡ × ├─┐
+│ ? needs you  Speed up the tests                                                                                                                                                  │
+│ claude-code · opus · fix/tests · ~/shop                                                                                                                                          │
+│ boat.dev · rust · 4 cpu · stops in 3h 20m                                                                                                                                        │
+│ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%                                                                                                                        │
+│ ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮│
+│ │ ? Question 1 of 2                                                                                                                                                             ││
+│ │ Which database should the tests use?                                                                                                                                          ││
+│ │ 1 SQLite  fast and in memory                                                                                                                                                  ││
+│ │ 2 Postgres  as in production                                                                                                                                                  ││
+│ │ or answer in your own words: m                                                                                                                                                ││
+│ ╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯│
+│ Earlier: o opens the whole session                                                                                                                                               │
+│ › Please fix the total of the cart.                                                                                                                                              │
+│                                                                                                                                                                                  │
+│ ● The total rounds each line. I will sum first and round once at the end, as the invoice does.                                                                                   │
+│                                                                                                                                                                                  │
+│ ▸ Read src/cart.rs                                                                                                                                                               │
+│ ▸ Edit src/cart.rs                                                                                                                                                               │
+│                                                                                                                                                                                  │
+│ ✗ cargo test: 1 failed                                                                                                                                                           │
+│                                                                                                                                                                                  │
+│ ● One test expected the old rounding.                                                                                                                                            │
+│                                                                                                                                                                                  │
+│   I corrected it.                                                                                                                                                                │
+│                                                                                                                                                                                  │
+│                                                                                                                                                                                  │
+│                                                                                                                                                                                  │
+│                                                                                                                                                                                  │
+│                                                                                                                                                                                  │
+│                                                                                                                                                                                  │
+│                                                                                                                                                                                  │
+│                                                                                                                                                                                  │
+│                                                                                                                                                                                  │
+│                                                                                                                                                                                  │
+│                                                                                                                                                                                  │
+│ ┌───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐│
+│ │ Answer in your own words (m)                                                                                                                                                  ││
+│ └───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘│
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ✓ "Fix the cart total" stays in a panel of its own. Now choose another agent
+ for tests │ : all actions · ? help · esc back · m write · o open · t task · c create · tab next panel · i interrupt · e extend · ␣ mark · / filter · q quit

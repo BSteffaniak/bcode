@@ -205,8 +205,13 @@ pub fn pane<'a>(ui: &'a MachinesUi, frame: &'a Frame<'a>) -> PanelContent<'a> {
         None => Element::new(ByWidth(move |width| rows(ui, frame, width))),
     };
     column = column.flex(Flex::from_element(1, content));
-    PanelContent::new(frame.list_title.clone(), on_pane(ui, column))
-        .right_title(frame.list_note.clone())
+    let mut content = PanelContent::new(frame.list_title.clone(), on_pane(ui, column))
+        .tab(crate::panels::Pane::Machines.label())
+        .right_title(frame.list_note.clone());
+    if let Some(hidden) = &frame.hidden {
+        content = content.footer(hidden.clone());
+    }
+    content
 }
 
 fn rows<'a>(ui: &'a MachinesUi, frame: &'a Frame<'a>, width: u64) -> Element<'a> {

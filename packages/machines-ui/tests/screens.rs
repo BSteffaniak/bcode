@@ -2,6 +2,7 @@
 mod support;
 
 use bcode_machines_ui::models::{Choice, Doing, Fleet, MachineStatus, ProviderState};
+use bmux_tui::event::{MouseButton, MouseEventKind};
 use support::{FakeHost, Panel, agent, fleet, machine, many, permission, talk};
 
 fn screen(panel: &mut Panel) -> String {
@@ -68,6 +69,24 @@ fn every_tab() {
         panel.keys("]");
         insta::assert_snapshot!(format!("tab_{tab}"), screen(&mut panel));
     }
+}
+
+#[test]
+fn panels_beside_each_other() {
+    let mut panel = cart((180, 44));
+    // A conversation of its own, the next agent below it, and the load beside the list.
+    panel.keys("w j ctrl+w 4 ctrl+w shift+h ctrl+w 1");
+    insta::assert_snapshot!("beside_180x44", screen(&mut panel));
+    panel.keys("ctrl+w 2 ctrl+w z");
+    insta::assert_snapshot!("maximized_180x44", screen(&mut panel));
+    panel.keys("escape 0");
+    let title = panel.find(" Work ").expect("title");
+    panel.mouse(MouseEventKind::Down(MouseButton::Right), title);
+    panel.settle();
+    insta::assert_snapshot!("panels_180x44", screen(&mut panel));
+    let mut small = cart((40, 20));
+    small.keys("w enter [");
+    insta::assert_snapshot!("last_tab_40x20", screen(&mut small));
 }
 
 #[test]

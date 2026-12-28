@@ -4,7 +4,7 @@ expression: screen(&mut panel)
 ---
  Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished  ● 1 ◐ 1 ○ 1 ■ 1              ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
-┌ 10 machines, 9 on, by state ───────────────────────────────────┐┌ cart ──────────────────────────────────────────────┐
+┌ 10 machines, 9 on, by state ───────────────────────────┤ ▾ ⤢ ├─┐┌ Conversation │ Work │ Load │ Machine │ Costs ──────┐
 │ needs somebody 6                                               ││ ? needs you  Fix the cart total                    │
 │  ? cart                                           needs you 4m ││ claude-code · opus · fix/cart · ~/shop             │
 │    shell: cargo publish --dry-run --package shop-cart · 3h lef…││ boat.dev · rust · 4 cpu · stops in 3h 20m          │
@@ -14,19 +14,19 @@ expression: screen(&mut panel)
 │    the model is overloaded · 3h left · fix/login               ││ │ cargo publish --dry-run --package shop-cart     ││
 │  ! far                                           no contact 4m ││ │  Allow a   Always A   Deny d                    ││
 │    connection timed out · 3h left · fix/old                    ││ ╰─────────────────────────────────────────────────╯│
-│  ◌ docs                                             silent 25m ││  Conversation  Work  Load  Machine                 │
-│    cargo doc · 3h le╭ Copy files: cart ────────────────────────────────────────────────────────╮sion                 │
-│  ✓ duo              │  Which way                                                               │cart.                │
-│    2 agents · 3h lef│   to the machine   from the machine                                      │                     │
-│    ✓ Review the API │  File or directory *                                                     │I will sum first and │
-│    fix/done         │  ┌────────────────────────────────────────────────────────────────────┐  │e invoice does.      │
+│  ◌ docs                                             silent 25m ││ Earlier: o opens the whole session                 │
+│    cargo doc · 3h le╭ Copy files: cart ────────────────────────────────────────────────────────╮cart.                │
+│  ✓ duo              │  Which way                                                               │                     │
+│    2 agents · 3h lef│   to the machine   from the machine                                      │I will sum first and │
+│    ✓ Review the API │  File or directory *                                                     │e invoice does.      │
+│    fix/done         │  ┌────────────────────────────────────────────────────────────────────┐  │                     │
 │    ● Add a search fi│  │ On a machine it begins at the home directory there                 │  │                     │
 │    Edit src/search.r│  └────────────────────────────────────────────────────────────────────┘  │                     │
 │ working 1           │  Where to put it                                                         │                     │
 │  ● search           │  ┌────────────────────────────────────────────────────────────────────┐  │                     │
 │    Edit src/search.r│  │ Empty: the home directory there, or the current one here           │  │                     │
-│ on, without work 2  │  └────────────────────────────────────────────────────────────────────┘  │                     │
-│  ◐ fresh            │                                                                          │unding.              │
+│ without work 2      │  └────────────────────────────────────────────────────────────────────┘  │unding.              │
+│  ◐ fresh            │                                                                          │                     │
 │    its disk arrives │   Copy   Leave                                                           │                     │
 │  ○ tower            ╰──────────────────────────────────────────────────────────────────────────╯                     │
 │    ready for a task                                            ││                                                    │

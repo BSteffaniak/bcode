@@ -1,14 +1,15 @@
-//! The details of the selected machine or agent.
+//! The panels about a machine or an agent.
 use std::{collections::BTreeMap, time::Instant};
 
 use bcode_machines_ui_models::{
-    Ability, AgentStatus, AskKind, Life, MachineStatus, OffUntil, Reach, Speaker, Standing,
+    Ability, AgentStatus, AskKind, Conversation, Life, MachineStatus, OffUntil, Reach, Speaker,
+    Standing,
 };
 use bmux_tui::{
     chrome::Border,
     component::{Element, LayoutId},
     composition::{Column, Flex, HitArea, Keyed, Padding, Row, SizeBox, Surface, TextBlock},
-    geometry::{Insets, Size},
+    geometry::{Insets, Rect},
     style::Modifier,
     text::{Line, Span, Text, TextWrap},
 };
@@ -21,22 +22,23 @@ use bmux_tui_components::{
     labeled_details::{DetailItem, LabelPlacement, LabeledDetailsComponent},
     panel_layout::PanelContent,
     sparkline::{SparklineComponent, SparklinePolicy},
-    tab_bar::{TabBarComponent, TabBarKeyboardPolicy, TabBarPolicy, TabItem},
+    tab_bar::{TabBar, TabBarComponent, TabBarKeyboardPolicy, TabBarPolicy, TabItem},
     text_input_box::{TextInputBoxComponent, TextInputBoxPolicy},
 };
 
 use super::{
-    ASK, Arrangement, ButtonView, ByWidth, Click, Frame, beside, buttons,
-    frame::{Empty, about_machine, page},
+    ASK, ButtonView, ByWidth, Click, Frame, beside, buttons,
+    frame::{Empty, about_machine, doing},
     on_pane, one_line,
     scroll::{Reading, ScrollArea},
     wrapped,
 };
 use crate::{
-    app::{Focus, MachinesUi, Tab},
+    app::{Focus, MachinesUi},
     form::TEXT,
     keymap::Action,
-    live::Phase,
+    live::{Live, Phase},
+    panels::Pane,
     rows::{Target, provider_name},
     styles::{Styles, glyph},
     text,
@@ -85,7 +87,7 @@ pub struct History {
     top_label: String,
 }
 
-/// What the shown tab has.
+/// What a panel has.
 #[derive(Debug)]
 pub enum Page {
     Conversation {
@@ -98,100 +100,196 @@ pub enum Page {
         histories: Vec<History>,
         since: String,
     },
-    Machine(Vec<DetailItem>),
+    Facts(Vec<DetailItem>),
 }
 
-/// The details.
-#[derive(Debug)]
-pub struct DetailView {
-    pane_title: Line,
-    pane_note: Line,
+impl Default for Page {
+    fn default() -> Self {
+        Self::Lines(Vec::new())
+    }
+}
+
+/// A panel about a machine or an agent.
+#[derive(Debug, Default)]
+pub struct PanelView {
+    title: Line,
+    note: Line,
     empty: Option<Empty>,
     heading: Vec<Line>,
     vitals: Vec<Vital>,
     operation: Option<(Line, Vec<ButtonView>)>,
+    /// That something is asked, where another panel is used. A press on it goes there.
+    waits: Option<(String, Line)>,
     ask: Option<AskView>,
     /// Rows for what is asked, before it scrolls.
     ask_rows: u64,
     /// It takes the place of everything below it.
     whole_ask: bool,
+    /// The panels that could be here instead, where only one has room.
     tabs: Vec<TabItem<'static>>,
+    /// Whether an empty row comes before what the panel is for.
+    apart: bool,
     page: Page,
-    /// What the empty text for the agent says.
-    composer: Option<String>,
+    composer: Option<ComposerView>,
 }
 
-impl DetailView {
-    pub fn new(
+/// Where the user writes to an agent.
+#[derive(Debug)]
+struct ComposerView {
+    id: String,
+    /// What it says without a text.
+    placeholder: String,
+    /// Whether the keys are for this agent, so that it is the text that they change.
+    used: bool,
+}
+
+/// The panels that the frame shows, and the titles of all others.
+pub fn views(
+    ui: &MachinesUi,
+    now: Instant,
+    spin: &str,
+    clicks: &mut Vec<(String, Click)>,
+) -> BTreeMap<Pane, PanelView> {
+    let mut views: BTreeMap<_, _> = ui
+        .pages
+        .keys()
+        .map(|pane| {
+            let view = PanelView {
+                title: label(ui, pane),
+                ..PanelView::default()
+            };
+            (pane.clone(), view)
+        })
+        .collect();
+    let Some(placed) = &ui.placed else {
+        return views;
+    };
+    for one in &placed.panels {
+        if one.key == Pane::Machines || one.shape.minimized() {
+            continue;
+        }
+        let frame = if placed.bare { 0 } else { 2 };
+        let rows = one.rect.height.saturating_sub(frame);
+        let mut view = PanelView::new(ui, &one.key, rows, now, spin, clicks);
+        view.apart = !placed.focus_only
+            && rows >= 20
+            && !(view.heading.is_empty() || view.ask.is_some() || view.whole_ask);
+        if placed.focus_only && view.empty.is_none() {
+            view.tabs = tabs(ui).split_off(ui.first_tab);
+        }
+        views.insert(one.key.clone(), view);
+    }
+    views
+}
+
+/// The tabs of all panels that are open, for where only one of them has room.
+fn tabs(ui: &MachinesUi) -> Vec<TabItem<'static>> {
+    let open = ui.panels.open();
+    let tabs = TABS.into_iter().zip(&open);
+    tabs.map(|(id, pane)| TabItem::rich(id, label(ui, pane)))
+        .collect()
+}
+
+const fn tab_policy() -> TabBarPolicy {
+    let mut policy = TabBarPolicy::interactive().separator("");
+    policy.keyboard = TabBarKeyboardPolicy::disabled();
+    policy
+}
+
+/// The first tab to show, so that the one in front is seen as a whole.
+pub fn first_tab(ui: &MachinesUi, front: usize, width: u16) -> usize {
+    let tabs = tabs(ui);
+    let bar = TabBar::new(&tabs).policy(tab_policy());
+    let places = bar.hit_rects(Rect::new(0, 0, width, 1));
+    let Some(end) = places.get(front).map(|place| place.right()) else {
+        return 0;
+    };
+    let fits = |place: &Rect| end - place.x <= width;
+    places.iter().position(fits).unwrap_or(front).min(front)
+}
+
+impl PanelView {
+    fn new(
         ui: &MachinesUi,
-        size: Size,
+        pane: &Pane,
+        rows: u16,
         now: Instant,
         spin: &str,
         clicks: &mut Vec<(String, Click)>,
     ) -> Self {
         let styles = &ui.styles;
-        let rows = match Arrangement::of(size.width, size.height) {
-            Arrangement::Below => size.height * 9 / 20,
-            Arrangement::Beside | Arrangement::Single => size.height,
+        let own = matches!(pane, Pane::Own(_));
+        // Whether the keys are for the agent here, or for that of another panel.
+        let used = if own {
+            ui.uses_own() && ui.page == *pane
+        } else {
+            !ui.uses_own()
         };
+        // One of the panels about the selection tells how that is and what it asks.
+        let bears = own || ui.bearer() == Some(pane);
         let mut view = Self {
-            pane_title: Line::raw(" Details "),
-            pane_note: Line::default(),
-            empty: None,
-            heading: Vec::new(),
-            vitals: Vec::new(),
-            operation: operation(ui, spin, clicks),
-            ask: None,
-            ask_rows: (u64::from(rows) / 4).max(2),
-            whole_ask: false,
-            tabs: tabs(ui),
-            page: Page::Lines(Vec::new()),
-            composer: None,
+            title: label(ui, pane),
+            operation: (bears && used)
+                .then(|| operation(ui, spin, clicks))
+                .flatten(),
+            ask_rows: (u64::from(rows + 4) / 4).max(2),
+            ..Self::default()
         };
-        let Some(machine) = ui.selected_machine() else {
-            view.without_machine(ui);
+        let (machine, agent) = ui.about(pane);
+        let Some(machine) = machine else {
+            view.without_machine(ui, pane, bears);
             return view;
         };
-        let agent = ui.selected_agent();
-        view.pane_title = Line::from_spans(vec![Span::raw(format!(" {} ", machine.name))]);
-        view.pane_note = position(ui, machine, agent);
-        view.heading = heading(ui, machine, agent, rows >= 16);
-        if rows >= 20 {
+        view.note = position(ui, machine, agent.filter(|_| bears));
+        if bears {
+            view.heading = heading(ui, machine, agent, rows >= 13);
+        }
+        if bears && !own && rows >= 17 {
             view.vitals = vitals(styles, machine);
         }
-        view.ask = ask(ui, now, clicks);
-        view.page = match page(ui) {
-            Tab::Conversation => conversation(ui, machine, agent, spin),
-            Tab::Work => Page::Lines(work(styles, machine)),
-            Tab::Load => load(ui, machine),
-            Tab::Machine => Page::Machine(facts(ui, machine, agent)),
+        if bears && used {
+            view.ask = ask(ui, now, clicks);
+            view.whole_ask = ui.shows_whole();
+        } else if let Some(agent) = agent.filter(|agent| bears && !agent.asks.is_empty()) {
+            let id = format!("machines.waits.{pane:?}");
+            clicks.push((id.clone(), Click::Go(pane.clone())));
+            let text = format!("? {}", doing(agent));
+            view.waits = Some((id, styled(text, styles.warning())));
+        }
+        view.page = match pane {
+            Pane::Conversation | Pane::Own(_) => {
+                super::conversation::page(ui, pane, machine, agent, spin)
+            }
+            Pane::Work => Page::Lines(work(styles, machine)),
+            Pane::Load => load(ui, machine),
+            Pane::Costs => Page::Facts(costs(ui, machine)),
+            Pane::Machine | Pane::Machines => Page::Facts(facts(ui, machine, agent)),
         };
-        view.whole_ask = ui.shows_whole();
         let writable = agent.is_some() && MachinesUi::can_reach(machine);
-        let room = rows >= 18 && page(ui) == Tab::Conversation && !view.whole_ask;
-        if ui.focus == Focus::Composer || writable && room {
-            let key = |action| ui.keys.get(&action).cloned().unwrap_or_default();
-            view.composer = Some(format!(
-                "{} ({})",
-                if ui.writes_answer() {
-                    "Answer in your own words"
-                } else {
-                    "Write to the agent"
-                },
-                key(Action::Message),
-            ));
+        let writes = used && ui.focus == Focus::Composer && ui.page == *pane;
+        if writes || writable && pane.is_conversation() && rows >= 15 && !view.whole_ask {
+            view.composer = Some(composer(ui, pane, used, clicks));
         }
         view
     }
 
-    fn without_machine(&mut self, ui: &MachinesUi) {
+    fn without_machine(&mut self, ui: &MachinesUi, pane: &Pane, bears: bool) {
         let muted = |text: &str| Line::from_spans(vec![Span::styled(text, ui.styles.muted())]);
-        if let Some(Target::New(id)) = &ui.selected
+        let writes = ui.focus == Focus::Composer && ui.page == *pane;
+        if let Pane::Own(_) = pane {
+            let mut lines = vec![muted("This agent is not there any more.")];
+            if let Some(key) = ui.keys.get(&Action::Close) {
+                lines.push(muted(&format!("{key} closes its panel.")));
+            }
+            self.page = Page::Lines(lines);
+        } else if let Some(Target::New(id)) = &ui.selected
             && let Some(operation) = ui.operations.iter().find(|one| one.id == *id)
         {
-            self.pane_title = Line::from_spans(vec![Span::raw(format!(" {} ", operation.name))]);
+            self.note = styled(format!(" {} ", operation.name), ui.styles.pane_note());
             let mut lines = Vec::new();
-            if let bcode_machines_ui_models::Command::Create(new) = &operation.command {
+            if let bcode_machines_ui_models::Command::Create(new) = &operation.command
+                && bears
+            {
                 let task = new.task.as_ref().map(|task| task.text.as_str());
                 for (label, value) in [
                     ("Profile", new.profile.as_deref()),
@@ -213,63 +311,88 @@ impl DetailView {
                 lines.push(muted("Its agents and what it uses are shown once it runs."));
             }
             self.page = Page::Lines(lines);
-            self.tabs.clear();
-            return;
+        } else {
+            self.empty = Some(Empty {
+                title: "Nothing is selected".to_owned(),
+                body: vec![muted("What a machine and its agent do is shown here.")],
+                actions: Vec::new(),
+            });
         }
-        self.empty = Some(Empty {
-            title: "Nothing is selected".to_owned(),
-            body: vec![muted("What a machine and its agent do is shown here.")],
-            actions: Vec::new(),
-        });
-        if ui.focus == Focus::Composer {
+        if writes {
             // What is being written stays, also when it can go nowhere.
             self.empty = None;
-            self.tabs.clear();
             self.page = Page::Lines(vec![muted(
                 "This machine is gone. What you wrote is below.",
             )]);
-            self.composer = Some("The machine is gone".to_owned());
+            self.composer = Some(ComposerView {
+                id: "machines.composer".to_owned(),
+                placeholder: "The machine is gone".to_owned(),
+                used: true,
+            });
         }
     }
 }
 
-fn tabs(ui: &MachinesUi) -> Vec<TabItem<'static>> {
-    let unsafe_work = ui
-        .selected_machine()
-        .map(|machine| {
-            machine
-                .checkouts
-                .iter()
-                .filter(|checkout| !checkout.is_safe())
-                .count()
-        })
-        .filter(|count| *count > 0);
-    Tab::ALL
-        .into_iter()
-        .map(|tab| match (tab, unsafe_work) {
-            (Tab::Work, Some(count)) => TabItem::rich(
-                tab.label(),
-                Line::from_spans(vec![
-                    Span::raw(tab.label()),
-                    Span::styled(format!(" {count}"), ui.styles.warning()),
-                ]),
-            ),
-            _ => TabItem::new(tab.label(), tab.label()),
-        })
-        .collect()
+/// Where to write to the agent of this panel.
+fn composer(
+    ui: &MachinesUi,
+    pane: &Pane,
+    used: bool,
+    clicks: &mut Vec<(String, Click)>,
+) -> ComposerView {
+    let what = if used && ui.writes_answer() {
+        "Answer in your own words"
+    } else {
+        "Write to the agent"
+    };
+    let key = ui.keys.get(&Action::Message).filter(|_| used);
+    let id = if used {
+        "machines.composer".to_owned()
+    } else {
+        let id = format!("machines.write.{pane:?}");
+        clicks.push((id.clone(), Click::Write(pane.clone())));
+        id
+    };
+    ComposerView {
+        id,
+        placeholder: key.map_or_else(|| what.to_owned(), |key| format!("{what} ({key})")),
+        used,
+    }
 }
 
-/// Which of several agents is shown.
+/// Cells of an agent's title among tabs.
+const TITLE: usize = 24;
+
+/// How a panel is called on its tab, and as its title where it stands alone.
+fn label(ui: &MachinesUi, pane: &Pane) -> Line {
+    let (machine, agent) = ui.about(pane);
+    let name = match (pane, agent) {
+        (Pane::Own(_), Some(agent)) => {
+            return Line::raw(agent.title.replace('\n', " ")).truncate(TITLE);
+        }
+        _ => pane.label(),
+    };
+    let mut label = vec![Span::raw(name)];
+    let checkouts = machine.map_or(&[][..], |machine| &machine.checkouts);
+    let only_there = checkouts.iter().filter(|one| !one.is_safe()).count();
+    if *pane == Pane::Work && only_there > 0 {
+        label.push(Span::styled(format!(" {only_there}"), ui.styles.warning()));
+    }
+    Line::from_spans(label)
+}
+
+/// What tells the tabs apart, for as many panels as there can be.
+const TABS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
+/// Which machine this is about, and which of several agents there.
 fn position(ui: &MachinesUi, machine: &MachineStatus, agent: Option<&AgentStatus>) -> Line {
     let count = machine.agents.len();
     let at = agent.and_then(|agent| machine.agents.iter().position(|one| one.id == agent.id));
-    match at {
-        Some(at) if count > 1 => Line::from_spans(vec![Span::styled(
-            format!(" agent {} of {count} ", at + 1),
-            ui.styles.pane_note(),
-        )]),
-        _ => Line::default(),
-    }
+    let text = match at {
+        Some(at) if count > 1 => format!(" {} · agent {} of {count} ", machine.name, at + 1),
+        _ => format!(" {} ", machine.name),
+    };
+    styled(text, ui.styles.pane_note())
 }
 
 fn operation(
@@ -558,8 +681,9 @@ fn ask(ui: &MachinesUi, now: Instant, clicks: &mut Vec<(String, Click)>) -> Opti
     })
 }
 
-fn conversation(
+pub(super) fn conversation(
     ui: &MachinesUi,
+    talk: &Live<Conversation>,
     machine: &MachineStatus,
     agent: Option<&AgentStatus>,
     spin: &str,
@@ -582,13 +706,13 @@ fn conversation(
             note("Its conversations can be read again once it runs.")
         };
     }
-    let Some(conversation) = ui.conversation.snapshot() else {
-        return match ui.conversation.phase() {
+    let Some(conversation) = talk.snapshot() else {
+        return match talk.phase() {
             Phase::Failed(error) => Page::Lines(vec![styled(error, styles.error())]),
-            _ if ui.conversation.state().reason().is_some() => Page::Lines(vec![styled(
+            _ if talk.state().reason().is_some() => Page::Lines(vec![styled(
                 format!(
                     "It cannot be read: {}",
-                    ui.conversation.state().reason().unwrap_or_default()
+                    talk.state().reason().unwrap_or_default()
                 ),
                 styles.error(),
             )]),
@@ -628,8 +752,7 @@ fn conversation(
             }
         })
         .collect();
-    let stale = ui
-        .conversation
+    let stale = talk
         .state()
         .reason()
         .map(|reason| styled(format!("! not followed now: {reason}"), styles.error()));
@@ -829,9 +952,6 @@ fn facts(ui: &MachinesUi, machine: &MachineStatus, agent: Option<&AgentStatus>) 
             .map(|at| text::long_span(at.saturating_sub(ui.host.now()))),
     );
     if let Some(provider) = ui.fleet.provider(&machine.key.provider) {
-        let left = provider.allowance.as_ref();
-        add("Left there", left.map(text::allowance));
-        add("Used now", left.and_then(text::rate));
         for (ability, limit) in &provider.abilities.limits {
             let of_a_machine = matches!(
                 ability,
@@ -861,15 +981,75 @@ fn facts(ui: &MachinesUi, machine: &MachineStatus, agent: Option<&AgentStatus>) 
     items
 }
 
-pub fn pane<'a>(ui: &'a MachinesUi, frame: &'a Frame<'a>) -> PanelContent<'a> {
-    let view = &frame.detail;
+/// What is left at the provider of a machine, and what goes on costing something.
+fn costs(ui: &MachinesUi, machine: &MachineStatus) -> Vec<DetailItem> {
+    let mut items = Vec::new();
+    let mut add = |label: &str, value: Option<String>| {
+        if let Some(value) = value {
+            items.push(DetailItem::new(label, value));
+        }
+    };
+    let now = ui.host.now();
+    let left = ui
+        .fleet
+        .provider(&machine.key.provider)
+        .and_then(|provider| provider.allowance.as_ref());
+    add(
+        "Provider",
+        Some(provider_name(&ui.fleet, machine).to_owned()),
+    );
+    let known = left.map(text::allowance);
+    add(
+        "Left there",
+        known.or_else(|| Some("it does not tell".to_owned())),
+    );
+    add("Used now", left.and_then(text::rate));
+    add(
+        "Filled up in",
+        left.and_then(|left| left.renews_at)
+            .map(|at| text::long_span(at.saturating_sub(now))),
+    );
+    add("Size", machine.size.clone());
+    add(
+        "Stops in",
+        machine
+            .stops_at
+            .filter(|_| machine.life == Life::Running)
+            .map(|at| text::long_span(at.saturating_sub(now))),
+    );
+    add(
+        "Disk is kept for",
+        machine
+            .kept_until
+            .filter(|_| machine.life.is_off())
+            .map(|at| text::long_span(at.saturating_sub(now))),
+    );
+    if ui.refusal(Action::Notes).is_none()
+        && let Some(key) = ui.keys.get(&Action::Notes)
+    {
+        add("Used so far", Some(format!("{key} asks its provider")));
+    }
+    items
+}
+
+pub fn pane<'a>(ui: &'a MachinesUi, frame: &'a Frame<'a>, pane: &Pane) -> PanelContent<'a> {
+    let Some(view) = frame.panels.get(pane) else {
+        return PanelContent::new(pane.label(), Column::new());
+    };
+    let padded = |line: &Line| {
+        let mut spans = vec![Span::raw(" ")];
+        spans.extend(line.spans.iter().cloned());
+        spans.push(Span::raw(" "));
+        Line::from_spans(spans)
+    };
+    let title = padded(&view.title);
     let styles = &ui.styles;
     if let Some(empty) = &view.empty {
         return PanelContent::new(
-            view.pane_title.clone(),
+            title,
             on_pane(
                 ui,
-                EmptyStateComponent::new("machines.nothing", &empty.title)
+                EmptyStateComponent::new(format!("machines.nothing.{pane:?}"), &empty.title)
                     .body(&empty.body)
                     .styles(styles.empty),
             ),
@@ -889,6 +1069,9 @@ pub fn pane<'a>(ui: &'a MachinesUi, frame: &'a Frame<'a>) -> PanelContent<'a> {
                 .child_element(buttons(ui, button)),
         );
     }
+    if let Some((id, line)) = &view.waits {
+        column = column.child(HitArea::from_element(id.clone(), one_line(line.clone())));
+    }
     match &view.ask {
         Some(ask) if view.whole_ask => {
             column = column.flex(Flex::from_element(1, ask_card(ui, ask, None)));
@@ -900,27 +1083,28 @@ pub fn pane<'a>(ui: &'a MachinesUi, frame: &'a Frame<'a>) -> PanelContent<'a> {
         column = column.child(
             SizeBox::new(
                 TabBarComponent::new("machines.tabs", &view.tabs, &ui.tabs)
-                    .policy(TabBarPolicy {
-                        keyboard: TabBarKeyboardPolicy::disabled(),
-                        separator: "",
-                        ..TabBarPolicy::interactive()
-                    })
+                    .policy(tab_policy())
                     .styles(styles.tabs),
             )
             .height(1),
         );
     }
-    if !view.whole_ask {
-        column = column.flex(Flex::from_element(1, page_view(ui, &view.page)));
+    if view.apart {
+        column = column.child(SizeBox::new(Column::new()).height(1));
     }
-    if let Some(placeholder) = &view.composer {
+    if !view.whole_ask {
+        column = column.flex(Flex::from_element(1, page_view(ui, pane, &view.page)));
+    }
+    if let Some(composer) = &view.composer {
+        let other = ui.pages.get(pane).filter(|_| !composer.used);
+        let text = other.map_or(&ui.composer, |other| &other.text);
         column = column.child(HitArea::new(
-            "machines.composer",
-            TextInputBoxComponent::new("machines.composer.box", TEXT, &ui.composer)
-                .placeholder(placeholder)
+            composer.id.clone(),
+            TextInputBoxComponent::new(format!("{}.box", composer.id), TEXT, text)
+                .placeholder(&composer.placeholder)
                 .policy(
                     TextInputBoxPolicy::field()
-                        .focused(ui.focus == Focus::Composer && ui.modal.is_none())
+                        .focused(composer.used && ui.focus == Focus::Composer && ui.modal.is_none())
                         .rows(1, Some(6)),
                 )
                 .chrome(styles.theme.chrome)
@@ -928,10 +1112,10 @@ pub fn pane<'a>(ui: &'a MachinesUi, frame: &'a Frame<'a>) -> PanelContent<'a> {
         ));
     }
     PanelContent::new(
-        view.pane_title.clone(),
+        title,
         on_pane(ui, Padding::new(Insets::new(0, 0, 0, 1), column)),
     )
-    .right_title(view.pane_note.clone())
+    .right_title(view.note.clone())
 }
 
 fn vitals_strip<'a>(ui: &'a MachinesUi, vitals: &'a [Vital]) -> Element<'a> {
@@ -1029,21 +1213,23 @@ fn request_rest(ui: &MachinesUi, rest: u64) -> Element<'_> {
     ))
 }
 
-fn page_view<'a>(ui: &'a MachinesUi, page: &'a Page) -> Element<'a> {
+fn page_view<'a>(ui: &'a MachinesUi, pane: &Pane, content: &'a Page) -> Element<'a> {
     let styles = &ui.styles;
-    let tab = super::frame::page(ui);
+    let Some(read) = ui.pages.get(pane) else {
+        return Element::new(Column::new());
+    };
     let scroll = |child: Element<'a>| {
         ScrollArea::new(
-            "machines.page",
-            &ui.scroll[tab.index()],
+            format!("machines.page.{pane:?}"),
+            &read.scroll,
             styles.theme.scrollbar_styles(),
             child,
         )
     };
-    match page {
+    match content {
         Page::Lines(lines) => Element::new(scroll(wrapped(lines.clone()))),
-        Page::Machine(items) => Element::new(scroll(Element::new(
-            LabeledDetailsComponent::new("machines.facts", items)
+        Page::Facts(items) => Element::new(scroll(Element::new(
+            LabeledDetailsComponent::new(format!("machines.facts.{pane:?}"), items)
                 .label_placement(LabelPlacement::Beside)
                 .item_spacing(false)
                 .styles(styles.details),
@@ -1067,7 +1253,7 @@ fn page_view<'a>(ui: &'a MachinesUi, page: &'a Page) -> Element<'a> {
                 ));
             }
             Element::new(scroll(Element::new(column)).reading(Reading {
-                place: &ui.place,
+                place: &read.place,
                 parts,
             }))
         }

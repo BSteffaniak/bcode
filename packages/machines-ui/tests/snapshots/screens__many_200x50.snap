@@ -4,7 +4,7 @@ expression: "screen(&mut cart((width, height)))"
 ---
  Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished   ● 1 working   ◐ 1 changing   ○ 1 idle   ■ 1 stopped                                                         ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
-┌ 10 machines, 9 on, by state ───────────────────────────────────────────────────────────────────────────────┐┌ cart ──────────────────────────────────────────────────────────────────────────────────┐
+┌ 10 machines, 9 on, by state ───────────────────────────────────────────────────────────────────────┤ ▾ ⤢ ├─┐┌ Conversation │ Work │ Load │ Machine │ Costs ──────────────────────────────────── cart ┐
 │  Machine                  State       Now                                  For  Branch           Left  Disk││ ? needs you  Fix the cart total                                                        │
 │ needs somebody 6                                                                                           ││ claude-code · opus · fix/cart · ~/shop                                                 │
 │  ? cart                   needs you   shell: cargo publish --dry-run --p…   4m  fix/cart           3h      ││ boat.dev · rust · 4 cpu · stops in 3h 20m                                              │
@@ -14,21 +14,21 @@ expression: "screen(&mut cart((width, height)))"
 │  ◌ docs                   silent      cargo doc                            25m  fix/docs           3h      ││ │ cargo publish --dry-run --package shop-cart                                         ││
 │  ✓ duo                    finished    2 agents                                                     3h      ││ │  Allow a   Always A   Deny d                                                        ││
 │    ✓ Review the API       finished                                          4m  fix/done                   ││ ╰─────────────────────────────────────────────────────────────────────────────────────╯│
-│    ● Add a search field   working     Edit src/search.rs                    4m  fix/search                 ││  Conversation  Work  Load  Machine                                                     │
-│                                                                                                            ││ Earlier: o opens the whole session                                                     │
-│ working 1                                                                                                  ││ › Please fix the total of the cart.                                                    │
-│  ● search                 working     Edit src/search.rs                    4m  fix/search         3h   93%││                                                                                        │
-│                                                                                                            ││ ● The total rounds each line. I will sum first and round once at the end, as the       │
-│ on, without work 2                                                                                         ││   invoice does.                                                                        │
-│  ◐ fresh                  changing    its disk arrives                                             3h      ││                                                                                        │
-│  ○ tower                  idle        ready for a task                                                     ││ ▸ Read src/cart.rs                                                                     │
-│                                                                                                            ││ ▸ Edit src/cart.rs                                                                     │
-│ off 1                                                                                                      ││                                                                                        │
-│  ■ archive                stopped     off, its disk is kept                                                ││ ✗ cargo test: 1 failed                                                                 │
+│    ● Add a search field   working     Edit src/search.rs                    4m  fix/search                 ││ Earlier: o opens the whole session                                                     │
+│                                                                                                            ││ › Please fix the total of the cart.                                                    │
+│ working 1                                                                                                  ││                                                                                        │
+│  ● search                 working     Edit src/search.rs                    4m  fix/search         3h   93%││ ● The total rounds each line. I will sum first and round once at the end, as the       │
+│                                                                                                            ││   invoice does.                                                                        │
+│ without work 2                                                                                             ││                                                                                        │
+│  ◐ fresh                  changing    its disk arrives                                             3h      ││ ▸ Read src/cart.rs                                                                     │
+│  ○ tower                  idle        ready for a task                                                     ││ ▸ Edit src/cart.rs                                                                     │
 │                                                                                                            ││                                                                                        │
+│ off 1                                                                                                      ││ ✗ cargo test: 1 failed                                                                 │
+│  ■ archive                stopped     off, its disk is kept                                                ││                                                                                        │
 │                                                                                                            ││ ● One test expected the old rounding.                                                  │
 │                                                                                                            ││                                                                                        │
 │                                                                                                            ││   I corrected it.                                                                      │
+│                                                                                                            ││                                                                                        │
 │                                                                                                            ││                                                                                        │
 │                                                                                                            ││                                                                                        │
 │                                                                                                            ││                                                                                        │
@@ -51,4 +51,4 @@ expression: "screen(&mut cart((width, height)))"
 │                                                                                                            ││ │ Write to the agent (m)                                                              ││
 │                                                                                                            ││ └─────────────────────────────────────────────────────────────────────────────────────┘│
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────────────────────────────┘
- for cart │ : all actions · ? help · a allow · d deny · m write · o open · t task · c create · i interrupt · e extend · ␣ mark · / filter · q quit
+ for cart │ : all actions · ? help · a allow · d deny · m write · o open · t task · c create · tab next panel · i interrupt · e extend · ␣ mark · / filter · q quit

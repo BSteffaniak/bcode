@@ -1,5 +1,5 @@
 //! The content of one frame, made from the state of the panel.
-use std::time::Instant;
+use std::{collections::BTreeMap, time::Instant};
 
 use bcode_machines_ui_models::{
     Ability, AgentStatus, AskKind, Life, MachineStatus, OffUntil, ProviderState, ProviderStatus,
@@ -16,17 +16,18 @@ use bmux_tui_components::{
 };
 
 use super::{
-    Arrangement, Click,
-    detail::DetailView,
+    Click,
+    detail::PanelView,
     dialog::DialogView,
     list::{self, Entry, RowView, TableView},
 };
 use crate::{
-    app::{Focus, MachinesUi, Tab, Tone},
+    app::{Focus, MachinesUi, Tone},
     form::{Control, Field},
     keymap::Action,
     live::Phase,
     operation::Operation,
+    panels::Pane,
     rows::{NEEDING, Row, counts, provider_name},
     section::Section,
     styles::glyph,
@@ -67,13 +68,15 @@ pub struct Frame<'a> {
     pub providers: Option<Line>,
     pub list_title: Line,
     pub list_note: Line,
+    /// Panels that have no room now.
+    pub hidden: Option<Line>,
     pub shows_filter: bool,
     pub list_empty: Option<Empty>,
     pub tables: Vec<TableView>,
     pub items: Vec<SelectableListItem>,
     pub table_styles: TableStyles,
     pub list_styles: SelectableListStyles,
-    pub detail: DetailView,
+    pub panels: BTreeMap<Pane, PanelView>,
     pub dialog: Option<DialogView<'a>>,
     pub toast: Option<Line>,
     pub hints: Vec<KeyHint<'a>>,
@@ -95,7 +98,7 @@ impl<'a> Frame<'a> {
             .to_owned();
         let chips = chips(ui, &mut clicks);
         let views = row_views(ui, &spin);
-        let detail = DetailView::new(ui, size, now, &spin, &mut clicks);
+        let panels = super::detail::views(ui, now, &spin, &mut clicks);
         let dialog = DialogView::new(ui, &spin, &mut clicks);
         let mut table_styles = styles.table;
         let mut list_styles = styles.list;
@@ -115,7 +118,7 @@ impl<'a> Frame<'a> {
             title: Line::from_spans(vec![Span::styled(" Machines", styles.strong())]),
             chips,
             status: status(ui, &spin),
-            providers: providers(ui).filter(|_| size.height >= 12),
+            providers: providers(ui).filter(|_| shows_providers(ui, size)),
             list_title: Line::from_spans(vec![
                 Span::raw(" "),
                 Span::raw(text::count(
@@ -149,7 +152,8 @@ impl<'a> Frame<'a> {
             items: list::items(&views, styles),
             table_styles,
             list_styles,
-            detail,
+            hidden: hidden(ui),
+            panels,
             dialog,
             toast: ui.toast.as_ref().map(|toast| {
                 let (symbol, style) = match toast.tone {
@@ -163,7 +167,7 @@ impl<'a> Frame<'a> {
                     Span::styled(toast.text.replace('\n', " "), style),
                 ])
             }),
-            hints: hints(ui, size),
+            hints: hints(ui),
             aim: aim(ui),
             clicks,
         }
@@ -176,6 +180,22 @@ impl<'a> Frame<'a> {
             .iter()
             .filter(move |(id, _)| !covered || id.starts_with("machines.dialog"))
     }
+}
+
+/// Whether a line tells what the providers still have.
+pub fn shows_providers(ui: &MachinesUi, size: Size) -> bool {
+    size.height >= 12 && providers(ui).is_some()
+}
+
+/// How many open panels are not shown, as the terminal is too small for all of them.
+fn hidden(ui: &MachinesUi) -> Option<Line> {
+    let placed = ui.placed.as_ref()?;
+    let count = placed.pushed_out.len();
+    let key = ui.keys.get(&Action::NextTab).map_or("", |key| key);
+    (count > 0).then(|| {
+        let text = format!(" {} without room: {key} ", text::count(count, "panel"));
+        cell(text, ui.styles.pane_note())
+    })
 }
 
 /// How many of the listed machines are on, whatever their agents do.
@@ -615,7 +635,7 @@ fn aim(ui: &MachinesUi) -> Option<Line> {
 }
 
 /// The keys that matter most now.
-fn hints(ui: &MachinesUi, size: Size) -> Vec<KeyHint<'_>> {
+fn hints(ui: &MachinesUi) -> Vec<KeyHint<'_>> {
     use crate::modal::{Modal, Purpose};
     let wanted: &[(Action, &'static str)] = match (&ui.modal, ui.focus) {
         (Some(Modal::Help(_) | Modal::Notes(_) | Modal::Told(_)), _) => {
@@ -651,12 +671,13 @@ fn hints(ui: &MachinesUi, size: Size) -> Vec<KeyHint<'_>> {
                 (Action::Allow, "allow"),
                 (Action::Deny, "deny"),
                 (Action::Back, "back"),
-                (Action::Details, "details"),
+                (Action::Details, "conversation"),
                 (Action::Message, "write"),
                 (Action::Open, "open"),
                 (Action::BackFromSearch, "back from there"),
                 (Action::Task, "task"),
                 (Action::Create, "create"),
+                (Action::NextPane, "next panel"),
                 (Action::Interrupt, "interrupt"),
                 (Action::Start, "start"),
                 (Action::Extend, "extend"),
@@ -676,11 +697,15 @@ fn hints(ui: &MachinesUi, size: Size) -> Vec<KeyHint<'_>> {
             }
         }
     }
-    let single = Arrangement::of(size.width, size.height) == Arrangement::Single;
+    let single = ui.was_single();
+    let maximized = (ui.placed.as_ref()).is_some_and(|placed| placed.maximized.is_some());
     for (action, label) in wanted {
         let applies = match action {
-            Action::Back => ui.focus == Focus::Detail && single || !ui.marked.is_empty(),
+            Action::Back => {
+                maximized || ui.focus == Focus::Detail && single || !ui.marked.is_empty()
+            }
             Action::Details => ui.focus == Focus::List && single,
+            Action::NextPane => !single,
             _ => true,
         };
         if applies
@@ -704,7 +729,12 @@ fn hints(ui: &MachinesUi, size: Size) -> Vec<KeyHint<'_>> {
 
 /// A short line about a machine, below its name.
 pub fn about_machine(ui: &MachinesUi, machine: &MachineStatus) -> String {
-    let mut parts = vec![provider_name(&ui.fleet, machine).to_owned()];
+    let mut parts = Vec::new();
+    if ui.was_single() {
+        // No title tells it there.
+        parts.push(machine.name.clone());
+    }
+    parts.push(provider_name(&ui.fleet, machine).to_owned());
     parts.extend(machine.profile.clone());
     parts.extend(machine.size.clone());
     if let Some(at) = machine.stops_at.filter(|_| machine.life == Life::Running) {
@@ -720,9 +750,4 @@ pub fn about_machine(ui: &MachinesUi, machine: &MachineStatus) -> String {
         parts.push(format!("its disk is kept for {}", text::long_span(left)));
     }
     parts.join(" · ")
-}
-
-/// The page of the details that is shown.
-pub const fn page(ui: &MachinesUi) -> Tab {
-    ui.tab
 }
