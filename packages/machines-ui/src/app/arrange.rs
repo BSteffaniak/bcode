@@ -157,7 +157,7 @@ impl MachinesUi {
     pub(super) fn step_panel(&mut self, forward: bool) {
         if self.was_single() {
             let other = match self.focus {
-                Focus::List | Focus::Filter => self.page.clone(),
+                Focus::List | Focus::Filter => self.beside_list(),
                 Focus::Detail | Focus::Composer => Pane::Machines,
             };
             return self.go_to(other);
@@ -167,12 +167,13 @@ impl MachinesUi {
         let shown = self.shown_panels();
         let of_one = |pane: &Pane| matches!(pane, Pane::Own(_));
         // First the machines and what is about the selected one, then the panels of one agent. The
-        // list leads only to the former.
+        // list leads only to the former, as long as one of them is on the screen.
         let (own, about): (Vec<_>, Vec<_>) = shown.into_iter().partition(of_one);
         let from = self.pane();
         let lists = from == Pane::Machines;
         let mut ring = about;
-        ring.extend(own.into_iter().filter(|_| !lists));
+        let leaves_own = lists && ring.iter().any(|pane| *pane != from);
+        ring.extend(own.into_iter().filter(|_| !leaves_own));
         let at = ring.iter().position(|pane| *pane == from);
         let next = match (at, forward) {
             (Some(at), true) => (at + 1) % ring.len(),
@@ -192,6 +193,20 @@ impl MachinesUi {
         if maximized {
             let _ = self.panels.layout.borrow_mut().set_maximized(Some(&next));
         }
+    }
+
+    /// Where the list leads when only one panel has room: to one about the selection, or to that of
+    /// one agent when there is no other.
+    fn beside_list(&self) -> Pane {
+        let layout = self.panels.layout.borrow();
+        let open = self.panels.open();
+        let can_be_seen = |pane: &Pane| open.contains(pane) && !layout.is_minimized(pane);
+        let own = || {
+            open.iter()
+                .find(|pane| matches!(pane, Pane::Own(_)) && can_be_seen(pane))
+        };
+        let page = Some(&self.page).filter(|pane| can_be_seen(pane));
+        page.or_else(own).unwrap_or(&self.page).clone()
     }
 
     /// The panels that are on the screen as more than a title, in the order of the layout.

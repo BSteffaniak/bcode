@@ -604,6 +604,35 @@ fn the_next_one_that_waits_is_the_one_that_is_answered() {
 }
 
 #[test]
+fn from_the_list_the_next_panel_is_one_that_is_there() {
+    for size in [WIDE, (80, 24)] {
+        for hide in ["m", "c"] {
+            let mut panel = Panel::with(two(), WIDE);
+            // The first agent has a panel of its own, and everything else but the list goes.
+            panel.keys("w");
+            for pane in 2..=6 {
+                panel.keys(&format!("ctrl+w {pane} ctrl+w {hide}"));
+            }
+            panel.keys("ctrl+w 1 j");
+            assert_eq!(panel.ui.selected_agent().unwrap().id, "s-two");
+            assert_eq!(panel.followed(), ["s-one"], "{hide}\n{}", panel.text());
+            panel.size = size;
+            panel.settle();
+            for keys in ["tab", "shift+tab"] {
+                panel.keys(keys);
+                let text = panel.text();
+                assert_eq!(panel.ui.focus(), Focus::Detail, "{hide} {keys}\n{text}");
+                assert_eq!(panel.ui.selected_agent().unwrap().id, "s-one", "{text}");
+                assert_eq!(panel.followed(), ["s-one"], "nothing came back\n{text}");
+                panel.keys(keys);
+                assert_eq!(panel.ui.focus(), Focus::List);
+                assert_eq!(panel.ui.selected_agent().unwrap().id, "s-two");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_tab_is_put_beside_the_others_with_keys() {
     for (key, beside) in [("h", true), ("j", false), ("k", false), ("l", true)] {
         let mut panel = Panel::with(two(), WIDE);

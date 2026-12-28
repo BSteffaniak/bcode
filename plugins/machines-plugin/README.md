@@ -94,7 +94,7 @@ header counts the states and tells what is left at each provider.
 | `L` | what it used, and what its provider wrote down about it |
 | `T` | see, replace or revoke the [credentials of machines](../../docs/machine-credentials.md) |
 | `C`, `X` | keep a snapshot of its disk, delete a snapshot; `c` makes machines from one |
-| `tab`, `]`, `[` | the next panel; the next and the previous one of the stack |
+| `tab`, `]`, `[` | the next panel on the screen; the next and the previous one of the stack |
 | `w` | keep this conversation in a panel of its own |
 | `space`, `*` | mark machines, so that one action is for all of them |
 | `/`, `b`, `n` | filter, group by state, provider, profile or repository, go to the next agent that needs somebody |
