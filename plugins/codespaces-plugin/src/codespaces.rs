@@ -105,11 +105,14 @@ pub struct Codespace {
     retention_expires_at: Option<String>,
     #[serde(default)]
     retention_period_minutes: Option<u64>,
-    /// When it was started last, as GitHub describes this.
+    /// When it was started last, as GitHub describes this. It may move while it is used.
     #[serde(default)]
     last_used_at: Option<String>,
     #[serde(default)]
     last_known_stop_notice: Option<String>,
+    /// Since when it runs, as far as this computer saw, see [`crate::seen`].
+    #[serde(skip)]
+    pub since: Option<DateTime<Utc>>,
 }
 
 /// What this plugin writes into the name of a codespace, which has no other place for it.
@@ -209,21 +212,31 @@ impl Codespace {
         !matches!(state, MachineState::Stopped | MachineState::Failed)
     }
 
-    /// When it was started, if it runs and GitHub tells it.
-    pub fn runs_since(&self) -> Option<DateTime<Utc>> {
-        let started = self.last_used_at.as_deref().and_then(time);
-        started.filter(|_| self.state == "Available")
+    /// Whether it runs. While it starts, GitHub still tells the time of the start before.
+    pub fn is_on(&self) -> bool {
+        self.state == "Available"
+    }
+
+    /// When GitHub says that it was started or used, if that can be so: it stops all of them after
+    /// 12 hours.
+    pub fn last_used(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let at = self.last_used_at.as_deref().and_then(time)?.min(now);
+        ((now - at).num_minutes().unsigned_abs() < MOST_ON).then_some(at)
+    }
+
+    /// Since when it runs, if it does and that is known.
+    fn runs_since(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let since = self.since.or_else(|| self.last_used(now));
+        since.filter(|_| self.is_on())
     }
 
     /// Minutes that it may stay on at most from now, whoever uses it.
     pub fn most_minutes(&self, now: DateTime<Utc>) -> u64 {
-        // While it starts, that is still the time before. One that runs for longer than it can was
-        // not started then either.
-        let on = self
-            .runs_since()
-            .and_then(|started| u64::try_from((now - started).num_minutes()).ok());
-        let on = on.filter(|on| *on < MOST_ON);
-        MOST_ON - on.unwrap_or(0)
+        let on = self.runs_since(now).map_or(0, |since| {
+            // Each minute that began was counted as used, or none is left for the one that runs.
+            u64::try_from((now - since).num_seconds()).map_or(0, |on| on.div_ceil(60))
+        });
+        MOST_ON.saturating_sub(on)
     }
 
     /// Until when it takes storage at most, where that is known.
@@ -348,7 +361,7 @@ impl Codespaces {
                 break;
             }
         }
-        self.see(&all);
+        self.see(&mut all);
         Ok(all)
     }
 
@@ -365,10 +378,11 @@ impl Codespaces {
             NOT_FOUND => Failure::gone(),
             _ => failure,
         })?;
-        found
-            .is_machine()
-            .then_some(found)
-            .ok_or_else(Failure::gone)
+        let mut found = Some(found)
+            .filter(Codespace::is_machine)
+            .ok_or_else(Failure::gone)?;
+        self.see(std::slice::from_mut(&mut found));
+        Ok(found)
     }
 
     pub async fn get(&self, id: &str) -> Result<Machine, Failure> {
@@ -546,9 +560,7 @@ impl Codespaces {
     }
 
     pub async fn stop(&self, id: &str) -> Result<Machine, Failure> {
-        let one = self.find(id).await?;
-        self.see(std::slice::from_ref(&one));
-        let machine = one.machine();
+        let machine = self.get(id).await?;
         if matches!(
             machine.state,
             MachineState::Stopped | MachineState::Stopping
@@ -572,8 +584,8 @@ impl Codespaces {
                      leaves it alone; delete it at https://github.com/codespaces",
                 ));
             }
-            Ok(one) => {
-                self.see(std::slice::from_ref(&one));
+            Ok(mut one) => {
+                self.see(std::slice::from_mut(&mut one));
                 self.gh.call("DELETE", &path, None, LIMIT).await.map(drop)
             }
             Err(failure) => Err(failure),

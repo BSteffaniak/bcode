@@ -19,8 +19,9 @@ pub const CORE_HOUR: f64 = 0.09;
 pub const GB_MONTH: f64 = 0.07;
 /// Seconds for which what GitHub told is used again. It counts once an hour itself.
 const FRESH: i64 = 600;
-/// Minutes that a machine may have used without this knowing: GitHub counts once an hour, and what
-/// it told is used again for a while.
+/// Minutes that a machine that is off may have used without this knowing, as on another computer:
+/// GitHub counts once an hour, and what it told is used again for a while. One that runs is counted
+/// until now by what was seen, see [`crate::seen`].
 const UNCOUNTED: u64 = 60 + FRESH.unsigned_abs() / 60;
 /// Days for which a machine that is off is kept, unless the user says otherwise.
 const KEEP_DAYS: u8 = 7;
@@ -109,12 +110,6 @@ fn hours(minutes: u64) -> f64 {
     minutes as f64 / 60.0
 }
 
-/// Minutes that a machine still takes from what is left, when it may stay on for so many. Those that
-/// GitHub has not counted belong to them, but no more than it can have run for.
-fn counted(most: u64) -> u64 {
-    (most + UNCOUNTED).min(MOST_ON)
-}
-
 impl Account {
     pub const fn core_hours(&self) -> f64 {
         self.included.0
@@ -134,7 +129,7 @@ impl Account {
         codespaces
             .filter(|one| one.is_active() && self.pays(one))
             // One that does not tell counts as the largest there is.
-            .map(|one| f64::from(one.cores().unwrap_or(32)) * hours(counted(one.most_minutes(now))))
+            .map(|one| f64::from(one.cores().unwrap_or(32)) * hours(one.most_minutes(now)))
             .sum()
     }
 
@@ -469,13 +464,14 @@ impl Codespaces {
             .filter(|other| one.is_none_or(|one| one.name != other.name));
         let promised = account.promised(others, now);
         let minutes = match (how, one) {
-            (Use::Reach, Some(one)) => counted(one.most_minutes(now)),
+            (Use::Reach, Some(one)) => one.most_minutes(now),
             // It may have run until just now.
             (Use::Start, _) => MOST_ON + UNCOUNTED,
             _ => MOST_ON,
         };
         let needed = f64::from(cores) * hours(minutes);
-        if promised + needed <= account.left() {
+        // They are sums of fractions.
+        if promised + needed <= account.left() + 1e-6 {
             return Ok(());
         }
         Err(Failure::new(

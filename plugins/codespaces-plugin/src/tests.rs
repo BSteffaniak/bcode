@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     account::{COST_UNKNOWN, Settings},
+    codespaces::Codespace,
     gh::{Gh, NOT_FOUND, NOT_PAID},
     place::BLANK,
 };
@@ -377,14 +378,18 @@ async fn a_machine_that_ran_for_long_takes_less_of_what_is_left() {
         fake.put("spaces/mine-1", &format!("my own|Available|2|30|me|{at}\n"));
     };
     std::fs::remove_file(fake.at("spaces/runs-1")).expect("removed");
-    // The new one takes 24. The other has 2 of its 12 hours left, and 70 minutes may be uncounted.
+    // The new one takes 24. The other has 2 of its 12 hours left.
     fake.uses(120.0 - 30.5);
     let codespaces = fake.codespaces();
     started(1);
     codespaces.create(&wanted()).await.expect_err("too little");
+    // As if this computer had not seen it before.
+    let unseen = || std::fs::remove_file(fake.at("home/seen.json")).expect("removed");
+    unseen();
     started(10);
     codespaces.create(&wanted()).await.expect("enough");
     // GitHub stops all of them after 12 hours, so this was not its start.
+    unseen();
     std::fs::remove_dir_all(fake.at("spaces")).expect("removed");
     std::fs::create_dir(fake.at("spaces")).expect("made");
     fake.put(
@@ -848,6 +853,8 @@ async fn what_was_seen_counts_until_github_tells_it() {
         "spaces/mine-1",
         &format!("their own|Available|32|30|org|{started}\n"),
     );
+    // They are other ones than those that the first look saw.
+    std::fs::remove_file(fake.at("home/seen.json")).expect("removed");
     codespaces.list().await.expect("listed");
     codespaces.delete("runs-1").await.expect("deleted");
     let used = 110.0 - codespaces.allowance().await.expect("told").left;
@@ -856,6 +863,57 @@ async fn what_was_seen_counts_until_github_tells_it() {
     fake.uses(20.0);
     let left = codespaces.allowance().await.expect("told").left;
     assert!((left - 100.0).abs() < 0.1, "{left}");
+}
+
+#[tokio::test]
+async fn one_that_was_allowed_to_start_stays_reachable() {
+    let fake = Fake::new();
+    std::fs::remove_file(fake.at("spaces/mine-1")).expect("removed");
+    let codespaces = fake.codespaces();
+    let started = now() - 35 * 60;
+    let key = format!("runs-1 {started}");
+    std::fs::create_dir(fake.at("home")).expect("made");
+    let run = serde_json::json!({"payer": "me", "cores": 2, "from": started, "until": now() - 60, "told": 95.0});
+    fake.put(
+        "home/seen.json",
+        &serde_json::json!({ key: run }).to_string(),
+    );
+    // GitHub has told nothing of it yet. Its time moved as it was used.
+    fake.uses(95.0);
+    let used = chrono::DateTime::from_timestamp(now().cast_signed() - 60, 0).expect("time");
+    let used = used.to_rfc3339();
+    fake.put(
+        "spaces/runs-1",
+        &format!("web [bcode]|Available|2|120|me|{used}\n"),
+    );
+    codespaces.reach("runs-1", false).await.expect("reached");
+    assert_eq!(codespaces.left_alone("runs-1").await.expect("told"), None);
+    // Another one is still too much.
+    let refused = codespaces.create(&wanted()).await;
+    assert_eq!(refused.expect_err("too little").code, NOT_PAID);
+}
+
+#[test]
+fn many_at_once_lose_nothing_of_what_they_saw() {
+    let fake = Fake::new();
+    let started = Utc::now().to_rfc3339();
+    std::thread::scope(|scope| {
+        for number in 0..8 {
+            let (fake, started) = (&fake, &started);
+            scope.spawn(move || {
+                let text = format!(
+                    r#"{{"name":"n{number}","state":"Available","last_used_at":"{started}"}}"#
+                );
+                let one: Codespace = serde_json::from_str(&text).expect("codespace");
+                for _ in 0..20 {
+                    fake.codespaces().see(&mut [one.clone()]);
+                }
+            });
+        }
+    });
+    let seen = std::fs::read_to_string(fake.at("home/seen.json")).expect("seen");
+    let seen: serde_json::Value = serde_json::from_str(&seen).expect("read");
+    assert_eq!(seen.as_object().expect("runs").len(), 8);
 }
 
 #[tokio::test]

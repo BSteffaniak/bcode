@@ -94,7 +94,7 @@ commands of this computer wait.
 
 A machine is also refused when GitHub does not tell what is left or who would pay, or when an organization would.
 One that already runs can still be used when only the balance is not known, so that you can save your work. Bcode's
-own look every five minutes leaves it alone then, so that GitHub stops it after its hours without use. Stopping and
+own look every five minutes and an open control panel leave it alone then, so that GitHub stops it after its hours without use. Stopping and
 deleting always work. To allow costs, put this in your own configuration; a repository cannot set it:
 
 ```toml
@@ -112,8 +112,9 @@ dev container does.
 What this cannot see either:
 
 * GitHub tells what was used late, sometimes by hours, and until then nothing at all. So Bcode notes how long it saw
-  each machine of its own run, and counts that when GitHub tells less. It does not know of what another computer
-  used since, or codespaces that Bcode did not make.
+  each codespace run, and counts that when GitHub tells less. It does not know of what ran while this computer did
+  not look.
+* A codespace that somebody stops and starts again elsewhere within ten minutes counts as one that ran on.
 * Two computers that make a machine in the same moment do not wait for each other.
 * When GitHub's answer is lost, a machine may appear a little later, and a second one be allowed meanwhile.
 
