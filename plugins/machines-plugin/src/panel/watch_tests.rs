@@ -62,6 +62,7 @@ fn let_time_pass(watch: &Watch) {
     watch.change(|seen| {
         for one in seen.machines.values_mut() {
             one.next_look = one.next_look.map(|_| Instant::now());
+            one.may_look = None;
             one.answered = None;
             one.attended = None;
         }
@@ -98,6 +99,43 @@ async fn only_a_machine_on_which_an_agent_works_is_looked_at_again() {
     assert_eq!(round(&watch).await, ["busy"]);
     let_time_pass(&watch);
     assert_eq!(round(&watch).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn one_that_its_provider_wants_left_alone_is_only_reached_for_the_user() {
+    let mut machines = Machines::new(["costs", "free"]);
+    machines.fake.leaves = Some("costs");
+    let (_, fakes, watch) = watch(machines, true);
+    for _ in 0..3 {
+        round(&watch).await;
+        let_time_pass(&watch);
+    }
+    assert_eq!(reached(fakes), 1, "only the other one");
+    let costs = key(&watch, "costs");
+    let shown = watch.read(|seen| fleet::fleet(seen, crate::cli::now()));
+    let one = shown.machines.iter().find(|one| one.key == costs);
+    let one = one.expect("machine");
+    assert_eq!(one.left_alone.as_deref(), Some("it would cost something"));
+    // As `r` does, and as a new task does.
+    for asks in [
+        (|watch, key| {
+            watch.change(|seen| seen.machines.get_mut(key).expect("machine").wanted = true);
+        }) as fn(&Watch, &MachineKey),
+        Watch::attend,
+    ] {
+        fakes.asked();
+        asks(&watch, &costs);
+        assert!(round(&watch).await.contains(&"costs".to_owned()));
+        assert_eq!(reached(fakes), 1);
+        // And not once more after that. The connection has ended too.
+        let_time_pass(&watch);
+        round(&watch).await;
+        let way = watch.way(&costs).await.expect("way");
+        let channels = Arc::clone(&way.provider().await.expect("provider").channels);
+        assert!(channels.take("costs").is_none());
+        assert_eq!(reached(fakes), 0);
+        let_time_pass(&watch);
+    }
 }
 
 #[tokio::test]

@@ -188,6 +188,9 @@ pub struct MachineStatus {
     /// When it was last looked at, if it is not looked at again so that it can fall asleep.
     #[serde(default)]
     pub left_alone_since: Option<u64>,
+    /// Why its provider wants it left alone while nobody asks for it, if so.
+    #[serde(default)]
+    pub left_alone: Option<String>,
     /// Its agents, newest first.
     pub agents: Vec<AgentStatus>,
     /// Its Git checkouts.

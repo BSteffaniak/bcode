@@ -535,6 +535,11 @@ fn machine_now(ui: &MachinesUi, machine: &MachineStatus, agent: Option<&AgentSta
     {
         return cell(reason.replace('\n', " "), styles.error());
     }
+    if let Some(why) = &machine.left_alone
+        && machine.reach == Reach::Unasked
+    {
+        return cell(why.replace('\n', " "), styles.muted());
+    }
     if let Some(agent) = agent {
         return cell(doing(agent), styles.text());
     }

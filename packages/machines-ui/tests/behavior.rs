@@ -957,6 +957,19 @@ fn one_that_is_left_alone_tells_how_old_that_is() {
 }
 
 #[test]
+fn one_that_its_provider_wants_left_alone_tells_why() {
+    let mut one = machine("one");
+    one.left_alone = Some("it would cost something".to_owned());
+    one.reach = bcode_machines_ui::models::Reach::Unasked;
+    let mut panel = Panel::with(fleet(vec![one]), WIDE);
+    let text = panel.text();
+    assert!(text.contains("it would cost something"), "{text}");
+    panel.keys("] ] ]");
+    let text = panel.text();
+    assert!(text.contains("left alone: it would cost"), "{text}");
+}
+
+#[test]
 fn one_that_sleeps_is_told_apart_and_can_be_used() {
     let mut one = machine("one");
     one.life = bcode_machines_ui::models::Life::Asleep;

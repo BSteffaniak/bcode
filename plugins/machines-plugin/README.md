@@ -177,6 +177,8 @@ computer's records say, and connects only to machines that run. Where machines c
 again and again only at those on which an agent works. Any other it looks at once and then leaves alone,
 with the time of that beside its name. `r` looks at all that run, and so does the panel for a minute at one
 that you did something with. Work that somebody else begins there shows after `r`.
+A provider can ask that a machine is left alone, such as when a connection could cost something. The panel then says
+why, asks again every minute, and connects only for what you do.
 
 The panel [asks before something is lost](#before-something-is-lost), as the commands do, and names each
 machine with what it loses. It looks that up first, and nobody can agree before it is known. "Leave it" is

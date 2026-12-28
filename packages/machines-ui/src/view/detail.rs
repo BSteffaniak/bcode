@@ -923,8 +923,11 @@ fn facts(ui: &MachinesUi, machine: &MachineStatus, agent: Option<&AgentStatus>) 
             items.push(DetailItem::new(label, value));
         }
     };
+    let left_alone =
+        (machine.left_alone.as_ref()).map(|why| format!("running, and left alone: {why}"));
     let life = match machine.life {
         Life::Starting => "starting",
+        Life::Running if let Some(left_alone) = &left_alone => left_alone,
         Life::Running if machine.left_alone_since.is_some() => {
             "running, and left alone so that it can fall asleep"
         }

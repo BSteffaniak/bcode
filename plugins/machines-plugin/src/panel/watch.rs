@@ -7,7 +7,8 @@
 //! the provider and the records say is looked up again and again. A machine is connected to only
 //! while it runs, which its provider is asked right before unless the machine itself answered just
 //! now. Where machines can sleep, one on which no agent works is looked at once and then left
-//! alone, without a connection, until the user does something with it or looks again.
+//! alone, without a connection, until the user does something with it or looks again. The same goes
+//! for one that its provider wants left alone, for as long as it does.
 use super::{
     fleet,
     look::{self, Found},
@@ -52,6 +53,8 @@ const LOOK_SELDOM: Duration = Duration::from_secs(15);
 const CHECKOUTS_EVERY: Duration = Duration::from_mins(1);
 /// Between two questions to a provider that cannot be used, whether it can be by now.
 const RENEW_EVERY: Duration = Duration::from_mins(1);
+/// How long a provider's answer counts whether a machine may be looked at. Some count requests.
+const MAY_LOOK: Duration = Duration::from_mins(1);
 /// Between two reads of a conversation.
 const TALK_EVERY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2000 });
 /// A machine that answered this long ago has not fallen asleep since.
@@ -92,6 +95,12 @@ pub struct One {
     pub found: Found,
     pub reach: Reach,
     pub history: Vec<Sample>,
+    /// Why its provider wants it left alone, if so.
+    pub leave: Option<String>,
+    /// Until when its provider need not be asked again whether it may be looked at.
+    may_look: Option<Instant>,
+    /// The user wants to know it now, whatever its provider says.
+    wanted: bool,
     /// Since when it is being looked at.
     looking: Option<Instant>,
     /// Nothing when it is left alone, so that it can fall asleep.
@@ -109,8 +118,13 @@ impl One {
     /// When it was last looked at, if it is left alone since then.
     pub fn left_alone_since(&self) -> Option<u64> {
         let look = self.found.look.as_ref()?;
-        let alone = self.machine.state == MachineState::Running && self.next_look.is_none();
+        let alone = self.machine.state == MachineState::Running && self.is_left_alone();
         alone.then_some(look.observed_at_ms / 1000)
+    }
+
+    /// Whether nobody looks at it now.
+    const fn is_left_alone(&self) -> bool {
+        self.next_look.is_none() || self.leave.is_some()
     }
 
     fn is_attended(&self) -> bool {
@@ -169,6 +183,9 @@ impl Seen {
                 },
                 reach: Reach::Unasked,
                 history: Vec::new(),
+                leave: None,
+                may_look: None,
+                wanted: false,
                 looking: None,
                 next_look: Some(now),
                 next_checkouts: now,
@@ -179,6 +196,8 @@ impl Seen {
             if one.machine.state != machine.state {
                 one.next_look = Some(now);
                 one.reach = Reach::Unasked;
+                one.leave = None;
+                one.may_look = None;
             }
             one.machine = machine;
             one.record = item.record;
@@ -201,16 +220,25 @@ impl Seen {
     }
 
     /// Take in what a machine told. It told nothing when it did not run any more.
-    fn take_look(&mut self, key: &MachineKey, result: Result<Option<Found>, String>) {
+    fn take_look(&mut self, key: &MachineKey, result: Result<Looked, String>) {
         let Some(one) = self.machines.get_mut(key) else {
             return;
         };
         one.looking = None;
+        if let Ok(Looked::Left(why)) = result {
+            one.leave = Some(why);
+            one.may_look = None;
+            // Its provider may think otherwise by then.
+            one.next_look = Some(Instant::now() + MAY_LOOK);
+            return;
+        }
+        one.wanted = false;
         let mut soon = false;
         let mut rests = false;
         match result {
-            Ok(None) => {}
-            Ok(Some(found)) => {
+            Ok(Looked::Off | Looked::Left(_)) => {}
+            Ok(Looked::Found(found)) => {
+                one.leave = None;
                 one.reach = Reach::Reached;
                 one.answered = Some(Instant::now());
                 one.read.clear();
@@ -224,7 +252,7 @@ impl Seen {
                         one.history.drain(..beyond);
                     }
                 }
-                one.found = found;
+                one.found = *found;
             }
             Err(error) => one.reach = Reach::Unreachable(super::talk::brief(&error, 300)),
         }
@@ -287,10 +315,20 @@ pub struct Watch {
     all: std::sync::atomic::AtomicBool,
 }
 
+/// What came of a look at a machine.
+#[derive(Debug)]
+enum Looked {
+    /// It does not run any more.
+    Off,
+    /// Its provider wants it left alone, for this reason.
+    Left(String),
+    Found(Box<Found>),
+}
+
 /// What came of asking.
 enum Answer {
     Listed(Result<Listed, String>),
-    Looked(MachineKey, Box<Result<Option<Found>, String>>),
+    Looked(MachineKey, Result<Looked, String>),
 }
 
 struct Item {
@@ -456,7 +494,7 @@ impl Watch {
     pub fn let_go(&self, key: &MachineKey, provider: &Provider<'_>) {
         let alone = |seen: &Seen| {
             let one = seen.machines.get(key);
-            one.is_some_and(|one| one.can_sleep && one.next_look.is_none())
+            one.is_some_and(|one| one.leave.is_some() || one.can_sleep && one.next_look.is_none())
         };
         if self.read(alone) {
             drop(provider.channels.take(&key.id));
@@ -540,17 +578,49 @@ impl Watch {
         })
     }
 
-    /// Look at a machine, unless it does not run any more.
-    async fn look(&self, key: &MachineKey, thorough: bool) -> Result<Option<Found>, String> {
+    /// Why this machine is to be left alone now, if so. What the user does goes before that.
+    async fn left_alone(
+        &self,
+        key: &MachineKey,
+        provider: &Provider<'_>,
+    ) -> Result<Option<String>, String> {
+        let may = self.read(|seen| {
+            let one = seen.machines.get(key);
+            one.is_some_and(|one| {
+                let lasts = one.may_look.is_some_and(|until| Instant::now() < until);
+                lasts || one.wanted || one.is_attended()
+            })
+        });
+        if may {
+            return Ok(None);
+        }
+        let leave = provider.left_alone(&key.id).await?;
+        if leave.is_none() {
+            self.change(|seen| {
+                if let Some(one) = seen.machines.get_mut(key) {
+                    one.may_look = Some(Instant::now() + MAY_LOOK);
+                }
+            });
+        }
+        Ok(leave)
+    }
+
+    /// Look at a machine, unless it does not run any more or is to be left alone.
+    async fn look(&self, key: &MachineKey, thorough: bool) -> Result<Looked, String> {
         let earlier = self.read(|seen| {
             let one = seen.machines.get(key);
             one.map_or_default(|one| one.found.clone())
         });
         let way = self.way_now(key).await?;
         if way.machine.state != MachineState::Running {
-            return Ok(None);
+            return Ok(Looked::Off);
         }
         let provider = way.provider().await?;
+        if let Some(why) = self.left_alone(key, provider).await? {
+            // An open connection may count as use.
+            drop(provider.channels.take(&key.id));
+            return Ok(Looked::Left(why));
+        }
         let found = look::at(provider, &way.machine, &earlier, thorough).await?;
         let rests = self.read(|seen| {
             let one = seen.machines.get(key);
@@ -559,7 +629,7 @@ impl Watch {
         if rests {
             drop(provider.channels.take(&key.id));
         }
-        Ok(Some(found))
+        Ok(Looked::Found(Box::new(found)))
     }
 
     /// What is to be told of a conversation now, reading it only where that is of use. Nothing
@@ -572,7 +642,7 @@ impl Watch {
         let known = self.read(|seen| {
             let one = seen.machines.get(key)?;
             let runs = one.machine.state == MachineState::Running;
-            let read = one.read.get(session).filter(|_| one.next_look.is_none());
+            let read = one.read.get(session).filter(|_| one.is_left_alone());
             runs.then(|| read.cloned())
         })?;
         if known.is_some() {
@@ -632,7 +702,7 @@ impl Watch {
                 let watch = Arc::clone(&self);
                 asked.push(Box::pin(async move {
                     let result = watch.look(&key, thorough).await;
-                    Answer::Looked(key, Box::new(result))
+                    Answer::Looked(key, result)
                 }));
             }
             if next_show.is_some_and(|at| at <= Instant::now()) {
@@ -655,6 +725,7 @@ impl Watch {
                             if one.next_look.is_none() && !all && !one.is_attended() {
                                 continue;
                             }
+                            one.wanted |= all;
                             one.next_look = Some(now);
                             one.next_checkouts = now;
                         }
@@ -692,11 +763,11 @@ impl Watch {
                     }
                 }
                 Answer::Looked(key, result) => {
-                    if matches!(*result, Ok(None)) {
+                    if matches!(result, Ok(Looked::Off)) {
                         // Its provider tells what became of it.
                         next_list = Instant::now();
                     }
-                    self.change(|seen| seen.take_look(&key, *result));
+                    self.change(|seen| seen.take_look(&key, result));
                 }
             }
             // Before the first list there is nothing to show, which is not the same as none.

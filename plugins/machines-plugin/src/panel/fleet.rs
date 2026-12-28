@@ -217,6 +217,7 @@ fn machine(key: &MachineKey, one: &One, existing: bool, now: u64) -> MachineStat
         existing,
         reach,
         left_alone_since: one.left_alone_since(),
+        left_alone: one.leave.clone().filter(|_| runs),
         agents: look.filter(|_| runs).map_or_else(Vec::new, |look| {
             shown(&look.agents)
                 .map(|told| agent(&one.found, told, now))
