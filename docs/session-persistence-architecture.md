@@ -876,6 +876,17 @@ Per-session access is split by capability:
 * Compatibility `open_turso*` entry points initialize only missing databases. Existing databases
   use the non-migrating open.
 
+The migration runner (`switchy_schema`) is always given a transaction that Bcode began, for session
+databases as for the catalog, the settings and the review databases. It then makes every change in
+that transaction, including the creation or upgrade of the table that records the migrations, and
+takes no lock of its own (a row that a crashed process would leave behind, and that others wait
+for). An interruption leaves the database as it was. The catalog, settings and review databases
+begin the transaction only if a migration is pending, so any other open does not write them.
+
+The recording table has had a `run_order` column and a unique `id` since the runner numbers the
+migrations. A table from before is upgraded together with the next pending migration, never alone.
+Earlier builds read and extend either form: they name their columns, and `run_order` is nullable.
+
 Health, doctor, diagnosis, catalog, and audit paths remain non-migrating. A normal session-manager
 load may migrate only storage classified as known legacy after it acquires exclusive per-session
 maintenance ownership. All other maintenance remains explicit.
