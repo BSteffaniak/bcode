@@ -25,6 +25,8 @@ fn retain_rejected_managed_input(chat: &mut ActiveChat) {
 
 pub enum RootSubmission {
     MessageStaged(bool),
+    /// The agent did not start; the text waits in the composer for another choice.
+    ChooseModel,
     SlashCommand(String),
 }
 
@@ -53,9 +55,28 @@ pub fn stage_root_submission(
         && super::managed_controls::is_native_passthrough(&message);
     if !native_passthrough && slash_registry::slash_command_name(&message).is_some() {
         chat.app.clear_pending_submission(&message);
+        if chat.app.starting_agent().is_some() && !works_without_agent(&message) {
+            chat.app.replace_composer_with(&message);
+            chat.app
+                .set_status("This command works once the agent has started".to_owned());
+            return RootSubmission::MessageStaged(false);
+        }
         return RootSubmission::SlashCommand(message);
     }
+    if message.trim().is_empty() {
+        chat.app.clear_pending_submission(&message);
+        return RootSubmission::MessageStaged(false);
+    }
+    if chat.app.agent_is_starting() || chat.app.has_waiting_messages() {
+        chat.app.clear_pending_submission(&message);
+        chat.app.hold_message(message);
+        return RootSubmission::MessageStaged(true);
+    }
     chat.app.restore_pending_submission(&message);
+    if chat.app.starting_agent().is_some() {
+        // Never send it to Bcode's own agent instead.
+        return RootSubmission::ChooseModel;
+    }
     chat.app.stage_submission();
     RootSubmission::MessageStaged(stage_session_message(
         launch_working_directory,
@@ -63,6 +84,61 @@ pub fn stage_root_submission(
         chat,
         placement,
     ))
+}
+
+/// Commands that need no agent, so that they work while one starts or after it could not start.
+fn works_without_agent(message: &str) -> bool {
+    use slash_registry::BuiltinCommandId as Id;
+    slash_registry::slash_command_name(message)
+        .and_then(slash_registry::builtin_command)
+        .is_some_and(|command| {
+            matches!(
+                command.id(),
+                Id::Version
+                    | Id::Sessions
+                    | Id::Search
+                    | Id::New
+                    | Id::Theme
+                    | Id::Profile
+                    | Id::Appearance
+                    | Id::Streaming
+                    | Id::Model
+                    | Id::Exit
+            )
+        })
+}
+
+/// Send the oldest message that was written while the agent started, once the agent can take it.
+///
+/// One goes out after the other: the next only when the agent, or its queue, has the last. If the
+/// agent turns out not to run, all go back to the composer.
+pub fn release_waiting_message(
+    launch_working_directory: &std::path::Path,
+    launch_options: super::TuiLaunchOptions,
+    chat: &mut ActiveChat,
+) -> bool {
+    let Some(owner) = chat.app.managed_execution_session() else {
+        return false;
+    };
+    if !chat.app.has_waiting_messages() {
+        return false;
+    }
+    if chat.app.managed_resume_unavailable() {
+        chat.app.return_waiting_to_composer(None);
+        return true;
+    }
+    if !chat.app.managed_input_ready()
+        || chat.attached_session_id() != Some(owner)
+        || !chat.app.stage_waiting_message()
+    {
+        return false;
+    }
+    stage_session_message(
+        launch_working_directory,
+        launch_options,
+        chat,
+        bcode_ipc::PromptPlacement::FollowUp,
+    )
 }
 
 fn managed_input_available(
@@ -344,8 +420,7 @@ pub fn stage_session_message(
     };
     let submission_id = chat
         .app
-        .pending_submissions()
-        .last()
+        .staged_submission()
         .expect("staged submission")
         .id()
         .clone();

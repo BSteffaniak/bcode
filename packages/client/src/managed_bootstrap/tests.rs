@@ -203,3 +203,17 @@ fn explicit_model_context_is_not_used_as_a_managed_fallback() {
     assert!(client.inner.runtime_context_error.is_none());
     assert_eq!(client.inner.endpoint, crate::default_endpoint());
 }
+
+#[test]
+fn a_start_is_awaited_longer_than_the_daemon_may_need_and_never_shorter_than_configured() {
+    use std::time::Duration;
+    let of = |seconds| {
+        super::ManagedSessionClient::default_endpoint()
+            .with_request_timeout(Duration::from_secs(seconds))
+            .waiting_for_start()
+            .request_timeout()
+    };
+    // Three steps of thirty seconds each.
+    assert!(of(15) > Duration::from_secs(90));
+    assert_eq!(of(600), Duration::from_secs(600));
+}

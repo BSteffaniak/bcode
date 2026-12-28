@@ -364,39 +364,14 @@ async fn select_backend(
         .default_selection
         .as_ref()
         .map(bcode_config::ExecutionPreference::selection);
-    let provider = if remembered_managed {
-        // A saved native route must not inspect/materialize an unrelated provider account.
-        None
-    } else {
-        config.resolved_model_selection().provider_plugin_id
-    };
-    let client = bcode_client::ManagedSessionClient::default_endpoint();
-    let request = bcode_plugin_sdk::managed_session::ManagedExecutionCatalogRequest {
-        request_id: uuid::Uuid::new_v4().to_string(),
-        instances: catalog.instances.values().cloned().collect(),
-        provider_plugin_id: provider,
-        model_id: None,
-    };
     Box::pin(async {
-        if let Some(selection) = remembered.clone() {
-            // Only the selected backend can gate a remembered launch. Optional
-            // sources must not delay it or cause fallback to a different account.
-            let selected_request = remembered_request(request, &selection);
-            let inventory = Box::pin(shell.wait("Checking selected execution route", async {
-                client
-                    .discover_execution_catalog(selected_request)
-                    .await
-                    .map_err(bcode_tui::TuiError::from)
-            }))
+        if let Some(selection) = remembered {
+            // The start itself checks that very backend, account and model, behind the open
+            // conversation. Nothing else is asked, so that no other account can delay it.
+            Box::pin(launch_execution_choice(
+                host, shell, selection, None, launch,
+            ))
             .await?;
-            if let Some(inventory) = inventory {
-                let models: Vec<bcode_model::execution::ExecutionModel> =
-                    inventory.models.into_iter().map(Into::into).collect();
-                Box::pin(launch_execution_choice(
-                    host, shell, &catalog, &models, selection, false, launch,
-                ))
-                .await?;
-            }
             return Ok(true);
         }
         let current =
@@ -409,6 +384,7 @@ async fn select_backend(
                 model_id: config.resolved_model_selection().model_id,
                 account_reference: None,
             };
+        shell.preload_chat(&super::static_bundled_plugins());
         match Box::pin(bcode_tui::run_model_switcher_in_shell(shell, current, None)).await? {
             bcode_tui::SwitcherExit::Chose(choice) => {
                 Box::pin(launch_switcher_choice(host, shell, *choice, launch)).await?;
@@ -422,19 +398,6 @@ async fn select_backend(
         }
     })
     .await
-}
-
-/// Discovery of only the backend that `selection` names, and of its model also when the backend
-/// does not list it.
-fn remembered_request(
-    mut request: bcode_plugin_sdk::managed_session::ManagedExecutionCatalogRequest,
-    selection: &bcode_model::execution::ExecutionModelSelection,
-) -> bcode_plugin_sdk::managed_session::ManagedExecutionCatalogRequest {
-    request.instances.retain(|instance| {
-        matches!(&selection.route, Some(bcode_model::execution::ExecutionRoute::ManagedHarness { instance_id, .. }) if instance_id == &instance.instance_id)
-    });
-    request.model_id = Some(selection.model_id.clone());
-    request
 }
 
 /// Start a conversation with a model chosen in the switcher.
@@ -464,13 +427,7 @@ async fn launch_switcher_choice(
         )
         .await;
     }
-    // Discovery may have registered a signed-in native tool after the catalog was read.
-    let config = bcode_config::load_config()?;
-    let Some(catalog) = configured_backend_catalog(host, &config, true).await? else {
-        return Err(CliError::InvalidArguments(
-            "Native tools are disabled; enable them in Setup".into(),
-        ));
-    };
+    let title = choice.entry.title().to_owned();
     let selection = bcode_model::execution::ExecutionModelSelection {
         model_id: model.model.model_id.clone(),
         route: Some(model.route.clone()),
@@ -479,58 +436,42 @@ async fn launch_switcher_choice(
     Box::pin(launch_execution_choice(
         host,
         shell,
-        &catalog,
-        std::slice::from_ref(&model),
         selection,
-        true,
+        Some(title),
         launch,
     ))
     .await
 }
 
+/// Open the conversation of `selection`. A native backend starts behind it, exactly as selected.
 async fn launch_execution_choice(
     _host: &bcode_plugin::PluginHost,
     shell: &mut bcode_tui::TerminalShell,
-    catalog: &BackendCatalog,
-    entries: &[bcode_model::execution::ExecutionModel],
     selection: bcode_model::execution::ExecutionModelSelection,
-    review_preference: bool,
+    title: Option<String>,
     launch: bcode_tui::TuiLaunchOptions,
 ) -> Result<(), CliError> {
     match selection.route.clone() {
-        Some(bcode_model::execution::ExecutionRoute::ManagedHarness { instance_id, .. }) => {
-            // EligibleToAttempt includes an authenticated discovered native route with unknown
-            // model entitlement. Never replace that with a costly proof or claim confirmed access.
-            bcode_model_catalog::ModelCatalogResolver::resolve_execution_selection(
-                entries, selection.clone(),
-            ).map_err(|_| CliError::InvalidArguments("The exact model/account is unavailable, ambiguous, or not ready. Use Setup/sign in or explicitly change the execution preference. No fallback was selected".into()))?;
-            let backend = BackendSelection::Instance { instance_id };
-            let prepared = bcode_client::ManagedSessionClient::default_endpoint()
-                .prepare_configured_instance(backend.clone())
-                .await?
-                .map_err(|_| {
-                    CliError::InvalidArguments("Native backend preparation unavailable".into())
-                })?;
-            verify_prepared_backend(catalog, &backend, &prepared)?;
-            if review_preference
-                && !Box::pin(confirm_execution_preference(shell, &selection)).await?
-            {
-                return Ok(());
-            }
-            Box::pin(launch_selected_managed(
-                shell,
-                prepared.instance,
-                selection,
-                launch,
-            ))
-            .await
+        Some(bcode_model::execution::ExecutionRoute::ManagedHarness {
+            instance_id,
+            plugin_id,
+        }) => {
+            let cwd = std::fs::canonicalize(std::env::current_dir()?)?;
+            let start = bcode_tui::AgentStart::begin(
+                bcode_session_view::external_projection::harness_display_label(&plugin_id),
+                title.unwrap_or_else(|| selection.model_id.clone()),
+                async move {
+                    Box::pin(start_selected_managed(instance_id, selection, cwd))
+                        .await
+                        .map_err(|error| start_failure(&error))
+                },
+            );
+            shell
+                .run_agent_start(start, &super::static_bundled_plugins(), launch)
+                .await?;
+            Ok(())
         }
         Some(bcode_model::execution::ExecutionRoute::ModelProvider { provider_plugin_id }) => {
-            if review_preference
-                && !Box::pin(confirm_execution_preference(shell, &selection)).await?
-            {
-                return Ok(());
-            }
             // Ordinary provider selection/readiness remains owned by the existing client path.
             launch_provider_model(
                 shell,
@@ -545,6 +486,18 @@ async fn launch_execution_choice(
         None => Err(CliError::InvalidArguments(
             "An exact execution route is required".into(),
         )),
+    }
+}
+
+/// Why the backend did not start, in words for the user.
+fn start_failure(error: &CliError) -> String {
+    match error {
+        CliError::Tui(error) => bcode_tui::start_failure(error),
+        CliError::InvalidArguments(message) => message.clone(),
+        CliError::UncertainStart(message) => {
+            format!("{message}. Look in Sessions before choosing again")
+        }
+        error => shown_reason(error).unwrap_or_else(|| "the reason is not known".to_owned()),
     }
 }
 
@@ -638,59 +591,60 @@ fn decode_managed_start_response(
     serde_json::from_slice(&response.payload).map_err(|_| "invalid managed startup response")
 }
 
-async fn launch_selected_managed(
-    shell: &mut bcode_tui::TerminalShell,
-    instance: bcode_harness_models::HarnessInstance,
+/// Start exactly `selection` on the configured backend, once.
+async fn start_selected_managed(
+    instance_id: String,
     selection: bcode_model::execution::ExecutionModelSelection,
-    launch: bcode_tui::TuiLaunchOptions,
-) -> Result<(), CliError> {
-    let cwd = std::fs::canonicalize(std::env::current_dir()?)?;
+    cwd: std::path::PathBuf,
+) -> Result<bcode_tui::StartedAgent, CliError> {
+    let client = bcode_client::ManagedSessionClient::default_endpoint().waiting_for_start();
+    // Read now: a backend may have been registered after Bcode opened.
+    let catalog = client.configured_instances().await?.map_err(|_| {
+        CliError::InvalidArguments("native tools are not available; turn them on in Setup".into())
+    })?;
+    let backend = BackendSelection::Instance { instance_id };
+    let prepared = client
+        .prepare_configured_instance(backend.clone())
+        .await?
+        .map_err(|_| CliError::InvalidArguments("it is not set up any more; open Setup".into()))?;
+    verify_prepared_backend(&catalog, &backend, &prepared)?;
     let session_id = bcode_session_models::SessionId::new();
-    let call = managed_start_call(instance, session_id, uuid::Uuid::new_v4().to_string(), &cwd)?;
+    let call = managed_start_call(
+        prepared.instance,
+        session_id,
+        uuid::Uuid::new_v4().to_string(),
+        &cwd,
+    )?;
     let bcode_harness_models::HarnessRequestKind::Open { request: open } = call.harness.kind else {
         return Err(CliError::InvalidArguments(
             "Invalid selected creation intent".into(),
         ));
     };
-    let response = Box::pin(shell.wait("Starting the selected model", async {
-        bcode_client::ManagedSessionClient::default_endpoint()
-            .start_selected_session(
-                bcode_plugin_sdk::managed_session::ManagedSelectedStartRequest {
-                    selection: selection.into(),
-                    instance: call.harness.instance,
-                    open,
-                    parent_session_id: None,
-                },
-            )
-            .await
-            .map_err(bcode_tui::TuiError::from)
-    }))
-    .await?;
-    if !shell.stop_requested()
-        && let Some(response) = response
-    {
-        let bcode_harness_models::HarnessModelsResponseKind::Selected { target, .. } =
-            response.response.kind
-        else {
-            return Err(CliError::UncertainStart(
-                "Selected startup was not acknowledged; inspect Sessions without retrying".into(),
-            ));
-        };
-        target
-            .validate_owner(&session_id.to_string(), 1)
-            .map_err(|_| {
-                CliError::UncertainStart("Selected startup returned a foreign session".into())
-            })?;
-        shell
-            .run_selected_managed_chat(
-                bcode_client::ManagedSessionClient::default_endpoint(),
-                target,
-                &super::static_bundled_plugins(),
-                launch,
-            )
-            .await?;
-    }
-    Ok(())
+    let response = client
+        .start_selected_session(
+            bcode_plugin_sdk::managed_session::ManagedSelectedStartRequest {
+                selection: selection.into(),
+                instance: call.harness.instance,
+                open,
+                parent_session_id: None,
+            },
+        )
+        .await
+        .map_err(bcode_tui::TuiError::from)?;
+    let bcode_harness_models::HarnessModelsResponseKind::Selected { target, .. } =
+        response.response.kind
+    else {
+        return Err(CliError::UncertainStart(
+            "the start was not acknowledged".into(),
+        ));
+    };
+    target
+        .validate_owner(&session_id.to_string(), 1)
+        .map_err(|_| CliError::UncertainStart("the start returned a foreign session".into()))?;
+    Ok(bcode_tui::StartedAgent {
+        session_id,
+        target: Some(target),
+    })
 }
 
 async fn launch_provider_model(
@@ -726,68 +680,6 @@ async fn launch_provider_model(
             .await?;
     }
     Ok(())
-}
-
-async fn confirm_execution_preference(
-    shell: &mut bcode_tui::TerminalShell,
-    selection: &bcode_model::execution::ExecutionModelSelection,
-) -> Result<bool, CliError> {
-    let detail = match &selection.route {
-        // A native executor runs under its own signed-in account.
-        Some(bcode_model::execution::ExecutionRoute::ManagedHarness { plugin_id, .. }) => format!(
-            "{} · {}",
-            selection.model_id,
-            bcode_session_view::external_projection::harness_display_label(plugin_id)
-        ),
-        Some(bcode_model::execution::ExecutionRoute::ModelProvider { provider_plugin_id }) => {
-            format!(
-                "{} · Provider {provider_plugin_id} · account {}",
-                selection.model_id,
-                selection
-                    .account_reference
-                    .as_deref()
-                    .unwrap_or("unspecified")
-            )
-        }
-        None => return Err(CliError::InvalidArguments("Exact route required".into())),
-    };
-    let preference = bcode_config::ExecutionPreference {
-        model_id: selection.model_id.clone(),
-        route: selection
-            .route
-            .clone()
-            .ok_or_else(|| CliError::InvalidArguments("Exact route required".into()))?,
-        account_reference: selection.account_reference.clone(),
-    };
-    let edit = bcode_config::edit::plan_current_execution_preference(Some(&preference)).ok();
-    let destination = edit.as_ref().map(|edit| edit.path().to_path_buf());
-    let mut choices = vec![bcode_tui::QuickConnectionChoice {
-        label: "Use it for this conversation".into(),
-        detail: detail.clone(),
-    }];
-    if let Some(path) = &destination {
-        choices.push(bcode_tui::QuickConnectionChoice {
-            label: "Use it and remember it for next time".into(),
-            detail: format!("{detail} · saved to {}", path.display()),
-        });
-    }
-    let outcome = bcode_tui::run_execution_confirmation_in_shell(shell, bcode_tui::QuickOnboardingInput {
-        choices,
-        recovery: Some("Remembering saves only this model choice, so `bcode` opens straight into it next time. Nothing has been sent yet.".into()),
-    }).await?;
-    match outcome {
-        bcode_tui::QuickOnboardingOutcome::Selected(0) => Ok(true),
-        bcode_tui::QuickOnboardingOutcome::Selected(1) => {
-            edit.ok_or_else(|| {
-                CliError::InvalidArguments(
-                    "No reviewed configuration destination; no preference was written".into(),
-                )
-            })?
-            .apply()?;
-            Ok(true)
-        }
-        _ => Ok(false),
-    }
 }
 
 /// How the quick onboarding journey launches the session it ends in.
@@ -1682,30 +1574,6 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn a_saved_model_is_asked_for_by_its_name_at_its_own_backend() {
-        let mut other = backend_instance();
-        other.instance_id = "another-account".into();
-        let request = bcode_plugin_sdk::managed_session::ManagedExecutionCatalogRequest {
-            request_id: "startup".into(),
-            instances: vec![other, backend_instance()],
-            provider_plugin_id: None,
-            model_id: None,
-        };
-        let saved = bcode_config::ExecutionPreference {
-            model_id: "claude-opus-5-6".into(),
-            route: bcode_model::execution::ExecutionRoute::ManagedHarness {
-                instance_id: "native-account".into(),
-                plugin_id: "test.harness".into(),
-            },
-            account_reference: Some("selected".into()),
-        };
-        let request = super::remembered_request(request, &saved.selection());
-        assert_eq!(request.model_id.as_deref(), Some("claude-opus-5-6"));
-        assert_eq!(request.instances, [backend_instance()]);
-        request.validate().unwrap();
     }
 
     fn backend_instance() -> bcode_harness_models::HarnessInstance {

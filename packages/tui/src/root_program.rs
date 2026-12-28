@@ -101,6 +101,10 @@ pub enum BcodeRuntimeMessage {
     InteractiveSurfaceResolved(Result<bool, bcode_client::ClientError>),
     /// Due Bcode-owned semantic invalidations.
     Invalidations(Vec<InvalidationKey>),
+    /// The agent that starts behind this conversation has its session, or a reason why not.
+    AgentStartSettled(Result<crate::StartedAgent, String>),
+    /// The terminal is no longer read, and everything read before was handled.
+    InputStopped,
     /// Draft autosave deadline.
     DraftSaveDue,
     /// Interactive-surface retry deadline.
@@ -150,6 +154,8 @@ impl BcodeRuntimeMessage {
             | Self::InteractiveSurfaceResolved(_)
             | Self::NativeDurableChanged { .. }
             | Self::Invalidations(_)
+            | Self::AgentStartSettled(_)
+            | Self::InputStopped
             | Self::DraftSaveDue
             | Self::InteractionRetryDue => None,
         }
@@ -2354,7 +2360,7 @@ impl BcodeRuntimeModel {
                 _ => {}
             }
         }
-        if self.chat.app.managed_execution_session().is_some() {
+        if self.chat.app.external_agent_only() {
             // A focused page or transcript focus owns its keys (esc leaves it, tab moves
             // through it), so managed shortcuts never pre-empt them.
             if let Event::Key(stroke) = &event
@@ -2380,6 +2386,14 @@ impl BcodeRuntimeModel {
                     return super::invalidation::UiInvalidation::Structural;
                 }
                 if let Some(edit @ ("tui.queue.edit" | "tui.queue.cancel")) = action
+                    && self
+                        .chat
+                        .app
+                        .withdraw_waiting_message(edit == "tui.queue.edit")
+                {
+                    return super::invalidation::UiInvalidation::Structural;
+                }
+                if let Some(edit @ ("tui.queue.edit" | "tui.queue.cancel")) = action
                     && super::managed_flow::withdraw_newest_queued(
                         &mut self.chat,
                         edit == "tui.queue.edit",
@@ -2387,7 +2401,9 @@ impl BcodeRuntimeModel {
                 {
                     return super::invalidation::UiInvalidation::Structural;
                 }
-                if action == Some("tui.agent.cycle") {
+                if action == Some("tui.agent.cycle")
+                    && self.chat.app.managed_execution_session().is_some()
+                {
                     // The agent cycle selects Bcode agents, which the native agent follows.
                     super::managed_flow::cycle_native_agent(&mut self.chat);
                     return super::invalidation::UiInvalidation::Structural;
@@ -2447,6 +2463,7 @@ impl BcodeRuntimeModel {
                     super::session_flow::switch_to_draft_session(&mut self.chat);
                     self.chat
                         .replace_effect(super::effects::TuiEffect::LoadDraftStatus {
+                            model: true,
                             launch_working_directory: self
                                 .settings
                                 .launch_working_directory()
@@ -3519,6 +3536,40 @@ impl BcodeRuntimeModel {
         }
     }
 
+    /// The agent behind this conversation has its session, or it could not start.
+    fn agent_start_settled(&mut self, outcome: Result<crate::StartedAgent, String>) {
+        let Some(label) = self
+            .chat
+            .app
+            .starting_agent()
+            .filter(|agent| !agent.failed)
+            .map(|agent| agent.label.clone())
+        else {
+            // The user went to another conversation meanwhile.
+            self.chat.app.set_status(match outcome {
+                Ok(_) => "The agent that you chose has started. Open it from Sessions.".into(),
+                Err(reason) => format!("The agent that you chose did not start: {reason}"),
+            });
+            return;
+        };
+        match outcome {
+            Ok(started) => {
+                self.chat.app.set_status(format!("{label} is ready"));
+                self.loop_state.started_agent = Some(started);
+            }
+            Err(reason) => self.chat.app.fail_agent_start(&reason),
+        }
+    }
+
+    /// Go over to the started agent once nothing else is open. The runner first stops reading the
+    /// terminal, so that every key pressed before is part of what goes along.
+    fn hand_over_to_started_agent(&self) {
+        if self.loop_state.started_agent.is_some() && self.screen == BcodeRuntimeScreen::Chat {
+            // Asking again changes nothing: the runner listens once.
+            self.loop_state.input_stop.notify_one();
+        }
+    }
+
     fn stage_root_submission(&mut self, placement: bcode_ipc::PromptPlacement) {
         let pending = self.chat.app.composer().text().to_owned();
         if super::managed_flow::answer_open_question(&mut self.chat, &mut self.loop_state, &pending)
@@ -3538,6 +3589,10 @@ impl BcodeRuntimeModel {
                 if staged {
                     self.draft_autosave.mark_dirty_now();
                 }
+            }
+            super::composer_flow::RootSubmission::ChooseModel => {
+                self.draft_autosave.mark_dirty_now();
+                super::chat_loop::request_execution_picker(&mut self.chat, &mut self.loop_state);
             }
             super::composer_flow::RootSubmission::SlashCommand(message) => {
                 if self.chat.app.managed_execution_session().is_some()
@@ -3739,7 +3794,7 @@ impl BcodeRuntimeModel {
     #[allow(clippy::too_many_lines)]
     fn apply_root_command_action(&mut self, request: super::chat_loop::CommandDispatchRequest) {
         let managed = self.chat.app.managed_execution_session().is_some();
-        if managed
+        if self.chat.app.external_agent_only()
             && !matches!(
                 &request.action,
                 bcode_command::CommandAction::Host { route } if managed_host_route(route)
@@ -3771,6 +3826,7 @@ impl BcodeRuntimeModel {
                     }
                     self.chat
                         .replace_effect(super::effects::TuiEffect::LoadDraftStatus {
+                            model: true,
                             launch_working_directory: self
                                 .settings
                                 .launch_working_directory()
@@ -5410,6 +5466,14 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                 let mut update = bmux_tui_runtime::Update::redraw()
                     .with_subscription(session_subscription)
                     .with_subscription(artifact_subscription);
+                if let Some(start) = self.loop_state.agent_start.take() {
+                    update =
+                        update.with_command(bmux_tui_runtime::Command::concurrent(async move {
+                            Some(BcodeRuntimeMessage::AgentStartSettled(
+                                start.settled().await,
+                            ))
+                        }));
+                }
                 for command in self.collect_runtime_work(&handle) {
                     update = update.with_command(command);
                 }
@@ -5483,7 +5547,7 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                     super::managed_flow::cycle_native_agent(&mut self.chat);
                     return Ok(bmux_tui_runtime::Update::redraw());
                 }
-                if self.chat.app.managed_execution_session().is_some()
+                if self.chat.app.external_agent_only()
                     && !self.chat.app.child_panel_focused()
                     && let Event::Key(stroke) = &event
                     && self
@@ -6143,6 +6207,16 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                     super::invalidation::UiInvalidation::Paint
                 }
             },
+            bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::AgentStartSettled(
+                outcome,
+            )) => {
+                self.agent_start_settled(outcome);
+                super::invalidation::UiInvalidation::Structural
+            }
+            bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::InputStopped) => {
+                self.exit_requested = self.loop_state.started_agent.is_some();
+                super::invalidation::UiInvalidation::None
+            }
             bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::DraftSaveDue) => {
                 super::chat_loop::start_draft_save(&mut self.chat, &mut self.draft_autosave);
                 super::invalidation::UiInvalidation::None
@@ -6178,6 +6252,16 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
         self.invalidation = self.invalidation.merge(route_invalidation);
         if let Some(writer) = &self.sidebar_writer {
             writer.observe(&self.chat.app);
+        }
+        self.hand_over_to_started_agent();
+        if super::composer_flow::release_waiting_message(
+            self.settings.launch_working_directory(),
+            self.settings.launch_options(),
+            &mut self.chat,
+        ) {
+            self.invalidation = self
+                .invalidation
+                .merge(super::invalidation::UiInvalidation::Structural);
         }
         self.draft_autosave.observe(&self.chat, Instant::now());
         if let Some(publisher) = &mut self.resurrection {
@@ -6292,18 +6376,41 @@ pub fn finish_runtime<P>(
 pub fn run<W: std::io::Write>(
     runtime: bmux_tui_runtime::Runtime<BcodeRuntimeModel, BcodeRuntimePresenter<'_, '_, W>>,
     handle: bmux_tui_runtime::RuntimeHandle<BcodeRuntimeMessage>,
+    input_stop: std::sync::Arc<tokio::sync::Notify>,
 ) -> impl std::future::Future<Output = Result<BcodeRuntimeModel, TuiError>> {
     let runtime = Box::pin(runtime.run());
+    let stopped = handle.clone();
     async move {
         let mut input = bmux_tui_runtime::TerminalInput::start_with_colors::<BcodeRuntimeModel>(
             handle,
             BcodeRuntimeMessage::TerminalInputFailed,
             super::theme::terminal_colors(),
         );
-        let outcome = runtime.await;
+        let outcome = run_with_input(runtime, stopped, input_stop, input.shutdown()).await;
         input.shutdown().await;
         Box::pin(finish_runtime_result(outcome)).await
     }
+}
+
+/// Run `runtime` to its end. When the root asks on `input_stop`, `stop_input` ends the reading of
+/// the terminal, and the root then is told that nothing more comes.
+async fn run_with_input<T>(
+    mut runtime: impl std::future::Future<Output = T> + Unpin,
+    handle: bmux_tui_runtime::RuntimeHandle<BcodeRuntimeMessage>,
+    input_stop: std::sync::Arc<tokio::sync::Notify>,
+    stop_input: impl std::future::Future<Output = ()>,
+) -> T {
+    tokio::select! {
+        biased;
+        outcome = &mut runtime => return outcome,
+        () = async {
+            input_stop.notified().await;
+            stop_input.await;
+            // Admission is in order: this comes after every key that was read.
+            let _ = handle.send(BcodeRuntimeMessage::InputStopped).await;
+        } => {}
+    }
+    runtime.await
 }
 
 type RootRuntimeResult<P> = Result<
@@ -6466,6 +6573,9 @@ pub enum BcodeRuntimeScreen {
 #[cfg(test)]
 pub use tests::root_test_model_with_history as review_test_model;
 
+#[cfg(test)]
+#[path = "agent_start_tests.rs"]
+mod agent_start_tests;
 #[cfg(test)]
 #[path = "child_product_tests.rs"]
 mod child_product_tests;
@@ -6693,7 +6803,7 @@ mod tests {
                 bmux_tui::geometry::Rect::new(0, 0, 80, 24),
             );
             let (runtime, handle) = super::runtime(&mut terminal, root_test_model());
-            super::run(runtime, handle).await
+            super::run(runtime, handle, std::sync::Arc::default()).await
         });
     }
 
@@ -10600,7 +10710,7 @@ X"
         drop(model);
     }
 
-    fn root_test_model() -> super::BcodeRuntimeModel {
+    pub(super) fn root_test_model() -> super::BcodeRuntimeModel {
         root_test_model_with_tui_config(&bcode_config::TuiConfig::default())
     }
 

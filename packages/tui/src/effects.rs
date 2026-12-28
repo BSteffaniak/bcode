@@ -1442,6 +1442,8 @@ pub enum TuiEffect {
     LoadDraftStatus {
         /// Directory for draft-session draft scope.
         launch_working_directory: std::path::PathBuf,
+        /// Also read the model that Bcode's own agent uses.
+        model: bool,
     },
     /// Execute one typed targeted recovery action through the shared application boundary.
     QueueRecovery {
@@ -4069,7 +4071,8 @@ impl TuiEffect {
             ),
             Self::LoadDraftStatus {
                 launch_working_directory,
-            } => Box::pin(load_draft_status(&client, launch_working_directory)).await,
+                model,
+            } => Box::pin(load_draft_status(&client, launch_working_directory, model)).await,
             Self::LoadSessionStatus { session_id } => {
                 Box::pin(Self::run_session_status_effect(&client, session_id)).await
             }
@@ -5254,9 +5257,13 @@ async fn optional_client_result<T>(
 async fn load_draft_status(
     client: &BcodeClient,
     launch_working_directory: std::path::PathBuf,
+    model: bool,
 ) -> TuiEffectResult {
-    let (model, model_error) =
-        Box::pin(optional_client_result(client.default_model_status())).await;
+    let (model, model_error) = if model {
+        Box::pin(optional_client_result(client.default_model_status())).await
+    } else {
+        (None, None)
+    };
     let draft_scope = ComposerDraftScope::DraftSession {
         launch_working_directory,
     };

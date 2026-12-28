@@ -984,8 +984,23 @@ sessions; native model changes on the exact attached instance use native configu
 Crossing backends creates a new conversation in the current workspace without copying
 history or changing the startup default. The previous conversation remains in Sessions.
 Selection is unavailable until the current turn and pending native interactions finish.
-Cancellation and errors return to the originating conversation without provider fallback;
-uncertain starts must be inspected in Sessions before another creation attempt.
+Cancellation returns to the originating conversation without provider fallback.
+
+The new conversation opens at once and its agent starts behind it, exactly once. What is sent
+meanwhile waits in the client, because the daemon admits input only for a confirmed session, and
+goes out in order when the agent is ready. Until then the text is stored as the draft of the
+directory, so that closing Bcode does not lose it. A start that fails leaves the text in the
+composer and asks for another model; it never sends to Bcode's own agent instead. After an
+uncertain start, look in Sessions before choosing again. A start is not undone by leaving its
+conversation: the session that it created is in Sessions.
+
+### Models that an agent listed last
+
+After an instance answered, the daemon keeps the names of its models in
+`<state directory>/agent-models-v1/`, one private file per plugin, instance and account namespace.
+The file records the version that the agent told and the state of its program (path, size, times).
+It is not used when the program or the account differs, and it is removed when the account is signed
+out. The files hold no credential and prove no access; they can be deleted at any time.
 
 ## Declarative configuration and local native registrations
 
