@@ -58,7 +58,7 @@ pub async fn note_programs(provider: &Provider<'_>, machine: &Machine) {
 }
 
 /// The user's command line in the machine's login shell, which leaves a mark there for as long as it
-/// runs, by its process. What it prints as errors ends as [`setup::login_shell_marked`] says.
+/// runs, by its process. What it prints as errors ends as [`setup::login_shell_after`] says.
 pub fn marked(command: &str) -> String {
     let mark = "uses=\"$HOME/.local/state/bcode/uses\"; mkdir -p \"$uses\" 2>/dev/null && \
                 : >\"$uses/$$\"; ";

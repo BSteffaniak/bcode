@@ -1099,7 +1099,8 @@ async fn see_to(
             next::hand_over(client, providers, settings, provider, machine, None, now()).await
         }
         Operation::Rest { plugin, machine } => {
-            rest::look(client, providers, settings, &plugin, &machine, now()).await
+            let look = rest::look(client, providers, settings, &plugin, &machine, now());
+            Box::pin(look).await
         }
         _ => Ok(()),
     }
@@ -2466,6 +2467,22 @@ struct Fresher<'f> {
     is_alone: bool,
 }
 
+/// What a new machine has to have, also for its layers.
+fn needed(
+    settings: &Settings,
+    fresh: &Fresh,
+    profile: Option<&str>,
+    repository: Option<&str>,
+    hours: f64,
+) -> Result<Need, String> {
+    let need = placement::need(settings, &fresh.need.read()?, profile, repository, hours);
+    let (_, layers) = wanted_layers(settings, profile, fresh.with.clone())?;
+    match layers::needed_architecture(&layers)? {
+        Some((layer, architecture)) => need.with_layer(layer, architecture),
+        None => Ok(need),
+    }
+}
+
 /// Find out where a new machine with this profile may be made. A copy has to be made where the
 /// original is.
 async fn seek<'s>(
@@ -2543,12 +2560,7 @@ async fn seek<'s>(
         target.settings.project = project.or(its.project);
     }
     let hours = fresh.hours.or(usual.hours).unwrap_or(DEFAULT_HOURS);
-    let need = fresh.need.read()?;
-    let mut need = placement::need(settings, &need, profile, repository.as_deref(), hours);
-    let (_, layers) = wanted_layers(settings, profile, fresh.with.clone())?;
-    if let Some((layer, architecture)) = layers::needed_architecture(&layers)? {
-        need = need.with_layer(layer, architecture)?;
-    }
+    let need = needed(settings, fresh, profile, repository.as_deref(), hours)?;
     let starts = Starts::here().read().starts;
     let question = Question {
         need: Need {
@@ -3420,6 +3432,19 @@ impl Plan<'_, '_> {
         }))
     }
 
+    /// Refuse a name that the user typed and that is taken.
+    async fn name_is_free(
+        &self,
+        providers: &Providers<'_>,
+        provider: &Provider<'_>,
+    ) -> Result<(), String> {
+        match (&self.arguments.name, &self.sought.search.places.provider) {
+            (None, _) => Ok(()),
+            (Some(name), Some(_)) => unused(provider, name).await,
+            (Some(name), None) => unused_anywhere(providers, name).await,
+        }
+    }
+
     /// Make the machine at one place. With `has_others`, another one is tried when it does not start.
     async fn make_on<'a, 'b>(
         &self,
@@ -3461,13 +3486,6 @@ impl Plan<'_, '_> {
             origin: self.arguments.origin.clone(),
             ..Record::default()
         };
-        let is_free = async {
-            match (&self.arguments.name, &self.sought.search.places.provider) {
-                (None, _) => Ok(()),
-                (Some(name), Some(_)) => unused(provider, name).await,
-                (Some(name), None) => unused_anywhere(providers, name).await,
-            }
-        };
         // A missing credential shows before there is a machine.
         let wares = Box::pin(async {
             if self.arguments.no_setup {
@@ -3479,7 +3497,7 @@ impl Plan<'_, '_> {
             let wares = Wares::read_new(settings, provider, record, is_elsewhere);
             wares.await.map(Some)
         });
-        let is_free = timing::of("name", is_free);
+        let is_free = timing::of("name", self.name_is_free(providers, provider));
         let ((), wares) = try_join(is_free, timing::of("credentials", wares)).await?;
         let packs = self.packs.as_ref().filter(|_| source.is_none());
         held.start.set_up = Some(SetUp {

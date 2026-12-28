@@ -641,7 +641,8 @@ async fn a_machine_is_left_alone_when_its_provider_says_so() {
     let providers = fakes.providers();
     let client = BcodeClient::default_endpoint_without_runtime_context();
     fakes.asked();
-    let looked = look(&client, &providers, &settings, "plugin.one", "a", NOW).await;
+    let look = look(&client, &providers, &settings, "plugin.one", "a", NOW);
+    let looked = Box::pin(look).await;
     looked.expect("left alone");
     let asked = fakes.asked();
     assert!(!asked.contains(&"plugin.one reach".to_owned()), "{asked:?}");

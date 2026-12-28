@@ -180,7 +180,7 @@ mod tests {
                 format!("sh -c \"$0\"; s=$?; echo 'send disconnect: Broken pipe' >&2; {then}"),
             ],
         };
-        let command = |what: &str| crate::setup::login_shell_marked(what);
+        let command = |what: &str| crate::setup::login_shell_after("", what);
         let said = run(
             &connection("exit $s"),
             &command("echo 'it'\\''s'; echo oops >&2"),
