@@ -5,7 +5,7 @@
 //! is the work saved and put there. The old machine has its name until the new one has the work.
 use crate::{
     carry::{all_saved, allowed_copies, forget_work, lacking, like, put_back},
-    cli::{Continue, able_to_replace, refresh_unused, settings_of},
+    cli::{Continue, able_to_replace, printable, refresh_unused, settings_of},
     config::Settings,
     find::find,
     placement::{
@@ -521,7 +521,7 @@ async fn look_at(
     let old = owner.look_up(id).await?;
     if let Some((known, _)) = record::after(provider, id) {
         let old = old.as_ref().map(|machine| (owner, machine));
-        return (moving.finish(record, old, &known).await).map(|()| Look::Over);
+        return (moving.finish(record, old, &known, now).await).map(|()| Look::Over);
     }
     if let Some(machine) = &old {
         let there = (owner, machine);
@@ -821,7 +821,7 @@ impl Moving<'_, '_> {
             Next::Unasked => ask_for(self.settings, work, &mut record, now),
             Next::Ready(next) => {
                 leave(there, &mut record, in_use, false, now).await?;
-                Box::pin(self.onto(record, Some(there), &next)).await
+                Box::pin(self.onto(record, Some(there), &next, now)).await
             }
             Next::Gone => self.stops(record),
             _ if has_time => Ok(()),
@@ -847,7 +847,7 @@ impl Moving<'_, '_> {
         }
         match self.next() {
             Next::Unasked => ask_for(self.settings, self.work, &mut record, now),
-            Next::Ready(next) => Box::pin(self.onto(record, None, &next)).await,
+            Next::Ready(next) => Box::pin(self.onto(record, None, &next, now)).await,
             Next::Gone => self.stops(record),
             Next::Waits(_) | Next::Starting | Next::Unclear(_) | Next::NeedsUser(_) => Ok(()),
         }
@@ -917,6 +917,7 @@ impl Moving<'_, '_> {
         record: Record,
         old: Option<(&Provider<'_>, &Machine)>,
         next: &Start,
+        now: u64,
     ) -> Result<(), String> {
         let work = self.work;
         let (provider, machine) = self.new_machine(next).await?;
@@ -956,12 +957,13 @@ impl Moving<'_, '_> {
         new.shown = in_use.shown;
         new.reuse = record.reuse;
         new.stays_on = record.stays_on;
-        new.took_over = Some(TookOver {
+        new.took_over = Some(Box::new(TookOver {
             provider: work.provider.clone(),
             machine: work.machine.clone(),
             untold: in_use.working,
+            stuck: None,
             lacks: failed,
-        });
+        }));
         let machine = Machine {
             name: work.name.clone(),
             ..machine
@@ -973,7 +975,7 @@ impl Moving<'_, '_> {
             id: machine.id,
             plugin: Some(provider.plugin_id().to_owned()),
         };
-        self.finish(record, old, &known).await
+        self.finish(record, old, &known, now).await
     }
 
     /// The new machine has the work: tell its agents to go on, and leave nothing of the old one.
@@ -982,6 +984,7 @@ impl Moving<'_, '_> {
         mut old_record: Record,
         old: Option<(&Provider<'_>, &Machine)>,
         known: &Known,
+        now: u64,
     ) -> Result<(), String> {
         let work = self.work;
         let name = &work.name;
@@ -993,22 +996,8 @@ impl Moving<'_, '_> {
             // Its work is still saved, for another one.
             return record::forget(own, &known.id);
         };
+        let untold = Box::pin(agents_go_on(&old_record, provider, &machine, now)).await?;
         let mut new = record::load(own, &machine).unwrap_or_default();
-        while let Some(session) = new.took_over.as_mut().and_then(|it| it.untold.pop()) {
-            record::save(provider, &machine, &new)?;
-            // Its work is there, so that the others and the user go on.
-            let told = sizing::told_after_move(&old_record, session);
-            let text = told.as_deref().unwrap_or(work::GO_ON);
-            let mut tries = 1;
-            while let Err(error) = work::tell(provider, &machine, session, text, false).await {
-                if tries == MOST_TOLD {
-                    eprintln!("{name}: could not tell session {session} to go on: {error}");
-                    break;
-                }
-                tries += 1;
-                tokio::time::sleep(TOLD_AGAIN).await;
-            }
-        }
         let limited = old_record.moving.as_ref().map(|it| it.limited.is_empty());
         if limited == Some(false) {
             // It goes on with these by itself.
@@ -1030,6 +1019,10 @@ impl Moving<'_, '_> {
             }
             starts.took_over(next, before, Some(&note))?;
         }
+        if let Some(why) = untold {
+            // Its work is there, so that the user and the other agents go on, and only one costs.
+            return Err(format!("{name}: {why}"));
+        }
         // The new machine has saved the same before this is gone.
         let has_all = new.took_over.as_ref().is_none_or(|it| it.lacks.is_empty());
         if has_all && all_saved(provider, &machine, &mut new).await? {
@@ -1044,6 +1037,83 @@ impl Moving<'_, '_> {
         eprintln!("{name}: what it saved before is kept too");
         Ok(())
     }
+}
+
+/// Tell the agents whose work is on this machine now to go on. Bcode there may take a while until it
+/// answers, so returns why some have to be told later. After an hour the user is told instead.
+async fn agents_go_on(
+    old: &Record,
+    provider: &Provider<'_>,
+    machine: &Machine,
+    now: u64,
+) -> Result<Option<String>, String> {
+    let own = &provider.info.provider_id;
+    let record = || record::load(own, machine).unwrap_or_default();
+    // The user may change something of it meanwhile.
+    let note = |change: &dyn Fn(&mut Record, TookOver) -> TookOver| {
+        let mut record = record();
+        let Some(took_over) = record.took_over.take() else {
+            return Ok(());
+        };
+        record.took_over = Some(Box::new(change(&mut record, *took_over)));
+        record::save(provider, machine, &record)
+    };
+    let took_over = *record().took_over.unwrap_or_default();
+    let mut failed = None;
+    for session in took_over.untold {
+        let told = sizing::told_after_move(old, session);
+        let text = told.as_deref().unwrap_or(work::GO_ON);
+        let mut tries = 1;
+        let done = loop {
+            let done = work::tell(provider, machine, session, text, false).await;
+            if done.is_ok() || tries == MOST_TOLD {
+                break done;
+            }
+            tries += 1;
+            tokio::time::sleep(TOLD_AGAIN).await;
+        };
+        match done {
+            Ok(()) => note(&|_, mut it| {
+                it.untold.retain(|id| *id != session);
+                it
+            })?,
+            Err(error) => {
+                failed = Some(printable(&format!(
+                    "could not tell session {session} to go on: {error}"
+                )));
+            }
+        }
+    }
+    let since = took_over.stuck.as_ref().map_or(now, |stuck| stuck.since);
+    let Some(why) = failed else {
+        if took_over.stuck.is_some() {
+            note(&|_, it| TookOver { stuck: None, ..it })?;
+        }
+        return Ok(None);
+    };
+    if now < since + sizing::TOLD {
+        let stuck = Some(sizing::Stuck {
+            since,
+            why: why.clone(),
+        });
+        note(&|_, it| TookOver {
+            stuck: stuck.clone(),
+            ..it
+        })?;
+        return Ok(Some(why));
+    }
+    eprintln!("{}: {why}", machine.name);
+    note(&|record, it| {
+        let problem = format!("it has the work of another machine, but not all is done: {why}");
+        record.sizing.problem = Some(problem);
+        record.sizing.quiet_until = now + sizing::QUIET;
+        TookOver {
+            untold: Vec::new(),
+            stuck: None,
+            ..it
+        }
+    })?;
+    Ok(None)
 }
 
 /// The machine that a terminal goes on with.

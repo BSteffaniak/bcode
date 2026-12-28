@@ -23,7 +23,7 @@ case "$1 $2" in
     done <"$HOME/states" ;;
 "session activity") sed -n "s/^$3 \(.*\)/$3\t[\"\1\"]/p" "$HOME/states" ;;
 "cancel "*) sed -i "/^$2 /d" "$HOME/states" ;;
-"send "*) cat >/dev/null; echo "$2" >>"$HOME/sent" ;;
+"send "*) [ ! -e "$HOME/mute" ] || exit 1; cat >/dev/null; echo "$2" >>"$HOME/sent" ;;
 esac
 "#;
 
@@ -1122,6 +1122,59 @@ async fn a_larger_machine_with_only_a_part_of_the_work_does_not_stay() {
     assert_eq!(there.sent("a"), format!("{WORKS}\n{WORKS}\n"));
     assert_eq!(its_sizing().doing, None);
     assert!(its_sizing().problem.is_some());
+}
+
+/// The larger machine has the work, and its agents are told next. Returns when that was.
+async fn has_moved(there: &There) -> (u64, Result<(), String>) {
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    there.settles().await;
+    there.fakes.changes();
+    there.fleet.write("web-m2", "mute", "");
+    let at = now();
+    assert_eq!(there.hands_over(at).await, Ok(()));
+    let at = at + sizing::NOTICE + 60;
+    (at, there.hands_over(at).await)
+}
+
+fn is_noted_of_the_new_one(at: u64) -> Option<String> {
+    let record = record::load("one", &machine("web-m2", "web")).expect("record");
+    let short = crate::short::Short::default();
+    sizing::noted(("one", "web"), &record, &short, false, at)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_on_a_new_machine_are_told_once_it_answers() {
+    let there = grows("");
+    let (at, done) = has_moved(&there).await;
+    assert!(done.expect_err("later").contains("could not tell session"));
+    // Nobody pays for the old one meanwhile.
+    assert_eq!(there.fakes.changes(), ["delete a"]);
+    assert_eq!(there.means("web").await.as_deref(), Some("web-m2"));
+    let noted = is_noted_of_the_new_one(at).expect("noted");
+    assert!(noted.contains("is tried again: could not tell"), "{noted}");
+    let late = at + 30 * 60;
+    assert!(there.hands_over(late).await.is_err());
+    std::fs::remove_file(there.fleet.home("web-m2").join("mute")).expect("there");
+    assert_eq!(there.hands_over(late + 60).await, Ok(()));
+    assert_eq!(there.sent("web-m2"), format!("{WORKS}\n"));
+    assert_eq!(is_noted_of_the_new_one(late + 60), None);
+    assert!(!record::is_known("one", "a"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_on_a_new_machine_that_cannot_be_told_are_shown_to_the_user() {
+    let there = grows("");
+    let (at, done) = has_moved(&there).await;
+    assert!(done.is_err());
+    let late = at + 60 * 60;
+    assert_eq!(there.hands_over(late).await, Ok(()));
+    let noted = is_noted_of_the_new_one(late).expect("noted");
+    assert!(
+        noted.contains("not all is done: could not tell session"),
+        "{noted}"
+    );
+    assert!(!record::is_known("one", "a"));
+    assert_eq!(there.sent("web-m2"), "");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -7,7 +7,7 @@ use crate::{
     providers::Provider,
     rest::Resting,
     sign_ins::{place::Placed, rules::Way},
-    sizing::Sizing,
+    sizing::{Sizing, Stuck},
     work::{InUse, Work},
 };
 use bcode_machine_models::Machine;
@@ -26,8 +26,10 @@ use std::{
 pub struct TookOver {
     pub provider: String,
     pub machine: String,
-    /// The sessions that are still to be told to go on. Each is told at most once.
+    /// The sessions that are still to be told to go on, until that worked.
     pub untold: Vec<SessionId>,
+    /// Why some were not told yet.
+    pub stuck: Option<Stuck>,
     /// Checkouts that could not be put back, so that what was saved is kept.
     pub lacks: Vec<String>,
 }
@@ -68,7 +70,7 @@ pub struct Record {
     /// That name.
     pub there: Option<String>,
     /// Which machine it goes on for.
-    pub took_over: Option<TookOver>,
+    pub took_over: Option<Box<TookOver>>,
     /// Plugin of its provider.
     pub plugin: Option<String>,
     /// UNIX-seconds time after which it is gone, for one that keeps nothing.

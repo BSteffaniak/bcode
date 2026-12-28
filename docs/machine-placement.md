@@ -635,7 +635,9 @@ the machine stops. When it is dearer or elsewhere, nothing is done and they are 
 Where its provider cannot do that, its work moves on as above, with the size named, long before the old machine ends. The
 new one is made only at the target, or else the provider, of the old one, and the start waits when the chosen size costs
 more than was agreed to. Nothing is taken from the old one until the new one is ready and up to date. When it cannot be
-made, the work stays and says why. When the old one ends first, its work moves on without the wish for that size.
+made, or cannot be reached or brought up to date ten times in a row, the work stays and says why, so that nobody pays for
+two without an end. The new one is deleted then, unless somebody used it. Agents that cannot be told on the new one are
+told later, for an hour, and then you are. When the old one ends first, its work moves on without the wish for that size.
 
 ## What is stored
 

@@ -45,11 +45,11 @@ pub const NOTICE: u64 = 15 * 60;
 /// Seconds between two looks while they do.
 pub const AGAIN: u64 = 30;
 /// How long nobody is asked again after a refusal or a failure, in seconds.
-const QUIET: u64 = 24 * 60 * 60;
+pub const QUIET: u64 = 24 * 60 * 60;
 /// How long something is tried again and again, in seconds, above all the start of a machine.
 const TRIED: u64 = 24 * 60 * 60;
 /// The same for what is left to do on a machine that runs again.
-const TOLD: u64 = 60 * 60;
+pub const TOLD: u64 = 60 * 60;
 /// The least time that a machine gets when it starts again, in seconds.
 const LEAST: u64 = 60 * 60;
 /// Most commands that an agent is told of.
@@ -217,6 +217,12 @@ pub fn noted(
             ),
             None => noted,
         });
+    }
+    if let Some(stuck) = record.took_over.as_ref().and_then(|it| it.stuck.as_ref()) {
+        return Some(format!(
+            "it has the work of another machine; not all is done yet, and is tried again: {}",
+            stuck.why
+        ));
     }
     let told = short.told(now).filter(|_| !off);
     if let Some(asked) = &sizing.asks {
@@ -1672,7 +1678,7 @@ pub async fn moves(
             };
             match next::leave(there, &mut record, in_use, false, now).await {
                 Err(error) => error,
-                Ok(_) => match moving.onto(record.clone(), Some(there), &next).await {
+                Ok(_) => match moving.onto(record.clone(), Some(there), &next, now).await {
                     // Until the name means the new one, everything is still here.
                     Err(error)
                         if record::after(&moving.work.provider, &moving.work.machine).is_none() =>
