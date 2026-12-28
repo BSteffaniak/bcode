@@ -588,9 +588,9 @@ ways = []                           # nothing on these
 ```
 
 They can also be in `providers.NAME`. A later level goes over an earlier one, also when one says `github` or `claude`
-and the other `sign_ins`: `none` and `ways = []` stay none unless a later level names the sign-in. And `--sign-in
-codex=copy` or `--sign-in codex=none` says it for one machine. What a rule no longer gives is taken off the machine
-with the next `open`, `sync` or `setup`.
+and the other `sign_ins`: `none` and `ways = []` stay none unless a later level names the sign-in. For one
+machine, say `--sign-in codex=copy` or `--sign-in codex=none`. What a rule no longer gives is taken off the machine with
+the next `open`, `sync` or `setup`.
 
 | Sign-in | On machines |
 | --- | --- |

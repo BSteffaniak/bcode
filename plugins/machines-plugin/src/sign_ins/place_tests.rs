@@ -36,6 +36,8 @@ const PRIVATE: KindOfMachines = KindOfMachines {
 #[derive(Default)]
 pub struct Agent {
     place: Option<&'static str>,
+    /// Its key can also be used through the broker.
+    relays: bool,
     directories: Mutex<Vec<String>>,
 }
 
@@ -89,9 +91,17 @@ impl Host for Agent {
                 }],
             }),
             "settings" => said(&PackedSettings { packed: None }),
-            "find" => said(&FoundSignIns {
-                sign_ins: vec![told("agent-key", "one"), told("../bad", "x")],
-            }),
+            "find" => {
+                let mut key = told("agent-key", "one");
+                if self.relays {
+                    let mut relay = key.ways[0].clone();
+                    relay.way = SignInWay::Relay;
+                    key.ways.push(relay);
+                }
+                said(&FoundSignIns {
+                    sign_ins: vec![key, told("../bad", "x")],
+                })
+            }
             "pack" => {
                 let wanted: agent_api::PackRequest = decode_service_message(body).expect("pack");
                 let directory = wanted.request.directory;
@@ -391,7 +401,10 @@ async fn brought(
     is_new: bool,
 ) -> (bool, Option<String>, usize) {
     fleet.fake.against = Some(against);
-    let agent = Agent::default();
+    let agent = Agent {
+        relays: true,
+        ..Agent::default()
+    };
     let fakes = Both::new(&agent, fleet);
     let providers = fakes.providers();
     let provider = providers.wanted("one").await.expect("provider");
@@ -464,23 +477,41 @@ async fn a_copy_stays_here_unless_the_place_names_it() {
     assert_eq!(gone, (false, None, 0));
 }
 
+const COPY_OR_BROKER: &str = "sign_ins.agent-key.ways = [\"copy\", \"relay\"]\n[broker]\n\
+     url = \"https://broker.example\"\nowner_device = \"x\"\n\
+     credentials = { agent-key = \"team\" }\n";
+
+#[tokio::test]
+async fn the_broker_does_not_replace_a_copy_while_nobody_can_say() {
+    let directory = tempfile::tempdir().expect("directory");
+    crate::record::use_directory(directory.path().join("machines"));
+    let mut fleet = Fleet::new(["web"]);
+    let mut record = crate::record::Record::default();
+    let text = COPY_OR_BROKER;
+    assert!(
+        brought(&mut fleet, Ok(None), text, &mut record, false)
+            .await
+            .0
+    );
+    let before = record.sign_ins.clone();
+    let (has, told, _) = brought(&mut fleet, Err("not now"), text, &mut record, false).await;
+    assert!(has && told.is_some());
+    assert_eq!(record.sign_ins, before);
+}
+
 #[tokio::test]
 async fn the_broker_is_used_where_a_copy_has_to_stay() {
-    let agent = Agent::default();
-    let mut all = found::ask(&agent, &["plugin.agent".to_owned()]).await;
-    let mut relay = all.sign_ins[0].told.ways[0].clone();
-    relay.way = SignInWay::Relay;
-    all.sign_ins[0].told.ways.push(relay);
+    let agent = Agent {
+        relays: true,
+        ..Agent::default()
+    };
+    let all = found::ask(&agent, &["plugin.agent".to_owned()]).await;
     let mut fleet = Fleet::new(["web"]);
     fleet.fake.against = Some(Ok(Some(forbids())));
     let fakes = Both::new(&agent, &fleet);
     let providers = fakes.providers();
     let provider = providers.wanted("one").await.expect("provider");
-    let settings = Settings::of(
-        "sign_ins.agent-key.ways = [\"copy\", \"relay\"]\n[broker]\n\
-         url = \"https://broker.example\"\nowner_device = \"x\"\n\
-         credentials = { agent-key = \"team\" }\n",
-    );
+    let settings = Settings::of(COPY_OR_BROKER);
     let config = settings.placed(None, "one", false, false).expect("config");
     let limits = Limits::of(&settings, provider).expect("limits");
     let harnesses = ["agent".to_owned()].into();

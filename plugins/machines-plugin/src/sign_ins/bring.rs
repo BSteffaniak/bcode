@@ -168,6 +168,9 @@ impl Bringing {
         for planned in &self.plan.gets {
             let told = &planned.found.told;
             let before = record.sign_ins.get(&told.name);
+            if before.is_some() && self.keeps(&told.name) {
+                continue;
+            }
             let is_same = before.is_some_and(|before| {
                 let due = before.renew_by.is_some_and(|by| by < now() + RENEW_EARLY);
                 before.mark == place::mark(planned) && !due
@@ -246,6 +249,14 @@ impl Bringing {
         }
     }
 
+    /// Whether a machine keeps what it has of a sign-in that would stay here now. Nothing is taken off
+    /// it only because its provider had no answer this time.
+    fn keeps(&self, name: &str) -> bool {
+        self.plan.held.contains_key(name)
+            && !self.is_new
+            && (self.limits.as_ref()).is_some_and(|limits| !limits.clears)
+    }
+
     /// Take back what the rules no longer give it, or nobody is signed in with any more. What could
     /// not be found out stays.
     async fn take_back(&self, provider: &Provider<'_>, machine: &Machine, record: &mut Record) {
@@ -262,11 +273,7 @@ impl Bringing {
             // Also of one that nobody can tell anything about here.
             let is_barred = (limits.filter(|limits| limits.clears || self.is_new))
                 .is_some_and(|limits| placed.way.is_some_and(|way| !limits.lets(name, way)));
-            // Nothing is taken off a machine only because its provider had no answer this time.
-            let is_kept = self.plan.held.contains_key(name)
-                && !self.is_new
-                && limits.is_some_and(|limits| !limits.clears);
-            if is_barred || (known && !planned && !is_kept) {
+            if is_barred || (known && !planned && !self.keeps(name)) {
                 gone.push(name.clone());
             }
         }
