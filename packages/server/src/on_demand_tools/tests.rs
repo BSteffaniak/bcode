@@ -341,6 +341,8 @@ fn groups_stay_the_same_while_plugins_come_and_go() {
     assert_eq!(get("build", true, &all), ["git", "web"]);
     assert_eq!(get("build", true, &["web.fetch"]), ["git", "web"]);
     assert_eq!(get("plan", true, &["web.fetch"]), ["web"]);
+    // Back to the first agent.
+    assert_eq!(get("build", true, &["web.fetch"]), ["git", "web"]);
 }
 
 /// The events that replace a stream of `text` for one envelope in pieces of `size` characters.

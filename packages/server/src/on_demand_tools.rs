@@ -49,8 +49,8 @@ const MAX_RESULT_BYTES: usize = 48 * 1024;
 /// Part of a search result for names without definitions.
 const MAX_NAMES_BYTES: usize = 1024;
 const MAX_GROUPS: usize = 64;
-/// Sessions whose groups are remembered. Forgetting one only costs a recomputation.
-const MAX_PINNED_SESSIONS: usize = 256;
+/// Lists of groups that are remembered. Forgetting one only costs a recomputation.
+const MAX_PINNED_GROUPS: usize = 1024;
 
 /// The tools of one turn whose model gets definitions on demand.
 #[derive(Debug, Default)]
@@ -528,12 +528,12 @@ impl OnDemandTools {
 /// They are part of the start of every request. Plugins and clients that come or go during a
 /// session change what a search finds, but not this list, so they do not cost the prompt cache.
 #[derive(Debug, Default)]
-pub struct PinnedGroups(Mutex<BTreeMap<SessionId, (String, Vec<String>)>>);
+pub struct PinnedGroups(Mutex<BTreeMap<(SessionId, String), Vec<String>>>);
 
 impl PinnedGroups {
     /// The groups of `session` under `owner`, which stands for the agent and the restrictions of a
-    /// turn: those of its first turn, or those of `names`. Groups of an incomplete discovery are
-    /// used but not kept.
+    /// turn: those of its first turn, or those of `names`. Another owner in between changes
+    /// nothing. Groups of an incomplete discovery are used but not kept.
     pub fn get<'a>(
         &self,
         session: SessionId,
@@ -545,15 +545,16 @@ impl PinnedGroups {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, groups)) = pinned.get(&session).filter(|(pinned, _)| pinned == owner) {
+        let key = (session, owner.to_owned());
+        if let Some(groups) = pinned.get(&key) {
             return groups.clone();
         }
         let groups = groups(names);
         if complete {
-            if pinned.len() >= MAX_PINNED_SESSIONS {
+            if pinned.len() >= MAX_PINNED_GROUPS {
                 pinned.clear();
             }
-            pinned.insert(session, (owner.to_owned(), groups.clone()));
+            pinned.insert(key, groups.clone());
         }
         groups
     }

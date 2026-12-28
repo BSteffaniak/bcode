@@ -58,7 +58,8 @@ schema.
 The start of a request, which is the system prompt and the definitions, stays the same during a
 session. A found definition is part of the conversation as the result of the search, and `tools` does
 not grow. The description of `tool.find` names the groups of tools to find; these stay as they were in
-the first turn of the agent, also when plugins come or go. A daemon that restarts names them again.
+the first turn of the agent, also when plugins come or go or another agent takes a turn in between. A
+daemon that restarts names them again.
 
 A search result is at most as long as `model.tool_output.context_chars` allows, and never over
 48 KiB. A definition that does not fit beside the others is named, and a search for its exact name
