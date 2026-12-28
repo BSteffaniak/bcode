@@ -642,7 +642,7 @@ fn create_private_directories(path: &Path) -> std::io::Result<()> {
     builder.create(path)
 }
 
-fn write_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let parent = path
         .parent()

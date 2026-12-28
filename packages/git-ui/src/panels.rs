@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use bcode_config_layers::state_file::StateFile;
 use bmux_tui::style::{Modifier, Style};
 use bmux_tui_components::pane::PaneStyles;
 use bmux_tui_components::panel_chrome::WindowGlyphs;
@@ -113,11 +114,9 @@ pub struct Panels {
     /// Side windows and their tabs.
     windows: Vec<Vec<View>>,
     /// Where the layout is saved, when remembering is on.
-    store: Option<PathBuf>,
+    store: Option<StateFile>,
     /// Session state read with the layout, for the application to apply.
     pub restored: Option<crate::session::Session>,
-    /// What was last written (or found) on disk, so unchanged state is not rewritten.
-    last_written: Option<String>,
 }
 
 /// Sizes of tree members, each named by the panels under it (version 1 files).
@@ -147,11 +146,10 @@ impl Panels {
             layout: RefCell::new(layout),
             config: config.clone(),
             windows: windows.to_vec(),
-            store,
+            store: store.map(|path| StateFile::new(path, &[1, 2, VERSION])),
             restored: None,
-            last_written: None,
         };
-        if let Some(saved) = panels.store.as_deref().and_then(load) {
+        if let Some(saved) = panels.store.as_mut().and_then(StateFile::load::<Saved>) {
             panels.restore(&saved);
         }
         let _ = panels.layout.borrow_mut().drain_events();
@@ -238,9 +236,9 @@ impl Panels {
 
     /// Forget the arrangement, saved and changed sizes, collapsed and closed windows.
     pub fn reset(&mut self) {
-        let store = self.store.take();
-        if let Some(path) = &store {
-            let _ = std::fs::remove_file(path);
+        let mut store = self.store.take();
+        if let Some(file) = &mut store {
+            let _ = file.remove();
         }
         *self = Self::new(&self.config.clone(), &self.windows.clone(), None);
         self.store = store;
@@ -249,32 +247,23 @@ impl Panels {
     /// Save the layout and session for this directory, if remembering is on and anything
     /// changed since the last save.
     pub fn save(&mut self, session: &crate::session::Session) {
-        let Some(text) = self.serialize(session) else {
-            return;
-        };
-        if self.last_written.as_deref() == Some(text.as_str()) {
-            return;
-        }
-        let Some(path) = &self.store else {
-            return;
-        };
-        if let Some(parent) = path.parent()
-            && std::fs::create_dir_all(parent).is_ok()
-        {
-            let partial = path.with_extension("toml.partial");
-            if std::fs::write(&partial, &text).is_ok() && std::fs::rename(&partial, path).is_ok() {
-                self.last_written = Some(text);
-            }
+        if self.store.is_some() {
+            let saved = self.saved(session);
+            let _ = self.store.as_mut().map(|file| file.save(&saved));
         }
     }
 
     /// Treat the current state as saved, without writing (after restoring it).
     pub fn mark_saved(&mut self, session: &crate::session::Session) {
-        self.last_written = self.serialize(session);
+        if self.store.is_some() {
+            let saved = self.saved(session);
+            if let Some(file) = &mut self.store {
+                file.assume_saved(&saved);
+            }
+        }
     }
 
-    fn serialize(&self, session: &crate::session::Session) -> Option<String> {
-        self.store.as_ref()?;
+    fn saved(&self, session: &crate::session::Session) -> Saved {
         let mut save = self.layout.borrow().save();
         // Full screen mode is the session's.
         save.snapshot.maximized = None;
@@ -286,13 +275,12 @@ impl Panels {
             PanelKey::Main(section) => SavedPanel::Main(section),
             PanelKey::Log => SavedPanel::Log,
         });
-        let saved = Saved {
+        Saved {
             version: VERSION,
             panels: Some(panels),
             session: session.clone(),
             ..Saved::default()
-        };
-        toml::to_string(&saved).ok()
+        }
     }
 
     fn restore(&mut self, saved: &Saved) {
@@ -718,13 +706,6 @@ pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
     })
-}
-
-fn load(path: &Path) -> Option<Saved> {
-    let text = std::fs::read_to_string(path).ok()?;
-    toml::from_str::<Saved>(&text)
-        .ok()
-        .filter(|saved| matches!(saved.version, 1 | 2 | VERSION))
 }
 
 /// The saved layout of one launch directory.

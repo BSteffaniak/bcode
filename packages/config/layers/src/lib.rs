@@ -9,7 +9,8 @@
 //! the `[composition]` section selects profiles and layer order. It produces
 //! untyped TOML; typed validation and product-specific transforms stay with the
 //! caller (for example `bcode_config`). [`user_state`] locates, reads and writes the interactive
-//! user state that layers over configuration for presentation choices.
+//! user state that layers over configuration for presentation choices, and [`state_file`] keeps the
+//! versioned file in which a client remembers its own arrangement.
 //!
 //! Lightweight tools load configuration with the same semantics as Bcode itself:
 //!
@@ -33,6 +34,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+pub mod state_file;
 pub mod user_state;
 
 /// Default Bcode config file name.
