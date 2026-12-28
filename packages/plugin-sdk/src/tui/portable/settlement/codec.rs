@@ -168,7 +168,7 @@ impl Request {
     /// that are not this contract's.
     pub fn decode_call(bytes: &[u8]) -> Result<Self, LedgerError> {
         use crate::decode_endpoint_request_payload as decode;
-        if bytes.len() > crate::SERVICE_BRIDGE_MAX_REQUEST_BYTES {
+        if bytes.len() > crate::MAX_SERVICE_REQUEST_BYTES {
             return Err(LedgerError::Capacity);
         }
         let invocation = decode_extension_call(bytes)

@@ -102,7 +102,7 @@ impl AuthorFrontend {
                     session_id,
                     ledger: settlement::ResponseLedger::new(
                         session_id,
-                        32 * (MAX_BYTES + crate::SERVICE_BRIDGE_MAX_REQUEST_BYTES + 256),
+                        32 * (MAX_BYTES + crate::MAX_SERVICE_REQUEST_BYTES + 256),
                     )
                     .map_err(|_| failure("invalid frontend settlement session"))?,
                     responses: BTreeMap::new(),

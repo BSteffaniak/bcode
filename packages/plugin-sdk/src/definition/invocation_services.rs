@@ -404,7 +404,7 @@ impl InvocationServices {
 
 /// `outcome` when it fits one call. The service may have had effects either way.
 fn bounded(outcome: ServiceOutcome) -> ServiceOutcome {
-    const MOST: usize = crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES - OUTCOME_FRAME_BYTES;
+    const MOST: usize = crate::MAX_SERVICE_RESPONSE_BYTES - OUTCOME_FRAME_BYTES;
     let size = match &outcome {
         ServiceOutcome::Responded { response } => response.len(),
         ServiceOutcome::Failed { code, message } => code.len() + message.len(),

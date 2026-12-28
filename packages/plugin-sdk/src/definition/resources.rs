@@ -335,7 +335,7 @@ fn encode_response(
         }
         _ => return Err(unavailable()),
     }?;
-    if frame.len() > crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES {
+    if frame.len() > crate::MAX_SERVICE_RESPONSE_BYTES {
         return Err(unavailable());
     }
     Ok(frame)

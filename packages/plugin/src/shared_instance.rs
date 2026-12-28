@@ -473,7 +473,7 @@ impl SharedInstance {
         let reject = || bmux_plugin_sdk::PluginError::ServiceProtocol {
             details: "retained selected extension owner or contract unavailable".to_owned(),
         };
-        if payload.len() > bcode_plugin_sdk::SERVICE_BRIDGE_MAX_REQUEST_BYTES {
+        if payload.len() > bcode_plugin_sdk::MAX_SERVICE_REQUEST_BYTES {
             return Err(reject());
         }
         let state = self.state.lock().map_err(|_| reject())?;
@@ -517,7 +517,7 @@ impl SharedInstance {
                         )
                         .await
                         .map_err(|_| reject())?;
-                    if descriptor.len() > bcode_plugin_sdk::SERVICE_BRIDGE_MAX_RESPONSE_BYTES {
+                    if descriptor.len() > bcode_plugin_sdk::MAX_SERVICE_RESPONSE_BYTES {
                         return Err(reject());
                     }
                     let descriptor: bcode_plugin_sdk::definition::ProductExtensionDescriptor =

@@ -124,10 +124,10 @@ pub type ServiceBridgeCallback =
 /// ABI-safe callback used to wait for host cancellation for at most `timeout_ms`.
 pub type ServiceCancellationWaitCallback = extern "C" fn(u64, *mut c_void) -> bool;
 
-/// Maximum encoded bridge request accepted by the native ABI.
-pub const SERVICE_BRIDGE_MAX_REQUEST_BYTES: usize = 1024 * 1024;
-/// Maximum encoded bridge response accepted by the native ABI.
-pub const SERVICE_BRIDGE_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Largest encoded request of one service or extension call between a host and a plugin.
+pub const MAX_SERVICE_REQUEST_BYTES: usize = 1024 * 1024;
+/// Largest encoded response of one service or extension call between a host and a plugin.
+pub const MAX_SERVICE_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Bridge request completed successfully.
 pub const SERVICE_BRIDGE_STATUS_OK: i32 = 0;
 /// Bridge request or output pointers were invalid.
@@ -748,8 +748,8 @@ impl ServiceBridge {
     ///
     /// Each call is its own correlation scope: the callback must return exactly one matching
     /// response synchronously. Encoded requests are limited to
-    /// [`SERVICE_BRIDGE_MAX_REQUEST_BYTES`] and responses to
-    /// [`SERVICE_BRIDGE_MAX_RESPONSE_BYTES`].
+    /// [`MAX_SERVICE_REQUEST_BYTES`] and responses to
+    /// [`MAX_SERVICE_RESPONSE_BYTES`].
     ///
     /// # Errors
     ///
@@ -764,7 +764,7 @@ impl ServiceBridge {
             return Err(ServiceBridgeError::Cancelled);
         }
         if let Some(owned) = &self.owned {
-            let maximum = SERVICE_BRIDGE_MAX_REQUEST_BYTES;
+            let maximum = MAX_SERVICE_REQUEST_BYTES;
             let request_bytes = bounded_bridge_size(request, maximum)?;
             if request_bytes > maximum {
                 return Err(ServiceBridgeError::RequestTooLarge {
@@ -778,11 +778,11 @@ impl ServiceBridge {
                 return Err(ServiceBridgeError::Cancelled);
             }
             let response = response?;
-            let required = bounded_bridge_size(&response, SERVICE_BRIDGE_MAX_RESPONSE_BYTES)?;
-            if required > SERVICE_BRIDGE_MAX_RESPONSE_BYTES {
+            let required = bounded_bridge_size(&response, MAX_SERVICE_RESPONSE_BYTES)?;
+            if required > MAX_SERVICE_RESPONSE_BYTES {
                 return Err(ServiceBridgeError::ResponseTooLarge {
                     required,
-                    maximum: SERVICE_BRIDGE_MAX_RESPONSE_BYTES,
+                    maximum: MAX_SERVICE_RESPONSE_BYTES,
                 });
             }
             return Ok(response);
@@ -790,13 +790,13 @@ impl ServiceBridge {
         let callback = self.callback.ok_or(ServiceBridgeError::Unavailable)?;
         let encoded = serde_json::to_vec(request)
             .map_err(|error| ServiceBridgeError::Encode(error.to_string()))?;
-        if encoded.len() > SERVICE_BRIDGE_MAX_REQUEST_BYTES {
+        if encoded.len() > MAX_SERVICE_REQUEST_BYTES {
             return Err(ServiceBridgeError::RequestTooLarge {
                 actual: encoded.len(),
-                maximum: SERVICE_BRIDGE_MAX_REQUEST_BYTES,
+                maximum: MAX_SERVICE_REQUEST_BYTES,
             });
         }
-        let mut output = vec![0; SERVICE_BRIDGE_MAX_RESPONSE_BYTES];
+        let mut output = vec![0; MAX_SERVICE_RESPONSE_BYTES];
         let mut output_len = 0;
         let status = callback(
             encoded.as_ptr(),
@@ -810,11 +810,11 @@ impl ServiceBridge {
             return Err(ServiceBridgeError::Cancelled);
         }
         if status == SERVICE_BRIDGE_STATUS_RESPONSE_TOO_LARGE
-            || output_len > SERVICE_BRIDGE_MAX_RESPONSE_BYTES
+            || output_len > MAX_SERVICE_RESPONSE_BYTES
         {
             return Err(ServiceBridgeError::ResponseTooLarge {
                 required: output_len,
-                maximum: SERVICE_BRIDGE_MAX_RESPONSE_BYTES,
+                maximum: MAX_SERVICE_RESPONSE_BYTES,
             });
         }
         if status != SERVICE_BRIDGE_STATUS_OK {
@@ -1948,7 +1948,7 @@ mod tests {
             (&raw const requests).cast_mut().cast::<c_void>(),
             ServiceCancellation::default(),
         );
-        let request = nested_request(&"x".repeat(super::SERVICE_BRIDGE_MAX_REQUEST_BYTES));
+        let request = nested_request(&"x".repeat(super::MAX_SERVICE_REQUEST_BYTES));
 
         assert!(matches!(
             bridge.request(&request),

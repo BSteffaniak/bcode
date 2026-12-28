@@ -383,13 +383,13 @@ impl ProductExtensions {
     }
     async fn invoke_raw(&self, contract: &str, payload: Vec<u8>) -> PluginResult<Vec<u8>> {
         self.port.ensure_active()?;
-        if payload.len() > crate::SERVICE_BRIDGE_MAX_REQUEST_BYTES {
+        if payload.len() > crate::MAX_SERVICE_REQUEST_BYTES {
             return Err(PluginCommandError::invalid_arguments(
                 "extension request exceeds bound",
             ));
         }
         let bytes = self.port.invoke(contract.to_owned(), payload).await?;
-        if bytes.len() > crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES {
+        if bytes.len() > crate::MAX_SERVICE_RESPONSE_BYTES {
             return Err(PluginCommandError::failed(
                 "extension response exceeds bound; operation must not be replayed",
             ));
@@ -453,7 +453,7 @@ impl ProductExtensions {
         };
         #[cfg(not(feature = "tui"))]
         let expected = 1;
-        if version != expected || payload.len() > crate::SERVICE_BRIDGE_MAX_REQUEST_BYTES {
+        if version != expected || payload.len() > crate::MAX_SERVICE_REQUEST_BYTES {
             return Err(PluginCommandError::invalid_arguments(
                 "extension version or request bound mismatch",
             ));
@@ -463,7 +463,7 @@ impl ProductExtensions {
             .port
             .invoke_with_host(contract.to_owned(), payload, host)
             .await?;
-        if response.len() > crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES {
+        if response.len() > crate::MAX_SERVICE_RESPONSE_BYTES {
             return Err(PluginCommandError::failed(
                 "extension response exceeds bound; do not replay",
             ));

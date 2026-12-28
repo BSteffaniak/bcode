@@ -62,7 +62,7 @@ impl SelectedCliExtension {
             plugin_id: plugin.manifest().id.clone(),
             source_path,
             extension: Arc::new(ProductCliExtension(plugin.product_extensions()?)),
-            max_response_bytes: bcode_plugin_sdk::SERVICE_BRIDGE_MAX_RESPONSE_BYTES,
+            max_response_bytes: bcode_plugin_sdk::MAX_SERVICE_RESPONSE_BYTES,
         })
     }
 

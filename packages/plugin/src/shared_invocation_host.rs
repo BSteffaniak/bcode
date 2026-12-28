@@ -250,7 +250,7 @@ impl InvocationDispatch {
                 .map_err(|_| protocol("invocation activation unavailable"))?
                 != binding.activation
             || request.capability != invocation_host::CAPABILITY
-            || request.payload.len() > bcode_plugin_sdk::SERVICE_BRIDGE_MAX_REQUEST_BYTES
+            || request.payload.len() > bcode_plugin_sdk::MAX_SERVICE_REQUEST_BYTES
             || (request.interface != invocation_host::contract::INTERFACE_ID_STR
                 && request.interface != invocation_host::settings_contract::INTERFACE_ID_STR
                 && !invocation_services::serves(request.interface))
@@ -1049,8 +1049,7 @@ mod tests {
             foreign.capability = "bcode.other".into();
             assert!(host.invoke_async(&invocation, foreign).await.is_err());
         }
-        let [oversized, ..] =
-            hosted_calls(vec![0; bcode_plugin_sdk::SERVICE_BRIDGE_MAX_REQUEST_BYTES]);
+        let [oversized, ..] = hosted_calls(vec![0; bcode_plugin_sdk::MAX_SERVICE_REQUEST_BYTES]);
         assert!(
             host.invoke_async(&invocation, oversized).await.is_err(),
             "one call carries at most the request bound"

@@ -29,8 +29,8 @@ mod shared_native;
 mod test_backend;
 
 use bcode_plugin_sdk::{
-    CURRENT_PLUGIN_ABI_VERSION, NativeEventContext, NativeServiceContext, PluginConfigContext,
-    PluginEvent, SERVICE_BRIDGE_MAX_REQUEST_BYTES, SERVICE_BRIDGE_MAX_RESPONSE_BYTES,
+    CURRENT_PLUGIN_ABI_VERSION, MAX_SERVICE_REQUEST_BYTES, MAX_SERVICE_RESPONSE_BYTES,
+    NativeEventContext, NativeServiceContext, PluginConfigContext, PluginEvent,
     SERVICE_BRIDGE_STATUS_CANCELLED, SERVICE_BRIDGE_STATUS_FAILED,
     SERVICE_BRIDGE_STATUS_INVALID_ARGUMENT, SERVICE_BRIDGE_STATUS_OK,
     SERVICE_BRIDGE_STATUS_RESPONSE_TOO_LARGE, ServiceBridgeRequest, ServiceBridgeResponse,
@@ -245,7 +245,7 @@ extern "C" fn service_bridge_callback(
     if request_ptr.is_null()
         || output_len.is_null()
         || user_data.is_null()
-        || request_len > SERVICE_BRIDGE_MAX_REQUEST_BYTES
+        || request_len > MAX_SERVICE_REQUEST_BYTES
     {
         return SERVICE_BRIDGE_STATUS_INVALID_ARGUMENT;
     }
@@ -297,7 +297,7 @@ fn service_bridge_callback_with_state(
     unsafe {
         *output_len = encoded.len();
     }
-    if encoded.len() > SERVICE_BRIDGE_MAX_RESPONSE_BYTES
+    if encoded.len() > MAX_SERVICE_RESPONSE_BYTES
         || output_ptr.is_null()
         || output_capacity < encoded.len()
     {

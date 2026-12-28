@@ -147,7 +147,7 @@ impl crate::ProductHostBridge for LargeHostReply {
         Ok(crate::ServiceBridgeResponse::Service(
             bcode_tool::ToolInvocationServiceResolution::Failed {
                 code: "large".to_owned(),
-                message: "x".repeat(crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES + 1),
+                message: "x".repeat(crate::MAX_SERVICE_RESPONSE_BYTES + 1),
             },
         ))
     }

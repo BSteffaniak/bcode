@@ -786,7 +786,7 @@ impl CompletionEffectRecord {
             .invoke(wire::settlement::CONTRACT, payload)
             .await
             .map_err(|_| "frontend settlement requires recovery; do not replay")?;
-        if bytes.len() > bcode_plugin_sdk::SERVICE_BRIDGE_MAX_RESPONSE_BYTES {
+        if bytes.len() > bcode_plugin_sdk::MAX_SERVICE_RESPONSE_BYTES {
             return Err("frontend settlement response exceeds budget");
         }
         wire::settlement::Response::decode(&bytes)

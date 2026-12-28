@@ -263,7 +263,7 @@ pub fn product_invocation(
             &request,
         ))
         .map_err(|_| unavailable("Bcode invocation context unavailable"))?;
-    if bytes.len() > crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES {
+    if bytes.len() > crate::MAX_SERVICE_RESPONSE_BYTES {
         return Err(unavailable("Bcode invocation context exceeds bound"));
     }
     let settings = invocation_host::decode_settings(&bytes)
@@ -609,7 +609,7 @@ impl FrontendComponent {
 fn encode_extension(value: &impl Serialize) -> PluginResult<Vec<u8>> {
     let encoded = serde_json::to_vec(value)
         .map_err(|_| PluginCommandError::failed("component response encoding failed"))?;
-    if encoded.len() > crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES {
+    if encoded.len() > crate::MAX_SERVICE_RESPONSE_BYTES {
         return Err(PluginCommandError::failed(
             "component response exceeds bound; do not replay operation",
         ));
@@ -723,7 +723,7 @@ where
 {
     let encoded = crate::cli_extension::response_frame::<E>(response)
         .map_err(|_| PluginCommandError::failed("component response encoding failed"))?;
-    if encoded.len() > crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES {
+    if encoded.len() > crate::MAX_SERVICE_RESPONSE_BYTES {
         return Err(PluginCommandError::failed(
             "component response exceeds bound; do not replay operation",
         ));
@@ -748,7 +748,7 @@ impl PluginInstance for FrontendComponent {
         payload: Vec<u8>,
     ) -> PluginFuture<'_, PluginResult<Vec<u8>>> {
         Box::pin(async move {
-            if payload.len() > crate::SERVICE_BRIDGE_MAX_REQUEST_BYTES {
+            if payload.len() > crate::MAX_SERVICE_REQUEST_BYTES {
                 return Err(PluginCommandError::invalid_arguments(
                     "component request exceeds bound",
                 ));

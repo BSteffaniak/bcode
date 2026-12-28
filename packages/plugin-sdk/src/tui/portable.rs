@@ -95,7 +95,7 @@ const MAX_SURFACES: usize = 128;
 /// Bounds of the messages of one drain; the oldest and longer rests are left out.
 const MAX_MESSAGES: usize = 32;
 const MAX_MESSAGE_BYTES: usize = 1024;
-const MAX_BYTES: usize = crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES;
+const MAX_BYTES: usize = crate::MAX_SERVICE_RESPONSE_BYTES;
 
 /// One configured keymap lookup, including an explicit unbound override.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1232,7 +1232,7 @@ impl ProductComponentExtension for AuthorFrontend {
             if call.cancellation.is_cancelled() {
                 return Err(failure("frontend operation cancelled"));
             }
-            if payload.len() > crate::SERVICE_BRIDGE_MAX_REQUEST_BYTES {
+            if payload.len() > crate::MAX_SERVICE_REQUEST_BYTES {
                 return Err(failure("frontend request exceeds budget"));
             }
             if self.tasks.failed.load(Ordering::Acquire) {

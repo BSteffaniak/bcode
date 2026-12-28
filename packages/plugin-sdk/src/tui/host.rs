@@ -476,7 +476,7 @@ mod wire {
     }
 }
 /// Maximum callback bytes.
-pub const MAX_BYTES: usize = crate::SERVICE_BRIDGE_MAX_REQUEST_BYTES;
+pub const MAX_BYTES: usize = crate::MAX_SERVICE_REQUEST_BYTES;
 /// One TUI host callback, as the operation it is sent as ([`Request::call`]).
 #[derive(Debug, Clone)]
 pub enum Request {

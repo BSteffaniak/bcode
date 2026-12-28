@@ -15,7 +15,7 @@ use std::path::Path;
 pub const MAX_PATHS: usize = 4_096;
 
 /// Bytes of paths asked for at once. Encoded, they stay below the limit of a nested call.
-const MAX_PATH_BYTES: usize = crate::SERVICE_BRIDGE_MAX_REQUEST_BYTES / 8;
+const MAX_PATH_BYTES: usize = crate::MAX_SERVICE_REQUEST_BYTES / 8;
 
 /// Select the absolute `paths` that the running tool call may read, in their order.
 ///
