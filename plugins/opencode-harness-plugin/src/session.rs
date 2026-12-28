@@ -1033,16 +1033,17 @@ impl Session {
 
     /// Whether `OpenCode` has the message `id`, delivered or not. `None` if it does not say.
     fn has_message(&self, id: &str) -> Option<bool> {
-        if self.is_delivered(id)? {
+        // A message moves from the inbox to the conversation. Looked for in this order, it cannot
+        // be missed because it moves in between.
+        let inbox = self.server.get(&self.path("/inbox"), &[]).ok();
+        let waits = inbox
+            .as_ref()
+            .and_then(|inbox| inbox["data"].as_array())
+            .map(|items| items.iter().any(|item| item["id"] == id));
+        if waits == Some(true) || self.is_delivered(id)? {
             return Some(true);
         }
-        let inbox = self.server.get(&self.path("/inbox"), &[]).ok()?;
-        Some(
-            inbox["data"]
-                .as_array()?
-                .iter()
-                .any(|item| item["id"] == id),
-        )
+        waits
     }
 
     fn is_delivered(&self, id: &str) -> Option<bool> {
