@@ -432,9 +432,12 @@ pub async fn act(
     let machine = match machines[..] {
         [] => None,
         [name] => Some(find(providers, name).await?),
-        [first, second, ..] => {
+        _ => {
+            let words: Vec<_> = machines.iter().map(|word| &***word).collect();
             return Err(format!(
-                "an action is for one machine, and {first} and {second} are two"
+                "name one machine: {} are taken for names. What an action needs is given as \
+                 NAME=VALUE, as `bcode machine action` shows",
+                words.join(" and ")
             ));
         }
     };
