@@ -609,7 +609,7 @@ as no:
 
 * It was made from this computer for the same project and profile, and Bcode gave it its name. One that you named is
   only taken after `bcode machine reuse NAME`; `--never` keeps one from being taken. One that was given `--instructions`
-  is not taken, nor one with an `--agent` or `--model` of its own unless the new task names the same.
+  is not taken, nor one with a `--harness` or `--model` of its own unless the new task names the same.
 * No agent works, asks or waits there, no session or terminal is open, and no `bcode machine run` goes on.
 * No program runs there that an agent or you left running, such as a benchmark. A new machine remembers what runs on
   it, and anything else but Bcode and its agents counts. So does a program that the system started since.
@@ -685,7 +685,8 @@ need = { processors = 4, memory_gb = 8 }
 * **They hold for what this computer starts** and do not know other computers. Where a provider does not end its
   machines by itself, they are estimates, and `place --why` says so.
 * **What you type wins:** a target or provider that you name for one start is used, and rules against it are warnings.
-  With a group, the limits hold, and always when a start waited and begins in the background. They also hold for a `provider` or `target` in the settings, and for what an agent
+  With a group, the limits hold, and always when a start waited and begins in the background. They also hold for
+  a `provider` or `target` in the settings, and for what an agent
   of Bcode types, as do `repositories` and `within_plan`. A plan of which nothing is known pays for nothing.
 * **What a project's last tasks used helps to choose the size**, with the same profile. When at least three are known
   and none used more than half of the processors, memory and disk of a cheaper size, a new machine gets that one.
@@ -968,7 +969,8 @@ when something changed, and twice shortly before the end.
   branches and stashes that no remote has and with staged, changed and new files; and the sessions of
   Bcode, Claude Code and Codex. What Git ignores is not, nor is anything outside of checkouts.
   Checkouts in hidden, `target` or `node_modules` directories are not looked for, except for worktrees of those
-  that are found. A worktree outside of the home directory is not saved, which is told when it has something. When the home
+  that are found. A worktree outside of the home directory is not saved, which is told when it has something.
+  When the home
   directory is itself a checkout, new files in it are only saved once they are staged.
 * **Work in progress moves on by itself.** When an agent is working or a session is open fifteen minutes
   before the end, Bcode chooses a place for the next machine and gets it ready, while the agent works
