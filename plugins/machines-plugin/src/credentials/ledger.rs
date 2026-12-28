@@ -120,11 +120,12 @@ pub fn note(fingerprint: &str, note: impl Fn(&mut Entry)) -> Result<(), String> 
     })
 }
 
-/// No other command makes, replaces or ends a credential until the file is dropped.
-pub fn alone() -> Result<File, String> {
+/// No other command makes, replaces or ends a credential until this is dropped.
+pub fn alone() -> Result<record::Locked, String> {
     let (_, lock) = lock("work.lock")?;
     lock.try_lock()
         .map_err(|_| "another command is changing the credentials of machines".to_owned())?;
+    let lock = record::Locked::new(lock);
     // One that was killed may have left a secret in a temporary file. Only who has the lock makes any.
     for entry in std::fs::read_dir(directory())
         .into_iter()

@@ -12,6 +12,7 @@ use bcode_session_models::SessionId;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
@@ -382,6 +383,25 @@ pub fn rename(provider: &Provider<'_>, old: &Machine, new: &Machine) -> Result<b
     Ok(true)
 }
 
+/// A file whose lock ends with this. Closing the file alone may end it later: a program that another
+/// thread is just starting has the file too, until that program runs.
+#[derive(Debug)]
+pub struct Locked(File);
+
+impl Locked {
+    /// This file, which is locked already.
+    pub const fn new(file: File) -> Self {
+        Self(file)
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        // Closing it ends the lock too, if a little later.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Nobody else on this computer changes a record until the file is dropped.
 fn alone() -> Result<std::fs::File, String> {
     let path = directory().join("records.lock");
@@ -434,6 +454,22 @@ pub fn forget(provider: &str, id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_ends_with_its_holder_though_another_program_has_the_file() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("lock");
+        let file = File::create(&path).expect("file");
+        file.lock().expect("locked");
+        // As a program has it that is just being started.
+        let theirs = file.try_clone().expect("the same file");
+        let held = Locked::new(file);
+        let next = File::create(&path).expect("file");
+        assert!(next.try_lock().is_err());
+        drop(held);
+        assert!(next.try_lock().is_ok());
+        drop(theirs);
+    }
 
     #[test]
     fn a_name_tells_whom_to_ask() {

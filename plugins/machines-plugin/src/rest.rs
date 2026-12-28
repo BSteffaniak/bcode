@@ -13,7 +13,7 @@ use crate::{
     config::{MachinesConfig, Settings},
     idle::{self, Idle},
     providers::{Provider, Providers},
-    record::{self, Known, Record},
+    record::{self, Known, Locked, Record},
     work::{self, InUse, Limited, LookedOver, USUAL_LIFE},
 };
 use bcode_client::BcodeClient;
@@ -204,7 +204,7 @@ pub fn unused_since(provider: &Provider<'_>, machine: &Machine) -> Option<u64> {
 
 /// Held while this computer uses a machine, which must not stop meanwhile.
 pub struct Used {
-    _file: File,
+    _file: Locked,
 }
 
 fn use_file(provider: &str, id: &str) -> std::io::Result<File> {
@@ -221,7 +221,9 @@ pub fn using(provider: &str, id: &str) -> Option<Used> {
     let file = use_file(provider, id).ok()?;
     file.lock_shared().ok()?;
     let _ = file.set_modified(SystemTime::now());
-    Some(Used { _file: file })
+    Some(Used {
+        _file: Locked::new(file),
+    })
 }
 
 /// When this computer last began to use a machine, in UNIX seconds, or 0.
@@ -292,7 +294,9 @@ fn start_unused<'a>(
 fn unused(provider: &str, id: &str) -> Option<Used> {
     let file = use_file(provider, id).ok()?;
     file.try_lock().ok()?;
-    Some(Used { _file: file })
+    Some(Used {
+        _file: Locked::new(file),
+    })
 }
 
 /// Look at one machine: stop it if every agent there waits for a usage limit or if nobody has used it
