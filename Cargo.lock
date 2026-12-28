@@ -1922,6 +1922,7 @@ dependencies = [
  "bcode_openai_compatible_provider_plugin",
  "bcode_opencode_harness_plugin",
  "bcode_opencode_session_import_plugin",
+ "bcode_oracle_plugin",
  "bcode_page_plugin",
  "bcode_pi_session_import_plugin",
  "bcode_plugin",
@@ -3616,6 +3617,27 @@ dependencies = [
  "switchy_database",
  "switchy_database_connection",
  "tempfile",
+]
+
+[[package]]
+name = "bcode_oracle_plugin"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "base64 0.22.1",
+ "bcode_config",
+ "bcode_confined_fs",
+ "bcode_machine_contract_tests",
+ "bcode_machine_models",
+ "bcode_machine_ssh",
+ "bcode_plugin_sdk",
+ "bmux_plugin_sdk",
+ "chrono",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 1.2.2+spec-1.1.0",
 ]
 
 [[package]]

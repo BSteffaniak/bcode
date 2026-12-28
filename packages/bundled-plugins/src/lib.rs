@@ -162,6 +162,8 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(github_agents_plugin());
     #[cfg(feature = "static-bundled-github-machines-plugin")]
     plugins.push(github_machines_plugin());
+    #[cfg(feature = "static-bundled-oracle-plugin")]
+    plugins.push(oracle_plugin());
     #[cfg(feature = "static-bundled-s3-store-plugin")]
     plugins.push(s3_store_plugin());
     #[cfg(feature = "static-bundled-sprites-plugin")]
@@ -289,6 +291,14 @@ fn github_machines_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_github_machines_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_github_machines_plugin::cli_registration)
+}
+
+#[cfg(feature = "static-bundled-oracle-plugin")]
+fn oracle_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
+        bcode_oracle_plugin::PLUGIN_MANIFEST,
+        bcode_oracle_plugin::plugin_definition,
+    )
 }
 
 #[cfg(feature = "static-bundled-s3-store-plugin")]

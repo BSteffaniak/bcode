@@ -199,43 +199,46 @@ answer, and once with one that never gets the request.
 "No" means that `bcode machine` says why, in the words of the provider. The names are those of the
 abilities, or of the commands of `bcode machine`.
 
-| What a user needs | Before | boat | codespaces | github | ssh | sprites |
-| --- | --- | --- | --- | --- | --- | --- |
-| Sign in: `login` | with the service's tool | added | added | added | No: `ssh` uses your keys | added, with a token that makes a narrower one |
-| Sign out: `logout` | with the service's tool | added | No: other work uses the sign-in of `gh` too | No: other work uses the sign-in of `gh` too | No: there is none | added |
-| Whether it works: `providers --check` | – | added | added | added, with each repository's workflow | added, asks every computer | added |
-| Create, with a size | present | present, sizes now listed | added, with what GitHub offers for the repository | present, sizes now listed | `add` instead | present, sizes listed |
-| Create in a place: `--place` | as `--project` | No: the service has one | as `--project`, else the repository of the checkout, else GitHub's blank template | present, repositories now listed | – | No: the service has one |
-| State, and why it stopped | the state | the reason added | added | present | present | present, with lost memory |
-| Name: `rename` | – | added | added | No: set when it is created | added | No: the service takes a name once |
-| Time left: `list`, `status` | present | present | No: it is counted from the last use. The state says how. | present | no limit | No: looking would wake it |
-| Hours or money left, and the rate: `status` | present | present | added, as core-hours | No: GitHub does not tell | no limit | No: Fly.io does not tell |
-| Used by one machine: `usage` | – | added | No: counted for the account | No: counted for the account | No: nobody counts | added, with an estimate of the money |
-| A limit at the service: `limit`, `login`, `create`, `providers --check` | – | No | added, as a question and an action. What only you can see is told as what you said | No | No | No |
-| Extend | present | present, 30 days at once | No: set when it is created, 4 hours without use at most | No: set when it is created, 6 hours at most | – | present: for how long agents keep it awake |
-| Stop and start | present | present | added, and GitHub stops it when it is not used | No: a runner keeps nothing | No: it is yours | stops when asked, starts by itself |
-| Asleep, apart from off: `list`, `status` | – | No: a machine is on or off | No: a machine is on or off | No | No | added |
-| Bring back: `recover` | – | added | No: stop it and start it | No: create another | No: it is yours | No: nothing to bring back |
-| How long a disk is kept: `list`, `status` | – | added, 14 days at least | added, 7 days unless `keep_days` says otherwise | No: a runner keeps nothing | for ever | for ever |
-| Keep it longer | – | `start` it, or `snapshot save` | `start` it | `continue` its work | – | – |
-| Copy a machine: `create --copy-of` | present | present | No | No | No | added, in the size of its source |
-| Snapshots: `snapshot`, `create --snapshot` | – | added | No | No | No | No: a copy does it |
-| Commands, a shell: `run`, `shell`, `open` | present | present | added | present | present | present |
-| Copy files: `copy` | – | added | added | added | added | added |
-| Logs: `logs` | – | added, commands of 24 hours | added, how it was made | added, the run's steps and log | No: `run` shows its own | No: `run` shows its own |
-| Delete | present | present | added | present | takes it off the list | present |
+| What a user needs | Before | boat | codespaces | github | ssh | sprites | oracle |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Sign in: `login` | with the service's tool | added | added | added | No: `ssh` uses your keys | added, with a token that makes a narrower one | added, in the browser |
+| Sign out: `logout` | with the service's tool | added | No: other work uses the sign-in of `gh` too | No: other work uses the sign-in of `gh` too | No: there is none | added | No: it is the sign-in of `oci` |
+| Whether it works: `providers --check` | – | added | added | added, with each repository's workflow | added, asks every computer | added | added, with whether it is known what is free |
+| Create, with a size | present | present, sizes now listed | added, with what GitHub offers for the repository | present, sizes now listed | `add` instead | present, sizes listed | added, sizes listed |
+| Create in a place: `--place` | as `--project` | No: the service has one | as `--project`, else the repository of the checkout, else GitHub's blank template | present, repositories now listed | – | No: the service has one | No: the home region, where it is free |
+| State, and why it stopped | the state | the reason added | added | present | present | present, with lost memory | present |
+| Name: `rename` | – | added | added | No: set when it is created | added | No: the service takes a name once | added |
+| Time left: `list`, `status` | present | present | No: it is counted from the last use. The state says how. | present | no limit | No: looking would wake it | no limit |
+| Hours or money left, and the rate: `status` | present | present | added, as core-hours | No: GitHub does not tell | no limit | No: Fly.io does not tell | No: `providers` tells what is free |
+| Used by one machine: `usage` | – | added | No: counted for the account | No: counted for the account | No: nobody counts | added, with an estimate of the money | No: Oracle tells it late |
+| A limit at the service: `limit`, `login`, `create`, `providers --check` | – | No | added, as a question and an action. What only you can see is told as what you said | No | No | No | No |
+| Extend | present | present, 30 days at once | No: set when it is created, 4 hours without use at most | No: set when it is created, 6 hours at most | – | present: for how long agents keep it awake | No: there is no time limit |
+| Stop and start | present | present | added, and GitHub stops it when it is not used | No: a runner keeps nothing | No: it is yours | stops when asked, starts by itself | present |
+| Asleep, apart from off: `list`, `status` | – | No: a machine is on or off | No: a machine is on or off | No | No | added | No: a machine is on or off |
+| Bring back: `recover` | – | added | No: stop it and start it | No: create another | No: it is yours | No: nothing to bring back | added |
+| How long a disk is kept: `list`, `status` | – | added, 14 days at least | added, 7 days unless `keep_days` says otherwise | No: a runner keeps nothing | for ever | for ever | until you delete it, unless Oracle takes it back |
+| Keep it longer | – | `start` it, or `snapshot save` | `start` it | `continue` its work | – | – | – |
+| Copy a machine: `create --copy-of` | present | present | No | No | No | added, in the size of its source | No: a copy needs more disk than is free |
+| Snapshots: `snapshot`, `create --snapshot` | – | added | No | No | No | No: a copy does it | No: few are free |
+| Commands, a shell: `run`, `shell`, `open` | present | present | added | present | present | present | present |
+| Copy files: `copy` | – | added | added | added | added | added | added |
+| Logs: `logs` | – | added, commands of 24 hours | added, how it was made | added, the run's steps and log | No: `run` shows its own | No: `run` shows its own | No: Oracle keeps none |
+| Delete | present | present | added | present | takes it off the list | present | present |
 
 For the choice of a place:
 
-| Interface | boat | codespaces | github | ssh | sprites |
-| --- | --- | --- | --- | --- | --- |
-| `machine-sizes/v1` | Processors, memory, disk and price of the sizes that the plan has. The price is boat's own answer. A machine stops at its end. | Processors, memory and disk as GitHub tells them for the repository, and its list prices of December 2026. Nothing about its end, as GitHub ends none at a time. Only for that repository, as GitHub's terms say. | The usual runners, which are larger in a public repository, and free there. Elsewhere the price is not known. A machine stops at its end. | No | Processors, memory, disk, and the list prices of processors, memory and disk. The most for an hour has a guess for writing to the disk. A machine sleeps at its end. |
-| `machine-room/v1` | Running machines of the account and the most there can be, complete | Running codespaces of the account, complete, without the most there can be, as GitHub tells none. The free core-hours of the month, unless `allow_paid` is set: each machine takes what it can use until GitHub stops it after 12 hours. | Jobs of the owner in the repositories in use, and those on macOS apart. GitHub tells no limit and no jobs of other repositories. | No | No: Fly.io does not tell |
-| `machine-attempts/v1` | By a label. A copy that boat does not rename keeps its first name | By a mark in the name. Bcode shortens a name that is too long | By the name of the run, with a workflow that has the input `attempt` | No | No: the limited token may put no mark on a sprite |
+| Interface | boat | codespaces | github | ssh | sprites | oracle |
+| --- | --- | --- | --- | --- | --- | --- |
+| `machine-sizes/v1` | Processors, memory, disk and price of the sizes that the plan has. The price is boat's own answer. A machine stops at its end. | Processors, memory and disk as GitHub tells them for the repository, and its list prices of December 2026. Nothing about its end, as GitHub ends none at a time. Only for that repository, as GitHub's terms say. | The usual runners, which are larger in a public repository, and free there. Elsewhere the price is not known. A machine stops at its end. | No | Processors, memory, disk, and the list prices of processors, memory and disk. The most for an hour has a guess for writing to the disk. A machine sleeps at its end. | Processors, memory and disk, on ARM. Free, or with `paid` the list price where nothing free is left. Nothing happens at its end. |
+| `machine-room/v1` | Running machines of the account and the most there can be, complete | Running codespaces of the account, complete, without the most there can be, as GitHub tells none. The free core-hours of the month, unless `allow_paid` is set: each machine takes what it can use until GitHub stops it after 12 hours. | Jobs of the owner in the repositories in use, and those on macOS apart. GitHub tells no limit and no jobs of other repositories. | No | No: Fly.io does not tell | What is always free: processors, memory, disk, and the hours of this month, with everything the account uses. A pool that cannot be read is not complete, and then nothing is made. |
+| `machine-attempts/v1` | By a label. A copy that boat does not rename keeps its first name | By a mark in the name. Bcode shortens a name that is too long | By the name of the run, with a workflow that has the input `attempt` | No | No: the limited token may put no mark on a sprite | By a tag, and a retry token for each part of the region |
 
 **Why `ssh` has none of them.** They are about a machine that is made: which size to take, whether there is a
 place, what it costs, and whether it was made. Here `create` only adds a computer that exists. It has no sizes,
 nobody charges for it, and adding it again finds it on the list.
+
+**What `oracle` tells besides.** It serves `machine-reclaim/v1`, as Oracle takes back free machines that are idle for
+a week. Work there is saved by itself when there is a store.
 
 **What `sprites` lacks for it.** Without `machine-attempts/v1`, nobody can tell for certain that a failed `create` made
 no sprite. So Bcode stops there, and tries no other place.

@@ -1,0 +1,66 @@
+id      = "bcode.oracle"
+name    = "Bcode Oracle Cloud Machines"
+version = "0.0.1"
+
+[[services]]
+class        = "service"
+description  = "Remote machines on Oracle Cloud"
+interface_id = "machine-provider/v1"
+name         = "Oracle Machines"
+
+[[services]]
+class        = "service"
+description  = "What Oracle Cloud can do"
+interface_id = "machine-offers/v1"
+name         = "Oracle Abilities"
+
+[[services]]
+class        = "service"
+description  = "The sign-in at Oracle Cloud"
+interface_id = "machine-account/v1"
+name         = "Oracle Account"
+
+[[services]]
+class        = "service"
+description  = "Whether a sign-in at Oracle Cloud is missing"
+interface_id = "machine-sign-in/v1"
+name         = "Oracle Sign-in"
+
+[[services]]
+class        = "service"
+description  = "Names of Oracle Cloud machines, and bringing them back"
+interface_id = "machine-care/v1"
+name         = "Oracle Care"
+
+[[services]]
+class        = "service"
+description  = "What Oracle Cloud sizes have and cost"
+interface_id = "machine-sizes/v1"
+name         = "Oracle Sizes"
+
+[[services]]
+class        = "service"
+description  = "What is left of Always Free"
+interface_id = "machine-room/v1"
+name         = "Oracle Room"
+
+[[services]]
+class        = "service"
+description  = "Creates an Oracle Cloud machine at most once"
+interface_id = "machine-attempts/v1"
+name         = "Oracle Attempts"
+
+[[services]]
+class        = "service"
+description  = "When Oracle takes back free machines"
+interface_id = "machine-reclaim/v1"
+name         = "Oracle Reclaim"
+
+[concurrency]
+max  = 8
+type = "limited"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_oracle_plugin.dylib"
+type        = "native"

@@ -52,6 +52,7 @@ bcode_open_plugin                       = { workspace = true, optional = true }
 bcode_openai_compatible_provider_plugin = { workspace = true, optional = true }
 bcode_opencode_harness_plugin           = { workspace = true, optional = true }
 bcode_opencode_session_import_plugin    = { workspace = true, optional = true }
+bcode_oracle_plugin                     = { workspace = true, optional = true }
 bcode_page_plugin                       = { workspace = true, optional = true }
 bcode_pi_session_import_plugin          = { workspace = true, optional = true }
 bcode_plugin                            = { workspace = true }
@@ -197,6 +198,7 @@ static-bundled-opencode-harness-plugin = ["dep:bcode_opencode_harness_plugin"]
 static-bundled-opencode-session-import-plugin = [
     "dep:bcode_opencode_session_import_plugin",
 ]
+static-bundled-oracle-plugin = ["dep:bcode_oracle_plugin"]
 static-bundled-page-plugin = ["bcode_page_plugin/tui", "dep:bcode_page_plugin"]
 static-bundled-pi-session-import-plugin = ["dep:bcode_pi_session_import_plugin"]
 static-bundled-s3-store-plugin = ["dep:bcode_s3_store_plugin"]
@@ -247,6 +249,7 @@ static-bundled-plugins-without-lua = [
     "static-bundled-codespaces-plugin",
     "static-bundled-github-agents-plugin",
     "static-bundled-github-machines-plugin",
+    "static-bundled-oracle-plugin",
     "static-bundled-s3-store-plugin",
     "static-bundled-sprites-plugin",
     "static-bundled-ssh-plugin",

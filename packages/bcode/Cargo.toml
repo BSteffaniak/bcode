@@ -295,6 +295,10 @@ static-bundled-machines-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-machines-plugin",
 ]
+static-bundled-oracle-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-oracle-plugin",
+]
 static-bundled-page-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-page-plugin",
