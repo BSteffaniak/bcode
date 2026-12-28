@@ -44,6 +44,13 @@ pub struct Service {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Manager {
     /// The user's own, or that of the system for its administrator.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "only Linux has it, and its text is tested everywhere"
+        )
+    )]
     Systemd { of_user: bool },
     #[cfg_attr(
         not(target_os = "macos"),
@@ -109,6 +116,14 @@ impl Manager {
     ///
     /// # Errors
     /// There is none, with the reason.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            clippy::missing_const_for_fn,
+            clippy::unnecessary_wraps,
+            reason = "only Linux has to ask for it"
+        )
+    )]
     pub fn here() -> Result<Self, String> {
         #[cfg(target_os = "macos")]
         return Ok(Self::Launchd);
