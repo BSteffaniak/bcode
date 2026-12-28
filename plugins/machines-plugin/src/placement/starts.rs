@@ -1500,6 +1500,17 @@ impl Starts {
         })
     }
 
+    /// No work moves on to this machine, which stays for another reason.
+    pub fn stays_alone(&self, next: &Start, note: &str) -> Result<(), String> {
+        let Some(id) = &next.machine else {
+            return Ok(());
+        };
+        self.follow(&next.commitment.provider, id, |start| {
+            start.moves = None;
+            start.note = Some(note.to_owned());
+        })
+    }
+
     /// Those whose machine is gone from here though its work was to move on to them.
     pub fn orphans(&self) -> Vec<Moves> {
         let starts = self.read().starts.into_iter();

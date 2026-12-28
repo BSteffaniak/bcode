@@ -14,7 +14,7 @@ use crate::{
     },
     providers::{Provider, Providers, seconds},
     record::{self, Known, Record, Refused, TookOver},
-    rest, setup, stores,
+    rest, setup, stores, unsaved,
     work::{self, InUse, Work},
 };
 use bcode_client::BcodeClient;
@@ -32,6 +32,8 @@ const CHOOSE: u64 = 15 * 60;
 const EARLY: u64 = 4 * 60;
 /// How many times in a row the next machine may not be right for the work, which takes over an hour.
 const MOST_REFUSED: u32 = 10;
+/// How long it may take to find out whether somebody uses the next machine.
+const LOOK_WITHIN: Duration = Duration::from_mins(2);
 /// How long it may take to bring the next machine up to date. One that hangs is tried again.
 const UP_TO_DATE_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 10 * 60 });
 
@@ -120,7 +122,39 @@ fn take_choices(new: &mut Record, old: &Record) {
     new.no_copy.extend(old.no_copy.iter().cloned());
 }
 
-/// The work of a machine does not move on, so that nobody needs the one after it.
+/// Why nobody may delete a machine that was made for work to move on to: something is there that would
+/// be lost. Fails when that cannot be found out.
+async fn in_the_way(
+    owner: &Provider<'_>,
+    machine: &Machine,
+    made_at: u64,
+) -> Result<Option<&'static str>, String> {
+    let look = async {
+        // It may be off since nobody used it for a while.
+        let (_used, machine) = rest::keep_running(owner, machine, For::Moment).await?;
+        let looked = work::look_over(owner, &machine, None).await?;
+        // A copy of another machine has the sessions of that one, which are older.
+        let has_sessions = looked.changed >= made_at || !looked.in_use.is_empty();
+        if has_sessions {
+            return Ok(Some("there are sessions on it"));
+        }
+        if looked.has_terminal {
+            return Ok(Some("somebody has a terminal open there"));
+        }
+        if !looked.is_known {
+            return Err("Bcode there does not tell its sessions".to_owned());
+        }
+        let unsaved = unsaved::on(owner, &machine).await?;
+        Ok((!unsaved.is_empty()).then_some("there is work in its checkouts"))
+    };
+    let found = tokio::time::timeout(LOOK_WITHIN, Box::pin(look)).await;
+    // The connection could keep it awake.
+    owner.leave(&machine.id);
+    found.unwrap_or_else(|_| Err(format!("it did not answer within {}", seconds(LOOK_WITHIN))))
+}
+
+/// The work of a machine does not move on, so that nobody needs the one after it. That one stays when
+/// somebody used it already.
 pub async fn give_up(
     client: &BcodeClient,
     settings: &Settings,
@@ -135,6 +169,17 @@ pub async fn give_up(
     let owner = providers.named(&ready.commitment.provider).await?;
     let id = ready.machine.clone().unwrap_or_default();
     if let Some(machine) = owner.look_up(&id).await? {
+        let name = &machine.name;
+        let why = in_the_way(owner, &machine, ready.at)
+            .await
+            .map_err(|error| {
+                format!("{name} is not deleted, as nobody can tell whether it is used: {error}")
+            })?;
+        if let Some(why) = why {
+            eprintln!("{name}: nothing moves on to it, but it is not deleted: {why}");
+            let note = format!("it was made for other work, and stays, since {why}");
+            return starts.stays_alone(&ready, &note);
+        }
         let (record, config) = settings_of(settings, owner, &machine)?;
         if let Some(note) = setup::disconnect_for_good(owner, &machine, &config).await {
             eprintln!("{}: {note}", machine.name);
@@ -443,8 +488,15 @@ impl Moving<'_, '_> {
         });
         record.moves_on &= !is_last;
         record::save_for(self.work, &record)?;
-        if is_last {
-            self.give_up().await?;
+        if is_last && let Err(error) = self.give_up().await {
+            // Nothing tries that again, so whoever reads why it stopped has to know.
+            let why = format!("{why}\n{error}");
+            record.refused = Some(Refused {
+                tries,
+                why: why.clone(),
+            });
+            record::save_for(self.work, &record)?;
+            return Ok(why);
         }
         Ok(why)
     }

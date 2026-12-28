@@ -234,8 +234,12 @@ pub async fn go_on(
         None => running(providers, name, arguments.target.is_some()).await?,
     };
     if has_ended {
-        // What the background would do, the user does.
-        next::give_up(client, settings, providers, &work.provider, &work.machine).await?;
+        // What the background would do, the user does. That goes on, whatever becomes of the machine
+        // that was made for it.
+        let gives_up = next::give_up(client, settings, providers, &work.provider, &work.machine);
+        if let Err(error) = gives_up.await {
+            eprintln!("{error}");
+        }
     }
     let target = target_of(&arguments);
     if Named::new(&target).provider.is_some() {

@@ -42,6 +42,8 @@ impl There {
         let mut fleet = Fleet::new(["a", "web-m2", "web-m3"]);
         for name in ["a", "web-m2", "web-m3"] {
             fleet.program(name, "bcode", BCODE);
+            // Whoever runs the tests may have terminals.
+            fleet.program(name, "ps", "#!/bin/sh\necho '?'\n");
             fleet.write(name, "states", "");
             // As its own program does, which puts the work into the store.
             let save = fleet.home(name).join(".local/state/bcode/work/save");
@@ -538,4 +540,52 @@ async fn work_is_saved_in_time_while_the_new_machine_hangs() {
     assert_eq!(there.fakes.changes(), NOTHING, "both machines are there");
     let old = record::load("one", &machine("a", "web")).expect("record");
     assert!(old.moving.is_some() && old.refused.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_machine_that_somebody_uses_is_never_deleted() {
+    let git = "cd && git init -q shop && : >shop/new";
+    // What makes it used, and whether anybody can tell.
+    for (does, tells, why) in [
+        (
+            format!("printf '{WORKS} running\\n' >states"),
+            true,
+            "sessions",
+        ),
+        (git.to_owned(), true, "checkouts"),
+        (
+            "printf '#!/bin/sh\\necho pts/1\\n' >bin/ps".to_owned(),
+            true,
+            "terminal",
+        ),
+        (": >unreachable".to_owned(), false, ""),
+    ] {
+        let _ = std::fs::remove_dir_all(record::directory());
+        let there = There::new("", Typed::default());
+        there.hands_over(now()).await.expect("asked for");
+        there.settles().await;
+        there.fakes.changes();
+        let home = there.fleet.home("web-m2");
+        let done = std::process::Command::new("sh")
+            .args(["-c", &does])
+            .current_dir(&home)
+            .env("HOME", &home)
+            .status();
+        assert!(done.expect("shell").success());
+        // Nobody needs it any more.
+        there.fleet.write("a", "states", "");
+        let given_up = there.hands_over(there.ends - 200).await;
+        assert_eq!(given_up.is_ok(), tells, "{does}: {given_up:?}");
+        assert_eq!(there.fakes.changes(), NOTHING, "{does}");
+        assert_eq!(there.means("web-m2").await.as_deref(), Some("web-m2"));
+        let new = start("web-m2");
+        // Once it can be told, it is one like any other.
+        assert_eq!(new.moves.is_none(), tells);
+        assert!(new.note.unwrap_or_default().contains(why));
+        if !tells {
+            std::fs::remove_file(home.join("unreachable")).expect("reachable");
+            there.hands_over(there.ends - 200).await.expect("given up");
+            assert_eq!(there.fakes.changes(), ["delete web-m2"]);
+        }
+    }
 }
