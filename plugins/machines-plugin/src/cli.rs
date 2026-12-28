@@ -22,7 +22,7 @@ use crate::{
         size::Need,
         starts::{Failure, Held, Ledger, Start, Starts},
     },
-    providers::{self, Provider, Providers},
+    providers::{self, Begun, Provider, Providers},
     record::{self, Named, Record},
     rest, run, service, setup,
     share::{self, Share},
@@ -1078,13 +1078,43 @@ pub(crate) async fn start_again(
     started(client, settings, provider, machine).await
 }
 
-/// Have the provider start a machine. When that takes long, say how it is.
+/// Have the provider start a machine, after a question where the user has to know something first.
+/// With `yes`, they agreed to that before.
 async fn turn_on(
     provider: &Provider<'_>,
     machine: &Machine,
     lifetime: u64,
     yes: bool,
 ) -> Result<Machine, String> {
+    let ask = match ask_to_start(provider, machine, lifetime, yes).await? {
+        Begun::On(machine) => return Ok(machine),
+        Begun::Asks(ask) => ask,
+    };
+    let name = &machine.name;
+    let id = &provider.info.provider_id;
+    let refused = format!(
+        "{ask}\n{name} was not started. If you mean it, use `bcode machine start {id}/{name} --yes`."
+    );
+    if yes || !provider.can_ask {
+        return Err(refused);
+    }
+    // Nothing else is printed meanwhile, as nothing is waited for.
+    if !ending::confirm(&format!("{ask}\nStart {name} anyway?"))? {
+        return Err(format!("{name} was not started"));
+    }
+    match ask_to_start(provider, machine, lifetime, true).await? {
+        Begun::On(machine) => Ok(machine),
+        Begun::Asks(_) => Err(refused),
+    }
+}
+
+/// Ask the provider for a start. When its answer takes long, say how the machine is.
+async fn ask_to_start(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    lifetime: u64,
+    agreed: bool,
+) -> Result<Begun, String> {
     let tells = async {
         let mut pause = Duration::from_secs(10);
         loop {
@@ -1095,7 +1125,7 @@ async fn turn_on(
         }
     };
     tokio::select! {
-        started = provider.start(machine, lifetime, yes) => started,
+        begun = provider.start(machine, lifetime, agreed) => begun,
         () = tells => Err(format!("{} did not start", machine.name)),
     }
 }

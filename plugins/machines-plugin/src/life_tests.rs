@@ -174,7 +174,7 @@ async fn a_start_that_the_user_has_to_agree_to_waits_for_that() {
     let providers = fakes.providers();
     let provider = providers.named("one").await.expect("provider");
     let off = provider.get("off").await.expect("machine");
-    let refused = provider.start(&off, 60, false).await.expect_err("asks");
+    let refused = turn_on(provider, &off, 60, false).await.expect_err("asks");
     assert!(
         refused.contains("it might cost money")
             && refused.contains("`bcode machine start one/off --yes`"),

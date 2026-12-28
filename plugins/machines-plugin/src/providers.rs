@@ -14,7 +14,7 @@ use bcode_machine_models::{
     MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, MachineState,
     MachineUsage, NoticeRequest, Offered, Offers, Project, Refused, RenameRequest, Room,
     RoomRequest, SignInPage, SignInRequest, SizeList, SizesRequest, Snapshot,
-    SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest, StartRequest,
+    SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest, StartRequest, StartResult,
     account::client as account_api, actions::client as actions_api, allowances, attempts,
     care::client as care_api, contract, contract::client as api, credential, kind, looks, notices,
     offers, offers::client as offers_api, projects, reclaim, room, sign_in, sign_in_page, sizes,
@@ -371,6 +371,13 @@ pub enum Tried {
     Unclear(Option<u64>, String),
 }
 
+/// What came of a start.
+pub enum Begun {
+    On(Machine),
+    /// Nothing, as the user has to know this first.
+    Asks(String),
+}
+
 /// One provider plugin.
 pub struct Provider<'a> {
     host: &'a dyn Host,
@@ -392,7 +399,7 @@ pub struct Provider<'a> {
     /// What may lose something, and the user agreed to.
     agreed: Mutex<BTreeSet<Ability>>,
     /// Whether somebody is there to answer a question about it.
-    can_ask: bool,
+    pub can_ask: bool,
 }
 
 /// A machine as a provider told of it, without anything in its texts that controls a terminal.
@@ -824,22 +831,37 @@ impl Provider<'_> {
         Ok(told(machine))
     }
 
-    /// Start a machine. Some providers first want the user to know something, such as that it might
-    /// cost money. With `yes`, the user agreed to that before.
+    /// Start a machine, unless the provider first wants the user to know something, such as that it
+    /// might cost money. With `agreed`, the user knows.
     ///
     /// # Errors
-    /// It was not started, or the user did not agree, or there is nobody to ask.
+    /// It was not started, or nobody knows whether it was.
     pub async fn start(
         &self,
         machine: &Machine,
         lifetime_seconds: u64,
-        yes: bool,
-    ) -> Result<Machine, String> {
+        agreed: bool,
+    ) -> Result<Begun, String> {
         self.may(Ability::Start, Some(lifetime_seconds))?;
         let id = machine.id.clone();
         let started = if self.serves.contains(starting::INTERFACE_ID_STR) {
-            self.start_after_question(machine, lifetime_seconds, yes)
-                .await?
+            let request = StartRequest {
+                id: id.clone(),
+                lifetime_seconds,
+                agreed,
+            };
+            let request = starting::client::StartRequest { request };
+            let answer = self.call::<starting::client::StartEndpoint>(&request);
+            match answer.await? {
+                StartResult {
+                    started: Some(started),
+                    ..
+                } => started,
+                StartResult { ask: Some(ask), .. } => {
+                    return Ok(Begun::Asks(self.says(&printable(&ask))));
+                }
+                _ => return Err(self.says("it did not say whether it started the machine")),
+            }
         } else {
             let request = MachineExtendRequest {
                 id: id.clone(),
@@ -849,42 +871,7 @@ impl Provider<'_> {
                 .await?
         };
         self.runs(&id, lifetime_seconds);
-        Ok(told(started))
-    }
-
-    async fn start_after_question(
-        &self,
-        machine: &Machine,
-        lifetime_seconds: u64,
-        yes: bool,
-    ) -> Result<Machine, String> {
-        let start = async |agreed| {
-            let request = StartRequest {
-                id: machine.id.clone(),
-                lifetime_seconds,
-                agreed,
-            };
-            let request = starting::client::StartRequest { request };
-            self.call::<starting::client::StartEndpoint>(&request).await
-        };
-        let no_answer = || self.says("it did not say whether it started the machine");
-        let first = start(yes).await?;
-        if let Some(started) = first.started {
-            return Ok(started);
-        }
-        let ask = self.says(&printable(&first.ask.ok_or_else(no_answer)?));
-        let name = printable(&machine.name);
-        if yes || !self.can_ask {
-            return Err(format!(
-                "{ask}\n{name} was not started. If you mean it, use `bcode machine start {}/{name} \
-                 --yes`.",
-                self.info.provider_id
-            ));
-        }
-        if !crate::ending::confirm(&format!("{ask}\nStart {name} anyway?"))? {
-            return Err(format!("{name} was not started"));
-        }
-        start(true).await?.started.ok_or_else(no_answer)
+        Ok(Begun::On(told(started)))
     }
 
     fn runs(&self, id: &str, seconds: u64) {
