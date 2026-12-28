@@ -62,6 +62,8 @@ pub mod render_config;
 pub mod visuals;
 
 #[cfg(test)]
+mod card_timing;
+#[cfg(test)]
 pub mod test_fixtures;
 
 #[cfg(test)]
