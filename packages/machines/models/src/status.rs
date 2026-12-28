@@ -230,13 +230,13 @@ impl AgentState {
         match self {
             Self::NeedsAnswer { .. } => 0,
             Self::Failed { .. } => 1,
-            Self::UsageLimit { .. } => 2,
+            Self::UsageLimit { goes_on: false, .. } => 2,
             Self::Silent { .. } => 3,
             Self::Unknown => 4,
             Self::Interrupted => 5,
             Self::Finished => 6,
             Self::Ended => 7,
-            Self::Working => 8,
+            Self::Working | Self::UsageLimit { goes_on: true, .. } => 8,
             Self::Idle => 9,
         }
     }
@@ -422,6 +422,7 @@ mod tests {
             goes_on: true,
         };
         assert!(limited.is_busy() && !limited.needs_somebody());
+        assert_eq!(limited.urgency(), AgentState::Working.urgency());
         // As it was written before anybody could tell.
         limited = serde_json::from_str(r#"{"state":"usage_limit"}"#).expect("state");
         assert!(!limited.is_busy() && limited.needs_somebody());

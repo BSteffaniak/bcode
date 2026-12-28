@@ -14,6 +14,7 @@ mod ability;
 mod command;
 mod conversation;
 mod fleet;
+mod now;
 mod standing;
 
 pub use ability::{Abilities, Ability, OwnAction, Parameter};
@@ -26,4 +27,5 @@ pub use fleet::{
     Fleet, Life, MachineKey, MachineStatus, Notes, OffUntil, ProviderState, ProviderStatus,
     Question, Reach, Sample, SessionKey, Snapshot, Usage,
 };
+pub use now::{MachineUse, Relevance, Turn, relevance};
 pub use standing::Standing;
