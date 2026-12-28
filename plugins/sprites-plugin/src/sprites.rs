@@ -8,6 +8,7 @@ use bcode_machine_models::{
     AccountCheck, Machine, MachineAmount, MachineCommand, MachineCreateRequest,
     MachineProviderInfo, MachineState, MachineUsage,
 };
+use chrono::{DateTime, FixedOffset};
 use rand::TryRngCore as _;
 use serde::Deserialize;
 use serde_json::json;
@@ -42,9 +43,6 @@ pub struct Sprite {
     created_at: String,
     #[serde(default)]
     labels: Vec<String>,
-    /// Tells which request made it.
-    #[serde(default)]
-    external_group_id: Option<String>,
     #[serde(default)]
     config: Option<Config>,
     #[serde(default)]
@@ -102,6 +100,13 @@ impl Sprite {
     /// Whether it wakes when it is used.
     pub fn is_asleep(&self) -> bool {
         matches!(&*self.status, "suspended" | "warm" | "cold") && !self.is_spent()
+    }
+
+    /// Whether it may be what a request without an answer made: it is marked, and it is newer than
+    /// the last look at which its name was free.
+    fn is_made_since(&self, free: Option<DateTime<FixedOffset>>) -> bool {
+        let made = DateTime::parse_from_rfc3339(&self.created_at).ok();
+        self.is_ours() && free.is_some_and(|free| made.is_some_and(|made| made >= free))
     }
 
     fn is_going(&self) -> bool {
@@ -258,28 +263,7 @@ impl Sprites {
     }
 
     pub async fn sprites(&self) -> Result<Vec<Sprite>, Failure> {
-        #[derive(Deserialize)]
-        struct Page {
-            sprites: Vec<Sprite>,
-            #[serde(default)]
-            has_more: bool,
-            #[serde(default)]
-            next_continuation_token: Option<String>,
-        }
-        let service = self.service()?;
-        let mut found = Vec::new();
-        let mut next: Option<String> = None;
-        loop {
-            let mut query = vec![("prefix", PREFIX), ("max_results", "500")];
-            query.extend(next.as_deref().map(|next| ("continuation_token", next)));
-            let page: Page = service.read("/sprites", &query).await?;
-            found.extend(page.sprites);
-            match page.next_continuation_token.filter(|_| page.has_more) {
-                // The same page again would never end.
-                Some(token) if next.as_ref() != Some(&token) => next = Some(token),
-                _ => break,
-            }
-        }
+        let mut found = listed(&self.service()?, PREFIX).await?;
         found.retain(|sprite| sprite.is_ours() && !sprite.is_going());
         Ok(found)
     }
@@ -306,28 +290,29 @@ impl Sprites {
                 "there is no size {size}; there are {known}"
             )));
         };
-        let mark = random()?;
+        let free = free_at(&service, &name).await?;
+        // The token of `login` labels them itself and may not do so here, nor add a mark of ours.
         let mut wanted = json!({
             "name": name,
-            "external_group_id": mark,
             // Its own choice would be more than the usual size.
             "config": { "max_cpus": processors, "max_ram_gb": memory, "max_disk_gb": DISK },
         });
         if !is_own {
             wanted["labels"] = json!([LABEL]);
         }
-        let is_it = |sprite: &Sprite| sprite.external_group_id.as_ref() == Some(&mark);
         let began = Instant::now();
-        let sprite = loop {
-            let failure = match service.make::<Sprite>("/sprites", &wanted).await {
-                Ok(sprite) => break sprite,
+        let mut is_unsure = false;
+        let new = loop {
+            let failure = match service.make("/sprites", &wanted).await {
+                Ok(sprite) => break New::Told(sprite),
                 Err(failure) => failure,
             };
-            // It may have been made nevertheless, by this request or by the one before.
-            if (failure.is_unsure || failure.reason == "already_exists")
-                && let Some(sprite) = self.settle(&service, &name, &failure, is_it).await?
+            is_unsure |= failure.is_unsure;
+            // It may have been made nevertheless, by this request or by one before.
+            if (failure.is_unsure || is_unsure && failure.reason == "already_exists")
+                && let Some(sprite) = self.settle(&service, &name, &failure).await?
             {
-                break sprite;
+                break New::found(sprite, free)?;
             }
             // Now it is known that there is none.
             match failure.again_after {
@@ -337,7 +322,7 @@ impl Sprites {
                 _ => return Err(failure),
             }
         };
-        let mut machine = finished(&service, sprite, request.lifetime_seconds).await?;
+        let mut machine = finished(&service, new, request.lifetime_seconds).await?;
         if !has_tools(&service, &name).await {
             // It can be used nevertheless.
             machine.detail = Some("zstd could not be installed there, which packs need".to_owned());
@@ -345,18 +330,17 @@ impl Sprites {
         Ok(machine)
     }
 
-    /// Find the sprite of a request that got no answer. Nothing when it was surely not made.
+    /// Look for the sprite of a request that got no answer. Nothing when it was surely not made.
     async fn settle(
         &self,
         service: &Service,
         name: &str,
         failure: &Failure,
-        is_it: impl Fn(&Sprite) -> bool + Send,
     ) -> Result<Option<Sprite>, Failure> {
         let began = Instant::now();
         loop {
             match look(service, name).await {
-                Ok(Some(sprite)) => return Ok(Some(sprite).filter(|sprite| is_it(sprite))),
+                Ok(Some(sprite)) => return Ok(Some(sprite)),
                 // A limited token may not look at one of somebody else.
                 Ok(None) | Err(_) if !failure.is_unsure => return Ok(None),
                 Ok(None) if began.elapsed() >= self.patience => return Ok(None),
@@ -390,10 +374,7 @@ impl Sprites {
                 size.as_deref().unwrap_or("not known")
             )));
         }
-        // An answer that is lost could not be told from that of another copy.
-        if look(service, name).await?.is_some() {
-            return Err(Failure::failed("there is already a sprite with that name"));
-        }
+        let free = free_at(service, name).await?;
         // What programs there wrote may still be in memory, which a checkpoint does not keep.
         if !run(service, &source.name, "sync").await? {
             return Err(Failure::failed("the machine could not write its disk"));
@@ -415,27 +396,20 @@ impl Sprites {
                 Repeat::Refused,
             )
             .await;
-        // There was none with this name. One that was created meanwhile has a mark of its own.
-        let is_it = |sprite: &Sprite| {
-            let mark = &sprite.external_group_id;
-            mark.is_none() || *mark == source.external_group_id
-        };
-        let (failure, is_lost) = match made {
-            Ok(_) => (Failure::unexpected(), false),
-            Err(failure) if failure.is_unsure => (failure, true),
+        let (failure, is_told) = match made {
+            Ok(_) => (Failure::unexpected(), true),
+            Err(failure) if failure.is_unsure => (failure, false),
             Err(failure) => return Err(failure),
         };
-        let sprite = self.settle(service, name, &failure, is_it).await?;
+        let sprite = self.settle(service, name, &failure).await?;
         let sprite = sprite.ok_or(failure)?;
-        if is_lost && !sprite.is_ours() {
-            // Without an answer and the label, it may be somebody else's.
-            return Err(Failure::failed(format!(
-                "Fly.io did not say whether it made the copy. There is a sprite {name} without the \
-                 label {LABEL} now; if it is yours, remove it at Fly.io"
-            )));
-        }
+        let new = if is_told {
+            New::Told(sprite)
+        } else {
+            New::found(sprite, free)?
+        };
         // It has the end of its source until then.
-        finished(service, sprite, request.lifetime_seconds).await
+        finished(service, new, request.lifetime_seconds).await
     }
 
     /// Wake it, and have agents keep it awake for so long.
@@ -610,12 +584,51 @@ fn lost_memory(stopped: &serde_json::Value) -> Option<String> {
     (status != "suspended").then(|| format!("{ENDED} ({why})"))
 }
 
+/// All sprites whose names begin so.
+async fn listed(service: &Service, prefix: &str) -> Result<Vec<Sprite>, Failure> {
+    #[derive(Deserialize)]
+    struct Page {
+        sprites: Vec<Sprite>,
+        #[serde(default)]
+        has_more: bool,
+        #[serde(default)]
+        next_continuation_token: Option<String>,
+    }
+    let mut found = Vec::new();
+    let mut next: Option<String> = None;
+    loop {
+        let mut query = vec![("prefix", prefix), ("max_results", "500")];
+        query.extend(next.as_deref().map(|next| ("continuation_token", next)));
+        let page: Page = service.read("/sprites", &query).await?;
+        found.extend(page.sprites);
+        match page.next_continuation_token.filter(|_| page.has_more) {
+            // The same page again would never end.
+            Some(token) if next.as_ref() != Some(&token) => next = Some(token),
+            _ => return Ok(found),
+        }
+    }
+}
+
 /// The sprite with a name, if there is one.
 async fn look(service: &Service, name: &str) -> Result<Option<Sprite>, Failure> {
     match service.read(&format!("/sprites/{name}"), &[]).await {
         Ok(sprite) => Ok(Some(sprite)),
         Err(failure) if failure.code == NOT_FOUND => Ok(None),
         Err(failure) => Err(failure),
+    }
+}
+
+/// When there was no sprite with a name, by the service's clock. Nothing when that is not known:
+/// making one tells then whether the name is taken.
+async fn free_at(service: &Service, name: &str) -> Result<Option<DateTime<FixedOffset>>, Failure> {
+    match service
+        .read::<Sprite>(&format!("/sprites/{name}"), &[])
+        .await
+    {
+        Ok(sprite) if sprite.is_going() => Ok(None),
+        Ok(_) => Err(Failure::failed("there is already a sprite with that name")),
+        Err(failure) if failure.code == NOT_FOUND => Ok(failure.at),
+        Err(_) => Ok(None),
     }
 }
 
@@ -636,13 +649,40 @@ async fn find(service: &Service, id: &str) -> Result<Sprite, Failure> {
     }
 }
 
-/// A new sprite as a machine. One that is of no use would cost money unseen, so it is removed.
-async fn finished(service: &Service, mut sprite: Sprite, seconds: u64) -> Result<Machine, Failure> {
+/// The sprite of a request to make one.
+enum New {
+    /// The service said that it made this one.
+    Told(Sprite),
+    /// Its answer was lost, and this one appeared. Only most likely it is that of the request.
+    Found(Sprite),
+}
+
+impl New {
+    fn found(sprite: Sprite, free: Option<DateTime<FixedOffset>>) -> Result<Self, Failure> {
+        if sprite.is_made_since(free) {
+            return Ok(Self::Found(sprite));
+        }
+        Err(Failure::failed(format!(
+            "Fly.io did not say whether it made the sprite {}. There is one now, but it may be \
+             somebody else's, so it is left alone. If it is yours, remove it with `bcode machine \
+             delete`, or at Fly.io",
+            sprite.name
+        )))
+    }
+}
+
+/// A new sprite as a machine. One that is of no use would cost money unseen, so it is removed,
+/// unless it may be somebody else's.
+async fn finished(service: &Service, new: New, seconds: u64) -> Result<Machine, Failure> {
+    let (mut sprite, is_told) = match new {
+        New::Told(sprite) => (sprite, true),
+        New::Found(sprite) => (sprite, false),
+    };
     let problem = if sprite.status == "error" {
         let why = sprite.machine().detail;
         format!("it failed: {}", why.as_deref().unwrap_or("nobody says why"))
     } else if !sprite.is_ours() {
-        format!("Fly.io did not give it the label {LABEL}; use `bcode machine login sprites` again")
+        format!("Fly.io did not give it the label {LABEL}")
     } else if let Err(failure) = end_after(service, &sprite.name, seconds).await {
         failure.message
     } else {
@@ -650,14 +690,21 @@ async fn finished(service: &Service, mut sprite: Sprite, seconds: u64) -> Result
         "running".clone_into(&mut sprite.status);
         return Ok(sprite.machine());
     };
-    let left = match destroy(service, &sprite).await {
-        Ok(()) => String::new(),
-        Err(left) => format!(
-            ". The new sprite {} is still there, because it could not be removed either: {}",
-            sprite.name, left.message
-        ),
+    let name = &sprite.name;
+    let left = if is_told {
+        destroy(service, &sprite)
+            .await
+            .err()
+            .map(|left| format!("it could not be removed either: {}", left.message))
+    } else {
+        Some(
+            "Fly.io did not say that it made this one; if it is yours, remove it with `bcode \
+              machine delete`"
+                .to_owned(),
+        )
     };
-    Err(Failure::failed(format!("{problem}{left}")))
+    let left = left.map(|why| format!(". The new sprite {name} is still there, because {why}"));
+    Err(Failure::failed(problem + &left.unwrap_or_default()))
 }
 
 /// Run a short command on a sprite, which wakes it. Returns whether it succeeded.
@@ -702,7 +749,7 @@ async fn has_tools(service: &Service, name: &str) -> bool {
     run(service, name, install).await.unwrap_or(false)
 }
 
-/// Delete a sprite, and wait until its name can be used again.
+/// Delete a sprite, and wait until its name can be used again and no list shows it.
 async fn destroy(service: &Service, sprite: &Sprite) -> Result<(), Failure> {
     match service.remove(&format!("/sprites/{}", sprite.name)).await {
         Err(failure) if failure.code == NOT_FOUND => return Ok(()),
@@ -714,11 +761,16 @@ async fn destroy(service: &Service, sprite: &Sprite) -> Result<(), Failure> {
     let mut pause = Duration::from_millis(100);
     loop {
         let now = look(service, &sprite.name).await?;
-        let Some(now) = now.filter(|now| now.id == sprite.id) else {
-            return Ok(());
-        };
+        let now = now.filter(|now| now.id == sprite.id);
+        if now.is_none() {
+            // Lists are behind. It is gone, also when they cannot be read.
+            let shown = listed(service, &sprite.name).await.unwrap_or_default();
+            if !(shown.iter()).any(|shown| shown.id == sprite.id && !shown.is_going()) {
+                return Ok(());
+            }
+        }
         if began.elapsed() > Duration::from_mins(1) {
-            return if now.is_going() {
+            return if now.is_none_or(|now| now.is_going()) {
                 Ok(())
             } else {
                 Err(Failure::failed("Fly.io did not delete it within a minute"))

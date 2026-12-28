@@ -21,6 +21,7 @@ bcode_machine_models         = { workspace = true }
 bcode_model_provider_runtime = { workspace = true }
 bcode_plugin_sdk             = { workspace = true }
 bmux_plugin_sdk              = { workspace = true }
+chrono                       = { workspace = true }
 clap                         = { workspace = true, features = ["derive", "std"] }
 rand                         = { workspace = true }
 reqwest                      = { workspace = true, features = ["json"] }

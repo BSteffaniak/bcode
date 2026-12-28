@@ -1,10 +1,12 @@
 //! A stand-in for the service: its sprites, its limits and its own time.
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
     io::{BufRead as _, BufReader, Read as _, Write as _},
     net::{TcpListener, TcpStream},
     sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
 };
 
 /// A token that must not be seen anywhere.
@@ -28,7 +30,7 @@ pub struct Sprite {
     pub id: String,
     pub status: &'static str,
     pub labels: Vec<String>,
-    pub group: Option<String>,
+    pub made_at: u64,
     pub config: Value,
     /// When it was last used, in the service's time.
     pub used_at: u64,
@@ -55,6 +57,9 @@ pub struct World {
     /// What it calls the next token, instead of one that stands alone.
     pub new_id: Option<&'static str>,
     pub deletes_after: u32,
+    /// How many more lists show a deleted one, as if nothing had happened.
+    pub lists_after: u32,
+    behind: Option<Value>,
     /// Whether a copy does not get the labels of its source.
     pub drops_labels: bool,
     /// Whether nothing can be installed.
@@ -75,7 +80,7 @@ impl World {
             id: id.clone(),
             status,
             labels: vec!["machine=managed".to_owned()],
-            group: None,
+            made_at: self.now,
             config: json!({ "max_cpus": 4, "max_ram_gb": 8, "max_disk_gb": 100 }),
             used_at: self.now,
             lingers: 0,
@@ -115,9 +120,8 @@ impl World {
             "status": sprite.status,
             "vm_snapshot": { "status": "running" },
             "labels": sprite.labels,
-            "external_group_id": sprite.group,
             "config": sprite.config,
-            "created_at": "2026-12-27T02:37:00Z",
+            "created_at": date(sprite.made_at).to_rfc3339_opts(SecondsFormat::Secs, true),
             "last_start": sprite.last_start,
             "last_error": (sprite.status == "error").then_some("image_publish_failed"),
             "spend_limit": { "reached": sprite.is_spent },
@@ -144,7 +148,7 @@ impl World {
         json!({ "type": kind, "from": from })
     }
 
-    fn list(&self, query: &str, token: &str) -> (u16, String) {
+    fn list(&mut self, query: &str, token: &str) -> (u16, String) {
         let asked = |wanted: &str| {
             let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
             pairs.find(|(key, _)| *key == wanted).map(|(_, it)| it)
@@ -155,7 +159,11 @@ impl World {
         let names: Vec<_> = names.collect();
         let until = names.len().min(from + self.page);
         let shown = names[from..until].iter().map(|name| self.shown(name));
-        let sprites: Vec<_> = shown.collect();
+        let mut sprites: Vec<_> = shown.collect();
+        if self.lists_after > 0 {
+            self.lists_after -= 1;
+            sprites.extend(self.behind.clone());
+        }
         let has_more = until < names.len();
         let page = json!({
             "name": self.organizations.get(token).unwrap_or(&"my-org"),
@@ -173,13 +181,20 @@ impl World {
             return (409, told.to_string());
         }
         // One that is limited labels them itself, and may not do more.
-        if token == NARROW && !body["labels"].is_null() {
-            let told = json!({ "error": "this token cannot choose sprite labels" });
-            return (403, told.to_string());
+        for (field, what) in [
+            ("labels", "sprite labels"),
+            (
+                "external_group_id",
+                "a sprite's cluster or provider parameters",
+            ),
+        ] {
+            if token == NARROW && !body[field].is_null() {
+                let told = json!({ "error": format!("this token cannot choose {what}") });
+                return (403, told.to_string());
+            }
         }
         self.add(&name, "running");
         let sprite = self.sprites.get_mut(&name).expect("sprite");
-        sprite.group = body["external_group_id"].as_str().map(str::to_owned);
         sprite.config = body["config"].clone();
         (201, self.shown(&name).to_string())
     }
@@ -255,6 +270,7 @@ impl World {
             }
             ("DELETE", ["sprites", name]) => {
                 let lingers = self.deletes_after;
+                self.behind = Some(self.shown(name));
                 let sprite = self.sprites.get_mut(*name).expect("sprite");
                 sprite.status = "deleting";
                 sprite.lingers = lingers;
@@ -302,6 +318,12 @@ impl World {
             _ => panic!("nobody answers {method} {path}"),
         }
     }
+}
+
+/// The service's time as a date.
+fn date(seconds: u64) -> DateTime<Utc> {
+    let first = DateTime::parse_from_rfc3339("2026-12-27T02:37:00Z").expect("date");
+    first.to_utc() + Duration::from_secs(seconds)
 }
 
 /// The service on a port of this computer.
@@ -398,10 +420,11 @@ fn serve(stream: TcpStream, world: &Mutex<World>) {
         }
         None => world.answer(method, path, token, &body),
     };
+    let now = date(world.now).to_rfc2822();
     drop(world);
     let length = text.len();
     let answer = format!(
-        "HTTP/1.1 {status} OK\r\n{wait}Content-Length: {length}\r\nConnection: close\r\n\r\n{text}"
+        "HTTP/1.1 {status} OK\r\nDate: {now}\r\n{wait}Content-Length: {length}\r\nConnection: close\r\n\r\n{text}"
     );
     // Whoever asked may be gone.
     let _ = reader.get_mut().write_all(answer.as_bytes());

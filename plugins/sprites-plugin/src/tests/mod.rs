@@ -154,15 +154,80 @@ async fn a_machine_whose_answer_was_lost_is_found_again() {
     let taken = it.sprites.create(&wanted("foreign")).await;
     let message = taken.expect_err("taken").message;
     assert_eq!(message, "there is already a sprite with that name");
+}
 
-    // It is not ours when somebody else took the name meanwhile.
-    it.fake.world().add("bcode-theirs", "running");
-    let lost = json!({ "error": { "code": "operation_timeout", "message": "late" } });
+#[tokio::test]
+async fn a_machine_that_was_made_late_is_found_when_its_name_is_taken() {
+    let it = setup();
+    let id = it.fake.world().add("bcode-web", "running");
+    // The look before, and the two after the first request, do not see it yet.
+    for _ in 0..3 {
+        let none = json!({ "error": "no such sprite" });
+        it.fake
+            .fail("GET /v1/sprites/bcode-web", Fault::Say(404, None, none));
+    }
     it.fake
-        .fail("POST /v1/sprites", Fault::Say(504, None, lost));
-    let failed = it.sprites.create(&wanted("theirs")).await;
-    failed.expect_err("not ours");
-    assert!(it.fake.world().sprites.contains_key("bcode-theirs"));
+        .fail("POST /v1/sprites", Fault::Say(503, Some(0), json!("")));
+    let machine = it.sprites.create(&wanted("web")).await.expect("found");
+    assert_eq!(machine.id, id);
+}
+
+#[tokio::test]
+async fn one_that_may_be_of_somebody_else_is_neither_taken_nor_removed() {
+    let it = setup();
+    let source = it.fake.world().add("bcode-base", "running");
+    let lose = |request| {
+        let late = json!({ "error": { "code": "operation_timeout", "message": "late" } });
+        it.fake.fail(request, Fault::Say(504, None, late));
+    };
+    let is_free = |request| {
+        let none = json!({ "error": "no such sprite" });
+        it.fake.fail(request, Fault::Say(404, None, none));
+    };
+    // The one is older than the request, the other has no label.
+    let old = it.fake.world().add("bcode-old", "running");
+    it.fake.world().wait(60);
+    let plain = it.fake.world().add("bcode-plain", "running");
+    let mut world = it.fake.world();
+    world.sprites.get_mut("bcode-plain").expect("it").labels = Vec::new();
+    drop(world);
+    for (name, look) in [
+        ("old", "GET /v1/sprites/bcode-old"),
+        ("plain", "GET /v1/sprites/bcode-plain"),
+    ] {
+        for (request, post) in [
+            (wanted(name), "POST /v1/sprites"),
+            (copy(name, &source), "POST /v1/sprites/bcode-base/fork"),
+        ] {
+            is_free(look);
+            lose(post);
+            it.fake.world().asked.clear();
+            let failed = it.sprites.create(&request).await.expect_err("not ours");
+            assert!(failed.message.contains("left alone"), "{failed:?}");
+            let changed = it.fake.world().changed().join("\n");
+            assert!(
+                !changed.contains(&format!("sprites/bcode-{name}")),
+                "{changed}"
+            );
+        }
+    }
+    let world = it.fake.world();
+    assert!(old.ends_with(&world.get("bcode-old").id));
+    assert!(plain.ends_with(&world.get("bcode-plain").id));
+    drop(world);
+
+    // One that was found is most likely ours, but that is not enough to remove it.
+    it.fake.fail("POST /v1/sprites", Fault::Lose);
+    let refused = json!({ "error": "no exec" });
+    it.fake.fail(
+        "POST /v1/sprites/bcode-new/exec",
+        Fault::Say(403, None, refused),
+    );
+    let failed = it.sprites.create(&wanted("new")).await;
+    let message = failed.expect_err("without an end").message;
+    assert!(message.contains("no exec"), "{message}");
+    assert!(message.contains("still there"), "{message}");
+    assert!(it.fake.world().sprites.contains_key("bcode-new"));
 }
 
 #[tokio::test]
@@ -353,6 +418,11 @@ async fn deleting_waits_until_the_name_is_free() {
     let id = it.fake.world().add("bcode-web", "running");
     it.fake.fail("DELETE", Fault::Lose);
     it.sprites.delete(&id).await.expect("deleted");
+    // Lists show it for a while.
+    let id = it.fake.world().add("bcode-web", "running");
+    it.fake.world().lists_after = 3;
+    it.sprites.delete(&id).await.expect("deleted");
+    assert_eq!(it.sprites.list().await.expect("listed"), []);
 }
 
 #[tokio::test]
@@ -428,7 +498,7 @@ async fn a_busy_service_is_asked_again_and_a_limit_is_explained() {
     for (status, code, told) in [
         (402, "free_plan_limit", "Free plan"),
         (429, "org_limit_exceeded", "bcode machine stop"),
-        (403, "forbidden", "may not do that (not now)"),
+        (403, "forbidden", "Fly.io says: not now"),
     ] {
         it.fake
             .fail("POST /v1/sprites", Fault::Say(status, Some(0), error(code)));

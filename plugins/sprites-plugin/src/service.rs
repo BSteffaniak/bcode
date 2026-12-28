@@ -1,4 +1,5 @@
 //! Requests to the Sprites API, with its ways to say no.
+use chrono::{DateTime, FixedOffset};
 use reqwest::{Client, Method, StatusCode, header};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -33,6 +34,8 @@ pub struct Failure {
     pub is_unsure: bool,
     /// How long to wait before the same request may succeed.
     pub again_after: Option<Duration>,
+    /// When the service said so, by its own clock.
+    pub at: Option<DateTime<FixedOffset>>,
 }
 
 impl Failure {
@@ -43,6 +46,7 @@ impl Failure {
             reason: String::new(),
             is_unsure: false,
             again_after: None,
+            at: None,
         }
     }
 
@@ -101,9 +105,6 @@ impl Failure {
                 .to_owned(),
             ("sprite_spend_limit_reached", _) => SPENT.to_owned(),
             ("already_exists", _) => "there is already a sprite with that name".to_owned(),
-            (_, Some(StatusCode::FORBIDDEN)) => format!(
-                "the sign-in may not do that ({words}); use `bcode machine login sprites` again"
-            ),
             _ => format!("Fly.io says: {words}"),
         };
         let is_busy = matches!(
@@ -122,6 +123,7 @@ impl Failure {
                 || reason == "operation_timeout",
             again_after: is_busy.then(|| retry_after.unwrap_or(PAUSE)),
             reason,
+            at: None,
         }
     }
 }
@@ -261,6 +263,8 @@ impl Service {
             .get(header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok()?.parse().ok())
             .map(Duration::from_secs);
+        let at = (response.headers().get(header::DATE))
+            .and_then(|value| DateTime::parse_from_rfc2822(value.to_str().ok()?).ok());
         let text = response
             .text()
             .await
@@ -269,7 +273,10 @@ impl Service {
             .replace(&self.token, "[token]");
         if !status.is_success() {
             let body = serde_json::from_str(&text).unwrap_or_default();
-            return Err(Failure::told(Some(status), &body, retry_after));
+            return Err(Failure {
+                at,
+                ..Failure::told(Some(status), &body, retry_after)
+            });
         }
         // An operation that began well may still fail, which only a line of the answer tells.
         let failed = text
