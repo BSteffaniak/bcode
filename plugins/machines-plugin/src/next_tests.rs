@@ -742,39 +742,41 @@ async fn nobody_begins_to_use_a_new_machine_between_the_look_and_its_end() {
     assert_eq!(changes, ["delete web-m2"], "it is gone by then");
 }
 
+/// A new machine that is not needed any more, and that stopped as nobody had used it for a while.
+async fn unneeded_and_off() -> There {
+    let _ = std::fs::remove_dir_all(record::directory());
+    let there = There::new("", Typed::default());
+    there.hands_over(now()).await.expect("asked for");
+    there.settles().await;
+    there.fleet.write("a", "states", "");
+    let new = machine("web-m2", "web-m2");
+    let mut record = record::load("two", &new).unwrap_or_default();
+    record.unused_since = Some(now() - 3600);
+    let providers = there.fakes.providers();
+    let two = providers.named("two").await.expect("provider");
+    record::save(two, &new, &record).expect("saved");
+    drop(providers);
+    there.fakes.set("web-m2", MachineState::Stopped);
+    there.fakes.changes();
+    there
+}
+
+/// What was done with which machine since the last question.
+fn did(there: &There) -> Vec<String> {
+    let changes = there.fakes.changes().into_iter();
+    let words = changes.map(|did| did.split(' ').take(2).collect::<Vec<_>>().join(" "));
+    words.collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_machine_that_is_off_is_started_once_to_give_it_up() {
-    let begin = async || {
-        let _ = std::fs::remove_dir_all(record::directory());
-        let there = There::new("", Typed::default());
-        there.hands_over(now()).await.expect("asked for");
-        there.settles().await;
-        there.fleet.write("a", "states", "");
-        // Nobody used it for a while, so that it stopped.
-        let new = machine("web-m2", "web-m2");
-        let mut record = record::load("two", &new).unwrap_or_default();
-        record.unused_since = Some(now() - 3600);
-        let providers = there.fakes.providers();
-        let two = providers.named("two").await.expect("provider");
-        record::save(two, &new, &record).expect("saved");
-        drop(providers);
-        there.fakes.set("web-m2", MachineState::Stopped);
-        there.fakes.changes();
-        there
-    };
-    let did = |there: &There| {
-        let changes = there.fakes.changes().into_iter();
-        let words = changes.map(|did| did.split(' ').take(2).collect::<Vec<_>>().join(" "));
-        words.collect::<Vec<_>>()
-    };
-
     // It tells that nobody used it.
-    let there = begin().await;
+    let there = unneeded_and_off().await;
     there.hands_over(there.ends - 200).await.expect("given up");
     assert_eq!(did(&there), ["start web-m2", "delete web-m2"]);
 
     // It does not tell, and is off again.
-    let there = begin().await;
+    let there = unneeded_and_off().await;
     there.fleet.write("web-m2", "unreachable", "");
     let error = there.hands_over(there.ends - 200).await;
     error.expect_err("nobody can tell");
@@ -791,7 +793,7 @@ async fn a_new_machine_that_is_off_is_started_once_to_give_it_up() {
     assert_eq!(did(&there), NOTHING);
 
     // What is known here needs no start.
-    let there = begin().await;
+    let there = unneeded_and_off().await;
     Starts::here().has_task("two", "web-m2").expect("noted");
     there.hands_over(there.ends - 200).await.expect("it stays");
     assert_eq!(did(&there), NOTHING);
@@ -820,4 +822,41 @@ async fn a_new_machine_with_an_open_shell_is_kept_after_the_shell_is_closed() {
     let new = start("web-m2");
     assert!(new.moves.is_none());
     assert!(new.kept.expect("shown").contains("terminal"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_nobody_used_is_deleted_later_when_that_failed() {
+    // Its provider cannot do it for a moment, or never.
+    for recovers in [true, false] {
+        let mut there = unneeded_and_off().await;
+        let at = there.ends - 200;
+        let set = |there: &mut There, keeps_all| {
+            there.fakes.plugins.get_mut("two").expect("two").keeps_all = keeps_all;
+        };
+        set(&mut there, Some("not now"));
+        there.hands_over(at).await.expect_err("it is still there");
+        assert_eq!(did(&there), ["start web-m2", "stop web-m2"]);
+        // What the look told holds for as long as it is off.
+        there.hands_over(at).await.expect_err("it is still there");
+        assert_eq!(did(&there), NOTHING);
+        if recovers {
+            set(&mut there, None);
+            assert_eq!(there.hands_over(at).await, Ok(()));
+            assert_eq!(did(&there), ["delete web-m2"]);
+            assert_eq!(Starts::here().orphans().len(), 0);
+            continue;
+        }
+        let mut tries = 2;
+        while there.hands_over(at).await.is_err() {
+            tries += 1;
+            assert!(tries < 50, "it is tried for ever");
+        }
+        assert!(tries > 5);
+        assert_eq!(did(&there), NOTHING);
+        let new = start("web-m2");
+        assert!(new.moves.is_none());
+        let kept = new.kept.expect("shown");
+        assert!(kept.contains("could not be deleted") && kept.contains("not now"));
+        assert!(kept.contains("`bcode machine delete web-m2`"), "{kept}");
+    }
 }

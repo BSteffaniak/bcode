@@ -10,7 +10,7 @@ use crate::{
     find::find,
     placement::{
         going::For,
-        starts::{Moves, Next, Start, Starts, State},
+        starts::{Moves, Next, Start, Starts, State, Undeleted},
     },
     providers::{Provider, Providers, seconds},
     record::{self, Known, Record, Refused, TookOver},
@@ -34,6 +34,8 @@ const EARLY: u64 = 4 * 60;
 const MOST_REFUSED: u32 = 10;
 /// How long it may take to find out whether somebody uses the next machine.
 const LOOK_WITHIN: Duration = Duration::from_mins(2);
+/// How many tries to delete one that is off may fail.
+const MOST_DELETIONS: u32 = 10;
 /// How long it may take to bring the next machine up to date. One that hangs is tried again.
 const UP_TO_DATE_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 10 * 60 });
 
@@ -192,8 +194,18 @@ fn stays(ready: &Start, name: &str, why: &str) -> Result<(), String> {
     Starts::here().is_kept(ready, &note, false)
 }
 
+/// A machine that is off, or was until it was started only to look at it.
+#[derive(Clone, Copy)]
+struct Off {
+    /// Since when nobody has used it. Nothing for one that sleeps, which wakes when it is reached.
+    since: Option<u64>,
+    /// A look told before that nothing is on it that would be lost.
+    is_known: bool,
+}
+
 /// Delete the machine that was made for work to move on to, unless somebody used it already. One that is
-/// off is started for that once. When that does not tell it, it is off again and stays.
+/// off is started for that once. When that does not tell it, it is off again and stays. When it tells
+/// that nobody used it, only the deletion is tried again.
 async fn delete_unless_used(
     client: &BcodeClient,
     settings: &Settings,
@@ -207,11 +219,29 @@ async fn delete_unless_used(
         rest::unused_since(owner, machine).is_some() || owner.is_asleep(machine)
     };
     let Some(machine) = machine.as_ref().filter(is_off) else {
-        return delete_if_unused(client, settings, owner, ready).await;
+        return delete_if_unused(client, settings, owner, ready, None).await;
     };
     let name = &machine.name;
     if ready.tasks > 0 {
         return stays(ready, name, GOT_TASK);
+    }
+    let since = rest::unused_since(owner, machine);
+    let mut off = Off {
+        since,
+        is_known: false,
+    };
+    if let Some(before) = &ready.undeleted {
+        if before.tries >= MOST_DELETIONS {
+            let why = format!(
+                "it could not be deleted: {}. `bcode machine delete {name}` tries that again",
+                before.why
+            );
+            return stays(ready, name, &why);
+        }
+        off.is_known = since.is_some() && before.since == since;
+        if off.is_known {
+            return delete_if_unused(client, settings, owner, ready, Some(off)).await;
+        }
     }
     if ready.woken.is_some() {
         let why = format!(
@@ -222,13 +252,13 @@ async fn delete_unless_used(
     }
     Starts::here().is_woken(&owner.info.provider_id, id, crate::cli::now())?;
     // One that sleeps wakes when it is reached, and falls asleep by itself.
-    let Some(since) = rest::unused_since(owner, machine) else {
-        return delete_if_unused(client, settings, owner, ready).await;
+    let Some(since) = since else {
+        return delete_if_unused(client, settings, owner, ready, Some(off)).await;
     };
     // For as long as any start may take, since one that is left alone may still come up.
     let started = Box::pin(rest::keep_running(owner, machine, For::Moment)).await;
     let done = match started.map(drop) {
-        Ok(()) => delete_if_unused(client, settings, owner, ready).await,
+        Ok(()) => delete_if_unused(client, settings, owner, ready, Some(off)).await,
         Err(error) => Err(error),
     };
     let Err(error) = done else {
@@ -242,12 +272,13 @@ async fn delete_unless_used(
     }
 }
 
-/// The same for one that is not off.
+/// The same for one that can be looked at, or of which that is known.
 async fn delete_if_unused(
     client: &BcodeClient,
     settings: &Settings,
     owner: &Provider<'_>,
     ready: &Start,
+    off: Option<Off>,
 ) -> Result<(), String> {
     let starts = Starts::here();
     let id = ready.machine.clone().unwrap_or_default();
@@ -265,7 +296,11 @@ async fn delete_if_unused(
             return stays(ready, name, GOT_TASK);
         }
         // Also while a command uses it: once a shell is closed, nothing tells that it was there.
-        let looked = in_the_way(owner, &machine, ready.at).await;
+        let looked = match off.filter(|off| off.is_known) {
+            None => in_the_way(owner, &machine, ready.at).await,
+            Some(off) if rest::unused_since(owner, &machine) == off.since => Ok(None),
+            Some(_) => Err("it was just started".to_owned()),
+        };
         if let Ok(Some(why)) = looked {
             return stays(ready, name, why);
         }
@@ -277,19 +312,39 @@ async fn delete_if_unused(
         looked.map_err(|error| {
             format!("{name} is not deleted, as nobody can tell whether it is used: {error}")
         })?;
-        let (record, config) = settings_of(settings, owner, &machine)?;
-        if let Some(note) = setup::disconnect_for_good(owner, &machine, &config).await {
-            eprintln!("{}: {note}", machine.name);
+        if let Err(error) = delete(client, settings, owner, &machine).await {
+            let before = ready.undeleted.as_ref().map_or(0, |before| before.tries);
+            let now = Undeleted {
+                // One that runs is looked at each time, and stops when nobody uses it.
+                tries: before + u32::from(off.is_some()),
+                why: error.clone(),
+                since: off.and_then(|off| off.since),
+            };
+            starts.is_undeleted(own, &id, &now)?;
+            return Err(error);
         }
-        owner.delete(&id).await?;
-        match record.and_then(|record| record.work) {
-            Some(work) => forget_work(client, settings, &work).await?,
-            None => record::forget(&owner.info.provider_id, &id)?,
-        }
-        eprintln!("{}: nothing moves on to it, so it is deleted", machine.name);
+        eprintln!("{name}: nothing moves on to it, so it is deleted");
     }
     starts.is_gone(&owner.info.provider_id, &id, crate::cli::now())?;
     starts.took_over(ready, None, None)
+}
+
+/// Delete a machine and what is known of it here.
+async fn delete(
+    client: &BcodeClient,
+    settings: &Settings,
+    owner: &Provider<'_>,
+    machine: &Machine,
+) -> Result<(), String> {
+    let (record, config) = settings_of(settings, owner, machine)?;
+    if let Some(note) = setup::disconnect_for_good(owner, machine, &config).await {
+        eprintln!("{}: {note}", machine.name);
+    }
+    owner.delete(&machine.id).await?;
+    match record.and_then(|record| record.work) {
+        Some(work) => forget_work(client, settings, &work).await,
+        None => record::forget(&owner.info.provider_id, &machine.id),
+    }
 }
 
 /// Who is busy on a machine that runs, if anyone is. `rests` tells what waits there when that is
