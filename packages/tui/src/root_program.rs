@@ -3635,6 +3635,14 @@ impl BcodeRuntimeModel {
                 if self.chat.app.managed_execution_session().is_some()
                     && message.split_whitespace().eq(["/auth", "login"])
                 {
+                    // The daemon signs in only while it runs the agent.
+                    if self.chat.app.managed_resume_unavailable() {
+                        self.chat.app.set_status(
+                            "Sign in with the agent's own program, then open this session again from /sessions"
+                                .to_owned(),
+                        );
+                        return;
+                    }
                     self.chat.app.request_managed_auth();
                     self.exit_requested = true;
                     return;
@@ -9989,6 +9997,30 @@ mod tests {
             settings,
             loop_state,
         )
+    }
+
+    #[tokio::test]
+    async fn a_conversation_without_its_agent_takes_commands_but_no_messages() {
+        let mut model = managed_root_test_model(bcode_session_models::SessionId::new());
+        model
+            .chat
+            .app
+            .mark_managed_resume_unavailable("The agent is not signed in.".to_owned());
+        for text in ["go on", "/compact"] {
+            model.chat.app.replace_composer_with(text);
+            model.chat.app.stage_submission();
+            model.stage_root_submission(bcode_ipc::PromptPlacement::FollowUp);
+            assert_eq!(model.chat.queued_effect_count(), 0, "{text} is not sent");
+            assert_eq!(model.chat.app.composer().text(), text, "and is kept");
+        }
+        // Only the agent's own program can sign in now, so the conversation stays open.
+        model.chat.app.replace_composer_with("/auth login");
+        model.chat.app.stage_submission();
+        model.stage_root_submission(bcode_ipc::PromptPlacement::FollowUp);
+        assert!(!model.chat.app.managed_auth_requested());
+        assert!(model.chat.app.status().contains("own program"));
+        assert_eq!(model.chat.app.composer().text(), "", "a command is taken");
+        drop(model);
     }
 
     #[tokio::test]

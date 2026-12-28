@@ -1244,6 +1244,12 @@ impl WaitScreen {
             (Self::Previous, false) => None,
         }
     }
+
+    /// What to show once the terminal tells its size. Each reader of input tells it as it starts,
+    /// so only another size than the previous screen was drawn for makes that screen useless.
+    fn resized(self, drawn: Rect, now: Rect) -> Self {
+        if drawn == now { self } else { Self::Progress }
+    }
 }
 
 async fn wait_operation<T, W: std::io::Write>(
@@ -1296,9 +1302,9 @@ async fn wait_operation<T, W: std::io::Write>(
             }) {
                 Some(Ok(Some(Event::Key(key)))) if wants_stop(key.key, key.modifiers.ctrl) => stop = true,
                 Some(Ok(Some(Event::Resize(size)))) => {
-                    terminal.resize(Rect::new(0, 0, size.width, size.height));
-                    // The previous screen was drawn for another size.
-                    screen = WaitScreen::Progress;
+                    let area = Rect::new(0, 0, size.width, size.height);
+                    screen = screen.resized(terminal.area(), area);
+                    terminal.resize(area);
                 }
                 Some(Err(error)) => {
                     presentation_error.get_or_insert_with(|| error.into());
@@ -1629,6 +1635,15 @@ mod tests {
                 .contains("screen output failed")
         );
         assert!(input.recv().await.is_none());
+    }
+
+    #[test]
+    fn the_previous_screen_stays_until_the_terminal_has_another_size() {
+        let drawn = Rect::new(0, 0, 40, 4);
+        let told_again = WaitScreen::Previous.resized(drawn, drawn);
+        assert_eq!(told_again.message("Loading…", false), None);
+        let resized = WaitScreen::Previous.resized(drawn, Rect::new(0, 0, 20, 4));
+        assert_eq!(resized.message("Loading…", false), Some("Loading…"));
     }
 
     #[tokio::test]

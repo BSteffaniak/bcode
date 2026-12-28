@@ -32,8 +32,10 @@ and that many more each time you ask for older ones.
 ## What Enter does
 
 * **A session of Bcode or of an agent that Bcode runs** opens with its history at once. An agent whose
-  process ended is started again behind it. When that fails, the history stays, and a sentence says so.
-  What you send from then on goes to Bcode's own agent.
+  process ended is started again behind it. When that fails, the history stays, and a sentence says
+  why. An agent that is only signed out goes on once you have signed in with its own program and open
+  the session again. After any other failure, what you send goes to Bcode's own agent if the session
+  has lost its agent, and the conversation says so.
 * **A session begun with an agent's own program** in this directory says `from Claude Code, opens as a
   copy`, or whichever program it is. Bcode [imports](session-import-plugins.md) it and goes on with your
   model of Bcode. The other program's own session stays as it was.
