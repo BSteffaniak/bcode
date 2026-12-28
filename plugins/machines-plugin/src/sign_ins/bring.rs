@@ -213,10 +213,9 @@ impl Bringing {
                 }
             }
             let may_use = |credential| {
-                record
-                    .brokered
-                    .as_ref()
-                    .is_some_and(|all| all.contains(credential))
+                let all = record.brokered.as_ref();
+                record.access == record::Access::Settled
+                    && all.is_some_and(|all| all.contains(credential))
             };
             if planned.way == Way::Relay && !again && !planned.broker.as_ref().is_some_and(may_use)
             {

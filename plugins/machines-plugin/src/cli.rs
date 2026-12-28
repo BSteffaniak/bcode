@@ -30,7 +30,7 @@ use crate::{
         used::Earlier,
     },
     providers::{self, Begun, Provider, Providers},
-    record::{self, Claim, Named, Record},
+    record::{self, Access, Claim, Named, Record},
     rest, run, service, setup,
     share::{self, Share},
     sign_ins::{
@@ -1866,28 +1866,43 @@ impl Wares {
         access.and(brought)
     }
 
-    /// Note that a machine is about to get other access at the broker, before it does.
-    fn note_access(&mut self, provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
-        self.record.brokered = None;
-        let known = record::load(&provider.info.provider_id, machine);
-        let mut now = known.clone().unwrap_or_default();
-        now.brokered = None;
-        if self.config.broker.is_some() {
-            let name = record::new_broker_name(provider, machine);
-            // Later nobody could tell this name from the identifier, also when what follows fails.
-            if name != machine.id {
-                now.broker = Some(name.clone());
-            }
-            self.record.broker = Some(name);
-        }
-        if known.unwrap_or_default() == now {
+    /// Note that a machine is about to get access to these credentials of the broker, before it does.
+    /// Until that is done it may use them and those that it had.
+    fn note_access(
+        &mut self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+        wanted: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        let has = self.record.brokered.as_ref();
+        if self.config.broker.is_none() && has.is_none_or(BTreeSet::is_empty) {
             return Ok(());
         }
+        if let Some(has) = &mut self.record.brokered {
+            has.extend(wanted.iter().cloned());
+        }
+        self.record.access = Access::Unfinished;
+        if self.config.broker.is_some() {
+            // Later nobody could tell this name from the identifier, also when what follows fails.
+            self.record.broker = Some(record::new_broker_name(provider, machine));
+        }
+        let known = record::load(&provider.info.provider_id, machine);
+        let known = known.unwrap_or_else(|| Record {
+            sent: None,
+            ..self.record.clone()
+        });
+        let now = Record {
+            brokered: self.record.brokered.clone(),
+            access: Access::Unfinished,
+            broker: self.record.broker.clone(),
+            ..known
+        };
         record::save(provider, machine, &now)
     }
 
     /// Give a machine that is there access to what it uses of the broker now, and to nothing else.
-    /// While it is in use it only loses what it uses no more: a new identity is for its setup.
+    /// While it is in use it only loses what it uses no more, unless an earlier attempt did not end:
+    /// more access is for its setup.
     async fn settle_access(
         &mut self,
         provider: &Provider<'_>,
@@ -1904,15 +1919,19 @@ impl Wares {
         let has = self.record.brokered.as_ref();
         // What the broker itself has not got now may come back, and is no choice of the user's.
         let offers = |one: &String| (config.broker.as_ref()).is_some_and(|it| it.offers(one));
-        let is_less = has.map_or(broker.all.is_empty(), |has| {
-            broker.all.is_subset(has) && has.difference(&broker.all).all(offers)
+        let is_unfinished = self.record.access == Access::Unfinished;
+        let is_less = has.map_or(is_unfinished || broker.all.is_empty(), |has| {
+            let has_all = is_unfinished || broker.all.is_subset(has);
+            has_all && has.difference(&broker.all).all(offers)
         });
-        if has == Some(&broker.all) || !(is_free || is_less) {
+        let is_right = has == Some(&broker.all) && !is_unfinished;
+        if is_right || !(is_free || is_less) {
             return Ok(());
         }
-        self.note_access(provider, machine)?;
+        self.note_access(provider, machine, &broker.all)?;
         setup::settle_access(provider, machine, &self.config, &broker).await?;
         self.record.brokered = Some(broker.all);
+        self.record.access = Access::Settled;
         Ok(())
     }
 
@@ -2045,7 +2064,8 @@ impl Wares {
 
     async fn set_up(mut self, provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
         self.complete(provider).await?;
-        self.note_access(provider, machine)?;
+        let uses = setup::Uses::of(&self.config, self.sign_in.as_ref(), self.sign_ins.as_ref());
+        self.note_access(provider, machine, &uses.all)?;
         self.giving(provider, machine)?;
         let (config, sign_in) = (&self.config, self.sign_in.as_ref());
         let install = install::ensure(provider, machine, config.bcode.as_deref());
@@ -2060,7 +2080,6 @@ impl Wares {
             let (installed, given) = join(install, settings).await;
             installed.and(given)?;
         }
-        let uses = setup::Uses::of(config, sign_in, self.sign_ins.as_ref());
         let access = async {
             let access = setup::settle_access(provider, machine, config, &uses).await;
             // What it should no longer have goes whether or not the broker answers.
@@ -2071,7 +2090,10 @@ impl Wares {
             Ok(access)
         };
         let access = timing::of("access", Box::pin(access)).await?;
-        self.record.brokered = access.is_ok().then_some(uses.all);
+        if access.is_ok() {
+            self.record.brokered = Some(uses.all);
+            self.record.access = Access::Settled;
+        }
         let brought = self.bring(provider, machine, true).await;
         Box::pin(credentials::given(provider, machine, &mut self.record)).await;
         self.note_none(false);

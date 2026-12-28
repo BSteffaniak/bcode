@@ -22,6 +22,8 @@ use tokio::{io::AsyncWriteExt as _, process::Command};
 
 /// The machine's broker identity, on the machine.
 const IDENTITY: &str = "\"$HOME/.config/bcode/auth-broker-device.json\"";
+/// A new one, until the broker knows it.
+const NEW_IDENTITY: &str = "\"$HOME/.config/bcode/auth-broker-device.new.json\"";
 
 /// Quote one word for a POSIX shell.
 #[must_use]
@@ -289,7 +291,8 @@ impl Uses {
 
 /// Give a machine that has Bcode access to what it uses of the broker, and to nothing else.
 /// Repeating it gives the machine a new identity there and ends the access of its earlier one, which
-/// is also how a copied machine gets its own. One that uses nothing has no access and no identity.
+/// is also how a copied machine gets its own. The earlier one stays in use until the broker knows the
+/// new one. A machine that uses nothing has no access and no identity.
 pub async fn settle_access(
     provider: &Provider<'_>,
     machine: &Machine,
@@ -311,12 +314,15 @@ pub async fn settle_access(
     let key = output.lines().next_back().unwrap_or_default();
     let credentials: Vec<_> = uses.all.iter().collect();
     admit(provider, machine, settings, &name, key, &credentials).await?;
+    let mut command = format!("mv -f {NEW_IDENTITY} {IDENTITY}");
     // Other agents are pointed at it by what brings their sign-ins.
     if uses.claude.is_some() || uses.github.is_some() {
         let connect = connect_command(uses.claude.as_ref(), uses.github.as_ref());
-        remote(provider, machine, &login(&connect), &[]).await?;
+        let _ = write!(command, " && {connect}");
     }
-    Ok(())
+    remote(provider, machine, &login(&command), &[])
+        .await
+        .map(drop)
 }
 
 /// Separates an answer from what a login shell prints first.
@@ -335,23 +341,24 @@ async fn leave_broker(
         // One that the user made there with the program is theirs.
         (true, Some(name)) => {
             let name = quote(&format!("\"name\":\"{name}\""));
-            format!(" && grep -qF -e {name} {IDENTITY}")
+            format!(" && grep -qF -e {name} \"$one\"")
         }
         (true, None) => return Ok(()),
     };
-    let look = format!("if [ -e {IDENTITY} ]{is_ours}; then echo '{HAS_IDENTITY}'; fi");
-    let answer = remote(provider, machine, &login(&look), &[]).await?;
+    let each = |does: &str| {
+        login(&format!(
+            "for one in {IDENTITY} {NEW_IDENTITY}; do if [ -e \"$one\" ]{is_ours}; then {does}; fi; done"
+        ))
+    };
+    let look = each(&format!("echo '{HAS_IDENTITY}'"));
+    let answer = remote(provider, machine, &look, &[]).await?;
     if !answer.lines().any(|line| line == HAS_IDENTITY) {
         return Ok(());
     }
     if let Some(note) = disconnect(provider, machine, config).await? {
         eprintln!("{}: {note}", machine.name);
     }
-    forget_identity(provider, machine).await
-}
-
-async fn forget_identity(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
-    let forget = login(&format!("rm -f {IDENTITY}"));
+    let forget = each("rm -f \"$one\"");
     remote(provider, machine, &forget, &[]).await.map(drop)
 }
 
@@ -439,7 +446,8 @@ pub async fn sign_out(
     if let Some(note) = disconnect(provider, machine, config).await? {
         eprintln!("{}: {note}", machine.name);
     }
-    forget_identity(provider, machine).await
+    let forget = login(&format!("rm -f {IDENTITY} {NEW_IDENTITY}"));
+    remote(provider, machine, &forget, &[]).await.map(drop)
 }
 
 /// End the machine's broker access. Without a broker there is none to end. Returns what the user
@@ -568,8 +576,8 @@ fn unpack_command(files: &[&str]) -> String {
 
 fn init_command(url: &str, name: &str) -> String {
     format!(
-        "umask 077 && mkdir -p \"$HOME/.config/bcode\" && rm -f {IDENTITY} && \
-         bcode auth-broker init --device {IDENTITY} --broker-url {} --name {}",
+        "umask 077 && mkdir -p \"$HOME/.config/bcode\" && rm -f {NEW_IDENTITY} && \
+         bcode auth-broker init --device {NEW_IDENTITY} --broker-url {} --name {}",
         quote(url),
         quote(name)
     )

@@ -441,12 +441,22 @@ async fn a_profile_that_is_chosen_late_decides_what_the_new_machine_keeps() {
         Typed::default(),
     );
     is_ready(&there, "exit 1\n").await;
+    there.fakes.changes();
     changes(|record| record.profile = Some("guest".to_owned()));
     // The work does not go where such a sign-in may still be.
     let error = there.hands_over(now()).await.expect_err("it stays");
     assert!(error.contains("agent-key may still be there"), "{error}");
     assert!(!there.has_work("web-m2"));
     assert_eq!(there.means("web").await.as_deref(), Some("a"));
+    assert!(there.goes_on(), "nobody was interrupted for that");
+    // In its last minutes the work is saved all the same, and the reason is shown to who waits.
+    there.hands_over(there.ends - 200).await.expect_err("stays");
+    assert!(!there.goes_on() && !there.has_work("web-m2"));
+    assert_eq!(there.fakes.changes(), NOTHING);
+    let old = record::load("one", &machine("a", "web")).expect("record");
+    assert!(old.moving.is_some());
+    let refused = old.refused.expect("noted");
+    assert!(refused.tries == 2 && refused.why.contains("agent-key"));
 
     let script = format!("{PLACED}/remove");
     there.fleet.write("web-m2", &script, "exit 0\n");
@@ -473,11 +483,40 @@ async fn the_broker_that_is_chosen_late_is_connected_before_the_work_moves() {
     // Without the broker it could not work there.
     owner.answers(false);
     there.hands_over(now()).await.expect_err("it stays");
-    assert!(!there.has_work("web-m2"));
+    assert!(!there.has_work("web-m2") && there.goes_on());
     owner.answers(true);
     assert_eq!(there.hands_over(now()).await, Ok(()));
     assert!(there.has_work("web-m2"));
     let asked = owner.asked();
     let added = "add web-m2 --public-key a-key --allow team";
     assert!(asked.iter().any(|one| one == added), "{asked:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_machine_that_is_never_right_is_given_up_with_the_reason() {
+    let there = There::new("sign_ins.agent-key.ways = []\n", Typed::default());
+    is_ready(&there, "exit 1\n").await;
+    there.fakes.changes();
+    let mut tries = 1;
+    let last = loop {
+        let error = there.hands_over(now()).await.expect_err("it stays");
+        if error.contains("bcode machine continue web") {
+            break error;
+        }
+        assert_eq!(there.fakes.changes(), NOTHING);
+        tries += 1;
+        assert!(tries < 50, "it is tried for ever");
+    };
+    assert!(
+        tries > 5 && last.contains("agent-key may still be there"),
+        "{last}"
+    );
+    assert_eq!(there.fakes.changes(), ["delete web-m2"]);
+    assert!(there.goes_on(), "it goes on until its machine ends");
+    let old = machine("a", "web");
+    assert!(!record::load("one", &old).expect("record").moves_on);
+    // A terminal that waited ends with that.
+    let providers = there.fakes.providers();
+    let one = providers.of("plugin.one").await.expect("provider");
+    assert_eq!(follow(&providers, one, &old).await, Err(last));
 }

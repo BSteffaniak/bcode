@@ -1114,6 +1114,9 @@ when something changed, and twice shortly before the end.
   It is before all else in the [queue](#when-all-is-full). When none can be made at all, or nobody knows whether
   one was, the old machine is used until its end, and its saved work waits. `bcode machine queue cancel web-m2` leaves the
   work where it is.
+* **The new one is brought up to date first**, while the agents work on. When that fails, for example because a sign-in
+  that it should not have cannot be taken back, nobody is interrupted before those four minutes. After ten failures,
+  which take over an hour, the new machine is given up, and you are told why.
 * **This computer moves it.** It has the sign-ins, so machines need no right to create others. A small
   process waits in the background for as long as there are such machines; Bcode and every
   `bcode machine` command start it when needed. When this computer was off at the end, it goes on as

@@ -1,5 +1,6 @@
 //! Commands for what only some providers can do.
 use super::{
+    access_tests::IDENTIFIES,
     several_tests::{does, does_with},
     *,
 };
@@ -481,6 +482,7 @@ async fn a_renamed_machine_keeps_what_this_computer_knows_of_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_renamed_machine_loses_its_access_when_it_is_deleted() {
     let directory = tempfile::tempdir().expect("directory");
+    let bcode = format!("#!/bin/sh\ncase \"$1 $2\" in\n{IDENTIFIES}esac\n");
     let log = directory.path().join("log");
     // It stands in for `bcode auth-broker machines --device FILE`.
     let script = format!("#!/bin/sh\nshift 4\necho \"$1 $2\" >>'{}'\n", log.display());
@@ -499,6 +501,7 @@ async fn a_renamed_machine_loses_its_access_when_it_is_deleted() {
         asked.lines().map(str::to_owned).collect::<Vec<_>>()
     };
     let fleet = able(["box"]);
+    fleet.program("box", "bcode", &bcode);
     let fakes = fleet.fakes();
     let does = async |words: &[&str]| does_with(&settings, &fakes, words).await;
     assert_eq!(does(&["setup", "box"]).await, Ok(()));
@@ -526,6 +529,7 @@ async fn a_renamed_machine_loses_its_access_when_it_is_deleted() {
 
     // It may cost something, so it goes even when the broker does not answer.
     let fleet = able(["silent"]);
+    fleet.program("silent", "bcode", &bcode);
     let fakes = fleet.fakes();
     assert_eq!(
         does_with(&settings, &fakes, &["setup", "silent"]).await,

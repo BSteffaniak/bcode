@@ -13,29 +13,37 @@ use crate::{
         starts::{Moves, Next, Start, Starts, State},
     },
     providers::{Provider, Providers},
-    record::{self, Known, Record, TookOver},
+    record::{self, Known, Record, Refused, TookOver},
     rest, setup, stores,
     work::{self, InUse, Work},
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::{Machine, MachineState};
 use bcode_session_models::SessionId;
-use std::{fmt::Write as _, time::Duration};
+use std::{
+    fmt::Write as _,
+    time::{Duration, Instant},
+};
 
 /// Seconds before the end of a machine at which the one after it is chosen.
 const CHOOSE: u64 = 15 * 60;
 /// Seconds before its end at which its work is saved, whether or not the next one is ready. Saving a
 /// large one takes a while.
 const EARLY: u64 = 4 * 60;
+/// How many times in a row the next machine may not be right for the work, which takes over an hour.
+const MOST_REFUSED: u32 = 10;
 
 /// When there is something to do for work that moves on.
-pub fn moves_at(work: &Work, record: &Record, next: &Next) -> u64 {
+pub fn moves_at(work: &Work, record: &Record, next: &Next, clock: u64) -> u64 {
     // What left its machine because of a usage limit goes on after the reset.
     let resting = record.resting.as_ref().map_or(0, |resting| resting.until);
+    let early = work.ends.saturating_sub(EARLY);
     match (next, &record.moving) {
+        // It is saved then, however long the pause after a failure is.
+        (Next::Ready(_), None) if record.refused.is_some() && clock >= early => early,
         (Next::Unasked, None) => work.ends.saturating_sub(CHOOSE),
         (Next::Unasked, Some(_)) | (Next::Ready(_) | Next::Gone, _) => resting,
-        (_, None) => work.ends.saturating_sub(EARLY),
+        (_, None) => early,
         // The new machine is seen to elsewhere.
         (_, Some(_)) => u64::MAX,
     }
@@ -231,9 +239,47 @@ pub async fn hand_over(
     rests: Option<InUse>,
     now: u64,
 ) -> Result<(), String> {
+    let began = Instant::now();
+    let look = look_at(
+        client,
+        providers,
+        settings,
+        (provider, id),
+        rests,
+        now,
+        false,
+    );
+    if look.await? == Look::Over {
+        return Ok(());
+    }
+    // Much may have changed while the new machine was made right.
+    let now = now + began.elapsed().as_secs();
+    look_at(client, providers, settings, (provider, id), None, now, true)
+        .await
+        .map(drop)
+}
+
+/// What comes after a look at a machine whose work may move on.
+#[derive(Debug, Eq, PartialEq)]
+enum Look {
+    Over,
+    /// The new machine is right for the work now, which goes on meanwhile.
+    Again,
+}
+
+/// `is_right` tells that the new machine was just brought up to date.
+async fn look_at(
+    client: &BcodeClient,
+    providers: &Providers<'_>,
+    settings: &Settings,
+    (provider, id): (&str, &str),
+    rests: Option<InUse>,
+    now: u64,
+    is_right: bool,
+) -> Result<Look, String> {
     let of_it = |(work, _): &(Work, Record)| work.provider == provider && work.machine == id;
     let Some((work, mut record)) = record::with_work().into_iter().find(of_it) else {
-        return give_up(client, settings, providers, provider, id).await;
+        return (give_up(client, settings, providers, provider, id).await).map(|()| Look::Over);
     };
     let recorded = match &record.plugin {
         Some(plugin) => providers.of(plugin).await,
@@ -257,11 +303,15 @@ pub async fn hand_over(
     let old = owner.look_up(id).await?;
     if let Some((known, _)) = record::after(provider, id) {
         let old = old.as_ref().map(|machine| (owner, machine));
-        return moving.finish(record, old, &known).await;
+        return (moving.finish(record, old, &known).await).map(|()| Look::Over);
     }
     if let Some(machine) = &old {
         let there = (owner, machine);
-        return Box::pin(moving.before_its_end(there, record, rests, now)).await;
+        if !is_right && let Some(next) = moving.next_to_check(&record, rests.as_ref(), now) {
+            return moving.check(there, record, &next, now).await;
+        }
+        let done = moving.before_its_end(there, record, rests, now);
+        return Box::pin(done).await.map(|()| Look::Over);
     }
     if record.moving.is_none() {
         // It ended while this computer was off.
@@ -274,10 +324,11 @@ pub async fn hand_over(
         record.moving = (!in_use.is_empty()).then_some(in_use);
         record::save_for(&work, &record)?;
         if record.moving.is_none() {
-            return give_up(client, settings, providers, provider, id).await;
+            let gives_up = give_up(client, settings, providers, provider, id);
+            return gives_up.await.map(|()| Look::Over);
         }
     }
-    moving.after_its_end(record, now).await
+    (moving.after_its_end(record, now).await).map(|()| Look::Over)
 }
 
 /// Work that moves on.
@@ -319,6 +370,82 @@ impl Moving<'_, '_> {
         // The process that waits asks again then.
         record.resting = Some(resting);
         record::save_for(self.work, record)
+    }
+
+    /// The new machine, if the work would move there now and nobody was interrupted for that yet.
+    fn next_to_check(&self, record: &Record, rests: Option<&InUse>, now: u64) -> Option<Start> {
+        let moves = rests.is_none() && record.moving.is_none();
+        match self.next() {
+            Next::Ready(next) if moves && now + CHOOSE + 60 >= self.work.ends => Some(*next),
+            _ => None,
+        }
+    }
+
+    /// Bring the new machine up to date while everything goes on. When that fails, the work stays,
+    /// and is only saved where there is no time left.
+    async fn check(
+        &self,
+        there: (&Provider<'_>, &Machine),
+        record: Record,
+        next: &Start,
+        now: u64,
+    ) -> Result<Look, String> {
+        let (owner, machine) = there;
+        let in_use = in_use_there(owner, machine, &record, None).await?;
+        let Some(in_use) = in_use.filter(|in_use| rest::until_reset(in_use, now).is_none()) else {
+            // It does not move there.
+            return Ok(Look::Again);
+        };
+        let checked = async {
+            let (provider, machine) = self.new_machine(next).await?;
+            let (_used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
+            self.bring_up_to_date(&record, provider, &machine).await
+        };
+        let Err(error) = Box::pin(checked).await else {
+            return Ok(Look::Again);
+        };
+        if now + EARLY >= self.work.ends {
+            let mut record = self.recorded().unwrap_or(record);
+            leave(there, &mut record, in_use, false, now).await?;
+        }
+        Err(error)
+    }
+
+    /// What is noted of the old machine now.
+    fn recorded(&self) -> Option<Record> {
+        let work = self.work;
+        let mut all = record::with_work().into_iter();
+        let its = all.find(|(it, _)| it.provider == work.provider && it.machine == work.machine);
+        its.map(|(_, record)| record)
+    }
+
+    /// Note that the new machine is not right for the work, and why. After too many times, its work
+    /// does not move on by itself any more.
+    async fn refused(&self, why: String) -> Result<String, String> {
+        let Some(mut record) = self.recorded() else {
+            return Ok(why);
+        };
+        let tries = record.refused.as_ref().map_or(0, |it| it.tries) + 1;
+        let is_last = tries >= MOST_REFUSED;
+        let why = if is_last {
+            let name = &self.work.name;
+            format!(
+                "{why}\nThat failed {tries} times, so the work of {name} does not move on by itself. \
+                 `bcode machine continue {name}` does that once it ended"
+            )
+        } else {
+            why
+        };
+        record.refused = Some(Refused {
+            tries,
+            why: why.clone(),
+        });
+        record.moves_on &= !is_last;
+        record::save_for(self.work, &record)?;
+        if is_last {
+            self.give_up().await?;
+        }
+        Ok(why)
     }
 
     /// What is done while the old machine is there.
@@ -433,7 +560,25 @@ impl Moving<'_, '_> {
         }
         let harnesses = old.harnesses.iter().map(String::as_str);
         let refreshed = refresh_unused(self.client, self.settings, provider, machine, harnesses);
-        Box::pin(refreshed).await
+        if let Err(error) = Box::pin(refreshed).await {
+            return Err(self.refused(error).await?);
+        }
+        if let Some(mut record) = self.recorded().filter(|it| it.refused.is_some()) {
+            record.refused = None;
+            record::save_for(self.work, &record)?;
+        }
+        Ok(())
+    }
+
+    async fn new_machine(&self, next: &Start) -> Result<(&Provider<'_>, Machine), String> {
+        let provider = self.providers.named(&next.commitment.provider).await?;
+        let own = &*provider.info.provider_id;
+        let id = next.machine.as_deref().unwrap_or_default();
+        if let Some(machine) = provider.look_up(id).await? {
+            return Ok((provider, machine));
+        }
+        Starts::here().is_gone(own, id, crate::cli::now())?;
+        Err(format!("the new machine of {} is gone", self.work.name))
     }
 
     /// Put the work onto the new machine, which has the name of the old one from then on.
@@ -444,14 +589,8 @@ impl Moving<'_, '_> {
         next: &Start,
     ) -> Result<(), String> {
         let work = self.work;
-        let starts = Starts::here();
-        let provider = self.providers.named(&next.commitment.provider).await?;
+        let (provider, machine) = self.new_machine(next).await?;
         let own = &*provider.info.provider_id;
-        let id = next.machine.as_deref().unwrap_or_default();
-        let Some(machine) = provider.look_up(id).await? else {
-            starts.is_gone(own, id, crate::cli::now())?;
-            return Err(format!("the new machine of {} is gone", work.name));
-        };
         let store = stores::choose(self.client, self.settings.store.as_deref())
             .await?
             .ok_or("saved work is in a store, and none is ready")?;
@@ -583,10 +722,23 @@ pub async fn follow(
         }
         match record::load(id, machine) {
             Some(Record {
+                moves_on: false,
+                refused: Some(refused),
+                ..
+            }) => return Err(refused.why),
+            Some(Record {
                 moving: Some(InUse { .. }),
+                refused,
                 ..
             }) => {
-                let now = waits_for(id, &machine.id);
+                let mut now = waits_for(id, &machine.id);
+                if let Some(refused) = refused {
+                    let _ = write!(
+                        now,
+                        "\nThat fails so far, and is tried again: {}",
+                        refused.why
+                    );
+                }
                 if told.as_ref() != Some(&now) {
                     eprintln!(
                         "{} reached its time limit. Its work moves on to a new machine, which \

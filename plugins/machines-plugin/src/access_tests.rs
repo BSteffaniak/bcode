@@ -9,7 +9,8 @@ use std::path::Path;
 
 /// It makes an identity of the name that it is given.
 pub const IDENTIFIES: &str = r#""auth-broker init")
-    printf '{"broker_url":"%s","name":"%s","seed":[]}' "$6" "$8" >"$4"
+    [ ! -e "$HOME/no-init" ] || exit 1
+    printf '{"broker_url":"%s","name":"%s","seed":[%s]}' "$6" "$8" "$$" >"$4"
     echo a-key ;;
 "auth-broker connect") echo connected >>"$HOME/connected" ;;
 "#;
@@ -96,7 +97,7 @@ async fn a_machine_that_uses_nothing_of_the_broker_has_no_access_and_no_identity
     let failed = sets_up(&nothing).await.expect_err("it still has access");
     assert!(failed.contains("auth broker"), "{failed}");
     assert!(has_identity(&home));
-    assert_eq!(brokered(), None, "nobody knows");
+    assert_eq!(brokered(), Some(["team".to_owned()].into()), "it may have");
     owner.answers(true);
     assert_eq!(sets_up(&nothing).await, Ok(()));
     assert_eq!(owner.asked(), ["remove web"]);
@@ -143,6 +144,50 @@ async fn settings_that_change_end_access_but_give_none_to_a_machine_in_use() {
     assert_eq!(done, Ok(()));
     assert_eq!(owner.asked(), [ADDED]);
     assert!(has_identity(&home));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_in_use_keeps_its_identity_until_the_broker_knows_the_next_one() {
+    let (owner, fleet) = (Owner::new(), fleet());
+    let (fakes, home) = (fleet.fakes(), fleet.home("web"));
+    let both = format!("{}github = \"hub\"\n", owner.settings());
+    let usual = Settings::of(&both);
+    let less = Settings::of(&format!("github = \"none\"\n{both}"));
+    let set_up = ["setup", "web", "--yes"];
+    assert_eq!(does_with(&usual, &fakes, &set_up).await, Ok(()));
+    assert_eq!(
+        owner.asked(),
+        ["add web --public-key a-key --allow hub --allow team"]
+    );
+    let identity = || std::fs::read_to_string(home.join(DEVICE)).expect("identity");
+    let first = identity();
+
+    let sync = ["sync", "web", "--yes"];
+    let fails = async |settings: &Settings, words: &[&str]| {
+        assert!(does_with(settings, &fakes, words).await.is_err());
+        assert_eq!(identity(), first, "its agents go on with it");
+    };
+    // Neither the broker nor the program there answers, also when it is only set up again.
+    owner.answers(false);
+    fails(&less, &sync).await;
+    fails(&usual, &set_up).await;
+    owner.answers(true);
+    fleet.write("web", "no-init", "");
+    fails(&less, &sync).await;
+    assert_eq!(owner.asked(), Vec::<String>::new());
+    std::fs::remove_file(home.join("no-init")).expect("removed");
+
+    assert_eq!(does_with(&less, &fakes, &sync).await, Ok(()));
+    assert_eq!(owner.asked(), [ADDED], "it is tried again");
+    assert_ne!(identity(), first);
+    assert_eq!(brokered(), Some(["team".to_owned()].into()));
+    assert!(
+        !home
+            .join(".config/bcode/auth-broker-device.new.json")
+            .exists()
+    );
+    assert_eq!(does_with(&less, &fakes, &sync).await, Ok(()));
+    assert_eq!(owner.asked(), Vec::<String>::new(), "that was all");
 }
 
 #[tokio::test(flavor = "multi_thread")]

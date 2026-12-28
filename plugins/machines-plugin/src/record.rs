@@ -37,6 +37,25 @@ impl TookOver {
     }
 }
 
+/// How far the access of a machine at the broker is.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    #[default]
+    Settled,
+    /// It was about to change, so that the machine may use fewer credentials than are noted, and its
+    /// identity may not be in place.
+    Unfinished,
+}
+
+/// The next machine of some work was not right for it, so many times in a row.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Refused {
+    pub tries: u32,
+    pub why: String,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Record {
@@ -56,9 +75,10 @@ pub struct Record {
     /// What it is called at the broker, where it was given access. It stays when the machine is
     /// renamed, and with that its identifier may change. The identifier, when this is not told.
     pub broker: Option<String>,
-    /// The broker's credentials that it may use. Nobody noted that in records of earlier versions, and
-    /// nobody knows it while that changes.
+    /// The broker's credentials that it may use. Nobody noted that in records of earlier versions.
     pub brokered: Option<BTreeSet<String>>,
+    /// Whether that is all done.
+    pub access: Access,
     /// Kind of machine.
     pub profile: Option<String>,
     /// What was chosen for Claude Code on this machine alone.
@@ -88,6 +108,8 @@ pub struct Record {
     pub work: Option<Work>,
     /// Whether its work moves on by itself when it ends.
     pub moves_on: bool,
+    /// Why the machine that its work moves on to could not be used so far.
+    pub refused: Option<Refused>,
     /// Its work is moving on, with these sessions.
     pub moving: Option<InUse>,
     /// Checkouts of which not everything could be saved the last time. It is not deleted for as long.

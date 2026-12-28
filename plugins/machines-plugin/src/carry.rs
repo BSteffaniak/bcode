@@ -578,7 +578,7 @@ pub async fn watch() -> Result<(), String> {
         }
         for (due, task) in tasks {
             if clock >= due {
-                running.begin(&program, task, clock);
+                running.begin(&program, due, task, clock);
             }
         }
         tokio::time::sleep(POLL).await;
@@ -597,7 +597,7 @@ fn tasks(looked: &BTreeMap<String, u64>, clock: u64) -> Vec<(u64, Task)> {
     for (work, record) in record::with_work() {
         let next = ledger.next_of(&work.provider, &work.machine);
         if is_waiting(&work, &record, &next, clock) {
-            let at = next::moves_at(&work, &record, &next);
+            let at = next::moves_at(&work, &record, &next, clock);
             tasks.push((at, hand_over(work.provider, work.machine)));
         }
     }
@@ -637,13 +637,17 @@ impl Running {
         self.of.is_empty()
     }
 
-    fn begin(&mut self, program: &std::path::Path, task: Task, clock: u64) {
-        let again = self.failed.get(&task.join(" "));
+    /// Whether a task waits after a failure. One that is due since for another reason does not.
+    fn is_paused(&self, task: &Task, due: u64, clock: u64) -> bool {
+        let failed = self.failed.get(&task.join(" "));
+        failed.is_some_and(|(again, pause)| {
+            due + pause <= *again && !is_over(*again, LONGEST_PAUSE, clock)
+        })
+    }
+
+    fn begin(&mut self, program: &std::path::Path, due: u64, task: Task, clock: u64) {
         let is_seen_to = self.of.iter().any(|(other, _)| other[2] == task[2]);
-        if is_seen_to
-            || self.of.len() >= MOST_AT_ONCE
-            || again.is_some_and(|(again, _)| !is_over(*again, LONGEST_PAUSE, clock))
-        {
+        if is_seen_to || self.of.len() >= MOST_AT_ONCE || self.is_paused(&task, due, clock) {
             return;
         }
         // A process of its own starts the daemon when needed.
@@ -690,6 +694,7 @@ mod tests {
     use crate::{
         config::AgentConfig,
         find::tests::{Fake, Fakes, machine},
+        placement::starts::Start,
     };
 
     #[tokio::test]
@@ -786,6 +791,30 @@ mod tests {
         let two = providers.of("plugin.two").await.expect("provider");
         let followed = next::follow(&providers, two, &machine("other", "web")).await;
         assert_eq!(followed, Ok(None), "it is still the same machine");
+    }
+
+    #[test]
+    fn work_is_saved_before_the_end_whatever_failed_shortly_before() {
+        let work = Work {
+            ends: 10_000,
+            ..Work::default()
+        };
+        let mut record = Record::default();
+        let ready = Next::Ready(Box::new(Start::new("web-m2", 0)));
+        assert_eq!(next::moves_at(&work, &record, &ready, 9_999), 0);
+        record.refused = Some(record::Refused::default());
+        let due = |clock| next::moves_at(&work, &record, &ready, clock);
+        let task = || ["hand-over".to_owned(), "one".to_owned(), "a".to_owned()];
+        let mut running = Running::default();
+        for clock in [9_000, 9_030, 9_090, 9_210, 9_450] {
+            assert!(!running.is_paused(&task(), due(clock), clock), "{clock}");
+            running.fails(&task(), clock);
+            assert!(running.is_paused(&task(), due(clock + 1), clock + 1));
+        }
+        assert!(running.is_paused(&task(), due(9_759), 9_759));
+        assert!(!running.is_paused(&task(), due(9_760), 9_760));
+        running.fails(&task(), 9_761);
+        assert!(running.is_paused(&task(), due(9_762), 9_762));
     }
 
     #[test]
