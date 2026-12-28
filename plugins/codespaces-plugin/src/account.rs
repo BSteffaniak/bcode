@@ -405,7 +405,10 @@ impl Codespaces {
             left: account.left(),
             unit: "core-hours".to_owned(),
             // Nobody knows the sum when one of them does not tell its size.
-            used_per_hour: active.map(|one| Some(f64::from(one.cores()?))).sum(),
+            used_per_hour: active
+                .map(Codespace::cores)
+                .sum::<Option<u32>>()
+                .map(f64::from),
             renews_at: renews(Utc::now()),
         })
     }

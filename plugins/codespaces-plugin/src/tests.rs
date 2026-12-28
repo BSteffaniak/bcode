@@ -537,6 +537,12 @@ async fn what_is_left_and_its_rate_are_those_of_the_whole_account() {
     fake.uses(10.0);
     let left = fake.codespaces().allowance().await.expect("told");
     assert!((left.left - 170.0).abs() < 1e-6);
+    // The rate is printed, and nobody wants to read "-0.0".
+    for name in std::fs::read_dir(fake.at("spaces")).expect("machines") {
+        std::fs::remove_file(name.expect("machine").path()).expect("removed");
+    }
+    let left = fake.codespaces().allowance().await.expect("told");
+    assert_eq!(left.used_per_hour.map(f64::to_bits), Some(0));
 }
 
 #[tokio::test]
