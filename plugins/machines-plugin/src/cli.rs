@@ -229,6 +229,11 @@ enum Operation {
         #[arg(long, short)]
         yes: bool,
     },
+    /// Let a provider's service stop by itself what would cost money, where it can.
+    ///
+    /// Leads through it, and looks afterwards whether it is set. Without a terminal, it only tells
+    /// what is known.
+    Limit(crate::limit::Limit),
     /// End this computer's sign-in to a provider. Asks first.
     Logout {
         /// The provider, as `providers` shows it.
@@ -806,6 +811,7 @@ const fn uses_settings(command: &Operation) -> bool {
         | Operation::Copy(_)
         | Operation::Providers(_)
         | Operation::Login { .. }
+        | Operation::Limit(_)
         | Operation::Logout { .. }
         | Operation::Credentials(_)
         | Operation::ClaudeToken { .. }
@@ -897,6 +903,7 @@ async fn run_with(
         Operation::Copy(options) => copy::copy(providers, &options).await,
         Operation::Providers(options) => service::show(providers, options).await,
         Operation::Login { provider, yes } => service::sign_in(providers, &provider, yes).await,
+        Operation::Limit(options) => crate::limit::set(providers, options).await,
         Operation::Logout { provider, yes } => service::sign_out(providers, &provider, yes).await,
         Operation::Action(options) => service::act(client, providers, settings, options).await,
         Operation::Setup {
@@ -2736,6 +2743,9 @@ impl Plan<'_, '_> {
         let does = making(source.is_some(), self.sought.snapshot.is_some());
         let asked = [(provider, &*name)];
         ending::agree_told(&does, ("Create", "created"), &asked, fresh.yes)?;
+        if !fresh.yes {
+            crate::limit::offer(providers, provider).await;
+        }
         let request = MachineCreateRequest {
             name,
             copy_of: to_copy(providers, provider, source.as_deref()).await?,

@@ -5,7 +5,7 @@ use crate::{
     place::BLANK,
 };
 use bcode_machine_contract_tests::{Given, Lost, Provider, check, check_lost};
-use bcode_machine_models::MachineState;
+use bcode_machine_models::{LimitFound, MachineState};
 use std::{
     io::Write as _,
     os::unix::fs::PermissionsExt as _,
@@ -131,6 +131,9 @@ fn provider(plugin: &Arc<CodespacesPlugin>) -> Provider {
         .with_attempts(plugin)
         .with_notices(plugin)
         .with_looks(plugin)
+        .with_actions(plugin)
+        .with_spending_limit(plugin)
+        .with_sign_in_page(plugin)
 }
 
 fn wanted() -> MachineCreateRequest {
@@ -565,6 +568,234 @@ async fn the_user_hears_which_secrets_a_machine_gets() {
     }
     fake.put("no-secrets", "");
     assert!(told("me/ready").await[0].contains("not known"));
+}
+
+fn says(account: Option<&str>, answer: &str) -> LimitAnswer {
+    LimitAnswer {
+        account: account.map(str::to_owned),
+        answer: answer.to_owned(),
+    }
+}
+
+fn action(id: &str, argument: Option<(&str, &str)>) -> ActionRequest {
+    let arguments = argument.into_iter();
+    ActionRequest {
+        action: id.to_owned(),
+        id: None,
+        arguments: (arguments.map(|(name, value)| (name.to_owned(), value.to_owned()))).collect(),
+    }
+}
+
+#[tokio::test]
+async fn what_the_user_said_about_a_budget_is_told_as_that() {
+    let fake = Fake::new();
+    let codespaces = fake.codespaces();
+    let state = codespaces
+        .spending_limit(&LimitRequest::default())
+        .await
+        .expect("told");
+    assert!(state.told.contains("not known"), "{}", state.told);
+    let ask = state.ask.expect("nobody answered");
+    assert!(ask.about[0].contains("only what is used after"));
+    codespaces
+        .answer_limit(&says(None, "yes"))
+        .await
+        .expect("noted");
+    let state = fake
+        .codespaces()
+        .spending_limit(&LimitRequest::default())
+        .await
+        .expect("told");
+    assert_eq!(state.ask, None);
+    assert!(
+        state.told.contains("you said it is set") && state.told.contains("cannot see"),
+        "{}",
+        state.told
+    );
+    // It can still be looked at again, and nothing pretends that Bcode sees it.
+    let asked = LimitRequest {
+        account: None,
+        asked: true,
+    };
+    let state = codespaces.spending_limit(&asked).await.expect("told");
+    assert!(state.ask.is_some());
+    let check = codespaces.check_limit(&asked).await.expect("looked");
+    assert_eq!(check.found, LimitFound::Unknown);
+    let shows = check.lines.join(" ");
+    assert!(
+        ["Codespaces", "$0", "Stop usage"]
+            .iter()
+            .all(|it| shows.contains(it)),
+        "{shows}"
+    );
+    // Bcode's own check does not rely on it.
+    fake.uses(118.0);
+    let refused = codespaces.create(&wanted()).await.expect_err("too little");
+    assert_eq!(refused.code, NOT_PAID);
+    // The action does the same at any time.
+    let how = codespaces.act(&action("stop-at-free", None)).await;
+    let how = how.expect("told");
+    assert!(
+        how.lines()
+            .any(|line| line == "https://github.com/settings/billing/budgets")
+            && how.contains("Budget: 0")
+    );
+    let undone = action("stop-at-free", Some(("answer", "undone")));
+    codespaces.act(&undone).await.expect("noted");
+    let state = codespaces
+        .spending_limit(&LimitRequest::default())
+        .await
+        .expect("told");
+    assert!(state.ask.is_some());
+    // "Not now" is over some time.
+    codespaces
+        .answer_limit(&says(None, "later"))
+        .await
+        .expect("noted");
+    let state = codespaces
+        .spending_limit(&LimitRequest::default())
+        .await
+        .expect("told");
+    assert_eq!(state.ask, None);
+    fake.put("home/spending.json", r#"{"me":{"said":"later","at":1000}}"#);
+    let state = codespaces
+        .spending_limit(&LimitRequest::default())
+        .await
+        .expect("told");
+    assert!(state.ask.is_some());
+    // Whoever allows costs is not asked to end them.
+    let paid = Settings {
+        allow_paid: true,
+        ..Settings::default()
+    };
+    let state = fake
+        .codespaces_with(paid)
+        .spending_limit(&LimitRequest::default())
+        .await;
+    assert_eq!(state.expect("told").ask, None);
+}
+
+#[tokio::test]
+async fn an_organization_gets_a_budget_only_where_it_has_none() {
+    let block = action("block-for-organization", Some(("organization", "org")));
+    let made = |fake: &Fake| {
+        let calls = fake.calls();
+        let calls = calls
+            .iter()
+            .filter(|call| call.contains("POST organizations/"));
+        calls.cloned().collect::<Vec<_>>()
+    };
+    // What is there afterwards counts, also when the answer is lost.
+    for lost in [false, true] {
+        let fake = Fake::new();
+        if lost {
+            fake.put("no-answer", "");
+        }
+        let told = fake.codespaces().act(&block).await.expect("made");
+        assert!(told.contains("GitHub shows a budget"), "{told}");
+        let made = made(&fake);
+        assert_eq!(made.len(), 1);
+        let (_, body) = made[0].split_once(" --input - ").expect("body");
+        let body: serde_json::Value = serde_json::from_str(body).expect("json");
+        assert_eq!(
+            (&body["budget_amount"], &body["prevent_further_usage"]),
+            (&0.into(), &true.into())
+        );
+        // It is not made twice.
+        let told = fake.codespaces().act(&block).await.expect("told");
+        assert!(told.contains("GitHub shows a budget"), "{told}");
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|call| call.contains("POST organizations/"))
+                .count(),
+            1
+        );
+    }
+    let fake = Fake::new();
+    fake.put(
+        "budgets",
+        r#"{"budgets":[{"budget_scope":"organization","budget_product_sku":"actions","budget_amount":5,"prevent_further_usage":true},
+        {"budget_scope":"repository","budget_product_sku":"codespaces_storage","budget_amount":50,"prevent_further_usage":false}]}"#,
+    );
+    let told = fake.codespaces().act(&block).await.expect("told");
+    assert!(
+        [
+            "part of",
+            "one repository",
+            "$50",
+            "\"Stop usage\" is off",
+            "leaves as it is"
+        ]
+        .iter()
+        .all(|it| told.contains(it))
+            && !told.contains("actions"),
+        "{told}"
+    );
+    assert_eq!(made(&fake).len(), 0);
+    for (file, says) in [
+        ("not-admin", "administrators"),
+        ("loses-budget", "does not show"),
+    ] {
+        let fake = Fake::new();
+        fake.put(file, "");
+        let failure = fake.codespaces().act(&block).await.expect_err("not made");
+        assert!(failure.message.contains(says), "{}", failure.message);
+    }
+    for name in ["", "../me", "a/b", "-x"] {
+        let odd = action("block-for-organization", Some(("organization", name)));
+        fake.codespaces().act(&odd).await.expect_err("no name");
+    }
+}
+
+#[tokio::test]
+async fn what_github_shows_of_an_organization_is_looked_at() {
+    let org = LimitRequest {
+        account: Some("org".to_owned()),
+        asked: true,
+    };
+    let fake = Fake::new();
+    let codespaces = fake.codespaces();
+    let check = codespaces.check_limit(&org).await.expect("looked");
+    assert_eq!(check.found, LimitFound::NotSet);
+    let state = codespaces.spending_limit(&org).await.expect("told");
+    let ask = state.ask.expect("there is none");
+    assert!(ask.page.is_none() && ask.about[0].contains("nobody can use Codespaces"));
+    for word in ["later", "never"] {
+        let answered = codespaces.answer_limit(&says(Some("org"), word)).await;
+        assert_eq!(answered.expect("noted").lines, Vec::<String>::new());
+    }
+    let done = codespaces.answer_limit(&says(Some("org"), "yes")).await;
+    assert!(done.expect("made").lines[0].starts_with("Made."));
+    let check = codespaces.check_limit(&org).await.expect("looked");
+    assert_eq!(check.found, LimitFound::Set);
+    let state = codespaces.spending_limit(&org).await.expect("told");
+    assert_eq!(state.ask, None);
+
+    // One that is wrong is for the user to change, on its page.
+    for (product, amount, stops, wrong) in [
+        ("codespaces", 0, false, "\"Stop usage\" is off"),
+        ("codespaces", 7, true, "$7"),
+        ("codespaces_storage", 0, true, "part of"),
+    ] {
+        fake.put(
+            "budgets",
+            &format!(
+                r#"{{"budgets":[{{"budget_scope":"organization","budget_product_sku":"{product}","budget_amount":{amount},"prevent_further_usage":{stops}}}]}}"#
+            ),
+        );
+        let check = codespaces.check_limit(&org).await.expect("looked");
+        assert_eq!(check.found, LimitFound::NotSet);
+        assert!(check.lines[0].contains(wrong), "{:?}", check.lines);
+        let state = codespaces.spending_limit(&org).await.expect("told");
+        let page = state.ask.expect("it is wrong").page.expect("a page");
+        assert!(page.contains("/organizations/org/"), "{page}");
+    }
+    fake.put("not-admin", "");
+    let check = codespaces.check_limit(&org).await.expect("looked");
+    assert_eq!(check.found, LimitFound::Unknown);
+    let state = codespaces.spending_limit(&org).await.expect("told");
+    assert!(state.ask.is_none() && state.told.contains("administrators"));
 }
 
 #[tokio::test]

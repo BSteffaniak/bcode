@@ -101,6 +101,14 @@ case "$method $path" in
     echo '{"image":"debian", // any
 "features":{"ghcr.io/devcontainers/features/sshd:1":{}}}' ;;
 "GET repos/me/bare/contents/.devcontainer/devcontainer.json") echo '{"image":"debian"}' ;;
+"GET organizations/org/settings/billing/budgets?"*)
+    [ ! -e "$here/not-admin" ] || missing
+    [ -e "$here/budgets" ] || echo '{"budgets":[],"has_next_page":false}' >"$here/budgets"
+    cat "$here/budgets" ;;
+"POST organizations/org/settings/billing/budgets")
+    [ -e "$here/loses-budget" ] || echo "{\"budgets\":[$input],\"has_next_page\":false}" >"$here/budgets"
+    [ ! -e "$here/no-answer" ] || fail "Server Error (HTTP 502)"
+    echo '{"message":"Budget created"}' ;;
 "POST repos/"*"/codespaces")
     new() {
         mkdir -p "$here/spaces"

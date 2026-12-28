@@ -11,11 +11,11 @@ use crate::{
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
-    Ability, AccountCheck, ActionRequest, Losses, Machine, MachineAction, MachineChoice,
-    MachineState, Offers,
+    Ability, AccountCheck, ActionRequest, LimitRequest, Losses, Machine, MachineAction,
+    MachineChoice, MachineState, Offers,
 };
 use clap::Args;
-use futures_util::future::{BoxFuture, join_all};
+use futures_util::future::{BoxFuture, join, join_all};
 use serde::Serialize;
 use std::{collections::BTreeMap, fmt::Write as _, io::IsTerminal as _, process::Stdio};
 
@@ -56,6 +56,9 @@ struct Told<'a> {
     /// Why it cannot do something, by the name of that.
     missing: BTreeMap<&'static str, String>,
     offers: &'a Offers,
+    /// What is known of a limit at its service.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spending_limit: Option<String>,
     check: Option<AccountCheck>,
 }
 
@@ -74,13 +77,24 @@ pub async fn show(providers: &Providers<'_>, options: Shown) -> Result<(), Strin
         let asks = options.check && !provider.info.not_set_up;
         checks.push(Box::pin(async move {
             if asks {
-                Some(provider.check().await)
+                let (check, limit) = join(
+                    provider.check(),
+                    provider.spending_limit(LimitRequest::default()),
+                )
+                .await;
+                Some((check, limit))
             } else {
                 None
             }
         }));
     }
     let checks = join_all(checks).await;
+    let (checks, limits): (Vec<_>, Vec<_>) = checks.into_iter().map(Option::unzip).unzip();
+    // Nothing fails because of a limit at the service, or because it is not known.
+    let limits = limits.into_iter().map(|limit| {
+        let limit = limit.flatten()?;
+        Some(limit.map_or_else(|error| format!("not known: {error}"), |limit| limit.told))
+    });
     let works = checks.iter().flatten().all(|check| {
         let check = check.as_ref();
         check.is_ok_and(|check| check.problems.is_empty())
@@ -88,14 +102,20 @@ pub async fn show(providers: &Providers<'_>, options: Shown) -> Result<(), Strin
     if options.json {
         let told: Vec<_> = chosen
             .iter()
-            .zip(checks)
-            .map(|(provider, check)| told(provider, check))
+            .zip(checks.into_iter().zip(limits))
+            .map(|(provider, (check, limit))| Told {
+                spending_limit: limit,
+                ..told(provider, check)
+            })
             .collect();
         let text = serde_json::to_string_pretty(&told).map_err(|error| error.to_string())?;
         println!("{text}");
     } else {
-        for (provider, check) in chosen.iter().zip(&checks) {
+        for (provider, (check, limit)) in chosen.iter().zip(checks.iter().zip(limits)) {
             print!("{}", described(provider, check.as_ref()));
+            if let Some(limit) = limit {
+                println!("  limit at the service: {}", printable(&limit));
+            }
         }
         if chosen.is_empty() {
             println!("no machine provider plugin is enabled");
@@ -119,6 +139,7 @@ fn told<'a>(provider: &'a Provider<'_>, check: Option<Result<AccountCheck, Strin
         problem: provider.info.problem.as_deref(),
         missing: missing.collect(),
         offers: &provider.offers,
+        spending_limit: None,
         check: check.map(|check| {
             check.unwrap_or_else(|problem| AccountCheck {
                 account: None,
@@ -222,6 +243,9 @@ pub async fn sign_in(providers: &Providers<'_>, name: &str, yes: bool) -> Result
     let (done, problems) = signed_in(provider, yes, Stdio::inherit()).await?;
     println!("{done}");
     if problems.is_empty() {
+        if !yes {
+            crate::limit::offer(providers, provider).await;
+        }
         Ok(())
     } else {
         Err(problems.join("\n"))
@@ -254,8 +278,12 @@ async fn signed_in(
     ending::agree_told(&[Ability::SignIn], ("Sign in to", "changed"), &whose, yes)?;
     let token = !std::io::stdin().is_terminal();
     let command = provider.sign_in(token).await?;
-    let status = tokio::process::Command::new(&command.program)
-        .args(&command.args)
+    let mut program = tokio::process::Command::new(&command.program);
+    program.args(&command.args);
+    if !token {
+        show_sign_in_page(provider, &mut program).await;
+    }
+    let status = program
         .stdout(output)
         .status()
         .await
@@ -276,6 +304,25 @@ async fn signed_in(
     let account = check.account.as_deref().map(printable);
     let account = account.map_or_else(String::new, |account| format!(" ({account})"));
     Ok((format!("Signed in to {name}{account}"), check.problems))
+}
+
+/// Say which page the sign-in leads to. Its own program opens that, but only where the user sees it.
+async fn show_sign_in_page(provider: &Provider<'_>, program: &mut tokio::process::Command) {
+    let page = match provider.sign_in_page().await {
+        None => return,
+        Some(Ok(page)) => page,
+        Some(Err(error)) => return eprintln!("{}", printable(&error)),
+    };
+    let opens = bcode_desktop_open::user_sees_a_browser();
+    if !opens {
+        // Else it may start one in this terminal, or on a screen that nobody sees.
+        program.env("BROWSER", "true");
+    }
+    let told =
+        bcode_desktop_open::tell_web_page(&mut std::io::stderr(), &page.page, &page.about, opens);
+    if let Err(error) = told {
+        eprintln!("{error}");
+    }
 }
 
 pub async fn sign_out(providers: &Providers<'_>, name: &str, yes: bool) -> Result<(), String> {
@@ -377,8 +424,14 @@ pub async fn act(
             arguments,
         })
         .await?;
-    for line in result.message.lines() {
-        println!("{}: {}", printable(&name), printable(line));
+    let lines: Vec<_> = result.message.lines().collect();
+    for line in &lines {
+        // An address within a longer text is alone on its line, so that it can be copied.
+        if lines.len() > 1 && line.starts_with("https://") && !line.contains(' ') {
+            println!("{}", printable(line));
+        } else {
+            println!("{}: {}", printable(&name), printable(line));
+        }
     }
     match machine {
         Some(machine) if machine.state == MachineState::Stopped => {

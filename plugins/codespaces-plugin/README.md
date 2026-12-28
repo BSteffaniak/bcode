@@ -109,10 +109,31 @@ What this cannot see either:
 * Two computers that make a machine in the same moment do not wait for each other.
 * When GitHub's answer is lost, a machine may appear a little later, and a second one be allowed meanwhile.
 
-**Without a payment method, GitHub stops at the free amount.** With one, set a
-[budget](https://docs.github.com/billing/how-tos/set-up-budgets) for Codespaces, and select “Stop usage when budget
-limit is reached”: without that, GitHub only sends a mail and goes on. A budget counts only what is used after it was
-created, so in its first month you may pay more than it says.
+### Let GitHub stop too
+
+**Without a payment method, GitHub stops at the free amount.** With one, it does so when there is a
+[budget](https://docs.github.com/billing/how-tos/set-up-budgets) of 0 for Codespaces with “Stop usage when budget
+limit is reached”; without that choice, GitHub only sends mails and goes on. A budget counts only what is used after
+it was made.
+
+`login codespaces`, or your first `create` in a terminal, asks once whether GitHub is to stop too. After Enter, Bcode
+shows the address of the page and what to choose there, and opens it if you sit at this computer. Over SSH, copy the
+address into any browser. "Not now" asks again after a week. The machine is made whatever you answer, and nothing is
+asked with `--yes`, without a terminal, from an agent, or with `allow_paid`. At any time:
+
+```sh
+bcode machine limit codespaces                   # the same again
+bcode machine limit codespaces --for NAME        # for what an organization pays that you administer
+bcode machine action stop-at-free                # as text, also from the control panel; then answer=done
+bcode machine action block-for-organization organization=NAME
+```
+
+**Your own account.** GitHub lets no program see its budgets. So Bcode asks you "Is it on?" and what the page has to
+show. `providers codespaces --check` then says that *you said* it is set, and Bcode goes on counting itself.
+
+**An organization.** Bcode makes the budget itself when there is none, and looks at GitHub whether it is set. One for
+Codespaces that exists is never changed: Bcode says what is wrong with it, and looks again after you changed it.
+Organizations have no free amount, so with this budget nobody can use Codespaces at its cost. Bcode says so first.
 
 `bcode machine status` shows the core-hours that are left, the present rate, and when the month begins again. What GitHub
 does not tell, it leaves out. That is so for the hours of a single machine, and for how many codespaces may run at once.
@@ -144,6 +165,7 @@ bcode machine login codespaces
 bcode machine providers codespaces --check
 cd ~/some-checkout-from-github
 bcode machine create try --provider codespaces --hours 1  # which secrets it gets; how long it takes
+bcode machine limit codespaces                          # whether the page has these choices; also over SSH
 bcode machine status                                    # core-hours that are left; compare github.com/settings/billing
 bcode machine run try -- 'uname -a; id; echo "$HOME"'
 bcode machine run try -- 'exit 3'; echo $?               # 3

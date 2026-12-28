@@ -71,6 +71,13 @@ fn without_comments(text: &str) -> String {
     kept
 }
 
+/// Whether an account can be called that.
+pub fn is_owner(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && (name.bytes()).all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+}
+
 pub fn checked(repository: &str) -> Result<&str, Failure> {
     let part = |part: &str| {
         !part.is_empty()

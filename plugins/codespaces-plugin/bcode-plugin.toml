@@ -68,6 +68,24 @@ description  = "Whether looking at a codespace may cost something"
 interface_id = "machine-looks/v1"
 name         = "Codespaces Looks"
 
+[[services]]
+class        = "service"
+description  = "Leads to a budget at GitHub"
+interface_id = "machine-actions/v1"
+name         = "Codespaces Actions"
+
+[[services]]
+class        = "service"
+description  = "The page of GitHub's sign-in"
+interface_id = "machine-sign-in-page/v1"
+name         = "Codespaces Sign-In Page"
+
+[[services]]
+class        = "service"
+description  = "GitHub's own stop at the free amount"
+interface_id = "machine-spending-limit/v1"
+name         = "Codespaces Spending Limit"
+
 [concurrency]
 max  = 8
 type = "limited"

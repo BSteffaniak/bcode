@@ -27,6 +27,8 @@ bundled ones do.
 | `machine-kind/v1` | Whether machines are private and kept, and what speaks against credentials there. |
 | `machine-notices/v1` | What to know before a machine is made, such as which secrets of the account it gets. |
 | `machine-looks/v1` | Whether a machine may be looked at when nobody asked for it. |
+| `machine-sign-in-page/v1` | The page that a sign-in leads to, so that its address is there where no browser opens. |
+| `machine-spending-limit/v1` | A limit at the service itself, which stops what would cost money: a question that leads the user to it, and a look whether it is set. |
 
 `machine-sizes/v1`, `machine-room/v1` and `machine-attempts/v1` are for [choosing where a machine runs](machine-placement.md). Nothing asks them yet.
 
@@ -60,7 +62,7 @@ always asks, and stopping then asks too and says that the losses are not known.
 
 Some things are told by serving their interface alone and have no ability: `machine-allowances/v1`,
 `machine-sign-in/v1`, `machine-sleep/v1`, `machine-sizes/v1`, `machine-room/v1`, `machine-attempts/v1`,
-`machine-notices/v1` and `machine-looks/v1`.
+`machine-notices/v1`, `machine-looks/v1`, `machine-sign-in-page/v1` and `machine-spending-limit/v1`.
 Where the service does not tell something, leave it out rather than guess: what is absent is not known.
 
 A provider that can `sign-in` should serve `machine-sign-in/v1`. When `describe` has a problem and `state`
@@ -124,6 +126,14 @@ a name that the service keeps with the machine, such as a label, and `find-attem
 * Bcode looks at machines that run every few minutes, to stop those that nobody uses. Where a connection counts
   as use and that may cost what you cannot answer for, say so in `may-look` of `machine-looks/v1`. The machine is
   then left alone until the user names it, and is not stopped for being unused either.
+* Where the service can stop costs by itself, serve `machine-spending-limit/v1`. Bcode puts its question after
+  `login` and before a `create` in a terminal, with yes as the usual answer. It never blocks either, and
+  `providers --check` shows what `state` tells. After the user did what the steps say, `check` looks whether it is set,
+  and says what is wrong when it is not. Where the service does not tell, say `unknown`: the user is asked then. Do
+  not call set what only they said, remember each answer, and never change a limit that exists.
+* A page that the user has to open may be needed on another computer. Tell the page of a sign-in in
+  `machine-sign-in-page/v1`. Bcode always prints the address on a line of its own, and opens a browser only where the
+  user sees one. `show_web_page` of `bcode_desktop_open` does both, for any command.
 * Return promptly. A machine may be `starting`; it is asked for with `get` until it is ready.
 * A machine that sleeps is `stopped` in `machine-provider/v1`, and `asleep` of `machine-sleep/v1` names it. No
   operation that reads may wake it. Clients reach it only for a command that names it.
@@ -184,6 +194,7 @@ abilities, or of the commands of `bcode machine`.
 | Time left: `list`, `status` | present | present | No: it is counted from the last use. The state says how. | present | no limit | No: looking would wake it |
 | Hours or money left, and the rate: `status` | present | present | added, as core-hours | No: GitHub does not tell | no limit | No: Fly.io does not tell |
 | Used by one machine: `usage` | – | added | No: counted for the account | No: counted for the account | No: nobody counts | added, with an estimate of the money |
+| A limit at the service: `limit`, `login`, `create`, `providers --check` | – | No | added, as a question and an action. What only you can see is told as what you said | No | No | No |
 | Extend | present | present, 30 days at once | No: set when it is created, 4 hours without use at most | No: set when it is created, 6 hours at most | – | present: for how long agents keep it awake |
 | Stop and start | present | present | added, and GitHub stops it when it is not used | No: a runner keeps nothing | No: it is yours | stops when asked, starts by itself |
 | Asleep, apart from off: `list`, `status` | – | No: a machine is on or off | No: a machine is on or off | No | No | added |
@@ -258,7 +269,8 @@ no sprite. So Bcode stops there, and tries no other place.
 | `rebuild` | Left out: it deletes the home directory, where the work is |
 | `ports` | Left out: `gh codespace ports` works with the name that `status` shows |
 | `code`, `jupyter` | Left out: they are editors |
-| Prebuilds, secrets, dotfiles, budgets | Left out: they are set up at GitHub |
+| Budgets | `limit` leads to the page. With `--for`, it makes one for an organization that has none, and looks whether it is set |
+| Prebuilds, secrets, dotfiles | Left out: they are set up at GitHub |
 
 ### Plain SSH
 

@@ -2,13 +2,13 @@ use super::*;
 use crate::providers::Host;
 use bcode_machine_models::{
     Ability, AccountCheck, ActionRequest, ActionResult, AttemptResult, CredentialsConcern,
-    KeptMachine, KeptMachines, KindOfMachines, LookAnswer, MachineAbility, MachineAllowance,
-    MachineAmount, MachineCommand, MachineCreateRequest, MachineDeleted, MachineList, MachineLog,
-    MachineProviderInfo, MachineState, MachineUsage, Notices, Offers, Refused, RenameRequest, Room,
-    SignInState, SignedOut, SizeList, SleepingMachines, Snapshot, SnapshotCreateRequest,
-    SnapshotList, SnapshotSaveRequest, SnapshotState, account, actions, allowances, attempts, care,
-    contract, contract::client as api, kind, looks, notices, offers, room, sign_in, sizes, sleep,
-    snapshots,
+    KeptMachine, KeptMachines, KindOfMachines, LimitCheck, LimitResult, LimitState, LookAnswer,
+    MachineAbility, MachineAllowance, MachineAmount, MachineCommand, MachineCreateRequest,
+    MachineDeleted, MachineList, MachineLog, MachineProviderInfo, MachineState, MachineUsage,
+    Notices, Offers, Refused, RenameRequest, Room, SignInState, SignedOut, SizeList,
+    SleepingMachines, Snapshot, SnapshotCreateRequest, SnapshotList, SnapshotSaveRequest,
+    SnapshotState, account, actions, allowances, attempts, care, contract, contract::client as api,
+    kind, looks, notices, offers, room, sign_in, sizes, sleep, snapshots, spending_limit,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
@@ -80,6 +80,10 @@ pub struct Fake {
     pub notice: Option<&'static str>,
     /// The machine that it wants to be left alone.
     pub leaves: Option<&'static str>,
+    /// What it says of a limit at its service, where that has one.
+    pub limit: Option<LimitState>,
+    /// What it finds at its service, one after the other. After that, it fails.
+    pub limit_checks: Vec<LimitCheck>,
 }
 
 impl Fake {
@@ -139,7 +143,7 @@ impl Fake {
 }
 
 /// The interfaces beside the first, with their identities.
-const OPTIONAL: [(&str, &[u8]); 14] = [
+const OPTIONAL: [(&str, &[u8]); 15] = [
     (kind::INTERFACE_ID_STR, kind::SERVICE_CONTRACT),
     (allowances::INTERFACE_ID_STR, allowances::SERVICE_CONTRACT),
     (sleep::INTERFACE_ID_STR, sleep::SERVICE_CONTRACT),
@@ -154,6 +158,10 @@ const OPTIONAL: [(&str, &[u8]); 14] = [
     (attempts::INTERFACE_ID_STR, attempts::SERVICE_CONTRACT),
     (notices::INTERFACE_ID_STR, notices::SERVICE_CONTRACT),
     (looks::INTERFACE_ID_STR, looks::SERVICE_CONTRACT),
+    (
+        spending_limit::INTERFACE_ID_STR,
+        spending_limit::SERVICE_CONTRACT,
+    ),
 ];
 
 /// Stands in for the daemon and its plugins, and notes what they are asked.
@@ -300,6 +308,7 @@ impl Fakes {
                 attempts::INTERFACE_ID_STR => fake.attempts != Attempts::Unknown,
                 notices::INTERFACE_ID_STR => fake.notice.is_some(),
                 looks::INTERFACE_ID_STR => fake.leaves.is_some(),
+                spending_limit::INTERFACE_ID_STR => fake.limit.is_some(),
                 _ => fake.offers.is_some(),
             });
             let serves = serves.map(|(interface, _)| *interface);
@@ -335,6 +344,9 @@ impl Fakes {
             return ServiceResponse::error("failed", "not yet".to_owned());
         }
         let body = body(request);
+        if request.interface_id == spending_limit::INTERFACE_ID_STR {
+            return self.answer_limit(fake, &request.operation, body);
+        }
         if request.interface_id != contract::INTERFACE_ID_STR {
             return self.answer_more(fake, &request.operation, body);
         }
@@ -486,6 +498,29 @@ impl Fakes {
             }
             other => panic!("{other} was not expected"),
         }
+    }
+
+    fn answer_limit(&self, fake: &Fake, operation: &str, body: &[u8]) -> ServiceResponse {
+        if operation == "state" {
+            return said(fake.limit.as_ref().expect("it is served"));
+        }
+        if operation == "check" {
+            let mut described = self.described.lock().expect("described");
+            let times = described.entry("limit".to_owned()).or_default();
+            let check = fake.limit_checks.get(*times);
+            *times += 1;
+            drop(described);
+            return check.map_or_else(
+                || ServiceResponse::error("failed", "it cannot be seen".to_owned()),
+                said,
+            );
+        }
+        let wanted: spending_limit::client::AnswerRequest =
+            decode_service_message(body).expect("answer");
+        let mut changes = self.changes.lock().expect("changes");
+        changes.push(format!("limit {}", wanted.request.answer));
+        drop(changes);
+        said(&LimitResult { lines: Vec::new() })
     }
 
     /// What it says before something is done.

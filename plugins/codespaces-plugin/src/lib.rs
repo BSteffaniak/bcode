@@ -11,15 +11,18 @@ mod notices;
 mod offers;
 mod place;
 mod placing;
+mod spending;
 
 use bcode_machine_models::{
-    Ability, AccountCheck, AttemptName, AttemptRequest, AttemptResult, KeptMachines, LogRequest,
+    Ability, AccountCheck, ActionRequest, ActionResult, AttemptName, AttemptRequest, AttemptResult,
+    KeptMachines, LimitAnswer, LimitCheck, LimitRequest, LimitResult, LimitState, LogRequest,
     LookAnswer, Machine, MachineAllowance, MachineCommand, MachineCommandRequest,
     MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList, MachineLog,
     MachineProviderInfo, MachineRequest, MachineUsage, NoticeRequest, Notices, Offers,
-    RenameRequest, Room, RoomRequest, SignInRequest, SignInState, SignedOut, SizeList,
-    SizesRequest, account as account_api, allowances, attempts, bpdl::SERVICE_PACKAGES, care,
-    contract, looks, notices as notices_api, offers as offers_api, room, sign_in, sizes,
+    RenameRequest, Room, RoomRequest, SignInPage, SignInRequest, SignInState, SignedOut, SizeList,
+    SizesRequest, account as account_api, actions, allowances, attempts, bpdl::SERVICE_PACKAGES,
+    care, contract, looks, notices as notices_api, offers as offers_api, room, sign_in,
+    sign_in_page, sizes, spending_limit,
 };
 use bcode_model_provider_runtime::RetainedRuntime;
 use bmux_plugin_sdk::author::{self, Call, Deactivation, Declarations, Plugin};
@@ -65,6 +68,7 @@ impl Plugin for CodespacesPlugin {
         d.provide::<dyn offers_api::v1::MachineOffers>();
         d.provide::<dyn account_api::v1::MachineAccount>();
         d.provide::<dyn sign_in::v1::MachineSignIn>();
+        d.provide::<dyn sign_in_page::v1::MachineSignInPage>();
         d.provide::<dyn allowances::v1::MachineAllowances>();
         d.provide::<dyn care::v1::MachineCare>();
         d.provide::<dyn sizes::v1::MachineSizes>();
@@ -72,6 +76,8 @@ impl Plugin for CodespacesPlugin {
         d.provide::<dyn attempts::v1::MachineAttempts>();
         d.provide::<dyn notices_api::v1::MachineNotices>();
         d.provide::<dyn looks::v1::MachineLooks>();
+        d.provide::<dyn actions::v1::MachineActions>();
+        d.provide::<dyn spending_limit::v1::MachineSpendingLimit>();
     }
 
     async fn deactivate(&self, _cx: &mut Deactivation) -> author::Result<()> {
@@ -263,6 +269,41 @@ impl looks::v1::MachineLooks for CodespacesPlugin {
     }
 }
 
+impl actions::v1::MachineActions for CodespacesPlugin {
+    async fn act(&self, _cx: &Call, request: ActionRequest) -> author::Result<ActionResult> {
+        let message = self.work(|it| async move { it.act(&request).await });
+        Ok(ActionResult {
+            message: message.await?,
+        })
+    }
+}
+
+impl sign_in_page::v1::MachineSignInPage for CodespacesPlugin {
+    fn page(&self, _cx: &Call) -> impl Future<Output = author::Result<SignInPage>> + Send {
+        std::future::ready(Ok(SignInPage {
+            page: "https://github.com/login/device".to_owned(),
+            about: "GitHub's sign-in page".to_owned(),
+        }))
+    }
+}
+
+impl spending_limit::v1::MachineSpendingLimit for CodespacesPlugin {
+    async fn state(&self, _cx: &Call, request: LimitRequest) -> author::Result<LimitState> {
+        self.work(|it| async move { it.spending_limit(&request).await })
+            .await
+    }
+
+    async fn check(&self, _cx: &Call, request: LimitRequest) -> author::Result<LimitCheck> {
+        self.work(|it| async move { it.check_limit(&request).await })
+            .await
+    }
+
+    async fn answer(&self, _cx: &Call, request: LimitAnswer) -> author::Result<LimitResult> {
+        self.work(|it| async move { it.answer_limit(&request).await })
+            .await
+    }
+}
+
 bcode_plugin_sdk::declared_plugin!(
     CodespacesPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
@@ -271,6 +312,7 @@ bcode_plugin_sdk::declared_plugin!(
         (offers_api::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (account_api::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (sign_in::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
+        (sign_in_page::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (allowances::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (care::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (sizes::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
@@ -278,6 +320,8 @@ bcode_plugin_sdk::declared_plugin!(
         (attempts::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (notices_api::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (looks::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
+        (actions::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
+        (spending_limit::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
     ],
 );
 

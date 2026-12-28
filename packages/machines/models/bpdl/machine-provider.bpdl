@@ -775,3 +775,95 @@ interface machine-looks {
     /// same.
     command may-look(request: machine-provider.machine-request) -> look-answer;
 }
+
+/// The web page that a sign-in leads to, so that it can be shown where no browser opens.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-sign-in-page {
+    record sign-in-page {
+        /// Its full address, `https` only.
+        page: string,
+        /// What it is, to read after `Open`, such as `the sign-in of the service`.
+        about: string,
+    }
+
+    /// The page that `sign-in` of `machine-account` leads to when it reads no token.
+    command page() -> sign-in-page;
+}
+
+/// A limit at the service itself, which stops what would cost money, whatever a client counts.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-spending-limit {
+    /// Whose limit is meant.
+    @strict
+    record limit-request {
+        /// Another account that pays, such as an organization, by its name at the service. The one
+        /// that is signed in without it.
+        @default account: string?,
+        /// Whether the user asks for it. There is then a question also when it was answered before.
+        @default asked: bool,
+    }
+
+    /// What to ask the user, who answers yes, not now, or never again. Yes is the usual answer.
+    record limit-question {
+        /// Such as `Let the service stop at the free amount too?`
+        question: string,
+        /// What to know before the answer, one line each.
+        @default about: list<string>,
+        /// Where the user sets the limit after a yes. Absent when `answer` sets it.
+        @default page: string?,
+        /// What the page is, to read after `Open`. It is there with `page`.
+        @default page-about: string?,
+        /// What to do there, in this order, one line each.
+        @default steps: list<string>,
+    }
+
+    record limit-state {
+        /// What is known about the limit, in one line. What only the user said is told as that.
+        told: string,
+        /// Absent when there is nothing to ask: it is set, or the user has answered.
+        @default ask: limit-question?,
+    }
+
+    enum limit-found {
+        /// The service tells that it is set as it has to be.
+        set,
+        /// The service tells that there is none, or that it does not stop what it has to.
+        not-set,
+        /// The service does not tell it.
+        unknown,
+    }
+
+    record limit-check {
+        found: limit-found,
+        /// What was found, one line each. With `not-set`, what is wrong.
+        lines: list<string>,
+        /// With `unknown` alone: what to ask the user, who can see it. Such as `Is it on?`
+        @default question: string?,
+    }
+
+    @strict
+    record limit-answer {
+        /// As in `limit-request`.
+        @default account: string?,
+        /// `yes`: the user says that it is set or, where there is no `page`, wants it set.
+        /// `later`: not now. `never`: do not ask again. Any other word is an error.
+        answer: string,
+    }
+
+    record limit-result {
+        /// What came of it, one line each.
+        lines: list<string>,
+    }
+
+    /// Whether there is such a limit, as far as it is known.
+    command state(request: limit-request) -> limit-state;
+
+    /// Look at the service whether it is set now. It changes nothing.
+    command check(request: limit-request) -> limit-check;
+
+    /// What the user answered. The provider remembers it. It never replaces or changes a limit that
+    /// exists, but tells of it.
+    command answer(request: limit-answer) -> limit-result;
+}

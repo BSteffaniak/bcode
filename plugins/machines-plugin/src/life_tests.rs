@@ -636,6 +636,15 @@ async fn the_account_is_checked_and_left_only_after_a_question() {
     let fakes = fleet.fakes();
     assert_eq!(does(&fakes, &["login", "one"]).await, Ok(()));
     assert_eq!(does(&fakes, &["providers", "one", "--check"]).await, Ok(()));
+    // A limit that nobody can see is no failure.
+    fleet.fake.limit = Some(bcode_machine_models::LimitState {
+        told: "nobody can see it".to_owned(),
+        ask: None,
+    });
+    let limited = fleet.fakes();
+    let check = ["providers", "one", "--check"];
+    assert_eq!(does(&limited, &check).await, Ok(()));
+    assert!(limited.asked().contains(&"plugin.one state".to_owned()));
     let refused = error(&fakes, &["logout", "one"]).await;
     assert!(
         refused.contains("sign-in") && refused.contains("--yes"),

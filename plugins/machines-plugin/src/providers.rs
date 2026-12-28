@@ -9,14 +9,16 @@ use crate::{
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
     Ability, AccountCheck, ActionRequest, ActionResult, AttemptName, AttemptRequest, AttemptResult,
-    KeptMachine, LogRequest, Machine, MachineAllowance, MachineCommand, MachineCommandRequest,
-    MachineCreateRequest, MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest,
-    MachineState, MachineUsage, NoticeRequest, Offered, Offers, Refused, RenameRequest, Room,
-    RoomRequest, SignInRequest, SizeList, SizesRequest, Snapshot, SnapshotCreateRequest,
+    KeptMachine, LimitAnswer, LimitCheck, LimitRequest, LimitResult, LimitState, LogRequest,
+    Machine, MachineAllowance, MachineCommand, MachineCommandRequest, MachineCreateRequest,
+    MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, MachineState,
+    MachineUsage, NoticeRequest, Offered, Offers, Refused, RenameRequest, Room, RoomRequest,
+    SignInPage, SignInRequest, SizeList, SizesRequest, Snapshot, SnapshotCreateRequest,
     SnapshotRequest, SnapshotSaveRequest, account::client as account_api,
     actions::client as actions_api, allowances, attempts, care::client as care_api, contract,
     contract::client as api, credential, kind, looks, notices, offers,
-    offers::client as offers_api, room, sign_in, sizes, sleep, snapshots::client as snapshots_api,
+    offers::client as offers_api, room, sign_in, sign_in_page, sizes, sleep,
+    snapshots::client as snapshots_api, spending_limit,
 };
 use bcode_plugin_sdk::{ServiceError, ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::TypedServiceEndpoint;
@@ -720,6 +722,51 @@ impl Provider<'_> {
             Ok(notices) => notices.lines,
             Err(error) => vec![format!("what to know before is not known: {error}")],
         }
+    }
+
+    /// What is known of the limit at its service, unless it has none.
+    pub async fn spending_limit(
+        &self,
+        request: LimitRequest,
+    ) -> Option<Result<LimitState, String>> {
+        if !self.serves.contains(spending_limit::INTERFACE_ID_STR) {
+            return None;
+        }
+        let request = spending_limit::client::StateRequest { request };
+        let state = self.call::<spending_limit::client::StateEndpoint>(&request);
+        let state = tokio::time::timeout(LIST_LIMIT, state).await;
+        let late = || self.says(&format!("did not answer within {}", seconds(LIST_LIMIT)));
+        Some(state.unwrap_or_else(|_| Err(late())))
+    }
+
+    /// Look at its service whether the limit is set now.
+    pub async fn check_limit(&self, request: LimitRequest) -> Result<LimitCheck, String> {
+        let request = spending_limit::client::CheckRequest { request };
+        self.call::<spending_limit::client::CheckEndpoint>(&request)
+            .await
+    }
+
+    /// The page that its sign-in leads to, where it tells one.
+    pub async fn sign_in_page(&self) -> Option<Result<SignInPage, String>> {
+        if !self.serves.contains(sign_in_page::INTERFACE_ID_STR) {
+            return None;
+        }
+        Some(self.call::<sign_in_page::client::PageEndpoint>(&()).await)
+    }
+
+    pub async fn answer_limit(
+        &self,
+        account: Option<String>,
+        answer: &str,
+    ) -> Result<LimitResult, String> {
+        let request = spending_limit::client::AnswerRequest {
+            request: LimitAnswer {
+                account,
+                answer: answer.to_owned(),
+            },
+        };
+        self.call::<spending_limit::client::AnswerEndpoint>(&request)
+            .await
     }
 
     /// Why one of its machines is to be left alone while nobody asks for it, if so.

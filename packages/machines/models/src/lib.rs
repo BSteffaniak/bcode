@@ -53,18 +53,23 @@ pub use bpdl::machine_provider::{
 };
 pub use bpdl::machine_room::{OtherUse, Pool, Room, RoomRequest};
 pub use bpdl::machine_sign_in::SignInState;
+pub use bpdl::machine_sign_in_page::SignInPage;
 pub use bpdl::machine_sizes::{Price, Rate, Size, SizeList, SizesRequest};
 pub use bpdl::machine_sleep::SleepingMachines;
 pub use bpdl::machine_snapshots::{
     Snapshot, SnapshotCreateRequest, SnapshotList, SnapshotRequest, SnapshotSaveRequest,
     SnapshotState,
 };
+pub use bpdl::machine_spending_limit::{
+    LimitAnswer, LimitCheck, LimitFound, LimitQuestion, LimitRequest, LimitResult, LimitState,
+};
 pub use bpdl::{
     machine_account as account, machine_actions as actions, machine_allowances as allowances,
     machine_attempts as attempts, machine_care as care, machine_kind as kind,
     machine_looks as looks, machine_notices as notices, machine_offers as offers,
-    machine_room as room, machine_sign_in as sign_in, machine_sizes as sizes,
-    machine_sleep as sleep, machine_snapshots as snapshots,
+    machine_room as room, machine_sign_in as sign_in, machine_sign_in_page as sign_in_page,
+    machine_sizes as sizes, machine_sleep as sleep, machine_snapshots as snapshots,
+    machine_spending_limit as spending_limit,
 };
 
 /// The contract of services that keep files for machines, generated from `bpdl/file-store.bpdl`.
@@ -183,6 +188,16 @@ mod tests {
                 "machine-looks",
                 crate::looks::SERVICE_CONTRACT,
                 "37e7c79da1b7962576856c5df25a259e36c78427442068d1793dd3a2683a8abd",
+            ),
+            (
+                "machine-sign-in-page",
+                crate::sign_in_page::SERVICE_CONTRACT,
+                "283eba7bb15c3e50194d7bff49715cd514890a06e3811cb2fde0abc6e5676026",
+            ),
+            (
+                "machine-spending-limit",
+                crate::spending_limit::SERVICE_CONTRACT,
+                "350d0dc44551ee7dd3168ea676b55cc628286ee84f5d74e8262bcb31692b029d",
             ),
         ] {
             let identity = identity.iter().fold(String::new(), |mut text, byte| {

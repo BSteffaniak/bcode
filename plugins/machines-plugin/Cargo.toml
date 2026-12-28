@@ -14,39 +14,51 @@ version     = { workspace = true }
 crate-type = ["rlib"]
 
 [dependencies]
-base64                     = { workspace = true }
-bcode_claude_code          = { workspace = true }
-bcode_client               = { workspace = true }
-bcode_command              = { workspace = true }
-bcode_config               = { workspace = true }
-bcode_config_layers        = { workspace = true }
-bcode_confined_fs          = { workspace = true }
-bcode_harness_models       = { workspace = true, optional = true }
-bcode_machine_models       = { workspace = true }
-bcode_machines_ui          = { workspace = true, optional = true }
-bcode_plugin_sdk           = { workspace = true }
+base64 = { workspace = true }
+bcode_claude_code = { workspace = true }
+bcode_client = { workspace = true }
+bcode_command = { workspace = true }
+bcode_config = { workspace = true }
+bcode_config_layers = { workspace = true }
+bcode_confined_fs = { workspace = true }
+bcode_desktop_open = { workspace = true }
+bcode_harness_models = { workspace = true, optional = true }
+bcode_machine_models = { workspace = true }
+bcode_machines_ui = { workspace = true, optional = true }
+bcode_plugin_sdk = { workspace = true }
 bcode_project_instructions = { workspace = true }
-bcode_session_models       = { workspace = true }
-bcode_tui_theme            = { workspace = true, features = ["components"], optional = true }
-bmux_plugin_sdk            = { workspace = true }
-bmux_tui                   = { workspace = true, optional = true }
-chrono                     = { workspace = true }
-clap                       = { workspace = true, features = ["derive", "std"] }
-futures-util               = { workspace = true }
-rpassword                  = { workspace = true }
-serde                      = { workspace = true, features = ["derive", "std"] }
-serde_json                 = { workspace = true }
-sha2                       = { workspace = true }
-tempfile                   = { workspace = true }
-tokio                      = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
-toml                       = { workspace = true, features = ["display"] }
-uuid                       = { workspace = true, features = ["std", "v4"] }
+bcode_session_models = { workspace = true }
+bcode_tui_theme = { workspace = true, features = [
+    "components",
+], optional = true }
+bmux_plugin_sdk = { workspace = true }
+bmux_tui = { workspace = true, optional = true }
+chrono = { workspace = true }
+clap = { workspace = true, features = ["derive", "std"] }
+futures-util = { workspace = true }
+rpassword = { workspace = true }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = [
+    "io-util",
+    "macros",
+    "process",
+    "rt",
+    "sync",
+    "time",
+] }
+toml = { workspace = true, features = ["display"] }
+uuid = { workspace = true, features = ["std", "v4"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process", "std", "time"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_SystemInformation"] }
+windows-sys = { workspace = true, features = [
+    "Win32_System_SystemInformation",
+] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

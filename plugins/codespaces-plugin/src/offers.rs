@@ -1,5 +1,6 @@
 //! What GitHub Codespaces can do. It is the same for every account.
 use crate::codespaces::{LONGEST, size_of};
+use crate::spending::actions;
 use bcode_machine_models::{Ability, MachineAbility, MachineChoice, Offers};
 
 /// The numbers of processors that GitHub has. Which of them there are depends on the repository.
@@ -96,6 +97,6 @@ pub fn offers() -> Offers {
             .into(),
         sizes: sizes.into(),
         places: Vec::new(),
-        actions: Vec::new(),
+        actions: actions(),
     }
 }

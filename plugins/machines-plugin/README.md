@@ -324,7 +324,10 @@ github (GitHub Actions)
 
 You need no service's own commands, only their programs where a provider uses one. `providers` shows what
 each can do, why it cannot do the rest, and the sizes and places for `create --size` and `--place` (also
-called `--project`). `--check` asks the services whether everything works and fails when something does not.
+called `--project`). `--check` asks the services whether everything works and fails when something does not. It also
+tells what is known of a limit at the service, which stops what would cost money. Where there can be one, `login` and
+`create` in a terminal ask once whether to set it, and `bcode machine limit PROVIDER` leads there again. Addresses of
+pages are always printed, for a browser on another computer.
 `--json` is for scripts. A command that a service cannot do says why, before anything is done.
 
 ```sh

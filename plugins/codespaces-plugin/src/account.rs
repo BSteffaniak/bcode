@@ -159,8 +159,8 @@ impl Account {
 }
 
 #[derive(Deserialize)]
-struct User {
-    login: String,
+pub struct User {
+    pub login: String,
     #[serde(default)]
     plan: Option<Plan>,
 }
@@ -233,7 +233,7 @@ fn used(report: &str) -> Result<(f64, f64), Failure> {
 }
 
 /// What a file of this plugin remembers, if it can be read.
-fn remembered<T: DeserializeOwned>(path: &Path) -> Option<T> {
+pub fn remembered<T: DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
@@ -249,7 +249,7 @@ pub fn remember(path: &Path, value: &[u8]) {
     let _ = write();
 }
 
-fn remember_json<T: Serialize>(path: &Path, value: &T) {
+pub fn remember_json<T: Serialize>(path: &Path, value: &T) {
     if let Ok(value) = serde_json::to_vec(value) {
         remember(path, &value);
     }
@@ -261,7 +261,7 @@ fn name_of(token: &str) -> String {
 
 impl Codespaces {
     /// Who is signed in, with the rights of the sign-in where GitHub tells them.
-    async fn user(&self, limit: Duration) -> Result<(User, Option<Vec<String>>), Failure> {
+    pub async fn user(&self, limit: Duration) -> Result<(User, Option<Vec<String>>), Failure> {
         let args = ["api", "--hostname", "github.com", "--include", "user"];
         let answer = self.gh.run(&args, None, limit).await?;
         // The headers end with an empty line.

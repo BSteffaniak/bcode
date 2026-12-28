@@ -9,11 +9,12 @@
 //! it cannot do has to be refused with a reason.
 
 use bcode_machine_models::{
-    Ability, ActionRequest, LogRequest, Machine, MachineChoice, MachineCommandRequest,
-    MachineCreateRequest, MachineExtendRequest, MachineProviderInfo, MachineRequest, MachineState,
-    NoticeRequest, Offered, Offers, RenameRequest, SignInRequest, SnapshotCreateRequest,
-    SnapshotRequest, SnapshotSaveRequest, account, actions, allowances, attempts, care, contract,
-    credential, kind, looks, notices, offers, room, sign_in, sizes, sleep, snapshots,
+    Ability, ActionRequest, LimitAnswer, LimitFound, LimitRequest, LogRequest, Machine,
+    MachineChoice, MachineCommandRequest, MachineCreateRequest, MachineExtendRequest,
+    MachineProviderInfo, MachineRequest, MachineState, NoticeRequest, Offered, Offers,
+    RenameRequest, SignInRequest, SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest,
+    account, actions, allowances, attempts, care, contract, credential, kind, looks, notices,
+    offers, room, sign_in, sign_in_page, sizes, sleep, snapshots, spending_limit,
 };
 use bmux_plugin_sdk::author::Error;
 use std::{collections::BTreeSet, fmt::Debug, sync::Arc};
@@ -40,6 +41,8 @@ pub struct Provider {
     attempts: Option<attempts::v1::Client>,
     notices: Option<notices::v1::Client>,
     looks: Option<looks::v1::Client>,
+    spending_limit: Option<spending_limit::v1::Client>,
+    sign_in_page: Option<sign_in_page::v1::Client>,
     manifest: String,
 }
 
@@ -63,6 +66,8 @@ impl Provider {
             attempts: None,
             notices: None,
             looks: None,
+            spending_limit: None,
+            sign_in_page: None,
             manifest: manifest.to_owned(),
         }
     }
@@ -161,6 +166,26 @@ impl Provider {
         self
     }
 
+    /// It tells which page its sign-in opens.
+    #[must_use]
+    pub fn with_sign_in_page<P>(mut self, plugin: &Arc<P>) -> Self
+    where
+        P: sign_in_page::v1::MachineSignInPage,
+    {
+        self.sign_in_page = Some(sign_in_page::v1::Client::direct(plugin.clone()));
+        self
+    }
+
+    /// Its service can stop what would cost money.
+    #[must_use]
+    pub fn with_spending_limit<P>(mut self, plugin: &Arc<P>) -> Self
+    where
+        P: spending_limit::v1::MachineSpendingLimit,
+    {
+        self.spending_limit = Some(spending_limit::v1::Client::direct(plugin.clone()));
+        self
+    }
+
     /// It tells which machines to leave alone.
     #[must_use]
     pub fn with_looks<P: looks::v1::MachineLooks>(mut self, plugin: &Arc<P>) -> Self {
@@ -224,6 +249,13 @@ pub async fn check(provider: &Provider, given: Given<'_>) {
     placing::sizes_are_told(provider, &told).await;
     placing::room_is_told(provider, &told).await;
     notices_are_lines(provider, given).await;
+    a_limit_is_asked_about_once(provider).await;
+    if let Some(client) = &provider.sign_in_page {
+        let told = client.page().await.expect("told of the page");
+        assert!(told.page.starts_with("https://"), "{}", told.page);
+        is_line(&told.page);
+        is_line(&told.about);
+    }
     // First what needs the machine that runs, as the other stops it.
     care_works(provider, offered, given).await;
     first_interface(provider, offered, given).await;
@@ -286,8 +318,16 @@ fn interfaces(provider: &Provider, offered: Offered<'_>) {
         (attempts::INTERFACE_ID_STR, provider.attempts.is_some()),
         (notices::INTERFACE_ID_STR, provider.notices.is_some()),
         (looks::INTERFACE_ID_STR, provider.looks.is_some()),
+        (
+            spending_limit::INTERFACE_ID_STR,
+            provider.spending_limit.is_some(),
+        ),
         (sign_in::INTERFACE_ID_STR, provider.sign_in.is_some()),
         (kind::INTERFACE_ID_STR, provider.kind.is_some()),
+        (
+            sign_in_page::INTERFACE_ID_STR,
+            provider.sign_in_page.is_some(),
+        ),
     ];
     let served = served.into_iter().filter(|(_, serves)| *serves);
     assert_eq!(named, served.map(|(id, _)| id).collect::<BTreeSet<_>>());
@@ -481,6 +521,64 @@ async fn notices_are_lines(provider: &Provider, given: Given<'_>) {
         if let Some(why) = &leave {
             is_line(why);
         }
+    }
+}
+
+/// The question about a limit at the service has all that a client shows, and an answer ends it.
+async fn a_limit_is_asked_about_once(provider: &Provider) {
+    let Some(client) = &provider.spending_limit else {
+        return;
+    };
+    let request = |asked| LimitRequest {
+        account: None,
+        asked,
+    };
+    let state = client.state(request(false)).await;
+    let state = state.expect("told of the limit");
+    is_line(&state.told);
+    if let Some(ask) = &state.ask {
+        is_line(&ask.question);
+        ask.about
+            .iter()
+            .chain(&ask.steps)
+            .for_each(|it| is_line(it));
+        let page = ask.page.as_deref();
+        assert!(page.is_none_or(|page| page.starts_with("https://")));
+        assert_eq!(
+            page.is_some(),
+            !ask.steps.is_empty(),
+            "steps are for a page"
+        );
+        assert_eq!(page.is_some(), ask.page_about.is_some());
+    }
+    let answer = |word: &str| {
+        client.answer(LimitAnswer {
+            account: None,
+            answer: word.to_owned(),
+        })
+    };
+    answer("no-such-answer")
+        .await
+        .expect_err("an unknown answer");
+    for word in ["later", "never"] {
+        let result = answer(word).await.expect("answered");
+        result.lines.iter().for_each(|line| is_line(line));
+        let state = client.state(request(false)).await;
+        let state = state.expect("told of the limit");
+        assert!(state.ask.is_none(), "it asks again after {word}");
+    }
+    let check = client.check(request(false)).await.expect("looked");
+    check.lines.iter().for_each(|line| is_line(line));
+    check.question.iter().for_each(|line| is_line(line));
+    assert_eq!(
+        check.question.is_some(),
+        check.found == LimitFound::Unknown,
+        "the user is asked what the service does not tell, and only that"
+    );
+    if check.found != LimitFound::Set {
+        assert!(!check.lines.is_empty(), "nothing says why it is not set");
+        let state = client.state(request(true)).await.expect("told");
+        assert!(state.ask.is_some(), "the user cannot come back to it");
     }
 }
 
