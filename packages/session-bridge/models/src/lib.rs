@@ -28,7 +28,7 @@ pub use bcode_feedback_models;
 use serde::{Deserialize, Serialize};
 
 /// Bridge protocol version this build speaks natively.
-pub const BRIDGE_PROTOCOL_VERSION: u32 = 6;
+pub const BRIDGE_PROTOCOL_VERSION: u32 = 7;
 
 /// First protocol version with the `feedback_*` requests.
 pub const FEEDBACK_PROTOCOL_VERSION: u32 = 2;
@@ -53,8 +53,11 @@ pub const FEEDBACK_REPORT_PROTOCOL_VERSION: u32 = 5;
 /// declare it to a bridge that negotiated an earlier version.
 pub const HOST_CONFIRMED_PROTOCOL_VERSION: u32 = 6;
 
+/// First protocol version with [`BridgeRequest::EventPage`] and [`BridgeRequest::FollowEvents`].
+pub const SESSION_EVENTS_PROTOCOL_VERSION: u32 = 7;
+
 /// How many earlier protocol versions a bridge keeps accepting.
-pub const BRIDGE_COMPATIBILITY_WINDOW: u32 = 3;
+pub const BRIDGE_COMPATIBILITY_WINDOW: u32 = 4;
 
 /// Inclusive range of protocol versions one side supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,7 +241,28 @@ pub enum BridgeRequest {
         /// Newest transcript items per snapshot, at most [`MAX_VIEW_ITEMS`].
         max_items: u32,
     },
-    /// Stop an observation.
+    /// A bounded page of the session's canonical events (protocol 7), for a frontend that shows a
+    /// session with Bcode's own transcript.
+    EventPage {
+        /// The session.
+        session_id: String,
+        /// Sequence of the first event to read, inclusive; from the end (backward) or the
+        /// beginning when absent.
+        #[serde(default)]
+        from_sequence: Option<u64>,
+        /// Read towards older events.
+        backward: bool,
+        /// Events wanted, at most [`MAX_PAGE_EVENTS`]. Fewer are returned when they reach
+        /// [`MAX_EVENTS_BYTES`].
+        max_events: u32,
+    },
+    /// Follow a session's events as they happen (protocol 7): they arrive as
+    /// [`BridgeEvent::SessionEvents`]. Stop with [`BridgeRequest::StopObserving`].
+    FollowEvents {
+        /// The session.
+        session_id: String,
+    },
+    /// Stop an observation, or following events.
     StopObserving {
         /// The observation.
         observation_id: String,
@@ -459,6 +483,7 @@ impl BridgeRequest {
                 FEEDBACK_AGENT_PROTOCOL_VERSION
             }
             Self::FeedbackReport { .. } => FEEDBACK_REPORT_PROTOCOL_VERSION,
+            Self::EventPage { .. } | Self::FollowEvents { .. } => SESSION_EVENTS_PROTOCOL_VERSION,
             _ => 1,
         }
     }
@@ -466,6 +491,11 @@ impl BridgeRequest {
 
 /// Largest page [`BridgeRequest::ListSessions`] returns.
 pub const MAX_LIST_LIMIT: u32 = 200;
+/// Most events one [`BridgeRequest::EventPage`] or [`BridgeEvent::SessionEvents`] carries.
+pub const MAX_PAGE_EVENTS: u32 = 512;
+/// Serialized bytes of the events one page or batch carries. A page with one larger event carries
+/// that event alone.
+pub const MAX_EVENTS_BYTES: usize = 2 * 1024 * 1024;
 /// Most transcript items one snapshot or history page carries.
 pub const MAX_VIEW_ITEMS: u32 = 200;
 /// Bytes of text kept per transcript item; longer text ends with an ellipsis.
@@ -538,7 +568,10 @@ pub enum BridgeResponse {
         /// The page.
         view: SessionView,
     },
-    /// An observation started; its snapshots arrive as [`BridgeEvent::Observation`].
+    /// A page of canonical events (protocol 7).
+    Events(EventPage),
+    /// An observation started; its snapshots arrive as [`BridgeEvent::Observation`], or its
+    /// events as [`BridgeEvent::SessionEvents`].
     Observing {
         /// The observation.
         observation_id: String,
@@ -615,6 +648,29 @@ pub enum BridgeResponse {
     Done,
 }
 
+/// Answer to [`BridgeRequest::EventPage`].
+///
+/// Events are in the form in which the installed Bcode records them. An application built from
+/// another version decodes each by itself and passes over those it does not know.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventPage {
+    /// The events, oldest first.
+    pub events: Vec<serde_json::Value>,
+    /// Where to continue in the same direction, inclusive; absent at the end.
+    #[serde(default)]
+    pub next_sequence: Option<u64>,
+}
+
+/// One event of a followed session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowedEvent {
+    /// Whether the event exists only while it happens, such as a part of an answer that is being
+    /// written. Others are recorded and in event pages too.
+    pub live: bool,
+    /// The event, in the form of the installed Bcode (see [`EventPage`]).
+    pub event: serde_json::Value,
+}
+
 /// The intake turn triaging a submitted feedback item. Observe the session to follow it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedbackIntake {
@@ -647,6 +703,19 @@ pub enum BridgeEvent {
         sequence: u64,
         /// The snapshot.
         view: Box<SessionView>,
+    },
+    /// What happened in a session followed with [`BridgeRequest::FollowEvents`] (protocol 7).
+    ///
+    /// The first one arrives when following began, with `gap` set and usually without events. A
+    /// frontend then reads the newest [`EventPage`]; nothing that is recorded falls in between.
+    SessionEvents {
+        /// The observation.
+        observation_id: String,
+        /// Whether events before these may be missing, so that the newest page is to be read
+        /// again. Recorded events may then be both in that page and here.
+        gap: bool,
+        /// The events in the order in which they happened.
+        events: Vec<FollowedEvent>,
     },
     /// An observation ended; observe again to continue.
     ObservationEnded {

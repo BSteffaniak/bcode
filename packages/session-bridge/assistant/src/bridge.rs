@@ -514,6 +514,8 @@ impl Bridge {
                     observation_id,
                     reason,
                 }),
+                // Nothing here follows a session by its events.
+                BridgeEvent::SessionEvents { .. } => Ok(()),
                 BridgeEvent::ToolInvoke(call) => {
                     let invocation_id = call.invocation_id.clone();
                     let task = tokio::spawn(answer_call(self.clone(), call, tools.clone()));

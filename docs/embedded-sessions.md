@@ -143,7 +143,7 @@ Related contracts: [session persistence](session-persistence-architecture.md),
   (`{"id": n, "request": {"op": ...}}`); the bridge writes `BridgeFrame`s: `response` frames
   carrying `ok` (a `kind`-tagged response) or `error` (`code`, `message`), and `event` frames.
   Requests run concurrently; responses are matched by id.
-* Versions: `BRIDGE_PROTOCOL_VERSION` is 6 and the window is the current version and up to three
+* Versions: `BRIDGE_PROTOCOL_VERSION` is 7 and the window is the current version and up to four
   earlier ones (`VersionRange::supported()`). `hello` must come first (`hello_required`
   otherwise); it returns the highest shared version, the bridge's window and the Bcode version,
   or `version_mismatch` with a message naming both ranges and whether to update the application
@@ -189,7 +189,16 @@ Related contracts: [session persistence](session-persistence-architecture.md),
   itself; an application must not declare it on a connection that negotiated an earlier
   version (`HOST_CONFIRMED_PROTOCOL_VERSION`). The window grew to three earlier versions with
   it, so protocol 3 stays inside.
-  Events: `observation`, `observation_ended`, `tool_invoke`, `tool_cancel`, `claim_lost`,
+  Protocol 7 adds what a frontend needs to show a session with Bcode's own transcript instead of
+  the stable view: `event_page` reads a bounded page of canonical events (at most 512 events and
+  2 MiB, forward or backward, with the sequence to continue at), and `follow_events` sends
+  `session_events`, batched every 50 ms and only when something happened. The first one, and any
+  after events may have been lost, has `gap` set: read the newest page again. A slow reader
+  causes a gap, never a growing queue. Several sessions can be followed on one connection;
+  `stop_observing` ends one. Events are in the form of the serving Bcode, so a reader decodes
+  each by itself and passes over those it does not know. The window grew to four earlier
+  versions.
+  Events: `observation`, `session_events`, `observation_ended`, `tool_invoke`, `tool_cancel`, `claim_lost`,
   `tools_lost`.
 * Every operation is an adapter over an existing daemon application operation through an
   ordinary `BcodeClient` of the bridge's own daemon (`BcodeClient::default_endpoint`, auto-start

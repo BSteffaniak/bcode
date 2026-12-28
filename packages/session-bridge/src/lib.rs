@@ -28,9 +28,9 @@ use std::sync::{Arc, Mutex};
 pub use bcode_session_bridge_models as models;
 use bcode_session_bridge_models::{
     AgentInfo, AgentProfile, BridgeError, BridgeEvent, BridgeFrame, BridgeRequest, BridgeResponse,
-    BridgeResult, ClientFrame, ContextBlock, Hello, ModelChoice, ModelInfo, Origin, OriginFilter,
-    PendingPermission, SessionPage, SessionSummary, SessionView, ToolDescriptor, ToolOutcome,
-    Usage, VersionRange,
+    BridgeResult, ClientFrame, ContextBlock, EventPage, Hello, ModelChoice, ModelInfo, Origin,
+    OriginFilter, PendingPermission, SessionPage, SessionSummary, SessionView, ToolDescriptor,
+    ToolOutcome, Usage, VersionRange,
 };
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
@@ -499,7 +499,53 @@ impl BridgeClient {
         }
     }
 
-    /// Stop an observation.
+    /// A bounded page of the session's canonical events, oldest first; see
+    /// [`BridgeRequest::EventPage`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the bridge's rejection or a transport error.
+    pub async fn event_page(
+        &self,
+        session_id: &str,
+        from_sequence: Option<u64>,
+        backward: bool,
+        max_events: u32,
+    ) -> Result<EventPage, BridgeClientError> {
+        match self
+            .request(BridgeRequest::EventPage {
+                session_id: session_id.to_owned(),
+                from_sequence,
+                backward,
+                max_events,
+            })
+            .await?
+        {
+            BridgeResponse::Events(page) => Ok(page),
+            _ => Err(BridgeClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Follow a session's events; they arrive as [`BridgeEvent::SessionEvents`] with the returned
+    /// id until [`Self::stop_observing`] or [`BridgeEvent::ObservationEnded`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the bridge's rejection or a transport error. A session that cannot be followed is
+    /// not reported here but by [`BridgeEvent::ObservationEnded`].
+    pub async fn follow_events(&self, session_id: &str) -> Result<String, BridgeClientError> {
+        match self
+            .request(BridgeRequest::FollowEvents {
+                session_id: session_id.to_owned(),
+            })
+            .await?
+        {
+            BridgeResponse::Observing { observation_id } => Ok(observation_id),
+            _ => Err(BridgeClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Stop an observation, or following events.
     ///
     /// Stopping a running one also sends [`BridgeEvent::ObservationEnded`], with reason
     /// `stopped`.

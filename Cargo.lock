@@ -4424,6 +4424,7 @@ dependencies = [
  "bcode_session_view",
  "bcode_session_view_models",
  "bcode_tool",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

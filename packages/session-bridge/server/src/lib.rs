@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 mod feedback;
+mod follow;
 
 use bcode_client::client_tools::{ClientToolHandle, ClientToolRequest};
 use bcode_client::{BcodeClient, ClientError};
@@ -441,6 +442,25 @@ impl Bridge {
                 session_id(&id)?,
                 max_items.clamp(1, MAX_VIEW_ITEMS) as usize,
             )),
+            BridgeRequest::EventPage {
+                session_id: id,
+                from_sequence,
+                backward,
+                max_events,
+            } => follow::page(
+                client,
+                session_id(&id)?,
+                from_sequence,
+                backward,
+                max_events,
+            )
+            .await
+            .map(BridgeResponse::Events)
+            .map_err(client_error),
+            BridgeRequest::FollowEvents { session_id: id } => {
+                let session_id = session_id(&id)?;
+                Ok(self.start_observation(|bridge, id| follow::follow(bridge, id, session_id)))
+            }
             BridgeRequest::StopObserving { observation_id } => {
                 let task = self
                     .observations
@@ -935,23 +955,40 @@ impl Bridge {
     }
 
     fn observe(self: &Arc<Self>, session_id: SessionId, max_items: usize) -> BridgeResponse {
+        let (latest, changes) = watch::channel(None);
+        let follow = follow_request(session_id, ProjectionWindowAnchor::Latest, max_items);
+        let client = self.client.clone();
+        self.start_observation(|bridge, id| async move {
+            let mut sink = LatestSnapshot(latest);
+            let follower = follow_session_view(client, follow, &mut sink);
+            let emitter = emit_observations(bridge, id, changes, max_items);
+            tokio::select! {
+                () = follower => "the session view ended".to_owned(),
+                reason = emitter => reason,
+            }
+        })
+    }
+
+    /// Run what `start` makes of the bridge and a new observation id until it tells why it ended,
+    /// or until it is stopped.
+    fn start_observation<F>(
+        self: &Arc<Self>,
+        start: impl FnOnce(std::sync::Weak<Self>, String) -> F,
+    ) -> BridgeResponse
+    where
+        F: Future<Output = String> + Send + 'static,
+    {
         let observation_id = format!(
             "observation-{}",
             self.next_observation.fetch_add(1, Ordering::Relaxed)
         );
-        let (latest, changes) = watch::channel(None);
-        let follow = follow_request(session_id, ProjectionWindowAnchor::Latest, max_items);
-        let client = self.client.clone();
         let bridge = Arc::downgrade(self);
         let id = observation_id.clone();
+        let observation = start(bridge.clone(), id.clone());
+        // Held while the task is added, so that one that ends at once removes itself after that.
+        let mut observations = self.observations.lock().expect("observations poisoned");
         let task = tokio::spawn(async move {
-            let mut sink = LatestSnapshot(latest);
-            let follower = follow_session_view(client, follow, &mut sink);
-            let emitter = emit_observations(bridge.clone(), id.clone(), changes, max_items);
-            let reason = tokio::select! {
-                () = follower => "the session view ended".to_owned(),
-                reason = emitter => reason,
-            };
+            let reason = observation.await;
             if let Some(bridge) = bridge.upgrade() {
                 bridge
                     .observations
@@ -966,10 +1003,8 @@ impl Bridge {
                     .await;
             }
         });
-        self.observations
-            .lock()
-            .expect("observations poisoned")
-            .insert(observation_id.clone(), task);
+        observations.insert(observation_id.clone(), task);
+        drop(observations);
         BridgeResponse::Observing { observation_id }
     }
 }
