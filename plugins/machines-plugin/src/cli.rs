@@ -1390,6 +1390,15 @@ pub(crate) async fn start_again(
     let lifetime = usual_lifetime(settings, provider, machine, hours)?;
     // Until it is off, a service may take it for one that runs, and refuse.
     let machine = stopped(provider, machine.clone()).await?;
+    let sizer = Sizer {
+        client,
+        settings,
+        provider,
+    };
+    // The user may have agreed to another size while it was off.
+    if let Some(started) = Box::pin(sizing::start_kept(sizer, &machine, hours, yes)).await? {
+        return Ok(started);
+    }
     let reserved =
         going::reserve(&settings.placement, provider, &machine, now() + lifetime).await?;
     let machine = match turn_on(provider, &machine, lifetime, yes).await {
@@ -1399,7 +1408,11 @@ pub(crate) async fn start_again(
             return Err(error);
         }
     };
-    started(client, settings, provider, machine).await
+    let machine = started(client, settings, provider, machine).await?;
+    if let Err(error) = Box::pin(sizing::runs_again(sizer, &machine)).await {
+        eprintln!("{}: {error}", machine.name);
+    }
+    Ok(machine)
 }
 
 /// Have the provider start a machine, after a question where the user has to know something first.

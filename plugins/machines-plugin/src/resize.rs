@@ -10,10 +10,10 @@ use crate::{
         larger::{costs, described, hourly},
     },
     providers::{Provider, Providers},
-    record,
+    record::{self, Record},
     rest::{self, start_if_stopping},
     short::{Short, gigabytes},
-    sizing::{AGAIN, Doing, Sizer, Sizes, Stand, Step},
+    sizing::{AGAIN, Asked, Doing, Sizer, Sizes, Stand, Step},
     work,
 };
 use bcode_client::BcodeClient;
@@ -38,14 +38,24 @@ pub struct Resize {
     yes: bool,
 }
 
+/// Who wants a size.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum By {
+    #[default]
+    User,
+    /// An agent typed it, who cannot agree to what it costs.
+    Agent,
+    /// Nobody typed it, so that whoever uses the machine is not disturbed.
+    Bcode,
+}
+
 /// How a size is changed.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct How {
     pub now: bool,
     pub hours: Option<f64>,
     pub yes: bool,
-    /// An agent typed it, who cannot agree to what it costs.
-    pub by_agent: bool,
+    pub by: By,
 }
 
 impl How {
@@ -54,7 +64,11 @@ impl How {
     pub fn typed(yes: bool) -> Self {
         Self {
             yes,
-            by_agent: placement::is_agent(),
+            by: if placement::is_agent() {
+                By::Agent
+            } else {
+                By::User
+            },
             ..Self::default()
         }
     }
@@ -117,7 +131,8 @@ async fn shown(sizer: Sizer<'_, '_>, machine: &Machine) -> Result<String, String
         let _ = write!(text, "\nreally has\t{}", real.join(", "));
     }
     let now = crate::cli::now();
-    if let Some(noted) = crate::sizing::noted(id, &machine.name, &record, &short, now) {
+    let off = machine.state != MachineState::Running;
+    if let Some(noted) = crate::sizing::noted((id, &machine.name), &record, &short, off, now) {
         let _ = write!(text, "\nnow\t{}", printable(&noted));
     }
     for size in &choice.all {
@@ -186,8 +201,9 @@ pub async fn change(
     let provider = sizer.provider;
     let id = &provider.info.provider_id;
     let name = &machine.name;
-    let mut record = record::load(id, &machine).unwrap_or_default();
-    if record.sizing.doing.is_some() {
+    let record = record::load(id, &machine).unwrap_or_default();
+    // One that waits for the next start can be another one.
+    if (record.sizing.doing.as_ref()).is_some_and(|doing| !doing.is_off) {
         return Err(format!("{name} gets another size already"));
     }
     if record.moving.is_some()
@@ -218,26 +234,8 @@ pub async fn change(
     }
     let is_free = size.is_some_and(|size| choice.is_free(size));
     let asked = choice.question(provider, name, (to, !in_place), "");
-    if !(is_free && in_place || how.yes && !how.by_agent) {
-        if how.by_agent {
-            let said = format!(
-                "the user is asked first, as only they decide what it may cost. `bcode machine answer \
-                 {id}/{name} {}` shows this question:\n{}",
-                asked.id, asked.text
-            );
-            record.sizing.asks = Some(asked);
-            record::save(provider, &machine, &record)?;
-            return Err(said);
-        }
-        if !provider.can_ask {
-            return Err(format!(
-                "{}\nIt keeps its size. If you mean it, add --yes.",
-                asked.text
-            ));
-        }
-        if !ending::confirm(&asked.text)? {
-            return Err(format!("{name} keeps its size"));
-        }
+    if !(is_free && in_place) {
+        agrees(sizer, &machine, &record, &asked, how)?;
     }
     let abilities = [Ability::Stop, Ability::Start];
     if in_place {
@@ -258,24 +256,75 @@ pub async fn change(
     }
     provider.has_no_broker(&machine.id).await?;
     let now = crate::cli::now();
-    record.sizing.asks = None;
-    record.sizing.problem = None;
-    record.sizing.doing = Some(Doing {
+    let before = record.sizing.doing.clone().unwrap_or_default();
+    let doing = Doing {
         to: to.to_owned(),
         step: Step::Waits,
         place: asked.place,
         costs: asked.costs,
-        agreed: true,
-        knows: how.yes && !how.by_agent,
+        agreed: how.by != By::Bcode,
+        knows: how.yes && how.by != By::Agent,
         at_once: how.now,
         was_off: !runs,
         moves: !in_place,
         since: now,
         hours: how.hours,
+        // Its agents may still have to hear of an earlier attempt.
+        untold: before.untold,
+        cut: before.cut,
+        ended: before.ended,
+        limited: before.limited,
         ..Doing::default()
-    });
-    record::save(provider, &machine, &record)?;
+    };
+    let is_noted = sizer.found(&machine, &record, |sizing| {
+        sizing.asks = None;
+        sizing.problem = None;
+        sizing.doing = Some(doing);
+    })?;
+    if !is_noted {
+        return Err(changed(name));
+    }
     finish(sizer, machine, to).await
+}
+
+/// Ask the user, unless they agreed already. What an agent types only leaves the question.
+fn agrees(
+    sizer: Sizer<'_, '_>,
+    machine: &Machine,
+    record: &Record,
+    asked: &Asked,
+    how: How,
+) -> Result<(), String> {
+    let (provider, name) = (sizer.provider, &machine.name);
+    if how.by == By::Agent {
+        let asks = Some(asked.clone());
+        if !sizer.found(machine, record, |sizing| sizing.asks = asks)? {
+            return Err(changed(name));
+        }
+        return Err(format!(
+            "the user is asked first, as only they decide what it may cost. `bcode machine answer \
+             {}/{name} {}` shows this question:\n{}",
+            provider.info.provider_id, asked.id, asked.text
+        ));
+    }
+    if how.yes {
+        return Ok(());
+    }
+    if !provider.can_ask {
+        return Err(format!(
+            "{}\nIt keeps its size. If you mean it, add --yes.",
+            asked.text
+        ));
+    }
+    if ending::confirm(&asked.text)? {
+        Ok(())
+    } else {
+        Err(format!("{name} keeps its size"))
+    }
+}
+
+fn changed(name: &str) -> String {
+    format!("{name}: something of it changed meanwhile, so nothing was done. Try again")
 }
 
 /// See a change through, which waits for the agents there.
@@ -287,9 +336,9 @@ async fn finish(sizer: Sizer<'_, '_>, machine: Machine, to: &str) -> Result<Stri
         let stand = sizer.go_on(there, crate::cli::now()).await;
         // The background goes on with it, also when this command ends.
         carry::wake();
-        let is_moving = record::load(&provider.info.provider_id, &machine)
-            .and_then(|record| record.sizing.doing)
-            .is_some_and(|doing| doing.moves);
+        let doing = record::load(&provider.info.provider_id, &machine)
+            .and_then(|record| record.sizing.doing);
+        let is_moving = doing.as_ref().is_some_and(|doing| doing.moves);
         match stand {
             Ok(Stand::Done(Ok(()))) => return Ok(format!("it has the size {to} now")),
             Ok(Stand::Done(Err(why))) => return Err(format!("{name}: {why}")),
@@ -299,11 +348,17 @@ async fn finish(sizer: Sizer<'_, '_>, machine: Machine, to: &str) -> Result<Stri
                      `bcode machine list`"
                 ));
             }
+            Ok(Stand::Waits) if doing.is_some_and(|doing| doing.is_off) => {
+                return Ok(format!(
+                    "it is off meanwhile, and gets the size {to} when it starts next"
+                ));
+            }
             Ok(Stand::Waits) => {
                 if !told {
                     eprintln!(
-                        "{name}: it stops when its agents have brought what they do to an end, in {} \
-                         minutes at the latest. That also goes on without this command",
+                        "{name}: it stops when its agents have brought what they do to an end and \
+                         nobody has it open, in {} minutes at the latest. That also goes on without \
+                         this command",
                         crate::sizing::NOTICE / 60
                     );
                     told = true;
@@ -390,6 +445,7 @@ pub async fn for_next_task(
     };
     let how = How {
         now: true,
+        by: By::Bcode,
         ..How::default()
     };
     if let Err(error) = Box::pin(change(sizer, machine.clone(), to, how)).await {

@@ -8,7 +8,8 @@ use bcode_machine_models::SizeList;
 /// Notes what its agents are told, and ends what they do when that is wanted.
 const TOLD: &str = r#"#!/bin/sh
 case "$1" in
-send) { echo "> $2 ${4:-}"; cat; echo; } >>"$HOME/sent"; exit ;;
+send) if [ -e "$HOME/mute" ]; then exit 1; fi
+    { echo "> $2 ${4:-}"; cat; echo; } >>"$HOME/sent"; exit ;;
 cancel) sed -i "s/^$2 running/$2 idle/" "$HOME/states"; exit ;;
 esac
 "#;
@@ -135,7 +136,24 @@ impl Sized {
 
     fn noted() -> Option<String> {
         let short = crate::short::Short::load("one", "a");
-        sizing::noted("one", "web", &record(), &short, NOW + LOOK)
+        sizing::noted(("one", "web"), &record(), &short, false, NOW + LOOK)
+    }
+
+    /// The same while it is off.
+    fn noted_off(now: u64) -> Option<String> {
+        let short = crate::short::Short::load("one", "a");
+        sizing::noted(("one", "web"), &record(), &short, true, now)
+    }
+
+    /// Start it as the user would.
+    async fn starts(&self) -> Result<Machine, String> {
+        let client = BcodeClient::default_endpoint_without_runtime_context();
+        let settings = Settings::default();
+        let providers = self.fakes.providers();
+        let provider = providers.all().await[0];
+        let machine = provider.get("a").await.expect("machine");
+        let started = crate::cli::start_again(&client, &settings, provider, &machine, None, false);
+        Box::pin(started).await
     }
 
     /// Answer what is asked now.
@@ -148,7 +166,8 @@ impl Sized {
         let fakes = self.fakes.providers();
         futures_util::future::FutureExt::now_or_never(async move {
             let provider = fakes.all().await[0];
-            sizing::answer(provider, &machine("a", "web"), asked, agrees, false, now)
+            let machine = provider.get("a").await.expect("machine");
+            sizing::answer(provider, &machine, asked, agrees, false, now)
         })
         .expect("at once")
     }
@@ -377,13 +396,183 @@ async fn a_limit_of_the_user_holds_also_after_a_yes() {
     sized.works();
     assert!(sized.answers(true, NOW + LOOK).is_ok());
     let limits = "[placement]\nlimits = [{ most = 0.4, unit = \"USD\", per = \"day\" }]\n";
-    let changes = sized.looks(limits, NOW + 2 * LOOK).await;
-    // A person who types a command may pass a limit, but no agent does.
-    if crate::placement::is_agent() {
-        assert_eq!(changes, Ok(vec![]));
-        assert_eq!(sized.sent(), "");
-        assert_eq!(Sized::start().commitment.hour, Some(0.1));
+    // As in the background. A person who types a command may pass a limit.
+    crate::placement::going::MAY_PASS.set(Some(false));
+    assert_eq!(sized.looks(limits, NOW + 2 * LOOK).await, Ok(vec![]));
+    assert_eq!(sized.sent(), "");
+    assert_eq!(Sized::start().commitment.hour, Some(0.1));
+    let noted = Sized::noted().expect("noted");
+    assert!(
+        noted.contains("it keeps its size: web cannot go on"),
+        "{noted}"
+    );
+}
+
+#[tokio::test]
+async fn a_terminal_that_was_opened_since_is_not_closed() {
+    let sized = Sized::new(0.1);
+    sized.works();
+    assert_eq!(sized.is_short("").await, NOTHING);
+    assert!(sized.sent().contains("end your turn"));
+    sized
+        .there
+        .write("states", &format!("{WAITS} idle\n{OTHER} idle\n"));
+    sized.there.write("programs", "?\npts/0\n");
+    // It gets its time too.
+    let late = NOW + LOOK + sizing::NOTICE;
+    assert_eq!(sized.looks("", late - 60).await, Ok(vec![]));
+    assert_eq!(sized.sent(), "");
+    assert_eq!(sized.looks("", late).await, Ok(vec![]));
+    let sent = sized.sent();
+    assert!(
+        sent.contains("somebody has a terminal open there") && sent.contains("run on"),
+        "{sent}"
+    );
+    is_as_before(&sized, "somebody has a terminal open there");
+    // The user can want it all the same, and knows what ends.
+    let asked = record().sizing.asks.expect("asked").text;
+    assert!(asked.contains("also in open terminals"), "{asked}");
+    assert!(sized.answers(true, late).is_ok());
+    assert_eq!(sized.looks("", late + 60).await, Ok(vec![]));
+    let changes = sized.looks("", late + 60 + sizing::NOTICE).await;
+    assert_eq!(changes.expect("looked"), ["stop a", "start a as large"]);
+}
+
+#[tokio::test]
+async fn a_yes_while_it_is_off_is_kept_for_the_next_start() {
+    let sized = Sized::new(0.3);
+    assert_eq!(sized.is_short(NOBODY_IDLE).await, NOTHING);
+    sized.fakes.set("a", MachineState::Stopped);
+    let noted = Sized::noted_off(NOW + 60 * HOUR).expect("still asked");
+    assert!(noted.contains("--approve"), "{noted}");
+    let said = sized.answers(true, NOW + HOUR).expect("answered");
+    assert_eq!(said, "it gets the size large when it starts next");
+    // Nothing starts it for that.
+    for hours in [1, 30] {
+        let looked = sized.looks("", NOW + hours * HOUR).await;
+        assert_eq!(looked, Ok(vec![]));
     }
+    let noted = Sized::noted_off(NOW + 60 * HOUR);
+    assert_eq!(
+        noted.as_deref(),
+        Some("gets the size large when it starts next")
+    );
+    assert_eq!(
+        sized.starts().await.expect("on").state,
+        MachineState::Running
+    );
+    assert_eq!(sized.fakes.changes(), ["start a as large"]);
+    assert_eq!(*record().sizing, sizing::Sizing::default());
+    assert_eq!(Sized::start().commitment.hour, Some(0.3));
+    // Without a place for it, it starts as it was.
+    let mut sized = Sized::new(0.3);
+    sized.is_short(NOBODY_IDLE).await;
+    sized.fakes.set("a", MachineState::Stopped);
+    assert!(sized.answers(true, NOW + HOUR).is_ok());
+    sized.fake().resize_fails = Some(("no place for it", MachineState::Stopped));
+    assert_eq!(
+        sized.starts().await.expect("on").state,
+        MachineState::Running
+    );
+    assert_eq!(sized.fakes.changes().len(), 2);
+    is_as_before(&sized, "no place for it");
+}
+
+#[tokio::test]
+async fn one_that_was_started_elsewhere_gets_the_size_that_was_kept() {
+    let sized = Sized::new(0.3);
+    sized.is_short(NOBODY_IDLE).await;
+    sized.fakes.set("a", MachineState::Stopped);
+    assert!(sized.answers(true, NOW + HOUR).is_ok());
+    sized.fakes.set("a", MachineState::Running);
+    let changes = sized.looks("", NOW + 2 * HOUR).await.expect("looked");
+    assert_eq!(changes, ["stop a", "start a as large"]);
+}
+
+#[tokio::test]
+async fn agents_that_could_not_be_told_are_told_later() {
+    let sized = Sized::new(0.3);
+    sized.is_short(NOBODY_IDLE).await;
+    sized.works();
+    assert!(sized.answers(true, NOW + LOOK).is_ok());
+    assert_eq!(sized.looks("", NOW + 2 * LOOK).await, Ok(vec![]));
+    sized.sent();
+    sized.there.write("mute", "");
+    let late = NOW + 2 * LOOK + sizing::NOTICE;
+    assert!(sized.looks("", late).await.is_err());
+    let noted = Sized::noted().expect("noted");
+    assert!(
+        noted.contains("is tried again: could not tell session"),
+        "{noted}"
+    );
+    std::fs::remove_file(sized.there.home().join("mute")).expect("there");
+    sized.fakes.changes();
+    assert_eq!(sized.looks("", late + 60).await, Ok(vec![]));
+    assert!(sized.sent().contains("has the size large now"));
+    assert_eq!(*record().sizing, sizing::Sizing::default());
+}
+
+#[tokio::test]
+async fn what_is_left_after_a_start_ends_after_a_while() {
+    let sized = Sized::new(0.3);
+    sized.is_short(NOBODY_IDLE).await;
+    sized.works();
+    assert!(sized.answers(true, NOW + LOOK).is_ok());
+    assert_eq!(sized.looks("", NOW + 2 * LOOK).await, Ok(vec![]));
+    sized.there.write("mute", "");
+    let late = NOW + 2 * LOOK + sizing::NOTICE;
+    assert!(sized.looks("", late).await.is_err());
+    assert_eq!(sized.looks("", late + HOUR).await.map(drop), Ok(()));
+    let sizing = record().sizing;
+    assert_eq!(sizing.doing, None);
+    let problem = sizing.problem.expect("told");
+    assert!(problem.contains("it has the size large, but"), "{problem}");
+    assert_eq!(
+        Sized::start().commitment.hour,
+        Some(0.3),
+        "it does cost that"
+    );
+}
+
+#[tokio::test]
+async fn what_a_look_found_does_not_replace_what_the_user_did_meanwhile() {
+    let sized = Sized::new(0.3);
+    let client = BcodeClient::default_endpoint_without_runtime_context();
+    let usual = Settings::default();
+    let providers = sized.fakes.providers();
+    let provider = providers.all().await[0];
+    let on = sizing::Sizer {
+        client: &client,
+        settings: &usual,
+        provider,
+    };
+    let web = machine("a", "web");
+    let seen = record();
+    stays_off(provider, &web).expect("noted");
+    let noted = on.found(&web, &seen, |sizing| sizing.quiet_until = 1);
+    assert_eq!(noted, Ok(false));
+    assert_eq!(record().may_rest_until, None);
+    assert_eq!(*record().sizing, sizing::Sizing::default());
+    let noted = on.found(&web, &record(), |sizing| sizing.quiet_until = 1);
+    assert_eq!(noted, Ok(true));
+}
+
+#[tokio::test]
+async fn what_it_cost_before_is_known_also_to_the_next_process() {
+    let mut sized = Sized::new(0.3);
+    sized.fake().resize_fails = Some(("no place for it", MachineState::Stopped));
+    sized.is_short(NOBODY_IDLE).await;
+    sized.works();
+    assert!(sized.answers(true, NOW + LOOK).is_ok());
+    assert_eq!(sized.looks("", NOW + 2 * LOOK).await, Ok(vec![]));
+    assert_eq!(Sized::start().commitment.hour, Some(0.3));
+    // It ended right after it had reserved that.
+    Sized::remembers(|record| {
+        record.sizing.doing.as_mut().expect("doing").is_reserved = false;
+    });
+    let changes = sized.looks("", NOW + 2 * LOOK + sizing::NOTICE).await;
+    assert_eq!(changes.expect("looked").len(), 3);
+    is_as_before(&sized, "no place for it");
 }
 
 #[tokio::test]
@@ -439,13 +628,6 @@ async fn grows(sized: &Sized) -> (Vec<String>, String) {
     sized.sent();
     let changes = sized.looks("", NOW + 3 * LOOK + sizing::NOTICE).await;
     (changes.expect("looked"), sized.sent())
-}
-
-/// The same for one that is off afterwards.
-async fn grows_or_fails(sized: &Sized) {
-    sized.is_short(NOBODY_IDLE).await;
-    assert!(sized.answers(true, NOW + LOOK).is_ok());
-    assert!(sized.looks("", NOW + 2 * LOOK).await.is_err());
 }
 
 fn is_as_before(sized: &Sized, why: &str) {
@@ -536,11 +718,7 @@ async fn a_machine_that_does_not_come_back_is_started_again_and_again() {
     let late = NOW + LOOK + sizing::NOTICE;
     for at in [late, late + HOUR] {
         let error = sized.looks("", at).await.expect_err("it is off");
-        for part in [
-            "no place for it",
-            "the service is down",
-            "Its disk is there",
-        ] {
+        for part in ["no place for it", "the service is down"] {
             assert!(error.contains(part), "{error}");
         }
         assert_eq!(sized.sent(), "", "nobody is there to be told");
@@ -555,14 +733,71 @@ async fn a_machine_that_does_not_come_back_is_started_again_and_again() {
     );
     assert!(sized.sent().contains("no place for it"));
     is_as_before(&sized, "no place for it");
-    // After a day it is left to the user, who knows why.
+}
+
+#[tokio::test]
+async fn a_machine_that_stays_off_is_told_of_until_somebody_starts_it() {
     let mut sized = Sized::new(0.3);
     sized.fake().resize_fails = Some(("no place for it", MachineState::Stopped));
     sized.fake().start_fails = Some("the service is down");
-    grows_or_fails(&sized).await;
-    let changes = sized.looks("", NOW + 26 * HOUR).await;
-    assert!(changes.is_err());
-    is_as_before(&sized, "the service is down");
+    sized.is_short(NOBODY_IDLE).await;
+    sized.works();
+    assert!(sized.answers(true, NOW + LOOK).is_ok());
+    assert_eq!(sized.looks("", NOW + 2 * LOOK).await, Ok(vec![]));
+    sized.sent();
+    let late = NOW + 2 * LOOK + sizing::NOTICE;
+    assert!(sized.looks("", late).await.is_err());
+    let is_told = |now, then: &str| {
+        let noted = Sized::noted_off(now).expect("noted");
+        for part in [
+            "Bcode stopped it for the size large, and it did not start again",
+            "no place for it",
+            "the service is down",
+            then,
+        ] {
+            assert!(noted.contains(part), "{noted}");
+        }
+    };
+    is_told(
+        late,
+        "starts by itself later, or with `bcode machine start one/web`",
+    );
+    // After a day it is left to the user.
+    sized.fakes.changes();
+    assert!(sized.looks("", late + 25 * HOUR).await.is_ok());
+    sized.fakes.changes();
+    assert_eq!(sized.looks("", late + 26 * HOUR).await, Ok(vec![]));
+    assert_eq!(Sized::start().commitment.hour, Some(0.1));
+    is_told(
+        late + 1000 * HOUR,
+        "It starts with `bcode machine start one/web`",
+    );
+    assert_eq!(sized.sent(), "");
+    sized.fake().start_fails = None;
+    assert!(sized.starts().await.is_ok());
+    assert!(
+        sized
+            .sent()
+            .contains("which did not work (ONE: no place for it)")
+    );
+    is_as_before(&sized, "no place for it");
+}
+
+#[tokio::test]
+async fn a_machine_that_the_user_stops_is_not_told_of_any_more() {
+    let sized = Sized::new(0.3);
+    Sized::remembers(|record| {
+        record.sizing.doing = Some(sizing::Doing {
+            to: "large".to_owned(),
+            step: Step::Returns,
+            is_off: true,
+            ..sizing::Doing::default()
+        });
+    });
+    assert!(Sized::noted_off(NOW).is_some());
+    let providers = sized.fakes.providers();
+    stays_off(providers.all().await[0], &machine("a", "web")).expect("noted");
+    assert_eq!(Sized::noted_off(NOW), None);
 }
 
 #[tokio::test]
@@ -628,13 +863,19 @@ async fn whoever_stops_a_machine_meanwhile_keeps_it_off() {
     stays_off(provider, &machine("a", "web")).expect("noted");
     assert_eq!(Sized::start().commitment.hour, Some(0.1));
     assert!(!is_watched(&record(), NOW));
+    // What they agreed to is for the next start.
+    let noted = Sized::noted_off(NOW);
+    assert_eq!(
+        noted.as_deref(),
+        Some("gets the size large when it starts next")
+    );
     assert_eq!(sized.looks("", NOW + 3 * LOOK).await, Ok(vec![]));
 }
 
 mod by_hand {
     use super::*;
     use crate::{
-        resize::{How, change, for_next_task},
+        resize::{By, How, change, for_next_task},
         sizing::Sizer,
     };
 
@@ -661,7 +902,7 @@ mod by_hand {
         let how = How {
             now: true,
             yes,
-            by_agent,
+            by: if by_agent { By::Agent } else { By::User },
             hours: None,
         };
         let done = Box::pin(change(on, machine, to, how)).await;
@@ -733,6 +974,22 @@ mod by_hand {
             (sizing.doing, sizing.asks.expect("asked").to),
             (None, "huge".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn why_a_size_did_not_work_is_told_also_without_a_shortage() {
+        let mut sized = Sized::new(0.3);
+        sized.fake().resize_fails = Some(("no place", MachineState::Stopped));
+        let (done, _) = gets(&sized, "large", true).await;
+        assert!(done.is_err());
+        // With the real time, as a command has it.
+        let now = crate::cli::now();
+        assert_eq!(sized.looks(NOBODY_IDLE, now + LOOK).await, Ok(vec![]));
+        let short = crate::short::Short::load("one", "a");
+        let noted = |now| sizing::noted(("one", "web"), &record(), &short, false, now);
+        assert!(noted(now + LOOK).is_some_and(|it| it.contains("no place")));
+        assert_eq!(sized.looks(NOBODY_IDLE, now + 25 * HOUR).await, Ok(vec![]));
+        assert_eq!(noted(now + 25 * HOUR), None);
     }
 
     #[tokio::test]

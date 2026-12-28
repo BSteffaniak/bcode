@@ -42,7 +42,17 @@ pub enum For {
 /// Whether limits only warn, as a person typed the command. What an agent types obeys them, and so
 /// does the process in the background.
 fn may_pass() -> bool {
+    #[cfg(test)]
+    if let Some(may_pass) = MAY_PASS.get() {
+        return may_pass;
+    }
     !super::is_agent() && !crate::carry::is_background()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whoever runs the tests may be a person or an agent.
+    pub static MAY_PASS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// What is against this machine running until then, by the rules that it is under. `ledger` is what is

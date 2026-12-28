@@ -83,12 +83,17 @@ fn rest_of(in_use: &InUse, now: u64) -> Option<Resting> {
     until_reset(in_use, now).filter(|resting| now + WORTH_IT <= resting.until)
 }
 
+/// Whether its size is being changed, and not only once it starts.
+fn grows_now(record: &Record) -> bool {
+    (record.sizing.doing.as_ref()).is_some_and(|doing| !doing.is_off)
+}
+
 /// Whether the process that waits has to look at this machine. Work that moves on is not for this.
 pub fn is_watched(record: &Record, now: u64) -> bool {
     if record.moving.is_some() || record.plugin.is_none() {
         return false;
     }
-    if record.sizing.doing.is_some() {
+    if grows_now(record) {
         return true;
     }
     let end = (record.resting.as_ref()).map(|resting| resting.until + LATE);
@@ -97,7 +102,7 @@ pub fn is_watched(record: &Record, now: u64) -> bool {
 
 /// When to look at it next, after it was looked at at `last`.
 pub fn due(record: &Record, last: Option<u64>) -> u64 {
-    let pause = if record.sizing.doing.is_some() {
+    let pause = if grows_now(record) {
         sizing::AGAIN
     } else {
         LOOK
@@ -445,7 +450,8 @@ pub async fn look(
     let Some(machine) = provider.look_up(id).await? else {
         return gone(&known, &record);
     };
-    if record.sizing.doing.is_some() {
+    // What waits for the next start of a machine does not start it.
+    if grows_now(&record) || record.sizing.doing.is_some() && !is_off(&machine) {
         let sizer = Sizer {
             client,
             settings,
