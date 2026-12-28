@@ -211,11 +211,11 @@ async fn run(cli: Cli) -> Result<String, String> {
             .map(line)
             .map_err(str::to_owned),
         Operation::Token { device } => {
-            let device = Device::open(&device)?;
+            let device = Device::open(&device)?.waiting();
             Ok(line(device.token().await?))
         }
         Operation::ServiceToken { device, credential } => {
-            let device = Device::open(&device)?;
+            let device = Device::open(&device)?.waiting();
             Ok(line(device.service_token(&credential).await?))
         }
         Operation::Request { device, credential } => {
@@ -238,7 +238,7 @@ async fn run(cli: Cli) -> Result<String, String> {
         } => {
             let question = std::io::read_to_string(std::io::stdin().take(QUESTION_LIMIT))
                 .map_err(|_| "git_question_unreadable")?;
-            let device = Device::open(&device)?;
+            let device = Device::open(&device)?.waiting();
             Ok(git::answer(&device, &credential, &operation, &question).await?)
         }
         Operation::Connect {

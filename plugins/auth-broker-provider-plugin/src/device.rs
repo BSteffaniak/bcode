@@ -20,6 +20,8 @@ use std::{
 
 const FILE_LIMIT: u64 = 4096;
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
+/// Longer than most tools wait for a token.
+const LONGEST_WAIT: Duration = Duration::from_mins(10);
 const STATEMENT_SECONDS: u64 = 60;
 /// PKCS #8 framing of a 32-byte Ed25519 seed (RFC 8410).
 const ED25519_PKCS8: [u8; 16] = [
@@ -33,6 +35,8 @@ pub struct Device {
     broker_url: String,
     name: String,
     seed: [u8; 32],
+    #[serde(skip)]
+    waits: bool,
 }
 
 #[derive(Serialize)]
@@ -112,6 +116,13 @@ fn valid_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
 }
 
+/// Whether [`Device::relay_url`] could have made this address.
+pub(crate) fn is_relay_url(address: &str) -> bool {
+    (address.split_once("/v1/relay/")).is_some_and(|(origin, credential)| {
+        broker_origin(origin).is_ok_and(|valid| valid == origin) && valid_name(credential)
+    })
+}
+
 impl Device {
     /// Create the identity in a new private file. An existing file is never replaced.
     ///
@@ -127,6 +138,7 @@ impl Device {
             broker_url: broker_origin(broker_url)?,
             name: name.to_owned(),
             seed: random()?,
+            waits: false,
         };
         let options = bcode_confined_fs::OpenOptions::new()
             .write(true)
@@ -159,6 +171,19 @@ impl Device {
             .read_to_end(&mut bytes)
             .map_err(|_| "device_file_unavailable")?;
         serde_json::from_slice(&bytes).map_err(|_| "device_file_invalid")
+    }
+
+    /// Whether the broker is at a port of this device, which may lead anywhere.
+    pub(crate) fn is_local(&self) -> bool {
+        self.broker_url.starts_with("http://")
+    }
+
+    /// Wait for a broker that this device reaches at a port of its own, for as long as the port is
+    /// held and nothing answers there: the computer that leads to the broker may sleep.
+    #[must_use]
+    pub fn waiting(mut self) -> Self {
+        self.waits = self.is_local();
+        self
     }
 
     fn key(&self) -> EncodingKey {
@@ -207,10 +232,20 @@ impl Device {
     /// * The statement cannot be signed
     /// * The broker's answer is another failure, invalid or too large
     pub async fn token(&self) -> Result<String, Failure> {
-        let request = client()?
-            .post(format!("{}/v1/token", self.broker_url))
-            .bearer_auth(self.statement(now())?);
-        let response = request.send().await.map_err(|_| "broker_unreachable")?;
+        let begin = std::time::Instant::now();
+        let response = loop {
+            // A statement is valid for a short time, so each attempt has its own.
+            let request = client()?
+                .post(format!("{}/v1/token", self.broker_url))
+                .bearer_auth(self.statement(now())?);
+            match request.send().await {
+                Ok(response) => break response,
+                // Without anybody at the port, the connection is refused at once.
+                Err(error)
+                    if self.waits && error.is_timeout() && begin.elapsed() < LONGEST_WAIT => {}
+                Err(_) => return Err("broker_unreachable"),
+            }
+        };
         let body = accepted(response).await?;
         serde_json::from_slice::<Token>(&body)
             .map(|token| token.token)

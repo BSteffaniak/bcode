@@ -3,7 +3,10 @@
 //! The tools then work the same whether Bcode or the user starts them. The settings name the
 //! broker and a command that prints a short-lived token; they hold no credential. The command's
 //! `program` and `device_file` are written as given, so pass absolute paths.
-use crate::{Failure, device::Device};
+use crate::{
+    Failure,
+    device::{Device, is_relay_url},
+};
 use serde_json::{Value, json};
 use std::{
     fmt::Write as _,
@@ -11,6 +14,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// What Codex calls the broker.
+const CODEX_PROVIDER: &str = "bcode-broker";
 const CONFLICT: Failure = "tool_already_has_settings";
 const WRITE_FAILED: Failure = "settings_write_failed";
 const UNREADABLE: Failure = "tool_settings_unreadable";
@@ -108,25 +113,36 @@ pub fn codex(
     program: &Path,
     credential: &str,
 ) -> Result<Settings, Failure> {
+    // One that is reached at a port of this device may be away for a while.
+    let timeout = if device.is_local() { 600_000 } else { 45_000 };
     let settings = json!({
-        "model_provider": "bcode-broker",
-        "model_providers": { "bcode-broker": {
-            "name": "Bcode auth broker",
-            "base_url": format!("{}/v1", device.relay_url(credential)?),
-            "wire_api": "responses",
-            "requires_openai_auth": false,
-            "supports_websockets": false,
-            "auth": {
-                "command": text(program)?,
-                "args": ["auth-broker", "token", "--device", text(device_file)?],
-                "timeout_ms": 45_000,
-            },
-        }},
+        "model_provider": CODEX_PROVIDER,
+        "model_providers": { CODEX_PROVIDER: codex_provider(
+            &json!(format!("{}/v1", device.relay_url(credential)?)),
+            &json!(text(program)?),
+            &json!(text(device_file)?),
+            &json!(timeout),
+        )},
     });
     Ok(Settings {
         file: home.join("config.toml"),
         format: Format::Toml,
         added: settings,
+    })
+}
+
+fn codex_provider(address: &Value, program: &Value, device: &Value, timeout: &Value) -> Value {
+    json!({
+        "name": "Bcode auth broker",
+        "base_url": address,
+        "wire_api": "responses",
+        "requires_openai_auth": false,
+        "supports_websockets": false,
+        "auth": {
+            "command": program,
+            "args": ["auth-broker", "token", "--device", device],
+            "timeout_ms": timeout,
+        },
     })
 }
 
@@ -160,6 +176,27 @@ fn merge(current: &mut Value, added: &Value) -> Result<(), Failure> {
     }
 }
 
+/// Whether an earlier `connect` wrote this command that gets a token.
+fn is_our_helper(helper: &Value) -> bool {
+    (helper.as_str()).is_some_and(|helper| helper.contains("'auth-broker' 'token' '--device'"))
+}
+
+/// Whether an earlier `connect` wrote this provider, and nobody changed it.
+fn is_our_provider(provider: &Value) -> bool {
+    let auth = &provider["auth"];
+    let address = provider["base_url"].as_str();
+    address
+        .and_then(|address| address.strip_suffix("/v1"))
+        .is_some_and(is_relay_url)
+        && *provider
+            == codex_provider(
+                &provider["base_url"],
+                &auth["command"],
+                &auth["args"][3],
+                &auth["timeout_ms"],
+            )
+}
+
 /// Settings as lines that can stand before any others, whatever tables follow.
 fn toml_lines(added: &Value) -> Option<String> {
     let mut lines = String::new();
@@ -176,6 +213,43 @@ fn toml_lines(added: &Value) -> Option<String> {
 }
 
 impl Settings {
+    /// The text without what an earlier `connect` added, so that a broker with another address takes
+    /// the place of the one before. What the user changed of it stays, and is a conflict then.
+    fn without_earlier(&self, text: String) -> Result<String, Failure> {
+        let mut current = self.format.parse(&text)?;
+        match self.format {
+            Format::Json => {
+                if !current.get("apiKeyHelper").is_some_and(is_our_helper) {
+                    return Ok(text);
+                }
+                if let Some(all) = current.as_object_mut() {
+                    all.remove("apiKeyHelper");
+                    let address = "ANTHROPIC_BASE_URL";
+                    if let Some(env) = all.get_mut("env").and_then(Value::as_object_mut)
+                        && (env.get(address).and_then(Value::as_str)).is_some_and(is_relay_url)
+                    {
+                        env.remove(address);
+                    }
+                }
+                serde_json::to_string(&current).map_err(|_| "settings_invalid")
+            }
+            Format::Toml => {
+                if !is_our_provider(&current["model_providers"][CODEX_PROVIDER]) {
+                    return Ok(text);
+                }
+                let ours = [
+                    format!("model_provider = \"{CODEX_PROVIDER}\""),
+                    format!("model_providers.{CODEX_PROVIDER} = {{"),
+                ];
+                let kept = text
+                    .split_inclusive('\n')
+                    .filter(|line| !ours.iter().any(|ours| line.starts_with(ours.as_str())));
+                let kept: String = kept.collect();
+                Ok(kept.strip_prefix('\n').map(str::to_owned).unwrap_or(kept))
+            }
+        }
+    }
+
     /// The file's new contents, or nothing when it has these settings already.
     fn planned(&self) -> Result<Option<String>, Failure> {
         let text = match std::fs::read_to_string(&self.file) {
@@ -184,11 +258,13 @@ impl Settings {
             Err(_) => return Err(UNREADABLE),
         };
         let current = self.format.parse(&text)?;
-        let mut merged = current.clone();
-        merge(&mut merged, &self.added)?;
-        if merged == current {
+        let mut same = current.clone();
+        if merge(&mut same, &self.added).is_ok() && same == current {
             return Ok(None);
         }
+        let text = self.without_earlier(text)?;
+        let mut merged = self.format.parse(&text)?;
+        merge(&mut merged, &self.added)?;
         // Something else manages a linked file.
         if self.file.is_symlink() {
             return Err(CONFLICT);
@@ -293,6 +369,83 @@ mod tests {
             !claude_home.exists(),
             "nothing is written when one is refused"
         );
+    }
+
+    #[test]
+    fn a_broker_at_another_address_takes_the_place_of_the_one_before() {
+        let directory = tempfile::tempdir().expect("directory");
+        let root = directory.path();
+        let program = Path::new("/bin/bcode");
+        let (json, toml) = (root.join("settings.json"), root.join("config.toml"));
+        let own = "# mine\nmodel = \"x\"\n\n[mcp_servers.one]\ncommand = \"y\"\n";
+        std::fs::write(&toml, own).expect("write");
+        std::fs::write(&json, r#"{"env": {"MINE": "1"}}"#).expect("write");
+        for url in ["http://127.0.0.1:4000", "https://broker.example"] {
+            let file = root.join("device.json");
+            let _ = std::fs::remove_file(&file);
+            let device = Device::create(&file, url, "vm-a").expect("device");
+            apply(&[
+                claude(root, &device, &file, program, "anthropic").expect("claude"),
+                codex(root, &device, &file, program, "openai").expect("codex"),
+            ])
+            .expect("connected");
+            let written = std::fs::read_to_string(&json).expect("read");
+            let written: Value = serde_json::from_str(&written).expect("json");
+            assert_eq!(
+                written["env"],
+                json!({ "MINE": "1", "ANTHROPIC_BASE_URL": format!("{url}/v1/relay/anthropic") })
+            );
+            let text = std::fs::read_to_string(&toml).expect("read");
+            assert!(text.ends_with(own), "{text}");
+            let written: toml::Value = toml::from_str(&text).expect("toml");
+            assert_eq!(
+                written["model_providers"]["bcode-broker"]["base_url"].as_str(),
+                Some(&*format!("{url}/v1/relay/openai/v1"))
+            );
+        }
+        // What the user made of it is theirs.
+        let text = std::fs::read_to_string(&toml).expect("read");
+        std::fs::write(
+            &toml,
+            text.replace(
+                "model_provider = \"bcode-broker\"",
+                "model_provider = \"mine\"",
+            ),
+        )
+        .expect("write");
+        let device = root.join("other.json");
+        let other = Device::create(&device, "https://other.example", "vm-a").expect("device");
+        let settings = codex(root, &other, &device, program, "openai").expect("codex");
+        assert_eq!(apply(&[settings]), Err(CONFLICT));
+        for (file, ours, mine) in [
+            (
+                &json,
+                "https://broker.example/v1/relay/",
+                "https://proxy.example/",
+            ),
+            (
+                &toml,
+                "https://broker.example/v1/relay/",
+                "https://proxy.example/",
+            ),
+            (&toml, "\"responses\"", "\"chat\""),
+        ] {
+            let text = if *file == toml {
+                text.clone()
+            } else {
+                std::fs::read_to_string(file).expect("read")
+            };
+            let changed = text.replace(ours, mine);
+            assert_ne!(changed, text);
+            std::fs::write(file, &changed).expect("write");
+            let settings = if *file == toml {
+                codex(root, &other, &device, program, "openai").expect("codex")
+            } else {
+                claude(root, &other, &device, program, "anthropic").expect("claude")
+            };
+            assert_eq!(apply(&[settings]), Err(CONFLICT), "{changed}");
+            assert_eq!(std::fs::read_to_string(file).expect("read"), changed);
+        }
     }
 
     #[test]
