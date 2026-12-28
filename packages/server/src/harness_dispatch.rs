@@ -731,6 +731,11 @@ struct CanonicalBackend<S, A> {
     /// are refused as stale, as a restarted daemon refuses them, so a client resumes the
     /// conversation instead of polling a closed transport.
     released: std::sync::Mutex<std::collections::BTreeMap<SessionId, u64>>,
+    /// Sessions whose native transport is being released now. A second release of one waits, and
+    /// finds it done.
+    letting_go: std::sync::Mutex<
+        std::collections::BTreeMap<SessionId, std::sync::Weak<tokio::sync::Mutex<()>>>,
+    >,
 }
 impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
     for CanonicalBackend<S, A>
@@ -1484,6 +1489,25 @@ fn log_admitted_failure(
 }
 
 impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> {
+    /// The turn to release `session_id`'s transport, shared by everyone releasing it now.
+    fn release_turn(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Arc<tokio::sync::Mutex<()>>, ManagedHarnessError> {
+        let mut letting_go = self
+            .letting_go
+            .lock()
+            .map_err(|_| ManagedHarnessError::Unavailable)?;
+        letting_go.retain(|_, turn| turn.strong_count() > 0);
+        let turn = letting_go
+            .get(&session_id)
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_default();
+        letting_go.insert(session_id, Arc::downgrade(&turn));
+        drop(letting_go);
+        Ok(turn)
+    }
+
     /// Close `owner`'s native transport and record its release, as daemon shutdown does, so
     /// the conversation can be resumed later; this daemon then no longer owns the transport.
     async fn close_and_release(
@@ -1491,6 +1515,13 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         state: &Arc<crate::ServerState>,
         owner: &HarnessOwner,
     ) -> Result<(), ManagedHarnessError> {
+        let turn = self.release_turn(owner.session_id)?;
+        let _turn = turn.lock().await;
+        if self.refuse_released(owner.session_id, owner.generation)
+            == Err(ManagedHarnessError::StaleOwner)
+        {
+            return Ok(());
+        }
         let mutation_id = format!("release:{}", uuid::Uuid::new_v4());
         // No client operation scopes this close: run it under the conversation's own
         // configuration, which carries registered native installations.
@@ -2631,6 +2662,7 @@ impl crate::ServerState {
             refused_at: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             queue_decisions: tokio::sync::Mutex::new(()),
             released: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            letting_go: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         };
         self.managed_sessions
             .set(Arc::new(backend))

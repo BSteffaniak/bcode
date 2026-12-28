@@ -31,6 +31,7 @@ installation, or automatic mutation retry.
   `is_control_ready()` distinguishes this from identity evidence. `identity_state()`
   returns `Unselected`, `Prepared { requested_session_id }`,
   `Confirmed { native_session_id }`, or `Uncertain` after a fault/disconnect.
+  `reported_session_id()` still names the reported conversation after the process ended.
   The host must represent prepared open separately from native-confirmed binding.
 * Submit the real authorized first task with the selected ID (or omit the frame ID
   and use the process launch selection). A later `system/init` confirms identity;

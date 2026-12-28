@@ -1,4 +1,5 @@
-//! A long session against the fake Claude Code process: its memory for retries never fills up.
+//! Sessions against the fake Claude Code process: the memory for retries never fills up in a long
+//! one, and one whose process ends at once can still be resumed.
 use super::*;
 use bcode_harness_models::{HarnessConfigureRequest, HarnessPermissionMode, HarnessSessionSetting};
 
@@ -15,6 +16,14 @@ struct Session {
 
 impl Session {
     async fn open(case: &str) -> Self {
+        let (opened, session) = Self::open_unread(case).await;
+        let stream = Arc::clone(&opened.state.processes[SESSION].stream);
+        tokio::spawn(drain_session(session, stream, None));
+        opened
+    }
+
+    /// Open without reading what the native side sends.
+    async fn open_unread(case: &str) -> (Self, ClaudeSession) {
         let directory = tempfile::tempdir().unwrap();
         let executable = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../packages/claude-code/tests/fixtures/fake-claude.sh")
@@ -55,7 +64,6 @@ impl Session {
         let target = HarnessSessionTarget::Prepared {
             session: prepared.prepared.clone(),
         };
-        tokio::spawn(drain_session(session, Arc::clone(&prepared.stream), None));
         let mut state = PluginState::default();
         state.processes.insert(
             SESSION.into(),
@@ -70,15 +78,15 @@ impl Session {
                 responses: RetryMemory::new(MAX_RETAINED_MUTATIONS),
                 controls: RetryMemory::new(MAX_RETAINED_MUTATIONS),
                 released_close: None,
-                closed: false,
             },
         );
-        Self {
+        let opened = Self {
             state,
             instance,
             target,
             _directory: directory,
-        }
+        };
+        (opened, session)
     }
 
     /// Wait until the native side asks for `request_id`, and take its observations like the host.
@@ -98,6 +106,21 @@ impl Session {
         })
         .await
         .unwrap_or_else(|_| panic!("{request_id} was not asked for"));
+    }
+
+    async fn submit(&mut self) -> Result<(), HarnessFailure> {
+        let submission = HarnessSubmission {
+            submission_id: "submission".into(),
+            attempt_id: "00000000-0000-4000-8000-000000000001".into(),
+            session_id: SESSION.into(),
+            generation: 1,
+            text: "ask".into(),
+            placement: HarnessPlacement::NextTurn,
+        };
+        self.state
+            .submit(&self.instance, &self.target, &submission)
+            .await
+            .map(|_| ())
     }
 
     async fn approve(&mut self, number: usize) -> Result<(), HarnessFailure> {
@@ -132,22 +155,37 @@ impl Session {
     }
 }
 
+/// Otherwise its conversation is never resumed, and what is queued for it waits forever.
+#[tokio::test]
+async fn a_conversation_is_confirmed_although_its_process_ended_before_it_was_read() {
+    let (mut opened, session) = Session::open_unread("identity_exit").await;
+    // The process may be gone before the write is acknowledged.
+    let _ = opened.submit().await;
+    session.client().wait_reaped().await.unwrap();
+    let stream = Arc::clone(&opened.state.processes[SESSION].stream);
+    drain_session(session, Arc::clone(&stream), None).await;
+    let stream = stream.lock().unwrap();
+    assert!(matches!(
+        &stream.normalizer.target,
+        HarnessSessionTarget::Confirmed { session } if session.native_session_id == SESSION
+    ));
+    let position = |wanted: fn(&HarnessObservationKind) -> bool| {
+        let mut kinds = stream.observations.iter().map(|value| &value.kind);
+        kinds.position(wanted).unwrap()
+    };
+    let confirmed =
+        position(|kind| matches!(kind, HarnessObservationKind::BindingConfirmed { .. }));
+    let ended = position(
+        |kind| matches!(kind, HarnessObservationKind::Diagnostic { code, .. } if code == "native_process_ended"),
+    );
+    drop(stream);
+    assert!(confirmed < ended);
+}
+
 #[tokio::test]
 async fn a_long_session_takes_every_approval_and_sends_none_twice() {
     let mut session = Session::open("approvals").await;
-    let submission = HarnessSubmission {
-        submission_id: "submission".into(),
-        attempt_id: "00000000-0000-4000-8000-000000000001".into(),
-        session_id: SESSION.into(),
-        generation: 1,
-        text: "ask".into(),
-        placement: HarnessPlacement::NextTurn,
-    };
-    session
-        .state
-        .submit(&session.instance, &session.target, &submission)
-        .await
-        .unwrap();
+    session.submit().await.unwrap();
     for number in 1..=MANY {
         session.asked(&format!("approval-{number}")).await;
         assert_eq!(session.approve(number).await, Ok(()), "approval {number}");
@@ -196,5 +234,57 @@ async fn a_session_full_of_open_controls_can_still_be_closed() {
             mutation_id: "close".into()
         })
     );
-    assert!(session.state.processes[SESSION].closed);
+    assert!(session.state.processes[SESSION].closed());
+}
+
+/// Starting another conversation discards closed processes. The host may not have asked for the
+/// proof of the release yet, and without it the conversation is never resumed.
+#[tokio::test]
+async fn the_proof_of_a_release_outlives_the_closed_process() {
+    use bcode_harness_models::{
+        HARNESS_RECOVERY_SCHEMA_VERSION, HarnessRecoveryRequest, HarnessRecoveryRequestKind,
+    };
+    let mut session = Session::open("configure").await;
+    let selected: InstanceConfig = serde_json::from_value(json!({
+        "executable": session.instance.executable,
+        "config_directory": session.instance.config_namespace,
+        "exact_version": "2.1.308 (Claude Code)",
+    }))
+    .unwrap();
+    let prove = |session: &mut Session, close: &HarnessControlRequest| {
+        let request = HarnessRecoveryRequest {
+            schema_version: HARNESS_RECOVERY_SCHEMA_VERSION,
+            request_id: close.mutation_id.clone(),
+            instance: session.instance.clone(),
+            kind: HarnessRecoveryRequestKind::ReleaseTransport {
+                request: close.clone(),
+            },
+        };
+        session
+            .state
+            .recovery_evidence(request, &selected)
+            .map(|_| ())
+    };
+    let close = |target: &HarnessSessionTarget, id: &str| HarnessControlRequest {
+        target: target.clone(),
+        mutation_id: id.into(),
+        expected_submission_id: None,
+    };
+    let (first, again, last) = (
+        close(&session.target, "first"),
+        close(&session.target, "again"),
+        close(&session.target, "last"),
+    );
+    assert!(prove(&mut session, &first).is_err(), "it runs");
+    // Closed, closed again while it is still there, and once more after it made room.
+    for (close, discard) in [(&first, false), (&again, true), (&last, false)] {
+        let closed = session.state.control(&session.instance, close, true).await;
+        assert!(closed.is_ok(), "{closed:?}");
+        if discard {
+            session.state.release_closed_processes();
+            assert!(session.state.processes.is_empty());
+        }
+        assert_eq!(prove(&mut session, close), Ok(()));
+    }
+    assert!(prove(&mut session, &first).is_err());
 }

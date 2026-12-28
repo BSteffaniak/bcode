@@ -309,8 +309,13 @@ struct Process {
     submissions: BTreeMap<String, (HarnessSubmission, HarnessReceipt)>,
     responses: RetryMemory<()>,
     controls: RetryMemory<()>,
+    /// The latest close, once the process was reaped.
     released_close: Option<HarnessControlRequest>,
-    closed: bool,
+}
+impl Process {
+    const fn closed(&self) -> bool {
+        self.released_close.is_some()
+    }
 }
 /// The managed Claude Code harness.
 ///
@@ -335,6 +340,8 @@ pub(crate) struct PluginState {
     model_selections: BTreeMap<String, model_selection::RetainedSelection>,
     auth: auth::AuthFlows,
     tool_queues: BTreeMap<String, Arc<Mutex<tool_bridge::Queue>>>,
+    /// Closed processes that made room for others, the oldest first.
+    released: VecDeque<recovery::Released>,
 }
 impl PluginState {
     fn record_host_tools_status(process: &Process, identity: String) {
@@ -446,7 +453,7 @@ impl PluginState {
                     // registration can activate after ordinary Open has prepared its target.
                     if let Some(process) = self.processes.get(&scope.session_id) {
                         let current = self.tool_queues.get(&scope.session_id)?;
-                        if process.closed || process.open.generation != scope.generation {
+                        if process.closed() || process.open.generation != scope.generation {
                             return None;
                         }
                         let mut queue = current.lock().ok()?;
@@ -483,7 +490,7 @@ impl PluginState {
                 }
                 Request::Drain { .. } => {
                     if let Some(process) = self.processes.get(&scope.session_id)
-                        && (process.closed || process.open.generation != scope.generation)
+                        && (process.closed() || process.open.generation != scope.generation)
                     {
                         return None;
                     }
@@ -1137,7 +1144,7 @@ impl PluginState {
                 Err(HarnessFailure::Conflict)
             };
         }
-        if process.closed {
+        if process.closed() {
             return Err(HarnessFailure::Unavailable);
         }
         if process.submissions.len() >= MAX_RETAINED_MUTATIONS {
@@ -1266,7 +1273,7 @@ impl PluginState {
         if process.responses.get(&response.response_id).is_some() {
             return Err(HarnessFailure::Uncertain);
         }
-        if process.closed {
+        if process.closed() {
             return Err(HarnessFailure::Unavailable);
         }
         let native = {
@@ -1309,17 +1316,14 @@ impl PluginState {
         // A process whose transport already ended can still be closed: its reap is the
         // release evidence that lets the conversation resume.
         let process = if close {
-            let process = self.retained_process(instance, &control.target)?;
-            if process.closed {
-                return if process.released_close.as_ref() == Some(control) {
-                    Ok(HarnessServiceResponseKind::Acknowledged {
-                        mutation_id: control.mutation_id.clone(),
-                    })
-                } else {
-                    Err(HarnessFailure::Conflict)
-                };
+            // It is closed for whoever asks: the host asks again when it could not record that.
+            if let Some(released) = self.released_close(instance, &control.target) {
+                *released.close = control.clone();
+                return Ok(HarnessServiceResponseKind::Acknowledged {
+                    mutation_id: control.mutation_id.clone(),
+                });
             }
-            process
+            self.retained_process(instance, &control.target)?
         } else {
             self.process(instance, &control.target)?
         };
@@ -1348,7 +1352,6 @@ impl PluginState {
                 .await
                 .map_err(|_| HarnessFailure::Uncertain)?;
             process.released_close = Some(control.clone());
-            process.closed = true;
         } else {
             let sent = process.client.interrupt().await;
             if outcome_known(&sent) {
@@ -1487,7 +1490,7 @@ impl PluginState {
         let Some(process) = self.processes.get(observe.target.session_id()) else {
             return ObservationReadiness::Run;
         };
-        if process.instance != *instance || process.closed {
+        if process.instance != *instance || process.closed() {
             return ObservationReadiness::Run;
         }
         let Ok(mut stream) = process.stream.lock() else {
@@ -1513,7 +1516,7 @@ impl PluginState {
 
     fn has_live_process_for(&self, instance: &HarnessInstance) -> bool {
         self.processes.values().any(|process| {
-            !process.closed
+            !process.closed()
                 && process.instance.executable == instance.executable
                 && process.instance.config_namespace == instance.config_namespace
                 && process.instance.auth == instance.auth
@@ -1552,7 +1555,7 @@ impl PluginState {
         target: &HarnessSessionTarget,
     ) -> Result<&mut Process, HarnessFailure> {
         let process = self.retained_process(instance, target)?;
-        if process.closed || !process.client.is_control_ready() {
+        if process.closed() || !process.client.is_control_ready() {
             return Err(HarnessFailure::Uncertain);
         }
         Ok(process)
@@ -1563,7 +1566,7 @@ impl PluginState {
         if self
             .processes
             .get(&open.session_id)
-            .is_some_and(|process| process.closed && process.open.generation < open.generation)
+            .is_some_and(|process| process.closed() && process.open.generation < open.generation)
         {
             self.release_closed_processes();
         }
@@ -1573,11 +1576,13 @@ impl PluginState {
         let closed: Vec<_> = self
             .processes
             .iter()
-            .filter(|(_, process)| process.closed)
+            .filter(|(_, process)| process.closed())
             .map(|(id, _)| id.clone())
             .collect();
         for id in closed {
-            self.processes.remove(&id);
+            if let Some(process) = self.processes.remove(&id) {
+                self.remember_released(process);
+            }
             self.opens.remove(&id);
             self.model_selections.remove(&id);
             self.tool_queues.remove(&id);
@@ -1601,7 +1606,7 @@ impl PluginState {
         open: &HarnessOpenRequest,
     ) -> Result<Option<HarnessServiceResponseKind>, HarnessFailure> {
         if let Some(process) = self.processes.get(&open.session_id) {
-            if process.closed || !process.client.is_control_ready() {
+            if process.closed() || !process.client.is_control_ready() {
                 return Err(HarnessFailure::Uncertain);
             }
             if process.instance != *instance || process.open != *open {
@@ -1784,7 +1789,6 @@ impl PluginState {
                 responses: RetryMemory::new(MAX_RETAINED_MUTATIONS),
                 controls: RetryMemory::new(MAX_RETAINED_MUTATIONS),
                 released_close: None,
-                closed: false,
             },
         );
         Ok(opened)
@@ -2137,27 +2141,32 @@ async fn handle_tool_callback(
     true
 }
 
+/// Bind the stream to the conversation that Claude Code reported, unless it is already. The process
+/// may have ended before its events are read: its conversation exists all the same, and can only be
+/// resumed once it is confirmed.
+fn confirm_reported_session(
+    client: &bcode_claude_code::ClaudeClient,
+    reader_state: &Mutex<StreamState>,
+) -> Result<Vec<HarnessObservation>, HarnessContractError> {
+    let Some(native_session_id) = client.reported_session_id() else {
+        return Ok(Vec::new());
+    };
+    reader_state
+        .lock()
+        .map_or(Err(HarnessContractError::WrongOwner), |mut stream| {
+            stream.normalizer.confirmation(&native_session_id)
+        })
+}
+
 async fn normalize_session_event(
     client: &bcode_claude_code::ClaudeClient,
     reader_state: &Arc<Mutex<StreamState>>,
     event: Event,
 ) -> bool {
-    let mut confirmation = Vec::new();
-    if let bcode_claude_code::IdentityState::Confirmed { native_session_id } =
-        client.identity_state()
-    {
-        let promoted = reader_state
-            .lock()
-            .map_or(Err(HarnessContractError::WrongOwner), |mut stream| {
-                stream.normalizer.confirmation(&native_session_id)
-            });
-        if let Ok(observations) = promoted {
-            confirmation = observations;
-        } else {
-            client.terminate();
-            return false;
-        }
-    }
+    let Ok(confirmation) = confirm_reported_session(client, reader_state) else {
+        client.terminate();
+        return false;
+    };
     let unsupported_callback = if let Event::Callback { request_id, .. } = &event {
         Some(request_id.clone())
     } else {
@@ -2257,7 +2266,11 @@ async fn drain_session(
     {
         let _ = queue.revoke(&scope);
     }
+    // No event may have come after the report, or only ones that are handled above.
+    let confirmation =
+        confirm_reported_session(&session.client(), &reader_state).unwrap_or_default();
     if let Ok(mut stream) = reader_state.lock() {
+        stream.push(confirmation);
         if let Some(error) = ended
             && let Some(observation) = stream.normalizer.observation(connection_ended(&error))
         {

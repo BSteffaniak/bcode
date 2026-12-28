@@ -444,6 +444,23 @@ async fn new_session_requires_native_confirmation_of_requested_uuid() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn an_ended_process_still_tells_which_conversation_it_reported() {
+    let fake = Fake::new("identity_exit");
+    let uuid = "550e8400-e29b-41d4-a716-446655440000";
+    let session = ClaudeSession::spawn_new(fake.options, uuid)
+        .await
+        .expect("spawn new");
+    let client = session.client();
+    client.initialize().await.expect("control ready");
+    assert_eq!(client.reported_session_id(), None);
+    let _ = client.submit("task", None).await;
+    client.wait_reaped().await.expect("the process ends");
+    assert_eq!(client.identity_state(), IdentityState::Uncertain);
+    assert_eq!(client.reported_session_id().as_deref(), Some(uuid));
+    session.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn create_and_resume_mismatches_fail_on_first_native_init() {
     for resume in [false, true] {
         let mut fake = Fake::new("identity_mismatch");
@@ -472,6 +489,7 @@ async fn create_and_resume_mismatches_fail_on_first_native_init() {
             Err(Error::SessionIdentity)
         ));
         assert_eq!(client.identity_state(), IdentityState::Uncertain);
+        assert_eq!(client.reported_session_id(), None);
         assert!(client.submit("must not replay", None).await.is_err());
         session.close().await;
     }

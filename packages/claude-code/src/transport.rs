@@ -683,6 +683,17 @@ impl ClaudeClient {
         drop(state);
         identity
     }
+    /// The conversation the native process reported, also after the process ended: which one it was
+    /// stays true, though [`Self::identity_state`] then tells nothing of a live association.
+    /// `None` until one is reported, and once the process named a conversation that does not match.
+    #[must_use]
+    pub fn reported_session_id(&self) -> Option<String> {
+        let state = self.shared.lock();
+        if matches!(state.fault, Some(Fault::SessionIdentity)) {
+            return None;
+        }
+        state.confirmed_session_id.clone()
+    }
     /// Wait for supervisor-confirmed physical process release without issuing a stop.
     /// # Errors
     /// Returns `Closed` if wait fails or the configured request deadline expires.

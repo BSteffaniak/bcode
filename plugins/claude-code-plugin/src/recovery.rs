@@ -5,14 +5,80 @@
 mod tests;
 use super::{
     HARNESS_SCHEMA_VERSION, HarnessControlRequest, HarnessFailure, HarnessInstance,
-    HarnessOpenRequest, HarnessRequest, HarnessRequestKind, InstanceConfig, PluginState,
+    HarnessOpenRequest, HarnessPreparedSession, HarnessRequest, HarnessRequestKind,
+    HarnessSessionTarget, InstanceConfig, PluginState, Process, retained_target_matches,
 };
 use bcode_harness_models::{
     HARNESS_RECOVERY_SCHEMA_VERSION, HarnessRecoveryRequest, HarnessRecoveryRequestKind,
     HarnessRecoveryResponse, HarnessRecoveryResponseKind,
 };
 
+/// How many closed processes are remembered after they made room for others.
+const MAX_RELEASED: usize = 256;
+
+/// What is left of a closed and reaped process that made room for another conversation. The host
+/// asks for the proof of the release only after the close, and cannot resume without it.
+pub struct Released {
+    instance: HarnessInstance,
+    prepared: HarnessPreparedSession,
+    target: HarnessSessionTarget,
+    open_id: String,
+    close: HarnessControlRequest,
+}
+
+/// The proof that a process was closed and reaped.
+pub struct ReleasedClose<'a> {
+    /// The latest close.
+    pub(super) close: &'a mut HarnessControlRequest,
+    open_id: &'a String,
+}
+
 impl PluginState {
+    /// Keep the proof that `process`, which goes away, was closed.
+    pub(super) fn remember_released(&mut self, process: Process) {
+        let Some(close) = process.released_close else {
+            return;
+        };
+        let Ok(target) = (process.stream.lock()).map(|stream| stream.normalizer.target.clone())
+        else {
+            return;
+        };
+        if self.released.len() >= MAX_RELEASED {
+            self.released.pop_front();
+        }
+        self.released.push_back(Released {
+            instance: process.instance,
+            prepared: process.prepared,
+            target,
+            open_id: process.open.open_id,
+            close,
+        });
+    }
+
+    /// The close of the process of `target`, if it was closed and reaped, whether or not it made
+    /// room for another since.
+    pub(super) fn released_close(
+        &mut self,
+        instance: &HarnessInstance,
+        target: &HarnessSessionTarget,
+    ) -> Option<ReleasedClose<'_>> {
+        if self.retained_process(instance, target).is_ok() {
+            let process = self.processes.get_mut(target.session_id())?;
+            return Some(ReleasedClose {
+                close: process.released_close.as_mut()?,
+                open_id: &process.open.open_id,
+            });
+        }
+        let released = self.released.iter_mut().rev().find(|released| {
+            released.instance == *instance
+                && retained_target_matches(&released.target, &released.prepared, target)
+        })?;
+        Some(ReleasedClose {
+            close: &mut released.close,
+            open_id: &released.open_id,
+        })
+    }
+
     /// Exact retained evidence for `request`, which the caller validated.
     pub(super) fn recovery_evidence(
         &mut self,
@@ -28,12 +94,14 @@ impl PluginState {
                 // No stop, no native request, no synthesized Close, no mutation replay.
                 // Host independently proves canonical Close; this adapter proves its retained reap.
                 selected.inspection_options(&request.instance)?;
-                let process = self.retained_process(&request.instance, &control.target)?;
-                validate_release(process.closed, process.released_close.as_ref(), &control)?;
+                let released = self
+                    .released_close(&request.instance, &control.target)
+                    .ok_or(HarnessFailure::Uncertain)?;
+                validate_release(released.close, &control)?;
                 HarnessRecoveryResponseKind::TransportReleased {
                     target: control.target,
                     mutation_id: control.mutation_id,
-                    reap_id: process.open.open_id.clone(),
+                    reap_id: released.open_id.clone(),
                 }
             }
         };
@@ -46,11 +114,10 @@ impl PluginState {
 }
 
 fn validate_release(
-    closed: bool,
-    retained: Option<&HarnessControlRequest>,
+    retained: &HarnessControlRequest,
     requested: &HarnessControlRequest,
 ) -> Result<(), HarnessFailure> {
-    if closed && retained == Some(requested) {
+    if retained == requested {
         Ok(())
     } else {
         Err(HarnessFailure::Uncertain)

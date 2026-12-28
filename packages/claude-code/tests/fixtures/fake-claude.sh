@@ -69,7 +69,7 @@ while IFS= read -r frame; do
       ;;
     *'"type":"user"'*)
       case "$FAKE_CASE" in
-        identity_confirm|identity_mismatch|resume)
+        identity_confirm|identity_exit|identity_mismatch|resume)
           printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$native_id"
           ;;
       esac
@@ -142,7 +142,7 @@ while IFS= read -r frame; do
           while [ "$i" -lt 5000 ]; do printf '%s\n' 'secret diagnostic not retained' >&2; i=$((i + 1)); done
           printf '%s\n' '{"type":"result"}' '{"type":"system","subtype":"session_state_changed","state":"idle"}'
           ;;
-        eof)
+        eof|identity_exit)
           printf '%s\n' '{"type":"result"}'
           exit 0
           ;;

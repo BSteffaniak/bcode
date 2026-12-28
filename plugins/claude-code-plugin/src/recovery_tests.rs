@@ -40,20 +40,18 @@ fn release_requires_exact_retained_close_after_reap() {
         mutation_id: "close-exact".into(),
         expected_submission_id: None,
     };
-    assert!(validate_release(false, Some(&control), &control).is_err());
-    assert!(validate_release(true, None, &control).is_err());
-    assert!(validate_release(true, Some(&control), &control).is_ok());
+    assert!(validate_release(&control, &control).is_ok());
     // Duplicate evidence lookup is read-only and stable, not a second Close.
-    assert!(validate_release(true, Some(&control), &control).is_ok());
+    assert!(validate_release(&control, &control).is_ok());
     let mut changed = control.clone();
     changed.mutation_id = "other-close".into();
-    assert!(validate_release(true, Some(&control), &changed).is_err());
+    assert!(validate_release(&control, &changed).is_err());
     changed = control.clone();
     let HarnessSessionTarget::Confirmed { session: binding } = &mut changed.target else {
         panic!()
     };
     binding.generation += 1;
-    assert!(validate_release(true, Some(&control), &changed).is_err());
+    assert!(validate_release(&control, &changed).is_err());
 }
 
 #[test]
