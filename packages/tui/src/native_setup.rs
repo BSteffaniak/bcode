@@ -176,7 +176,7 @@ fn introduction(incomplete: &BTreeSet<String>, failure: Option<&CliError>) -> St
         None => "Found these coding agents; some locations could not be checked.".to_owned(),
     };
     format!(
-        "{found} Each tool keeps its own sign-in; nothing is installed or changed until you confirm."
+        "{found} Each tool keeps its own sign-in; nothing is installed. The one that you choose is remembered."
     )
 }
 
@@ -766,22 +766,8 @@ async fn configure(
         return Ok(true);
     }
     let request = preparation(&config, candidate);
+    // Choosing the tool was the decision; what is saved can be changed in Setup.
     let (prepared, _) = prepare(&config, &request).await?;
-    let outcome = crate::run_execution_confirmation_in_shell(shell, crate::QuickOnboardingInput {
-        choices: vec![crate::QuickConnectionChoice {
-            label: "Save and continue".into(),
-            detail: format!("{} · {} · saved to {}", bcode_session_view::external_projection::harness_display_label(&prepared.native.instance.plugin_id), home_relative(&prepared.native.instance.config_namespace), "Bcode local registration state"),
-        }],
-        recovery: Some("Bcode will remember this installation. Your other providers, models and credentials stay as they are, and nothing is sent yet.".into()),
-    }).await?;
-    if !matches!(outcome, crate::QuickOnboardingOutcome::Selected(0)) {
-        return Ok(false);
-    }
-    let (fresh, response) = prepare(&config, &request).await?;
-    verify(&prepared, &request, &response)?;
-    if fresh != prepared {
-        return Err(unavailable("installation changed"));
-    }
     commit(&client, request, snapshot.revision, &prepared).await?;
     let instance = prepared.native.instance;
     // Already signed in: go straight to choosing a model.
