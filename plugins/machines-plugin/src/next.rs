@@ -158,7 +158,7 @@ async fn in_the_way(
 }
 
 /// The work of a machine does not move on, so that nobody needs the one after it. That one stays when
-/// somebody used it already.
+/// somebody used it already. When this fails, it is tried again, and the user can see that until then.
 pub async fn give_up(
     client: &BcodeClient,
     settings: &Settings,
@@ -170,6 +170,26 @@ pub async fn give_up(
     let Some(ready) = starts.stays(provider, id)? else {
         return Ok(());
     };
+    let done = delete_unless_used(client, settings, providers, &ready).await;
+    if let Err(error) = &done {
+        let name = &ready.name;
+        let why = format!(
+            "nothing moves on to it, but it is still there: {error}. That is tried again; \
+             `bcode machine delete {name}` ends it"
+        );
+        starts.is_kept(&ready, &why, true)?;
+    }
+    done
+}
+
+/// Delete the machine that was made for work to move on to, unless somebody used it already.
+async fn delete_unless_used(
+    client: &BcodeClient,
+    settings: &Settings,
+    providers: &Providers<'_>,
+    ready: &Start,
+) -> Result<(), String> {
+    let starts = Starts::here();
     let owner = providers.named(&ready.commitment.provider).await?;
     let id = ready.machine.clone().unwrap_or_default();
     if let Some(machine) = owner.look_up(&id).await? {
@@ -182,7 +202,7 @@ pub async fn give_up(
         if let Some(why) = why {
             eprintln!("{name}: nothing moves on to it, but it is not deleted: {why}");
             let note = format!("it was made for other work, and stays, since {why}");
-            return starts.stays_alone(&ready, &note);
+            return starts.is_kept(ready, &note, false);
         }
         let (record, config) = settings_of(settings, owner, &machine)?;
         if let Some(note) = setup::disconnect_for_good(owner, &machine, &config).await {
@@ -196,7 +216,7 @@ pub async fn give_up(
         eprintln!("{}: nothing moves on to it, so it is deleted", machine.name);
     }
     starts.is_gone(&owner.info.provider_id, &id, crate::cli::now())?;
-    starts.took_over(&ready, None, None)
+    starts.took_over(ready, None, None)
 }
 
 /// Who is busy on a machine that runs, if anyone is. `rests` tells what waits there when that is
@@ -332,6 +352,10 @@ async fn look_at(
     let Some((work, mut record)) = record::with_work().into_iter().find(of_it) else {
         return (give_up(client, settings, providers, provider, id).await).map(|()| Look::Over);
     };
+    if !record.moves_on && rests.is_none() && record::after(provider, id).is_none() {
+        // It does not any more, so what was made for that is not needed.
+        return (give_up(client, settings, providers, provider, id).await).map(|()| Look::Over);
+    }
     let recorded = match &record.plugin {
         Some(plugin) => providers.of(plugin).await,
         None => None,
@@ -493,7 +517,6 @@ impl Moving<'_, '_> {
         record.moves_on &= !is_last;
         record::save_for(self.work, &record)?;
         if is_last && let Err(error) = self.give_up().await {
-            // Nothing tries that again, so whoever reads why it stopped has to know.
             let why = format!("{why}\n{error}");
             record.refused = Some(Refused {
                 tries,

@@ -1842,3 +1842,19 @@ fn machines_that_are_on_are_apart_from_those_that_are_off() {
         "{text}"
     );
 }
+
+#[test]
+fn a_machine_that_nobody_needs_says_why_it_is_still_there() {
+    let mut one = machine("web-m2");
+    let needed = Panel::with(fleet(vec![one.clone()]), WIDE).text();
+    assert!(!needed.contains("still there"), "{needed}");
+    one.needless = Some("it is still there: it does not answer".to_owned());
+    for size in [WIDE, (80, 30)] {
+        let mut panel = Panel::with(fleet(vec![one.clone()]), size);
+        if size != WIDE {
+            panel.keys("enter");
+        }
+        let text = panel.text();
+        assert!(text.contains("! it is still there: it does"), "{text}");
+    }
+}

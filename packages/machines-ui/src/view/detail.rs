@@ -550,6 +550,12 @@ fn heading(
             )]),
         );
     }
+    if let Some(why) = &machine.needless {
+        lines.push(styled(
+            format!("! {}", why.replace('\n', " ")),
+            styles.warning(),
+        ));
+    }
     if whole {
         lines.push(Line::from_spans(vec![Span::styled(
             about_machine(ui, machine),
@@ -1007,6 +1013,7 @@ fn facts(ui: &MachinesUi, machine: &MachineStatus, agent: Option<&AgentStatus>) 
     };
     add("State", Some(life.to_owned()));
     add("Provider says", machine.detail.clone());
+    add("Still there", machine.needless.clone());
     add(
         "Provider",
         Some(provider_name(&ui.fleet, machine).to_owned()),

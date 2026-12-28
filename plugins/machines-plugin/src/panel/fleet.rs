@@ -207,6 +207,7 @@ fn machine(key: &MachineKey, one: &One, existing: bool, now: u64) -> MachineStat
         detail: detail.map(|detail| brief(&detail, MOST_SAID)),
         stops_at: machine.stops_at,
         kept_until: one.kept_until,
+        needless: one.needless.as_deref().map(|why| brief(why, MOST_SAID)),
         off_until: off_until(one),
         size: machine.size.clone(),
         project: record.and_then(|record| record.project.clone()),

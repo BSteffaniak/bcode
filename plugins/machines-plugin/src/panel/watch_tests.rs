@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     find::tests::Fakes,
     fleet::{Fleet as Machines, asking, failed, finished, working},
+    placement::starts::{Start, State},
 };
 use bcode_machines_ui::models::Life;
 
@@ -226,6 +227,31 @@ async fn an_open_panel_leaves_those_that_sleep_or_are_off_alone() {
     assert_eq!(life(&watch, "off"), Life::Stopped);
     assert_eq!(reached(fakes), 0);
     assert_eq!(fakes.changes(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn why_a_machine_is_still_there_that_nobody_needs_is_told_until_it_is_needed() {
+    let (_, _, watch) = watch(Machines::new(["unneeded"]), true);
+    let mut start = Start::new("unneeded", crate::cli::now());
+    start.commitment.provider = "one".to_owned();
+    start.state = State::Done;
+    start.machine = Some("unneeded".to_owned());
+    let starts = Starts::here();
+    drop(
+        starts
+            .reserve(0, |_| ((), Some(start.clone())))
+            .expect("made"),
+    );
+    let told = async || {
+        round(&watch).await;
+        let shown = watch.read(|seen| fleet::fleet(seen, crate::cli::now()));
+        shown.machines[0].needless.clone()
+    };
+    assert_eq!(told().await, None);
+    (starts.is_kept(&start, "nobody can tell", true)).expect("noted");
+    assert_eq!(told().await.as_deref(), Some("nobody can tell"));
+    starts.has_task("one", "unneeded").expect("noted");
+    assert_eq!(told().await, None);
 }
 
 #[tokio::test]

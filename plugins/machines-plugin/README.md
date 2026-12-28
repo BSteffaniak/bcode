@@ -1117,7 +1117,8 @@ when something changed, and twice shortly before the end.
   work where it is.
 * **The new one is brought up to date first**, while the agents work on. When that fails, for example because a sign-in
   that it should not have cannot be taken back, nobody is interrupted before those four minutes. After ten failures,
-  which take over an hour, the new machine is given up, and you are told why.
+  which take over an hour, the new machine is given up, and you are told why. When it cannot be deleted
+  then, Bcode tries again, and `list` and the machine panel say that it is still there and why.
 * **A new one that nobody needs is deleted**, unless you used it already: with a session, an open terminal or work that
   is only there, it stays as a machine of its own.
 * **This computer moves it.** It has the sign-ins, so machines need no right to create others. A small

@@ -239,6 +239,9 @@ pub async fn go_on(
         let gives_up = next::give_up(client, settings, providers, &work.provider, &work.machine);
         if let Err(error) = gives_up.await {
             eprintln!("{error}");
+            // It is given up later, and must not get the work too until then.
+            record.moves_on = false;
+            record::save_for(&work, &record)?;
         }
     }
     let target = target_of(&arguments);

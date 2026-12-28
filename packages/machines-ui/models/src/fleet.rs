@@ -168,6 +168,9 @@ pub struct MachineStatus {
     /// Until when its disk is kept while it is off, where that ends.
     #[serde(default)]
     pub kept_until: Option<u64>,
+    /// Why it is still there although nobody needs it, if so.
+    #[serde(default)]
+    pub needless: Option<String>,
     /// What it waits for while it is off, when it starts by itself after that.
     #[serde(default)]
     pub off_until: Option<OffUntil>,

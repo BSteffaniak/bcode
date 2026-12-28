@@ -18,6 +18,7 @@ use crate::{
     config::Settings,
     find,
     overview::kept_until,
+    placement::starts::Starts,
     providers::{self, MAY_LOOK, Provider, Providers},
     record::{self, Record},
 };
@@ -86,6 +87,8 @@ pub struct One {
     pub layers: Vec<String>,
     /// Until when its disk is kept while it is off, where that ends.
     pub kept_until: Option<u64>,
+    /// Why it is still there although nobody needs it.
+    pub needless: Option<String>,
     /// Whether it wakes when it is used. Only the user does that.
     pub asleep: bool,
     /// Whether it falls asleep when nobody uses it.
@@ -176,6 +179,7 @@ impl Seen {
                 record: None,
                 layers: Vec::new(),
                 kept_until: None,
+                needless: None,
                 asleep: false,
                 can_sleep: item.can_sleep,
                 plugin: item.plugin,
@@ -206,6 +210,7 @@ impl Seen {
             one.record = item.record;
             one.layers = item.layers;
             one.kept_until = item.kept_until;
+            one.needless = item.needless;
             one.asleep = item.asleep;
             one.can_sleep = item.can_sleep;
             machines.insert(item.key, one);
@@ -342,6 +347,7 @@ struct Item {
     record: Option<Record>,
     layers: Vec<String>,
     kept_until: Option<u64>,
+    needless: Option<String>,
     asleep: bool,
     can_sleep: bool,
     /// The last look at it from this computer, when it is new here.
@@ -551,6 +557,7 @@ impl Watch {
         drop(listed);
         // Without them only the names of layers are missing.
         let settings = Settings::load().ok();
+        let starts = Starts::here().read();
         let machines = answers.machines.into_iter().map(|(provider, machine)| {
             let id = &provider.info.provider_id;
             let key = MachineKey {
@@ -581,6 +588,7 @@ impl Watch {
                 asleep: provider.is_asleep(&machine),
                 can_sleep: provider.lets_sleep(),
                 kept_until,
+                needless: (starts.of(id, &machine.id)).and_then(|start| start.kept.clone()),
                 key,
                 machine,
                 plugin: provider.plugin_id().to_owned(),

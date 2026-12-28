@@ -313,6 +313,9 @@ pub struct Start {
     pub tried: u64,
     /// What the user has to know of it, and was not told yet.
     pub note: Option<String>,
+    /// Why its machine is still there although no work moves on to it. It is shown with the machine
+    /// until that has something to do.
+    pub kept: Option<String>,
     /// The user gives it up while a process works on it.
     pub cancels: bool,
     /// Set for one that waits or did.
@@ -1493,6 +1496,7 @@ impl Starts {
             if let Some(moves) = start.moves.take() {
                 start.name = moves.name;
             }
+            start.kept = None;
             start.note = note.map(str::to_owned);
             if let Some(old) = old {
                 start.tasks = old.tasks;
@@ -1500,24 +1504,37 @@ impl Starts {
         })
     }
 
-    /// No work moves on to this machine, which stays for another reason.
-    pub fn stays_alone(&self, next: &Start, note: &str) -> Result<(), String> {
+    /// No work moves on to this machine, which is still there, for this reason. With `for_now`, somebody
+    /// tries again to delete it.
+    pub fn is_kept(&self, next: &Start, why: &str, for_now: bool) -> Result<(), String> {
         let Some(id) = &next.machine else {
             return Ok(());
         };
         self.follow(&next.commitment.provider, id, |start| {
-            start.moves = None;
-            start.note = Some(note.to_owned());
+            if !for_now {
+                start.moves = None;
+            }
+            // Trying again brings mostly the same, which is told once.
+            if start.kept.as_deref() != Some(why) {
+                start.note = Some(why.to_owned());
+                start.kept = Some(why.to_owned());
+            }
         })
     }
 
-    /// Those whose machine is gone from here though its work was to move on to them.
+    /// Those whose machine is gone from here though its work was to move on to them, and those that
+    /// were made although it does not move on any more.
     pub fn orphans(&self) -> Vec<Moves> {
         let starts = self.read().starts.into_iter();
         starts
             .filter(|start| !matches!(start.state, State::Refused | State::Cancelled))
-            .filter_map(|start| start.moves)
-            .filter(|moves| !crate::record::is_known(&moves.provider, &moves.machine))
+            .filter_map(|start| {
+                let is_ready = matches!(start.next(), Next::Ready(_));
+                let moves = start.moves?;
+                let (provider, id) = (&moves.provider, &moves.machine);
+                let is_needless = is_ready && !crate::record::moves_on(provider, id);
+                (is_needless || !crate::record::is_known(provider, id)).then_some(moves)
+            })
             .collect()
     }
 
@@ -1756,7 +1773,10 @@ impl Starts {
 
     /// An agent has a task there from now on.
     pub fn has_task(&self, provider: &str, id: &str) -> Result<(), String> {
-        self.follow(provider, id, |start| start.tasks += 1)
+        self.follow(provider, id, |start| {
+            start.tasks += 1;
+            start.kept = None;
+        })
     }
 
     /// What a look at a machine told of its use, which counts once it had a task.

@@ -242,6 +242,7 @@ async fn a_machine_is_not_given_up_for_one_that_its_provider_would_refuse() {
         };
         let record = Record {
             work: Some(work.clone()),
+            moves_on: true,
             hours,
             ..Record::default()
         };

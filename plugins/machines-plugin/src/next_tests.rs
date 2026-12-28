@@ -582,6 +582,7 @@ async fn a_new_machine_that_somebody_uses_is_never_deleted() {
         // Once it can be told, it is one like any other.
         assert_eq!(new.moves.is_none(), tells);
         assert!(new.note.unwrap_or_default().contains(why));
+        assert!(new.kept.expect("shown").contains(why));
         if !tells {
             std::fs::remove_file(home.join("unreachable")).expect("reachable");
             there.hands_over(there.ends - 200).await.expect("given up");
@@ -608,4 +609,50 @@ async fn another_new_machine_is_not_blamed_for_the_one_before() {
     assert_eq!(start("web-m2").state, State::Waiting);
     let record = || record::load("one", &machine("a", "web")).expect("record");
     assert_eq!(record().refused, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_machine_that_could_not_be_given_up_is_given_up_later() {
+    // Its work stops moving on after ten failures, or as the old machine ended with nobody busy.
+    for ends in [false, true] {
+        let _ = std::fs::remove_dir_all(record::directory());
+        let mut there = There::new("sign_ins.agent-key.ways = []\n", Typed::default());
+        is_ready(&there, "exit 1\n").await;
+        there.fakes.changes();
+        let mut at = now();
+        if ends {
+            at = there.ends + 60;
+            there.fakes.plugins.get_mut("one").expect("one").machines = Vec::new();
+        } else {
+            changes(|record| {
+                record.refused = Some(record::Refused {
+                    tries: 9,
+                    why: String::new(),
+                });
+            });
+        }
+        assert_eq!(Starts::here().orphans().len(), 0, "it is needed");
+        there.fleet.write("web-m2", "unreachable", "");
+        there.hands_over(at).await.expect_err("nobody can tell");
+        assert_eq!(there.fakes.changes(), NOTHING);
+        assert!(!record::with_work()[0].1.moves_on);
+        // The user sees it, and the background tries again.
+        let new = start("web-m2");
+        let (name, kept) = listed_as("web-m2", Some(&new));
+        assert_eq!(name, "web-m2");
+        assert!(kept.contains("still there") && kept.contains("bcode machine delete web-m2"));
+        assert_eq!(Starts::here().notes().len(), 1);
+        let orphans = Starts::here().orphans();
+        assert!(orphans.len() == 1 && orphans[0].is_from("one", "a"));
+        assert!(Starts::here().need_care(at));
+
+        there.hands_over(at).await.expect_err("still not");
+        assert_eq!(Starts::here().notes(), [], "it is told once");
+        let home = there.fleet.home("web-m2");
+        std::fs::remove_file(home.join("unreachable")).expect("reachable");
+        assert_eq!(there.hands_over(at).await, Ok(()));
+        assert_eq!(there.fakes.changes(), ["delete web-m2"]);
+        assert_eq!(Starts::here().orphans().len(), 0);
+        assert!(there.goes_on(), "nobody was interrupted");
+    }
 }

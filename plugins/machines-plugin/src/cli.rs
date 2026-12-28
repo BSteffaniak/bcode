@@ -4570,13 +4570,9 @@ async fn list(providers: &Providers<'_>, settings: &Settings, json: bool) -> Res
             let days = kept(provider, &machine).map(|until| until.saturating_sub(now()) / 86_400);
             let days = days.map_or_else(String::new, |days| format!(", kept for {days} more days"));
             let its = ledger.of(&provider.info.provider_id, &machine.id);
-            let moves = its.and_then(|start| start.moves.as_ref());
-            let name = moves.map_or_else(
-                || machine.name.clone(),
-                |moves| format!("{}, being prepared as {}", moves.name, machine.name),
-            );
+            let (name, kept) = listed_as(&machine.name, its);
             println!(
-                "{name}\t{}\t{}{}{days}{}",
+                "{name}\t{}\t{}{}{days}{}{kept}",
                 provider.info.provider_id,
                 provider.status(&machine),
                 look.as_ref().map_or_default(did),
@@ -4618,6 +4614,20 @@ async fn list(providers: &Providers<'_>, settings: &Settings, json: bool) -> Res
         }
     }
     whole
+}
+
+/// How the list calls a machine that this start made, and why it is still there if no work moves on to
+/// it.
+fn listed_as(name: &str, start: Option<&Start>) -> (String, String) {
+    if let Some(kept) = start.and_then(|start| start.kept.as_deref()) {
+        return (name.to_owned(), format!(", {}", printable(kept)));
+    }
+    let moves = start.and_then(|start| start.moves.as_ref());
+    let name = moves.map_or_else(
+        || name.to_owned(),
+        |moves| format!("{}, being prepared as {name}", moves.name),
+    );
+    (name, String::new())
 }
 
 /// These machines, the most urgent first, each that runs with the last look at it from this computer.

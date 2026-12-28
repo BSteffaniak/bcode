@@ -404,6 +404,12 @@ pub fn is_known(provider: &str, id: &str) -> bool {
     file(provider, id).exists()
 }
 
+/// Whether the work of this machine moves on by itself.
+pub fn moves_on(provider: &str, id: &str) -> bool {
+    let mut all = with_work().into_iter();
+    all.any(|(work, record)| record.moves_on && work.provider == provider && work.machine == id)
+}
+
 /// The machine that took over the work of this one, with its record.
 pub fn after(provider: &str, id: &str) -> Option<(Known, Record)> {
     all_in(&directory()).find(|(_, record)| {
