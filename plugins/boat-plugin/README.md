@@ -16,8 +16,10 @@ Bcode daemon if it was started without `boat` on its `PATH`.
 * Snapshots are saved with `machine-` before their name. Only those are shown and deleted.
 * `bcode machine recover` restarts a sandbox that does not answer. `logs` shows its commands of the last 24
   hours, and `usage` its hours and money.
-* Actions of its own, for `bcode machine action`: `publish-port` gives a port an HTTPS address, `desktop` tells
-  the address of the desktop, and `start-as` starts a stopped machine with another size.
+* Actions of its own, for `bcode machine action`: `publish-port` gives a port an HTTPS address, and `desktop`
+  tells the address of the desktop.
+* A stopped machine can start with another size, larger or smaller, for `bcode machine size`. boat refuses a
+  smaller one when what is on the disk does not fit, and larger ones than the plan has.
 * `bcode machine status` shows the hours of the usual size that the plan still pays for and how long they
   last at the present rate, counting every running sandbox of the account.
 * For the [choice of a place](../../docs/machine-placement.md) it tells the sizes that the plan has with their

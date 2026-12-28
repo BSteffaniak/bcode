@@ -13,7 +13,7 @@ const ATTEMPT: &str = "attempt";
 const GB: u64 = 1_000_000_000;
 
 /// A size with its processors, GB of memory and of disk, the usual one first.
-const SIZES: [(&str, u32, u64, u64); 4] = [
+pub const SIZES: [(&str, u32, u64, u64); 4] = [
     ("default", 4, 8, 51),
     ("small", 2, 4, 51),
     ("large", 8, 16, 111),

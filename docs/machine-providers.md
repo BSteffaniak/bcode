@@ -288,7 +288,7 @@ no sprite. So Bcode stops there, and tries no other place.
 | --- | --- |
 | `login`, `logout`, `status` | `login`, `logout`, `providers --check` |
 | `new`, `fork`, `list`, `info`, `rename`, `extend`, `stop`, `resume`, `recover`, `delete` | `create`, `create --copy-of`, `list`, `status`, `rename`, `extend`, `stop`, `start`, `recover`, `delete` |
-| `resume` with another size | `action start-as` |
+| `resume` with another size | `size`, up and down. A smaller one is refused by boat when the disk is too full for it. |
 | `ssh`, `exec`, `run`, `ps` | `shell`, `run` |
 | `scp`, `files`, `push` | `copy` |
 | `history` | `logs` |

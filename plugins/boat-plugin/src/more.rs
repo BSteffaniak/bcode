@@ -3,7 +3,7 @@ use super::{Boat, Failure, NOT_FOUND, SIGNED_OUT, UNSUPPORTED, checked, unix_sec
 use bcode_machine_models::{
     Ability, AccountCheck, ActionRequest, KeptMachine, Machine, MachineAbility, MachineAction,
     MachineAmount, MachineChoice, MachineCommand, MachineParameter, MachineState, MachineUsage,
-    Offers, Snapshot, SnapshotState,
+    Offers, OtherSizes, Snapshot, SnapshotState,
 };
 use serde::Deserialize;
 use std::{
@@ -155,12 +155,6 @@ fn actions() -> Vec<MachineAction> {
             "Open the desktop",
             "Tells the address that shows the machine's desktop in a browser. Keep it to yourself",
             Vec::new(),
-        ),
-        of_machine(
-            "start-as",
-            "Start with another size",
-            "Starts a stopped machine with its disk and more or fewer processors, for the usual time",
-            vec![parameter("size", "Size", sizes(), true)],
         ),
     ]
 }
@@ -443,7 +437,7 @@ impl Boat {
     pub fn act(&self, request: &ActionRequest) -> Result<String, Failure> {
         let refuse = |why: &str| Failure::new("boat_failed", why);
         let id = checked(request.id.as_deref().unwrap_or_default())?;
-        let machine = self.get(id)?;
+        self.get(id)?;
         let argument = |name: &str| request.arguments.get(name).map(String::as_str);
         match &*request.action {
             "publish-port" => {
@@ -459,20 +453,40 @@ impl Boat {
                 self.address(&["host", id, &port, access], "url")
             }
             "desktop" => self.address(&["desktop", id], "viewerUrl"),
-            "start-as" => {
-                let size = argument("size").unwrap_or_default();
-                if !sizes().iter().any(|known| known.value == size) {
-                    return Err(refuse("there is no such size"));
-                }
-                if machine.state != MachineState::Stopped {
-                    return Err(refuse("stop it first"));
-                }
-                self.run(&["resume", id, "--no-wait", "--type", size])?;
-                self.turned_on(id, TURNING_ON)?;
-                Ok(format!("{} is starting as {size}", machine.name))
-            }
             _ => Err(Failure::new(UNSUPPORTED, "there is no such action")),
         }
+    }
+
+    /// The sizes that a machine can have after its next start, of those that the plan has. boat refuses
+    /// a smaller one itself where what is on the disk does not fit.
+    pub fn sizes_for(&self, id: &str) -> Result<OtherSizes, Failure> {
+        let now = self.get(checked(id)?)?.size;
+        let sizes = self.sizes()?.sizes.into_iter().map(|size| size.value);
+        let sizes: Vec<_> = sizes.filter(|size| now.as_ref() != Some(size)).collect();
+        let is_whole = super::placing::SIZES.iter().all(|(size, ..)| {
+            now.as_deref() == Some(size) || sizes.iter().any(|known| known == size)
+        });
+        Ok(OtherSizes {
+            now,
+            sizes,
+            why: (!is_whole).then(|| "the plan of the boat account has no others".to_owned()),
+        })
+    }
+
+    /// Start a machine that is off with another size, for so many seconds.
+    pub fn start_sized(&self, id: &str, size: &str, seconds: u64) -> Result<Machine, Failure> {
+        let refuse = |why: &str| Failure::new("boat_failed", why);
+        let machine = self.get(checked(id)?)?;
+        if !super::placing::SIZES.iter().any(|known| known.0 == size) {
+            return Err(refuse("there is no such size"));
+        }
+        if machine.state != MachineState::Stopped {
+            return Err(refuse("stop it first"));
+        }
+        let seconds = seconds.to_string();
+        self.run(&["resume", id, "--no-wait", "--type", size, "--ttl", &seconds])?;
+        self.turned_on(id, TURNING_ON)?;
+        self.get(id)
     }
 
     /// Wait until a machine that was turned on is no longer called stopped. Otherwise whoever asks
@@ -533,10 +547,13 @@ name=work; [ ! -e "$0.name" ] || name=$(cat "$0.name")
 case "$1" in
 info) case "$2" in
   bx_runs) echo "{\"sandbox\":$(one bx_runs "$name" idle)}";;
-  bx_off) echo "{\"sandbox\":$(one bx_off off stopped)}";;
+  bx_off) state=stopped; [ ! -e "$0.on" ] || state=idle
+    echo "{\"sandbox\":$(one bx_off off $state)}";;
   bx_new) [ -e "$0.new" ] || gone; echo "{\"sandbox\":$(new)}";;
   *) gone;;
   esac;;
+resume) touch "$0.on"; echo '{}';;
+stop) [ "$2" != bx_off ] || rm -f "$0.on"; echo '{}';;
 new|fork) printf %s "$attempt" >"$0.new"; echo '{"event":"created","id":"bx_new"}';;
 delete) rm "$0.new";;
 rename) [ "$2" != bx_runs ] || printf %s "$3" >"$0.name"; echo '{}';;
@@ -582,6 +599,7 @@ esac"#;
             .with_allowances(&plugin)
             .with_sign_in(&plugin)
             .with_sizes(&plugin)
+            .with_resize(&plugin)
             .with_room(&plugin)
             .with_attempts(&plugin);
         check(&provider, GIVEN).await;
@@ -735,6 +753,34 @@ snapshots) echo '{"saved":[]}'; echo '{"saved":[{"name":"machine-new","status":"
     }
 
     #[test]
+    fn a_machine_that_is_off_starts_with_another_size() {
+        let (boat, directory) = fake(BOAT);
+        let start = |id: &str, size: &str| boat.start_sized(id, size, 3600);
+        start("bx_mine", "--all").expect_err("no size");
+        start("bx_other", "large").expect_err("not ours");
+        // It was still stopped when it was asked for right afterwards.
+        let state = start("bx_mine", "large").expect("started").state;
+        assert_eq!(state, MachineState::Running);
+        start("bx_mine", "small").expect_err("it runs");
+        let resumed = "resume bx_mine --no-wait --type large --ttl 3600 --json";
+        let calls = calls(&directory);
+        let mut starts = calls.iter().filter(|call| call.starts_with("resume"));
+        assert_eq!(starts.next().map(String::as_str), Some(resumed));
+        assert_eq!(starts.next(), None);
+
+        // Only what the plan has is offered.
+        let limits = r#"case "$1" in
+info) echo '{"sandbox":{"id":"bx_mine","name":"work","state":"stopped","type":"small","labels":{"machine":"managed"}}}';;
+limits) echo '{"machineTypes":[{"type":"large","available":true},{"type":"xlarge","available":false}]}';;
+esac"#;
+        let (boat, _directory) = fake(limits);
+        let told = boat.sizes_for("bx_mine").expect("told");
+        assert_eq!(told.now.as_deref(), Some("small"));
+        assert_eq!(told.sizes, ["default", "large"]);
+        assert!(told.why.is_some());
+    }
+
+    #[test]
     fn own_actions_check_what_they_are_given() {
         let (boat, directory) = fake(BOAT);
         let act = |action: &str, id: &str, arguments: &[(&str, &str)]| {
@@ -757,14 +803,8 @@ snapshots) echo '{"saved":[]}'; echo '{"saved":[{"name":"machine-new","status":"
         )
         .expect_err("access");
         act("publish-port", "bx_other", &[("port", "80")]).expect_err("not ours");
-        act("start-as", "bx_mine", &[("size", "--all")]).expect_err("no size");
-        act("start-as", "bx_mine", &[("size", "small")]).expect("started");
-        // It was still stopped when it was asked for right afterwards.
-        let state = boat.get("bx_mine").expect("machine").state;
-        assert_eq!(state, MachineState::Running);
         act("explode", "bx_mine", &[]).expect_err("unknown");
         let last = calls(&directory);
-        assert!(last.contains(&"resume bx_mine --no-wait --type small --json".to_owned()));
         let hosted = last.iter().filter(|call| call.starts_with("host"));
         assert_eq!(hosted.count(), 1);
     }

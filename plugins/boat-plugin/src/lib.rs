@@ -10,10 +10,10 @@ use bcode_machine_models::{
     AccountCheck, ActionRequest, ActionResult, AttemptName, AttemptRequest, AttemptResult,
     KeptMachines, KindOfMachines, LogRequest, Machine, MachineAllowance, MachineCommand,
     MachineCommandRequest, MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList,
-    MachineLog, MachineProviderInfo, MachineRequest, MachineUsage, Offers, RenameRequest, Room,
-    RoomRequest, SignInRequest, SignInState, SignedOut, SizeList, SizesRequest, Snapshot,
+    MachineLog, MachineProviderInfo, MachineRequest, MachineUsage, Offers, OtherSizes, RenameRequest, Room,
+    RoomRequest, SignInRequest, SignInState, SignedOut, SizeList, SizedResult, SizedStart, SizesRequest, Snapshot,
     SnapshotCreateRequest, SnapshotList, SnapshotRequest, SnapshotSaveRequest, account, actions,
-    allowances, attempts, care, contract, kind, offers, room, sign_in, sizes, snapshots,
+    allowances, attempts, care, contract, kind, offers, resize, room, sign_in, sizes, snapshots,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::future::{Future, ready};
@@ -35,6 +35,7 @@ impl Plugin for BoatPlugin {
         d.provide::<dyn snapshots::v1::MachineSnapshots>();
         d.provide::<dyn actions::v1::MachineActions>();
         d.provide::<dyn sizes::v1::MachineSizes>();
+        d.provide::<dyn resize::v1::MachineResize>();
         d.provide::<dyn room::v1::MachineRoom>();
         d.provide::<dyn attempts::v1::MachineAttempts>();
         d.provide::<dyn sign_in::v1::MachineSignIn>();
@@ -266,6 +267,29 @@ impl sizes::v1::MachineSizes for BoatPlugin {
     }
 }
 
+impl resize::v1::MachineResize for BoatPlugin {
+    fn sizes_for(
+        &self,
+        _cx: &Call,
+        request: MachineRequest,
+    ) -> impl Future<Output = author::Result<OtherSizes>> + Send {
+        ready(answer(self.boat.sizes_for(&request.id)))
+    }
+
+    fn start_sized(
+        &self,
+        _cx: &Call,
+        request: SizedStart,
+    ) -> impl Future<Output = author::Result<SizedResult>> + Send {
+        let started =
+            (self.boat).start_sized(&request.id, &request.size, request.lifetime_seconds);
+        ready(answer(started.map(|started| SizedResult {
+            started: Some(started),
+            ask: None,
+        })))
+    }
+}
+
 impl room::v1::MachineRoom for BoatPlugin {
     fn room(
         &self,
@@ -348,6 +372,10 @@ bcode_plugin_sdk::declared_plugin!(
         ),
         (
             sizes::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            resize::SERVICE_DESCRIPTOR,
             bcode_machine_models::bpdl::SERVICE_PACKAGES
         ),
         (

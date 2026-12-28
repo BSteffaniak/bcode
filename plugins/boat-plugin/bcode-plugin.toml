@@ -74,6 +74,12 @@ description  = "Whether machines are private and kept"
 interface_id = "machine-kind/v1"
 name         = "boat.dev Kind of Machines"
 
+[[services]]
+class        = "service"
+description  = "Another size for boat.dev machines that are off"
+interface_id = "machine-resize/v1"
+name         = "boat.dev Resize"
+
 [concurrency]
 max  = 8
 type = "limited"
