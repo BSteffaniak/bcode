@@ -15,9 +15,6 @@ const NEW: &str = "gho_new0123456789abcdef";
 const GH: &str =
     "#!/bin/sh\n[ ! -e \"$HOME/refused\" ] && grep -q gho_ \"$HOME/.config/gh/hosts.yml\"\n";
 
-/// All tests here share what this computer remembers.
-static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 #[derive(Clone, Copy, Debug)]
 enum Ends {
     Now,
@@ -273,7 +270,6 @@ async fn started(service: &Service, name: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replacement_reaches_every_machine_before_the_old_one_ends() {
-    let _alone = ALONE.lock().await;
     let fleet = Fleet::new(["web", "off", "bare"]);
     let service = Service::new(&fleet, Slot::Github);
     machines(&fleet, &service).await;
@@ -325,7 +321,6 @@ async fn save_new(service: &Service, yes: bool) -> Result<(), String> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_one_reaches_the_machines_with_an_older_one_when_the_user_wants_it() {
-    let _alone = ALONE.lock().await;
     let fleet = Fleet::new(["web", "far", "off", "own"]);
     let service = Service::new(&fleet, Slot::Github);
     machines(&fleet, &service).await;
@@ -363,7 +358,6 @@ async fn a_new_one_reaches_the_machines_with_an_older_one_when_the_user_wants_it
 
 #[tokio::test(flavor = "multi_thread")]
 async fn one_that_cannot_be_used_now_is_not_spread_by_itself() {
-    let _alone = ALONE.lock().await;
     let fleet = Fleet::new(["web"]);
     let service = Service::new(&fleet, Slot::Github);
     machines(&fleet, &service).await;
@@ -406,7 +400,6 @@ async fn one_that_cannot_be_used_now_is_not_spread_by_itself() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replacement_that_stops_anywhere_goes_on_and_ends_nothing_too_early() {
-    let _alone = ALONE.lock().await;
     let fleet = Fleet::new(["web", "far"]);
     let service = Service::new(&fleet, Slot::Github);
     machines(&fleet, &service).await;
@@ -461,7 +454,6 @@ async fn a_replacement_that_stops_anywhere_goes_on_and_ends_nothing_too_early() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replacement_that_was_killed_loses_neither_credential() {
-    let _alone = ALONE.lock().await;
     let fleet = Fleet::new(["web"]);
     let service = Service::new(&fleet, Slot::Github);
     machines(&fleet, &service).await;
@@ -490,7 +482,6 @@ async fn a_replacement_that_was_killed_loses_neither_credential() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_exposed_one_ends_first_and_then_goes_from_machines() {
-    let _alone = ALONE.lock().await;
     let fleet = Fleet::new(["web", "off", "far"]);
     let service = Service::new(&fleet, Slot::Github);
     machines(&fleet, &service).await;
@@ -561,7 +552,6 @@ async fn sign_in_of_new_ones(choice: Option<crate::config::GithubSignIn>) -> Opt
 
 #[tokio::test(flavor = "multi_thread")]
 async fn why_machines_get_no_sign_in_is_returned() {
-    let _alone = ALONE.lock().await;
     let fleet = Fleet::new(["web"]);
     let service = Service::new(&fleet, Slot::Github);
     let note = async |here| {
@@ -589,7 +579,6 @@ async fn why_machines_get_no_sign_in_is_returned() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn after_a_revocation_no_machine_gets_the_sign_in_of_this_computer_by_itself() {
-    let _alone = ALONE.lock().await;
     let fleet = Fleet::new(["web"]);
     let service = Service::new(&fleet, Slot::Github);
     let own = Some("gho_own0123456789abcdef".to_owned());
@@ -615,7 +604,6 @@ async fn after_a_revocation_no_machine_gets_the_sign_in_of_this_computer_by_itse
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revocation_that_was_interrupted_is_finished_without_the_service() {
-    let _alone = ALONE.lock().await;
     let fleet = Fleet::new(["web", "api"]);
     let service = Service::new(&fleet, Slot::Github);
     machines(&fleet, &service).await;
@@ -643,7 +631,6 @@ async fn a_revocation_that_was_interrupted_is_finished_without_the_service() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn one_that_only_a_machine_had_can_be_looked_at_again() {
-    let _alone = ALONE.lock().await;
     let fleet = Fleet::new(["web"]);
     let service = Service::new(&fleet, Slot::Github);
     machines(&fleet, &service).await;
@@ -661,7 +648,6 @@ async fn one_that_only_a_machine_had_can_be_looked_at_again() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_damaged_file_or_a_broken_plugin_hides_no_other_credential() {
-    let _alone = ALONE.lock().await;
     let fleet = Fleet::new(["web"]);
     let service = Service::new(&fleet, Slot::Github);
     machines(&fleet, &service).await;
@@ -694,7 +680,6 @@ async fn a_damaged_file_or_a_broken_plugin_hides_no_other_credential() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn one_that_was_just_made_is_not_lost_when_it_cannot_be_checked() {
-    let _alone = ALONE.lock().await;
     let fleet = Fleet::new([]);
     let service = Service::new(&fleet, Slot::Github);
     let providers = service.providers();
@@ -714,7 +699,6 @@ async fn one_that_was_just_made_is_not_lost_when_it_cannot_be_checked() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_only_the_user_can_end_is_not_called_ended_before() {
-    let _alone = ALONE.lock().await;
     let fleet = Fleet::new(["web"]);
     let service = Service::new(&fleet, Slot::Github);
     machines(&fleet, &service).await;
@@ -745,7 +729,6 @@ async fn what_only_the_user_can_end_is_not_called_ended_before() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_end_that_only_the_user_told_is_checked_once_more() {
-    let _alone = ALONE.lock().await;
     let fleet = Fleet::new(["web"]);
     let service = Service::new(&fleet, Slot::Github);
     machines(&fleet, &service).await;
@@ -786,7 +769,6 @@ async fn an_end_that_only_the_user_told_is_checked_once_more() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forgotten_one_is_still_valid_and_can_be_ended() {
-    let _alone = ALONE.lock().await;
     let fleet = Fleet::new(["web"]);
     let service = Service::new(&fleet, Slot::Github);
     machines(&fleet, &service).await;
@@ -805,7 +787,6 @@ async fn a_forgotten_one_is_still_valid_and_can_be_ended() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_command_that_makes_one_keeps_what_ends_the_earlier_one() {
-    let _alone = ALONE.lock().await;
     let fleet = Fleet::new([]);
     let service = Service::new(&fleet, Slot::Github);
     let providers = service.providers();
@@ -833,7 +814,6 @@ async fn the_command_that_makes_one_keeps_what_ends_the_earlier_one() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claude_token_is_replaced_in_the_settings_there() {
-    let _alone = ALONE.lock().await;
     let fleet = Fleet::new(["web"]);
     let service = Service::new(&fleet, Slot::Claude);
     let providers = service.providers();

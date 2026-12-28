@@ -81,15 +81,27 @@ impl Record {
     }
 }
 
+/// What this computer remembers in a test. Every test runs on a thread of its own, so that none sees
+/// what another one noted, and what it noted goes with it.
+#[cfg(test)]
+struct OfTest {
+    directory: PathBuf,
+    /// Removes the directory at the end, unless the test takes care of its own.
+    _made: Option<tempfile::TempDir>,
+}
+
 #[cfg(test)]
 thread_local! {
-    static DIRECTORY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static OF_TEST: std::cell::RefCell<Option<OfTest>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Have the records of this test elsewhere.
 #[cfg(test)]
 pub fn use_directory(directory: PathBuf) {
-    DIRECTORY.set(Some(directory));
+    OF_TEST.set(Some(OfTest {
+        directory,
+        _made: None,
+    }));
 }
 
 #[cfg(not(test))]
@@ -100,11 +112,19 @@ pub fn directory() -> PathBuf {
 /// Tests leave what this computer remembers alone.
 #[cfg(test)]
 pub fn directory() -> PathBuf {
-    static SHARED: std::sync::LazyLock<tempfile::TempDir> =
-        std::sync::LazyLock::new(|| tempfile::tempdir().expect("directory"));
-    DIRECTORY
-        .with_borrow(Clone::clone)
-        .unwrap_or_else(|| SHARED.path().join("machines"))
+    OF_TEST.with_borrow_mut(|of_test| {
+        let of_test = of_test.get_or_insert_with(|| {
+            // A task on such a thread would look for the records of its test in vain.
+            let thread = std::thread::current();
+            assert_ne!(thread.name(), Some("tokio-rt-worker"), "no test's thread");
+            let made = tempfile::tempdir().expect("directory");
+            OfTest {
+                directory: made.path().join("machines"),
+                _made: Some(made),
+            }
+        });
+        of_test.directory.clone()
+    })
 }
 
 /// A provider's identifier in the names of files. It has no `-`.
