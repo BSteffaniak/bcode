@@ -211,10 +211,12 @@ mod tests {
     const PRIVATE: KindOfMachines = KindOfMachines {
         private: true,
         kept: true,
+        against_credentials: None,
     };
     const RUNNER: KindOfMachines = KindOfMachines {
         private: false,
         kept: false,
+        against_credentials: None,
     };
 
     fn offer(way: SignInWay) -> SignInOffer {

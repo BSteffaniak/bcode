@@ -5,7 +5,7 @@
 use crate::{
     claude::ClaudeSignIn,
     placement::config::{NeedConfig, PlacementConfig},
-    sign_ins::rules::Rule,
+    sign_ins::rules::{ALL, Rule},
 };
 use bcode_config::{BcodeConfig, ConfigLoadOverrides};
 use clap::Args;
@@ -501,7 +501,14 @@ impl Settings {
     /// What the settings of this provider name by themselves.
     pub fn of_provider(&self, provider: &str) -> Result<MachinesConfig, String> {
         let own = self.providers.get(provider);
-        own.map_or_else(|| Ok(MachinesConfig::default()), typed)
+        own.map_or_else(
+            || Ok(MachinesConfig::default()),
+            |own| {
+                let mut own = own.clone();
+                keep_none(&mut own);
+                typed(&own)
+            },
+        )
     }
 
     fn merged(
@@ -512,6 +519,7 @@ impl Settings {
         named: bool,
     ) -> Result<MachinesConfig, String> {
         let mut settings = self.general.clone();
+        keep_none(&mut settings);
         if existing {
             clear(&mut settings);
         }
@@ -548,6 +556,8 @@ impl Settings {
                 clear(&mut settings);
             }
             let mut level = level.clone();
+            keep_none(&mut level);
+            give_way(&mut settings, &level);
             if PLACES.iter().any(|name| level.contains_key(*name)) {
                 for name in PLACES {
                     settings.remove(name);
@@ -595,6 +605,51 @@ fn clear(settings: &mut Table) {
         settings.remove(name);
     }
     settings.insert("inherit".to_owned(), Value::Boolean(false));
+}
+
+/// The sign-ins that have a setting from before there were rules.
+const OLDER: [&str; 2] = ["claude", "github"];
+
+/// The ways that the rules of one level allow for this name.
+fn ways_of<'a>(level: &'a Table, name: &str) -> Option<&'a Value> {
+    level.get("sign_ins")?.get(name)?.get("ways")
+}
+
+/// `none` holds, also over a rule beside it.
+fn keep_none(level: &mut Table) {
+    for name in OLDER {
+        if level.get(name).and_then(Value::as_str) == Some("none")
+            && let Some(Value::Table(rules)) = level.get_mut("sign_ins")
+            && let Some(Value::Table(rule)) = rules.get_mut(name)
+            && rule.contains_key("ways")
+        {
+            rule.insert("ways".to_owned(), Value::Array(Vec::new()));
+        }
+    }
+}
+
+/// Take out of the earlier `settings` the choices of ways that this later `level` replaces in other
+/// words: by the older setting of a sign-in, or by allowing nothing at all.
+fn give_way(settings: &mut Table, level: &Table) {
+    let gives_nothing = ways_of(level, ALL)
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    if gives_nothing {
+        for name in OLDER {
+            settings.remove(name);
+        }
+    }
+    let Some(Value::Table(rules)) = settings.get_mut("sign_ins") else {
+        return;
+    };
+    for (name, rule) in rules.iter_mut() {
+        let is_replaced = OLDER.contains(&name.as_str()) && level.contains_key(name);
+        if (gives_nothing || is_replaced)
+            && let Value::Table(rule) = rule
+        {
+            rule.remove("ways");
+        }
+    }
 }
 
 /// Why the settings are not used, with what helps. A setting that is unknown here may be a mistake or
@@ -684,6 +739,37 @@ mod tests {
         assert_eq!(path("~/bcode-linux"), Ok(home.join("bcode-linux")));
         assert_eq!(path("/opt/bcode"), Ok("/opt/bcode".into()));
         assert_eq!(path("~other/x"), Ok("~other/x".into()));
+    }
+
+    #[test]
+    fn a_later_level_says_the_ways_in_either_words_and_none_holds() {
+        use crate::sign_ins::rules::Way;
+        let general = "github = \"host\"\n[sign_ins.claude]\nways = [\"token\"]\n\
+                       [sign_ins.codex]\nways = [\"copy\"]\ncopy_to = [\"kept\"]\n";
+        let placed = |own: &str| {
+            let settings = settings(&format!("{general}[providers.one]\n{own}"));
+            settings.placed(None, "one", false, false).expect("placed")
+        };
+        let ways = |config: &MachinesConfig, name: &str| {
+            let rule = config.sign_ins.get(name);
+            rule.and_then(|rule| rule.ways.clone())
+        };
+        let config = placed("claude = \"none\"");
+        assert_eq!(config.claude, Some(ClaudeSignIn::None));
+        assert_eq!(ways(&config, "claude"), None);
+        assert_eq!(ways(&config, "codex"), Some(vec![Way::Copy]));
+        // Beside a rule of the same level, too.
+        let config = placed("claude = \"none\"\nsign_ins.claude.ways = [\"token\"]");
+        assert_eq!(ways(&config, "claude"), Some(Vec::new()));
+        // Nothing at all is over everything before it, and where copies may go stays.
+        let config = placed("sign_ins.\"*\".ways = []");
+        assert_eq!((config.github, ways(&config, "claude")), (None, None));
+        assert_eq!(ways(&config, "codex"), None);
+        assert!(config.sign_ins["codex"].copy_to.is_some());
+        assert_eq!(ways(&config, ALL), Some(Vec::new()));
+        // Another rule for all leaves alone what was named.
+        let config = placed("sign_ins.\"*\".ways = [\"relay\"]");
+        assert_eq!(ways(&config, "claude"), Some(vec![Way::Token]));
     }
 
     fn levels() -> Settings {

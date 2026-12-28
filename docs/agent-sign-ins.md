@@ -38,6 +38,11 @@ credential, this one finds, places and removes what an agent signs in with.
 A machine provider declares `private` (only the user can get at its machines) and `kept` (a disk outlives
 a stop). One that declares nothing counts as neither, so it gets no copy.
 
+It can also tell what speaks against credentials there (`against_credentials`). Copies and tokens then stay
+here, whatever the rules say, unless `providers.NAME` names them. The next allowed way is used, so the broker
+still works. What a machine has already is taken back. When the provider cannot be asked, copies and tokens stay
+here too, but a machine that has some keeps them.
+
 ## Rules
 
 One table, `sign_ins`, in the settings of machines. It is layered like the others: general, provider,

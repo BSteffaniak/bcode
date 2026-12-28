@@ -3,6 +3,7 @@ use super::*;
 use crate::{
     config::Settings,
     fleet::Fleet,
+    held::Limits,
     providers::{Host, Providers},
     sign_ins::{
         bring::Bringing,
@@ -12,21 +13,23 @@ use crate::{
     },
 };
 use bcode_machine_models::{
-    KindOfMachines,
+    CredentialsConcern, KindOfMachines,
     agent::{
         self, AgentDescription, AgentProgram, FoundSignIn, FoundSignIns, PackedSettings,
         PackedSignIn, SignInOffer, SignInState, client as agent_api,
     },
+    kind,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
 use futures_util::future::{BoxFuture, ready};
-use std::{path::Path, sync::Mutex};
+use std::{collections::BTreeSet, path::Path, sync::Mutex};
 
 pub const SECRET: &str = "a-secret-that-nobody-sees";
 const PRIVATE: KindOfMachines = KindOfMachines {
     private: true,
     kept: true,
+    against_credentials: None,
 };
 
 /// A plugin whose agent reads `~/.agent/key`.
@@ -126,13 +129,14 @@ impl<'a> Both<'a> {
 
     pub fn providers(&self) -> Providers<'_> {
         let serves = |id: &str| [id.to_owned()].into();
+        let mut one: BTreeSet<_> = serves(bcode_machine_models::contract::INTERFACE_ID_STR);
+        if self.1.plugins["one"].against.is_some() {
+            one.insert(kind::INTERFACE_ID_STR.to_owned());
+        }
         Providers::new(
             self,
             [
-                (
-                    "plugin.one".to_owned(),
-                    serves(bcode_machine_models::contract::INTERFACE_ID_STR),
-                ),
+                ("plugin.one".to_owned(), one),
                 ("plugin.agent".to_owned(), serves(agent::INTERFACE_ID_STR)),
             ],
         )
@@ -164,7 +168,7 @@ async fn placed(agent: &Agent, fleet: &Fleet) -> Result<(), String> {
         &all,
         &config,
         &BTreeMap::new(),
-        &PRIVATE,
+        &Limits::open(PRIVATE),
         &["agent".to_owned()].into(),
     );
     let fakes = Both::new(agent, fleet);
@@ -239,12 +243,19 @@ async fn a_copy_goes_only_to_machines_that_use_it() {
     let gets = |text: &str, kind: &KindOfMachines, harness: &[&str]| {
         let config = Settings::of(text).unplaced(None).expect("settings");
         let harnesses = harness.iter().map(|one| (*one).to_owned()).collect();
-        let plan = plan(&all, &config, &BTreeMap::new(), kind, &harnesses);
+        let plan = plan(
+            &all,
+            &config,
+            &BTreeMap::new(),
+            &Limits::open(kind.clone()),
+            &harnesses,
+        );
         (plan.gets.len(), plan.left.len())
     };
     let runner = KindOfMachines {
         private: false,
         kept: false,
+        against_credentials: None,
     };
     assert_eq!(gets("", &PRIVATE, &["agent"]), (1, 0));
     assert_eq!(gets("", &PRIVATE, &["other"]), (0, 0));
@@ -269,6 +280,7 @@ async fn an_agent_that_is_chosen_later_gets_its_program_and_sign_in_after_one_qu
     let fakes = Both::new(&agent, &fleet);
     let providers = fakes.providers();
     let provider = providers.wanted("one").await.expect("provider");
+    let limits = Limits::open(provider.kind.clone());
     let machine = crate::find::tests::machine("web", "web");
     let config = |text: &str| Settings::of(text).unplaced(None).expect("settings");
     let shared = config(SHARED);
@@ -278,23 +290,30 @@ async fn an_agent_that_is_chosen_later_gets_its_program_and_sign_in_after_one_qu
     let not_asked = |_: &[crate::sign_ins::consent::Copy], _: &str| panic!("asked again");
 
     // No agent is chosen: nothing is needed, and nothing is asked.
-    let none = Bringing::settle(provider, &shared, &mut record, None, not_asked);
+    let none = Bringing::settle(provider, &limits, &shared, &mut record, None, not_asked);
     let none = none.await.expect("settled");
     none.bring(provider, &machine, &mut record, false).await;
     assert!(!key.exists() && !program.exists());
 
     let agents = Some("agent");
-    let asked = Bringing::settle(provider, &shared, &mut record, agents, |copies, _| {
-        assert_eq!(copies[0].name, "agent-key");
-        Word::Once
-    });
+    let asked = Bringing::settle(
+        provider,
+        &limits,
+        &shared,
+        &mut record,
+        agents,
+        |copies, _| {
+            assert_eq!(copies[0].name, "agent-key");
+            Word::Once
+        },
+    );
     let asked = asked.await.expect("settled");
     asked.bring(provider, &machine, &mut record, false).await;
     assert_eq!(std::fs::read_to_string(&key).expect("key"), SECRET);
     assert!(program.exists() && asked.lacks("web").is_empty());
 
     // The answer and the agent stay with the machine.
-    let again = Bringing::settle(provider, &shared, &mut record, None, not_asked);
+    let again = Bringing::settle(provider, &limits, &shared, &mut record, None, not_asked);
     let again = again.await.expect("settled");
     again.bring(provider, &machine, &mut record, true).await;
     assert!(key.exists());
@@ -302,7 +321,7 @@ async fn an_agent_that_is_chosen_later_gets_its_program_and_sign_in_after_one_qu
 
     // A rule that gives it no more takes it back.
     let rule = config("sign_ins.agent-key.ways = []");
-    let gone = Bringing::settle(provider, &rule, &mut record, None, not_asked);
+    let gone = Bringing::settle(provider, &limits, &rule, &mut record, None, not_asked);
     let gone = gone.await.expect("settled");
     gone.bring(provider, &machine, &mut record, false).await;
     assert!(!key.exists() && record.sign_ins.is_empty());
@@ -316,12 +335,18 @@ async fn a_copy_that_was_refused_is_not_made_and_told_with_the_command_that_allo
     let fakes = Both::new(&agent, &fleet);
     let providers = fakes.providers();
     let provider = providers.wanted("one").await.expect("provider");
+    let limits = Limits::open(provider.kind.clone());
     let machine = crate::find::tests::machine("web", "web");
     let config = Settings::of(SHARED).unplaced(None).expect("settings");
     let mut record = crate::record::Record::default();
-    let no = Bringing::settle(provider, &config, &mut record, Some("agent"), |_, _| {
-        Word::No
-    });
+    let no = Bringing::settle(
+        provider,
+        &limits,
+        &config,
+        &mut record,
+        Some("agent"),
+        |_, _| Word::No,
+    );
     let no = no.await.expect("settled");
     no.bring(provider, &machine, &mut record, false).await;
     assert!(!fleet.home("web").join(".agent/key").exists());
@@ -336,7 +361,13 @@ async fn what_ends_other_copies_is_only_offered_as_a_command() {
     let config = Settings::of("").unplaced(None).expect("settings");
     let fix = |all: &found::All| {
         let harnesses = ["agent".to_owned()].into();
-        let plan = plan(all, &config, &BTreeMap::new(), &PRIVATE, &harnesses);
+        let plan = plan(
+            all,
+            &config,
+            &BTreeMap::new(),
+            &Limits::open(PRIVATE),
+            &harnesses,
+        );
         assert!(plan.gets.is_empty());
         plan.left[0].fix.as_ref().expect("a fix").command("web")
     };
@@ -349,4 +380,144 @@ async fn what_ends_other_copies_is_only_offered_as_a_command() {
         fix(&all),
         Fix::There("agent login".to_owned()).command("web")
     );
+}
+
+/// Bring the machine what these settings say, and tell what it has and what was said.
+async fn brought(
+    fleet: &mut Fleet,
+    against: Result<Option<CredentialsConcern>, &'static str>,
+    text: &str,
+    record: &mut crate::record::Record,
+    is_new: bool,
+) -> (bool, Option<String>, usize) {
+    fleet.fake.against = Some(against);
+    let agent = Agent::default();
+    let fakes = Both::new(&agent, fleet);
+    let providers = fakes.providers();
+    let provider = providers.wanted("one").await.expect("provider");
+    let settings = Settings::of(text);
+    let config = settings.placed(None, "one", false, false).expect("config");
+    let limits = Limits::of(&settings, provider).expect("limits");
+    let all = |_: &[crate::sign_ins::consent::Copy], _: &str| Word::Once;
+    let settled = Bringing::settle(provider, &limits, &config, record, Some("agent"), all);
+    let mut settled = settled.await.expect("settled");
+    settled.is_new = is_new;
+    let machine = crate::find::tests::machine("web", "web");
+    settled.bring(provider, &machine, record, true).await;
+    let has = fleet.home("web").join(".agent/key").exists();
+    (has, settled.told_of_held(), settled.lacks("web").len())
+}
+
+fn forbids() -> CredentialsConcern {
+    CredentialsConcern {
+        why: "Its terms forbid them.".to_owned(),
+        link: None,
+    }
+}
+
+/// What the text tells the user to add to the settings.
+fn advice(told: &str) -> String {
+    let (_, more) = told.split_once("settings:\n").expect("settings");
+    more.replace("plugins.config.\"bcode.machines\".", "")
+}
+
+#[tokio::test]
+async fn a_copy_stays_here_unless_the_place_names_it() {
+    let directory = tempfile::tempdir().expect("directory");
+    crate::record::use_directory(directory.path().join("machines"));
+    let mut fleet = Fleet::new(["web"]);
+    let mut record = crate::record::Record::default();
+    let (has, told, _) = brought(&mut fleet, Ok(None), "", &mut record, false).await;
+    assert_eq!((has, told), (true, None));
+
+    // Nobody could say: it keeps what it has, and one that is new loses what came with its disk.
+    let unsure = || Err("not now");
+    let (has, told, lacks) = brought(&mut fleet, unsure(), "", &mut record, false).await;
+    let told = told.expect("told");
+    assert!(has && told.contains("Key of Agent") && lacks == 0, "{told}");
+    let more = advice(&told);
+    let (has, told, _) = brought(&mut fleet, unsure(), "", &mut record, true).await;
+    assert!(!has && told.is_some());
+    let (has, told, _) = brought(&mut fleet, unsure(), &more, &mut record, true).await;
+    assert_eq!((has, told), (true, None), "{more}");
+
+    // Something speaks against it: it goes away, whatever other levels or this machine say.
+    let general = "sign_ins.agent-key.ways = [\"copy\"]\n";
+    let (has, told, lacks) =
+        brought(&mut fleet, Ok(Some(forbids())), general, &mut record, false).await;
+    let told = told.expect("told");
+    assert!(
+        !has && told.contains("Its terms forbid them.") && lacks == 0,
+        "{told}"
+    );
+    record.ways = [("agent-key".to_owned(), vec![Way::Copy])].into();
+    let (has, told, _) = brought(&mut fleet, Ok(Some(forbids())), "", &mut record, false).await;
+    assert!(!has);
+    let more = advice(&told.expect("told"));
+    let (has, told, _) = brought(&mut fleet, Ok(Some(forbids())), &more, &mut record, false).await;
+    assert_eq!((has, told), (true, None), "{more}");
+
+    // None is none, and nothing is said of it.
+    record.ways.clear();
+    let none = "sign_ins.agent-key.ways = []";
+    let gone = brought(&mut fleet, Ok(Some(forbids())), none, &mut record, false).await;
+    assert_eq!(gone, (false, None, 0));
+}
+
+#[tokio::test]
+async fn the_broker_is_used_where_a_copy_has_to_stay() {
+    let agent = Agent::default();
+    let mut all = found::ask(&agent, &["plugin.agent".to_owned()]).await;
+    let mut relay = all.sign_ins[0].told.ways[0].clone();
+    relay.way = SignInWay::Relay;
+    all.sign_ins[0].told.ways.push(relay);
+    let mut fleet = Fleet::new(["web"]);
+    fleet.fake.against = Some(Ok(Some(forbids())));
+    let fakes = Both::new(&agent, &fleet);
+    let providers = fakes.providers();
+    let provider = providers.wanted("one").await.expect("provider");
+    let settings = Settings::of(
+        "sign_ins.agent-key.ways = [\"copy\", \"relay\"]\n[broker]\n\
+         url = \"https://broker.example\"\nowner_device = \"x\"\n\
+         credentials = { agent-key = \"team\" }\n",
+    );
+    let config = settings.placed(None, "one", false, false).expect("config");
+    let limits = Limits::of(&settings, provider).expect("limits");
+    let harnesses = ["agent".to_owned()].into();
+    let plan = plan(&all, &config, &BTreeMap::new(), &limits, &harnesses);
+    assert_eq!(plan.gets[0].way, Way::Relay);
+    assert_eq!(plan.held.len(), 1);
+}
+
+#[tokio::test]
+async fn a_runner_gets_exactly_what_the_rules_say() {
+    let directory = tempfile::tempdir().expect("directory");
+    crate::record::use_directory(directory.path().join("machines"));
+    let mut fleet = Fleet::new(["web"]);
+    fleet.fake.shared = true;
+    for (text, expected) in [
+        ("", false),
+        ("sign_ins.agent-key.ways = [\"copy\"]", false),
+        ("sign_ins.agent-key.copy_to = [\"kept\"]", false),
+        ("sign_ins.agent-key.copy_to = [\"temporary\"]", true),
+        ("sign_ins.\"*\".copy_to = [\"private\", \"shared\"]", true),
+        (
+            "providers.one.sign_ins.agent-key.copy_to = [\"shared\"]",
+            true,
+        ),
+        (
+            "providers.two.sign_ins.agent-key.copy_to = [\"shared\"]",
+            false,
+        ),
+        (
+            "sign_ins.agent-key = { ways = [], copy_to = [\"shared\"] }",
+            false,
+        ),
+    ] {
+        let mut record = crate::record::Record::default();
+        let (has, held, _) = brought(&mut fleet, Ok(None), text, &mut record, false).await;
+        assert_eq!((has, held), (expected, None), "{text}");
+        let _ = std::fs::remove_dir_all(fleet.home("web").join(".agent"));
+        let _ = std::fs::remove_dir_all(fleet.home("web").join(".config"));
+    }
 }

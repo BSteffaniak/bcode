@@ -9,6 +9,7 @@ use super::{
 use crate::{
     cli::now,
     config::MachinesConfig,
+    held::Limits,
     providers::Provider,
     record::Record,
     setup::{login, remote},
@@ -28,6 +29,10 @@ pub struct Bringing {
     plan: Plan,
     /// The harnesses whose agents work there.
     harnesses: BTreeSet<String>,
+    /// What may go there, where that was asked.
+    limits: Option<Limits>,
+    /// Whether the machine is new, so that it has nothing that it could keep.
+    pub is_new: bool,
 }
 
 impl Bringing {
@@ -38,21 +43,27 @@ impl Bringing {
     /// When it cannot be read which copies the user allowed.
     pub async fn settle(
         provider: &Provider<'_>,
+        limits: &Limits,
         config: &MachinesConfig,
         record: &mut Record,
         harness: Option<&str>,
         ask: impl FnOnce(&[Copy], &str) -> Word,
     ) -> Result<Self, String> {
         let (host, plugins) = provider.sign_ins();
+        let asked = limits;
+        let limits = Some(limits.clone());
         if plugins.is_empty() {
-            return Ok(Self::default());
+            return Ok(Self {
+                limits,
+                ..Self::default()
+            });
         }
         let mut harnesses = record.harnesses.clone();
         let usual = config.agent.clone().with(record.agent.clone());
         let wanted = harness.or_else(|| usual.harness());
         harnesses.extend(wanted.map(str::to_owned));
         let all = found::ask(host, plugins).await;
-        let mut plan = plan(&all, config, &record.ways, &provider.kind, &harnesses);
+        let mut plan = plan(&all, config, &record.ways, asked, &harnesses);
         let has = |name: &str| {
             let placed = record.sign_ins.get(name);
             record.may_copy.contains(name)
@@ -89,6 +100,8 @@ impl Bringing {
             all,
             plan,
             harnesses,
+            limits,
+            is_new: false,
         })
     }
 
@@ -108,8 +121,8 @@ impl Bringing {
         all.sign_ins.clear();
         Self {
             all,
-            plan: Plan::default(),
             harnesses,
+            ..Self::default()
         }
     }
 
@@ -237,7 +250,7 @@ impl Bringing {
     /// not be found out stays.
     async fn take_back(&self, provider: &Provider<'_>, machine: &Machine, record: &mut Record) {
         let mut gone = Vec::new();
-        for name in record.sign_ins.keys() {
+        for (name, placed) in &record.sign_ins {
             let planned = (self.plan.gets.iter()).any(|planned| planned.found.told.name == *name);
             let known = self.all.sign_in(name).is_some_and(|found| {
                 matches!(
@@ -245,7 +258,15 @@ impl Bringing {
                     SignInState::SignedIn | SignInState::SignedOut
                 )
             });
-            if known && !planned {
+            let limits = self.limits.as_ref();
+            // Also of one that nobody can tell anything about here.
+            let is_barred = (limits.filter(|limits| limits.clears || self.is_new))
+                .is_some_and(|limits| placed.way.is_some_and(|way| !limits.lets(name, way)));
+            // Nothing is taken off a machine only because its provider had no answer this time.
+            let is_kept = self.plan.held.contains_key(name)
+                && !self.is_new
+                && limits.is_some_and(|limits| !limits.clears);
+            if is_barred || (known && !planned && !is_kept) {
                 gone.push(name.clone());
             }
         }
@@ -257,6 +278,12 @@ impl Bringing {
                 }
             }
         }
+    }
+
+    /// What to say of those that stay on this computer because of where the machine is.
+    pub fn told_of_held(&self) -> Option<String> {
+        let held: Vec<_> = self.plan.held.values().cloned().collect();
+        self.limits.as_ref()?.told(&held)
     }
 
     /// What the machine lacks, with the one command that changes it.

@@ -83,6 +83,8 @@ pub struct Fake {
     pub stays: Option<MachineState>,
     /// Stopping fails, though the machine may have stopped.
     pub stops: Option<bool>,
+    /// Others can get at its machines, and they keep nothing. Told where `against` is.
+    pub shared: bool,
     /// What it says before it makes a machine.
     pub notice: Option<&'static str>,
     /// The machine that it wants to be left alone.
@@ -112,8 +114,8 @@ impl Fake {
     fn answer_kind(&self) -> ServiceResponse {
         match self.against.clone().expect("kind") {
             Ok(against_credentials) => said(&KindOfMachines {
-                private: true,
-                kept: true,
+                private: !self.shared,
+                kept: !self.shared,
                 against_credentials,
             }),
             Err(error) => ServiceResponse::error("failed", error.to_owned()),

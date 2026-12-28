@@ -564,10 +564,9 @@ A machine can use a sign-in in three ways:
 | `token` | a credential that was made for machines |
 | `copy` | the same secret as this computer |
 
-It gets the first that works. A **copy goes only to private machines**, which are those that nobody but you
-can get at: boats, sprites and computers you `add`. GitHub's runners get none. Before the first copy you see
-what goes where, and choose once, always or never. Without a terminal nothing is copied, and you are told
-what to run:
+It gets the first that works. A **copy goes only to private machines**, which are those that nobody but you can get
+at: boats, sprites, codespaces and computers you `add`. GitHub's runners get none. Before the first copy you see what
+goes where, and choose once, always or never. Without a terminal nothing is copied, and you are told what to run:
 
 ```sh
 bcode accounts allow codex     # copy it without asking
@@ -588,8 +587,10 @@ ways = ["relay"]                    # no copy of this one
 ways = []                           # nothing on these
 ```
 
-They can also be in `providers.NAME`, and `--sign-in codex=copy` or `--sign-in codex=none` says it for one
-machine. What a rule no longer gives is taken off the machine with the next `open`, `sync` or `setup`.
+They can also be in `providers.NAME`. A later level goes over an earlier one, also when one says `github` or `claude`
+and the other `sign_ins`: `none` and `ways = []` stay none unless a later level names the sign-in. And `--sign-in
+codex=copy` or `--sign-in codex=none` says it for one machine. What a rule no longer gives is taken off the machine
+with the next `open`, `sync` or `setup`.
 
 | Sign-in | On machines |
 | --- | --- |
@@ -656,22 +657,25 @@ does not end them. The [broker](../auth-broker-plugin/README.md) avoids both whe
 
 ### Where credentials stay here
 
-The terms of some services, or how they work, speak against credentials on their machines. Claude Code's token,
-the GitHub sign-in and other credentials then stay on this computer, and `create`, `setup`, `open` and `sync`
-say which, why, and what to add to your settings to send them all the same:
+The terms of some services, or how they work, speak against credentials on their machines. Claude Code's token, the
+GitHub sign-in, other credentials, and copies and tokens that `sign_ins` would send then stay on this computer, and
+`create`, `setup`, `open` and `sync` say which, why, and what to add to your settings to send them all the same:
 
 ```toml
 [plugins.config."bcode.machines".providers.NAME]
 claude = "subscription"
 github = "machine"
 credentials.npm.enabled = true
+sign_ins.codex.ways = ["copy"]
 ```
 
-Only the settings of that provider do this, not the general ones, a profile or `--claude`. A machine that got one
-earlier loses it. `"none"` stays none, and the broker works as everywhere, since a machine only has access of its own
-to it. When a provider cannot say whether credentials may go there, new machines get none, and others keep what they
-have. A profile can turn off what is named there, and not send another one in its place: `github` is then the one for
-machines, and a credential comes from where the settings of the provider, or else the general ones, take it.
+Only the settings of that provider do this, not the general ones, a profile, `--claude` or `--sign-in`. A rule for
+`"*"` there counts for all. A machine that got one earlier loses it. `"none"` stays none, and the broker works as
+everywhere, since a machine only has access of its own to it. When a rule allows the broker after what has to stay,
+the broker is used. When a provider cannot say whether credentials may go there, new machines get none, and others
+keep what they have. A profile can turn off what is named there, and not send another one in its place: `github` is
+then the one for machines, and a credential comes from where the settings of the provider, or else the general ones,
+take it.
 
 A new machine loses what came with a copied disk. So `create` refuses `--no-setup` with a copy or a snapshot there.
 

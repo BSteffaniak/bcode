@@ -11,7 +11,8 @@ use crate::{
     credentials::{self, Secret, Slot},
     ending::{self, Agreed, Lost},
     find::{Answers, Looked, Purpose, all_machines, find, look_up, missing},
-    held, install,
+    held::{self, Limits},
+    install,
     layers::{self, Layer},
     look, next, overview,
     packs::Packs,
@@ -34,8 +35,7 @@ use crate::{
     share::{self, Share},
     sign_ins::{
         bring::{Bringing, where_to},
-        consent,
-        older::{self, Copies},
+        consent, older,
         rules::{ChosenWays, chosen_ways},
     },
     stores, talk,
@@ -1166,7 +1166,14 @@ async fn set_up_again(
     if options.profile.is_some() {
         record.profile = settings.profile(options.profile.as_deref())?;
     }
-    record.claude = options.claude.or(record.claude);
+    // The later choice for this machine counts, in whichever way it was said.
+    if options.claude.is_some() {
+        record.ways.remove(Slot::Claude.kind());
+        record.claude = options.claude;
+    }
+    if (options.sign_in.iter()).any(|(name, _)| name == Slot::Claude.kind()) {
+        record.claude = None;
+    }
     // What was refused is asked again, as the user may want it now.
     record.no_copy.clear();
     record.ways.extend(options.sign_in);
@@ -1603,6 +1610,8 @@ pub(crate) struct Wares {
     given: String,
     /// Whether a machine that has something already may be sent this in place of it.
     may_be_sent: bool,
+    /// What may go there because of where it is.
+    limits: Limits,
     /// A harness that was chosen for what is about to be done there.
     harness: Option<String>,
     /// Whether it may have a copy of the sign-in to GitHub, as one that got it before.
@@ -1671,6 +1680,9 @@ impl Wares {
             }
         }
         wares.complete(provider).await?;
+        if let Some(sign_ins) = &mut wares.sign_ins {
+            sign_ins.is_new = !provider.info.existing;
+        }
         Ok(wares)
     }
 
@@ -1700,12 +1712,20 @@ impl Wares {
             let (config, record) = (&self.config, &mut self.record);
             let settled = Bringing::settle(
                 provider,
+                &self.limits,
                 config,
                 record,
                 harness,
                 ask_unless_quiet(provider),
             );
-            self.sign_ins = Some(Box::pin(settled).await?);
+            let settled = Box::pin(settled).await?;
+            if let Some(told) = settled
+                .told_of_held()
+                .filter(|_| !provider.channels.are_quiet())
+            {
+                eprintln!("{}", printable_lines(&told));
+            }
+            self.sign_ins = Some(settled);
         }
         Ok(())
     }
@@ -1805,9 +1825,19 @@ impl Wares {
         if config.broker.is_none() {
             config.broker = provider.own_broker().await?;
         }
-        let copies: Copies = older::apply(&mut config, &record, &provider.kind)?;
+        let limits = Limits::of(settings, provider)?;
+        let (copies, next) = older::apply(&mut config, &record, &limits)?;
         // Last, so that no rule sends what has to stay here.
-        let (sign_in, held) = held::settle(settings, provider, &mut config, record.claude).await?;
+        let ruled = (copies, next);
+        let (sign_in, held) = held::settle(
+            settings,
+            provider,
+            &limits,
+            &mut config,
+            record.claude,
+            ruled,
+        )
+        .await?;
         let given = given(provider, &record, &config, chosen)?;
         let mut share = Share::read(
             &config,
@@ -1836,6 +1866,7 @@ impl Wares {
             record,
             given,
             may_be_sent,
+            limits,
             harness: None,
             had_github,
             sign_ins: None,

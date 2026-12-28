@@ -57,7 +57,10 @@ async fn given(fakes: &Fakes, text: &str, choice: Option<ClaudeSignIn>) -> Given
         false,
     );
     let mut config = placed.expect("settings");
-    let settled = settle(&settings, provider, &mut config, choice).await;
+    let limits = Limits::of(&settings, provider).expect("limits");
+    let ruled = crate::sign_ins::older::apply(&mut config, &Record::default(), &limits);
+    let ruled = ruled.expect("rules");
+    let settled = settle(&settings, provider, &limits, &mut config, choice, ruled).await;
     let (claude, note) = settled.expect("settled");
     Given {
         claude,
@@ -311,7 +314,7 @@ async fn keys_in_the_settings_that_go_along_are_told() {
         ..MachinesConfig::default()
     };
     let keys = async || {
-        let share = crate::share::Share::read(&config, &[], &[])
+        let share = crate::share::Share::read(&config, &[], &[], Copies::default())
             .await
             .expect("share");
         share.written_keys().expect("keys")
@@ -351,5 +354,50 @@ async fn one_that_is_there_already_goes_away_though_nobody_chose_anything() {
         // Such a machine keeps what it has.
         assert_eq!(claude(Err("not now"), text).await, None, "{text}");
         assert_eq!(claude(Ok(None), text).await, None, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn rules_send_the_older_two_only_when_the_place_names_them() {
+    saved();
+    let fakes = place(&mut Fleet::new(["web"]), Ok(Some(forbids())));
+    let rules = "[sign_ins.claude]\nways = [\"token\"]\n[sign_ins.github]\nways = [\"token\"]\n";
+    let kept = given(&fakes, rules, None).await;
+    assert_eq!(kept.claude, Some(SignIn::None));
+    assert_eq!(kept.config.github, Some(GithubSignIn::None));
+    // What it says to add does it, over the rules.
+    let note = kept.note.expect("told");
+    let (_, more) = note.split_once("settings:\n").expect("settings");
+    let more = more.replace("plugins.config.\"bcode.machines\".", "");
+    let rule = "[providers.one.sign_ins]\nclaude.ways = [\"token\"]\ngithub.ways = [\"token\"]\n";
+    for more in [&*more, rule] {
+        let named = given(&fakes, &format!("{rules}{more}"), None).await;
+        assert_eq!(named.claude, Some(SignIn::Subscription(claude_token())));
+        assert_eq!(named.config.github, Some(GithubSignIn::Machine));
+        assert_eq!(named.note, None, "{more}");
+    }
+    // Neither do rules of a profile name the place, nor does the place when it says none.
+    let profile = "[profiles.web.sign_ins]\nclaude.ways = [\"token\"]\ngithub.ways = [\"token\"]\n";
+    let none = format!("{rule}[providers.one]\nclaude = \"none\"\ngithub = \"none\"\n");
+    for text in [profile.to_owned(), format!("{none}{profile}")] {
+        let kept = given(&fakes, &text, None).await;
+        assert_eq!(kept.claude, Some(SignIn::None), "{text}");
+        assert_eq!(kept.config.github, Some(GithubSignIn::None), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn the_next_way_of_a_rule_is_used_when_the_first_has_to_stay() {
+    saved();
+    let broker = "[broker]\nurl = \"https://broker.example\"\nowner_device = \"x\"\n\
+                  claude = \"team\"\ngithub = \"team\"\n";
+    for against in [Ok(Some(forbids())), Err("not now")] {
+        let fakes = place(&mut Fleet::new(["web"]), against);
+        let text = format!("sign_ins.\"*\".ways = [\"token\", \"relay\"]\n{broker}");
+        let next = given(&fakes, &text, None).await;
+        assert_eq!(next.claude, Some(SignIn::Broker));
+        assert!(github::brokered(&next.config));
+        let note = next.note.expect("told");
+        assert!(note.contains("Claude") && note.contains("GitHub"), "{note}");
     }
 }

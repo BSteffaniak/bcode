@@ -403,9 +403,10 @@ const NOTHING: Offers = Offers {
 };
 
 /// The kind of machines of which nobody says that they are private: what is not known is not trusted.
-const UNKNOWN_KIND: KindOfMachines = KindOfMachines {
+pub const UNKNOWN_KIND: KindOfMachines = KindOfMachines {
     private: false,
     kept: false,
+    against_credentials: None,
 };
 
 /// What became of a machine that was asked for.

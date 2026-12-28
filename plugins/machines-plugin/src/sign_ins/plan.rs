@@ -3,11 +3,12 @@ use super::{
     found::{All, Found},
     rules::{Choice, Rule, Way, choose, settle},
 };
-use crate::{config::MachinesConfig, credentials::Slot};
-use bcode_machine_models::{
-    KindOfMachines,
-    agent::{FoundSignIn, SignInOffer, SignInState},
+use crate::{
+    config::MachinesConfig,
+    credentials::Slot,
+    held::{Held, Limits},
 };
+use bcode_machine_models::agent::{FoundSignIn, SignInOffer, SignInState};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One sign-in for one machine.
@@ -55,6 +56,8 @@ pub struct Left {
 pub struct Plan {
     pub gets: Vec<Planned>,
     pub left: Vec<Left>,
+    /// Those that the rules send and that stay here all the same, by their names.
+    pub held: BTreeMap<String, Held>,
 }
 
 /// The rules with the ways over them that were chosen for one machine.
@@ -78,10 +81,11 @@ pub fn plan(
     all: &All,
     config: &MachinesConfig,
     chosen: &BTreeMap<String, Vec<Way>>,
-    kind: &KindOfMachines,
+    limits: &Limits,
     harnesses: &BTreeSet<String>,
 ) -> Plan {
     let mut plan = Plan::default();
+    let kind = limits.kind();
     let rules = rules_for(config, chosen);
     for found in &all.sign_ins {
         let told = &found.told;
@@ -100,12 +104,23 @@ pub fn plan(
             Way::Token => false,
             Way::Copy => is_used && signed_in,
         });
-        match choose(&rule, &offers, kind, broker.is_some()) {
+        let mut choice = choose(&rule, &offers, kind, broker.is_some());
+        if let Choice::Use(way) = choice
+            && !limits.lets(&told.name, way)
+        {
+            let held = limits.hold(&told.name, &told.title, way);
+            plan.held.insert(told.name.clone(), held);
+            offers.retain(|offer| limits.lets(&told.name, offer.way.into()));
+            choice = choose(&rule, &offers, kind, broker.is_some());
+        }
+        match choice {
             Choice::Use(way) => plan.gets.push(Planned {
                 found: found.clone(),
                 way,
                 broker: broker.filter(|_| way == Way::Relay).map(str::to_owned),
             }),
+            // Why it stays here is told with the others that do.
+            Choice::Nothing { .. } if plan.held.contains_key(&told.name) => {}
             // Only what the chosen agent needs, or a rule names, is missed.
             Choice::Nothing { why, fix }
                 if rule.allows_any() && (is_for_agent || rule.is_named()) =>

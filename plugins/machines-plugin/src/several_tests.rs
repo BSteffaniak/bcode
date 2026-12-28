@@ -237,6 +237,7 @@ fn a_machine_without_a_note_gets_one_only_when_nothing_can_go_away_unseen() {
     let noted = |layer: Option<&str>, given: &str, agreed| {
         let mut wares = Wares {
             may_be_sent: true,
+            limits: crate::held::Limits::open(crate::providers::UNKNOWN_KIND),
             config: MachinesConfig::default(),
             share: Share::default(),
             sign_in: None,

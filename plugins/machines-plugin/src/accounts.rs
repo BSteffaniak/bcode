@@ -6,6 +6,7 @@ use crate::{
     config::{MachinesConfig, Settings},
     credentials::{self, Listed, Slot, State, Usable},
     find,
+    held::Limits,
     providers::{self, Provider, Providers},
     record::{self, Known, Record},
     sign_ins::{
@@ -35,6 +36,7 @@ use std::collections::BTreeMap;
 const PRIVATE: KindOfMachines = KindOfMachines {
     private: true,
     kept: true,
+    against_credentials: None,
 };
 
 /// Show what you are signed in to, here and on machines, and what is missing.
@@ -183,7 +185,7 @@ async fn collect(
     } else {
         Vec::new()
     };
-    older::apply(&mut config, &Record::default(), &PRIVATE)?;
+    older::apply(&mut config, &Record::default(), &Limits::open(PRIVATE))?;
     let mut accounts = Vec::new();
     for found in &all.sign_ins {
         let told = &found.told;
@@ -228,7 +230,13 @@ type Missing = (String, Option<String>);
 fn lacks(all: &All, config: &MachinesConfig, found: &Found, allowed: bool) -> Option<Missing> {
     let harnesses = found.told.harnesses.iter().cloned().collect();
     let name = &found.told.name;
-    let mut plan = plan(all, config, &BTreeMap::new(), &PRIVATE, &harnesses);
+    let mut plan = plan(
+        all,
+        config,
+        &BTreeMap::new(),
+        &Limits::open(PRIVATE),
+        &harnesses,
+    );
     if let Some(planned) = (plan.gets.iter()).find(|planned| planned.found.told.name == *name) {
         return (planned.way == Way::Copy && !allowed).then(|| not_allowed(name));
     }

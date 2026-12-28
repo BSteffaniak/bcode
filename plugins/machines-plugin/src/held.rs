@@ -8,8 +8,13 @@ use crate::{
     config::{self, CredentialConfig, GithubSignIn, MachinesConfig, Settings},
     credentials::Slot,
     github,
-    providers::Provider,
+    providers::{Provider, UNKNOWN_KIND},
+    sign_ins::{
+        older::{Copies, Next},
+        rules::{self, Way},
+    },
 };
+use bcode_machine_models::KindOfMachines;
 use std::fmt::Write as _;
 
 /// What speaks against credentials on a provider's machines.
@@ -22,10 +27,142 @@ pub struct Concern {
 }
 
 /// One that would be on the machine otherwise.
-struct Held {
-    called: String,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Held {
+    pub called: String,
     /// The line in the settings of the provider that sends it.
-    setting: String,
+    pub setting: String,
+}
+
+/// The kind by which the rules are read while nobody can tell it. What they would send to the user's
+/// own machines is held back then, and the user is told.
+const SUPPOSED: KindOfMachines = KindOfMachines {
+    private: true,
+    kept: true,
+    against_credentials: None,
+};
+
+/// What may go to the machines of one provider.
+#[derive(Clone, Debug)]
+pub struct Limits {
+    concern: Option<Concern>,
+    kind: KindOfMachines,
+    /// What the settings of the provider name by themselves.
+    named: MachinesConfig,
+    provider_id: String,
+    called: String,
+    /// Whether what came with the disk or was sent earlier has to go as well.
+    pub clears: bool,
+}
+
+impl Limits {
+    pub fn of(settings: &Settings, provider: &Provider<'_>) -> Result<Self, String> {
+        let info = &provider.info;
+        let concern = provider.concern.clone();
+        let is_unsure = concern.as_ref().is_some_and(|concern| concern.is_unsure);
+        Ok(Self {
+            kind: if is_unsure {
+                SUPPOSED
+            } else {
+                provider.kind.clone()
+            },
+            named: settings.of_provider(&info.provider_id)?,
+            provider_id: info.provider_id.clone(),
+            called: info.display_name.clone(),
+            // Not from the user's own computer, or while nobody can say whether it has to.
+            clears: concern.is_some() && !is_unsure && !info.existing,
+            concern,
+        })
+    }
+
+    /// Those of machines of this kind, against which nothing speaks.
+    pub fn open(kind: KindOfMachines) -> Self {
+        Self {
+            concern: None,
+            kind,
+            named: MachinesConfig::default(),
+            provider_id: String::new(),
+            called: String::new(),
+            clears: false,
+        }
+    }
+
+    /// The kind by which the rules are read. What they choose has to be let through as well.
+    pub const fn kind(&self) -> &KindOfMachines {
+        &self.kind
+    }
+
+    fn is_unsure(&self) -> bool {
+        self.concern.as_ref().is_some_and(|it| it.is_unsure)
+    }
+
+    /// Whether a sign-in may go there in this way: when nothing speaks against it, or the settings of
+    /// the provider name both. The broker gives a machine access of its own, and nothing of the user's.
+    pub fn lets(&self, name: &str, way: Way) -> bool {
+        if way == Way::Relay || self.concern.is_none() {
+            return true;
+        }
+        let (claude, github) = (self.named.claude, self.named.github);
+        // Whoever names this computer's own sign-in lets the narrower one go as well.
+        let older = match (Slot::of(name), way) {
+            (Some(Slot::Claude), Way::Token) => brings_claude(claude),
+            (Some(Slot::Github), Way::Token) => brings_github(github),
+            (Some(Slot::Github), Way::Copy) => github == Some(GithubSignIn::Host),
+            _ => false,
+        };
+        let rule = rules::settle(&self.named.sign_ins, name, false);
+        // A rule for all sign-ins leaves alone what has a setting of its own.
+        let has_setting = match Slot::of(name) {
+            Some(Slot::Claude) => claude.is_some(),
+            Some(Slot::Github) => github.is_some(),
+            _ => false,
+        };
+        if has_setting && !rule.is_named() {
+            return older;
+        }
+        // Which kind a rule asks for cannot be seen now.
+        let is_of_kind = way != Way::Copy || !self.is_unsure() || rule.copies_to(&UNKNOWN_KIND);
+        older || (rule.ways().contains(&way) && is_of_kind)
+    }
+
+    /// A sign-in that stays here though the rules send it in this way.
+    pub fn hold(&self, name: &str, title: &str, way: Way) -> Held {
+        let (name, way_name) = (key(name), way.name());
+        let setting = if way == Way::Copy && self.is_unsure() {
+            format!(
+                "sign_ins.{name} = {{ ways = [\"{way_name}\"], copy_to = [\"private\", \"shared\"] }}"
+            )
+        } else {
+            format!("sign_ins.{name}.ways = [\"{way_name}\"]")
+        };
+        Held {
+            called: title.to_owned(),
+            setting,
+        }
+    }
+
+    /// What to say of those that stay here, if any do.
+    pub fn told(&self, held: &[Held]) -> Option<String> {
+        let concern = self.concern.as_ref().filter(|_| !held.is_empty())?;
+        let called: Vec<_> = held.iter().map(|one| &*one.called).collect();
+        let later = if concern.is_unsure {
+            " Try again later."
+        } else {
+            ""
+        };
+        let mut text = format!(
+            "{} does not get {}. {}{later}\nTo send this all the same, add to your settings:\n  \
+             [plugins.config.\"bcode.machines\".providers.{}]",
+            self.called,
+            called.join(", "),
+            concern.why,
+            key(&self.provider_id)
+        );
+        for one in held {
+            let _ = write!(text, "\n  {}", one.setting);
+        }
+        Some(text)
+    }
 }
 
 const fn brings_github(choice: Option<GithubSignIn>) -> bool {
@@ -37,28 +174,28 @@ const fn brings_claude(choice: Option<ClaudeSignIn>) -> bool {
 }
 
 /// Settle what Claude Code signs in with, by the choice for this machine or the settings, and leave
-/// in the settings only the credentials that may go there. Returns what to say when any stays here.
+/// in the settings only the credentials that may go there. `next` is what the rules say of one that
+/// stays here. Returns what to say when any does.
 pub async fn settle(
     settings: &Settings,
     provider: &Provider<'_>,
+    limits: &Limits,
     config: &mut MachinesConfig,
     claude: Option<ClaudeSignIn>,
+    (copies, next): (Copies, Next),
 ) -> Result<(Option<SignIn>, Option<String>), String> {
-    let Some(concern) = &provider.concern else {
+    if limits.concern.is_none() {
         return Ok((claude_sign_in(claude, config)?, None));
-    };
-    let named = settings.of_provider(&provider.info.provider_id)?;
+    }
     let mut held = Vec::new();
-    let sign_in = settle_claude(&named, config, claude, &mut held)?;
-    // One that came with the disk or was sent earlier goes away, but not from the user's own computer,
-    // or while nobody can say whether it has to.
-    let clears = !concern.is_unsure && !provider.info.existing;
-    let sign_in = sign_in.or_else(|| clears.then_some(SignIn::None));
-    settle_github(&named, config, &mut held).await;
+    let sign_in = settle_claude(limits, config, claude, next.claude, &mut held)?;
+    // One that came with the disk or was sent earlier goes away.
+    let sign_in = sign_in.or_else(|| limits.clears.then_some(SignIn::None));
+    settle_github(limits, config, (copies, next.github), &mut held).await;
     let info = &provider.info;
     let of_place = settings.placed(None, &info.provider_id, info.existing, false)?;
     config.credentials.retain(|name, credential| {
-        let is_named = (named.credentials.get(name)).is_some_and(|named| named.enabled);
+        let is_named = (limits.named.credentials.get(name)).is_some_and(|named| named.enabled);
         // As for GitHub, a profile must not send another one than was named for this place.
         if is_named
             && let Some(own) = of_place.credentials.get(name)
@@ -74,20 +211,20 @@ pub async fn settle(
         }
         is_named
     });
-    let note = (!held.is_empty()).then(|| told(provider, concern, &held));
-    Ok((sign_in, note))
+    Ok((sign_in, limits.told(&held)))
 }
 
 fn settle_claude(
-    named: &MachinesConfig,
+    limits: &Limits,
     config: &MachinesConfig,
     choice: Option<ClaudeSignIn>,
+    next: Option<ClaudeSignIn>,
     held: &mut Vec<Held>,
 ) -> Result<Option<SignIn>, String> {
     let choice = choice.or(config.claude);
     let stays = match choice {
         None => true,
-        Some(ClaudeSignIn::Subscription) => !brings_claude(named.claude),
+        Some(ClaudeSignIn::Subscription) => !limits.lets(Slot::Claude.kind(), Way::Token),
         Some(ClaudeSignIn::Broker | ClaudeSignIn::None) => false,
     };
     let usual = claude_sign_in(choice, config);
@@ -104,7 +241,10 @@ fn settle_claude(
     let broker = config.broker.as_ref();
     let has_broker = broker.is_some_and(|broker| broker.claude.is_some());
     Ok(if choice.is_some() {
-        Some(SignIn::None)
+        Some(match next {
+            Some(ClaudeSignIn::Broker) if has_broker => SignIn::Broker,
+            _ => SignIn::None,
+        })
     } else if !is_held {
         usual?
     } else if has_broker {
@@ -115,26 +255,31 @@ fn settle_claude(
     })
 }
 
-async fn settle_github(named: &MachinesConfig, config: &mut MachinesConfig, held: &mut Vec<Held>) {
-    if github::brokered(config)
-        || matches!(
-            config.github,
-            Some(GithubSignIn::None | GithubSignIn::Broker)
-        )
-    {
+async fn settle_github(
+    limits: &Limits,
+    config: &mut MachinesConfig,
+    (copies, next): (Copies, Option<GithubSignIn>),
+    held: &mut Vec<Held>,
+) {
+    let name = Slot::Github.kind();
+    if github::brokered(config) {
         return;
     }
-    if brings_github(config.github) && brings_github(named.github) {
+    match config.github {
+        Some(GithubSignIn::None | GithubSignIn::Broker) => return,
+        Some(GithubSignIn::Machine) if limits.lets(name, Way::Token) => return,
+        Some(GithubSignIn::Host) if limits.lets(name, Way::Copy) => return,
         // Another level must not send more than was named for this place.
-        if config.github != named.github {
+        Some(GithubSignIn::Host) if next.is_none() && limits.lets(name, Way::Token) => {
             config.github = Some(GithubSignIn::Machine);
+            return;
         }
-        return;
+        _ => {}
     }
     // Whatever keeps it from being read, there is nothing to hold back then.
     if let Ok(github::Chosen {
         github: Some(_), ..
-    }) = github::choose(config).await
+    }) = github::choose(config, copies).await
     {
         let is_saved = config.github != Some(GithubSignIn::Host)
             && github::saved().is_ok_and(|saved| saved.is_some());
@@ -144,7 +289,7 @@ async fn settle_github(named: &MachinesConfig, config: &mut MachinesConfig, held
             setting: format!("github = \"{which}\""),
         });
     }
-    config.github = Some(GithubSignIn::None);
+    config.github = next.or(Some(GithubSignIn::None));
 }
 
 /// Whether there is such a credential here, as far as that shows without a command.
@@ -166,22 +311,6 @@ fn key(name: &str) -> String {
     } else {
         toml::Value::String(name.to_owned()).to_string()
     }
-}
-
-fn told(provider: &Provider<'_>, concern: &Concern, held: &[Held]) -> String {
-    let called: Vec<_> = held.iter().map(|one| &*one.called).collect();
-    let mut text = format!(
-        "{} does not get {}. {}\nTo send this all the same, add to your settings:\n  \
-         [plugins.config.\"bcode.machines\".providers.{}]",
-        provider.info.display_name,
-        called.join(", "),
-        concern.why,
-        key(&provider.info.provider_id)
-    );
-    for one in held {
-        let _ = write!(text, "\n  {}", one.setting);
-    }
-    text
 }
 
 /// What to say when Bcode's settings go to a new machine there with these `keys` written in them.
@@ -220,11 +349,8 @@ pub fn stays(provider: &Provider<'_>, slot: Slot) -> Result<bool, String> {
     let Some(concern) = &provider.concern else {
         return Ok(false);
     };
-    let named = Settings::load()?.of_provider(&provider.info.provider_id)?;
-    let is_named = match slot {
-        Slot::Claude => brings_claude(named.claude),
-        Slot::Github => brings_github(named.github),
-    };
+    let limits = Limits::of(&Settings::load()?, provider)?;
+    let is_named = limits.lets(slot.kind(), Way::Token);
     if !is_named && concern.is_unsure {
         return Err(concern.why.clone());
     }
