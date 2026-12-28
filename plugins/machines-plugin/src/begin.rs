@@ -6,6 +6,7 @@ use crate::{
     setup::{login, quote, remote},
 };
 use bcode_machine_models::Machine;
+use futures_util::future::join4;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -37,11 +38,14 @@ async fn git(directory: &Path, arguments: &[&str]) -> Option<String> {
 
 impl Here {
     pub async fn read(directory: &Path) -> Self {
-        let origin = git(directory, &["remote", "get-url", "origin"]).await;
-        let branch = git(directory, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await;
         let commits = ["rev-list", "--count", "HEAD", "--not", "--remotes=origin"];
-        let commits = git(directory, &commits).await;
-        let changed = git(directory, &["status", "--porcelain"]).await;
+        let (origin, branch, commits, changed) = join4(
+            git(directory, &["remote", "get-url", "origin"]),
+            git(directory, &["symbolic-ref", "--quiet", "--short", "HEAD"]),
+            git(directory, &commits),
+            git(directory, &["status", "--porcelain"]),
+        )
+        .await;
         Self {
             origin: origin.map(|address| crate::cli::without_sign_in(&address)),
             branch,

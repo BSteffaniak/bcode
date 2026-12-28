@@ -96,7 +96,7 @@ async fn begin(
     match Box::pin(begun).await {
         Ok(Outcome::Waits) => {}
         Ok(Outcome::Made(mut made)) => {
-            if let Err(failure) = hand_over(settings, &mut made, &wanted).await {
+            if let Err(failure) = hand_over(client, settings, &mut made, &wanted).await {
                 eprintln!("{name}: {}", printable_lines(&failure.text));
                 if let Some(held) = made.held {
                     note(held, &name, failure);
@@ -202,15 +202,17 @@ async fn finish_one(
         machine,
         claim,
         is_again: false,
+        keeps: false,
         held: slot.take(),
     };
-    let done = hand_over(settings, &mut made, &wanted).await;
+    let done = hand_over(client, settings, &mut made, &wanted).await;
     *slot = made.held;
     done
 }
 
 /// Do what is left once a machine is ready: bring the project, and give the task to an agent.
 async fn hand_over(
+    client: &BcodeClient,
     settings: &Settings,
     made: &mut Made<'_, '_>,
     wanted: &Create,
@@ -218,8 +220,11 @@ async fn hand_over(
     let chosen = wanted.fresh.agent.clone();
     let cancelled = made.held.as_ref().is_some_and(Held::is_cancelled);
     let agent = match &wanted.here {
-        Some(here) if !cancelled => made.bring(settings, here, chosen).await?,
-        _ => AgentConfig::default(),
+        Some(here) if !cancelled => made.bring(client, settings, here, chosen).await?,
+        _ => {
+            made.keep(client, settings).await;
+            AgentConfig::default()
+        }
     };
     let (provider, is_again) = (made.provider, made.is_again);
     let name = made.machine.name.clone();
@@ -553,7 +558,7 @@ pub(super) async fn run(
         }
         Some(Queue::Start { name }) => {
             if let Some(held) = starts.waiting(&name) {
-                return start_now(client, providers, settings, held).await;
+                return Box::pin(start_now(client, providers, settings, held)).await;
             }
             let mut held = starts.left(&name).ok_or_else(|| {
                 format!("nothing called {name} waits, unless a command works on it just now")
@@ -606,7 +611,7 @@ async fn start_now(
             return Ok(WAITS);
         }
         Ok(Outcome::Made(mut made)) => {
-            let done = hand_over(settings, &mut made, &wanted).await;
+            let done = hand_over(client, settings, &mut made, &wanted).await;
             held = made.held;
             match done {
                 Ok(()) => {

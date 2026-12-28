@@ -10,7 +10,7 @@ use crate::{
     copy,
     credentials::{self, Slot},
     ending::{self, Agreed, Lost},
-    find::{Looked, Purpose, all_machines, find, look_up, missing},
+    find::{Answers, Looked, Purpose, all_machines, find, look_up, missing},
     held, install,
     layers::{self, Layer},
     look, next, overview,
@@ -34,7 +34,7 @@ use crate::{
     share::{self, Share},
     stores, talk,
     task::{self, NotGiven},
-    unsaved,
+    timing, unsaved,
     work::{self, Doing, Limited, Work},
 };
 use bcode_client::BcodeClient;
@@ -44,7 +44,7 @@ use bcode_machine_models::{
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
 use bcode_session_models::{SessionId, SessionSummary};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, join, try_join};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -76,6 +76,9 @@ struct Cli {
     /// follow its provider, as in `boat/web`. For programs that showed the machine before.
     #[arg(long, value_name = "ID", hide = true)]
     machine_id: Option<String>,
+    /// Tell at the end how long each step took, in seconds since the beginning.
+    #[arg(long, global = true, hide = true)]
+    timing: bool,
     #[command(subcommand)]
     command: Option<Operation>,
 }
@@ -779,11 +782,14 @@ pub fn registration() -> StaticCliRegistration {
 fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
     Box::pin(async move {
         let cli = Cli::from_arg_matches(&matches).map_err(|error| error.to_string())?;
+        if cli.timing {
+            timing::begin();
+        }
         let exit_code = if let Some(command) = cli.command {
+            let done = Box::pin(run(command, cli.machine_id)).await;
+            timing::tell();
             // Much of what goes wrong is told in the words of a machine or a service.
-            Box::pin(run(command, cli.machine_id))
-                .await
-                .map_err(|error| printable_lines(&error))?
+            done.map_err(|error| printable_lines(&error))?
         } else {
             panel().await?;
             0
@@ -973,7 +979,9 @@ async fn run_with(
         Operation::Queue(options) => {
             Box::pin(queue::run(client, providers, settings, options)).await
         }
-        command => (do_with(client, providers, settings, command).await).map(|()| 0),
+        command => Box::pin(do_with(client, providers, settings, command))
+            .await
+            .map(|()| 0),
     }
 }
 
@@ -1739,7 +1747,6 @@ impl Wares {
 
     async fn set_up(mut self, provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
         self.share.complete().await?;
-        install::ensure(provider, machine, self.config.bcode.as_deref()).await?;
         if self.config.broker.is_some() {
             let name = record::new_broker_name(provider, machine);
             // Later nobody could tell this name from the identifier, also when what follows fails.
@@ -1752,14 +1759,21 @@ impl Wares {
             self.record.broker = Some(name);
         }
         self.giving(provider, machine)?;
-        setup::prepare(
-            provider,
-            machine,
-            &self.config,
-            &self.share,
-            self.sign_in.as_ref(),
-        )
-        .await?;
+        let (config, sign_in) = (&self.config, self.sign_in.as_ref());
+        let install = install::ensure(provider, machine, config.bcode.as_deref());
+        let install = timing::of("Bcode", install);
+        let settings = setup::send(provider, machine, config, &self.share, sign_in);
+        let settings = timing::of("settings", settings);
+        if provider.info.existing {
+            // One that cannot have Bcode is left as it is.
+            install.await?;
+            settings.await?;
+        } else {
+            let (installed, given) = join(install, settings).await;
+            installed.and(given)?;
+        }
+        let finish = setup::finish(provider, machine, config, sign_in);
+        timing::of("access", finish).await?;
         Box::pin(credentials::given(provider, machine, &mut self.record)).await;
         self.note_none(false);
         record::save(provider, machine, &self.record)
@@ -2340,14 +2354,11 @@ async fn prepare(
     if let Err(error) = &installed {
         eprintln!("{name} has no Bcode yet, unless a layer brings it: {error}");
     }
-    let mut result = setup::prepare(
-        owner,
-        &machine,
-        &wares.config,
-        &wares.share,
-        wares.sign_in.as_ref(),
-    )
-    .await;
+    let (config, sign_in) = (&wares.config, wares.sign_in.as_ref());
+    let mut result = setup::send(owner, &machine, config, &wares.share, sign_in).await;
+    if result.is_ok() {
+        result = setup::finish(owner, &machine, config, sign_in).await;
+    }
     if result.is_ok() {
         result = layers::apply(owner, &machine, &layers, runs(again)).await;
     }
@@ -2412,7 +2423,7 @@ async fn finish(
         return provider.delete(&machine.id).await;
     }
     // Without its pack it can still be copied. One that cannot be turned off falls asleep.
-    drop(provider.channels.take(&machine.id));
+    provider.channels.end(&machine.id);
     if provider.offered().can(Ability::Stop) {
         provider.stop(&machine.id).await?;
         stopped(provider, provider.get(&machine.id).await?).await?;
@@ -2738,6 +2749,7 @@ pub(crate) async fn create(
     let Outcome::Made(mut made) = made else {
         return Ok(WAITS);
     };
+    made.keep(client, settings).await;
     // They came from the machine whose work goes on here, and not from this command.
     if took_over {
         tell_kept(made.provider, &made.machine);
@@ -2876,6 +2888,8 @@ struct Made<'b, 'a> {
     claim: Option<Claim>,
     /// It was used before.
     is_again: bool,
+    /// It is still to save its work from now on.
+    keeps: bool,
     /// Its start, until nothing is left to do.
     held: Option<Held>,
 }
@@ -2886,9 +2900,36 @@ impl Made<'_, '_> {
         self.held.take().map_or(Ok(()), |mut held| held.finish())
     }
 
-    /// Bring the project there. Returns the agent for the task alone, with the directory to begin in
-    /// unless another one is configured.
+    /// Have it save its work from now on, if it is new and should.
+    async fn keep(&mut self, client: &BcodeClient, settings: &Settings) {
+        if std::mem::take(&mut self.keeps) {
+            let keep = keep_work(client, settings, self.provider, &self.machine);
+            timing::of("saving", keep).await;
+        }
+    }
+
+    /// Bring the project there, while it learns to save its work. Returns the agent for the task alone,
+    /// with the directory to begin in unless another one is configured.
     async fn bring(
+        &mut self,
+        client: &BcodeClient,
+        settings: &Settings,
+        here: &Here,
+        chosen: AgentConfig,
+    ) -> Result<AgentConfig, String> {
+        let keeps = std::mem::take(&mut self.keeps);
+        let keep = async {
+            if keeps {
+                let keep = keep_work(client, settings, self.provider, &self.machine);
+                timing::of("saving", keep).await;
+            }
+        };
+        join(self.bring_project(settings, here, chosen), keep)
+            .await
+            .0
+    }
+
+    async fn bring_project(
         &self,
         settings: &Settings,
         here: &Here,
@@ -2900,11 +2941,14 @@ impl Made<'_, '_> {
         let directory = if agent.directory.is_some() {
             agent.directory
         } else {
-            let brought = if self.is_again {
-                here.bring_afresh(provider, machine).await
-            } else {
-                here.bring(provider, machine).await
+            let bring = async {
+                if self.is_again {
+                    here.bring_afresh(provider, machine).await
+                } else {
+                    here.bring(provider, machine).await
+                }
             };
+            let brought = timing::of("project", bring).await;
             brought.map_err(|error| {
                 format!(
                     "{} is ready, but the project is not there: {error}",
@@ -2990,11 +3034,22 @@ async fn start_with<'a, 'b>(
 ) -> Result<Outcome<'b, 'a>, String> {
     let is_alone = decided.is_some();
     let stays = arguments.wait && !is_alone;
+    if held.is_none() {
+        let urgent = arguments.fresh.urgent && !arguments.by.is_agent;
+        queue::let_others_begin(&Order::new(urgent)).await;
+    }
     let mut arguments = Some(arguments);
     while let Some(asked) = arguments.take() {
         let moves = held.as_ref().and_then(|held| held.start.moves.clone());
-        let mut plan = plan(client, providers, settings, asked, moves, is_alone).await?;
-        if let Some(made) = Box::pin(plan.begin(providers, held, &mut decided)).await? {
+        // Which machines there are is for a name that is free, and for those that are idle.
+        let is_unnamed = asked.name.is_none();
+        let there = async {
+            let ask = timing::of("machines", crate::find::asked(providers));
+            Ok(if is_unnamed { Some(ask.await) } else { None })
+        };
+        let plan = plan(client, providers, settings, asked, moves, is_alone);
+        let (mut plan, there) = Box::pin(try_join(plan, there)).await?;
+        if let Some(made) = Box::pin(plan.begin(providers, there, held, &mut decided)).await? {
             return Ok(Outcome::Made(Box::new(made)));
         }
         if stays && let Some(held) = held {
@@ -3003,6 +3058,30 @@ async fn start_with<'a, 'b>(
         }
     }
     Ok(Outcome::Waits)
+}
+
+/// Wait for a machine that was just made, and delete it when it did not start within `limit`.
+async fn started_within(
+    provider: &Provider<'_>,
+    machine: Machine,
+    limit: Option<Duration>,
+) -> Result<Machine, Failure> {
+    let (id, called) = (machine.id.clone(), machine.name.clone());
+    if let Some(machine) = wait_within(provider, machine, limit).await? {
+        return Ok(machine);
+    }
+    let minutes = limit.map_or(0, |limit| limit.as_secs() / 60);
+    if let Err(error) = provider.delete(&id).await {
+        let provider_id = &*provider.info.provider_id;
+        return Err(Failure::Other(format!(
+            "{called} did not start within {minutes} minutes and could not be deleted: \
+             {error}\nIt is still there and costs money. Delete it with `bcode machine \
+             delete {provider_id}/{called}`."
+        )));
+    }
+    Err(Failure::Refused(format!(
+        "it did not start within {minutes} minutes and is deleted"
+    )))
 }
 
 /// Find out all that a new machine is made of, and where it may be.
@@ -3021,7 +3100,7 @@ async fn plan<'p, 's>(
         check_name(name)?;
     }
     if !is_alone {
-        look_back(providers).await;
+        timing::of("earlier starts", Box::pin(look_back(providers))).await;
     }
     let fresh = &arguments.fresh;
     let profile = profile_for(
@@ -3035,7 +3114,7 @@ async fn plan<'p, 's>(
     let packs = if fresh.copy_of.is_some() || fresh.snapshot.is_some() || arguments.no_setup {
         None
     } else {
-        packed(client, settings, &layers).await
+        timing::of("packs", packed(client, settings, &layers)).await
     };
     let origin = arguments.origin.as_deref();
     let its = profile.as_deref();
@@ -3045,7 +3124,8 @@ async fn plan<'p, 's>(
         // Nobody typed it when work moves on by itself, so that it obeys the rules.
         is_agents: arguments.by.is_agent || moves.is_some(),
     };
-    let mut sought = seek(client, providers, settings, asked, its, origin, packed).await?;
+    let sought = seek(client, providers, settings, asked, its, origin, packed);
+    let mut sought = timing::of("places", sought).await?;
     sought.search.is_unnamed =
         (moves.as_ref()).map_or_else(|| arguments.name.is_none(), |moves| moves.is_unnamed);
     Ok(Plan {
@@ -3071,7 +3151,7 @@ fn tell(decided: &mut Option<oneshot::Sender<()>>) {
 }
 
 /// The names of all machines that this computer knows of.
-fn names(answers: crate::find::Answers<'_, '_>) -> BTreeSet<String> {
+fn names(answers: Answers<'_, '_>) -> BTreeSet<String> {
     let machines = answers
         .machines
         .into_iter()
@@ -3085,17 +3165,15 @@ impl Plan<'_, '_> {
     async fn begin<'a, 'b>(
         &mut self,
         providers: &'b Providers<'a>,
+        there: Option<Answers<'b, 'a>>,
         held: &mut Option<Held>,
         decided: &mut Option<oneshot::Sender<()>>,
     ) -> Result<Option<Made<'b, 'a>>, String> {
         if let Some(waited) = held.as_ref() {
             self.sought.search.order = waited.start.order();
-        } else {
-            queue::let_others_begin(&self.sought.search.order).await;
         }
         let reuses = again::is_wanted(self.settings, &self.arguments, self.profile.as_deref());
-        let (taken, mut again) = if self.arguments.name.is_none() {
-            let answers = crate::find::asked(providers).await;
+        let (taken, mut again) = if let Some(answers) = there {
             let project = self.sought.search.question.repository.as_deref();
             let again = reuses.then(|| Again::new(&answers, self.profile.as_deref(), project));
             (names(answers), again)
@@ -3106,7 +3184,8 @@ impl Plan<'_, '_> {
             // The place before may have taken its time.
             self.sought.search.question.now = now();
             if let Some(again) = &mut again
-                && let Some(mut made) = Box::pin(self.use_again(again)).await?
+                && let Some(mut made) =
+                    Box::pin(timing::of("idle ones", self.use_again(again))).await?
             {
                 tell(decided);
                 made.held = held.take();
@@ -3149,6 +3228,7 @@ impl Plan<'_, '_> {
                         machine,
                         claim,
                         is_again: false,
+                        keeps: !self.arguments.no_setup,
                         held: held.take(),
                     }));
                 }
@@ -3328,6 +3408,7 @@ impl Plan<'_, '_> {
             machine: taken.machine,
             claim: Some(taken.claim),
             is_again: true,
+            keeps: false,
             held: None,
         }))
     }
@@ -3345,13 +3426,6 @@ impl Plan<'_, '_> {
         let provider = providers.named(&target.settings.provider).await?;
         let provider_id = &*provider.info.provider_id;
         let name = held.start.name.clone();
-        if self.arguments.name.is_some() {
-            if self.sought.search.places.provider.is_some() {
-                unused(provider, &name).await?;
-            } else {
-                unused_anywhere(providers, &name).await?;
-            }
-        }
         let is_elsewhere = self.sought.search.places.is_elsewhere;
         let profile = self.profile.as_deref();
         let placed = settings.placed(profile, provider_id, false, is_elsewhere)?;
@@ -3380,15 +3454,26 @@ impl Plan<'_, '_> {
             origin: self.arguments.origin.clone(),
             ..Record::default()
         };
-        // A missing credential shows before there is a machine.
-        let wares = if self.arguments.no_setup {
-            if source.is_some() || self.sought.snapshot.is_some() {
-                held::may_stay_as_copied(provider)?;
+        let is_free = async {
+            match (&self.arguments.name, &self.sought.search.places.provider) {
+                (None, _) => Ok(()),
+                (Some(name), Some(_)) => unused(provider, name).await,
+                (Some(name), None) => unused_anywhere(providers, name).await,
             }
-            None
-        } else {
-            Some(Wares::read_new(settings, provider, record, is_elsewhere).await?)
         };
+        // A missing credential shows before there is a machine.
+        let wares = Box::pin(async {
+            if self.arguments.no_setup {
+                if source.is_some() || self.sought.snapshot.is_some() {
+                    held::may_stay_as_copied(provider)?;
+                }
+                return Ok(None);
+            }
+            let wares = Wares::read_new(settings, provider, record, is_elsewhere);
+            wares.await.map(Some)
+        });
+        let is_free = timing::of("name", is_free);
+        let ((), wares) = try_join(is_free, timing::of("credentials", wares)).await?;
         let packs = self.packs.as_ref().filter(|_| source.is_none());
         held.start.set_up = Some(SetUp {
             record: wares.as_ref().map(|wares| wares.record.clone()),
@@ -3411,27 +3496,16 @@ impl Plan<'_, '_> {
             lifetime_seconds: lifetime(Some(candidate.hours))?,
         };
         let snapshot = self.sought.snapshot.clone();
-        let machine = held.make(provider, request, snapshot).await?;
+        let made = held.make(provider, request, snapshot);
+        let machine = timing::of("create", made).await?;
         if machine.name != held.start.name {
             eprintln!("{}: it is called {} there", held.start.name, machine.name);
         }
         let limit = target.settings.start_within;
         let limit = limit.or_else(|| (has_others && !target.is_configured).then_some(START_WITHIN));
         let limit = limit.map(|minutes| Duration::from_secs_f64(minutes * 60.0));
-        let (id, called) = (machine.id.clone(), machine.name.clone());
-        let Some(machine) = wait_within(provider, machine, limit).await? else {
-            let minutes = limit.map_or(0, |limit| limit.as_secs() / 60);
-            if let Err(error) = provider.delete(&id).await {
-                return Err(Failure::Other(format!(
-                    "{called} did not start within {minutes} minutes and could not be deleted: \
-                     {error}\nIt is still there and costs money. Delete it with `bcode machine \
-                     delete {provider_id}/{called}`."
-                )));
-            }
-            return Err(Failure::Refused(format!(
-                "it did not start within {minutes} minutes and is deleted"
-            )));
-        };
+        let called = machine.name.clone();
+        let machine = timing::of("start", started_within(provider, machine, limit)).await?;
         tell_new(provider, &machine);
         note_end(&self.sought.search.starts, provider_id, &machine);
         // Before anything that would clone it again.
@@ -3443,11 +3517,10 @@ impl Plan<'_, '_> {
             return Err(Failure::Other(format!("{called}: {CANCELLED}")));
         }
         if let Some(packs) = packs {
-            unpack(packs, provider, &machine).await;
+            timing::of("unpack", unpack(packs, provider, &machine)).await;
         }
         if let Some(wares) = wares {
             equip(provider, &machine, wares, &self.layers, &self.wanted).await?;
-            keep_work(self.client, settings, provider, &machine).await;
         }
         Ok((provider, machine))
     }
@@ -3605,7 +3678,7 @@ async fn begin<'a, 'b>(
     settings: &Settings,
     new: Create,
 ) -> Result<Option<Begun<'b, 'a>>, String> {
-    let here = Here::read(Path::new(".")).await;
+    let here = timing::of("project here", Here::read(Path::new("."))).await;
     let chosen = new.fresh.agent.clone();
     let new = Create {
         may_reuse: true,
@@ -3617,7 +3690,7 @@ async fn begin<'a, 'b>(
     let Outcome::Made(mut made) = made else {
         return Ok(None);
     };
-    match made.bring(settings, &here, chosen).await {
+    match made.bring(client, settings, &here, chosen).await {
         Ok(agent) => Ok(Some(Begun { made: *made, agent })),
         Err(error) => {
             made.finish()?;
@@ -3657,6 +3730,7 @@ async fn open_on(
     begun.made.finish()?;
     let (provider, machine) = (begun.made.provider, &begun.made.machine);
     let name = format!("{}/{}", provider.info.provider_id, machine.name);
+    timing::tell();
     // It is claimed for as long as it is open.
     open(providers, &name, at.or(begun.agent.directory), None).await
 }
@@ -3690,7 +3764,7 @@ async fn start_task(
     let has_build = config.bcode.is_some();
     let agent = agent_for_task(config, record, chosen);
     going::before_a_task(provider, machine).await?;
-    let session = task::give(provider, machine, &agent, task)
+    let session = timing::of("task", task::give(provider, machine, &agent, task))
         .await
         .map_err(|failure| Untaken {
             is_certain: !matches!(failure, NotGiven::Perhaps(_)),
@@ -3794,15 +3868,14 @@ async fn equip(
         )
     })?;
     // After signing in, so that they can reach what the user can.
-    layers::apply(provider, machine, layers, layers::Run::New)
-        .await
-        .map_err(|error| {
-            format!(
-                "{name} was created, but {error}\n\
+    let layers = layers::apply(provider, machine, layers, layers::Run::New);
+    timing::of("layers", layers).await.map_err(|error| {
+        format!(
+            "{name} was created, but {error}\n\
                  Continue with `{}`.",
-                apply_command(name, wanted)
-            )
-        })
+            apply_command(name, wanted)
+        )
+    })
 }
 
 async fn add(providers: &Providers<'_>, settings: &Settings, arguments: Add) -> Result<(), String> {
@@ -3975,6 +4048,7 @@ async fn wait_within(
     let started = Instant::now();
     let mut shown = None;
     let mut failures = 0;
+    let mut pause = POLL / 8;
     loop {
         match machine.state {
             MachineState::Running => return Ok(Some(machine)),
@@ -3998,7 +4072,9 @@ async fn wait_within(
             eprintln!("{}: {status}", machine.name);
             shown = Some(status);
         }
-        tokio::time::sleep(POLL).await;
+        tokio::time::sleep(pause).await;
+        // Many are ready in a moment.
+        pause = (pause * 2).min(POLL);
         match provider.get(&machine.id).await {
             Ok(now) => {
                 machine = now;
@@ -4006,6 +4082,8 @@ async fn wait_within(
             }
             // A service may fail for a moment, which must not leave a machine half made.
             Err(error) if failures == MOST_FAILURES => return Err(error),
+            // The first ones follow each other at once.
+            Err(_) if pause < POLL => {}
             Err(_) => failures += 1,
         }
     }
@@ -4166,7 +4244,7 @@ async fn until_its_end(
                 );
                 if terminal {
                     // A program has the screen, which this leaves alone: the terminal shows it.
-                    eprint!("\x1b]9;{text}\x07");
+                    eprint!("\x1b]9;{}\x07", printable(&text));
                 } else {
                     eprintln!("{text}");
                 }
@@ -4870,3 +4948,7 @@ mod queue_tests;
 #[cfg(test)]
 #[path = "next_tests.rs"]
 mod next_tests;
+
+#[cfg(test)]
+#[path = "timing_tests.rs"]
+mod timing_tests;

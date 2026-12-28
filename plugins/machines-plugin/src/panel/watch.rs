@@ -497,7 +497,7 @@ impl Watch {
             one.is_some_and(|one| one.leave.is_some() || one.can_sleep && one.next_look.is_none())
         };
         if self.read(alone) {
-            drop(provider.channels.take(&key.id));
+            provider.channels.end(&key.id);
         }
     }
 
@@ -557,7 +557,7 @@ impl Watch {
                 crate::look::kept(provider, &machine)
             };
             if machine.state != MachineState::Running {
-                drop(provider.channels.take(&machine.id));
+                provider.channels.end(&machine.id);
             }
             let kept_until = (kept_until.get(&(id.clone(), machine.id.clone()))).copied();
             Item {
@@ -627,7 +627,7 @@ impl Watch {
             one.is_some_and(|one| one.may_rest(&found))
         });
         if rests {
-            drop(provider.channels.take(&key.id));
+            provider.channels.end(&key.id);
         }
         Ok(Looked::Found(Box::new(found)))
     }

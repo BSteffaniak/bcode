@@ -633,8 +633,8 @@ past its limit, and nothing; without a terminal it is queued.
 target is removed for something else, such as 64 processors that no size has, or a cost above what an empty limit has
 for this start, the command fails at once and lists the reasons.
 
-* **Order:** work that moves on, what the user moved to the front, then urgent work (`--urgent`), then as they came. An entry that cannot start now does
-  not hold up others.
+* **Order:** work that moves on, what the user moved to the front, then urgent work (`--urgent`), then as they came.
+  An entry that cannot start now does not hold up others.
 * **Held back:** when an entry has waited an hour for a place, later ones do not get the next one in that pool, so
   that a large one is not passed for ever. For an entry that waits for a period or a plan nothing is held back.
 * **Who starts it:** the background process that already moves work on, `bcode machine watch`. Bcode and every

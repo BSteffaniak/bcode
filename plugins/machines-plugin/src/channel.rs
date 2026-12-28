@@ -295,7 +295,7 @@ fn script(command: &str, input: &[u8]) -> String {
 /// The idle channels to a provider's machines.
 #[derive(Default)]
 pub struct Channels {
-    idle: Mutex<BTreeMap<String, Channel>>,
+    idle: Mutex<BTreeMap<String, Vec<Channel>>>,
     quiet: bool,
 }
 
@@ -321,14 +321,21 @@ impl Channels {
         }
     }
 
-    /// Take the channel to this machine. Whoever does not finish with it does not put it back.
+    /// Take a channel to this machine. Whoever does not finish with it does not put it back.
     pub fn take(&self, id: &str) -> Option<Channel> {
-        self.idle.lock().ok()?.remove(id)
+        self.idle.lock().ok()?.get_mut(id)?.pop()
     }
 
     pub fn put(&self, id: &str, channel: Channel) {
         if let Ok(mut channels) = self.idle.lock() {
-            channels.insert(id.to_owned(), channel);
+            channels.entry(id.to_owned()).or_default().push(channel);
+        }
+    }
+
+    /// End all that are idle, as the machine is about to.
+    pub fn end(&self, id: &str) {
+        if let Ok(mut channels) = self.idle.lock() {
+            channels.remove(id);
         }
     }
 }

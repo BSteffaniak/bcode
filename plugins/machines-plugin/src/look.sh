@@ -1,7 +1,7 @@
 # Prints what this machine's agents do, what it is short of, and its checkouts. Each line begins with
 # "---" and a word that says what it tells, except for what Bcode prints. With $agents_only, only the
-# agents, and with $no_checkouts all but the checkouts. With $no_requests, no service is asked. The agents come first, so that nothing else can
-# hide them, and "--- end" comes last.
+# agents, and with $no_checkouts all but the checkouts. With $no_requests, no service is asked. The
+# agents come first, so that nothing else can hide them, and "--- end" comes last.
 tell() { printf -- '--- %s\n' "$*"; }
 
 # Runs a command for at most $1 seconds, where the machine has something to end it with.

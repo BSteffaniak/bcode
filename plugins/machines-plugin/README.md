@@ -788,6 +788,8 @@ agent = { model = "sonnet" }
   and which `waits for you`. Open one to answer it.
 * What the agent should do besides the task, such as how to hand in its work, belongs in your
   [instructions](#instructions).
+* **What takes long?** `--timing` tells when each step began and ended, in seconds, such as `create 1.2–14.8`. It works
+  with every command that makes or opens a machine. Steps that do not need each other overlap.
 
 **Permissions.** An agent that may not do something without asking waits until you open the session.
 Nothing is approved because nobody is there. The machine has the permissions of your `bcode.toml`, so
