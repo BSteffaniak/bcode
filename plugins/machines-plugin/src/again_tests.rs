@@ -595,3 +595,37 @@ async fn a_machine_with_other_sign_ins_is_not_used_again() {
     let same = gets("", &fakes, &none).await.expect("same");
     assert_eq!(same.again(), Some("web-1"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_with_another_claude_account_is_not_used_again() {
+    let idle = Idle::new(["web-1"]);
+    let fakes = idle.fakes();
+    for its in [ClaudeSignIn::Broker, ClaudeSignIn::None] {
+        Idle::known("web-1", |record, _| record.claude = Some(its));
+        let usual = gets("", &fakes, &[]).await.expect("usual");
+        assert_eq!(usual.again(), None, "the task did not ask for {its:?}");
+    }
+    let same = gets("", &fakes, &["--claude", "none"]).await.expect("same");
+    assert_eq!(same.again(), Some("web-1"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_keeps_a_sign_in_it_must_not_have_is_not_used_again() {
+    let idle = Idle::new(["web-1"]);
+    let fakes = idle.fakes();
+    Idle::known("web-1", |record, _| {
+        let copy = crate::sign_ins::place::Placed::unfinished(crate::sign_ins::rules::Way::Copy);
+        record.sign_ins = [("agent-key".to_owned(), copy)].into();
+    });
+    let place = ".config/bcode/machine/sign-ins/agent-key";
+    let home = idle.fleet.home("web-1");
+    std::fs::create_dir_all(home.join(place)).expect("directory");
+    idle.write("web-1", &format!("{place}/remove"), "exit 1\n");
+    let new = gets("", &fakes, &[]).await.expect("new");
+    assert_eq!(new.again(), None);
+    drop(new);
+    idle.write("web-1", &format!("{place}/remove"), "exit 0\n");
+    let again = gets("", &fakes, &[]).await.expect("again");
+    assert_eq!(again.again(), Some("web-1"));
+    assert!(!home.join(place).exists());
+}

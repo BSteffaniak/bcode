@@ -1,4 +1,5 @@
 //! Work that moves on while its machine is still there.
+use super::access_tests::{IDENTIFIES, Owner};
 use super::place_tests::{seller, size};
 use super::queue_tests::{change, is_shown_by_now, looks, start};
 use super::several_tests::{does_with, exits_with};
@@ -403,4 +404,80 @@ async fn the_new_machine_has_the_sign_ins_that_were_chosen_since_it_was_made() {
     let new = record::load("two", &machine("web-m2", "web")).expect("record");
     assert_eq!(new.ways, record.ways);
     assert!(new.may_copy.contains("codex"));
+}
+
+const PLACED: &str = ".config/bcode/machine/sign-ins/agent-key";
+
+/// Have the new machine be ready, with a sign-in that is taken back by this script.
+async fn is_ready(there: &There, remove: &str) {
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    there.settles().await;
+    let directory = there.fleet.home("web-m2").join(PLACED);
+    std::fs::create_dir_all(directory).expect("directory");
+    let script = format!("{PLACED}/remove");
+    there.fleet.write("web-m2", &script, remove);
+    let new = machine("web-m2", "web-m2");
+    let mut record = record::load("two", &new).unwrap_or_default();
+    let copy = crate::sign_ins::place::Placed::unfinished(crate::sign_ins::rules::Way::Copy);
+    record.sign_ins = [("agent-key".to_owned(), copy)].into();
+    let providers = there.fakes.providers();
+    let two = providers.named("two").await.expect("provider");
+    record::save(two, &new, &record).expect("saved");
+}
+
+/// Change what is noted of the old machine.
+fn changes(change: impl FnOnce(&mut Record)) {
+    let mut record = record::load("one", &machine("a", "web")).expect("record");
+    change(&mut record);
+    let work = record.work.clone().expect("work");
+    record::save_for(&work, &record).expect("saved");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_that_is_chosen_late_decides_what_the_new_machine_keeps() {
+    let there = There::new(
+        "sign_ins.agent-key.copy_to = [\"private\", \"shared\"]\n\
+         [profiles.guest.sign_ins]\nagent-key.ways = []\n",
+        Typed::default(),
+    );
+    is_ready(&there, "exit 1\n").await;
+    changes(|record| record.profile = Some("guest".to_owned()));
+    // The work does not go where such a sign-in may still be.
+    let error = there.hands_over(now()).await.expect_err("it stays");
+    assert!(error.contains("agent-key may still be there"), "{error}");
+    assert!(!there.has_work("web-m2"));
+    assert_eq!(there.means("web").await.as_deref(), Some("a"));
+
+    let script = format!("{PLACED}/remove");
+    there.fleet.write("web-m2", &script, "exit 0\n");
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    assert!(there.has_work("web-m2"));
+    assert!(!there.fleet.home("web-m2").join(PLACED).exists());
+    let new = record::load("two", &machine("web-m2", "web")).expect("record");
+    assert_eq!(new.profile.as_deref(), Some("guest"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_broker_that_is_chosen_late_is_connected_before_the_work_moves() {
+    let owner = Owner::new();
+    let settings = format!("claude = \"none\"\n{}", owner.settings());
+    let there = There::new(&settings, Typed::default());
+    let bcode = BCODE.replace(
+        "case \"$1 $2\" in\n",
+        &format!("case \"$1 $2\" in\n{IDENTIFIES}"),
+    );
+    there.fleet.program("web-m2", "bcode", &bcode);
+    is_ready(&there, "exit 0\n").await;
+    assert_eq!(owner.asked(), NOTHING);
+    changes(|record| record.claude = Some(ClaudeSignIn::Broker));
+    // Without the broker it could not work there.
+    owner.answers(false);
+    there.hands_over(now()).await.expect_err("it stays");
+    assert!(!there.has_work("web-m2"));
+    owner.answers(true);
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    assert!(there.has_work("web-m2"));
+    let asked = owner.asked();
+    let added = "add web-m2 --public-key a-key --allow team";
+    assert!(asked.iter().any(|one| one == added), "{asked:?}");
 }

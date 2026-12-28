@@ -735,7 +735,8 @@ as no:
 
 * It was made from this computer for the same project and profile, and Bcode gave it its name. One that you named is
   only taken after `bcode machine reuse NAME`; `--never` keeps one from being taken. One that was given `--instructions`
-  is not taken, nor one with a `--harness` or `--model` of its own unless the new task names the same.
+  is not taken, nor one with a `--harness` or `--model` of its own unless the new task names the same, nor one with other `--claude` or
+  `--sign-in` choices. When something may still be there that it should not have, it is not taken either.
 * No agent works, asks or waits there, no session or terminal is open, and no `bcode machine run` goes on.
 * No program runs there that an agent or you left running, such as a benchmark. A new machine remembers what runs on
   it, and anything else but Bcode and its agents counts. So does a program that the system started since.
@@ -1284,7 +1285,8 @@ With a [broker](../auth-broker-plugin/README.md), `create` gives each machine it
 connects Claude Code, Codex and Git to it, so there is nothing to sign in to. The machine holds no
 lasting credential. The broker lists it under its provider's identifier, as in
 `list --json`. `delete` ends its access first. `setup` repeats all of this with a new identity, for
-example after a failure.
+example after a failure. A machine that uses nothing of the broker any more, as after
+`setup NAME --sign-in '*=none'`, loses its access and its identity.
 
 ## Claude Code on your subscription
 

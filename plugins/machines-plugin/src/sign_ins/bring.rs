@@ -156,15 +156,18 @@ impl Bringing {
     }
 
     /// Bring what is missing or changed, and take back what the machine should no longer have. `again`
-    /// brings all of it, as when the machine is set up. What goes wrong is told and stops nothing: the
+    /// brings all of it, as when the machine is set up. What it lacks is told and stops nothing: the
     /// machine is of use without it.
+    ///
+    /// # Errors
+    /// When it may still have what it should no longer have. Everything else is done then.
     pub async fn bring(
         &self,
         provider: &Provider<'_>,
         machine: &Machine,
         record: &mut Record,
         again: bool,
-    ) {
+    ) -> Result<(), String> {
         let tell = |text: &str| eprintln!("{}: {text}", machine.name);
         for problem in &self.all.problems {
             tell(problem);
@@ -209,8 +212,16 @@ impl Bringing {
                     continue;
                 }
             }
-            if planned.way == Way::Relay && !again {
-                // Only setting it up gives it access to one more credential of the broker.
+            let may_use = |credential| {
+                record
+                    .brokered
+                    .as_ref()
+                    .is_some_and(|all| all.contains(credential))
+            };
+            if planned.way == Way::Relay && !again && !planned.broker.as_ref().is_some_and(may_use)
+            {
+                // While it is in use, only setting it up gives it access to one more credential of
+                // the broker.
                 // An earlier version may have done so, which nobody noted, so once is enough.
                 if record.told_to_set_up.insert(told.name.clone()) {
                     tell(&format!(
@@ -225,7 +236,7 @@ impl Bringing {
                 tell(&error);
             }
         }
-        self.take_back(provider, machine, record).await;
+        let taken_back = self.take_back(provider, machine, record).await;
         for program in self.programs_there() {
             let name = place::settings_name(&program.told.harness);
             let before = record.sign_ins.get(&name);
@@ -245,6 +256,7 @@ impl Bringing {
                 )),
             }
         }
+        taken_back
     }
 
     /// The programs of the agents that work there.
@@ -291,7 +303,12 @@ impl Bringing {
 
     /// Take back what the rules no longer give it, or nobody is signed in with any more. Where nobody
     /// can say whether somebody is, it stays as long as the rules allow it.
-    async fn take_back(&self, provider: &Provider<'_>, machine: &Machine, record: &mut Record) {
+    async fn take_back(
+        &self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+        record: &mut Record,
+    ) -> Result<(), String> {
         let mut gone = Vec::new();
         for (name, placed) in &record.sign_ins {
             let planned = (self.plan.gets.iter()).any(|planned| planned.found.told.name == *name);
@@ -310,6 +327,7 @@ impl Bringing {
                 gone.push(name.clone());
             }
         }
+        let mut left = Vec::new();
         for name in gone {
             match place::remove(provider, machine, &name).await {
                 Ok(()) => {
@@ -319,10 +337,13 @@ impl Bringing {
                         eprintln!("{}: {error}", machine.name);
                     }
                 }
-                Err(error) => {
-                    eprintln!("{}: {name} may still be there: {error}", machine.name);
-                }
+                Err(error) => left.push(format!("{name} may still be there: {error}")),
             }
+        }
+        if left.is_empty() {
+            Ok(())
+        } else {
+            Err(left.join("; "))
         }
     }
 

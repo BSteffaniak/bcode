@@ -1227,7 +1227,7 @@ async fn set_up_again(
     let wares = Wares::read(settings, provider, record, false).await?;
     wares.may_replace()?;
     wares.agree(provider, &machine, SET_UP, options.yes).await?;
-    wares.set_up(provider, &machine).await?;
+    Box::pin(wares.set_up(provider, &machine)).await?;
     tell_kept(provider, &machine);
     setup::use_new_settings(provider, &machine).await
 }
@@ -1816,16 +1816,37 @@ impl Wares {
         Ok(())
     }
 
-    /// Bring what the agents need there, and tell what they lack.
-    async fn bring(&mut self, provider: &Provider<'_>, machine: &Machine, again: bool) {
+    /// Send a machine that others are copied from all that it needs until it is signed out.
+    async fn send_to_prepare(
+        &mut self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+    ) -> Result<(), String> {
+        let (config, sign_in) = (&self.config, self.sign_in.as_ref());
+        setup::send(provider, machine, config, &self.share, sign_in).await?;
+        let uses = setup::Uses::of(config, sign_in, None);
+        setup::settle_access(provider, machine, config, &uses).await?;
+        setup::finish(provider, machine, config).await?;
+        self.bring(provider, machine, true).await
+    }
+
+    /// Bring what the agents need there, and tell what they lack. Fails when it may still have what it
+    /// should not have.
+    async fn bring(
+        &mut self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+        again: bool,
+    ) -> Result<(), String> {
         let bringing = self.sign_ins.take().unwrap_or_default();
         let record = &mut self.record;
-        Box::pin(bringing.bring(provider, machine, record, again)).await;
+        let brought = Box::pin(bringing.bring(provider, machine, record, again)).await;
         if again || !self.harnesses.is_empty() {
             for text in bringing.lacks(&machine.name) {
                 eprintln!("{}: {}", machine.name, printable_lines(&text));
             }
         }
+        brought
     }
 
     /// The same for a machine that has everything else.
@@ -1833,14 +1854,66 @@ impl Wares {
         mut self,
         provider: &Provider<'_>,
         machine: &Machine,
+        used: Used,
     ) -> Result<(), String> {
         let before = self.record.clone();
         self.complete(provider).await?;
-        self.bring(provider, machine, false).await;
-        if self.record == before {
+        let access = self.settle_access(provider, machine, used).await;
+        let brought = self.bring(provider, machine, false).await;
+        if self.record != before {
+            record::save(provider, machine, &self.record)?;
+        }
+        access.and(brought)
+    }
+
+    /// Note that a machine is about to get other access at the broker, before it does.
+    fn note_access(&mut self, provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+        self.record.brokered = None;
+        let known = record::load(&provider.info.provider_id, machine);
+        let mut now = known.clone().unwrap_or_default();
+        now.brokered = None;
+        if self.config.broker.is_some() {
+            let name = record::new_broker_name(provider, machine);
+            // Later nobody could tell this name from the identifier, also when what follows fails.
+            if name != machine.id {
+                now.broker = Some(name.clone());
+            }
+            self.record.broker = Some(name);
+        }
+        if known.unwrap_or_default() == now {
             return Ok(());
         }
-        record::save(provider, machine, &self.record)
+        record::save(provider, machine, &now)
+    }
+
+    /// Give a machine that is there access to what it uses of the broker now, and to nothing else.
+    /// While it is in use it only loses what it uses no more: a new identity is for its setup.
+    async fn settle_access(
+        &mut self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+        used: Used,
+    ) -> Result<(), String> {
+        let is_free = used == Used::ByNobody;
+        if self.config.broker.is_none() && !is_free {
+            // It may only be out of reach now.
+            return Ok(());
+        }
+        let (config, sign_in) = (&self.config, self.sign_in.as_ref());
+        let broker = setup::Uses::of(config, sign_in, self.sign_ins.as_ref());
+        let has = self.record.brokered.as_ref();
+        // What the broker itself has not got now may come back, and is no choice of the user's.
+        let offers = |one: &String| (config.broker.as_ref()).is_some_and(|it| it.offers(one));
+        let is_less = has.map_or(broker.all.is_empty(), |has| {
+            broker.all.is_subset(has) && has.difference(&broker.all).all(offers)
+        });
+        if has == Some(&broker.all) || !(is_free || is_less) {
+            return Ok(());
+        }
+        self.note_access(provider, machine)?;
+        setup::settle_access(provider, machine, &self.config, &broker).await?;
+        self.record.brokered = Some(broker.all);
+        Ok(())
     }
 
     /// The same as [`Self::look`], and tell the user about it.
@@ -1972,17 +2045,7 @@ impl Wares {
 
     async fn set_up(mut self, provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
         self.complete(provider).await?;
-        if self.config.broker.is_some() {
-            let name = record::new_broker_name(provider, machine);
-            // Later nobody could tell this name from the identifier, also when what follows fails.
-            if name != machine.id && self.record.broker.as_ref() != Some(&name) {
-                let known = record::load(&provider.info.provider_id, machine);
-                let mut known = known.unwrap_or_default();
-                known.broker = Some(name.clone());
-                record::save(provider, machine, &known)?;
-            }
-            self.record.broker = Some(name);
-        }
+        self.note_access(provider, machine)?;
         self.giving(provider, machine)?;
         let (config, sign_in) = (&self.config, self.sign_in.as_ref());
         let install = install::ensure(provider, machine, config.bcode.as_deref());
@@ -1997,12 +2060,23 @@ impl Wares {
             let (installed, given) = join(install, settings).await;
             installed.and(given)?;
         }
-        let finish = setup::finish(provider, machine, config, sign_in, self.sign_ins.as_ref());
-        timing::of("access", finish).await?;
-        self.bring(provider, machine, true).await;
+        let uses = setup::Uses::of(config, sign_in, self.sign_ins.as_ref());
+        let access = async {
+            let access = setup::settle_access(provider, machine, config, &uses).await;
+            // What it should no longer have goes whether or not the broker answers.
+            if access.is_err() && !uses.all.is_empty() {
+                return access.map(Ok);
+            }
+            setup::finish(provider, machine, config).await?;
+            Ok(access)
+        };
+        let access = timing::of("access", Box::pin(access)).await?;
+        self.record.brokered = access.is_ok().then_some(uses.all);
+        let brought = self.bring(provider, machine, true).await;
         Box::pin(credentials::given(provider, machine, &mut self.record)).await;
         self.note_none(false);
-        record::save(provider, machine, &self.record)
+        record::save(provider, machine, &self.record)?;
+        access.and(brought)
     }
 
     /// Where nobody noted settings that stay with the machine, note that it has none, now that it has
@@ -2027,6 +2101,7 @@ impl Wares {
         provider: &Provider<'_>,
         machine: &Machine,
         agreed: &Agreed,
+        used: Used,
     ) -> Result<bool, String> {
         self.may_replace()?;
         self.complete(provider).await?;
@@ -2045,11 +2120,29 @@ impl Wares {
         if shares {
             setup::use_new_settings(provider, machine).await?;
         }
-        self.bring(provider, machine, false).await;
+        let access = self.settle_access(provider, machine, used).await;
+        let brought = self.bring(provider, machine, false).await;
         Box::pin(credentials::given(provider, machine, &mut self.record)).await;
         record::save(provider, machine, &self.record)?;
+        access.and(brought)?;
+        let github = Slot::Github.kind();
+        let has_github = (self.record.holds.get(github)).is_none_or(|holds| !holds.is_empty());
+        if !whole && used == Used::ByNobody && self.share.github.is_none() && has_github {
+            return Err(
+                "it may still have a sign-in to GitHub, as files with it were changed there"
+                    .to_owned(),
+            );
+        }
         Ok(whole)
     }
+}
+
+/// Whether somebody may work on a machine while it is brought up to date.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Used {
+    Perhaps,
+    /// Work comes there afterwards, and only if that went well.
+    ByNobody,
 }
 
 /// What a question says is done when a machine is set up.
@@ -2084,14 +2177,47 @@ pub(crate) async fn refresh_one(
     machine: &Machine,
     harnesses: impl IntoIterator<Item = &str>,
 ) {
-    let harnesses: BTreeSet<_> = harnesses.into_iter().map(str::to_owned).collect();
+    let harnesses = harnesses.into_iter().map(str::to_owned).collect();
+    let used = Used::Perhaps;
+    let done = bring_up_to_date(client, settings, provider, machine, harnesses, used).await;
+    if let Err(error) = done {
+        eprintln!("{} was not brought up to date: {error}", machine.name);
+    }
+}
+
+/// The same for a machine that nobody uses, before other work goes there. It also gets access to what
+/// it uses of the broker since.
+///
+/// # Errors
+/// When it is not up to date, so that it may have a sign-in that is not for that work.
+pub(crate) async fn refresh_unused(
+    client: &BcodeClient,
+    settings: &Settings,
+    provider: &Provider<'_>,
+    machine: &Machine,
+    harnesses: impl IntoIterator<Item = &str>,
+) -> Result<(), String> {
+    let harnesses = harnesses.into_iter().map(str::to_owned).collect();
+    let used = Used::ByNobody;
+    let done = bring_up_to_date(client, settings, provider, machine, harnesses, used).await;
+    done.map_err(|error| format!("{} was not brought up to date: {error}", machine.name))
+}
+
+async fn bring_up_to_date(
+    client: &BcodeClient,
+    settings: &Settings,
+    provider: &Provider<'_>,
+    machine: &Machine,
+    harnesses: BTreeSet<String>,
+    used: Used,
+) -> Result<(), String> {
     let name = &machine.name;
     let _used = rest::using(&provider.info.provider_id, &machine.id);
     let Some(mut record) = record::load(&provider.info.provider_id, machine) else {
-        return;
+        return Ok(());
     };
     if machine.state != MachineState::Running {
-        return;
+        return Ok(());
     }
     // It may have been given more time by other means.
     if (record.work.as_ref())
@@ -2100,32 +2226,28 @@ pub(crate) async fn refresh_one(
         keep_work(client, settings, provider, machine).await;
     }
     if let Err(error) = Box::pin(credentials::catch_up(provider, machine, &mut record)).await {
-        eprintln!("{name} may still have an old credential: {error}");
+        let error = format!("it may still have an old credential: {error}");
+        if used == Used::ByNobody {
+            return Err(error);
+        }
+        eprintln!("{name}: {error}");
     }
     // One that may have a copy now, after the user had said no, gets it with everything else.
     let sent = (record.sent.clone()).filter(|_| !may_copy_github_now(&record));
-    let result = match Wares::read(settings, provider, record, false).await {
-        Ok(mut wares) if wares.record.sent == sent => {
-            if let Some(text) = kept_briefly(name, &wares.record) {
-                eprintln!("{text}");
-            }
-            wares.harnesses = harnesses;
-            Box::pin(wares.bring_alone(provider, machine)).await
+    let mut wares = Wares::read(settings, provider, record, false).await?;
+    wares.harnesses = harnesses;
+    if wares.record.sent == sent {
+        if let Some(text) = kept_briefly(name, &wares.record) {
+            eprintln!("{text}");
         }
-        Ok(mut wares) => {
-            wares.harnesses = harnesses;
-            eprintln!("{name}: sending what changed in your settings");
-            let sent = wares.send(provider, machine, &Agreed::nothing()).await;
-            if sent == Ok(true) {
-                tell_kept(provider, machine);
-            }
-            sent.map(drop)
-        }
-        Err(error) => Err(error),
-    };
-    if let Err(error) = result {
-        eprintln!("{name} was not brought up to date: {error}");
+        return Box::pin(wares.bring_alone(provider, machine, used)).await;
     }
+    eprintln!("{name}: sending what changed in your settings");
+    let nothing = Agreed::nothing();
+    if Box::pin(wares.send(provider, machine, &nothing, used)).await? {
+        tell_kept(provider, machine);
+    }
+    Ok(())
 }
 
 /// What was changed on a machine, and sending the settings again would replace, by its path.
@@ -2210,7 +2332,10 @@ async fn sync(
                 let nothing = Agreed::nothing();
                 let agreed = before.as_ref().or_else(|| agreed.get(&key));
                 let agreed = agreed.unwrap_or(&nothing);
-                if wares.send(provider, &machine, agreed).await? {
+                if wares
+                    .send(provider, &machine, agreed, Used::Perhaps)
+                    .await?
+                {
                     Ok(kept(&machine.name, &own, as_given))
                 } else {
                     Err("it has not got everything".to_owned())
@@ -2594,13 +2719,8 @@ async fn prepare(
     if let Err(error) = &installed {
         eprintln!("{name} has no Bcode yet, unless a layer brings it: {error}");
     }
-    let (config, sign_in) = (&wares.config, wares.sign_in.as_ref());
-    let mut result = setup::send(owner, &machine, config, &wares.share, sign_in).await;
+    let mut result = Box::pin(wares.send_to_prepare(owner, &machine)).await;
     if result.is_ok() {
-        result = setup::finish(owner, &machine, config, sign_in, None).await;
-    }
-    if result.is_ok() {
-        wares.bring(owner, &machine, true).await;
         result = layers::apply(owner, &machine, &layers, runs(again)).await;
     }
     if result.is_ok() && installed.is_err() {
@@ -3182,7 +3302,7 @@ impl Made<'_, '_> {
                 timing::of("saving", keep).await;
             }
         };
-        join(self.bring_project(settings, here, chosen), keep)
+        join(Box::pin(self.bring_project(settings, here, chosen)), keep)
             .await
             .0
     }
@@ -4144,7 +4264,8 @@ async fn equip(
     wanted: &[String],
 ) -> Result<(), String> {
     let name = &machine.name;
-    wares.set_up(provider, machine).await.map_err(|error| {
+    let set_up = Box::pin(wares.set_up(provider, machine));
+    set_up.await.map_err(|error| {
         format!(
             "{name} was created but not set up: {error}\n\
              Try again with `bcode machine setup {name}`{}.",
@@ -4198,7 +4319,7 @@ async fn add(providers: &Providers<'_>, settings: &Settings, arguments: Add) -> 
         .await?;
     let set_up = async {
         wares.agree(provider, &machine, SET_UP, yes).await?;
-        wares.set_up(provider, &machine).await
+        Box::pin(wares.set_up(provider, &machine)).await
     };
     set_up.await.map_err(|error| {
         format!(
@@ -5271,6 +5392,10 @@ mod list_tests;
 #[cfg(test)]
 #[path = "life_tests.rs"]
 mod life_tests;
+
+#[cfg(test)]
+#[path = "access_tests.rs"]
+mod access_tests;
 
 #[cfg(test)]
 #[path = "several_tests.rs"]

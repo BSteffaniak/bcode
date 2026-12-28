@@ -56,6 +56,9 @@ pub struct Record {
     /// What it is called at the broker, where it was given access. It stays when the machine is
     /// renamed, and with that its identifier may change. The identifier, when this is not told.
     pub broker: Option<String>,
+    /// The broker's credentials that it may use. Nobody noted that in records of earlier versions, and
+    /// nobody knows it while that changes.
+    pub brokered: Option<BTreeSet<String>>,
     /// Kind of machine.
     pub profile: Option<String>,
     /// What was chosen for Claude Code on this machine alone.

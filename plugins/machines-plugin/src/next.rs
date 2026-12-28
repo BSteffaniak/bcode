@@ -5,7 +5,7 @@
 //! is the work saved and put there. The old machine has its name until the new one has the work.
 use crate::{
     carry::{all_saved, allowed_copies, forget_work, lacking, like, put_back},
-    cli::{Continue, able_to_replace, refresh_one, settings_of},
+    cli::{Continue, able_to_replace, refresh_unused, settings_of},
     config::Settings,
     find::find,
     placement::{
@@ -97,8 +97,13 @@ fn ask_for(settings: &Settings, work: &Work, record: &Record, now: u64) -> Resul
     Ok(())
 }
 
-/// What the user chose for the sign-ins of the old machine holds for the new one.
+/// What the user chose for the old machine holds for the new one: its profile, which decides about
+/// sign-ins too, the sign-ins themselves, and the settings that were given to it alone.
 fn take_choices(new: &mut Record, old: &Record) {
+    new.profile.clone_from(&old.profile);
+    if old.layer.is_some() {
+        new.layer.clone_from(&old.layer);
+    }
     new.claude = old.claude;
     new.ways.clone_from(&old.ways);
     new.may_copy.extend(allowed_copies(old));
@@ -370,7 +375,7 @@ impl Moving<'_, '_> {
             Next::Unasked => ask_for(self.settings, work, &record, now),
             Next::Ready(next) => {
                 leave(there, &mut record, in_use, false, now).await?;
-                self.onto(record, Some(there), &next).await
+                Box::pin(self.onto(record, Some(there), &next)).await
             }
             Next::Gone => self.stops(record),
             _ if has_time => Ok(()),
@@ -396,7 +401,7 @@ impl Moving<'_, '_> {
         }
         match self.next() {
             Next::Unasked => ask_for(self.settings, self.work, &record, now),
-            Next::Ready(next) => self.onto(record, None, &next).await,
+            Next::Ready(next) => Box::pin(self.onto(record, None, &next)).await,
             Next::Gone => self.stops(record),
             Next::Waits(_) | Next::Starting | Next::Unclear(_) | Next::NeedsUser(_) => Ok(()),
         }
@@ -414,7 +419,7 @@ impl Moving<'_, '_> {
     }
 
     /// The new machine was made while the old one was in use. Since then the user may have chosen other
-    /// sign-ins for that one or in the settings, or used another agent there.
+    /// sign-ins or another profile for that one, changed the settings, or used another agent there.
     async fn bring_up_to_date(
         &self,
         old: &Record,
@@ -427,9 +432,8 @@ impl Moving<'_, '_> {
             record::save(provider, machine, &new)?;
         }
         let harnesses = old.harnesses.iter().map(String::as_str);
-        let refreshed = refresh_one(self.client, self.settings, provider, machine, harnesses);
-        Box::pin(refreshed).await;
-        Ok(())
+        let refreshed = refresh_unused(self.client, self.settings, provider, machine, harnesses);
+        Box::pin(refreshed).await
     }
 
     /// Put the work onto the new machine, which has the name of the old one from then on.

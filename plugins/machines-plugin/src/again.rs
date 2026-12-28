@@ -1,7 +1,7 @@
 //! A machine that is there already, for the next task of its project. Nothing is taken that anybody
 //! may still need: what a look does not tell counts as no.
 use crate::{
-    cli::{Create, now, printable, refresh_one},
+    cli::{Create, now, printable, refresh_unused},
     config::{self, AgentConfig, Settings},
     find::Answers,
     look::{self, checkout},
@@ -238,7 +238,7 @@ impl There<'_, '_> {
             && (*its == AgentConfig::default() || *its == fresh.agent)
             && self.record.instructions.is_empty()
             && !self.record.plain
-            && fresh.claude.is_none_or(|it| self.record.claude == Some(it))
+            && self.record.claude == fresh.claude
             && self.record.ways == fresh.sign_in.iter().cloned().collect()
             && self.record.layer.as_deref().unwrap_or_default().is_empty();
         if !is_alike {
@@ -505,6 +505,17 @@ async fn look_at(one: &There<'_, '_>) -> Result<(), Against> {
     judged(&output)
 }
 
+/// About how long that is.
+fn in_words(seconds: u64) -> String {
+    let left = seconds.div_ceil(60);
+    match (left / 60, left % 60) {
+        (0, minutes) => format!("{minutes} minutes"),
+        (1, 0..15) => "1 hour".to_owned(),
+        (hours, 0..45) => format!("{hours} hours"),
+        (hours, _) => format!("{} hours", hours + 1),
+    }
+}
+
 /// Claim a machine, see to its time, and look at it. Whatever is against it leaves it as it was.
 async fn try_one<'b, 'a>(
     client: &BcodeClient,
@@ -582,18 +593,17 @@ async fn try_one<'b, 'a>(
     let (_, machine) = rest::keep_running(provider, &machine, For::Agent)
         .await
         .map_err(Against::from)?;
+    let refreshed = refresh_unused(client, settings, provider, &machine, harness);
+    if let Err(error) = Box::pin(refreshed).await {
+        provider.leave(&one.machine.id);
+        return Err(Against::from(printable(&error)));
+    }
     let left = if lasts {
         one.ends().unwrap_or(until)
     } else {
         until
     };
-    let left = left.saturating_sub(now()).div_ceil(60);
-    let left = match (left / 60, left % 60) {
-        (0, minutes) => format!("{minutes} minutes"),
-        (1, 0..15) => "1 hour".to_owned(),
-        (hours, 0..45) => format!("{hours} hours"),
-        (hours, _) => format!("{} hours", hours + 1),
-    };
+    let left = in_words(left.saturating_sub(now()));
     let size = start
         .and_then(|start| start.size)
         .filter(|size| !size.is_empty());
@@ -608,7 +618,6 @@ async fn try_one<'b, 'a>(
         machine.name,
         printable(&format!("{whose}{size}"))
     );
-    refresh_one(client, settings, provider, &machine, harness).await;
     Ok(Taken {
         provider,
         machine,

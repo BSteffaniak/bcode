@@ -29,7 +29,7 @@ credential, this one finds, places and removes what an agent signs in with.
 
 | Way | What the machine has | Ended by |
 | --- | --- | --- |
-| `relay` | its own access to the user's broker, and no secret of the service | removing the machine at the broker |
+| `relay` | its own access to the user's broker, and no secret of the service | removing the machine at the broker, which also happens when it uses nothing of it any more |
 | `token` | a credential made for machines | its service, through `machine-credential/v1` |
 | `copy` | the same secret as this computer | signing out here |
 
@@ -91,4 +91,6 @@ It asks no service unless `--check` is given.
   rules hold for them, but the machines plugin still places, replaces and ends these two itself. It knows
   these two by name, and no other.
 * What a machine may have is noted before it is sent, so that a failure or an interruption hides nothing.
+* A machine that is used again or takes over work is brought up to date first. When something may still be
+  there that it should not have, the work does not go there.
 * An older Bcode ignores the new records. A newer one takes over what an older one placed.

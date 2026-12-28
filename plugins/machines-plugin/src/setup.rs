@@ -13,6 +13,7 @@ use crate::{
 use bcode_broker_models::BrokerGrantRequest;
 use bcode_machine_models::Machine;
 use std::{
+    collections::BTreeSet,
     fmt::Write as _,
     path::{Component, Path},
     process::Stdio,
@@ -252,51 +253,114 @@ pub async fn send(
     Ok(())
 }
 
-/// Finish a machine that has Bcode, and what [`send`] sends. Repeating it gives the machine a new
-/// identity at the broker and ends the access of its earlier one, which is also how a copied machine
-/// gets its own.
-pub async fn finish(
+/// The credentials of the broker that a machine uses.
+#[derive(Debug, Default)]
+pub struct Uses {
+    claude: Option<String>,
+    github: Option<String>,
+    /// With those of other sign-ins.
+    pub all: BTreeSet<String>,
+}
+
+impl Uses {
+    /// The broker gives a machine only what the machine uses.
+    pub fn of(
+        config: &MachinesConfig,
+        sign_in: Option<&SignIn>,
+        sign_ins: Option<&Bringing>,
+    ) -> Self {
+        let broker = config.broker.as_ref();
+        let claude = broker
+            .and_then(|broker| broker.claude.clone())
+            .filter(|_| sign_in == Some(&SignIn::Broker));
+        let github = broker
+            .and_then(|broker| broker.github.clone())
+            .filter(|_| github::brokered(config));
+        let mut all: BTreeSet<_> = claude.iter().chain(&github).cloned().collect();
+        let others = sign_ins.into_iter().flat_map(Bringing::broker_credentials);
+        all.extend(others.cloned());
+        Self {
+            claude,
+            github,
+            all,
+        }
+    }
+}
+
+/// Give a machine that has Bcode access to what it uses of the broker, and to nothing else.
+/// Repeating it gives the machine a new identity there and ends the access of its earlier one, which
+/// is also how a copied machine gets its own. One that uses nothing has no access and no identity.
+pub async fn settle_access(
     provider: &Provider<'_>,
     machine: &Machine,
     config: &MachinesConfig,
-    sign_in: Option<&SignIn>,
-    sign_ins: Option<&Bringing>,
+    uses: &Uses,
 ) -> Result<(), String> {
     if let Some(settings) = &config.broker
         && !settings.names_any()
     {
         return Err("the broker settings name no credential to use".to_owned());
     }
-    // The broker gives a machine only what the machine uses.
-    let broker_settings = config.broker.as_ref();
-    let claude = broker_settings
-        .and_then(|settings| settings.claude.as_ref())
-        .filter(|_| sign_in == Some(&SignIn::Broker));
-    let github = broker_settings
-        .and_then(|settings| settings.github.as_ref())
-        .filter(|_| github::brokered(config));
-    let mut credentials: Vec<_> = [claude, github].into_iter().flatten().collect();
-    credentials.extend(sign_ins.into_iter().flat_map(Bringing::broker_credentials));
-    credentials.sort();
-    credentials.dedup();
-    if let Some(settings) = broker_settings.filter(|_| !credentials.is_empty()) {
-        let name = record::new_broker_name(provider, machine);
-        let output = remote(
-            provider,
-            machine,
-            &login(&init_command(&settings.url, &name)),
-            &[],
-        )
-        .await?;
-        // A login shell may print greetings first.
-        let key = output.lines().next_back().unwrap_or_default();
-        admit(provider, machine, settings, &name, key, &credentials).await?;
-        // Other agents are pointed at it by what brings their sign-ins.
-        if claude.is_some() || github.is_some() {
-            let connect = connect_command(claude, github);
-            remote(provider, machine, &login(&connect), &[]).await?;
-        }
+    let Some(settings) = config.broker.as_ref().filter(|_| !uses.all.is_empty()) else {
+        return leave_broker(provider, machine, config).await;
+    };
+    let name = record::new_broker_name(provider, machine);
+    let init = login(&init_command(&settings.url, &name));
+    let output = remote(provider, machine, &init, &[]).await?;
+    // A login shell may print greetings first.
+    let key = output.lines().next_back().unwrap_or_default();
+    let credentials: Vec<_> = uses.all.iter().collect();
+    admit(provider, machine, settings, &name, key, &credentials).await?;
+    // Other agents are pointed at it by what brings their sign-ins.
+    if uses.claude.is_some() || uses.github.is_some() {
+        let connect = connect_command(uses.claude.as_ref(), uses.github.as_ref());
+        remote(provider, machine, &login(&connect), &[]).await?;
     }
+    Ok(())
+}
+
+/// Separates an answer from what a login shell prints first.
+const HAS_IDENTITY: &str = "--- broker identity: yes";
+
+/// End the access of a machine and delete its identity, if it has one. That goes last, so that
+/// another attempt finds it when the broker did not answer.
+async fn leave_broker(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    config: &MachinesConfig,
+) -> Result<(), String> {
+    let name = record::broker_name(&provider.info.provider_id, machine);
+    let is_ours = match (provider.info.existing, name) {
+        (false, _) => String::new(),
+        // One that the user made there with the program is theirs.
+        (true, Some(name)) => {
+            let name = quote(&format!("\"name\":\"{name}\""));
+            format!(" && grep -qF -e {name} {IDENTITY}")
+        }
+        (true, None) => return Ok(()),
+    };
+    let look = format!("if [ -e {IDENTITY} ]{is_ours}; then echo '{HAS_IDENTITY}'; fi");
+    let answer = remote(provider, machine, &login(&look), &[]).await?;
+    if !answer.lines().any(|line| line == HAS_IDENTITY) {
+        return Ok(());
+    }
+    if let Some(note) = disconnect(provider, machine, config).await? {
+        eprintln!("{}: {note}", machine.name);
+    }
+    forget_identity(provider, machine).await
+}
+
+async fn forget_identity(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+    let forget = login(&format!("rm -f {IDENTITY}"));
+    remote(provider, machine, &forget, &[]).await.map(drop)
+}
+
+/// Run the user's script on a machine that has everything else.
+pub async fn finish(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    config: &MachinesConfig,
+) -> Result<(), String> {
     if let Some(script) = &config.setup {
         let script = config::local_path(script)?;
         let script = std::fs::read(&script)
@@ -375,8 +439,7 @@ pub async fn sign_out(
     if let Some(note) = disconnect(provider, machine, config).await? {
         eprintln!("{}: {note}", machine.name);
     }
-    let forget = login(&format!("rm -f {IDENTITY}"));
-    remote(provider, machine, &forget, &[]).await.map(drop)
+    forget_identity(provider, machine).await
 }
 
 /// End the machine's broker access. Without a broker there is none to end. Returns what the user

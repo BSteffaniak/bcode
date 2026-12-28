@@ -323,7 +323,8 @@ async fn an_agent_that_is_chosen_later_gets_its_program_and_sign_in_after_one_qu
     // No agent is chosen: nothing is needed, and nothing is asked.
     let none = Bringing::settle(provider, &limits, &shared, &mut record, [], not_asked);
     let none = none.await.expect("settled");
-    none.bring(provider, &machine, &mut record, false).await;
+    let brought = none.bring(provider, &machine, &mut record, false).await;
+    brought.expect("brought");
     assert!(!key.exists() && !program.exists());
 
     let agents = Some("agent");
@@ -339,14 +340,16 @@ async fn an_agent_that_is_chosen_later_gets_its_program_and_sign_in_after_one_qu
         },
     );
     let asked = asked.await.expect("settled");
-    asked.bring(provider, &machine, &mut record, false).await;
+    let brought = asked.bring(provider, &machine, &mut record, false).await;
+    brought.expect("brought");
     assert_eq!(std::fs::read_to_string(&key).expect("key"), SECRET);
     assert!(program.exists() && asked.lacks("web").is_empty());
 
     // The answer and the agent stay with the machine.
     let again = Bringing::settle(provider, &limits, &shared, &mut record, [], not_asked);
     let again = again.await.expect("settled");
-    again.bring(provider, &machine, &mut record, true).await;
+    let brought = again.bring(provider, &machine, &mut record, true).await;
+    brought.expect("brought");
     assert!(key.exists());
     assert_eq!(std::fs::read_to_string(&program).expect("once"), "x\n");
 
@@ -354,7 +357,8 @@ async fn an_agent_that_is_chosen_later_gets_its_program_and_sign_in_after_one_qu
     let rule = config("sign_ins.agent-key.ways = []");
     let gone = Bringing::settle(provider, &limits, &rule, &mut record, [], not_asked);
     let gone = gone.await.expect("settled");
-    gone.bring(provider, &machine, &mut record, false).await;
+    let brought = gone.bring(provider, &machine, &mut record, false).await;
+    brought.expect("brought");
     assert!(!key.exists() && !record.sign_ins.contains_key("agent-key"));
 }
 
@@ -379,7 +383,8 @@ async fn a_copy_that_was_refused_is_not_made_and_told_with_the_command_that_allo
         |_, _| Word::No,
     );
     let no = no.await.expect("settled");
-    no.bring(provider, &machine, &mut record, false).await;
+    let brought = no.bring(provider, &machine, &mut record, false).await;
+    brought.expect("brought");
     assert!(!fleet.home("web").join(".agent/key").exists());
     let lacks = no.lacks("web").join(" ");
     assert!(lacks.contains("bcode accounts allow agent-key"), "{lacks}");
@@ -437,7 +442,8 @@ async fn brought(
     let mut settled = settled.await.expect("settled");
     settled.is_new = is_new;
     let machine = crate::find::tests::machine("web", "web");
-    settled.bring(provider, &machine, record, true).await;
+    let brought = settled.bring(provider, &machine, record, true).await;
+    brought.expect("brought");
     let has = fleet.home("web").join(".agent/key").exists();
     (has, settled.told_of_held(), settled.lacks("web").len())
 }
@@ -589,6 +595,8 @@ struct Web {
     is_off: bool,
     record: crate::record::Record,
     chosen: Vec<&'static str>,
+    /// How the last attempt ended.
+    done: Result<(), String>,
     _records: tempfile::TempDir,
 }
 
@@ -604,6 +612,7 @@ impl Web {
             is_off: false,
             record: crate::record::Record::default(),
             chosen: vec!["agent"],
+            done: Ok(()),
             _records: directory,
         }
     }
@@ -636,9 +645,8 @@ impl Web {
         let settled = Bringing::settle(provider, &limits, &config, &mut self.record, chosen, once);
         let settled = settled.await.expect("settled");
         let machine = crate::find::tests::machine("web", "web");
-        settled
-            .bring(provider, &machine, &mut self.record, again)
-            .await;
+        let record = &mut self.record;
+        self.done = settled.bring(provider, &machine, record, again).await;
     }
 }
 
@@ -814,4 +822,26 @@ async fn what_needs_a_setup_is_told_once() {
     web.agent.here = Some((SignInState::SignedIn, "two"));
     web.bring(&broker, false).await;
     assert_eq!(web.record, before);
+}
+
+#[tokio::test]
+async fn the_broker_is_used_without_setup_where_the_machine_has_access_already() {
+    let mut web = Web::new();
+    web.agent.relays = true;
+    let relay = COPY_OR_BROKER.replace("\"copy\", ", "");
+    web.bring(&relay, false).await;
+    assert_eq!(noted(), None);
+    assert!(web.record.told_to_set_up.contains("agent-key"));
+    web.record.brokered = Some(["team".to_owned()].into());
+    web.bring(&relay, false).await;
+    assert_eq!(noted().expect("noted").way, Some(Way::Relay));
+    assert!(web.record.told_to_set_up.is_empty());
+
+    // Whoever goes on with it hears of what could not be taken back.
+    let remove = ".config/bcode/machine/sign-ins/agent-key/remove";
+    web.fleet.write("web", remove, "exit 1\n");
+    web.bring(NONE, false).await;
+    let error = web.done.clone().expect_err("it is still there");
+    assert!(error.contains("agent-key may still be there"), "{error}");
+    assert!(noted().is_some());
 }

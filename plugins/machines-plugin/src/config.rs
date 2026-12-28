@@ -287,13 +287,18 @@ impl BrokerConfig {
             is_own: true,
         }
     }
-}
 
-impl BrokerConfig {
     /// Whether there is a credential for anything.
     pub fn names_any(&self) -> bool {
         let own = [&self.claude, &self.codex, &self.github];
         own.into_iter().any(Option::is_some) || !self.credentials.is_empty()
+    }
+
+    /// Whether it has a credential of this name.
+    pub fn offers(&self, credential: &str) -> bool {
+        let own = [&self.claude, &self.codex, &self.github];
+        let mut all = own.into_iter().flatten().chain(self.credentials.values());
+        all.any(|one| one == credential)
     }
 
     /// The broker's credential for a sign-in. Those that had a setting of their own keep it.
