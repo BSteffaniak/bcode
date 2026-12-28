@@ -732,6 +732,10 @@ mod tests {
         chat.app.set_managed_execution(session_id);
         chat.app
             .set_managed_instance("antigravity".into(), "bcode.antigravity-harness".into());
+        // Attaching the session replaces the app; the agent stays the same.
+        let mut attached = crate::app::BmuxApp::new_with_history(Some(session_id), &[], &[]);
+        attached.take_cross_session_state_from(&chat.app);
+        chat.app = attached;
         let mut state = open_with(
             &mut chat,
             SourceKey::Native {
