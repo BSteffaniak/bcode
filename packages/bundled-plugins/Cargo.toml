@@ -36,6 +36,7 @@ bcode_fake_provider_plugin              = { workspace = true, optional = true }
 bcode_feedback_plugin                   = { workspace = true, optional = true }
 bcode_file_references_plugin            = { workspace = true, optional = true }
 bcode_filesystem_plugin                 = { workspace = true, optional = true }
+bcode_fly_broker_plugin                 = { workspace = true, optional = true }
 bcode_git_plugin                        = { workspace = true, optional = true }
 bcode_github_agents_plugin              = { workspace = true, optional = true }
 bcode_github_machines_plugin            = { workspace = true, optional = true }
@@ -139,6 +140,7 @@ static-bundled-bedrock-provider-plugin = ["dep:bcode_bedrock_provider_plugin"]
 static-bundled-blims-plugin = ["dep:bcode_blims_plugin"]
 static-bundled-bmux-plugin = ["dep:bcode_bmux_plugin", "bcode_bmux_plugin/tui"]
 static-bundled-boat-plugin = ["dep:bcode_boat_plugin"]
+static-bundled-broker-plugin = ["dep:bcode_broker_plugin"]
 static-bundled-claude-code-plugin = ["dep:bcode_claude_code_plugin"]
 static-bundled-claude-code-session-import-plugin = [
     "dep:bcode_claude_code_session_import_plugin",
@@ -174,6 +176,7 @@ static-bundled-filesystem-plugin = [
     "dep:bcode_filesystem_plugin",
     "bcode_filesystem_plugin/tui",
 ]
+static-bundled-fly-broker-plugin = ["dep:bcode_fly_broker_plugin"]
 static-bundled-git-plugin = ["dep:bcode_git_plugin", "bcode_git_plugin/tui"]
 static-bundled-github-agents-plugin = ["dep:bcode_github_agents_plugin"]
 static-bundled-github-machines-plugin = ["dep:bcode_github_machines_plugin"]
@@ -203,7 +206,6 @@ static-bundled-oracle-plugin = ["dep:bcode_oracle_plugin"]
 static-bundled-page-plugin = ["bcode_page_plugin/tui", "dep:bcode_page_plugin"]
 static-bundled-pi-session-import-plugin = ["dep:bcode_pi_session_import_plugin"]
 static-bundled-s3-store-plugin = ["dep:bcode_s3_store_plugin"]
-static-bundled-broker-plugin = ["dep:bcode_broker_plugin"]
 static-bundled-sprites-plugin = ["dep:bcode_sprites_plugin"]
 static-bundled-ssh-plugin = ["dep:bcode_ssh_plugin"]
 # Every bundled plugin. Hosts that link another Lua (mlua allows one Lua per build, and the
@@ -250,6 +252,7 @@ static-bundled-plugins-without-lua = [
     "static-bundled-boat-plugin",
     "static-bundled-codespaces-plugin",
     "static-bundled-broker-plugin",
+    "static-bundled-fly-broker-plugin",
     "static-bundled-github-agents-plugin",
     "static-bundled-github-machines-plugin",
     "static-bundled-oracle-plugin",

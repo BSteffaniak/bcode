@@ -228,6 +228,10 @@ static-bundled-boat-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-boat-plugin",
 ]
+static-bundled-broker-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-broker-plugin",
+]
 static-bundled-claude-code-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-claude-code-plugin",
@@ -279,6 +283,10 @@ static-bundled-filesystem-plugin = [
     "bcode_bundled_plugins/static-bundled-filesystem-plugin",
     "bcode_cli/static-bundled-filesystem-plugin",
 ]
+static-bundled-fly-broker-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-fly-broker-plugin",
+]
 static-bundled-git-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-git-plugin",
@@ -306,10 +314,6 @@ static-bundled-page-plugin = [
 static-bundled-s3-store-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-s3-store-plugin",
-]
-static-bundled-broker-plugin = [
-    "bundled-plugins",
-    "bcode_bundled_plugins/static-bundled-broker-plugin",
 ]
 static-bundled-sprites-plugin = [
     "bundled-plugins",

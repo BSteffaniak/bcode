@@ -156,6 +156,8 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(auth_broker_provider_plugin());
     #[cfg(feature = "static-bundled-broker-plugin")]
     plugins.push(broker_plugin());
+    #[cfg(feature = "static-bundled-fly-broker-plugin")]
+    plugins.push(fly_broker_plugin());
     #[cfg(feature = "static-bundled-boat-plugin")]
     plugins.push(boat_plugin());
     #[cfg(feature = "static-bundled-codespaces-plugin")]
@@ -268,6 +270,14 @@ fn broker_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_broker_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_broker_plugin::cli_registration)
+}
+
+#[cfg(feature = "static-bundled-fly-broker-plugin")]
+fn fly_broker_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
+        bcode_fly_broker_plugin::PLUGIN_MANIFEST,
+        bcode_fly_broker_plugin::plugin_definition,
+    )
 }
 
 #[cfg(feature = "static-bundled-boat-plugin")]

@@ -1,0 +1,40 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Fly.io as a place for the user's auth broker"
+edition     = { workspace = true }
+keywords    = ["bcode", "broker", "fly", "plugin"]
+license     = { workspace = true }
+name        = "bcode_fly_broker_plugin"
+readme      = "README.md"
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+base64                       = { workspace = true }
+bcode_broker_models          = { workspace = true }
+bcode_machines_plugin        = { workspace = true }
+bcode_model_provider_runtime = { workspace = true }
+bcode_plugin_sdk             = { workspace = true }
+bmux_plugin_sdk              = { workspace = true }
+rand                         = { workspace = true }
+serde                        = { workspace = true, features = ["derive", "std"] }
+serde_json                   = { workspace = true }
+tempfile                     = { workspace = true }
+tokio                        = { workspace = true, features = ["io-util", "process", "time"] }
+toml                         = { workspace = true, features = ["display", "parse"] }
+
+[dev-dependencies]
+bcode_broker_contract_tests = { workspace = true }
+tokio                       = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[features]
+# `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
+# component with one of them; workspace builds never select them.
+default          = []
+dynamic-backend  = []
+dynamic-frontend = []
+fail-on-warnings = []

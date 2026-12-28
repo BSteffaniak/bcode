@@ -1952,6 +1952,7 @@ dependencies = [
  "bcode_feedback_plugin",
  "bcode_file_references_plugin",
  "bcode_filesystem_plugin",
+ "bcode_fly_broker_plugin",
  "bcode_git_plugin",
  "bcode_github_agents_plugin",
  "bcode_github_machines_plugin",
@@ -2834,6 +2835,25 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "bcode_fly_broker_plugin"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "base64 0.22.1",
+ "bcode_broker_contract_tests",
+ "bcode_broker_models",
+ "bcode_machines_plugin",
+ "bcode_model_provider_runtime",
+ "bcode_plugin_sdk",
+ "bmux_plugin_sdk",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 1.2.2+spec-1.1.0",
 ]
 
 [[package]]

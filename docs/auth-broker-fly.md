@@ -4,6 +4,9 @@ One small always-on machine that holds your sign-ins, so that remote machines ne
 does and every setting are in the [plugin's README](../plugins/auth-broker-plugin/README.md). The
 gateway for GitHub Actions is deployed [separately](github-actions-fly.md).
 
+[`bcode broker up --on fly`](../plugins/fly-broker-plugin/README.md) does all of this with one command. The
+steps here are for an image of your own, or a broker that several people run.
+
 ## Set it up
 
 Work in a private directory outside the repository.

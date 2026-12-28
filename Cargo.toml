@@ -61,6 +61,7 @@ members = [
     "plugins/codespaces-plugin",
     "plugins/oracle-plugin",
     "plugins/broker-plugin",
+    "plugins/fly-broker-plugin",
     "plugins/sprites-plugin",
     "plugins/ssh-plugin",
     "plugins/github-agents-plugin",
@@ -352,6 +353,7 @@ bcode_feedback_plugin                   = { version = "0.0.1-alpha.1", default-f
 bcode_file_references_plugin            = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/file-references-plugin" }
 bcode_filesystem_models                 = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/filesystem-plugin/models" }
 bcode_filesystem_plugin                 = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/filesystem-plugin" }
+bcode_fly_broker_plugin                 = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/fly-broker-plugin" }
 bcode_forge                             = { version = "0.0.1-alpha.1", default-features = false, path = "packages/forge" }
 bcode_forge_models                      = { version = "0.0.1-alpha.1", default-features = false, path = "packages/forge/models" }
 bcode_git                               = { version = "0.0.1-alpha.1", default-features = false, path = "packages/git" }

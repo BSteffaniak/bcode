@@ -1,0 +1,20 @@
+id      = "bcode.fly-broker"
+name    = "Bcode Broker on Fly.io"
+version = "0.0.1"
+
+categories = ["remote"]
+
+[[services]]
+class        = "service"
+description  = "Runs an auth broker on Fly.io"
+interface_id = "broker-place/v1"
+name         = "Broker on Fly.io"
+
+[concurrency]
+max  = 4
+type = "limited"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_fly_broker_plugin.dylib"
+type        = "native"
