@@ -19451,7 +19451,7 @@ async fn prepare_model_turn_setup(
     if !has_model_provider(state, selection.provider_plugin_id.as_deref()) {
         return Err(ModelTurnCompletion::with_message(
             ModelTurnOutcome::ProviderUnavailable,
-            "model provider unavailable",
+            "model provider unavailable. Choose another model, or sign in to its provider",
         ));
     }
 
@@ -43304,7 +43304,7 @@ library = "test"
         assert_eq!(completion.outcome, ModelTurnOutcome::ProviderUnavailable);
         assert_eq!(
             completion.message.as_deref(),
-            Some("model provider unavailable")
+            Some("model provider unavailable. Choose another model, or sign in to its provider")
         );
         assert!(current.lock().await.is_none());
         let turn_id = execution_turn_id(&trigger);

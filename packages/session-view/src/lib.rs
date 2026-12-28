@@ -223,6 +223,16 @@ impl LiveReasoningActivity {
     }
 }
 
+/// Whether a turn ended for a reason that the user has to know to go on. A conversation that only
+/// stops would look as if nothing had been sent.
+const fn turn_failed(outcome: bcode_session_models::ModelTurnOutcome) -> bool {
+    use bcode_session_models::ModelTurnOutcome;
+    matches!(
+        outcome,
+        ModelTurnOutcome::Error | ModelTurnOutcome::ProviderUnavailable
+    )
+}
+
 fn stage_reasoning_part(
     id: &str,
     kind: bcode_session_models::ReasoningContentKind,
@@ -3633,6 +3643,11 @@ mod text_update_retention_tests {
                 outcome: bcode_session_models::ModelTurnOutcome::Error,
                 message: Some("failed".into()),
             },
+            SessionEventKind::ModelTurnFinished {
+                turn_id: "turn".into(),
+                outcome: bcode_session_models::ModelTurnOutcome::ProviderUnavailable,
+                message: Some("no model is set up".into()),
+            },
         ];
         for (index, kind) in events.into_iter().enumerate() {
             let event = SessionEvent {
@@ -3695,6 +3710,19 @@ mod text_update_retention_tests {
                     .scalar_capacity_bytes
             );
         }
+        let reasons: Vec<_> = (view.snapshot().transcript.items.iter())
+            .filter_map(|item| match &item.kind {
+                TranscriptViewItemKind::SystemMessage { message } => Some(message.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                "Model turn failed: failed",
+                "Model turn failed: no model is set up"
+            ]
+        );
     }
 
     #[test]
@@ -10710,7 +10738,7 @@ impl SessionView {
         let staged_message = message
             .map(|text| next.try_clone_string(text, 4, limits))
             .transpose()?;
-        let staged_item = if outcome == bcode_session_models::ModelTurnOutcome::Error {
+        let staged_item = if turn_failed(outcome) {
             let text = format_observation_text(
                 format_args!(
                     "Model turn failed: {}",
@@ -12169,7 +12197,7 @@ impl SessionView {
                 self.snapshot.runtime.provider_progress = None;
                 self.snapshot.runtime.last_turn_outcome = Some(*outcome);
                 self.snapshot.runtime.last_turn_message.clone_from(message);
-                if *outcome == bcode_session_models::ModelTurnOutcome::Error {
+                if turn_failed(*outcome) {
                     self.push_item(
                         TranscriptViewItemId::event(event.sequence),
                         event.sequence,
