@@ -79,7 +79,7 @@ fn panels_beside_each_other() {
     insta::assert_snapshot!("beside_180x44", screen(&mut panel));
     panel.keys("ctrl+w 2 ctrl+w z");
     insta::assert_snapshot!("maximized_180x44", screen(&mut panel));
-    panel.keys("escape 0");
+    panel.keys("escape ctrl+w shift+r");
     let title = panel.find(" Work ").expect("title");
     panel.mouse(MouseEventKind::Down(MouseButton::Right), title);
     panel.settle();

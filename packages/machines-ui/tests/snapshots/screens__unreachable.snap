@@ -4,21 +4,21 @@ expression: "screen(&mut Panel::with(fleet, (120, 20)))"
 ---
  Machines  ! 1 no contact                                                                                        ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers ready
-┌ 1 machine, 1 on, by state ─────────────────────────────┤ ▾ ⤢ ├─┐┌ Conversation │ Work │ Load │ Machine │ Costs ─ far ┐
-│ needs somebody 1                                               ││ ! no contact  Old work                             │
-│  ! far                                           no contact 4m ││ It does not answer: connection timed out           │
-│    connection timed out · 3h left · fix/old                    ││ claude-code · opus · fix/old · ~/shop              │
-│                                                                ││ boat.dev · rust · 4 cpu · stops in 3h 20m          │
-│                                                                ││ It cannot be read now.                             │
-│                                                                ││                                                    │
-│                                                                ││                                                    │
-│                                                                ││                                                    │
-│                                                                ││                                                    │
-│                                                                ││                                                    │
-│                                                                ││                                                    │
-│                                                                ││                                                    │
-│                                                                ││                                                    │
-│                                                                ││                                                    │
-│                                                                ││                                                    │
-└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘
- for far │ : all actions · ? help · c create · tab next panel · e extend · ␣ mark · / filter · q quit
+┌ 1 machine, 1 on, by state ───────────────────────┤ ▾ ⤢ ├─┐┌ Conversation │ Work │ Load │ Machine │ Costs ─────── far ┐
+│ needs somebody 1                                         ││ ! no contact  Old work                                   │
+│  ! far                                     no contact 4m ││ It does not answer: connection timed out                 │
+│    connection timed out · 3h left · fix/old              ││ claude-code · opus · fix/old · ~/shop                    │
+│                                                          ││ boat.dev · rust · 4 cpu · stops in 3h 20m                │
+│                                                          ││ It cannot be read now.                                   │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+└──────────────────────────────────────────────────────────┘└──────────────────────────────────────────────────────────┘
+ for far │ : all actions · ? help · ^w arrange panels · c create · tab next panel · e extend · ␣ mark · / filter · q qu…

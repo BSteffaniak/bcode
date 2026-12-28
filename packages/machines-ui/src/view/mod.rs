@@ -10,6 +10,8 @@ mod frame;
 mod list;
 mod scroll;
 
+use std::cell::RefCell;
+
 use std::cell::Cell;
 
 use bcode_machines_ui_models::Standing;
@@ -27,10 +29,13 @@ use bmux_tui::{
 use bmux_tui_components::{
     button::{ButtonComponent, ButtonState},
     key_hint_bar::{KeyHintBarComponent, KeyHintBarPolicy},
-    panel_layout::{ControlsShown, PanelChrome, PanelFeatures, PanelKeymap, PanelLayoutComponent},
+    panel_layout::{
+        ControlsShown, PanelChrome, PanelFeatures, PanelKeymap, PanelLayout, PanelLayoutComponent,
+        Target,
+    },
 };
 
-pub use detail::first_tab;
+pub use detail::{TABS, first_tab, tab_at};
 pub use frame::Frame;
 pub use scroll::Place;
 
@@ -314,7 +319,17 @@ pub fn body_area(ui: &MachinesUi, size: Size) -> Rect {
 
 /// The panels, where the user put them.
 fn machines<'a>(ui: &'a MachinesUi, frame: &'a Frame<'a>) -> Element<'a> {
-    let panels = PanelLayoutComponent::new("machines.panels", &ui.panels.layout)
+    Element::new(panels(ui, frame, &ui.panels.layout))
+}
+
+/// The panels as this `layout` has them.
+pub fn panels<'a>(
+    ui: &'a MachinesUi,
+    frame: &'a Frame<'a>,
+    layout: &'a RefCell<PanelLayout<Pane>>,
+) -> PanelLayoutComponent<'a, Pane> {
+    let stacked = ui.panels.stacked();
+    PanelLayoutComponent::new("machines.panels", layout)
         .features(PanelFeatures::all().controls(ControlsShown::FocusedOrHovered))
         .chrome(PanelChrome::from(ui.styles.theme))
         // The panel's own keymap runs the commands, so that users can change their keys.
@@ -322,8 +337,15 @@ fn machines<'a>(ui: &'a MachinesUi, frame: &'a Frame<'a>) -> Element<'a> {
         .contents(|pane| match pane {
             Pane::Machines => list::pane(ui, frame),
             pane => detail::pane(ui, frame, pane),
-        });
-    Element::new(panels)
+        })
+        // An exchange with a tab would put the machines behind it.
+        .can_drop(move |pane, target| match target {
+            Target::Swap(other) => {
+                let machines = *pane == Pane::Machines || *other == Pane::Machines;
+                !(machines && (stacked.contains(pane) || stacked.contains(other)))
+            }
+            _ => true,
+        })
 }
 
 /// Everything on the screen.

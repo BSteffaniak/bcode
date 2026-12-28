@@ -4,28 +4,28 @@ expression: screen(&mut panel)
 ---
  Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished  ● 1 ◐ 1 ○ 1 ■ 1              ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
-┌ 10 machines, 9 on, by state ───────────────────────────┤ ▾ ⤢ ├─┐┌ Conversation │ Work │ Load │ Machine │ Costs ──────┐
-│ needs somebody 6                                               ││ ? needs you  Fix the cart total                    │
-│  ? cart                                           needs you 4m ││ claude-code · opus · fix/cart · ~/shop             │
-│    shell: cargo publish --dry-run --package shop-cart · 3h lef…││ boat.dev · rust · 4 cpu · stops in 3h 20m          │
-│  ? tests                                          needs you 4m ││ load 41%  memory 37%  disk 35%                     │
-│    Which database should the tests use? · 3h left · fix/tests  ││ ╭─────────────────────────────────────────────────╮│
+┌ 10 machines, 9 on, by state ─────────────────────┤ ▾ ⤢ ├─┐┌ Conversation │ Work │ Load │ Machine │ Costs ────── cart ┐
+│ needs somebody 6                                         ││ ? needs you  Fix the cart total                          │
+│  ? cart                                     needs you 4m ││ claude-code · opus · fix/cart · ~/shop                   │
+│    shell: cargo publish --dry-run --package shop-cart · …││ boat.dev · rust · 4 cpu · stops in 3h 20m                │
+│  ? tests                                    needs you 4m ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%│
+│    Which database should the tests use? · 3h left · fix/…││ ╭───────────────────────────────────────────────────────╮│
 │  ✗ login            ╭ Start work on cart ──────────────────────────────────────────────────────╮                    ││
-│    the model is over│  price not known · ends in 3h                                            │ckage shop-cart     ││
+│    the model is over│  price not known · ends in 3h                                            │shop-cart           ││
 │  ! far              │  What is to be done?                                                     │                    ││
 │    connection timed │  ┌────────────────────────────────────────────────────────────────────┐  │────────────────────╯│
-│  ◌ docs             │  │ Empty: Bcode opens there                                           │  │sion                 │
-│    cargo doc · 3h le│  └────────────────────────────────────────────────────────────────────┘  │cart.                │
+│  ◌ docs             │  │ Empty: Bcode opens there                                           │  │                     │
+│    cargo doc · 3h le│  └────────────────────────────────────────────────────────────────────┘  │                     │
 │  ✓ duo              │  Where                                                                   │                     │
-│    2 agents · 3h lef│  A new machine                                                           │I will sum first and │
-│    ✓ Review the API │    boat.dev                                                    38h left  │e invoice does.      │
+│    2 agents · 3h lef│  A new machine                                                           │ sum first and round │
+│    ✓ Review the API │    boat.dev                                                    38h left  │es.                  │
 │    fix/done         │    GitHub Actions                                   run `gh auth login`  │                     │
 │    ● Add a search fi│  A machine that you have                                                 │                     │
 │    Edit src/search.r│    login · boat.dev, idle                                       3h left  │                     │
 │ working 1           │    tower · Your computers, idle                                          │                     │
 │  ● search           │  › cart · boat.dev, an agent works there                        3h left  │                     │
 │    Edit src/search.r│    docs · boat.dev, an agent works there                        3h left  │                     │
-│ without work 2      │    duo · boat.dev, an agent works there                         3h left  │unding.              │
+│ without work 2      │    duo · boat.dev, an agent works there                         3h left  │.                    │
 │  ◐ fresh            │    search · boat.dev, an agent works there                      3h left  │                     │
 │    its disk arrives │    tests · boat.dev, an agent works there                       3h left  │                     │
 │  ○ tower            │  ▸ More                                                                  │                     │
@@ -33,12 +33,12 @@ expression: screen(&mut panel)
 │ off 1               │                                                                          │                     │
 │  ■ archive          │   Start   Leave                                                          │                     │
 │    off, its disk is ╰──────────────────────────────────────────────────────────────────────────╯                     │
-│                                                                ││                                                    │
-│                                                                ││                                                    │
-│                                                                ││                                                    │
-│                                                                ││                                                    │
-│                                                                ││ ┌─────────────────────────────────────────────────┐│
-│                                                                ││ │ Write to the agent (m)                          ││
-│                                                                ││ └─────────────────────────────────────────────────┘│
-└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││ ┌───────────────────────────────────────────────────────┐│
+│                                                          ││ │ Write to the agent (m)                                ││
+│                                                          ││ └───────────────────────────────────────────────────────┘│
+└──────────────────────────────────────────────────────────┘└──────────────────────────────────────────────────────────┘
 ⏎ start · tab next field · esc leave · shift+⏎ new line

@@ -9,7 +9,7 @@ use bmux_tui::{
     chrome::Border,
     component::{Element, LayoutId},
     composition::{Column, Flex, HitArea, Keyed, Padding, Row, SizeBox, Surface, TextBlock},
-    geometry::{Insets, Rect},
+    geometry::{Insets, Point, Rect},
     style::Modifier,
     text::{Line, Span, Text, TextWrap},
 };
@@ -185,7 +185,7 @@ pub fn views(
 /// The tabs of all panels that are open, for where only one of them has room.
 fn tabs(ui: &MachinesUi) -> Vec<TabItem<'static>> {
     let open = ui.panels.open();
-    let tabs = TABS.into_iter().zip(&open);
+    let tabs = TAB_IDS.into_iter().zip(&open);
     tabs.map(|(id, pane)| TabItem::rich(id, label(ui, pane)))
         .collect()
 }
@@ -206,6 +206,18 @@ pub fn first_tab(ui: &MachinesUi, front: usize, width: u16) -> usize {
     };
     let fits = |place: &Rect| end - place.x <= width;
     places.iter().position(fits).unwrap_or(front).min(front)
+}
+
+/// The bar with the tabs, where only one panel has room.
+pub const TABS: &str = "machines.tabs";
+
+/// Which of all open panels has its tab at `point`, with the tabs drawn in `bar`.
+pub fn tab_at(ui: &MachinesUi, bar: Rect, point: Point) -> Option<usize> {
+    let tabs = tabs(ui).split_off(ui.first_tab);
+    let places = TabBar::new(&tabs).policy(tab_policy()).hit_rects(bar);
+    let mut places = places.iter();
+    let tab = places.position(|place| bar.contains(point) && place.contains(point))?;
+    Some(ui.first_tab + tab)
 }
 
 impl PanelView {
@@ -382,7 +394,7 @@ fn label(ui: &MachinesUi, pane: &Pane) -> Line {
 }
 
 /// What tells the tabs apart, for as many panels as there can be.
-const TABS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+const TAB_IDS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
 /// Which machine this is about, and which of several agents there.
 fn position(ui: &MachinesUi, machine: &MachineStatus, agent: Option<&AgentStatus>) -> Line {
@@ -1082,7 +1094,7 @@ pub fn pane<'a>(ui: &'a MachinesUi, frame: &'a Frame<'a>, pane: &Pane) -> PanelC
     if !view.tabs.is_empty() && !view.whole_ask {
         column = column.child(
             SizeBox::new(
-                TabBarComponent::new("machines.tabs", &view.tabs, &ui.tabs)
+                TabBarComponent::new(TABS, &view.tabs, &ui.tabs)
                     .policy(tab_policy())
                     .styles(styles.tabs),
             )
@@ -1116,6 +1128,8 @@ pub fn pane<'a>(ui: &'a MachinesUi, frame: &'a Frame<'a>, pane: &Pane) -> PanelC
         on_pane(ui, Padding::new(Insets::new(0, 0, 0, 1), column)),
     )
     .right_title(view.note.clone())
+    // The names of the panels behind it matter more than the buttons, which keys and a menu do too.
+    .min_title_width(u16::MAX)
 }
 
 fn vitals_strip<'a>(ui: &'a MachinesUi, vitals: &'a [Vital]) -> Element<'a> {

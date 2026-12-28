@@ -2,14 +2,14 @@
 mod support;
 
 use bcode_machines_ui::{
-    Focus, Pane,
-    models::{Doing, Fleet, SessionKey},
+    Focus,
+    models::{Doing, Fleet},
 };
 use bmux_tui::{
     event::{MouseButton, MouseEventKind},
     geometry::Point,
 };
-use support::{FakeHost, Panel, agent, fleet, key, machine, many, permission, talk};
+use support::{FakeHost, Panel, agent, fleet, machine, many, permission, talk};
 
 const WIDE: (u16, u16) = (200, 50);
 
@@ -122,7 +122,7 @@ fn a_panel_is_moved_and_resized_with_keys() {
     assert!(column_of(&mut panel, " Conversation ").abs_diff(before) <= 1);
     panel.keys("ctrl+w shift+l");
     assert_eq!(column_of(&mut panel, " Conversation "), 1);
-    panel.keys("0");
+    panel.keys("ctrl+w shift+r");
     assert_eq!(column_of(&mut panel, " Conversation "), before);
 }
 
@@ -337,6 +337,8 @@ fn the_panels_are_as_they_were_left() {
     let mut panel = remembering(&file, two());
     panel.keys("w j ctrl+w 4 ctrl+w shift+h ctrl+w 5 ctrl+w c ctrl+w 1");
     let left = panel.text();
+    let followed = panel.followed();
+    drop(panel);
     let mut again = remembering(&file, two());
     again.keys("j");
     let text = again.text();
@@ -345,9 +347,9 @@ fn the_panels_are_as_they_were_left() {
         lines.map(str::to_owned).collect()
     };
     assert_eq!(titles(&text), titles(&left), "{left}\n{text}");
-    assert_eq!(again.followed(), panel.followed());
+    assert_eq!(again.followed(), followed);
     // One key, and it stays that way.
-    again.keys("0");
+    again.keys("ctrl+w shift+r");
     let first = remembering(&directory.path().join("other.toml"), two()).text();
     again.keys("k");
     again.pause();
@@ -402,11 +404,7 @@ fn a_conversation_that_is_read_stays_when_its_agent_goes() {
     let text = panel.text();
     assert!(text.contains("not there any more"), "{text}");
     assert!(text.contains("^w c closes its panel"), "{text}");
-    let session = SessionKey {
-        machine: key("boat", "one"),
-        session: "s-one".to_owned(),
-    };
-    assert_ne!(Pane::Own(session), Pane::Conversation);
+    assert_eq!(panel.followed(), ["s-one", "s-two"]);
 }
 
 #[test]
@@ -457,7 +455,9 @@ fn every_size_is_usable_with_every_arrangement() {
                 );
                 panel.keys("ctrl+w 1");
                 let text = panel.text();
-                assert!(text.contains("needs"), "{keys} {size:?}\n{text}");
+                // Another machine than the one whose panels were shown.
+                assert_eq!(panel.ui.focus(), Focus::List);
+                assert!(text.contains("? tests"), "{keys} {size:?}\n{text}");
             }
         }
     }
@@ -496,4 +496,261 @@ fn the_rest_of_an_unknown_key_sequence_reaches_nobody() {
     assert!(!panel.ui.has_dialog());
     let line = row_of(&mut panel, "2 machines");
     assert_eq!(line, 2);
+}
+
+/// Leave the panel of the first agent and choose the second one, on a terminal of this size.
+fn chosen_after_own(size: (u16, u16)) -> Panel {
+    let mut panel = Panel::with(two(), WIDE);
+    panel.keys("w tab tab");
+    let at = title(&mut panel, "Fix the cart");
+    panel.click_at(at);
+    assert_eq!(panel.ui.selected_agent().unwrap().id, "s-one");
+    panel.size = size;
+    panel.settle();
+    panel.keys("ctrl+w 1 j");
+    assert_eq!(panel.ui.focus(), Focus::List);
+    panel
+}
+
+/// That the keys, a text and what is done are for the second agent and its machine.
+fn is_about_the_second(panel: &mut Panel, way: &str) {
+    let agent = panel.ui.selected_agent().unwrap().id.clone();
+    assert_eq!(agent, "s-two", "{way}\n{}", panel.text());
+    assert_eq!(panel.ui.selected_machine().unwrap().name, "two", "{way}");
+    panel.commands();
+    panel.keys("m h i enter");
+    let given = format!("{:?}", panel.commands());
+    assert!(
+        given.contains("s-two") && !given.contains("s-one"),
+        "{way}: {given}"
+    );
+    panel.keys("escape shift+d");
+    let text = panel.text();
+    assert!(text.contains("Delete two"), "{way}\n{text}");
+}
+
+#[test]
+fn whatever_comes_from_the_list_is_about_what_is_selected_there() {
+    for size in [(80, 24), (100, 30), WIDE] {
+        for way in [
+            "",
+            "enter",
+            "right",
+            "tab",
+            "shift+tab",
+            "]",
+            "[",
+            "ctrl+w w",
+            "ctrl+w 2",
+            "/ enter",
+            "/ escape enter",
+            "enter escape enter",
+            "ctrl+w 3",
+            "enter ]",
+        ] {
+            let mut panel = chosen_after_own(size);
+            panel.keys(way);
+            is_about_the_second(&mut panel, &format!("{way:?} at {size:?}"));
+        }
+        // A second click.
+        let mut panel = chosen_after_own(size);
+        panel.keys("k");
+        for _ in 0..2 {
+            let row = panel.lines().iter().position(|line| line.contains("● two"));
+            panel.click_at(Point::new(6, row.unwrap().try_into().unwrap()));
+        }
+        is_about_the_second(&mut panel, &format!("two clicks at {size:?}"));
+    }
+}
+
+#[test]
+fn after_a_start_enter_is_about_what_is_selected() {
+    for size in [(80, 24), WIDE] {
+        let directory = tempfile::tempdir().expect("directory");
+        let file = directory.path().join("panels.toml");
+        // The conversation of one agent is in front of the others.
+        let mut panel = remembering(&file, two());
+        panel.keys("w ctrl+w 2 ctrl+w c ctrl+w 3 ctrl+w c ctrl+w 4 ctrl+w c ctrl+w 1");
+        drop(panel);
+        for keys in ["j enter", "j tab"] {
+            let mut again = remembering(&file, two());
+            again.size = size;
+            again.settle();
+            again.keys(keys);
+            is_about_the_second(&mut again, &format!("{keys} at {size:?}"));
+        }
+    }
+}
+
+#[test]
+fn the_next_one_that_waits_is_the_one_that_is_answered() {
+    let mut asks = two();
+    asks.machines[1].agents[0].asks = vec![permission("p2")];
+    asks.machines[1].agents[0].doing = Doing::NeedsAnswer;
+    let mut panel = Panel::with(asks, WIDE);
+    // Those that need somebody come first.
+    while panel.ui.selected_agent().unwrap().id != "s-one" {
+        panel.keys("j");
+    }
+    panel.keys("w");
+    let at = title(&mut panel, "Fix the cart");
+    panel.click_at(at);
+    panel.keys("n");
+    assert_eq!(panel.ui.selected_agent().unwrap().id, "s-two");
+    panel.pause();
+    panel.keys("a");
+    let given = format!("{:?}", panel.commands());
+    assert!(given.contains("s-two"), "{given}");
+}
+
+#[test]
+fn a_tab_is_put_beside_the_others_with_keys() {
+    for (key, beside) in [("h", true), ("j", false), ("k", false), ("l", true)] {
+        let mut panel = Panel::with(two(), WIDE);
+        panel.keys(&format!("ctrl+w 4 ctrl+w shift+{key}"));
+        let text = panel.text();
+        assert!(text.contains("of its processors"), "{key}\n{text}");
+        assert!(text.contains("2 machines"), "{key}\n{text}");
+        let load = title(&mut panel, "Load");
+        let rest = title(&mut panel, "Conversation");
+        assert_eq!(load.y == rest.y, beside, "{key}\n{text}");
+        let before = (load.x, load.y) < (rest.x, rest.y) && (load.y < rest.y || beside);
+        assert_eq!(before, matches!(key, "h" | "k"), "{key}\n{text}");
+        // The keys stay with it, so that it can be moved on.
+        panel.keys(&format!("ctrl+w shift+{key}"));
+        assert!(panel.text().contains("of its processors"));
+    }
+}
+
+/// Move this panel both ways after each other, then the list, and look at every tab.
+fn moves_leave_the_list_in_sight(pane: usize) {
+    let ways = ["h", "j", "k", "l"].map(|key| format!("ctrl+w shift+{key}"));
+    for first in &ways {
+        for second in &ways {
+            let mut panel = Panel::with(two(), (140, 40));
+            panel.keys(&format!("ctrl+w {pane} {first} {second} ctrl+w 1 {first}"));
+            for other in 2..=6 {
+                panel.keys(&format!("ctrl+w {other}"));
+                let text = panel.text();
+                assert!(
+                    text.contains("2 machines"),
+                    "{pane} {first} {second}\n{text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn no_move_of_the_list_hides_it_behind_a_tab() {
+    moves_leave_the_list_in_sight(1);
+}
+
+#[test]
+fn no_move_of_the_conversation_hides_the_list() {
+    moves_leave_the_list_in_sight(2);
+}
+
+#[test]
+fn no_move_of_another_tab_hides_the_list() {
+    moves_leave_the_list_in_sight(4);
+}
+
+#[test]
+fn no_drop_hides_the_list_behind_a_tab() {
+    for from in ["Load", "2 machines"] {
+        for (x, y) in [(50, 2), (50, 20), (150, 2), (150, 20), (150, 45), (5, 20)] {
+            let mut panel = Panel::with(two(), WIDE);
+            let at = title(&mut panel, from);
+            drag(&mut panel, at, Point::new(x, y));
+            for other in 2..=6 {
+                panel.keys(&format!("ctrl+w {other}"));
+                let text = panel.text();
+                assert!(text.contains("2 machines"), "{from} to {x} {y}\n{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_digit_never_rearranges_the_panels() {
+    let mut panel = Panel::with(two(), WIDE);
+    panel.keys("ctrl+w 4 ctrl+w shift+j");
+    let arranged = panel.text();
+    panel.keys("0");
+    assert_eq!(panel.text(), arranged);
+}
+
+#[test]
+fn a_right_click_on_a_tab_is_about_that_tab() {
+    let mut panel = Panel::with(two(), WIDE);
+    let at = title(&mut panel, "Load");
+    panel.mouse(MouseEventKind::Down(MouseButton::Right), at);
+    panel.pause();
+    panel.click("Close the panel");
+    assert!(panel.text().contains("Load is closed"), "{}", panel.text());
+    // The same with the bar of a small terminal.
+    let mut panel = Panel::with(two(), (80, 24));
+    panel.keys("enter");
+    let at = panel.find(" Work ").expect("a tab");
+    let at = Point::new(at.x + 1, at.y);
+    panel.mouse(MouseEventKind::Down(MouseButton::Right), at);
+    panel.pause();
+    panel.click("Close the panel");
+    assert!(panel.text().contains("Work is closed"), "{}", panel.text());
+    // A button in the title is not pressed by it.
+    let mut panel = Panel::with(two(), WIDE);
+    panel.keys("ctrl+w 4");
+    let at = panel.find(" × ").expect("a button");
+    panel.mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        Point::new(at.x + 1, at.y),
+    );
+    panel.pause();
+    panel.keys("escape");
+    assert!(panel.text().contains("of its processors"));
+}
+
+#[test]
+fn the_next_panel_is_reached_from_a_maximized_one() {
+    let mut panel = Panel::with(two(), WIDE);
+    panel.keys("ctrl+w z");
+    assert!(!panel.text().contains("Conversation │"));
+    panel.keys("tab");
+    let text = panel.text();
+    assert!(
+        text.contains("Write to the agent") && !text.contains("2 machines"),
+        "{text}"
+    );
+    panel.keys("tab");
+    assert!(panel.text().contains("2 machines"));
+    assert!(!panel.text().contains("Write to the agent"));
+    panel.keys("escape");
+    let text = panel.text();
+    assert!(text.contains("2 machines") && text.contains("Write to the agent"));
+}
+
+#[test]
+fn the_keys_go_on_where_something_can_be_seen_when_a_panel_is_minimized() {
+    let mut panel = Panel::with(two(), WIDE);
+    panel.keys("ctrl+w 2 ctrl+w m");
+    assert_eq!(panel.ui.focus(), Focus::List);
+    panel.keys("ctrl+w 2 ctrl+w 1 ctrl+w m");
+    assert_eq!(panel.ui.focus(), Focus::Detail);
+    assert!(panel.text().contains("Write to the agent"));
+    panel.keys("tab");
+    assert_eq!(panel.ui.focus(), Focus::List);
+    assert!(panel.text().contains("2 machines"));
+}
+
+#[test]
+fn the_first_look_names_every_panel_and_the_key_for_them() {
+    let mut panel = Panel::with(two(), (100, 30));
+    for keys in ["", "ctrl+w 2", "ctrl+w 6"] {
+        panel.keys(keys);
+        let text = panel.text();
+        let names = "Conversation │ Work │ Load │ Machine │ Costs";
+        assert!(text.contains(names), "{text}");
+        assert!(text.contains("^w arrange panels"), "{text}");
+    }
 }

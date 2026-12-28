@@ -208,7 +208,7 @@ actions! {
     Close => Panels, "close", "Close the panel", ["ctrl+w c", "ctrl+w q"];
     NextStacked => Panels, "next-stacked", "Next tab of this panel", ["ctrl+w t"];
     PreviousStacked => Panels, "previous-stacked", "Previous tab of this panel", ["ctrl+w shift+t"];
-    UsualLayout => Panels, "usual-layout", "Arrange all panels as at first", ["0", "ctrl+w shift+r"];
+    UsualLayout => Panels, "usual-layout", "Arrange all panels as at first", ["ctrl+w shift+r"];
 
     Palette => Global, "palette", "Everything there is to do", [":", "ctrl+p"];
     Help => Global, "help", "Keys and symbols", ["?"];

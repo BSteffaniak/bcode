@@ -4,37 +4,37 @@ expression: screen(&mut panel)
 ---
  Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished  ● 1 ◐ 1 ○ 1 ■ 1              ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
-┌ 10 machines, 9 on, by state ───────────────────────────┤ ▾ ⤢ ├─┐┌ Conversation │ Work │ Load │ Machine │ Costs ──────┐
-│ needs somebody 6                                               ││ ? needs you  Speed up the tests                    │
-│  ? cart                                           needs you 4m ││ claude-code · opus · fix/tests · ~/shop            │
-│    shell: cargo publish --dry-run --package shop-cart · 3h lef…││ boat.dev · rust · 4 cpu · stops in 3h 20m          │
-│  ? tests                                          needs you 4m ││ load 41%  memory 37%  disk 35%                     │
-│    Which database should the tests use? · 3h left · fix/tests  ││ ╭─────────────────────────────────────────────────╮│
-│  ✗ login                                             failed 4m ││ │ ? Question 1 of 2                               ││
-│    the model is overloaded · 3h left · fix/login               ││ │ Which database should the tests use?            ││
-│  ! far                                           no contact 4m ││ │ 1 SQLite  fast and in memory                    ││
-│    connection timed out · 3h left · fix/old                    ││ │ 2 Postgres  as in production                    ││
-│  ◌ docs                                             silent 25m ││ │ or answer in your own words: m                  ││
-│    cargo doc · 3h left · fix/docs                              ││ ╰─────────────────────────────────────────────────╯│
-│  ✓ duo                                                finished ││ Earlier: o opens the whole session                 │
-│    2 agents · 3h left                                          ││ › Please fix the total of the cart.                │
-│    ✓ Review the API                                finished 4m ││                                                    │
-│    fix/done                                                    ││ ● The total rounds each line. I will sum first and │
-│    ● Add a search field                             working 4m ││   round once at the end, as the invoice does.      │
-│    Edit src/search.rs · fix/search                             ││                                                    │
-│ working 1                                                      ││ ▸ Read src/cart.rs                                 │
-│  ● search                                           working 4m ││ ▸ Edit src/cart.rs                                 │
-│    Edit src/search.rs · 3h left · disk 93% · fix/search        ││                                                    │
-│ without work 2                                                 ││ ✗ cargo test: 1 failed                             │
-│  ◐ fresh                                              changing ││                                                    │
-│    its disk arrives · 3h left                                  ││ ● One test expected the old rounding.              │
-│  ○ tower                                                  idle ││                                                    │
-│    ready for a task                                            ││   I corrected it.                                  │
-│ off 1                                                          ││                                                    │
-│  ■ archive                                             stopped ││                                                    │
-│    off, its disk is kept                                       ││                                                    │
-│                                                                ││ ┌─────────────────────────────────────────────────┐│
-│                                                                ││ │ Answer in your own words (m)                    ││
-│                                                                ││ └─────────────────────────────────────────────────┘│
-└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘
- for tests │ : all actions · ? help · m write · o open · p back from there · t task · c create · tab next panel · i int…
+┌ 10 machines, 9 on, by state ─────────────────────┤ ▾ ⤢ ├─┐┌ Conversation │ Work │ Load │ Machine │ Costs ───── tests ┐
+│ needs somebody 6                                         ││ ? needs you  Speed up the tests                          │
+│  ? cart                                     needs you 4m ││ claude-code · opus · fix/tests · ~/shop                  │
+│    shell: cargo publish --dry-run --package shop-cart · …││ boat.dev · rust · 4 cpu · stops in 3h 20m                │
+│  ? tests                                    needs you 4m ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%│
+│    Which database should the tests use? · 3h left · fix/…││ ╭───────────────────────────────────────────────────────╮│
+│  ✗ login                                       failed 4m ││ │ ? Question 1 of 2                                     ││
+│    the model is overloaded · 3h left · fix/login         ││ │ Which database should the tests use?                  ││
+│  ! far                                     no contact 4m ││ │ 1 SQLite  fast and in memory                          ││
+│    connection timed out · 3h left · fix/old              ││ │ 2 Postgres  as in production                          ││
+│  ◌ docs                                       silent 25m ││ │ or answer in your own words: m                        ││
+│    cargo doc · 3h left · fix/docs                        ││ ╰───────────────────────────────────────────────────────╯│
+│  ✓ duo                                          finished ││ Earlier: o opens the whole session                       │
+│    2 agents · 3h left                                    ││ › Please fix the total of the cart.                      │
+│    ✓ Review the API                          finished 4m ││                                                          │
+│    fix/done                                              ││ ● The total rounds each line. I will sum first and round │
+│    ● Add a search field                       working 4m ││   once at the end, as the invoice does.                  │
+│    Edit src/search.rs · fix/search                       ││                                                          │
+│ working 1                                                ││ ▸ Read src/cart.rs                                       │
+│  ● search                                     working 4m ││ ▸ Edit src/cart.rs                                       │
+│    Edit src/search.rs · 3h left · disk 93% · fix/search  ││                                                          │
+│ without work 2                                           ││ ✗ cargo test: 1 failed                                   │
+│  ◐ fresh                                        changing ││                                                          │
+│    its disk arrives · 3h left                            ││ ● One test expected the old rounding.                    │
+│  ○ tower                                            idle ││                                                          │
+│    ready for a task                                      ││   I corrected it.                                        │
+│ off 1                                                    ││                                                          │
+│  ■ archive                                       stopped ││                                                          │
+│    off, its disk is kept                                 ││                                                          │
+│                                                          ││ ┌───────────────────────────────────────────────────────┐│
+│                                                          ││ │ Answer in your own words (m)                          ││
+│                                                          ││ └───────────────────────────────────────────────────────┘│
+└──────────────────────────────────────────────────────────┘└──────────────────────────────────────────────────────────┘
+ for tests │ : all actions · ? help · ^w arrange panels · m write · o open · p back from there · t task · c create · ta…

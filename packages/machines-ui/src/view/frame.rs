@@ -517,7 +517,7 @@ fn agent_entry(ui: &MachinesUi, agent: &AgentStatus) -> Entry {
 fn older_entry(ui: &MachinesUi, count: usize) -> Entry {
     let style = ui.styles.muted();
     Entry {
-        name: cell(format!("    ▸ {count} older ones"), style),
+        name: cell(format!("    ▸ {count} older"), style),
         state: cell(Standing::Finished.label(), style),
         now: Line::default(),
         age: Line::default(),
@@ -695,6 +695,13 @@ fn hints(ui: &MachinesUi) -> Vec<KeyHint<'_>> {
             if let Some(key) = ui.keys.get(&action) {
                 hints.push(KeyHint::new(key, label));
             }
+        }
+        // The key that all those for the panels begin with.
+        if !ui.was_single()
+            && let Some((first, _)) =
+                (ui.keys.get(&Action::Maximize)).and_then(|key| key.split_once(' '))
+        {
+            hints.push(KeyHint::new(first, "arrange panels"));
         }
     }
     let single = ui.was_single();

@@ -589,6 +589,7 @@ impl MachinesUi {
     }
 
     fn select(&mut self, target: Target) {
+        self.turn_to_selection();
         self.selected = Some(target);
         self.reveal.set(true);
         // The rows of older agents are there only while one of them is selected.
@@ -713,8 +714,8 @@ impl MachinesUi {
                     return Response::REDRAW;
                 };
                 let again = before.as_ref() == Some(&target);
-                self.focus = Focus::List;
                 self.selected = Some(target);
+                self.go_to(Pane::Machines);
                 self.arrange();
                 let on_mark = mouse.position.x < self.retained.list.x + view::MARK_WIDTH;
                 if button == MouseButton::Right {
@@ -732,7 +733,7 @@ impl MachinesUi {
             }
             if button == MouseButton::Right {
                 // Beside the machines it is about the panel there.
-                self.go_to_point(mouse.position);
+                self.go_to_point(mouse.position, now);
                 self.open_palette(Menu::Panels, false);
                 return Response::REDRAW;
             }
@@ -831,7 +832,12 @@ impl MachinesUi {
             Click::Only(standing) => self.show_only(*standing),
             Click::Filter => self.focus = Focus::Filter,
             Click::Composer if self.focus == Focus::Composer => {}
-            Click::Composer => self.begin_text(),
+            Click::Composer => {
+                if !self.uses_own() {
+                    self.use_page(Pane::Conversation);
+                }
+                self.begin_text();
+            }
             Click::Go(pane) => self.go_to(pane.clone()),
             Click::Write(pane) => {
                 self.go_to(pane.clone());

@@ -78,10 +78,12 @@ pub fn tables(rows: &[RowView], spaced: bool) -> Vec<TableView> {
                     .fixed(width)
                     .align(TableAlign::Right)
             };
+            // The names of the groups have room in the narrower one too.
+            let (machine, now) = if branch { (5, 7) } else { (1, 1) };
             let mut columns = vec![
-                TableColumn::new("  Machine").flex(5),
+                TableColumn::new("  Machine").flex(machine),
                 TableColumn::new("State").fixed(10),
-                TableColumn::new("Now").flex(7),
+                TableColumn::new("Now").flex(now),
                 right("For", 3),
             ];
             if branch {

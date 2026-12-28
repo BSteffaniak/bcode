@@ -95,7 +95,6 @@ header counts the states and tells what is left at each provider.
 | `C`, `X` | keep a snapshot of its disk, delete a snapshot; `c` makes machines from one |
 | `tab`, `]`, `[` | the next panel; the next and the previous one of the stack |
 | `w` | keep this conversation in a panel of its own |
-| `0` | the panels as at first |
 | `space`, `*` | mark machines, so that one action is for all of them |
 | `/`, `b`, `n` | filter, group by state, provider, profile or repository, go to the next agent that needs somebody |
 | `p` | back to where that search began |
@@ -116,25 +115,25 @@ nothing else gets your keys, whatever happens on the machines.
 
 Panels move, resize and stack as Bcode's others do. Drag a title beside another panel, or onto its title to
 stack them; drag a side to resize. The buttons in a title minimize, maximize and close the panel. A right click on
-one lists everything that can be done with it. With the keyboard, press `ctrl+w` and then:
+one, or on its tab, lists everything that can be done with it. With the keyboard, press `ctrl+w` and then:
 
 | Key | |
 |---|---|
 | `h` `j` `k` `l`, arrow keys, `w` | go to another panel |
-| `H` `J` `K` `L` | move this one there |
+| `H` `J` `K` `L` | move this one there; a tab comes out of its stack to that side |
 | `<` `>` `-` `+`, `=` | resize it, back to its usual size |
 | `z`, `m`, `c` | maximize, minimize or close it; `esc` restores a maximized one |
 | `t`, `T` | the next and the previous one of the stack |
 | `1`…`6` | go to the machines, conversation, work, load, machine or costs, also when that is closed |
-| `R` | the panels as at first, as `0` does |
+| `R` | the panels as at first |
 
 The panels are there again the next time, without what was maximized. This computer keeps them in
 `machines/panels.toml` in its [state directory](../../docs/state-locations.md). A file of a newer Bcode is left as
-it is, until `0` replaces it. The machines cannot be closed, as everything begins there.
+it is, until `ctrl+w` and `R` replace it. The machines cannot be closed or put behind a tab, as everything begins there.
 
 `w` keeps the conversation of an agent in a panel of its own, while the others go on with what you select. Four
 can have one. What you write, answer or do is for the agent of the panel that you use, and the line at the
-bottom names it. When another of them asks something, its panel says so; go there to answer. Only
+bottom names it. From the list, every key and click is about what is selected there. When another of them asks something, its panel says so; go there to answer. Only
 conversations that are on the screen are read from their machines. A panel closes by itself at the next start when
 its agent is gone.
 

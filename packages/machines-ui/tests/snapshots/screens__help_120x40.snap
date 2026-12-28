@@ -4,28 +4,28 @@ expression: screen(&mut panel)
 ---
  Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished  ● 1 ◐ 1 ○ 1 ■ 1              ● live
  boat.dev 38h left, la╭ Keys and symbols ────────────────────────────────────────────────────────╮
-┌ 10 machines, 9 on, b│  Answer an agent                                                       ┃ │achine │ Costs ──────┐
-│ needs somebody 6    │    a          Allow what the agent asks for                            ┃ │l                    │
-│  ? cart             │    A          Allow it, now and from now on                            ┃ │· ~/shop             │
-│    shell: cargo publ│    d          Deny it                                                  ┃ │s in 3h 20m          │
-│  ? tests            │    v          Show the whole request, or less of it                    ┃ │                     │
+┌ 10 machines, 9 on, b│  Answer an agent                                                       ┃ │ │ Costs ────── cart ┐
+│ needs somebody 6    │    a          Allow what the agent asks for                            ┃ │                     │
+│  ? cart             │    A          Allow it, now and from now on                            ┃ │op                   │
+│    shell: cargo publ│    d          Deny it                                                  ┃ │h 20m                │
+│  ? tests            │    v          Show the whole request, or less of it                    ┃ │7%  disk ▃▃▃▃▃▃▃▃ 35%│
 │    Which database sh│    1…9        Choose an option of a question                           ┃ │────────────────────╮│
 │  ✗ login            │                                                                        ┃ │                    ││
-│    the model is over│  Machines and agents                                                   ┃ │ckage shop-cart     ││
+│    the model is over│  Machines and agents                                                   ┃ │shop-cart           ││
 │  ! far              │    m          Write to the agent                                       ┃ │                    ││
 │    connection timed │    o          Open the whole session                                   │ │────────────────────╯│
-│  ◌ docs             │    w          Keep this conversation in a panel of its own             │ │sion                 │
-│    cargo doc · 3h le│    i          Interrupt the agent                                      │ │cart.                │
+│  ◌ docs             │    w          Keep this conversation in a panel of its own             │ │                     │
+│    cargo doc · 3h le│    i          Interrupt the agent                                      │ │                     │
 │  ✓ duo              │    t          Give a new task…                                         │ │                     │
-│    2 agents · 3h lef│    s          Open a shell                                             │ │I will sum first and │
-│    ✓ Review the API │    c          Start work on a new machine…                             │ │e invoice does.      │
+│    2 agents · 3h lef│    s          Open a shell                                             │ │ sum first and round │
+│    ✓ Review the API │    c          Start work on a new machine…                             │ │es.                  │
 │    fix/done         │    e          Extend the time left…                                    │ │                     │
 │    ● Add a search fi│    x          Stop                                                     │ │                     │
 │    Edit src/search.r│    S          Start…                                                   │ │                     │
 │ working 1           │    U          Let agents go on that a usage limit stopped              │ │                     │
 │  ● search           │    u          Send settings and sign-ins again                         │ │                     │
 │    Edit src/search.r│    l          Add layers…                                              │ │                     │
-│ without work 2      │    f          Copy files to it or from it…                             │ │unding.              │
+│ without work 2      │    f          Copy files to it or from it…                             │ │.                    │
 │  ◐ fresh            │    R          Rename…                                                  │ │                     │
 │    its disk arrives │    B          Bring back one that does not answer                      │ │                     │
 │  ○ tower            │    L          What it used, and what was written down about it         │ │                     │

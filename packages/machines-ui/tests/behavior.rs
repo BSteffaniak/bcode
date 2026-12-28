@@ -1630,14 +1630,14 @@ fn older_agents_that_are_done_share_a_row_until_one_is_selected() {
     let mut panel = Panel::with(with_older_agents(), WIDE);
     let text = panel.text();
     assert!(
-        text.contains("Newest") && text.contains("3 older ones"),
+        text.contains("Newest") && text.contains("▸ 3 older"),
         "{text}"
     );
     assert!(!text.contains("Second"), "{text}");
     // Past the machine, the one that failed and the newest.
     panel.keys("down down down");
     let text = panel.text();
-    assert!(!text.contains("older ones"), "{text}");
+    assert!(!text.contains("▸"), "{text}");
     for title in ["Second", "Third", "Oldest"] {
         assert!(text.contains(title), "{title}: {text}");
     }
@@ -1646,7 +1646,7 @@ fn older_agents_that_are_done_share_a_row_until_one_is_selected() {
     assert_eq!(panel.ui.selected_agent().unwrap().id, "e");
     panel.keys("down");
     assert_eq!(panel.ui.selected_machine().unwrap().name, "spare");
-    assert!(panel.text().contains("3 older ones"), "{}", panel.text());
+    assert!(panel.text().contains("▸ 3 older"), "{}", panel.text());
 }
 
 #[test]
@@ -1654,10 +1654,7 @@ fn a_filter_finds_older_agents() {
     let mut panel = Panel::with(with_older_agents(), WIDE);
     panel.keys("/ t h i r d");
     let text = panel.text();
-    assert!(
-        text.contains("Third") && !text.contains("older ones"),
-        "{text}"
-    );
+    assert!(text.contains("Third") && !text.contains("▸"), "{text}");
 }
 
 #[test]

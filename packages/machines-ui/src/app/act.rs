@@ -355,7 +355,7 @@ impl MachinesUi {
             Action::Deny => self.answer(&Answer::Deny, now),
             Action::Message | Action::Write => {
                 if !self.uses_own() {
-                    self.page = Pane::Conversation;
+                    self.use_page(Pane::Conversation);
                 }
                 self.begin_text();
             }
@@ -957,6 +957,7 @@ impl MachinesUi {
                 }
                 if let Command::Task { machine, .. } = plain {
                     // Its details show how far that is.
+                    self.turn_to_selection();
                     self.selected = Some(Target::Machine(machine));
                     self.reveal.set(true);
                     self.arrange();

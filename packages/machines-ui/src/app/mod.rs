@@ -233,6 +233,9 @@ pub struct MachinesUi {
     pub(crate) focus: Focus,
     /// The panel about a machine or an agent that is used, or was last.
     pub(crate) page: Pane,
+    /// The same without the panels of one agent. From the list the keys go there, as whatever comes
+    /// from the list is about what is selected.
+    selection_page: Pane,
     pub(crate) draft: Draft,
     pub(crate) composer: RefCell<TextInputState>,
     /// The question that the text answers. Otherwise it is a message.
@@ -284,6 +287,8 @@ pub struct MachinesUi {
     remembered: BTreeSet<SessionKey>,
     /// Where the last frame has each panel.
     pub(crate) placed: Option<Placed<Pane>>,
+    /// The part of the screen that the panels had there.
+    body: Rect,
     pub(crate) buttons: Vec<Cell<ButtonState>>,
 
     completions: (mpsc::Sender<Completion>, mpsc::Receiver<Completion>),
@@ -348,6 +353,7 @@ impl MachinesUi {
             section: Section::default(),
             focus: Focus::List,
             page: Pane::Conversation,
+            selection_page: Pane::Conversation,
             draft: Draft::default(),
             composer: text_state(""),
             writes: None,
@@ -381,6 +387,7 @@ impl MachinesUi {
             ask_extent: Cell::default(),
             panels: Panels::new(host.layout_file()),
             placed: None,
+            body: Rect::default(),
             remembered: BTreeSet::new(),
             buttons: (0..BUTTONS).map(|_| Cell::default()).collect(),
             completions: mpsc::channel(),
@@ -391,9 +398,8 @@ impl MachinesUi {
             born: now,
             host,
         };
-        if let Some(front) = ui.panels.in_front().into_iter().next() {
-            ui.page = front;
-        }
+        ui.mend_page();
+        ui.leave_minimized();
         ui.remembered = ui.panels.own().into_iter().collect();
         ui.keep_pages();
         ui.begin_pages();
@@ -983,6 +989,7 @@ impl MachinesUi {
         let tabs = self.panels.open();
         let tab = tabs.iter().position(|pane| *pane == self.page);
         self.first_tab = view::first_tab(self, tab.unwrap_or_default(), size.width);
+        self.body = body;
         let tab = tab.map(|tab| tab - self.first_tab);
         self.tabs.borrow_mut().set_selected(tab);
         let visible: BTreeSet<_> = placed

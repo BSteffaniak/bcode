@@ -10,8 +10,8 @@ use bmux_tui::geometry::Rect;
 use bmux_tui_components::{
     panel_group::PanelGroupAxis,
     panel_layout::{
-        CloseBehavior, Direction, PanelCommand, PanelLayout, PanelLayoutOptions, PanelSave,
-        PanelSpec, Relocation, Size, Target, panel, row, stack,
+        CloseBehavior, Direction, PanelCommand, PanelLayout, PanelLayoutOptions, PanelRefusal,
+        PanelSave, PanelSpec, Relocation, Size, Target, panel, row, stack,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,8 @@ const LEAST: (u16, u16) = (34, 8);
 const TWO_BESIDE: u16 = 80;
 /// Rows that two conversations one above the other need.
 const TWO_BELOW: u16 = 24;
+/// A screen on which every panel has room, for before anything was drawn.
+pub const FULL: Rect = Rect::new(0, 0, 400, 200);
 /// Columns and rows that one step of a key moves a side.
 const STEP: (u16, u16) = (2, 1);
 
@@ -104,6 +106,17 @@ impl Pane {
     }
 }
 
+/// Where to an action moves a panel.
+pub const fn moves(action: Action) -> Option<Direction> {
+    Some(match action {
+        Action::MoveLeft => Direction::Left,
+        Action::MoveDown => Direction::Down,
+        Action::MoveUp => Direction::Up,
+        Action::MoveRight => Direction::Right,
+        _ => return None,
+    })
+}
+
 /// What BMUX does for an action.
 pub const fn command(action: Action) -> Option<PanelCommand> {
     const ACROSS: Option<PanelGroupAxis> = Some(PanelGroupAxis::Horizontal);
@@ -113,10 +126,6 @@ pub const fn command(action: Action) -> Option<PanelCommand> {
         Action::FocusDown => PanelCommand::Focus(Direction::Down),
         Action::FocusUp => PanelCommand::Focus(Direction::Up),
         Action::FocusRight => PanelCommand::Focus(Direction::Right),
-        Action::MoveLeft => PanelCommand::Move(Direction::Left),
-        Action::MoveDown => PanelCommand::Move(Direction::Down),
-        Action::MoveUp => PanelCommand::Move(Direction::Up),
-        Action::MoveRight => PanelCommand::Move(Direction::Right),
         Action::Wider => PanelCommand::Grow(ACROSS, STEP.0),
         Action::Narrower => PanelCommand::Shrink(ACROSS, STEP.0),
         Action::Taller => PanelCommand::Grow(DOWN, STEP.1),
@@ -185,8 +194,8 @@ fn spec(pane: &Pane) -> PanelSpec {
     // Where not all of them fit, those that are not in use give way.
     let about = PanelSpec::new().min(LEAST.0, LEAST.1).priority(1);
     match pane {
-        // Everything begins there, so it is always to be found.
-        Pane::Machines => PanelSpec::new().min(30, 6).closable(false),
+        // Everything begins there, so it is always to be found, and never behind a tab.
+        Pane::Machines => PanelSpec::new().min(30, 6).closable(false).stackable(false),
         Pane::Own(_) => about.on_close(CloseBehavior::Request),
         _ => about,
     }
@@ -196,8 +205,9 @@ fn spec(pane: &Pane) -> PanelSpec {
 fn at_first() -> PanelLayout<Pane> {
     let [machines, about @ ..] = Pane::ALL;
     let mut layout = PanelLayout::new(row([
-        panel(machines).size(Size::weight(11)),
-        stack(about).size(Size::weight(9)),
+        // From the width at which they are beside each other, the names of all tabs have room.
+        panel(machines),
+        stack(about),
     ]));
     for pane in &Pane::ALL {
         layout = layout.with_spec(pane, spec(pane));
@@ -251,6 +261,14 @@ impl Panels {
             .collect()
     }
 
+    /// The panels that share a place with others.
+    pub fn stacked(&self) -> BTreeSet<Pane> {
+        let layout = self.layout.borrow();
+        let mut keys = layout.keys();
+        keys.retain(|pane| layout.stack_of(pane).len() > 1);
+        keys.into_iter().collect()
+    }
+
     /// Give a conversation a panel of its own, beside that of the selected agent where both have
     /// room.
     pub fn add(&mut self, session: SessionKey) {
@@ -272,7 +290,9 @@ impl Panels {
         };
         let target = match room {
             Some(room) if room.width >= TWO_BESIDE => edge(Direction::Right),
-            Some(room) if room.height < TWO_BELOW => Target::Stack(of.clone()),
+            Some(room) if room.height < TWO_BELOW && of != Pane::Machines => {
+                Target::Stack(of.clone())
+            }
             _ => edge(Direction::Down),
         };
         layout.insert(pane.clone(), spec(&pane), Some(target));
@@ -305,6 +325,36 @@ impl Panels {
         }
     }
 
+    /// Move a panel that way: out of its stack as a drag to that side does, and otherwise to the
+    /// other side of its neighbor there.
+    ///
+    /// BMUX's own command exchanges the two instead. With a stack that does nothing for a tab beside
+    /// which there is no other panel, and puts the neighbor behind a tab.
+    ///
+    /// # Errors
+    ///
+    /// * Why the panel stays where it is.
+    pub fn move_out(&mut self, pane: &Pane, direction: Direction) -> Result<(), PanelRefusal> {
+        let layout = self.layout.get_mut();
+        let edge = |of: Pane| Target::Edge {
+            of,
+            side: direction,
+        };
+        let stacked = layout.stack_of(pane);
+        let beside = (stacked.iter()).find(|other| *other != pane && layout.is_open(other));
+        let target = if let Some(other) = beside {
+            edge(other.clone())
+        } else {
+            let neighbor = layout.neighbor(pane, direction)?;
+            if stacked.len() > 1 || layout.stack_of(&neighbor).len() > 1 {
+                edge(neighbor)
+            } else {
+                Target::Swap(neighbor)
+            }
+        };
+        layout.move_panel(pane, &target)
+    }
+
     /// Note that something is to be remembered.
     pub const fn note_change(&mut self) {
         self.changed = true;
@@ -318,9 +368,15 @@ impl Panels {
     pub fn save(&mut self) -> Result<(), String> {
         let conversations = self.own();
         let layout = self.layout.get_mut();
-        let Some(file) = self.file.as_mut().filter(|_| self.changed) else {
+        let Some(file) = self.file.as_mut() else {
             return Ok(());
         };
+        if let Some(failure) = file.take_failure() {
+            return Err(failure.to_string());
+        }
+        if !self.changed {
+            return Ok(());
+        }
         if layout.gesture_active() {
             return Ok(());
         }
@@ -374,7 +430,7 @@ impl Panels {
 
     /// The panels about machines and agents that are in front, before anything was drawn.
     pub fn in_front(&self) -> Vec<Pane> {
-        let placed = self.layout.borrow().arrange(Rect::new(0, 0, 400, 200));
+        let placed = self.layout.borrow().arrange(FULL);
         let panes = placed.panels.into_iter().map(|placed| placed.key);
         panes.filter(|pane| *pane != Pane::Machines).collect()
     }

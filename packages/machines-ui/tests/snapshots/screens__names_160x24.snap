@@ -4,25 +4,25 @@ expression: "screen(&mut Panel::with(fleet.clone(), (width, height)))"
 ---
  Machines  ? 3 needs you                                                                                                                                 ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers ready
-┌ 3 machines, 3 on, by state ──────────────────────────────────────────────────┤ ▾ ⤢ ├─┐┌ Conversation │ Work │ Load │ Machine │ Costs ────────────────────────┐
-│  Machine                  State       Now                                  For  Left ││ ? needs you  An agent with a title that goes on and on and then a li…│
-│ needs somebody 3                                                                     ││ claude-code · opus · feature/a-branch-that-was-named-after-its-whole…│
-│  ? a-machine-with-a-nam…  needs you   shell: cargo publish --dry-run --p…   4m    3h ││ boat.dev · rust · 4 cpu · stops in 3h 20m                            │
-│  ? 買い物かごの機械       needs you   shell: cargo publish --dry-run --p…   4m    3h ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%            │
-│  ? 👩‍🚀-éclair              needs you   shell: cargo publish --dry-run --p…   4m    3h ││ ╭───────────────────────────────────────────────────────────────────╮│
-│                                                                                      ││ │ ? May it use shell?                                               ││
-│                                                                                      ││ │ cargo publish --dry-run --package shop-cart                       ││
-│                                                                                      ││ │  Allow a   Always A   Deny d                                      ││
-│                                                                                      ││ ╰───────────────────────────────────────────────────────────────────╯│
-│                                                                                      ││ ⠹ reading                                                            │
-│                                                                                      ││                                                                      │
-│                                                                                      ││                                                                      │
-│                                                                                      ││                                                                      │
-│                                                                                      ││                                                                      │
-│                                                                                      ││                                                                      │
-│                                                                                      ││                                                                      │
-│                                                                                      ││ ┌───────────────────────────────────────────────────────────────────┐│
-│                                                                                      ││ │ Write to the agent (m)                                            ││
-│                                                                                      ││ └───────────────────────────────────────────────────────────────────┘│
-└──────────────────────────────────────────────────────────────────────────────────────┘└──────────────────────────────────────────────────────────────────────┘
- for a-machine-with-a-name-that-nobody-can-remember-… │ : all actions · ? help · a allow · d deny · m write · o open · t task · c create · tab next panel · i i…
+┌ 3 machines, 3 on, by state ──────────────────────────────────────────┤ ▾ ⤢ ├─┐┌ Conversation │ Work │ Load │ Machine │ Costs ────────────────────────────────┐
+│  Machine                   State       Now                         For  Left ││ ? needs you  An agent with a title that goes on and on and then a little fur…│
+│ needs somebody 3                                                             ││ claude-code · opus · feature/a-branch-that-was-named-after-its-whole-descrip…│
+│  ? a-machine-with-a-name…  needs you   shell: cargo publish --dr…   4m    3h ││ boat.dev · rust · 4 cpu · stops in 3h 20m                                    │
+│  ? 買い物かごの機械        needs you   shell: cargo publish --dr…   4m    3h ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%                    │
+│  ? 👩‍🚀-éclair               needs you   shell: cargo publish --dr…   4m    3h ││ ╭───────────────────────────────────────────────────────────────────────────╮│
+│                                                                              ││ │ ? May it use shell?                                                       ││
+│                                                                              ││ │ cargo publish --dry-run --package shop-cart                               ││
+│                                                                              ││ │  Allow a   Always A   Deny d                                              ││
+│                                                                              ││ ╰───────────────────────────────────────────────────────────────────────────╯│
+│                                                                              ││ ⠹ reading                                                                    │
+│                                                                              ││                                                                              │
+│                                                                              ││                                                                              │
+│                                                                              ││                                                                              │
+│                                                                              ││                                                                              │
+│                                                                              ││                                                                              │
+│                                                                              ││                                                                              │
+│                                                                              ││ ┌───────────────────────────────────────────────────────────────────────────┐│
+│                                                                              ││ │ Write to the agent (m)                                                    ││
+│                                                                              ││ └───────────────────────────────────────────────────────────────────────────┘│
+└──────────────────────────────────────────────────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────┘
+ for a-machine-with-a-name-that-nobody-can-remember-… │ : all actions · ? help · ^w arrange panels · a allow · d deny · m write · o open · t task · c create · …
