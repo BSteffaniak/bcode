@@ -42,6 +42,16 @@ pub fn fixture_with_agents(default_agents: bool, config_toml: &str) -> Fixture {
 /// prompt in turn when `scripted`.
 pub fn fixture_with_options(default_agents: bool, config_toml: &str, scripted: bool) -> Fixture {
     let workspace = tempfile::tempdir().expect("workspace");
+    fixture_at(workspace, default_agents, config_toml, scripted)
+}
+
+/// [`fixture_with_options`] on the sessions of an earlier fixture in `workspace`.
+pub fn fixture_at(
+    workspace: tempfile::TempDir,
+    default_agents: bool,
+    config_toml: &str,
+    scripted: bool,
+) -> Fixture {
     let sessions = SessionManager::persistent(workspace.path().join("sessions")).expect("sessions");
     let provider = crate::tests::shared_test_plugin(
         include_str!("../../../plugins/fake-provider-plugin/bcode-plugin.toml"),
@@ -57,6 +67,8 @@ pub fn fixture_with_options(default_agents: bool, config_toml: &str, scripted: b
     state.startup_config.agent = overrides.agent;
     state.startup_config.tools = overrides.tools;
     state.startup_config.permissions = overrides.permissions;
+    state.observability = overrides.observability;
+    state.trace_store = crate::TraceStore::new(workspace.path().join("traces"));
     let mut enabled = std::collections::BTreeSet::from([
         "bcode.fake-provider".to_owned(),
         "bcode.filesystem".to_owned(),
@@ -67,6 +79,13 @@ pub fn fixture_with_options(default_agents: bool, config_toml: &str, scripted: b
         plugins.push(crate::tests::shared_test_plugin(
             include_str!("../../../plugins/default-agents-plugin/bcode-plugin.toml"),
             bcode_default_agents_plugin::plugin_definition,
+        ));
+    }
+    if overrides.plugins.enabled.contains("bcode.question") {
+        enabled.insert("bcode.question".to_owned());
+        plugins.push(crate::tests::shared_test_plugin(
+            include_str!("../../../plugins/question-plugin/bcode-plugin.toml"),
+            bcode_question_plugin::plugin_definition,
         ));
     }
     state.plugins = crate::tests::load_test_plugins(

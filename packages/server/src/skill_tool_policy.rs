@@ -294,6 +294,76 @@ pub async fn judge_active_skill_tool_call(
     }
 }
 
+/// Those of `tools` that the active skills refuse whatever the arguments are, so that a search does
+/// not offer them. A tool of unknown identity is not among them: its call is judged when it is made.
+///
+/// # Errors
+///
+/// Returns the reason when the rules cannot be applied. Every call is refused then.
+pub async fn tools_denied_by_active_skills(
+    state: &ServerState,
+    session_id: SessionId,
+    tools: impl Iterator<Item = &str> + Send,
+) -> Result<BTreeSet<String>, String> {
+    let skills = readable_active_skills(state, session_id).await?;
+    let policies = active_policies(&skills)?;
+    if !policies
+        .iter()
+        .any(|(_, policy)| policy.mode == SkillPermissionMode::Strict)
+    {
+        return Ok(BTreeSet::new());
+    }
+    let targets = resolved_targets(state, session_id).await?;
+    let active_policies = policies
+        .iter()
+        .map(|(_, policy)| resolve_skill_permission_policy(policy, &targets.targets))
+        .collect::<Vec<_>>();
+    let denied = tools
+        .filter(|name| {
+            targets
+                .targets
+                .iter()
+                .find(|target| target.name == *name)
+                .is_some_and(|target| {
+                    let request = SkillToolPolicyRequest {
+                        tool: target.clone(),
+                        active_policies: active_policies.clone(),
+                    };
+                    matches!(
+                        evaluate_skill_tool_call(&request),
+                        SkillToolPolicyOutcome::Deny { .. }
+                    )
+                })
+        })
+        .map(str::to_owned)
+        .collect();
+    Ok(denied)
+}
+
+async fn readable_active_skills(
+    state: &ServerState,
+    session_id: SessionId,
+) -> Result<Vec<ActiveSkill>, String> {
+    session_skills::active_skills(state, session_id)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%session_id, %error, "active skills are unreadable");
+            "the session's active skills could not be read, so their tool rules cannot be applied"
+                .to_owned()
+        })
+}
+
+async fn resolved_targets(
+    state: &ServerState,
+    session_id: SessionId,
+) -> Result<Arc<ToolTargets>, String> {
+    tool_targets(state, session_id).await.map_err(|error| {
+        tracing::warn!(%session_id, %error, "skill tool rules are unresolved");
+        "the tool catalog could not be loaded, so the active skills' tool rules cannot be applied"
+            .to_owned()
+    })
+}
+
 /// The outcome of the rules, or why they cannot be applied.
 async fn judge(
     state: &ServerState,
@@ -302,24 +372,13 @@ async fn judge(
     metadata: &ToolPolicyAuthorizationMetadata,
     rememberable: &mut bool,
 ) -> Result<SkillToolPolicyOutcome, String> {
-    let skills = session_skills::active_skills(state, session_id)
-        .await
-        .map_err(|error| {
-            tracing::warn!(%session_id, %error, "active skills are unreadable");
-            "the session's active skills could not be read, so their tool rules cannot be applied"
-                .to_owned()
-        })?;
+    let skills = readable_active_skills(state, session_id).await?;
     if skills.is_empty() {
         return Ok(SkillToolPolicyOutcome::NoOpinion);
     }
     let policies = active_policies(&skills)?;
     let targets = if policies.iter().any(|(_, policy)| names_tools(policy)) {
-        tool_targets(state, session_id).await.map_err(|error| {
-            tracing::warn!(%session_id, %error, "skill tool rules are unresolved");
-            "the tool catalog could not be loaded, so the active skills' tool rules cannot be \
-             applied"
-                .to_owned()
-        })?
+        resolved_targets(state, session_id).await?
     } else {
         Arc::default()
     };

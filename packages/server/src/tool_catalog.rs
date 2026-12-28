@@ -33,6 +33,8 @@ pub struct Snapshot {
     pub(super) failures: BTreeMap<String, PreparationFailure>,
     /// Client-provided tools pinned for one turn of one session, by tool name.
     client_tools: BTreeMap<String, super::client_tools::OfferedClientTool>,
+    /// The tools of one turn whose definitions were held back, when tools load on demand.
+    pub(super) on_demand: Option<Arc<super::on_demand_tools::OnDemandTools>>,
 }
 
 impl Snapshot {

@@ -38,6 +38,9 @@ mod external_auth;
 mod input_history_tests;
 mod native_delegation;
 mod native_requests;
+mod on_demand_tools;
+#[cfg(all(test, unix))]
+mod on_demand_turn_tests;
 mod open_work;
 mod outcome_ledger;
 #[cfg(test)]
@@ -501,6 +504,7 @@ pub struct ServerState {
         StdMutex<BTreeMap<SessionId, bcode_session_models::SessionCategorization>>,
     contextual_plugin_invocations: StdMutex<plugin_context::InvocationRegistry>,
     tool_catalog: tool_catalog::ToolCatalogCache,
+    tool_groups: on_demand_tools::PinnedGroups,
     skill_tool_targets: skill_tool_policy::ToolTargetCache,
     host_failures: host_failure_observers::HostFailureObservers,
     client_tools: client_tools::ClientToolRegistry,
@@ -2124,6 +2128,7 @@ impl ServerState {
             optional_context: StdMutex::new(BTreeMap::new()),
             advisory_categorizations: StdMutex::new(BTreeMap::new()),
             tool_catalog: tool_catalog::ToolCatalogCache::default(),
+            tool_groups: on_demand_tools::PinnedGroups::default(),
             skill_tool_targets: skill_tool_policy::ToolTargetCache::default(),
             host_failures: host_failure_observers::HostFailureObservers::default(),
             client_tools: client_tools::ClientToolRegistry::default(),
@@ -18069,6 +18074,7 @@ struct ModelPollOutcome {
     tool_output_positions: BTreeMap<String, (String, bcode_session_models::TurnOutputPosition)>,
     reasoning_text_streams: BTreeMap<(String, String), (u64, usize)>,
     saw_reasoning_evidence: bool,
+    envelopes: on_demand_tools::EnvelopeStreams,
     stream: ProviderStreamObservation,
 }
 
@@ -22527,19 +22533,29 @@ async fn ingest_provider_stream_event_payload_inner(
             "provider event ingestion started"
         );
     }
-    handle_provider_turn_event(
-        state,
-        session_id,
-        provider_turn_id,
-        turn_id,
-        next_assistant_segment_order,
-        event,
-        stream,
-        outcome,
-        stream_progress,
-        command_context,
-    )
-    .await;
+    let on_demand = outcome
+        .tool_catalog
+        .as_ref()
+        .and_then(|catalog| catalog.on_demand.clone());
+    let events = match on_demand {
+        Some(tools) => outcome.envelopes.open(&tools, event),
+        None => vec![event],
+    };
+    for event in events {
+        handle_provider_turn_event(
+            state,
+            session_id,
+            provider_turn_id,
+            turn_id,
+            next_assistant_segment_order,
+            event,
+            stream,
+            outcome,
+            stream_progress,
+            command_context,
+        )
+        .await;
+    }
     if delivery_diagnostic {
         tracing::debug!(
             target: "bcode_server::provider_delivery",
@@ -23024,6 +23040,9 @@ async fn stream_model_turn_events(
         }
     }
     outcome.stream.record_close("loop_exited");
+    outcome
+        .incomplete_tool_calls
+        .extend(outcome.envelopes.unnamed().cloned());
     if outcome.reported_usage.is_none() {
         drain_interrupted_request_usage(
             state,
@@ -26833,6 +26852,15 @@ async fn prepare_static_model_turn_context_inner(
         config.system_prompt.sections.user_authority,
     );
     let tools = apply_tool_description_profile(base_tools, &profile);
+    let (tools, tool_catalog) = on_demand_tools::hold_back(
+        state,
+        session_id,
+        &agent_id,
+        execution,
+        config,
+        tools,
+        tool_catalog,
+    );
     let tool_description_overrides = profile.tool_description_overrides.keys().cloned().collect();
     Ok(StaticModelTurnContext {
         optional_context_owner: Some((
@@ -27031,6 +27059,13 @@ async fn assemble_model_turn_request(
             .sum::<usize>() as u64,
         metric_labels.clone(),
     );
+    if let Some(tools) = static_context
+        .tool_catalog
+        .as_ref()
+        .and_then(|catalog| catalog.on_demand.as_ref())
+    {
+        tools.enclose(&mut messages);
+    }
     let request_only_start = messages.len();
     // Turn-static context ends the converted projection but is request-only as well.
     let canonical_messages = messages
@@ -32279,7 +32314,15 @@ fn execute_model_tool_batch<'a>(
     tool_execution: bcode_tool::ToolExecutionOptions,
     tool_catalog: Option<Arc<tool_catalog::Snapshot>>,
 ) -> ProviderCallFuture<'a, tool_host_retry::ToolBatchOutcome> {
-    let pending_calls = calls.clone();
+    let on_demand = tool_catalog
+        .as_ref()
+        .and_then(|catalog| catalog.on_demand.clone());
+    // Calls that the host answers have no tool to prepare.
+    let pending_calls = calls
+        .iter()
+        .filter(|call| on_demand.as_ref().is_none_or(|tools| tools.runs(call)))
+        .cloned()
+        .collect::<Vec<_>>();
     execute_model_tool_batch_with_catalog(
         (
             state,
@@ -32291,6 +32334,7 @@ fn execute_model_tool_batch<'a>(
             execution,
             tool_execution,
         ),
+        on_demand,
         move || {
             let snapshot = tool_catalog.clone();
             let pending_calls = pending_calls.clone();
@@ -32321,6 +32365,7 @@ type ModelToolBatchInput<'a, 'context> = (
 
 fn execute_model_tool_batch_with_catalog<'a>(
     input: ModelToolBatchInput<'a, '_>,
+    on_demand: Option<Arc<on_demand_tools::OnDemandTools>>,
     mut collect_catalog: impl FnMut() -> ProviderCallFuture<
         'a,
         Result<UnifiedToolCatalog, tool_host_retry::PreparationFailure>,
@@ -32406,6 +32451,7 @@ fn execute_model_tool_batch_with_catalog<'a>(
                 execution,
                 tool_execution,
             ),
+            on_demand,
             catalog,
             working_directory,
             host_context,
@@ -32418,7 +32464,7 @@ fn execute_model_tool_batch_with_catalog<'a>(
 /// Record every call of a batch, in the order of the model, before any of them is prepared.
 ///
 /// A call that fails in preparation, or names no known tool, then keeps its place in history and
-/// its error answers it like any other result.
+/// its error answers it like any other result. A resumed round has its calls in history already.
 async fn record_model_tool_calls(
     state: &ServerState,
     session_id: SessionId,
@@ -32428,6 +32474,9 @@ async fn record_model_tool_calls(
     working_directory: &std::path::Path,
     round: &turn_rounds::TurnRound,
 ) {
+    if round.is_resuming() {
+        return;
+    }
     for call in calls {
         let tool = catalog.find_tool(&call.name);
         let arguments = tool.as_ref().map_or_else(
@@ -32458,8 +32507,28 @@ async fn record_model_tool_calls(
     }
 }
 
+/// The lifecycle sink and the scope of a batch of `calls` calls.
+fn tool_batch_scope(
+    session_id: SessionId,
+    calls: usize,
+) -> (
+    Arc<SessionInvocationSink>,
+    mpsc::Receiver<SessionInvocationSinkMessage>,
+    TurnScope,
+) {
+    let capacity = calls.saturating_mul(256).max(1_024);
+    let (sink, receiver) = SessionInvocationSink::new(capacity);
+    let scope = TurnScope::new(
+        format!("server-tool-batch:{session_id}"),
+        TurnGeneration::new(1),
+        sink.clone(),
+    );
+    (sink, receiver, scope)
+}
+
 fn dispatch_prepared_model_tool_batch<'a>(
     input: ModelToolBatchInput<'a, '_>,
+    on_demand: Option<Arc<on_demand_tools::OnDemandTools>>,
     catalog: UnifiedToolCatalog,
     working_directory: PathBuf,
     host_context: Vec<bcode_tool::ToolHostContextEntry>,
@@ -32480,26 +32549,27 @@ fn dispatch_prepared_model_tool_batch<'a>(
     let allow_user_questions = execution.allow_user_questions;
     let pre_approved_tools = execution.pre_approved_tools.clone();
     Box::pin(async move {
-        if !cancel_state.round.is_resuming() {
-            record_model_tool_calls(
-                state,
-                session_id,
-                &catalog,
-                &calls,
-                output_positions,
-                &working_directory,
-                &cancel_state.round,
-            )
-            .await;
-        }
-        let sink_capacity = calls.len().saturating_mul(256).max(1_024);
-        let (sink, sink_receiver) = SessionInvocationSink::new(sink_capacity);
+        record_model_tool_calls(
+            state,
+            session_id,
+            &catalog,
+            &calls,
+            output_positions,
+            &working_directory,
+            &cancel_state.round,
+        )
+        .await;
+        let answered = on_demand_tools::AnsweredBatch::new(
+            state,
+            session_id,
+            permission_mode,
+            on_demand.as_deref(),
+            &calls,
+        )
+        .await;
+        let runnable = answered.runnable(&calls);
+        let (sink, sink_receiver, scope) = tool_batch_scope(session_id, calls.len());
         let sink_drain = drain_session_invocation_sink(state, session_id, sink_receiver);
-        let scope = TurnScope::new(
-            format!("server-tool-batch:{session_id}"),
-            TurnGeneration::new(1),
-            sink.clone(),
-        );
         let invoker =
             ServerToolInvoker::new(state, session_id, cancel_state.as_ref()).for_production_batch();
         let coordinator = ServerAuthorizationCoordinator {
@@ -32509,7 +32579,7 @@ fn dispatch_prepared_model_tool_batch<'a>(
                 state,
                 session_id,
                 cancel_state.as_ref(),
-                calls.len(),
+                runnable.len(),
                 tool_policy,
                 permission_mode,
                 &agent_id,
@@ -32526,7 +32596,7 @@ fn dispatch_prepared_model_tool_batch<'a>(
                 &catalog,
                 &coordinator,
                 &invoker,
-                &calls,
+                &runnable,
                 &mut rounds,
                 &permission_context,
                 &host_context,
@@ -32550,6 +32620,7 @@ fn dispatch_prepared_model_tool_batch<'a>(
             (batch, flush)
         };
         let ((batch, flush), ()) = tokio::join!(batch_flow, sink_drain);
+        let batch = batch.map(|batch| answered.complete(&calls, batch));
         settle_model_tool_batch_results(
             state,
             session_id,
@@ -62134,6 +62205,7 @@ library = "libbcode_shell_plugin.dylib"
                 &bcode_session_models::TurnExecutionOptions::default(),
                 options,
             ),
+            None,
             || {
                 Box::pin(async {
                     let attempt = attempts.fetch_add(1, Ordering::SeqCst);

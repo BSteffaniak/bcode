@@ -1,0 +1,510 @@
+//! Whole turns in the mode `on-demand`: a real IPC client, the bundled default agents, and a fake
+//! provider that calls tools through the envelope. The requests are those the provider got.
+
+// Each test's fixture owns the daemon state and socket for the whole test on purpose.
+#![allow(clippy::significant_drop_tightening)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bcode_model::{ContentBlock, ModelMessage, ModelTurnRequest, ToolCall};
+use bcode_session_models::{
+    SessionEventKind, SessionId, SessionTracePayload, TurnAdmissionMetadata, TurnExecutionOptions,
+    TurnToolPolicy,
+};
+use bcode_tool::client_tool::ClientToolPolicy;
+use serde_json::{Value, json};
+
+use crate::client_tools_tests::{
+    Fixture, answer_next, app_session, client, finish, fixture_at, fixture_with_options,
+    pending_permission_ids, provider, tool_results,
+};
+use crate::on_demand_tools::{CALL_TOOL, FIND_TOOL};
+use crate::{ServerState, SubmittedModelTurn};
+
+const EAGER: &str = "[observability]\npersist_model_requests = true\n";
+const ON_DEMAND: &str = "[observability]\npersist_model_requests = true\n\
+     [tools.loading]\nmode = \"on-demand\"\n";
+
+/// Arguments of `filesystem.multi_edit` that change `kept.txt`.
+fn edit() -> Value {
+    json!({"files": [{
+        "path": "kept.txt",
+        "edits": [{"old_text": "before", "new_text": "after"}]
+    }]})
+}
+
+fn on_demand() -> Fixture {
+    fixture_with_options(true, ON_DEMAND, true)
+}
+
+async fn session(fixture: &Fixture) -> SessionId {
+    fixture
+        .client
+        .create_session_in_working_directory(None, fixture.workspace.path().to_path_buf())
+        .await
+        .expect("session")
+        .id
+}
+
+fn execution(agent: &str) -> TurnExecutionOptions {
+    TurnExecutionOptions {
+        provider_plugin_id: Some("bcode.fake-provider".into()),
+        model_id: Some("fake-echo".into()),
+        agent_profile: Some(agent.to_owned()),
+        ..Default::default()
+    }
+}
+
+async fn start(
+    state: &Arc<ServerState>,
+    session_id: SessionId,
+    prompt: &str,
+    execution: TurnExecutionOptions,
+) -> tokio::sync::oneshot::Receiver<crate::ModelTurnCompletion> {
+    let submitted = crate::submit_session_model_turn_with_admission(
+        state,
+        session_id,
+        prompt.to_owned(),
+        None,
+        TurnAdmissionMetadata {
+            execution,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .expect("admit turn");
+    let SubmittedModelTurn::Started { completion, .. } = submitted else {
+        panic!("expected a newly started turn");
+    };
+    completion
+}
+
+/// Run a turn of the agent `build` to its end.
+async fn turn(fixture: &Fixture, session_id: SessionId, prompt: &str) {
+    finish(start(&fixture.state, session_id, prompt, execution("build")).await).await;
+}
+
+/// A scripted call through the envelope.
+fn envelope(name: &str, arguments: &Value) -> String {
+    let arguments = json!({"name": name, "arguments": arguments});
+    format!("tool-call {CALL_TOOL} {arguments}")
+}
+
+/// Turns that make no calls. The fake provider numbers its calls from one in every daemon, and
+/// those of a session must differ.
+async fn turns_without_calls(fixture: &Fixture, session_id: SessionId, count: usize) {
+    for _ in 0..count {
+        turn(fixture, session_id, "hello").await;
+    }
+}
+
+/// Every request the provider got in this session, in order.
+async fn requests(fixture: &Fixture, session_id: SessionId) -> Vec<ModelTurnRequest> {
+    let events = fixture.state.sessions.session_history(session_id).await;
+    let events = events.expect("history");
+    events
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            SessionEventKind::TraceEvent { trace } => match trace.payload {
+                SessionTracePayload::ModelRequestBuilt { request, .. } => {
+                    let path = request.expect("the request is kept").path;
+                    let path = fixture.workspace.path().join("traces").join(path);
+                    let bytes = std::fs::read(path).expect("request blob");
+                    Some(serde_json::from_slice(&bytes).expect("request"))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn calls(messages: &[ModelMessage]) -> Vec<ToolCall> {
+    messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolCall { call } => Some(call.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn names(request: &ModelTurnRequest) -> Vec<&str> {
+    request
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect()
+}
+
+/// Names and arguments of the calls in the history, which all views and exports read.
+async fn recorded_calls(state: &ServerState, session_id: SessionId) -> Vec<(String, Value)> {
+    let events = state.sessions.session_history(session_id).await;
+    let events = events.expect("history");
+    events
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            SessionEventKind::ToolCallRequested {
+                tool_name,
+                arguments_json,
+                ..
+            }
+            | SessionEventKind::PositionedToolCallRequested {
+                tool_name,
+                arguments_json,
+                ..
+            } => Some((
+                tool_name,
+                serde_json::from_str(&arguments_json).expect("arguments"),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Each request starts with the whole one before it, up to the messages of that round.
+fn assert_starts_stay_the_same(requests: &[ModelTurnRequest]) {
+    for pair in requests.windows(2) {
+        assert_eq!(pair[0].system_prompt, pair[1].system_prompt);
+        assert_eq!(
+            serde_json::to_string(&pair[0].tools).expect("tools"),
+            serde_json::to_string(&pair[1].tools).expect("tools")
+        );
+        let earlier = calls(&pair[0].messages);
+        assert_eq!(earlier, calls(&pair[1].messages)[..earlier.len()]);
+    }
+}
+
+#[tokio::test]
+async fn the_default_sends_the_catalog_as_it_is() {
+    // The settings of the other mode change nothing either.
+    let other = format!("{EAGER}[tools.loading]\nmode = \"eager\"\nalways = []\n");
+    for config in [EAGER, &other] {
+        let fixture = fixture_with_options(true, config, true);
+        let session_id = session(&fixture).await;
+        turn(
+            &fixture,
+            session_id,
+            r#"tool-call filesystem.exists {"path":"a"}"#,
+        )
+        .await;
+
+        let requests = requests(&fixture, session_id).await;
+        assert_eq!(requests.len(), 2);
+        let catalog = fixture
+            .state
+            .tool_catalog
+            .get(&fixture.state.plugins, false, Duration::from_secs(5))
+            .await;
+        let expected = catalog
+            .discovery()
+            .into_iter()
+            .map(|(tool, _)| bcode_model::ToolDefinition {
+                name: tool.name,
+                description: tool.description,
+                input_schema: tool.input_schema,
+            })
+            .collect::<Vec<_>>();
+        assert!(expected.len() > 5);
+        for request in &requests {
+            assert_eq!(request.tools, expected);
+        }
+        let call = &calls(&requests[1].messages)[0];
+        assert_eq!(call.name, "filesystem.exists");
+        assert_eq!(call.arguments["path"], "a");
+    }
+}
+
+#[tokio::test]
+async fn a_found_tool_runs_and_history_and_the_next_request_agree() {
+    let fixture = on_demand();
+    let session_id = session(&fixture).await;
+    let arguments = json!({"path": "bcode.toml"});
+    let prompt = format!(
+        "tool-call {FIND_TOOL} {}\n{}\n{}",
+        json!({"query": "does a file exist"}),
+        envelope("filesystem.exists", &arguments),
+        r#"tool-call filesystem.list {"path":"."}"#,
+    );
+    turn(&fixture, session_id, &prompt).await;
+
+    let recorded = recorded_calls(&fixture.state, session_id).await;
+    let recorded_names = recorded.iter().map(|(name, _)| name.as_str());
+    assert_eq!(
+        recorded_names.collect::<Vec<_>>(),
+        [FIND_TOOL, "filesystem.exists", "filesystem.list"]
+    );
+    assert_eq!(recorded[1].1["path"], "bcode.toml");
+    assert!(recorded[1].1.get("arguments").is_none());
+    let results = tool_results(&fixture.state, session_id).await;
+    assert!(results.iter().all(|result| !result.is_error), "{results:?}");
+    assert!(results[0].model_output.contains("\"filesystem.exists\""));
+
+    // Another turn, while the tools of an application have come.
+    let mut app = provider(&fixture, ClientToolPolicy::ReadOnly).await;
+    app.claim_session(session_id).await.expect("claim");
+    let prompt = format!(r#"tool-call {FIND_TOOL} {{"query":"look up a key"}}"#);
+    turn(&fixture, session_id, &prompt).await;
+    let results = tool_results(&fixture.state, session_id).await;
+    assert!(results[3].model_output.contains("\"app.lookup\""));
+
+    // And gone.
+    app.release_session(session_id).await.expect("release");
+    let prompt = format!(
+        "tool-call-expect-error There is no tool :: {}",
+        &envelope("app.lookup", &json!({"key": "a"}))["tool-call ".len()..]
+    );
+    turn(&fixture, session_id, &prompt).await;
+
+    let requests = requests(&fixture, session_id).await;
+    assert_eq!(requests.len(), 8);
+    assert_starts_stay_the_same(&requests);
+    let sent = names(&requests[0]);
+    assert!(sent.contains(&"filesystem.read") && sent.contains(&CALL_TOOL));
+    assert!(!sent.contains(&"filesystem.exists"));
+    let last = calls(&requests[7].messages);
+    assert_eq!(last[1].name, CALL_TOOL);
+    assert_eq!(last[1].arguments["name"], "filesystem.exists");
+    assert_eq!(last[1].arguments["arguments"], recorded[1].1);
+    assert_eq!(last[2].name, "filesystem.list");
+    assert_eq!(last[4].arguments["name"], "app.lookup");
+}
+
+#[tokio::test]
+async fn a_permission_prompt_names_the_real_tool_and_a_denied_call_does_not_run() {
+    for approved in [true, false] {
+        let fixture = on_demand();
+        let mut app = provider(&fixture, ClientToolPolicy::Mutating).await;
+        let session_id = app_session(&fixture, &mut app).await;
+        let prompt = envelope("app.lookup", &json!({"key": "answer"}));
+        let running = start(&fixture.state, session_id, &prompt, execution("build")).await;
+
+        let asked = pending_permission_ids(&fixture.state, 1).await;
+        let observer = client(&fixture.endpoint);
+        let listed = observer.list_permissions().await.expect("permissions");
+        assert_eq!(listed[0].tool_name, "app.lookup");
+        assert_eq!(
+            serde_json::from_str::<Value>(&listed[0].arguments_json).expect("arguments"),
+            json!({"key": "answer"})
+        );
+        observer
+            .resolve_permission(asked[0].clone(), approved)
+            .await
+            .expect("answer");
+        if approved {
+            let invocation = answer_next(&mut app).await;
+            assert_eq!(invocation.tool_name, "app.lookup");
+        }
+        finish(running).await;
+        let results = tool_results(&fixture.state, session_id).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].is_error, !approved, "{results:?}");
+        if !approved {
+            let nothing = tokio::time::timeout(Duration::from_millis(200), app.next_request());
+            assert!(nothing.await.is_err());
+        }
+    }
+}
+
+/// What a turn may not use is neither found nor called, through the envelope or by its own name.
+#[tokio::test]
+async fn a_restricted_tool_is_neither_found_nor_called() {
+    const TOOL: &str = "filesystem.multi_edit";
+    let switched_off = format!("{ON_DEMAND}[tools]\ndisabled = [\"{TOOL}\"]\n");
+    let off_for_agent = format!("{ON_DEMAND}[agent.build.tools]\n\"{TOOL}\" = false\n");
+    let allowlisted = TurnExecutionOptions {
+        tool_allowlist: Some(vec!["filesystem.read".into(), "filesystem.exists".into()]),
+        ..execution("build")
+    };
+    let read_only = TurnExecutionOptions {
+        tools: TurnToolPolicy::ReadOnly,
+        ..execution("build")
+    };
+    for (case, config, execution) in [
+        ("plan", ON_DEMAND, execution("plan")),
+        ("disabled", switched_off.as_str(), execution("build")),
+        ("agent", off_for_agent.as_str(), execution("build")),
+        ("allowlist", ON_DEMAND, allowlisted),
+        ("read-only", ON_DEMAND, read_only),
+    ] {
+        let fixture = fixture_with_options(true, config, true);
+        let session_id = session(&fixture).await;
+        let file = fixture.workspace.path().join("kept.txt");
+        std::fs::write(&file, "before\n").expect("file");
+        let edit = edit();
+        let prompt = [
+            format!(r#"tool-call {FIND_TOOL} {{"query":"{TOOL}"}}"#),
+            format!(r#"tool-call {FIND_TOOL} {{"query":""}}"#),
+            format!(
+                "tool-call-expect-error There is no tool :: {}",
+                &envelope(TOOL, &edit)["tool-call ".len()..]
+            ),
+            format!("tool-call-expect-error There is no tool :: {TOOL} {edit}"),
+        ]
+        .join("\n");
+        finish(start(&fixture.state, session_id, &prompt, execution).await).await;
+
+        let results = tool_results(&fixture.state, session_id).await;
+        assert_eq!(results.len(), 4, "{case}: {results:?}");
+        for result in &results[..2] {
+            assert!(!result.is_error, "{case}: {result:?}");
+            assert!(!result.model_output.contains(TOOL), "{case}: {result:?}");
+        }
+        assert!(results[1].model_output.contains("filesystem.exists"));
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("file"),
+            "before\n",
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_deny_rule_holds_for_a_tool_called_on_demand() {
+    let config = format!(
+        "{ON_DEMAND}[agent.build.permission.tools]\n\"filesystem.multi_edit\" = \"deny\"\n"
+    );
+    let fixture = fixture_with_options(true, &config, true);
+    let session_id = session(&fixture).await;
+    let file = fixture.workspace.path().join("kept.txt");
+    std::fs::write(&file, "before\n").expect("file");
+    let edit = edit();
+    turn(
+        &fixture,
+        session_id,
+        &envelope("filesystem.multi_edit", &edit),
+    )
+    .await;
+
+    let recorded = recorded_calls(&fixture.state, session_id).await;
+    assert_eq!(recorded[0].0, "filesystem.multi_edit");
+    let results = tool_results(&fixture.state, session_id).await;
+    assert!(results[0].is_error);
+    assert!(results[0].model_output.contains("denied"), "{results:?}");
+    assert_eq!(std::fs::read_to_string(&file).expect("file"), "before\n");
+}
+
+#[tokio::test]
+async fn a_strict_skill_hides_and_refuses_what_it_does_not_name() {
+    let fixture = on_demand();
+    let skill = fixture.workspace.path().join(".bcode/skills/rules");
+    std::fs::create_dir_all(&skill).expect("skill directory");
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nid: rules\nname: rules\ndescription: Rules\npermissions:\n  mode: strict\n  tools:\n    - \
+         filesystem.exists\n---\nFollow the rules.\n",
+    )
+    .expect("skill");
+    let session_id = session(&fixture).await;
+    crate::session_operations::activate_skill(
+        &fixture.state,
+        session_id,
+        bcode_skill_models::SkillId::new("rules"),
+    )
+    .await
+    .expect("activate");
+    let prompt = [
+        format!(r#"tool-call {FIND_TOOL} {{"query":"filesystem"}}"#),
+        envelope("filesystem.exists", &json!({"path": "a"})),
+        envelope("filesystem.stat", &json!({"path": "a"})),
+    ]
+    .join("\n");
+    turn(&fixture, session_id, &prompt).await;
+
+    let results = tool_results(&fixture.state, session_id).await;
+    assert_eq!(results.len(), 3, "{results:?}");
+    let found = &results[0].model_output;
+    assert!(found.contains("filesystem.exists") && !found.contains("filesystem.stat"));
+    assert!(!results[1].is_error, "{results:?}");
+    assert!(results[2].is_error, "{results:?}");
+    assert!(
+        results[2].model_output.contains("strict skill"),
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
+async fn wrong_arguments_come_back_with_the_schema() {
+    let fixture = on_demand();
+    let session_id = session(&fixture).await;
+    let prompt = envelope("filesystem.exists", &json!({"file": "a"}));
+    turn(&fixture, session_id, &prompt).await;
+    let results = tool_results(&fixture.state, session_id).await;
+    assert!(results[0].is_error);
+    assert!(
+        results[0]
+            .model_output
+            .contains("input schema of filesystem.exists"),
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_session_goes_on_in_the_other_mode() {
+    let mut fixture = on_demand();
+    let session_id = session(&fixture).await;
+    let on_demand_call = envelope("filesystem.exists", &json!({"path": "a"}));
+    let search = format!(r#"tool-call {FIND_TOOL} {{"query":"stat"}}"#);
+    turn(&fixture, session_id, &format!("{search}\n{on_demand_call}")).await;
+    let first = requests(&fixture, session_id).await;
+
+    fixture = fixture_at(fixture.workspace, true, EAGER, true);
+    turns_without_calls(&fixture, session_id, 4).await;
+    let direct = r#"tool-call filesystem.stat {"path":"."}"#;
+    turn(&fixture, session_id, direct).await;
+    let eager = requests(&fixture, session_id).await;
+    let eager = eager.last().expect("a request");
+    assert!(!names(eager).contains(&CALL_TOOL));
+    let seen = calls(&eager.messages);
+    let seen = seen.iter().map(|call| call.name.as_str());
+    assert_eq!(
+        seen.collect::<Vec<_>>(),
+        [FIND_TOOL, "filesystem.exists", "filesystem.stat"]
+    );
+
+    fixture = fixture_at(fixture.workspace, true, ON_DEMAND, true);
+    turns_without_calls(&fixture, session_id, 8).await;
+    turn(&fixture, session_id, &on_demand_call).await;
+    let back = requests(&fixture, session_id).await;
+    let back = back.last().expect("a request");
+    assert_eq!(back.tools, first[0].tools);
+    let enclosed = calls(&back.messages);
+    let enclosed = enclosed
+        .iter()
+        .filter(|call| call.name == CALL_TOOL)
+        .map(|call| call.arguments["name"].as_str().expect("name"));
+    assert_eq!(
+        enclosed.collect::<Vec<_>>(),
+        ["filesystem.exists", "filesystem.stat", "filesystem.exists"]
+    );
+    let results = tool_results(&fixture.state, session_id).await;
+    assert_eq!(results.len(), 4);
+    assert!(results.iter().all(|result| !result.is_error), "{results:?}");
+}
+
+#[tokio::test]
+async fn questions_need_no_search_unless_the_turn_may_not_ask() {
+    let config = format!("{ON_DEMAND}always = []\n[plugins]\nenabled = [\"bcode.question\"]\n");
+    let fixture = fixture_with_options(true, &config, true);
+    let session_id = session(&fixture).await;
+    turn(&fixture, session_id, "hello").await;
+    let silent = TurnExecutionOptions {
+        allow_user_questions: false,
+        ..execution("build")
+    };
+    let search = format!(r#"tool-call {FIND_TOOL} {{"query":"question"}}"#);
+    finish(start(&fixture.state, session_id, &search, silent).await).await;
+
+    let requests = requests(&fixture, session_id).await;
+    assert_eq!(
+        names(&requests[0]),
+        ["question", "question.manage", FIND_TOOL, CALL_TOOL]
+    );
+    assert_eq!(names(&requests[1]), [FIND_TOOL, CALL_TOOL]);
+    let results = tool_results(&fixture.state, session_id).await;
+    let found = &results[0].model_output;
+    assert!(!found.contains("question.manage"), "{found}");
+}
