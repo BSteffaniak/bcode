@@ -60,7 +60,8 @@ impl Returned {
         };
         let before = joined(&self.offered);
         // Once that was changed or sent, it is as good as written since.
-        let since = text.strip_prefix(&before).unwrap_or_else(|| {
+        let ends = |rest: &&str| before.is_empty() || rest.is_empty() || rest.starts_with('\n');
+        let since = text.strip_prefix(&before).filter(ends).unwrap_or_else(|| {
             self.offered.clear();
             text
         });

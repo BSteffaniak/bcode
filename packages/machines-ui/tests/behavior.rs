@@ -1947,3 +1947,18 @@ fn a_message_that_failed_does_not_get_into_an_answer() {
     assert_eq!(sent_text(&mut panel), "then run the tests");
     assert!(panel.text().matches("then run the tests").count() == 1);
 }
+
+#[test]
+fn a_message_that_came_back_and_was_changed_stays_whole_when_another_fails() {
+    let mut one = machine("one");
+    one.agents = vec![agent("a", "Fix the cart", Doing::Working)];
+    let mut panel = Panel::with(fleet(vec![one]), WIDE);
+    panel.keys("m");
+    let first = send(&mut panel, "first");
+    let second = send(&mut panel, "second");
+    fail(&mut panel, first);
+    panel.paste(", and more");
+    fail(&mut panel, second);
+    panel.keys("enter");
+    assert_eq!(sent_text(&mut panel), "second\nfirst, and more");
+}
