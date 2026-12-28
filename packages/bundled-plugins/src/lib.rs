@@ -13,70 +13,6 @@ include!(concat!(env!("OUT_DIR"), "/shared_definitions.rs"));
 #[path = "../registry_generation.rs"]
 mod registry_generation;
 
-/// Return a native TUI registry for one enabled statically bundled plugin.
-///
-/// Here "enabled" means compiled in by this crate's features; runtime plugin selection is not
-/// consulted. Returns `None` for any other ID and for plugins without a TUI registry.
-#[must_use]
-#[allow(clippy::missing_const_for_fn)]
-pub fn tui_registry(plugin_id: &str) -> Option<bcode_plugin_sdk::tui::PluginTuiRegistry> {
-    match plugin_id {
-        #[cfg(feature = "static-bundled-code-review-plugin")]
-        "bcode.code_review" => Some(bcode_code_review_plugin::tui::tui_registry()),
-        #[cfg(feature = "static-bundled-document-plugin")]
-        "bcode.document" => Some(bcode_document_plugin::document_tui_registry()),
-        #[cfg(feature = "static-bundled-page-plugin")]
-        "bcode.page" => Some(bcode_page_plugin::page_tui_registry()),
-        #[cfg(feature = "static-bundled-eval-plugin")]
-        "bcode.eval" => Some(bcode_eval_plugin::tui::tui_registry()),
-        #[cfg(feature = "static-bundled-file-references-plugin")]
-        "bcode.file-references" => {
-            Some(bcode_file_references_plugin::file_references_tui_registry())
-        }
-        #[cfg(feature = "static-bundled-filesystem-plugin")]
-        "bcode.filesystem" => Some(bcode_filesystem_plugin::filesystem_tui_registry()),
-        #[cfg(feature = "static-bundled-git-plugin")]
-        "bcode.git" => Some(bcode_git_plugin::git_tui_registry()),
-        #[cfg(feature = "static-bundled-usage-plugin")]
-        "bcode.usage" => Some(bcode_usage_plugin::tui::tui_registry()),
-        #[cfg(feature = "static-bundled-metrics-plugin")]
-        "bcode.metrics" => Some(bcode_metrics_plugin::tui::tui_registry()),
-        #[cfg(feature = "static-bundled-inbox-plugin")]
-        "bcode.inbox" => Some(bcode_inbox_plugin::tui::tui_registry()),
-        #[cfg(feature = "static-bundled-model-plugin")]
-        "bcode.model" => Some(bcode_model_plugin::model_tui_registry()),
-        #[cfg(feature = "static-bundled-bmux-plugin")]
-        "bcode.bmux" => Some(bcode_bmux_plugin::tui_registry()),
-        #[cfg(feature = "static-bundled-vox-plugin")]
-        "bcode.vox" => Some(bcode_vox_plugin::tui_registry()),
-        #[cfg(feature = "static-bundled-ocr-plugin")]
-        "bcode.ocr" => Some(bcode_ocr_plugin::ocr_tui_registry()),
-        #[cfg(feature = "static-bundled-read-plugin")]
-        "bcode.read" => Some(bcode_read_plugin::tui_registry()),
-        #[cfg(feature = "static-bundled-question-plugin")]
-        "bcode.question" => Some(bcode_question_plugin::question_tui_registry()),
-        #[cfg(feature = "static-bundled-session-derivation-plugin")]
-        "bcode.session-derivation" => {
-            Some(bcode_session_derivation_plugin::session_derivation_tui_registry())
-        }
-        #[cfg(feature = "static-bundled-shell-plugin")]
-        "bcode.shell" => Some(bcode_shell_plugin::shell_tui_registry()),
-        #[cfg(feature = "static-bundled-skills-plugin")]
-        "bcode.skills" => Some(bcode_skills_plugin::skills_tui_registry()),
-        #[cfg(feature = "static-bundled-vim-edit-plugin")]
-        "bcode.vim-edit" => Some(bcode_vim_edit_plugin::vim_edit_tui_registry()),
-        #[cfg(feature = "static-bundled-web-search-plugin")]
-        "bcode.web-search" => Some(bcode_web_search_plugin::web_search_tui_registry()),
-        #[cfg(feature = "static-bundled-worktree-plugin")]
-        "bcode.worktree" => Some(bcode_worktree_plugin::worktree_tui_registry()),
-        #[cfg(feature = "static-bundled-workflow-plugin")]
-        "bcode.workflow" => Some(bcode_workflow_plugin::tui::tui_registry()),
-        #[cfg(feature = "static-bundled-machines-plugin")]
-        "bcode.machines" => Some(bcode_machines_plugin::tui_registry()),
-        _ => None,
-    }
-}
-
 /// Return all renderer interaction adapters enabled in this static bundle.
 ///
 /// `platform_id` does not filter the list: each adapter is built for the platform it names.
@@ -122,7 +58,8 @@ pub fn interaction_adapter(
 
 /// Return a renderer-neutral interaction registry for one enabled statically bundled plugin.
 ///
-/// "Enabled" means compiled in, as for [`tui_registry`].
+/// "Enabled" means compiled in by this crate's features; runtime plugin selection is not
+/// consulted.
 #[must_use]
 #[allow(clippy::missing_const_for_fn)]
 pub fn interaction_registry(
@@ -785,6 +722,70 @@ mod test_host;
 
 #[cfg(test)]
 mod tests {
+    /// A bundled plugin loaded as a frontend from its own registration, as the terminal
+    /// interface deploys it.
+    struct Frontend {
+        selected: bcode_plugin_sdk::definition::SelectedProductFrontend,
+        component: bcode_plugin::LoadedPlugin,
+        _runtime: tokio::runtime::Runtime,
+    }
+
+    impl Frontend {
+        fn load(plugin_id: &str) -> Self {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            let entered = runtime.enter();
+            let bundles = super::static_bundled_plugins();
+            let (manifest, registration) = bcode_plugin::filter_selected_static_registrations(
+                &bundles,
+                &bcode_plugin::PluginSelection::all_enabled(),
+            )
+            .expect("bundle manifests")
+            .into_iter()
+            .find(|(manifest, _)| manifest.id == plugin_id)
+            .unwrap_or_else(|| panic!("{plugin_id} is not bundled"));
+            let host = super::test_host::load_selected(&[(manifest.clone(), registration)])
+                .unwrap_or_else(|error| panic!("{plugin_id}: {error}"));
+            let config = host.loaded_plugins()[0].config().clone();
+            let component = bcode_plugin::PluginRuntimeHost::from(host)
+                .load_frontend_component(
+                    manifest,
+                    bcode_plugin::FrontendDeployment::Static(registration.definition()()),
+                    config,
+                )
+                .unwrap_or_else(|error| panic!("{plugin_id} as a frontend: {error}"));
+            let selected = runtime
+                .block_on(
+                    component
+                        .frontend_extensions()
+                        .expect("frontend extensions")
+                        .resolve_frontend(None),
+                )
+                .unwrap_or_else(|error| panic!("{plugin_id} registers no frontend: {error:?}"));
+            drop(entered);
+            Self {
+                selected,
+                component,
+                _runtime: runtime,
+            }
+        }
+
+        fn registry(&self) -> &bcode_plugin_sdk::tui::PluginTuiRegistry {
+            self.selected.registry().expect("active frontend")
+        }
+    }
+
+    impl Drop for Frontend {
+        fn drop(&mut self) {
+            let deactivated = self.component.deactivate();
+            if !std::thread::panicking() {
+                deactivated.expect("frontend deactivation");
+            }
+        }
+    }
+
     #[cfg(feature = "static-bundled-recap-plugin")]
     #[test]
     fn recap_definition_only_selection_preserves_registration_and_disableability() {
@@ -1113,34 +1114,16 @@ mod tests {
     /// frontend, so its surfaces would be missing from every release.
     #[test]
     fn bundled_plugins_with_surfaces_load_as_frontends() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("test runtime");
-        let _entered = runtime.enter();
         let bundles = super::static_bundled_plugins();
         let all = bcode_plugin::filter_selected_static_registrations(
             &bundles,
             &bcode_plugin::PluginSelection::all_enabled(),
         )
         .expect("bundle manifests");
-        for (manifest, registration) in all {
-            if manifest.tui_surfaces.is_empty() {
-                continue;
+        for (manifest, _) in all {
+            if !manifest.tui_surfaces.is_empty() {
+                drop(Frontend::load(&manifest.id));
             }
-            let host = super::test_host::load_selected(&[(manifest.clone(), registration)])
-                .unwrap_or_else(|error| panic!("{}: {error}", manifest.id));
-            let config = host.loaded_plugins()[0].config().clone();
-            let id = manifest.id.clone();
-            let deployment = bcode_plugin::FrontendDeployment::Static(registration.definition()());
-            let frontend = bcode_plugin::PluginRuntimeHost::from(host)
-                .load_frontend_component(manifest, deployment, config)
-                .unwrap_or_else(|error| panic!("{id} as a frontend: {error}"));
-            let extensions = frontend.frontend_extensions().expect("frontend extensions");
-            runtime
-                .block_on(extensions.resolve_frontend(None))
-                .unwrap_or_else(|error| panic!("{id} registers no frontend: {error:?}"));
-            frontend.deactivate().expect("frontend deactivation");
         }
     }
 
@@ -1173,12 +1156,8 @@ mod tests {
             if native.is_empty() {
                 continue;
             }
-            let registry = super::tui_registry(&manifest.id).unwrap_or_else(|| {
-                panic!(
-                    "{} declares visual adapters without a bundled TUI registry",
-                    manifest.id
-                )
-            });
+            let frontend = Frontend::load(&manifest.id);
+            let registry = frontend.registry();
             assert_eq!(
                 registry.visual_adapter_count(),
                 native.len(),
@@ -1923,8 +1902,7 @@ mod tests {
             .iter()
             .any(|route| route.plugin_id == "bcode.file-references")
         );
-        let registry =
-            super::tui_registry("bcode.file-references").expect("bundled activation adapter");
+        let frontend = Frontend::load("bcode.file-references");
         let document = bcode_plugin_sdk::composer::ComposerDocument {
             document_id: "bundle-test".into(),
             revision: 0,
@@ -1933,7 +1911,8 @@ mod tests {
             selection: None,
         };
         assert!(
-            registry
+            frontend
+                .registry()
                 .composer_registry()
                 .activate(bcode_file_references_plugin::ACTIVATION_KIND, &document,)
                 .expect("valid bundled activation")
@@ -1982,8 +1961,8 @@ mod tests {
     #[cfg(feature = "static-bundled-vim-edit-plugin")]
     #[test]
     fn vim_edit_bundle_provides_playback_visual_without_interaction_registry() {
-        let registry =
-            super::tui_registry("bcode.vim-edit").expect("Vim edit TUI registry is available");
+        let frontend = Frontend::load("bcode.vim-edit");
+        let registry = frontend.registry();
         assert!(registry.supports_visual("bcode.vim-edit.playback"));
         assert!(registry.supports_visual("bcode.vim-edit.request-draft.preview"));
         assert!(registry.supports_visual("bcode.vim-edit.request-draft.apply"));
@@ -2140,8 +2119,8 @@ mod tests {
             .expect("filesystem file-change visual adapter route");
         assert_eq!(route.plugin_id, "bcode.filesystem");
 
-        let registry =
-            super::tui_registry(&route.plugin_id).expect("filesystem TUI registry is available");
+        let frontend = Frontend::load(&route.plugin_id);
+        let registry = frontend.registry();
         let payload = serde_json::json!({
             "path": "src/lib.rs",
             "old_text": "before\n",

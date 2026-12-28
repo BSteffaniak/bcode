@@ -622,7 +622,7 @@ impl TerminalShell {
         }
     }
 
-    /// Open any registered plugin surface as a standalone startup surface: the plugin runtime is
+    /// Open any registered plugin surface as a standalone startup surface: the plugins are
     /// loaded once, the plugin declaring `surface_kind` opens it, and it runs until it closes.
     #[allow(clippy::future_not_send)]
     async fn run_standalone_plugin_surface(
@@ -635,7 +635,15 @@ impl TerminalShell {
         let prepared = self
             .wait(
                 "Opening…",
-                crate::plugin_surface_launcher::prepare(surface_kind, repo_path, options),
+                crate::plugin_surface_launcher::prepare(
+                    crate::plugin_surface_launcher::StartupSurface {
+                        plugin_id: None,
+                        instance_id: surface_kind.clone(),
+                        surface_kind,
+                        repo_path,
+                        options: crate::plugin_surface_launcher::open_options(options),
+                    },
+                ),
             )
             .await?;
         let Some(prepared) = prepared.filter(|_| !self.stop_requested()) else {

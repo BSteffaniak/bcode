@@ -79,31 +79,15 @@ async fn run_surface<W: Write>(
     instance_id: String,
     options: serde_json::Value,
 ) -> Result<(), TuiError> {
-    let runtime = crate::load_launcher_runtime(&crate::static_bundled_plugins())?;
-    let surface = crate::plugin_tui::open_plugin_tui_surface(
-        &runtime,
-        EVAL_PLUGIN_ID,
-        surface_kind,
-        bcode_plugin_sdk::tui::PluginTuiSurfaceOpenRequest {
+    Box::pin(crate::plugin_surface_launcher::run(
+        terminal,
+        crate::plugin_surface_launcher::StartupSurface {
+            plugin_id: Some(EVAL_PLUGIN_ID.to_owned()),
+            surface_kind: surface_kind.to_owned(),
             instance_id,
-            repo_path: Some(repo_path),
-            session_id: None,
-            target: None,
+            repo_path,
             options,
         },
-    )
-    .await
-    .map_err(|error| TuiError::PluginService {
-        code: "tui_surface_open_failed".to_string(),
-        message: error.to_string(),
-    })?;
-    let outcome = Box::pin(crate::runtime::run_standalone_plugin_surface(
-        terminal,
-        EVAL_PLUGIN_ID,
-        surface,
     ))
-    .await;
-    drop(runtime);
-    outcome?;
-    Ok(())
+    .await
 }

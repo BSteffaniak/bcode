@@ -11249,20 +11249,18 @@ X"
             include_str!("../../../plugins/question-plugin/bcode-plugin.toml"),
             bcode_question_plugin::plugin_definition,
         );
-        let runtime = crate::plugin_tui::fixture::runtime(
-            &bcode_plugin::PluginSelection::all_enabled(),
-            &[plugin],
-        )
-        .expect("question plugin runtime");
+        let presentation = crate::plugin_tui::fixture::presentation(&[plugin]);
         let mut effective_keymap = keymap.clone();
         effective_keymap.integrate_contributors(Ok(bcode_question_plugin::question_tui_registry()
             .keymap_actions()
             .to_vec()));
-        super::super::interactive_surface::InteractiveSurfaceState::open(
-            &runtime,
-            id,
-            "bcode.question.inline",
-            &request.to_string(),
+        super::super::interactive_surface::InteractiveSurfaceState::open_request_with_presentation(
+            &presentation,
+            &super::super::interactive_surface::InteractiveSurfaceRequest::new(
+                id,
+                "bcode.question.inline",
+                request.to_string(),
+            ),
             &effective_keymap,
         )
         .await

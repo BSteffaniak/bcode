@@ -23,34 +23,18 @@ pub async fn run_dashboard<W: Write>(
     repo_path: PathBuf,
     metrics_path: Option<PathBuf>,
 ) -> Result<(), TuiError> {
-    let runtime = crate::load_launcher_runtime(&crate::static_bundled_plugins())?;
     let metrics_path = metrics_path.unwrap_or_else(default_metrics_path);
-    let surface = crate::plugin_tui::open_plugin_tui_surface(
-        &runtime,
-        METRICS_PLUGIN_ID,
-        METRICS_DASHBOARD_SURFACE_KIND,
-        bcode_plugin_sdk::tui::PluginTuiSurfaceOpenRequest {
-            instance_id: "metrics-dashboard".to_string(),
-            repo_path: Some(repo_path),
-            session_id: None,
-            target: None,
+    Box::pin(crate::plugin_surface_launcher::run(
+        terminal,
+        crate::plugin_surface_launcher::StartupSurface {
+            plugin_id: Some(METRICS_PLUGIN_ID.to_owned()),
+            surface_kind: METRICS_DASHBOARD_SURFACE_KIND.to_owned(),
+            instance_id: METRICS_DASHBOARD_SURFACE_KIND.to_owned(),
+            repo_path,
             options: serde_json::json!({ "metrics_path": metrics_path }),
         },
-    )
-    .await
-    .map_err(|error| TuiError::PluginService {
-        code: "tui_surface_open_failed".to_string(),
-        message: error.to_string(),
-    })?;
-    let outcome = Box::pin(crate::runtime::run_standalone_plugin_surface(
-        terminal,
-        METRICS_PLUGIN_ID,
-        surface,
     ))
-    .await;
-    drop(runtime);
-    outcome?;
-    Ok(())
+    .await
 }
 
 fn default_metrics_path() -> PathBuf {

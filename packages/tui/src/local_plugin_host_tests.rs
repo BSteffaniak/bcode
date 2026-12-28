@@ -42,17 +42,6 @@ async fn assert_runtime_echo(runtime: bcode_plugin::PluginRuntimeHost) {
     assert_eq!(answer, "activated");
 }
 
-#[tokio::test]
-async fn eval_metrics_and_surface_launchers_activate_bundled_plugins() {
-    assert_runtime_echo(
-        tokio::task::spawn_blocking(|| load_launcher_runtime(&[hello()]))
-            .await
-            .unwrap()
-            .expect("launcher runtime loads with explicit activation"),
-    )
-    .await;
-}
-
 #[test]
 fn setup_flows_activate_selected_bundled_plugins() {
     assert_host_echo(load_local_plugin_host(&hello_selection(), &[hello()]).unwrap());

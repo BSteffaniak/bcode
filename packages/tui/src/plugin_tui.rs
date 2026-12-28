@@ -1143,6 +1143,32 @@ impl PluginTuiPresentation {
         self.open_surface(&owner, surface_kind, request).await
     }
 
+    /// Open a renderer-only surface of the exact producer and interaction kind the durable
+    /// `view` names, from its snapshot.
+    ///
+    /// # Errors
+    /// Rejects missing producer adapters or incompatible snapshots; never decodes original
+    /// requests.
+    pub async fn open_canonical_interaction(
+        &self,
+        view: &bcode_plugin_sdk::interaction_application::DurableInteractionView,
+    ) -> Result<BoxedPluginTuiSurface, PluginLoadError> {
+        let route = &view.binding.capability.route;
+        let failed = |message| PluginLoadError::TuiSurfaceOpen {
+            plugin_id: route.producer_id.clone(),
+            message,
+        };
+        view.validate()
+            .map_err(|error| failed(format!("{error:?}")))?;
+        let registry = self
+            .registry(&route.producer_id)
+            .ok_or_else(|| self.frontend_unavailable(&route.producer_id))?;
+        registry
+            .open_canonical(&route.interaction_kind, view.snapshot.snapshot.clone())
+            .await
+            .map_err(|error| failed(error.to_string()))
+    }
+
     /// The plugin that serves `surface_kind` when `plugin_id` asks for it: `plugin_id` itself
     /// when it declares the kind, otherwise the one selected frontend that does. A command may
     /// so open a surface another plugin owns, such as a run in the workflow UI.
@@ -2523,26 +2549,6 @@ fn valid_diagnostic_name(name: &str) -> bool {
         })
 }
 
-/// Return a newly constructed platform-owned TUI registry for an enabled bundled plugin.
-///
-/// Long-lived visual rendering must acquire registries through [`PluginTuiPresentation`]. Fresh
-/// registries remain appropriate for opening independent interactive surface instances.
-#[must_use]
-#[allow(clippy::missing_const_for_fn)]
-pub fn tui_registry(plugin_id: &str) -> Option<PluginTuiRegistry> {
-    let registry = bcode_bundled_plugins::tui_registry(plugin_id);
-    #[cfg(test)]
-    let registry = registry.or_else(|| match plugin_id {
-        "bcode.filesystem" => Some(bcode_filesystem_plugin::filesystem_tui_registry()),
-        "bcode.git" => Some(bcode_git_plugin::git_tui_registry()),
-        "bcode.question" => Some(bcode_question_plugin::question_tui_registry()),
-        "bcode.shell" => Some(bcode_shell_plugin::shell_tui_registry()),
-        "bcode.vim-edit" => Some(bcode_vim_edit_plugin::vim_edit_tui_registry()),
-        _ => None,
-    });
-    registry
-}
-
 /// Load the default local plugin host for TUI client-side services.
 ///
 /// # Errors
@@ -2614,12 +2620,26 @@ pub fn load_default_presentation_with_static_bundled(
     static_plugins: &[StaticBundledPlugin],
 ) -> Result<PluginTuiPresentation, PluginLoadError> {
     let host = load_default_host_with_static_bundled(selection, static_plugins)?;
+    let deployments = static_frontend_deployments(&host, static_plugins)?;
+    PluginTuiPresentation::with_selected_frontend_deployments(
+        PluginRuntimeHost::from(host),
+        visual_adapter_config,
+        deployments,
+        None,
+    )
+}
+
+/// The frontends of the plugins `host` loaded, from their definitions in `static_plugins`.
+fn static_frontend_deployments(
+    host: &PluginHost,
+    static_plugins: &[StaticBundledPlugin],
+) -> Result<Vec<SelectedFrontendDeployment>, PluginLoadError> {
     let definitions: BTreeMap<String, StaticBundledPlugin> =
         bcode_plugin::static_bundled_plugin_ids(static_plugins)?
             .into_iter()
             .zip(static_plugins.iter().copied())
             .collect();
-    let deployments = host
+    Ok(host
         .loaded_plugins()
         .iter()
         .filter_map(|plugin| {
@@ -2638,14 +2658,7 @@ pub fn load_default_presentation_with_static_bundled(
                 config: plugin.config().clone(),
             })
         })
-        .collect();
-    let runtime = PluginRuntimeHost::from(host);
-    PluginTuiPresentation::with_selected_frontend_deployments(
-        runtime,
-        visual_adapter_config,
-        deployments,
-        None,
-    )
+        .collect())
 }
 
 /// Load the default local plugin runtime for TUI client-side services.
@@ -2662,86 +2675,6 @@ pub fn load_default_runtime_with_static_bundled(
         static_plugins,
         BTreeMap::new(),
     )
-}
-
-/// Open a renderer-only surface using the exact producer and interaction kind from canonical data.
-///
-/// # Errors
-/// Rejects missing producer adapters or incompatible snapshots; never decodes original requests.
-pub async fn open_canonical_interaction_surface(
-    view: &bcode_plugin_sdk::interaction_application::DurableInteractionView,
-) -> Result<bcode_plugin_sdk::tui::BoxedPluginTuiSurface, String> {
-    view.validate().map_err(|error| format!("{error:?}"))?;
-    let route = &view.binding.capability.route;
-    let registry = tui_registry(&route.producer_id)
-        .ok_or_else(|| "canonical terminal producer adapter unavailable".to_owned())?;
-    registry
-        .open_canonical(&route.interaction_kind, view.snapshot.snapshot.clone())
-        .await
-        .map_err(|error| error.to_string())
-}
-
-/// Open a native TUI surface from a platform-owned registry.
-///
-/// # Errors
-///
-/// Returns an error when the plugin is not loaded, has no native TUI registry, does not declare
-/// the surface kind, or the surface factory fails to open the surface.
-pub async fn open_plugin_tui_surface(
-    runtime: &PluginRuntimeHost,
-    plugin_id: &str,
-    surface_kind: &str,
-    request: PluginTuiSurfaceOpenRequest,
-) -> Result<BoxedPluginTuiSurface, PluginLoadError> {
-    open_plugin_tui_surface_from(
-        runtime,
-        tui_registry(plugin_id),
-        plugin_id,
-        surface_kind,
-        request,
-    )
-    .await
-}
-
-/// Open a declared plugin TUI surface through the given plugin TUI registry.
-///
-/// # Errors
-///
-/// Returns an error when the plugin is not loaded, has no TUI registry, does not declare the
-/// surface kind, or the factory fails to open it.
-pub(crate) async fn open_plugin_tui_surface_from(
-    runtime: &PluginRuntimeHost,
-    registry: Option<PluginTuiRegistry>,
-    plugin_id: &str,
-    surface_kind: &str,
-    request: PluginTuiSurfaceOpenRequest,
-) -> Result<BoxedPluginTuiSurface, PluginLoadError> {
-    if !runtime
-        .plugin_ids()
-        .iter()
-        .any(|loaded| loaded == plugin_id)
-    {
-        return Err(PluginLoadError::PluginNotLoaded(plugin_id.to_string()));
-    }
-    let registry =
-        registry.ok_or_else(|| PluginLoadError::PluginNotLoaded(plugin_id.to_string()))?;
-    if runtime
-        .registry()
-        .tui_surface(plugin_id, surface_kind)
-        .is_none()
-    {
-        return Err(PluginLoadError::TuiSurfaceOpen {
-            plugin_id: plugin_id.to_string(),
-            message: format!("plugin does not declare TUI surface kind '{surface_kind}'"),
-        });
-    }
-    registry
-        .open(surface_kind, request)
-        .await
-        .map_err(|error| PluginLoadError::TuiSurfaceOpen {
-            plugin_id: plugin_id.to_string(),
-            message: error.to_string(),
-        })
 }
 
 #[cfg(test)]

@@ -83,6 +83,48 @@ pub fn load_static(
     )
 }
 
+/// The presentation production loads for `plugins`: each as a backend and, when it registers
+/// one, as its own frontend. For any thread, inside a runtime or not.
+pub fn presentation(plugins: &[bcode_plugin::StaticBundledPlugin]) -> super::PluginTuiPresentation {
+    presentation_with_config(plugins, bcode_config::TuiVisualAdapterConfig::default())
+}
+
+pub fn presentation_with_config(
+    plugins: &[bcode_plugin::StaticBundledPlugin],
+    visual_adapters: bcode_config::TuiVisualAdapterConfig,
+) -> super::PluginTuiPresentation {
+    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("fixture runtime")
+    });
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _entered = RUNTIME.enter();
+                let selected = bcode_plugin::filter_selected_static_registrations(
+                    plugins,
+                    &bcode_plugin::PluginSelection::all_enabled(),
+                )
+                .expect("fixture manifests parse");
+                let host = load_static(&selected).expect("fixture plugins load");
+                let deployments = super::static_frontend_deployments(&host, plugins)
+                    .expect("fixture manifests parse");
+                super::PluginTuiPresentation::with_selected_frontend_deployments(
+                    host.into(),
+                    visual_adapters,
+                    deployments,
+                    None,
+                )
+                .expect("fixture frontends load")
+            })
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
 // bmux shares these collections (Arc) in newer revisions and owns them in older ones;
 // `into` fits both, whichever the lock names.
 #[allow(clippy::useless_conversion)]

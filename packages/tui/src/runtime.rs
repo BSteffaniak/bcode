@@ -32,27 +32,6 @@ pub async fn run_event_loop<W: Write + Send>(
     .await
 }
 
-/// Run a plugin-owned surface as the root runtime's complete standalone screen.
-///
-/// # Errors
-///
-/// Returns startup, plugin, client, or terminal runtime failures.
-#[allow(clippy::future_not_send)]
-pub async fn run_standalone_plugin_surface<W: Write>(
-    terminal: &mut Terminal<&mut W>,
-    plugin_id: impl Into<String>,
-    surface: bcode_plugin_sdk::tui::BoxedPluginTuiSurface,
-) -> Result<Option<serde_json::Value>, TuiError> {
-    let presentation = prepare_presentation(&super::static_bundled_plugins()).await?;
-    Box::pin(run_prepared_plugin_surface(
-        terminal,
-        plugin_id,
-        surface,
-        presentation,
-    ))
-    .await
-}
-
 /// Mount a plugin surface using resources loaded while the outer shell showed progress.
 ///
 /// # Errors
@@ -217,7 +196,7 @@ pub async fn prepare_presentation(
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
 ) -> Result<PreparedPresentation, TuiError> {
     let plugins = static_plugins.to_vec();
-    Ok(tokio::task::spawn_blocking(move || load_presentation(&plugins)).await?)
+    Ok(tokio::task::spawn_blocking(move || load_presentation(&plugins, None)).await?)
 }
 
 /// Prepare explicitly selected frontend artifacts on the blocking startup worker.
@@ -321,15 +300,62 @@ fn retain_presentation(key: String, presentation: &Arc<super::plugin_tui::Plugin
     drop(replaced);
 }
 
-fn load_presentation(static_plugins: &[bcode_plugin::StaticBundledPlugin]) -> PreparedPresentation {
+impl PreparedPresentation {
+    /// The loaded plugins and their frontends.
+    ///
+    /// # Errors
+    /// Returns why they did not load.
+    pub const fn plugins(
+        &self,
+    ) -> Result<&Arc<super::plugin_tui::PluginTuiPresentation>, &bcode_plugin::PluginLoadError>
+    {
+        self.presentation.as_ref()
+    }
+}
+
+/// The plugins `config` selects, or every plugin when it does not load, and `required`.
+pub fn presentation_selection(
+    config: Option<&bcode_config::BcodeConfig>,
+    static_plugins: &[bcode_plugin::StaticBundledPlugin],
+    required: Option<&str>,
+) -> bcode_plugin::PluginSelection {
+    let mut selection = config.map_or_else(bcode_plugin::PluginSelection::all_enabled, |config| {
+        let ids =
+            bcode_plugin::static_bundled_default_plugin_ids(static_plugins).unwrap_or_default();
+        bcode_config::plugin_selection_with_default_plugin_ids(config, &ids)
+    });
+    if let Some(required) = required
+        && !selection.is_enabled(required)
+    {
+        selection.disabled.remove(required);
+        selection.enabled.insert(required.to_owned());
+    }
+    selection
+}
+
+/// Load configuration and the plugins it selects, on a blocking worker.
+///
+/// `required` is loaded whatever the configuration selects: naming one of its screens on the
+/// command line asks for that plugin.
+pub fn load_presentation(
+    static_plugins: &[bcode_plugin::StaticBundledPlugin],
+    required: Option<&str>,
+) -> PreparedPresentation {
     let config = bcode_config::load_config();
     let streaming_override = bcode_config::load_tui_streaming_presentation_override();
     let structure_rules = bcode_config::load_tui_presentation_rules();
     let appearance = SavedAppearance::load();
-    let key = config
-        .as_ref()
-        .ok()
-        .and_then(|config| bcode_config::encode_effective_config(config).ok());
+    let presentation_config = config.as_ref().ok();
+    if let Some(config) = presentation_config {
+        // A surface may open before the first frame, which applies this too.
+        super::plugin_page_surface::set_engine_config(
+            &super::transcript_v2_host::pages::live::PageEngineConfig::of(&config.page),
+        );
+    }
+    let selection = presentation_selection(presentation_config, static_plugins, required);
+    let key = presentation_config
+        .and_then(|config| bcode_config::encode_effective_config(config).ok())
+        .map(|config| format!("{config}\n{selection:?}"));
     if let Some(presentation) = key.as_deref().and_then(cached_presentation) {
         return PreparedPresentation {
             config,
@@ -339,13 +365,6 @@ fn load_presentation(static_plugins: &[bcode_plugin::StaticBundledPlugin]) -> Pr
             appearance,
         };
     }
-    let presentation_config = config.as_ref().ok();
-    let selection =
-        presentation_config.map_or_else(bcode_plugin::PluginSelection::all_enabled, |config| {
-            let ids =
-                bcode_plugin::static_bundled_default_plugin_ids(static_plugins).unwrap_or_default();
-            bcode_config::plugin_selection_with_default_plugin_ids(config, &ids)
-        });
     let visual = presentation_config.map_or_default(|config| config.tui.visual_adapters.clone());
     let presentation = super::plugin_tui::load_default_presentation_with_static_bundled(
         &selection,
@@ -413,7 +432,7 @@ fn initialize_tui(
         session_id,
         static_plugins,
         launch_options,
-        load_presentation(static_plugins),
+        load_presentation(static_plugins, None),
     )
 }
 

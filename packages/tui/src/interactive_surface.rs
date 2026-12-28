@@ -2,8 +2,6 @@
 
 use bcode_plugin::PluginLoadError;
 #[cfg(test)]
-use bcode_plugin::PluginRuntimeHost;
-#[cfg(test)]
 use bcode_plugin_sdk::tui::PluginTuiHost;
 use bcode_plugin_sdk::tui::{
     BoxedPluginTuiSurface, PluginTuiAction, PluginTuiSurfaceOpenRequest, TokioPluginTuiHost,
@@ -853,34 +851,6 @@ impl InteractiveSurfaceState {
         assert!(redraw_receiver.try_recv().is_err());
     }
 
-    /// Open a fixture surface from the test plugin runtime by surface kind.
-    /// Production opens through the selected presentation instead.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when no plugin declares the surface kind or the factory fails.
-    #[cfg(test)]
-    pub async fn open(
-        runtime: &PluginRuntimeHost,
-        interaction_id: impl Into<String>,
-        surface_kind: impl Into<String>,
-        request_json: &str,
-        keymap: &BmuxKeyMap,
-    ) -> Result<Self, PluginLoadError> {
-        let interaction_id = interaction_id.into();
-        let surface_kind = surface_kind.into();
-        let request = serde_json::from_str(request_json).unwrap_or_else(|_| json!({}));
-        let (_plugin_id, surface) =
-            open_surface(runtime, &interaction_id, &surface_kind, request).await?;
-        Ok(Self::assemble(
-            InteractiveSurfaceRequest::new(interaction_id, surface_kind, request_json),
-            surface,
-            keymap,
-            None,
-            false,
-        ))
-    }
-
     /// Open one queued interaction through the frontend's selected component adapters.
     ///
     /// # Errors
@@ -954,9 +924,10 @@ impl InteractiveSurfaceState {
             .find(|pending| pending.request.exchange_id == request.interaction_id)
             .ok_or_else(|| request.transient("the daemon is not waiting for an answer to it"))?
             .background;
-        let renderer = crate::plugin_tui::open_canonical_interaction_surface(&view)
+        let renderer = presentation
+            .open_canonical_interaction(&view)
             .await
-            .map_err(|error| request.permanent(error))?;
+            .map_err(|error| request.permanent(error.to_string()))?;
         Ok(Self::assemble(
             request.clone(),
             Box::new(NativeDurableSurface::start(
@@ -1357,45 +1328,6 @@ fn bounded_render_destination(destination: Rect, remaining_rows: u16) -> Option<
     (height > 0).then(|| Rect::new(destination.x, destination.y, destination.width, height))
 }
 
-#[cfg(test)]
-async fn open_surface(
-    runtime: &PluginRuntimeHost,
-    interaction_id: &str,
-    surface_kind: &str,
-    options: serde_json::Value,
-) -> Result<(String, BoxedPluginTuiSurface), PluginLoadError> {
-    for plugin_id in runtime.plugin_ids() {
-        if runtime
-            .registry()
-            .tui_surface(&plugin_id, surface_kind)
-            .is_none()
-        {
-            continue;
-        }
-        let registry = crate::plugin_tui::tui_registry(&plugin_id)
-            .ok_or_else(|| PluginLoadError::PluginNotLoaded(plugin_id.clone()))?;
-        let request = PluginTuiSurfaceOpenRequest {
-            instance_id: interaction_id.to_owned(),
-            repo_path: None,
-            session_id: None,
-            target: None,
-            options,
-        };
-        let surface = registry
-            .open(surface_kind, request)
-            .await
-            .map_err(|error| PluginLoadError::TuiSurfaceOpen {
-                plugin_id: plugin_id.clone(),
-                message: error.to_string(),
-            })?;
-        return Ok((plugin_id, surface));
-    }
-    Err(PluginLoadError::TuiSurfaceOpen {
-        plugin_id: "<unknown>".to_owned(),
-        message: format!("no plugin declares TUI surface kind '{surface_kind}'"),
-    })
-}
-
 fn user_dismissed() -> ToolExchangeResolution {
     ToolExchangeResolution::Responded {
         payload: json!({"status": "dismissed"}),
@@ -1406,7 +1338,7 @@ fn user_dismissed() -> ToolExchangeResolution {
 mod native_commit_tests {
     use super::*;
 
-    fn view() -> DurableInteractionView {
+    pub fn view() -> DurableInteractionView {
         serde_json::from_value(json!({
             "version":1,"binding":{"session_id":"session","turn_id":"turn","invocation_id":"call",
                 "request_sequence":1,"exchange_id":"exchange","tool_name":"generic","request_digest":"a".repeat(64),
@@ -1518,21 +1450,19 @@ mod tests {
             include_str!("../../../plugins/question-plugin/bcode-plugin.toml"),
             bcode_question_plugin::plugin_definition,
         );
-        let runtime = crate::plugin_tui::fixture::runtime(
-            &bcode_plugin::PluginSelection::all_enabled(),
-            &[plugin],
-        )
-        .expect("load local question plugin runtime");
+        let presentation = crate::plugin_tui::fixture::presentation(&[plugin]);
         let mut keymap = BmuxKeyMap::from_config(config);
         keymap.integrate_contributors(Ok(bcode_question_plugin::question_tui_registry()
             .keymap_actions()
             .to_vec()));
         assert!(keymap.error().is_none(), "{:?}", keymap.error());
-        InteractiveSurfaceState::open(
-            &runtime,
-            "question-call-question",
-            "bcode.question.inline",
-            &serde_json::json!({ "questions": questions }).to_string(),
+        InteractiveSurfaceState::open_request_with_presentation(
+            &presentation,
+            &InteractiveSurfaceRequest::new(
+                "question-call-question",
+                "bcode.question.inline",
+                serde_json::json!({ "questions": questions }).to_string(),
+            ),
             &keymap,
         )
         .await
@@ -2412,40 +2342,40 @@ mod tests {
 
     #[tokio::test]
     async fn submitted_resolution_is_retained_until_host_confirmation_and_can_retry() {
-        let plugin_runtime = crate::plugin_tui::fixture::runtime(
-            &bcode_plugin::PluginSelection::all_enabled(),
-            &[bcode_plugin::StaticBundledPlugin::from_definition(
+        let presentation = crate::plugin_tui::fixture::presentation(&[
+            bcode_plugin::StaticBundledPlugin::from_definition(
                 include_str!("../../../plugins/question-plugin/bcode-plugin.toml"),
                 bcode_question_plugin::plugin_definition,
-            )],
-        )
-        .expect("question runtime");
+            ),
+        ]);
         let mut keymap = BmuxKeyMap::from_config(&bcode_config::TuiConfig::default());
         keymap.integrate_contributors(Ok(bcode_question_plugin::question_tui_registry()
             .keymap_actions()
             .to_vec()));
-        let mut surface = InteractiveSurfaceState::open(
-            &plugin_runtime,
-            "question-call-question",
-            "bcode.question.inline",
-            &serde_json::json!({
-                "questions": [{
-                    "header": null,
-                    "question": "Proceed?",
-                    "options": [{"label": "Yes", "value": "yes", "description": null}],
-                    "control": "radio",
-                    "selection_mode": "single",
-                    "custom": false,
-                    "custom_mode": "additional",
-                    "required": true
-                }]
-            })
-            .to_string(),
+        let mut surface = InteractiveSurfaceState::open_request_with_presentation(
+            &presentation,
+            &InteractiveSurfaceRequest::new(
+                "question-call-question",
+                "bcode.question.inline",
+                serde_json::json!({
+                    "questions": [{
+                        "header": null,
+                        "question": "Proceed?",
+                        "options": [{"label": "Yes", "value": "yes", "description": null}],
+                        "control": "radio",
+                        "selection_mode": "single",
+                        "custom": false,
+                        "custom_mode": "additional",
+                        "required": true
+                    }]
+                })
+                .to_string(),
+            ),
             &keymap,
         )
         .await
         .expect("question surface");
-        drop(plugin_runtime);
+        drop(presentation);
 
         assert!(surface.handle_event(&key(KeyCode::Enter)).is_none());
         assert!(surface.handle_event(&key(KeyCode::Tab)).is_none());
@@ -2514,47 +2444,88 @@ mod tests {
         assert_eq!(surface.handle_event(&key(KeyCode::Enter)), Some(submitted));
     }
 
+    /// A durable question opens in the frontend of the plugin that asked it, and says which
+    /// plugin is missing when this presentation has none.
+    #[tokio::test]
+    async fn durable_interactions_open_through_the_presentation() {
+        let request: bcode_question_plugin::NormalizedQuestionRequest =
+            serde_json::from_value(serde_json::json!({
+                "questions": [{
+                    "header": null, "question": "Proceed?",
+                    "options": [{"label": "Yes", "value": "yes", "description": null}],
+                    "control": "radio", "selection_mode": "single", "custom": false,
+                    "custom_mode": "additional", "required": true
+                }]
+            }))
+            .expect("question request");
+        let controller =
+            bcode_question_plugin::question_interaction::QuestionInteractionController::new(
+                request,
+            );
+        let mut view = native_commit_tests::view();
+        for route in [&mut view.binding.capability.route, &mut view.snapshot.route] {
+            route.producer_id = "bcode.question".to_owned();
+            route.interaction_kind = bcode_question_plugin::QUESTION_INTERACTION_KIND.to_owned();
+        }
+        view.snapshot.snapshot =
+            serde_json::to_value(controller.snapshot()).expect("question snapshot");
+        let question = bcode_plugin::StaticBundledPlugin::from_definition(
+            include_str!("../../../plugins/question-plugin/bcode-plugin.toml"),
+            bcode_question_plugin::plugin_definition,
+        );
+        let mut surface = crate::plugin_tui::fixture::presentation(&[question])
+            .open_canonical_interaction(&view)
+            .await
+            .expect("the question opens from its snapshot");
+        assert!(surface.preferred_height(80) > 0);
+        let missing = crate::plugin_tui::fixture::presentation(&[])
+            .open_canonical_interaction(&view)
+            .await;
+        assert!(matches!(
+            missing,
+            Err(PluginLoadError::PluginNotLoaded(plugin)) if plugin == "bcode.question"
+        ));
+    }
+
     #[tokio::test]
     async fn question_exchange_payload_runs_entirely_in_local_tui_surface() {
         let plugin = bcode_plugin::StaticBundledPlugin::from_definition(
             include_str!("../../../plugins/question-plugin/bcode-plugin.toml"),
             bcode_question_plugin::plugin_definition,
         );
-        let runtime = crate::plugin_tui::fixture::runtime(
-            &bcode_plugin::PluginSelection::all_enabled(),
-            &[plugin],
-        )
-        .expect("load local question plugin runtime");
+        let presentation = crate::plugin_tui::fixture::presentation(&[plugin]);
         let mut keymap = BmuxKeyMap::from_config(&bcode_config::TuiConfig::default());
         keymap.integrate_contributors(Ok(bcode_question_plugin::question_tui_registry()
             .keymap_actions()
             .to_vec()));
-        let mut surface = InteractiveSurfaceState::open(
-            &runtime,
-            "question-call-question",
-            "bcode.question.inline",
-            &serde_json::json!({
-                "questions": [{
-                    "header": null,
-                    "question": "Proceed?",
-                    "options": [{
-                        "label": "Yes",
-                        "value": "yes",
-                        "description": null
-                    }],
-                    "control": "radio",
-                    "selection_mode": "single",
-                    "custom": false,
-                    "custom_mode": "additional",
-                    "required": true
-                }]
-            })
-            .to_string(),
+        let mut surface = InteractiveSurfaceState::open_request_with_presentation(
+            &presentation,
+            &InteractiveSurfaceRequest::new(
+                "question-call-question",
+                "bcode.question.inline",
+                serde_json::json!({
+                    "questions": [{
+                        "header": null,
+                        "question": "Proceed?",
+                        "options": [{
+                            "label": "Yes",
+                            "value": "yes",
+                            "description": null
+                        }],
+                        "control": "radio",
+                        "selection_mode": "single",
+                        "custom": false,
+                        "custom_mode": "additional",
+                        "required": true
+                    }]
+                })
+                .to_string(),
+            ),
             &keymap,
         )
         .await
         .expect("open local question TUI surface");
-        drop(runtime);
+        drop(presentation);
 
         assert!(surface.handle_event(&key(KeyCode::Enter)).is_none());
         assert!(surface.handle_event(&key(KeyCode::Tab)).is_none());

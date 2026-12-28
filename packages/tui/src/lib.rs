@@ -461,28 +461,6 @@ fn load_local_plugin_host(
     )
 }
 
-/// The local plugin runtime behind standalone plugin launchers (eval, metrics,
-/// plugin surfaces): every installed plugin and `static_plugins`, each
-/// with explicit activation authority from one owned shared runtime scope.
-fn load_launcher_runtime(
-    static_plugins: &[bcode_plugin::StaticBundledPlugin],
-) -> Result<bcode_plugin::PluginRuntimeHost, TuiError> {
-    bcode_plugin_config::load_plugin_runtime_host(
-        &bcode_plugin::PluginSelection::all_enabled(),
-        bcode_plugin::discover_plugins().map_err(|error| launcher_load_error(&error))?,
-        static_plugins,
-        std::collections::BTreeMap::new(),
-    )
-    .map_err(|error| launcher_load_error(&error))
-}
-
-fn launcher_load_error(error: &bcode_plugin::PluginLoadError) -> TuiError {
-    TuiError::PluginService {
-        code: "plugin_runtime_load_failed".to_owned(),
-        message: error.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod local_plugin_host_tests;
 
