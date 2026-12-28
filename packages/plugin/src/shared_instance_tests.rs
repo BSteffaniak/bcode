@@ -353,13 +353,12 @@ mod tests {
         cancellation.cancel();
         assert!(
             first
-                .invoke_service_with_bridge(
+                .invoke_service_with_events_cancellable(
                     "example-hello/v1",
                     "wait-cancelled",
                     bcode_plugin_sdk::endpoint_request_payload::<WaitCancelledEndpoint>(&())
                         .unwrap(),
                     |_| {},
-                    |_, _| Err("unavailable".to_string()),
                     &cancellation
                 )
                 .is_err()
@@ -652,26 +651,13 @@ mod tests {
         }
     }
 
-    fn context() -> bcode_plugin_sdk::NativeServiceContext {
-        bcode_plugin_sdk::NativeServiceContext {
-            plugin_id: "example.hello".to_string(),
-            request: bcode_plugin_sdk::ServiceRequest {
-                interface_id: "example-hello/v1".to_string(),
-                operation: "echo".to_string(),
-                payload: Vec::new(),
-            },
-            config: bcode_plugin_sdk::PluginConfigContext {
-                config: serde_json::Value::Null,
-                redacted_config: serde_json::Value::Null,
-                state_root: None,
-                durable_state_root: None,
-            },
-            events: bcode_plugin_sdk::ServiceEventEmitter::default(),
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-            bridge: bcode_plugin_sdk::ServiceBridge::default(),
-            host: bcode_plugin_sdk::InvocationHostPort::default(),
-            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-        }
+    fn call() -> crate::service_call::ServiceCall {
+        let request = bcode_plugin_sdk::ServiceRequest {
+            interface_id: "example-hello/v1".to_string(),
+            operation: "echo".to_string(),
+            payload: Vec::new(),
+        };
+        crate::service_call::ServiceCall::new("example.hello".to_string(), request)
     }
 
     #[test]
@@ -690,13 +676,12 @@ mod tests {
                 };
                 instance
                     .invoke(
-                        context(),
+                        call(),
                         &crate::shared_invocation_host::HostAuthority::default(),
-                        |context, _, _| {
+                        |call, _, _| {
                             started_tx.send(()).expect("started");
                             assert!(
-                                context
-                                    .cancellation
+                                call.cancellation
                                     .wait_cancelled(std::time::Duration::from_secs(2))
                             );
                             cancelled_tx.send(()).expect("cancelled");
@@ -741,7 +726,7 @@ mod tests {
             panic!("shared");
         };
         let result: Result<(), _> = instance.invoke(
-            context(),
+            call(),
             &crate::shared_invocation_host::HostAuthority::default(),
             |_, _, _| panic!("author panic"),
         );

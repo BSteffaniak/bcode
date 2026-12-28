@@ -583,11 +583,11 @@ async fn stream(
             message,
         }
     })?;
-    // External connections are read-only: no credential custody bridge, so no writeback.
-    let bridge = if request.provider_context.external_auth_binding.is_some() {
+    // External connections are read-only: no credential custody, so no writeback.
+    let authority = if request.provider_context.external_auth_binding.is_some() {
         None
     } else {
-        Some(super::provider_turn_host::bridge(
+        Some(super::provider_turn_host::authority(
             state.plugins.clone(),
             state.session_config(request.session_id.into()).await,
             state.optional_judgement.invalidation_handle(),
@@ -597,14 +597,16 @@ async fn stream(
     };
     let mut invocation = tokio::time::timeout_at(
         deadline,
-        state.plugins.invoke_service_with_events_and_bridge_scoped(
-            provider,
-            bcode_model::contract::INTERFACE_ID_STR,
-            bcode_model::contract::OP_RUN_TURN.as_str(),
-            payload,
-            PluginInvocationScope::session(request.session_id.to_string()),
-            bridge,
-        ),
+        state
+            .plugins
+            .invoke_service_with_events_and_authority_scoped(
+                provider,
+                bcode_model::contract::INTERFACE_ID_STR,
+                bcode_model::contract::OP_RUN_TURN.as_str(),
+                payload,
+                PluginInvocationScope::session(request.session_id.to_string()),
+                authority,
+            ),
     )
     .await
     .map_err(|_| GenerationError::DeadlineExceeded)?

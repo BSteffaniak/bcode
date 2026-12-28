@@ -713,7 +713,7 @@ mod tests {
         // Unsupported operation is answered by the plugin. A sparse startup map must
         // not fail before invocation as a missing service-view configuration.
         let response = view
-            .invoke_service_with_bridge_scoped(
+            .invoke_service_with_authority_scoped(
                 "bcode.fake-provider",
                 bcode_model::contract::INTERFACE_ID_STR,
                 "unsupported-baseline-probe",

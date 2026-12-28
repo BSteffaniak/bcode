@@ -11,6 +11,10 @@ use std::task::{Context, Poll, Waker};
 
 use tokio::sync::mpsc;
 
+/// Whether an invocation's consumer holds credit for its next event: `Pending` (waking the
+/// context later) while its window is full, an error once the stream ended.
+pub type EventReadiness = Arc<dyn Fn(&mut Context<'_>) -> Poll<Result<(), String>> + Send + Sync>;
+
 /// Events a consumer may hold undelivered.
 pub const MAX_WINDOW_EVENTS: usize = 256;
 /// Encoded bytes a consumer may hold undelivered. One event larger than this is still admitted
@@ -106,7 +110,7 @@ impl EventSender {
     }
 
     /// Whether the consumer holds credit for the next event.
-    pub fn readiness(&self) -> bcode_plugin_sdk::EventReadiness {
+    pub fn readiness(&self) -> EventReadiness {
         let credit = self.credit.clone();
         Arc::new(move |cx| credit.poll_ready(cx))
     }

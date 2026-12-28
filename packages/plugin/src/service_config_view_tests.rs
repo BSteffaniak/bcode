@@ -19,15 +19,12 @@ fn lifecycle() -> i32 {
 }
 
 fn service(invocation: &mut test_backend::TestInvocation<'_>) -> ServiceResponse {
-    let read = invocation
-        .context
-        .host
-        .configured_credentials([("test", "secret")]);
+    let read = invocation.host.configured_credentials([("test", "secret")]);
     let secret = tokio::runtime::Handle::current()
         .block_on(read)
         .ok()
         .and_then(|credentials| credentials.get("test", "secret").map(str::to_owned));
-    ServiceResponse::json(&(&invocation.context.config, secret)).unwrap()
+    ServiceResponse::json(&(&invocation.call.config, secret)).unwrap()
 }
 
 fn runtime(concurrency: PluginConcurrencyConfig) -> PluginRuntimeHost {
@@ -63,7 +60,7 @@ fn view(runtime: &PluginRuntimeHost, label: &str) -> PluginServiceConfigView {
 }
 
 async fn invoke(view: &PluginServiceConfigView) -> ServiceResponse {
-    view.invoke_service_with_bridge_scoped(
+    view.invoke_service_with_authority_scoped(
         "view-test",
         "view-test",
         "inspect",
@@ -122,7 +119,7 @@ async fn views_isolate_resolvers_and_state_roots_without_changing_default() {
         drop(runtime);
         assert!(
             first
-                .invoke_service_with_bridge_scoped(
+                .invoke_service_with_authority_scoped(
                     "view-test",
                     "view-test",
                     "inspect",
@@ -183,17 +180,17 @@ async fn queued_view_keeps_its_snapshot_when_another_view_is_created() {
 async fn invocation_credentials_do_not_become_view_configuration_or_leak_to_next_call() {
     let runtime = runtime(PluginConcurrencyConfig::Exclusive);
     let configured = view(&runtime, "configured");
-    let bridge = PluginInvocationBridge::new(|_, _| Err("unused".to_owned())).with_credentials(
-        Arc::new(|_, _| panic!("service must not select credentials")),
-    );
+    let authority = PluginInvocationAuthority::default().with_credentials(Arc::new(|_, _| {
+        panic!("service must not select credentials")
+    }));
     let response = configured
-        .invoke_service_with_bridge_scoped(
+        .invoke_service_with_authority_scoped(
             "view-test",
             "view-test",
             "inspect",
             Vec::new(),
             PluginInvocationScope::Global,
-            Some(bridge),
+            Some(authority),
         )
         .await
         .unwrap();
@@ -207,12 +204,12 @@ async fn invocation_credentials_do_not_become_view_configuration_or_leak_to_next
 }
 
 #[tokio::test]
-async fn absent_configuration_never_falls_back_and_async_bridge_remains_rejected() {
+async fn absent_configuration_never_falls_back_and_async_call_remains_rejected() {
     let runtime = runtime(PluginConcurrencyConfig::Exclusive);
     let empty = runtime.service_config_view(BTreeMap::new());
     assert!(
         empty
-            .invoke_service_with_bridge_scoped(
+            .invoke_service_with_authority_scoped(
                 "view-test",
                 "view-test",
                 "inspect",

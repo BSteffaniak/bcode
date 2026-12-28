@@ -25907,7 +25907,7 @@ where
 
 /// Start one push-streamed provider turn (`run_turn`).
 ///
-/// This attaches the model-provider host bridge so a provider that refreshes credentials during
+/// This attaches the model-provider host so a provider that refreshes credentials during
 /// the turn can persist them through `provider-auth/v1`. Dropping or cancelling the
 /// returned invocation cancels the provider's turn.
 async fn invoke_model_provider_run_turn_scoped(
@@ -25981,11 +25981,11 @@ async fn invoke_model_provider_run_turn_at_home(
     }
     let request = &dispatch_request;
     let payload = bcode_model::run_turn_payload(request)?;
-    // External connections are read-only: no credential custody bridge, so no writeback.
-    let bridge = if request.provider_context.external_auth_binding.is_some() {
+    // External connections are read-only: no credential custody, so no writeback.
+    let authority = if request.provider_context.external_auth_binding.is_some() {
         None
     } else {
-        Some(provider_turn_host::bridge(
+        Some(provider_turn_host::authority(
             state.plugins.clone(),
             config.clone(),
             state.optional_judgement.invalidation_handle(),
@@ -26005,13 +26005,13 @@ async fn invoke_model_provider_run_turn_at_home(
         .time_result_async("model.provider.service", labels, async {
             state
                 .plugins
-                .invoke_service_with_events_and_bridge_scoped(
+                .invoke_service_with_events_and_authority_scoped(
                     &provider_plugin_id,
                     bcode_model::contract::INTERFACE_ID_STR,
                     bcode_model::contract::OP_RUN_TURN.as_str(),
                     payload,
                     scope,
-                    bridge,
+                    authority,
                 )
                 .await
                 .map_err(|error| error.to_string())
@@ -31189,7 +31189,7 @@ async fn invoke_optional_feature_raw(
     if payload.len() > bcode_model::judgement::MAX_REQUEST_BYTES || cancel_state.is_cancelled() {
         return None;
     }
-    let (bridge, calls) = nested_services::services_only();
+    let (authority, calls) = nested_services::services_only();
     let mut answering = nested_services::Answering::new(calls, |asked| {
         Box::pin(nested_services::answer_judgement(
             nested_services::Caller::Advisory,
@@ -31204,13 +31204,13 @@ async fn invoke_optional_feature_raw(
     });
     let mut invocation = state
         .plugins
-        .invoke_service_with_events_and_bridge_scoped(
+        .invoke_service_with_events_and_authority_scoped(
             &plugin_id,
             interface_id,
             operation,
             payload,
             PluginInvocationScope::Global,
-            Some(bridge),
+            Some(authority),
         )
         .await
         .ok()?;
@@ -33673,7 +33673,7 @@ async fn invoke_plugin_tool_transport(
     );
     let mut invocation = state
         .plugins
-        .invoke_service_with_events_and_bridge_scoped(
+        .invoke_service_with_events_and_authority_scoped(
             plugin_id,
             request.interface_id,
             request.operation,
@@ -43992,12 +43992,12 @@ library = "test"
     }
 
     /// Provider plugins refresh OAuth tokens while starting a turn and must persist the rotated
-    /// credentials through the host bridge. The daemon previously invoked provider turns without
-    /// any bridge, so every refresh failed with `token_refresh_persist_failed` once the access
+    /// credentials through the host. The daemon previously invoked provider turns without
+    /// any host, so every refresh failed with `token_refresh_persist_failed` once the access
     /// token aged out. This drives a real turn through the daemon's push path and asserts the
     /// refreshed credential lands in the session-configured vault.
     #[tokio::test]
-    async fn daemon_model_turn_persists_provider_refreshed_credentials_through_host_bridge() {
+    async fn daemon_model_turn_persists_provider_refreshed_credentials_through_the_host() {
         let vault_dir = tempfile::tempdir().expect("vault tempdir");
         let profile = fake_provider_auth_profile(&vault_dir.path().join("vault"));
         let mut session_config = bcode_config::BcodeConfig::default();

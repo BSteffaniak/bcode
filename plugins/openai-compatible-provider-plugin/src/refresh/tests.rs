@@ -518,11 +518,9 @@ async fn a_turn_stopped_during_the_exchange_saves_the_rotation_through_the_plugi
         answer("200 OK", ROTATED),
     );
     *TOKEN_URL.lock().expect("token url") = Some(url);
-    let bridge = bcode_plugin::PluginInvocationBridge::new(|_, _| {
-        Err("a provider turn has no other host services".to_owned())
-    })
-    .with_host(Arc::new(host.clone()))
-    .with_refresh_settlement();
+    let authority = bcode_plugin::PluginInvocationAuthority::default()
+        .with_host(Arc::new(host.clone()))
+        .with_refresh_settlement();
     let mut request = crate::verification_turn_request(&bcode_model::VerifyModelRequest {
         model_id: "gpt-5".to_owned(),
         prompt: "hello".to_owned(),
@@ -532,13 +530,13 @@ async fn a_turn_stopped_during_the_exchange_saves_the_rotation_through_the_plugi
     });
     request.turn_id = "turn".to_owned();
     let mut invocation = plugins
-        .invoke_service_with_events_and_bridge_scoped(
+        .invoke_service_with_events_and_authority_scoped(
             PLUGIN,
             bcode_model::contract::INTERFACE_ID_STR,
             bcode_model::contract::OP_RUN_TURN.as_str(),
             bcode_model::run_turn_payload(&request).expect("payload"),
             bcode_plugin::PluginInvocationScope::Global,
-            Some(bridge),
+            Some(authority),
         )
         .await
         .expect("turn started");

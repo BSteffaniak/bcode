@@ -14,6 +14,7 @@ mod notification_stream;
 mod preload;
 pub mod presentation;
 mod refresh_settlement;
+mod service_call;
 mod shared_activation;
 mod shared_instance;
 pub use shared_activation::{
@@ -29,12 +30,7 @@ mod shared_native;
 mod test_backend;
 
 use bcode_plugin_sdk::{
-    CURRENT_PLUGIN_ABI_VERSION, MAX_SERVICE_REQUEST_BYTES, MAX_SERVICE_RESPONSE_BYTES,
-    NativeEventContext, NativeServiceContext, PluginConfigContext, PluginEvent,
-    SERVICE_BRIDGE_STATUS_CANCELLED, SERVICE_BRIDGE_STATUS_FAILED,
-    SERVICE_BRIDGE_STATUS_INVALID_ARGUMENT, SERVICE_BRIDGE_STATUS_OK,
-    SERVICE_BRIDGE_STATUS_RESPONSE_TOO_LARGE, ServiceBridgeRequest, ServiceBridgeResponse,
-    ServiceRequest,
+    CURRENT_PLUGIN_ABI_VERSION, PluginConfigContext, PluginEvent, ServiceRequest,
 };
 pub use bcode_plugin_sdk::{ServiceError, ServiceResponse};
 pub use bcode_provider_auth_models::{
@@ -155,7 +151,7 @@ fn validate_auth_plugin_id(plugin_id: &str) -> Result<(), AuthProviderRegistryEr
         Ok(())
     }
 }
-use invocation_callbacks::{CallbackGuard, CallbackRegistration};
+use invocation_callbacks::EventRegistration;
 use semver::Version;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, BTreeSet};
@@ -185,155 +181,6 @@ pub type SensitiveCredentialResolver = Arc<
         + Send
         + Sync,
 >;
-
-struct ServiceCallbackState<'a> {
-    on_event: &'a mut dyn FnMut(Vec<u8>),
-}
-
-// Bridge calls can synchronously wait for nested work that emits service events.
-// Never serialize those events behind the mutable bridge handler's callback gate.
-struct ServiceBridgeCallbackState<'a> {
-    on_bridge: &'a mut dyn FnMut(
-        ServiceBridgeRequest,
-        bcode_plugin_sdk::ServiceCancellation,
-    ) -> Result<ServiceBridgeResponse, String>,
-    cancellation: bcode_plugin_sdk::ServiceCancellation,
-}
-
-/// Bound an invocation's emitter by its consumer's credit window, when it has one.
-fn credited(
-    emitter: bcode_plugin_sdk::ServiceEventEmitter,
-    credit: Option<bcode_plugin_sdk::EventReadiness>,
-) -> bcode_plugin_sdk::ServiceEventEmitter {
-    match credit {
-        Some(readiness) => emitter.with_readiness(readiness),
-        None => emitter,
-    }
-}
-
-extern "C" fn service_event_callback(
-    payload_ptr: *const u8,
-    payload_len: usize,
-    user_data: *mut std::ffi::c_void,
-) {
-    if payload_ptr.is_null() || user_data.is_null() {
-        return;
-    }
-    let Some(guard) = CallbackGuard::acquire(user_data) else {
-        return;
-    };
-    let payload = unsafe { std::slice::from_raw_parts(payload_ptr, payload_len) }.to_vec();
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // SAFETY: invoke_service_with_bridge registers ServiceCallbackState for this handle and
-        // keeps it alive until registration closure drains this callback.
-        unsafe {
-            guard.with_state::<ServiceCallbackState<'_>, _>(|state| {
-                (state.on_event)(payload);
-            });
-        }
-    }));
-}
-
-extern "C" fn service_bridge_callback(
-    request_ptr: *const u8,
-    request_len: usize,
-    output_ptr: *mut u8,
-    output_capacity: usize,
-    output_len: *mut usize,
-    user_data: *mut std::ffi::c_void,
-) -> i32 {
-    if request_ptr.is_null()
-        || output_len.is_null()
-        || user_data.is_null()
-        || request_len > MAX_SERVICE_REQUEST_BYTES
-    {
-        return SERVICE_BRIDGE_STATUS_INVALID_ARGUMENT;
-    }
-    let Some(guard) = CallbackGuard::acquire(user_data) else {
-        return SERVICE_BRIDGE_STATUS_CANCELLED;
-    };
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // SAFETY: invoke_service_with_bridge registers ServiceBridgeCallbackState for this handle
-        // and keeps it alive until registration closure drains this callback.
-        unsafe {
-            guard.with_state::<ServiceBridgeCallbackState<'_>, _>(|state| {
-                service_bridge_callback_with_state(
-                    request_ptr,
-                    request_len,
-                    output_ptr,
-                    output_capacity,
-                    output_len,
-                    state,
-                )
-            })
-        }
-    }))
-    .unwrap_or(SERVICE_BRIDGE_STATUS_FAILED)
-}
-
-fn service_bridge_callback_with_state(
-    request_ptr: *const u8,
-    request_len: usize,
-    output_ptr: *mut u8,
-    output_capacity: usize,
-    output_len: *mut usize,
-    state: &mut ServiceBridgeCallbackState<'_>,
-) -> i32 {
-    if state.cancellation.is_cancelled() {
-        return SERVICE_BRIDGE_STATUS_CANCELLED;
-    }
-    let request = unsafe { std::slice::from_raw_parts(request_ptr, request_len) };
-    let Ok(request) = serde_json::from_slice::<ServiceBridgeRequest>(request) else {
-        return SERVICE_BRIDGE_STATUS_INVALID_ARGUMENT;
-    };
-    let Ok(response) = (state.on_bridge)(request, state.cancellation.clone()) else {
-        return SERVICE_BRIDGE_STATUS_FAILED;
-    };
-    // A completed typed reply is authoritative even when cancellation arrived
-    // during the handler. Never discard committed outcomes after dispatch.
-    let Ok(encoded) = serde_json::to_vec(&response) else {
-        return SERVICE_BRIDGE_STATUS_FAILED;
-    };
-    unsafe {
-        *output_len = encoded.len();
-    }
-    if encoded.len() > MAX_SERVICE_RESPONSE_BYTES
-        || output_ptr.is_null()
-        || output_capacity < encoded.len()
-    {
-        return SERVICE_BRIDGE_STATUS_RESPONSE_TOO_LARGE;
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(encoded.as_ptr(), output_ptr, encoded.len());
-    }
-    SERVICE_BRIDGE_STATUS_OK
-}
-
-// Host-private phase signal, not a plugin ABI extension. Only the native product
-// adapter sees this through ServiceBridgeError::Host; author callbacks retain
-// their existing ABI statuses. No handler executes when this status is returned.
-const NATIVE_BRIDGE_CANCELLED_BEFORE_DISPATCH: i32 = i32::MIN + 1;
-
-extern "C" fn native_product_bridge_callback(
-    request_ptr: *const u8,
-    request_len: usize,
-    output_ptr: *mut u8,
-    output_capacity: usize,
-    output_len: *mut usize,
-    user_data: *mut std::ffi::c_void,
-) -> i32 {
-    match service_bridge_callback(
-        request_ptr,
-        request_len,
-        output_ptr,
-        output_capacity,
-        output_len,
-        user_data,
-    ) {
-        SERVICE_BRIDGE_STATUS_CANCELLED => NATIVE_BRIDGE_CANCELLED_BEFORE_DISPATCH,
-        status => status,
-    }
-}
 
 /// Plugin manifest loaded from `bcode-plugin.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1584,12 +1431,11 @@ impl LoadedPlugin {
         payload: Vec<u8>,
         on_event: impl FnMut(Vec<u8>),
     ) -> Result<ServiceResponse, PluginLoadError> {
-        self.invoke_service_with_bridge(
+        self.invoke_service_with_events_cancellable(
             interface_id,
             operation,
             payload,
             on_event,
-            |_, _| Err("invocation bridge is unavailable".to_string()),
             &bcode_plugin_sdk::ServiceCancellation::default(),
         )
     }
@@ -1617,22 +1463,18 @@ impl LoadedPlugin {
         })
     }
 
-    /// Invoke a service operation with incremental events and a generic bounded bridge.
+    /// Invoke a service operation and receive its incremental events, until `cancellation`.
     ///
     /// # Errors
     ///
     /// Returns an error as [`Self::invoke_service`] does, or when `cancellation` is already
-    /// cancelled. Errors from `on_bridge` are reported to the plugin.
-    pub fn invoke_service_with_bridge(
+    /// cancelled.
+    pub fn invoke_service_with_events_cancellable(
         &self,
         interface_id: impl Into<String>,
         operation: impl Into<String>,
         payload: Vec<u8>,
         on_event: impl FnMut(Vec<u8>),
-        on_bridge: impl FnMut(
-            ServiceBridgeRequest,
-            bcode_plugin_sdk::ServiceCancellation,
-        ) -> Result<ServiceBridgeResponse, String>,
         cancellation: &bcode_plugin_sdk::ServiceCancellation,
     ) -> Result<ServiceResponse, PluginLoadError> {
         // The caller's closure handles each event as it is emitted: no credit window.
@@ -1644,7 +1486,6 @@ impl LoadedPlugin {
             payload,
             None,
             on_event,
-            on_bridge,
             cancellation,
         )
     }
@@ -1657,12 +1498,8 @@ impl LoadedPlugin {
         interface_id: impl Into<String>,
         operation: impl Into<String>,
         payload: Vec<u8>,
-        credit: Option<bcode_plugin_sdk::EventReadiness>,
+        credit: Option<event_credit::EventReadiness>,
         mut on_event: impl FnMut(Vec<u8>),
-        mut on_bridge: impl FnMut(
-            ServiceBridgeRequest,
-            bcode_plugin_sdk::ServiceCancellation,
-        ) -> Result<ServiceBridgeResponse, String>,
         cancellation: &bcode_plugin_sdk::ServiceCancellation,
     ) -> Result<ServiceResponse, PluginLoadError> {
         let interface_id = interface_id.into();
@@ -1676,111 +1513,59 @@ impl LoadedPlugin {
             authority.credentials.is_some(),
         );
         authority.credentials = self.manifest.admitted_credentials(authority.credentials);
-        let context = NativeServiceContext {
-            plugin_id: self.manifest.id.clone(),
-            request: ServiceRequest {
+        let mut call = service_call::ServiceCall::new(
+            self.manifest.id.clone(),
+            ServiceRequest {
                 interface_id,
                 operation,
                 payload,
             },
-            config: PluginConfigContext {
-                config: config.config.clone(),
-                redacted_config: config.redacted_config.clone(),
-                state_root: config.state_root.clone(),
-                durable_state_root: config.durable_state_root.clone(),
-            },
-            events: bcode_plugin_sdk::ServiceEventEmitter::default(),
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-            bridge: bcode_plugin_sdk::ServiceBridge::default(),
-            host: bcode_plugin_sdk::InvocationHostPort::default(),
-            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+        );
+        call.config = PluginConfigContext {
+            config: config.config.clone(),
+            redacted_config: config.redacted_config.clone(),
+            state_root: config.state_root.clone(),
+            durable_state_root: config.durable_state_root.clone(),
         };
-        self.invoke_shared_service(
-            context,
-            &authority,
-            credit,
-            &mut on_event,
-            &mut on_bridge,
-            cancellation,
-        )
+        call.cancellation = cancellation.clone();
+        self.invoke_shared_service(call, &authority, credit, &mut on_event)
     }
 
     fn invoke_shared_service(
         &self,
-        context: NativeServiceContext,
+        call: service_call::ServiceCall,
         authority: &shared_invocation_host::HostAuthority,
-        credit: Option<bcode_plugin_sdk::EventReadiness>,
-        on_event: &mut dyn FnMut(Vec<u8>),
-        on_bridge: &mut dyn FnMut(
-            ServiceBridgeRequest,
-            bcode_plugin_sdk::ServiceCancellation,
-        ) -> Result<ServiceBridgeResponse, String>,
-        cancellation: &bcode_plugin_sdk::ServiceCancellation,
+        credit: Option<event_credit::EventReadiness>,
+        mut on_event: &mut dyn FnMut(Vec<u8>),
     ) -> Result<ServiceResponse, PluginLoadError> {
         #[cfg(test)]
         if let LoadedPluginBackend::Test(backend) = &self.backend {
-            let _ = (credit, on_bridge);
-            let mut context = context;
-            context.cancellation = cancellation.clone();
-            context.host = bcode_plugin_sdk::InvocationHostPort::serving(
+            let host = bcode_plugin_sdk::InvocationHostPort::serving(
                 Arc::new(shared_invocation_host::AuthorizedHost::new(
                     authority.clone(),
-                    cancellation.clone(),
+                    call.cancellation.clone(),
                 )),
-                cancellation.clone(),
+                call.cancellation.clone(),
             );
-            return Ok(backend.invoke(context, on_event));
+            return Ok(backend.invoke(call, host, on_event));
         }
-        // Both packagings are served alike: the component reaches its settings,
-        // credentials and bridge only through the invocation-bound host port, which
-        // answers from these callbacks. A bridge call cancelled before dispatch is a
-        // typed port rejection; a completed reply is never erased by later cancellation.
-        let install = |mut context: NativeServiceContext,
-                       scope: Option<&bmux_plugin_runtime::InvocationScope>,
-                       run: &dyn Fn(
-            NativeServiceContext,
-        ) -> Result<ServiceResponse, PluginLoadError>| {
-            context.cancellation = cancellation.clone();
-            let mut event_state = ServiceCallbackState { on_event };
-            let events = match scope {
-                Some(scope) => CallbackRegistration::scoped(&mut event_state, scope),
-                None => CallbackRegistration::new(&mut event_state),
-            };
-            let mut bridge_state = ServiceBridgeCallbackState {
-                on_bridge,
-                cancellation: cancellation.clone(),
-            };
-            let bridge = match scope {
-                Some(scope) => CallbackRegistration::scoped(&mut bridge_state, scope),
-                None => CallbackRegistration::new(&mut bridge_state),
-            };
-            context.events = credited(
-                bcode_plugin_sdk::ServiceEventEmitter::new(
-                    Some(service_event_callback),
-                    events.user_data(),
-                ),
-                credit,
-            );
-            context.bridge = bcode_plugin_sdk::ServiceBridge::new(
-                Some(native_product_bridge_callback),
-                bridge.user_data(),
-                bcode_plugin_sdk::ServiceCancellation::default(),
-            );
-            let response = run(context);
-            // RAII drains callbacks on both return and unwind, before the runtime
-            // invocation's author admission can retire or deactivation can proceed.
-            drop(bridge);
-            drop(events);
-            response
-        };
+        // Both packagings are served alike: the component reaches its settings and the host's
+        // services only through the invocation-bound host port, and emits its events here.
         match &self.backend {
-            LoadedPluginBackend::SharedNative(instance) => install(context, None, &|context| {
-                instance.invoke(&context, authority.clone())
-            }),
+            LoadedPluginBackend::SharedNative(instance) => {
+                let events = EventRegistration::new(&mut on_event, None);
+                let mut call = call;
+                call.events = events.sink(credit);
+                instance.invoke(&call, authority.clone())
+            }
             LoadedPluginBackend::Shared(instance) => {
                 instance.validate_selection(&self.config, &self.manifest.id)?;
-                instance.invoke(context, authority, |context, invocation, run| {
-                    install(context, Some(invocation), run)
+                instance.invoke(call, authority, |mut call, invocation, run| {
+                    // Dropped on return and unwind, which drains the events being delivered
+                    // before the call's admission can retire or deactivation can proceed.
+                    let events = EventRegistration::new(&mut on_event, Some(invocation));
+                    call.events = events.sink(credit);
+                    run(call)
                 })?
             }
             #[cfg(test)]
@@ -1800,18 +1585,16 @@ impl LoadedPlugin {
         topic: impl Into<String>,
         payload: Vec<u8>,
     ) -> Result<(), PluginLoadError> {
-        let context = NativeEventContext {
-            plugin_id: self.manifest.id.clone(),
-            event: PluginEvent {
-                topic: topic.into(),
-                payload,
-            },
+        let id = &self.manifest.id;
+        let event = PluginEvent {
+            topic: topic.into(),
+            payload,
         };
         match &self.backend {
-            LoadedPluginBackend::SharedNative(instance) => instance.event(context),
-            LoadedPluginBackend::Shared(instance) => instance.event(context),
+            LoadedPluginBackend::SharedNative(instance) => instance.event(id, &event),
+            LoadedPluginBackend::Shared(instance) => instance.event(id, &event),
             #[cfg(test)]
-            LoadedPluginBackend::Test(backend) => backend.handle_event(&context),
+            LoadedPluginBackend::Test(backend) => backend.handle_event(id, &event),
         }
     }
 
@@ -2860,12 +2643,6 @@ fn next_plugin_invocation_id() -> PluginInvocationId {
     PluginInvocationId(NEXT_PLUGIN_INVOCATION_ID.fetch_add(1, Ordering::Relaxed))
 }
 
-type BridgeResult = Result<ServiceBridgeResponse, String>;
-
-type InvocationBridgeHandler = dyn Fn(ServiceBridgeRequest, bcode_plugin_sdk::ServiceCancellation) -> BridgeResult
-    + Send
-    + Sync;
-
 /// Decides once whether an invocation starts or its caller gives up on it before.
 ///
 /// An invocation can wait for its plugin. A caller that stops waiting learns here whether the
@@ -2886,17 +2663,17 @@ impl InvocationStart {
     }
 }
 
-/// Thread-safe request/reply handler attached to one plugin invocation.
-#[derive(Clone)]
-pub struct PluginInvocationBridge {
+/// What the host grants one plugin invocation beyond its plugin's own settings; nothing by
+/// default.
+#[derive(Clone, Default)]
+pub struct PluginInvocationAuthority {
     start: Option<InvocationStart>,
     credentials: Option<SensitiveCredentialResolver>,
     host: Option<Arc<dyn bcode_plugin_sdk::InvocationHost>>,
-    handler: Arc<InvocationBridgeHandler>,
     settles_refreshes: bool,
 }
 
-impl PluginInvocationBridge {
+impl PluginInvocationAuthority {
     /// Attach a host-admitted resolver to this invocation, not to plugin configuration.
     ///
     /// The invocation then carries no configuration secrets, even for a plugin with
@@ -2907,8 +2684,8 @@ impl PluginInvocationBridge {
         self
     }
 
-    /// Answer the invocation's artifacts, input and exchanges with `host`. Without one it has
-    /// nowhere to store artifacts, no input and nobody to ask.
+    /// Answer the invocation's artifacts, input, exchanges and nested services with `host`.
+    /// Without one it has nowhere to store artifacts, no input, nobody to ask and no services.
     #[must_use]
     pub fn with_host(mut self, host: Arc<dyn bcode_plugin_sdk::InvocationHost>) -> Self {
         self.host = Some(host);
@@ -2932,45 +2709,12 @@ impl PluginInvocationBridge {
         self.start = Some(start);
         self
     }
-
-    /// Create a bridge from a thread-safe request handler.
-    #[must_use]
-    pub fn new(
-        handler: impl Fn(
-            ServiceBridgeRequest,
-            bcode_plugin_sdk::ServiceCancellation,
-        ) -> Result<ServiceBridgeResponse, String>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        Self {
-            start: None,
-            credentials: None,
-            host: None,
-            handler: Arc::new(handler),
-            settles_refreshes: false,
-        }
-    }
-
-    /// Execute one host bridge request.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the configured host handler rejects the request.
-    pub fn request(
-        &self,
-        request: ServiceBridgeRequest,
-        cancellation: bcode_plugin_sdk::ServiceCancellation,
-    ) -> Result<ServiceBridgeResponse, String> {
-        (self.handler)(request, cancellation)
-    }
 }
 
-impl std::fmt::Debug for PluginInvocationBridge {
+impl std::fmt::Debug for PluginInvocationAuthority {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("PluginInvocationBridge")
+            .debug_struct("PluginInvocationAuthority")
             .finish_non_exhaustive()
     }
 }
@@ -2987,7 +2731,7 @@ struct PluginInvocation {
     operation: String,
     payload: Vec<u8>,
     cancellation: PluginInvocationCancelHandle,
-    bridge: Option<PluginInvocationBridge>,
+    authority: Option<PluginInvocationAuthority>,
     response: oneshot::Sender<Result<ServiceResponse, PluginLoadError>>,
     event_sender: Option<event_credit::EventSender>,
     resource_permit: Option<Arc<PluginResourcePermit>>,
@@ -2997,9 +2741,9 @@ impl PluginInvocation {
     /// Let the plugin be entered; `false` when the caller cancelled or gave up before.
     fn begin(&self) -> bool {
         let start = self
-            .bridge
+            .authority
             .as_ref()
-            .and_then(|bridge| bridge.start.as_ref());
+            .and_then(|authority| authority.start.as_ref());
         !self.cancellation.is_cancelled() && start.is_none_or(InvocationStart::begin)
     }
 }
@@ -3407,7 +3151,7 @@ impl PluginExecutorHandle {
         scope: PluginInvocationScope,
         invocation_id: PluginInvocationId,
         cancel: PluginInvocationCancelHandle,
-        bridge: Option<PluginInvocationBridge>,
+        authority: Option<PluginInvocationAuthority>,
         response: oneshot::Sender<Result<ServiceResponse, PluginLoadError>>,
         event_sender: event_credit::EventSender,
         response_receiver: oneshot::Receiver<Result<ServiceResponse, PluginLoadError>>,
@@ -3440,7 +3184,7 @@ impl PluginExecutorHandle {
                     operation,
                     payload,
                     cancellation: cancel.clone(),
-                    bridge: bridge.clone(),
+                    authority: authority.clone(),
                     response,
                     event_sender: Some(event_sender),
                     resource_permit: Some(resource_permit.clone()),
@@ -3473,7 +3217,7 @@ impl PluginExecutorHandle {
                     operation,
                     payload,
                     cancellation: cancel.clone(),
-                    bridge,
+                    authority,
                     response: unused_response,
                     event_sender: Some(event_sender),
                     resource_permit: Some(resource_permit.clone()),
@@ -3509,7 +3253,7 @@ impl PluginExecutorHandle {
         class: PluginInvocationClass,
         scope: PluginInvocationScope,
         event_sender: Option<event_credit::EventSender>,
-        bridge: Option<PluginInvocationBridge>,
+        authority: Option<PluginInvocationAuthority>,
         resource_permit: Arc<PluginResourcePermit>,
         config: Option<ResolvedPluginConfig>,
     ) -> Result<ServiceResponse, PluginLoadError> {
@@ -3532,7 +3276,7 @@ impl PluginExecutorHandle {
                 operation,
                 payload,
                 cancellation,
-                bridge,
+                authority,
                 response,
                 event_sender,
                 resource_permit: Some(resource_permit),
@@ -4298,14 +4042,14 @@ impl PluginServiceConfigView {
     /// Returns an error if the plugin or its view configuration is missing, resource admission
     /// fails, or service execution fails. Missing configuration never falls back to runtime
     /// defaults.
-    pub async fn invoke_service_with_bridge_scoped(
+    pub async fn invoke_service_with_authority_scoped(
         &self,
         plugin_id: &str,
         interface_id: impl Into<String>,
         operation: impl Into<String>,
         payload: Vec<u8>,
         scope: PluginInvocationScope,
-        bridge: Option<PluginInvocationBridge>,
+        authority: Option<PluginInvocationAuthority>,
     ) -> Result<ServiceResponse, PluginLoadError> {
         let config = self
             .configs
@@ -4319,7 +4063,7 @@ impl PluginServiceConfigView {
                 operation,
                 payload,
                 scope,
-                bridge,
+                authority,
                 Some(config),
             )
             .await
@@ -4776,7 +4520,7 @@ impl PluginRuntimeHost {
         payload: Vec<u8>,
         scope: PluginInvocationScope,
     ) -> Result<ServiceResponse, PluginLoadError> {
-        self.invoke_service_with_bridge_scoped(
+        self.invoke_service_with_authority_scoped(
             plugin_id,
             interface_id,
             operation,
@@ -4828,19 +4572,19 @@ impl PluginRuntimeHost {
         })
     }
 
-    /// Invoke a service operation with explicit ownership scope and a duplex bridge.
+    /// Invoke a service operation with explicit ownership scope and what the host grants it.
     ///
     /// # Errors
     ///
     /// Returns an error when the plugin is not loaded or service invocation fails.
-    pub async fn invoke_service_with_bridge_scoped(
+    pub async fn invoke_service_with_authority_scoped(
         &self,
         plugin_id: &str,
         interface_id: impl Into<String>,
         operation: impl Into<String>,
         payload: Vec<u8>,
         scope: PluginInvocationScope,
-        bridge: Option<PluginInvocationBridge>,
+        authority: Option<PluginInvocationAuthority>,
     ) -> Result<ServiceResponse, PluginLoadError> {
         self.invoke_service_with_config_scoped(
             plugin_id,
@@ -4848,7 +4592,7 @@ impl PluginRuntimeHost {
             operation,
             payload,
             scope,
-            bridge,
+            authority,
             None,
         )
         .await
@@ -4862,7 +4606,7 @@ impl PluginRuntimeHost {
         operation: impl Into<String>,
         payload: Vec<u8>,
         scope: PluginInvocationScope,
-        bridge: Option<PluginInvocationBridge>,
+        authority: Option<PluginInvocationAuthority>,
         config: Option<ResolvedPluginConfig>,
     ) -> Result<ServiceResponse, PluginLoadError> {
         let interface_id = interface_id.into();
@@ -4908,7 +4652,7 @@ impl PluginRuntimeHost {
             class,
             scope,
             None,
-            bridge,
+            authority,
             resource_permit.clone(),
             config,
         ))
@@ -4955,7 +4699,7 @@ impl PluginRuntimeHost {
         payload: Vec<u8>,
         scope: PluginInvocationScope,
     ) -> Result<StreamingServiceInvocation, PluginLoadError> {
-        self.invoke_service_with_events_and_bridge_scoped(
+        self.invoke_service_with_events_and_authority_scoped(
             plugin_id,
             interface_id,
             operation,
@@ -4966,19 +4710,19 @@ impl PluginRuntimeHost {
         .await
     }
 
-    /// Invoke a service with explicit scope, events, and a duplex bridge.
+    /// Invoke a service with explicit scope, events, and what the host grants it.
     ///
     /// # Errors
     ///
     /// Returns an error as [`Self::invoke_service_with_events`] does.
-    pub async fn invoke_service_with_events_and_bridge_scoped(
+    pub async fn invoke_service_with_events_and_authority_scoped(
         &self,
         plugin_id: &str,
         interface_id: impl Into<String>,
         operation: impl Into<String>,
         payload: Vec<u8>,
         scope: PluginInvocationScope,
-        bridge: Option<PluginInvocationBridge>,
+        authority: Option<PluginInvocationAuthority>,
     ) -> Result<StreamingServiceInvocation, PluginLoadError> {
         let interface_id = interface_id.into();
         let operation = operation.into();
@@ -5034,7 +4778,7 @@ impl PluginRuntimeHost {
                 scope,
                 invocation_id,
                 cancel,
-                bridge,
+                authority,
                 response,
                 event_sender,
                 response_receiver,
@@ -5241,7 +4985,7 @@ impl PluginRuntimeHost {
     {
         let request = endpoint_service_request::<E>(request)?;
         let response = self
-            .invoke_service_response_with_bridge_scoped_cancellable(
+            .invoke_service_response_with_authority_scoped_cancellable(
                 plugin_id,
                 request.interface_id,
                 request.operation,
@@ -5317,25 +5061,25 @@ impl PluginRuntimeHost {
     }
 
     /// Invoke a cancellable service with an encoded payload, such as the checked request frame
-    /// of a BPDL-generated contract, and a host-authorized invocation bridge.
+    /// of a BPDL-generated contract, and what the host grants the invocation.
     ///
-    /// The bridge uses the same admission, deadline and abandonment lifecycle as
-    /// the service. Callers must bind bridge authority to the selected invocation;
-    /// providing a bridge does not itself authorize credential or other mutations.
+    /// The authority's services have the same admission, deadline and abandonment lifecycle as
+    /// the service. Callers must bind the authority to the selected invocation;
+    /// granting it does not itself authorize credential or other mutations.
     /// A successful invocation may contain a service error: callers inspect
     /// `response.error` before decoding content, and normalize it before exposing it.
     ///
     /// # Errors
     /// Returns admission, invocation, cancellation or deadline failures.
     #[allow(clippy::too_many_arguments, clippy::significant_drop_tightening)]
-    pub async fn invoke_service_response_with_bridge_scoped_cancellable(
+    pub async fn invoke_service_response_with_authority_scoped_cancellable(
         &self,
         plugin_id: &str,
         interface_id: impl Into<String>,
         operation: impl Into<String>,
         payload: Vec<u8>,
         scope: PluginInvocationScope,
-        bridge: Option<PluginInvocationBridge>,
+        authority: Option<PluginInvocationAuthority>,
         timeout: std::time::Duration,
         cancellation: &bcode_plugin_sdk::ServiceCancellation,
     ) -> Result<ServiceResponse, PluginServiceCallError> {
@@ -5356,7 +5100,7 @@ impl PluginRuntimeHost {
                 // Dropping startup or the returned invocation propagates cancellation
                 // through their existing abandonment guards.
                 let mut invocation = self
-                    .invoke_service_with_events_and_bridge_scoped(plugin_id, interface_id, operation, payload, scope, bridge)
+                    .invoke_service_with_events_and_authority_scoped(plugin_id, interface_id, operation, payload, scope, authority)
                     .await?;
                 loop {
                     if let StreamingServiceInvocationEvent::Response(response) =
@@ -5801,12 +5545,12 @@ fn execute_plugin_service_invocation(
         operation = %invocation.operation,
         "plugin service invocation started"
     );
-    let bridge = invocation.bridge.clone();
+    let granted = invocation.authority.clone();
     let requested = invocation.cancellation.cancellation.clone();
     // Its watch needs the runtime that every executor runs on.
-    let settlement = bridge
+    let settlement = granted
         .as_ref()
-        .filter(|bridge| bridge.settles_refreshes)
+        .filter(|granted| granted.settles_refreshes)
         .and_then(|_| tokio::runtime::Handle::try_current().ok())
         .map(|runtime| {
             let settlement = refresh_settlement::RefreshSettlement::new(requested.clone());
@@ -5818,12 +5562,12 @@ fn execute_plugin_service_invocation(
         .map_or(&requested, |(settlement, _)| settlement.delivered());
     // What the host grants is bound to this exact invocation and passed explicitly.
     let authority =
-        bridge
+        granted
             .as_ref()
-            .map_or_default(|bridge| shared_invocation_host::HostAuthority {
-                credentials: bridge.credentials.clone(),
+            .map_or_default(|granted| shared_invocation_host::HostAuthority {
+                credentials: granted.credentials.clone(),
                 configured: None,
-                host: match (&bridge.host, &settlement) {
+                host: match (&granted.host, &settlement) {
                     (Some(host), Some((settlement, _))) => Some(settlement.host(Arc::clone(host))),
                     (host, _) => host.clone(),
                 },
@@ -5859,12 +5603,6 @@ fn execute_plugin_service_invocation(
                         );
                     }
                 }
-            },
-            |request, _| {
-                bridge.as_ref().map_or_else(
-                    || Err("invocation bridge is unavailable".to_string()),
-                    |bridge| bridge.request(request, requested.clone()),
-                )
             },
             cancellation,
         )
@@ -8317,15 +8055,14 @@ library = "libexample_plugin.dylib"
         }
     }
 
-    fn assert_hello_plugin_bridge_and_cancellation(plugin: &Arc<LoadedPlugin>) {
+    fn assert_hello_plugin_uses_the_host_and_is_cancelled(plugin: &Arc<LoadedPlugin>) {
         let mut events = Vec::new();
         let event_response = plugin
-            .invoke_service_with_bridge(
+            .invoke_service_with_events_cancellable(
                 "example-hello/v1",
                 "emit-event",
                 hello_request::<EmitEventEndpoint>(),
                 |event| events.push(event),
-                |_, _| Err("bridge is unused".to_string()),
                 &bcode_plugin_sdk::ServiceCancellation::default(),
             )
             .expect("event invocation should complete");
@@ -8373,12 +8110,11 @@ library = "libexample_plugin.dylib"
         let task_cancellation = cancellation.clone();
         let started = Instant::now();
         let task = std::thread::spawn(move || {
-            task_plugin.invoke_service_with_bridge(
+            task_plugin.invoke_service_with_events_cancellable(
                 "example-hello/v1",
                 "wait-cancelled",
                 hello_request::<WaitCancelledEndpoint>(),
                 |_| {},
-                |_, _| Err("bridge is unused".to_string()),
                 &task_cancellation,
             )
         });
@@ -8498,16 +8234,16 @@ library = "libexample_plugin.dylib"
         let host = load_bundled_host(&[bundled_hello_registration()]).unwrap();
         let runtime = PluginRuntimeHost::from(host);
         let echo = Arc::new(invocation_service_tests::Echo::prefixing("host "));
-        let bridge = PluginInvocationBridge::new(|_, _| Err("unused".to_owned()))
+        let authority = PluginInvocationAuthority::default()
             .with_host(Arc::clone(&echo) as Arc<dyn bcode_plugin_sdk::InvocationHost>);
         let response = runtime
-            .invoke_service_response_with_bridge_scoped_cancellable(
+            .invoke_service_response_with_authority_scoped_cancellable(
                 "example.hello",
                 "example-hello/v1",
                 "call-typed-service",
                 echo_request(),
                 PluginInvocationScope::Global,
-                Some(bridge),
+                Some(authority),
                 Duration::from_secs(5),
                 &bcode_plugin_sdk::ServiceCancellation::default(),
             )
@@ -8548,16 +8284,15 @@ library = "libexample_plugin.dylib"
                 std::future::pending().await
             })
         });
-        let bridge =
-            PluginInvocationBridge::new(|_, _| Err("unused".to_owned())).with_host(Arc::new(echo));
+        let authority = PluginInvocationAuthority::default().with_host(Arc::new(echo));
         let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
-        let call = runtime.invoke_service_response_with_bridge_scoped_cancellable(
+        let call = runtime.invoke_service_response_with_authority_scoped_cancellable(
             "example.hello",
             "example-hello/v1",
             "call-typed-service",
             echo_request(),
             PluginInvocationScope::Global,
-            Some(bridge),
+            Some(authority),
             Duration::from_secs(5),
             &cancellation,
         );
@@ -8587,7 +8322,7 @@ library = "libexample_plugin.dylib"
             .expect("static hello host should load");
         let runtime = PluginRuntimeHost::from(host);
         let response = runtime
-            .invoke_service_response_with_bridge_scoped_cancellable(
+            .invoke_service_response_with_authority_scoped_cancellable(
                 "example.hello",
                 "example-hello/v1",
                 "unknown-operation",
@@ -9348,7 +9083,7 @@ library = "libexample_plugin.dylib"
         };
         let request = bcode_plugin_sdk::tool_service::invoke_tool_request(request)
             .expect("question request encodes");
-        let (host, bridge_started_rx, answer_tx) = invocation_service_tests::TestHost::waiting();
+        let (host, host_started_rx, answer_tx) = invocation_service_tests::TestHost::waiting();
         let question_plugin = Arc::clone(plugin);
         let question = std::thread::spawn(move || {
             invocation_service_tests::invoke_with_host(
@@ -9359,9 +9094,9 @@ library = "libexample_plugin.dylib"
                 &bcode_plugin_sdk::ServiceCancellation::default(),
             )
         });
-        bridge_started_rx
+        host_started_rx
             .recv_timeout(Duration::from_secs(1))
-            .expect("question bridge should start");
+            .expect("the question should reach the host");
 
         let list_plugin = Arc::clone(plugin);
         let (list_tx, list_rx) = std::sync::mpsc::sync_channel(1);
@@ -9425,9 +9160,9 @@ library = "libexample_plugin.dylib"
         assert_pending_question_does_not_block_plugin_services(&plugin.0);
     }
     #[test]
-    fn dynamic_loader_supports_all_bridge_families_and_cancellation() {
+    fn dynamic_loader_supports_events_host_services_and_cancellation() {
         let plugin = load_dynamic_hello_plugin();
-        assert_hello_plugin_bridge_and_cancellation(&plugin.0);
+        assert_hello_plugin_uses_the_host_and_is_cancelled(&plugin.0);
     }
 
     #[test]
@@ -9477,8 +9212,8 @@ library = "libexample_plugin.dylib"
     }
 
     #[test]
-    fn static_loader_supports_all_bridge_families_and_cancellation() {
-        assert_hello_plugin_bridge_and_cancellation(&load_static_hello_plugin().0);
+    fn static_loader_supports_events_host_services_and_cancellation() {
+        assert_hello_plugin_uses_the_host_and_is_cancelled(&load_static_hello_plugin().0);
     }
 
     #[test]
@@ -11084,7 +10819,7 @@ library = "libexample_plugin.dylib"
         static RELEASE: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
         static ENTERED: Mutex<Option<oneshot::Sender<()>>> = Mutex::new(None);
         static CLEANUPS: AtomicUsize = AtomicUsize::new(0);
-        fn event(_: &NativeEventContext) -> i32 {
+        fn event(_: &PluginEvent) -> i32 {
             ENTERED.lock().unwrap().take().unwrap().send(()).unwrap();
             let receiver = RELEASE.lock().unwrap().take().unwrap();
             i32::from(receiver.recv_timeout(Duration::from_secs(5)).is_err())
@@ -12007,7 +11742,7 @@ library = "libexample_plugin.dylib"
             0
         }
 
-        fn handle_event(_: &NativeEventContext) -> i32 {
+        fn handle_event(_: &PluginEvent) -> i32 {
             0
         }
 
@@ -12162,7 +11897,7 @@ library = "libexample_plugin.dylib"
         static FAST_SHELL_CALLS: AtomicUsize = AtomicUsize::new(0);
 
         fn service(invocation: &mut test_backend::TestInvocation<'_>) -> ServiceResponse {
-            if invocation.context.request.operation == "slow_shell" {
+            if invocation.call.request.operation == "slow_shell" {
                 SLOW_SHELL_CALLS.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(150));
                 ServiceResponse::text("slow")
@@ -12262,7 +11997,7 @@ library = "libexample_plugin.dylib"
         static FAST_MODEL_CALLS: AtomicUsize = AtomicUsize::new(0);
 
         fn service(invocation: &mut test_backend::TestInvocation<'_>) -> ServiceResponse {
-            if invocation.context.request.operation == "slow_start_turn" {
+            if invocation.call.request.operation == "slow_start_turn" {
                 SLOW_MODEL_CALLS.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(150));
                 ServiceResponse::text("slow")
@@ -12381,7 +12116,7 @@ library = "libexample_plugin.dylib"
         0
     }
 
-    fn test_handle_event(_: &NativeEventContext) -> i32 {
+    fn test_handle_event(_: &PluginEvent) -> i32 {
         0
     }
 
@@ -12418,58 +12153,6 @@ library = "libexample_plugin.dylib"
             invoke: test_streaming_service,
             handle_event: test_handle_event,
         }
-    }
-
-    #[test]
-    fn bridge_work_can_emit_parent_events_before_returning() {
-        let mut events = Vec::new();
-        let mut on_event = |payload| events.push(payload);
-        let mut event_state = ServiceCallbackState {
-            on_event: &mut on_event,
-        };
-        let event_registration = CallbackRegistration::new(&mut event_state);
-        let event_handle = event_registration.user_data();
-        let mut on_bridge = |_, _: bcode_plugin_sdk::ServiceCancellation| {
-            let payload = b"nested-progress";
-            service_event_callback(payload.as_ptr(), payload.len(), event_handle);
-            Ok(ServiceBridgeResponse::Service(
-                bcode_tool::ToolInvocationServiceResolution::Responded {
-                    payload: serde_json::Value::Null,
-                },
-            ))
-        };
-        let mut bridge_state = ServiceBridgeCallbackState {
-            on_bridge: &mut on_bridge,
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-        };
-        let bridge_registration = CallbackRegistration::new(&mut bridge_state);
-        let request =
-            ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
-                invocation_id: "nested-invocation".to_string(),
-                request_id: "nested-request".to_string(),
-                route_id: None,
-                interface_id: "example/v1".to_string(),
-                operation: "run".to_string(),
-                payload: serde_json::Value::Null,
-            });
-        let request = serde_json::to_vec(&request).expect("request encodes");
-        let mut response = vec![0_u8; 1024];
-        let mut response_len = 0;
-        assert_eq!(
-            service_bridge_callback(
-                request.as_ptr(),
-                request.len(),
-                response.as_mut_ptr(),
-                response.len(),
-                &raw mut response_len,
-                bridge_registration.user_data(),
-            ),
-            SERVICE_BRIDGE_STATUS_OK,
-        );
-        drop(bridge_registration);
-        drop(event_registration);
-        assert_eq!(events, vec![b"nested-progress".to_vec()]);
-        assert!(serde_json::from_slice::<ServiceBridgeResponse>(&response[..response_len]).is_ok());
     }
 
     #[test]

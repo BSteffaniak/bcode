@@ -13945,7 +13945,7 @@ impl BlockingModelProviderInvoker for CliPluginTurnInvoker<'_> {
             .ok_or_else(|| format!("plugin '{plugin_id}' is not loaded"))?;
         let payload = bcode_model::run_turn_payload(&request)?;
         let response = plugin
-            .invoke_service_with_bridge(
+            .invoke_service_with_events_cancellable(
                 bcode_model::contract::INTERFACE_ID_STR,
                 bcode_model::contract::OP_RUN_TURN.as_str(),
                 payload,
@@ -13954,7 +13954,6 @@ impl BlockingModelProviderInvoker for CliPluginTurnInvoker<'_> {
                         on_event(event);
                     }
                 },
-                |_, _| Err("invocation bridge is unavailable".to_string()),
                 cancellation,
             )
             .map_err(|error| error.to_string())?;

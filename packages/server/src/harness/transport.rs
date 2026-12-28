@@ -551,10 +551,10 @@ impl HarnessPluginTransport {
         decode_readonly_auth(&request, &payload)
     }
 
-    fn credential_bridge(
+    fn credential_authority(
         &self,
         request: &HarnessRequest,
-    ) -> Option<bcode_plugin::PluginInvocationBridge> {
+    ) -> Option<bcode_plugin::PluginInvocationAuthority> {
         // Only an owning auth declaration opts into exact semantic credential delivery.
         // Existing harnesses without such a declaration retain their legacy delivery contract.
         let registered = self
@@ -638,13 +638,13 @@ impl HarnessPluginTransport {
             CALL_TIMEOUT,
             self.configuration_view()
                 .await?
-                .invoke_service_with_bridge_scoped(
+                .invoke_service_with_authority_scoped(
                     plugin_id,
                     bcode_harness_models::contract::INTERFACE_ID_STR,
                     request.kind.operation().as_str(),
                     bytes,
                     bcode_plugin::PluginInvocationScope::Global,
-                    self.credential_bridge(request),
+                    self.credential_authority(request),
                 ),
         )
         .await
@@ -691,7 +691,7 @@ impl HarnessPluginTransport {
         Ok(view)
     }
 
-    /// Discover native installation candidates with manifest ownership and no credential bridge.
+    /// Discover native installation candidates with manifest ownership and no credential authority.
     pub(super) async fn discover_candidates(
         &self,
         plugin_id: &str,
@@ -726,7 +726,7 @@ impl HarnessPluginTransport {
             CALL_TIMEOUT,
             self.configuration_view()
                 .await?
-                .invoke_service_with_bridge_scoped(
+                .invoke_service_with_authority_scoped(
                     plugin_id,
                     bcode_harness_models::candidates_contract::INTERFACE_ID_STR,
                     bcode_harness_models::candidates_contract::OP_DISCOVER_CANDIDATES.as_str(),
@@ -786,7 +786,7 @@ impl HarnessPluginTransport {
             CALL_TIMEOUT,
             self.configuration_view()
                 .await?
-                .invoke_service_with_bridge_scoped(
+                .invoke_service_with_authority_scoped(
                     plugin_id,
                     bcode_harness_models::candidates_contract::INTERFACE_ID_STR,
                     bcode_harness_models::candidates_contract::OP_PREPARE_CANDIDATE.as_str(),
@@ -859,13 +859,13 @@ impl HarnessPluginTransport {
             CALL_TIMEOUT,
             self.configuration_view()
                 .await?
-                .invoke_service_with_bridge_scoped(
+                .invoke_service_with_authority_scoped(
                     plugin_id,
                     bcode_harness_models::models_contract::INTERFACE_ID_STR,
                     request.kind.operation(),
                     bytes,
                     bcode_plugin::PluginInvocationScope::Global,
-                    self.credential_bridge(&inspect),
+                    self.credential_authority(&inspect),
                 ),
         )
         .await
@@ -926,18 +926,18 @@ impl HarnessPluginTransport {
         }
         // Error payloads may contain native diagnostics or secret-bearing protocol material.
         // Never forward them to public errors, logs or canonical events.
-        let bridge = self.credential_bridge(request);
+        let authority = self.credential_authority(request);
         let response = tokio::time::timeout(
             CALL_TIMEOUT,
             self.configuration_view()
                 .await?
-                .invoke_service_with_bridge_scoped(
+                .invoke_service_with_authority_scoped(
                     plugin_id,
                     bcode_harness_models::contract::INTERFACE_ID_STR,
                     operation,
                     bytes,
                     bcode_plugin::PluginInvocationScope::Global,
-                    bridge,
+                    authority,
                 ),
         )
         .await
@@ -1114,9 +1114,8 @@ mod daemon_observation_tests {
 /// What the host offers a native harness call: the credential `resolver` admits and no service.
 fn credentials_only(
     resolver: bcode_plugin::SensitiveCredentialResolver,
-) -> bcode_plugin::PluginInvocationBridge {
-    bcode_plugin::PluginInvocationBridge::new(|_, _| Err("unsupported bridge operation".into()))
-        .with_credentials(resolver)
+) -> bcode_plugin::PluginInvocationAuthority {
+    bcode_plugin::PluginInvocationAuthority::default().with_credentials(resolver)
 }
 
 #[cfg(test)]

@@ -547,7 +547,7 @@ async fn native_recovery_service(
     }
     let response = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        view.invoke_service_with_bridge_scoped(
+        view.invoke_service_with_authority_scoped(
             &request.instance.plugin_id,
             bcode_harness_models::recovery_contract::INTERFACE_ID_STR,
             operation.as_str(),
@@ -3950,7 +3950,7 @@ async fn selected_handoff_plan(
         .map_err(failure)?;
     let response = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        view.invoke_service_with_bridge_scoped(
+        view.invoke_service_with_authority_scoped(
             &instance.plugin_id,
             &service_request.interface_id,
             &service_request.operation,
@@ -4794,7 +4794,7 @@ async fn invoke_sensitive_auth(
     let view = crate::harness::configuration_views::for_session(state, session_id).await?;
     let response = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        view.invoke_service_with_bridge_scoped(
+        view.invoke_service_with_authority_scoped(
             &request.instance.plugin_id,
             bcode_harness_models::contract::INTERFACE_ID_STR,
             request.kind.operation().as_str(),

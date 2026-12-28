@@ -214,7 +214,7 @@ async fn check_one(
             Reason::InvalidRequest,
         );
     };
-    let bridge = provider_turn_host::bridge(
+    let authority = provider_turn_host::authority(
         state.plugins.clone(),
         config.clone(),
         state.optional_judgement.invalidation_handle(),
@@ -230,14 +230,16 @@ async fn check_one(
     };
     let start_call = tokio::time::timeout_at(
         deadline,
-        state.plugins.invoke_service_with_events_and_bridge_scoped(
-            &provider_id,
-            bcode_model::contract::INTERFACE_ID_STR.to_owned(),
-            bcode_model::contract::OP_RUN_TURN.as_str().to_owned(),
-            payload,
-            PluginInvocationScope::Global,
-            Some(bridge),
-        ),
+        state
+            .plugins
+            .invoke_service_with_events_and_authority_scoped(
+                &provider_id,
+                bcode_model::contract::INTERFACE_ID_STR.to_owned(),
+                bcode_model::contract::OP_RUN_TURN.as_str().to_owned(),
+                payload,
+                PluginInvocationScope::Global,
+                Some(authority),
+            ),
     );
     let Ok(Ok(mut invocation)) = (tokio::select! {
         biased;

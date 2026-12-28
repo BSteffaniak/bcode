@@ -80,7 +80,7 @@ where
         ProviderCall::Cancellable(timeout, cancellation) => {
             state
                 .plugins
-                .invoke_service_response_with_bridge_scoped_cancellable(
+                .invoke_service_response_with_authority_scoped_cancellable(
                     provider_id,
                     request.interface_id,
                     request.operation,

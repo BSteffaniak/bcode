@@ -7,13 +7,14 @@
 //! plugin ABI and is compiled only for this crate's unit tests.
 
 use crate::{
-    AuthProviderContribution, AuthProviderRegistry, NativeEventContext, NativeServiceContext,
-    PluginLoadError, ServiceResponse,
+    AuthProviderContribution, AuthProviderRegistry, PluginEvent, PluginLoadError, ServiceResponse,
+    service_call::ServiceCall,
 };
 
 /// One service invocation delivered to a [`TestBackend`].
 pub struct TestInvocation<'a> {
-    pub context: NativeServiceContext,
+    pub call: ServiceCall,
+    pub host: bcode_plugin_sdk::InvocationHostPort,
     pub on_event: &'a mut dyn FnMut(Vec<u8>),
 }
 
@@ -28,7 +29,7 @@ pub struct TestBackend {
     pub register_commands: Option<fn(&mut bcode_command::CommandRegistry) -> i32>,
     pub register_auth_providers: Option<fn(&mut Vec<AuthProviderContribution>) -> i32>,
     pub invoke: fn(&mut TestInvocation<'_>) -> ServiceResponse,
-    pub handle_event: fn(&NativeEventContext) -> i32,
+    pub handle_event: fn(&PluginEvent) -> i32,
 }
 
 impl std::fmt::Debug for TestBackend {
@@ -86,17 +87,26 @@ impl TestBackend {
 
     pub(crate) fn invoke(
         self,
-        context: NativeServiceContext,
+        call: ServiceCall,
+        host: bcode_plugin_sdk::InvocationHostPort,
         on_event: &mut dyn FnMut(Vec<u8>),
     ) -> ServiceResponse {
-        (self.invoke)(&mut TestInvocation { context, on_event })
+        (self.invoke)(&mut TestInvocation {
+            call,
+            host,
+            on_event,
+        })
     }
 
-    pub(crate) fn handle_event(self, context: &NativeEventContext) -> Result<(), PluginLoadError> {
-        match (self.handle_event)(context) {
+    pub(crate) fn handle_event(
+        self,
+        plugin_id: &str,
+        event: &PluginEvent,
+    ) -> Result<(), PluginLoadError> {
+        match (self.handle_event)(event) {
             0 => Ok(()),
             code => Err(PluginLoadError::EventHandlerFailed {
-                plugin_id: context.plugin_id.clone(),
+                plugin_id: plugin_id.to_owned(),
                 code,
             }),
         }

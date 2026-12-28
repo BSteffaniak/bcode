@@ -1,13 +1,16 @@
-//! Host-owned lifetime fencing for native plugin invocation callbacks.
+//! Host-owned lifetime fencing for the event callback of a plugin invocation.
 //!
-//! ABI callback `user_data` carries only a monotonically allocated numeric handle. Raw pointers to
-//! invocation-local state never cross the plugin boundary. Closing removes the handle before it
-//! waits for callbacks already admitted through that handle, so late callbacks fail closed.
+//! A plugin can keep its event sink beyond the call, whose callback is borrowed from the caller.
+//! So the sink holds only a monotonically allocated numeric handle. Closing removes the handle
+//! before it waits for callbacks already admitted through that handle, so late callbacks fail
+//! closed.
 
 use std::collections::BTreeMap;
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::task::{Context, Poll};
+
+use crate::event_credit::EventReadiness;
 
 const SHARD_COUNT: usize = 64;
 
@@ -35,31 +38,16 @@ fn shard_index(handle: u64) -> usize {
 }
 
 /// RAII registration for one invocation-local callback state value.
-pub struct CallbackRegistration {
+struct CallbackRegistration {
     handle: u64,
 }
 
 impl CallbackRegistration {
-    /// Register callback state for the duration of this value.
-    pub(super) fn new<T>(state: &mut T) -> Self {
-        Self::new_inner(state, None)
-    }
-
-    pub(super) fn scoped<T>(
-        state: &mut T,
-        invocation: &bmux_plugin_runtime::InvocationScope,
-    ) -> Self {
-        Self::new_inner(state, Some(invocation.clone()))
-    }
-
-    fn new_inner<T>(
-        state: &mut T,
-        invocation: Option<bmux_plugin_runtime::InvocationScope>,
-    ) -> Self {
+    /// Register callback state for the duration of this value, within `invocation` if given.
+    fn new<T>(state: &mut T, invocation: Option<bmux_plugin_runtime::InvocationScope>) -> Self {
         let handle = NEXT_HANDLE
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 next.checked_add(1)
-                    .filter(|value| usize::try_from(*value).is_ok())
             })
             .expect("native callback handle space exhausted");
         let entry = Arc::new(Entry {
@@ -78,9 +66,9 @@ impl CallbackRegistration {
         Self { handle }
     }
 
-    /// Return the opaque ABI value. The plugin may copy it but must not dereference it.
-    pub(super) fn user_data(&self) -> *mut c_void {
-        std::ptr::without_provenance_mut(usize::try_from(self.handle).expect("handle fits pointer"))
+    /// The handle that admits callbacks until this value is dropped.
+    const fn handle(&self) -> u64 {
+        self.handle
     }
 }
 
@@ -122,22 +110,18 @@ impl Drop for CallbackRegistration {
 }
 
 /// One admitted callback. Keeps callback state alive and rejects concurrent mutable access.
-pub struct CallbackGuard {
+struct CallbackGuard {
     entry: Arc<Entry>,
     _runtime_admission: Option<bmux_plugin_runtime::AdmissionGuard>,
 }
 
 impl CallbackGuard {
-    /// Resolve an opaque callback handle. Unknown and closing handles fail closed.
-    pub(super) fn acquire(user_data: *mut c_void) -> Option<Self> {
-        Self::acquire_with(user_data, || {})
+    /// Resolve a callback handle. Unknown and closing handles fail closed.
+    fn acquire(handle: u64) -> Option<Self> {
+        Self::acquire_with(handle, || {})
     }
 
-    fn acquire_with(user_data: *mut c_void, after_lookup: impl FnOnce()) -> Option<Self> {
-        let handle = user_data.addr() as u64;
-        if handle == 0 {
-            return None;
-        }
+    fn acquire_with(handle: u64, after_lookup: impl FnOnce()) -> Option<Self> {
         let (entry, runtime_admission) = {
             let shard = registry()[shard_index(handle)]
                 .lock()
@@ -171,7 +155,7 @@ impl CallbackGuard {
     /// `T` must be the exact type registered by [`CallbackRegistration::new`]. The registration
     /// must be declared after the state value so it is dropped first. Acquisition and closure
     /// fencing guarantee that the state remains alive for this call.
-    pub(super) unsafe fn with_state<T, R>(&self, callback: impl FnOnce(&mut T) -> R) -> R {
+    unsafe fn with_state<T, R>(&self, callback: impl FnOnce(&mut T) -> R) -> R {
         let _gate = self
             .entry
             .callback_gate
@@ -199,6 +183,81 @@ impl Drop for CallbackGuard {
     }
 }
 
+type OnEvent<'a> = &'a mut dyn FnMut(Vec<u8>);
+
+/// The event callback of one invocation, reachable until this value is dropped.
+///
+/// Dropping it waits for the events being delivered; later ones go nowhere.
+pub struct EventRegistration<'a, 'event> {
+    registration: CallbackRegistration,
+    _on_event: std::marker::PhantomData<&'a mut OnEvent<'event>>,
+}
+
+impl<'a, 'event> EventRegistration<'a, 'event> {
+    /// Receive events with `on_event`, within `invocation` when it has a scope here.
+    pub fn new(
+        on_event: &'a mut OnEvent<'event>,
+        invocation: Option<&bmux_plugin_runtime::InvocationScope>,
+    ) -> Self {
+        Self {
+            registration: CallbackRegistration::new(on_event, invocation.cloned()),
+            _on_event: std::marker::PhantomData,
+        }
+    }
+
+    /// The plugin's end of the callback, bounded by `credit` when the consumer has a window.
+    pub fn sink(&self, credit: Option<EventReadiness>) -> EventSink {
+        EventSink {
+            handle: Some(self.registration.handle()),
+            credit,
+        }
+    }
+}
+
+/// Where one invocation's events go; nowhere by default.
+#[derive(Clone, Default)]
+pub struct EventSink {
+    handle: Option<u64>,
+    credit: Option<EventReadiness>,
+}
+
+impl std::fmt::Debug for EventSink {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EventSink")
+            .field("handle", &self.handle)
+            .field("credit", &self.credit.is_some())
+            .finish()
+    }
+}
+
+impl bmux_plugin_sdk::ServiceEventSink for EventSink {
+    fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<bmux_plugin_sdk::Result<()>> {
+        self.credit
+            .as_ref()
+            .map_or(Poll::Ready(Ok(())), |ready| ready(cx))
+            .map_err(|details| bmux_plugin_sdk::PluginError::ServiceProtocol { details })
+    }
+
+    /// Deliver an event whose emitter waited for its credit. One that comes after the call goes
+    /// nowhere, and a consumer that panics does not fail the plugin.
+    fn emit_event(&self, event: bmux_plugin_sdk::ServiceEvent) -> bmux_plugin_sdk::Result<()> {
+        let handle = self
+            .handle
+            .ok_or_else(|| bmux_plugin_sdk::PluginError::ServiceProtocol {
+                details: "invocation event sink is unavailable".to_owned(),
+            })?;
+        if let Some(guard) = CallbackGuard::acquire(handle) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: only `EventRegistration` hands out sinks, and registers this type. It
+                // borrows the callback until its registration drained this guard.
+                unsafe { guard.with_state::<OnEvent<'_>, _>(|on_event| on_event(event.payload)) }
+            }));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,9 +268,9 @@ mod tests {
     #[test]
     fn close_rejects_late_callbacks_and_drains_admitted_callbacks() {
         let mut state = 41_u64;
-        let registration = CallbackRegistration::new(&mut state);
-        let user_data = registration.user_data();
-        let guard = CallbackGuard::acquire(user_data).expect("open callback");
+        let registration = CallbackRegistration::new(&mut state, None);
+        let handle = registration.handle();
+        let guard = CallbackGuard::acquire(handle).expect("open callback");
 
         let (closing_tx, closing_rx) = mpsc::channel();
         let (closed_tx, closed_rx) = mpsc::channel();
@@ -226,7 +285,7 @@ mod tests {
             .recv()
             .expect("closure observed admitted callback");
         assert!(closed_rx.try_recv().is_err());
-        assert!(CallbackGuard::acquire(user_data).is_none());
+        assert!(CallbackGuard::acquire(handle).is_none());
         // SAFETY: `state` is the exact registered type and remains live.
         unsafe { guard.with_state::<u64, _>(|value| *value += 1) };
         drop(guard);
@@ -234,15 +293,15 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("close drained callback");
         closer.join().expect("closer");
-        assert!(CallbackGuard::acquire(user_data).is_none());
+        assert!(CallbackGuard::acquire(handle).is_none());
         assert_eq!(state, 42);
     }
 
     #[test]
     fn closure_cannot_overtake_admission_after_lookup() {
         let mut state = 41_u64;
-        let registration = CallbackRegistration::new(&mut state);
-        let handle = registration.user_data().addr();
+        let registration = CallbackRegistration::new(&mut state, None);
+        let handle = registration.handle();
         let (lookup_tx, lookup_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
         let (admitted_tx, admitted_rx) = mpsc::channel();
@@ -250,12 +309,11 @@ mod tests {
         let (closing_tx, closing_rx) = mpsc::channel();
         thread::scope(|scope| {
             let callback = scope.spawn(move || {
-                let guard =
-                    CallbackGuard::acquire_with(std::ptr::without_provenance_mut(handle), || {
-                        lookup_tx.send(()).expect("lookup observed");
-                        resume_rx.recv().expect("resume admission");
-                    })
-                    .expect("lookup must finish admission before closure");
+                let guard = CallbackGuard::acquire_with(handle, || {
+                    lookup_tx.send(()).expect("lookup observed");
+                    resume_rx.recv().expect("resume admission");
+                })
+                .expect("lookup must finish admission before closure");
                 admitted_tx.send(()).expect("admission observed");
                 release_rx.recv().expect("release callback");
                 // SAFETY: This is the exact registered type; closure drains this guard.
@@ -263,7 +321,7 @@ mod tests {
             });
             lookup_rx.recv().expect("paused after lookup");
             // Lookup still holds the same lock used to remove admissions.
-            assert!(registry()[shard_index(handle as u64)].try_lock().is_err());
+            assert!(registry()[shard_index(handle)].try_lock().is_err());
             let closer = scope.spawn(move || {
                 registration.close_with(|| {
                     closing_tx.send(()).expect("closure observed");
@@ -272,7 +330,7 @@ mod tests {
             resume_tx.send(()).expect("resume");
             admitted_rx.recv().expect("admitted");
             closing_rx.recv().expect("closure waits for admitted work");
-            assert!(CallbackGuard::acquire(std::ptr::without_provenance_mut(handle)).is_none());
+            assert!(CallbackGuard::acquire(handle).is_none());
             release_tx.send(()).expect("finish callback");
             callback.join().expect("callback");
             closer.join().expect("closer");
@@ -283,8 +341,8 @@ mod tests {
     #[test]
     fn final_drop_between_drain_predicate_and_wait_is_not_lost() {
         let mut state = ();
-        let registration = CallbackRegistration::new(&mut state);
-        let guard = CallbackGuard::acquire(registration.user_data()).expect("admitted");
+        let registration = CallbackRegistration::new(&mut state, None);
+        let guard = CallbackGuard::acquire(registration.handle()).expect("admitted");
         let (predicate_tx, predicate_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
         let (dropping_tx, dropping_rx) = mpsc::channel();
@@ -317,9 +375,9 @@ mod tests {
     #[test]
     fn recursive_mutable_callback_access_rejects_without_waiting() {
         let mut state = 0_u64;
-        let registration = CallbackRegistration::new(&mut state);
-        let first = CallbackGuard::acquire(registration.user_data()).expect("first");
-        let second = CallbackGuard::acquire(registration.user_data()).expect("second");
+        let registration = CallbackRegistration::new(&mut state, None);
+        let first = CallbackGuard::acquire(registration.handle()).expect("first");
+        let second = CallbackGuard::acquire(registration.handle()).expect("second");
         // SAFETY: Both guards refer to this exact state; recursive mutation must
         // fail before obtaining a second mutable reference, never wait on itself.
         unsafe {
@@ -348,10 +406,10 @@ mod tests {
         activation.mark_active().expect("active");
         let invocation = activation.begin_invocation().expect("invocation");
         let mut state = ();
-        let registration = CallbackRegistration::scoped(&mut state, &invocation);
-        let guard = CallbackGuard::acquire(registration.user_data()).expect("admitted");
+        let registration = CallbackRegistration::new(&mut state, Some(invocation.clone()));
+        let guard = CallbackGuard::acquire(registration.handle()).expect("admitted");
         invocation.close().expect("close");
-        assert!(CallbackGuard::acquire(registration.user_data()).is_none());
+        assert!(CallbackGuard::acquire(registration.handle()).is_none());
         assert!(
             invocation.finish().is_err(),
             "admitted runtime callback prevents retirement"
@@ -376,14 +434,45 @@ mod tests {
         instance.finish().expect("instance retire");
     }
 
+    fn event(payload: &[u8]) -> bmux_plugin_sdk::ServiceEvent {
+        bmux_plugin_sdk::ServiceEvent {
+            invocation_id: bmux_plugin_sdk::PluginInvocationId::new(),
+            payload: payload.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_kept_event_sink_delivers_nothing_after_the_call() {
+        use bmux_plugin_sdk::ServiceEventSink as _;
+        let mut events = Vec::new();
+        let mut on_event = |payload| events.push(payload);
+        let mut on_event: OnEvent<'_> = &mut on_event;
+        let registration = EventRegistration::new(&mut on_event, None);
+        let sink = registration.sink(None);
+        sink.emit_event(event(b"during")).expect("delivered");
+        drop(registration);
+        sink.emit_event(event(b"after")).expect("goes nowhere");
+        assert_eq!(events, [b"during".to_vec()]);
+        assert!(EventSink::default().emit_event(event(b"none")).is_err());
+    }
+
+    #[test]
+    fn a_panicking_consumer_does_not_fail_the_emitter() {
+        use bmux_plugin_sdk::ServiceEventSink as _;
+        let mut on_event = |_| panic!("consumer");
+        let mut on_event: OnEvent<'_> = &mut on_event;
+        let registration = EventRegistration::new(&mut on_event, None);
+        assert!(registration.sink(None).emit_event(event(b"x")).is_ok());
+    }
+
     #[test]
     fn handles_are_not_reused() {
         let mut first_state = ();
-        let first = CallbackRegistration::new(&mut first_state);
-        let first_handle = first.user_data().addr();
+        let first = CallbackRegistration::new(&mut first_state, None);
+        let first_handle = first.handle();
         drop(first);
         let mut second_state = ();
-        let second = CallbackRegistration::new(&mut second_state);
-        assert_ne!(first_handle, second.user_data().addr());
+        let second = CallbackRegistration::new(&mut second_state, None);
+        assert_ne!(first_handle, second.handle());
     }
 }

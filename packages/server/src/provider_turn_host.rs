@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use bcode_plugin::{PluginInvocationBridge, PluginRuntimeHost};
+use bcode_plugin::{PluginInvocationAuthority, PluginRuntimeHost};
 use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
 use bcode_plugin_sdk::{InvocationHost, NestedCall, ServiceOutcome};
 use bcode_provider_auth::operations::AuthCredentialCustody;
@@ -31,14 +31,14 @@ struct Turn {
     custody: Option<Arc<dyn AuthCredentialCustody>>,
 }
 
-/// The bridge of a turn that `caller_plugin_id` serves. Call it on the host's runtime.
-pub fn bridge(
+/// The authority of a turn that `caller_plugin_id` serves. Call it on the host's runtime.
+pub fn authority(
     plugins: PluginRuntimeHost,
     config: bcode_config::BcodeConfig,
     invalidation: JudgementInvalidationHandle,
     caller_plugin_id: &str,
     custody: Option<Arc<dyn AuthCredentialCustody>>,
-) -> PluginInvocationBridge {
+) -> PluginInvocationAuthority {
     let turn = Turn {
         plugins,
         config,

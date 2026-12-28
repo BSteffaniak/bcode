@@ -803,9 +803,9 @@ fn route<'a>(
                 .as_ref()
                 .map(|_| (plugin.to_owned(), bound.id.clone())),
         };
-        let (mut bridge, service_calls) = nested_services::services_only();
+        let (mut authority, service_calls) = nested_services::services_only();
         if depth == 0 {
-            bridge = bridge.with_start(bound.start.clone());
+            authority = authority.with_start(bound.start.clone());
         }
         // Only the admitted top-level command has a session. Nested providers and composers
         // cannot inherit it.
@@ -851,13 +851,13 @@ fn route<'a>(
                 }
             }) as futures::future::BoxFuture<'_, ()>
         });
-        let invocation = state.plugins.invoke_service_with_bridge_scoped(
+        let invocation = state.plugins.invoke_service_with_authority_scoped(
             plugin,
             interface,
             operation,
             payload,
             bound.scope.clone(),
-            Some(bridge),
+            Some(authority),
         );
         tokio::pin!(invocation);
         loop {

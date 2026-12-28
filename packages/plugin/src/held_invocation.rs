@@ -146,9 +146,9 @@ mod tests {
 
     /// `hold` answers once it is cancelled, everything else at once.
     fn service(invocation: &mut test_backend::TestInvocation<'_>) -> ServiceResponse {
-        if invocation.context.request.operation == "hold" {
+        if invocation.call.request.operation == "hold" {
             let _ = invocation
-                .context
+                .call
                 .cancellation
                 .wait_cancelled(Duration::from_secs(60));
         }

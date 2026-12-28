@@ -586,19 +586,19 @@ async fn invoke_review(
     let config = state.session_config(session_id).await;
     let payload = bcode_plugin_sdk::settled_turn::review_payload(request)
         .map_err(|_| "settled review request encoding failed")?;
-    let (bridge, calls) = super::nested_services::services_only();
+    let (authority, calls) = super::nested_services::services_only();
     let mut answering = Answering::new(calls, |asked| {
         Box::pin(answer_review(state, &config, session_id, asked))
     });
     let mut invocation = state
         .plugins
-        .invoke_service_with_events_and_bridge_scoped(
+        .invoke_service_with_events_and_authority_scoped(
             provider,
             INTERFACE_ID,
             contract::OP_REVIEW.as_str(),
             payload,
             PluginInvocationScope::session(session_id.to_string()),
-            Some(bridge),
+            Some(authority),
         )
         .await
         .map_err(|_| "settled review unavailable")?;

@@ -1,5 +1,5 @@
 //! Product adaptation of shared ownership. No author code runs under state locks.
-use crate::{PluginLoadError, PluginManifest};
+use crate::{PluginLoadError, PluginManifest, service_call::ServiceCall};
 use bcode_plugin_sdk::definition::{BcodePluginService, PluginDefinition, PluginInstance};
 use bmux_plugin_runtime::{ActivationScope, InstanceScope, InvocationScope, RuntimeInvocationId};
 use bmux_plugin_sdk::definition::{
@@ -791,23 +791,21 @@ impl SharedInstance {
         Ok(snapshot)
     }
     /// Serve one invocation through the component's generic service surface, exactly as a
-    /// dynamic library is served: the invocation-bound host port answers its settings,
-    /// credentials and bridge operations. `work` installs the invocation's callbacks on the
-    /// context, calls `run` and must drain them before returning (including unwinding).
+    /// dynamic library is served: the invocation-bound host port answers for its settings and the
+    /// host's services. `work` gives the call its event sink, calls `run` and must drain the
+    /// events before returning (including unwinding).
     pub(super) fn invoke<R>(
         &self,
-        context: bcode_plugin_sdk::NativeServiceContext,
+        call: ServiceCall,
         authority: &super::shared_invocation_host::HostAuthority,
         work: impl FnOnce(
-            bcode_plugin_sdk::NativeServiceContext,
+            ServiceCall,
             &InvocationScope,
-            &dyn Fn(
-                bcode_plugin_sdk::NativeServiceContext,
-            ) -> Result<bcode_plugin_sdk::ServiceResponse, PluginLoadError>,
+            &dyn Fn(ServiceCall) -> Result<bcode_plugin_sdk::ServiceResponse, PluginLoadError>,
         ) -> R,
     ) -> Result<R, PluginLoadError> {
-        let id = context.plugin_id.clone();
-        if context.cancellation.is_cancelled() {
+        let id = call.plugin_id.clone();
+        if call.cancellation.is_cancelled() {
             return Err(error(&id, "invocation_cancelled_before_admission"));
         }
         let (invocation, admission, implementation) = {
@@ -834,30 +832,30 @@ impl SharedInstance {
                 invocation.id(),
                 CallOwner {
                     scope: invocation.clone(),
-                    cancellation: context.cancellation.clone(),
+                    cancellation: call.cancellation.clone(),
                     settled: false,
                     retiring: false,
                 },
             );
             let Ok(admission) = invocation.try_admit() else {
-                if let Some(call) = state.calls.get_mut(&invocation.id()) {
-                    call.settled = true;
+                if let Some(owner) = state.calls.get_mut(&invocation.id()) {
+                    owner.settled = true;
                 }
                 return Err(error(&id, "invocation_admission"));
             };
             drop(state);
             (invocation, admission, implementation)
         };
-        let mut context = context;
-        context.transient_progress_limits = self.host.progress_limits;
+        let mut call = call;
+        call.progress_limits = self.host.progress_limits;
         // The trusted host work closure owns scoped callbacks and must close/drain
         // them before returning (including unwinding). The admission outlives it.
         let result = catch_unwind(AssertUnwindSafe(|| {
-            if context.cancellation.is_cancelled() {
+            if call.cancellation.is_cancelled() {
                 return Err(error(&id, "invocation_cancelled_before_effects"));
             }
-            Ok(work(context, &invocation, &|context| {
-                self.run_service(&implementation, &invocation, context, authority.clone())
+            Ok(work(call, &invocation, &|call| {
+                self.run_service(&implementation, &invocation, call, authority.clone())
             }))
         }));
         self.state
@@ -884,17 +882,15 @@ impl SharedInstance {
         &self,
         implementation: &Arc<dyn PluginInstance>,
         invocation: &InvocationScope,
-        context: bcode_plugin_sdk::NativeServiceContext,
+        call: ServiceCall,
         authority: super::shared_invocation_host::HostAuthority,
     ) -> Result<bcode_plugin_sdk::ServiceResponse, PluginLoadError> {
-        let id = context.plugin_id.clone();
-        let cancellation = context.cancellation.link_shared();
+        let id = call.plugin_id.clone();
+        let cancellation = call.cancellation.link_shared();
         let callback_execution = self.callback_context(invocation, cancellation.clone())?;
         let streaming = bmux_plugin_sdk::NativeStreamingServiceContext {
-            service: super::shared_native::service_context(&self.host.native, &context),
-            events: bmux_plugin_sdk::ServiceEventSinkHandle::new(
-                super::shared_native::ProductEvents(context.events.clone()),
-            ),
+            service: super::shared_native::service_context(&self.host.native, &call),
+            events: bmux_plugin_sdk::ServiceEventSinkHandle::new(call.events.clone()),
         };
         let binding = super::shared_invocation_host::Binding {
             runtime: invocation.runtime_id(),
@@ -903,7 +899,7 @@ impl SharedInstance {
                 .activation_id()
                 .map_err(|_| error(&id, "invocation_activation_identity"))?,
             invocation: invocation.id(),
-            context,
+            call,
         };
         let host_services = super::shared_invocation_host::bound_services(
             Arc::new(super::shared_invocation_host::InvocationDispatch::new(
@@ -911,7 +907,7 @@ impl SharedInstance {
             )),
             invocation,
         );
-        let call = PluginCallContext {
+        let context = PluginCallContext {
             callback_execution: Some(callback_execution),
             invocation_id: bmux_plugin_sdk::PluginInvocationId::new(),
             cancellation,
@@ -924,10 +920,10 @@ impl SharedInstance {
         ));
         let response = if streams {
             self.host
-                .drive(implementation.invoke_streaming(call, streaming))
+                .drive(implementation.invoke_streaming(context, streaming))
         } else {
             self.host
-                .drive(implementation.invoke(call, streaming.service))
+                .drive(implementation.invoke(context, streaming.service))
         }
         .map_err(|_| error(&id, "service_invocation_failed"))?;
         Ok(bcode_plugin_sdk::ServiceResponse {
@@ -1000,37 +996,31 @@ impl SharedInstance {
     }
     pub(super) fn event(
         &self,
-        context: bcode_plugin_sdk::NativeEventContext,
+        id: &str,
+        event: &bcode_plugin_sdk::PluginEvent,
     ) -> Result<(), PluginLoadError> {
-        let bcode_plugin_sdk::NativeEventContext {
-            plugin_id: id,
-            event,
-        } = context;
         let event = bmux_plugin_sdk::PluginEvent::typed(
             bmux_plugin_sdk::PluginEventKind::from_owned(
                 bcode_plugin_sdk::definition::PRODUCT_EVENT_KIND.to_string(),
             ),
-            &event,
+            event,
         )
-        .map_err(|_| error(&id, "event_encode"))?;
+        .map_err(|_| error(id, "event_encode"))?;
         let (admission, implementation) = {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| error(&id, "state_poisoned"))?;
+            let state = self.state.lock().map_err(|_| error(id, "state_poisoned"))?;
             if state.phase != Phase::Active {
-                return Err(error(&id, "event_not_active"));
+                return Err(error(id, "event_not_active"));
             }
             let implementation = state
                 .implementation
                 .clone()
-                .ok_or_else(|| error(&id, "implementation_retired"))?;
+                .ok_or_else(|| error(id, "implementation_retired"))?;
             let admission = state
                 .activation
                 .as_ref()
-                .ok_or_else(|| error(&id, "activation_missing"))?
+                .ok_or_else(|| error(id, "activation_missing"))?
                 .try_admit()
-                .map_err(|_| error(&id, "event_admission"))?;
+                .map_err(|_| error(id, "event_admission"))?;
             drop(state);
             (admission, implementation)
         };
@@ -1040,8 +1030,8 @@ impl SharedInstance {
         drop(admission);
         match result {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(self.failure(&id, "event_failed", error.message)),
-            Err(_) => Err(self.failure(&id, "event_panicked", "author event panicked")),
+            Ok(Err(error)) => Err(self.failure(id, "event_failed", error.message)),
+            Err(_) => Err(self.failure(id, "event_panicked", "author event panicked")),
         }
     }
     pub(super) fn deactivate(&self, id: &str) -> Result<(), PluginLoadError> {
@@ -1350,29 +1340,12 @@ impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedInstance {
             let implementation = self.implementation(&id).map_err(|_| {
                 bmux_plugin_sdk::PluginCommandError::unavailable("selected implementation retired")
             })?;
-            let context = bcode_plugin_sdk::NativeServiceContext {
-                plugin_id: id.clone(),
-                request: bcode_plugin_sdk::ServiceRequest {
-                    interface_id: contract.clone(),
-                    operation: "extension".to_string(),
-                    payload: Vec::new(),
-                },
-                config: bcode_plugin_sdk::PluginConfigContext {
-                    config: serde_json::Value::Null,
-                    redacted_config: serde_json::Value::Null,
-                    state_root: None,
-                    durable_state_root: None,
-                },
-                events: bcode_plugin_sdk::ServiceEventEmitter::default(),
-                cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-                bridge: bcode_plugin_sdk::ServiceBridge::default(),
-                host: bcode_plugin_sdk::InvocationHostPort::default(),
-                transient_progress_limits: self.host.progress_limits,
-            };
+            let call =
+                ServiceCall::extension(id.clone(), contract.clone(), self.host.progress_limits);
 
             Self::invoke(
                 self,
-                context,
+                call,
                 &super::shared_invocation_host::HostAuthority::default(),
                 |_, invocation, _| {
                     let dispatch = Arc::new(super::shared_invocation_host::ExtensionDispatch {
@@ -1418,29 +1391,12 @@ impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedInstance {
             let implementation = self.implementation(&id).map_err(|_| {
                 bmux_plugin_sdk::PluginCommandError::unavailable("selected implementation retired")
             })?;
-            let context = bcode_plugin_sdk::NativeServiceContext {
-                plugin_id: id.clone(),
-                request: bcode_plugin_sdk::ServiceRequest {
-                    interface_id: contract.clone(),
-                    operation: "extension".to_string(),
-                    payload: Vec::new(),
-                },
-                config: bcode_plugin_sdk::PluginConfigContext {
-                    config: serde_json::Value::Null,
-                    redacted_config: serde_json::Value::Null,
-                    state_root: None,
-                    durable_state_root: None,
-                },
-                events: bcode_plugin_sdk::ServiceEventEmitter::default(),
-                cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-                bridge: bcode_plugin_sdk::ServiceBridge::default(),
-                host: bcode_plugin_sdk::InvocationHostPort::default(),
-                transient_progress_limits: self.host.progress_limits,
-            };
+            let call =
+                ServiceCall::extension(id.clone(), contract.clone(), self.host.progress_limits);
 
             Self::invoke(
                 self,
-                context,
+                call,
                 &super::shared_invocation_host::HostAuthority::default(),
                 |_, invocation, _| {
                     let cancellation = bmux_plugin_sdk::ServiceCancellation::new();

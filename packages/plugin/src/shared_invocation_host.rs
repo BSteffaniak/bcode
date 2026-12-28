@@ -1,4 +1,5 @@
 //! Retained exact-invocation product authority; no ambient or polling-thread binding.
+use crate::service_call::ServiceCall;
 use bcode_plugin_sdk::definition::invocation_services::{
     self, Artifact, ConfiguredCredentials, ConfiguredName, Exchange, HostAnswer, InvocationServices,
 };
@@ -26,7 +27,7 @@ pub struct Binding {
     pub instance: bmux_plugin_runtime::PluginInstanceId,
     pub activation: bmux_plugin_runtime::PluginActivationId,
     pub invocation: bmux_plugin_runtime::RuntimeInvocationId,
-    pub context: bcode_plugin_sdk::NativeServiceContext,
+    pub call: ServiceCall,
 }
 
 /// What the host grants one invocation beyond its plugin's own settings.
@@ -225,7 +226,7 @@ pub fn bound_services(
 impl InvocationDispatch {
     #[must_use]
     pub fn new(binding: Binding, authority: HostAuthority) -> Self {
-        let cancellation = binding.context.cancellation.clone();
+        let cancellation = binding.call.cancellation.clone();
         Self {
             binding,
             services: Arc::new(InvocationServices::new(Arc::new(AuthorizedHost::new(
@@ -251,8 +252,7 @@ impl InvocationDispatch {
                 != binding.activation
             || request.capability != invocation_host::CAPABILITY
             || request.payload.len() > bcode_plugin_sdk::MAX_SERVICE_REQUEST_BYTES
-            || (request.interface != invocation_host::contract::INTERFACE_ID_STR
-                && request.interface != invocation_host::settings_contract::INTERFACE_ID_STR
+            || (request.interface != invocation_host::settings_contract::INTERFACE_ID_STR
                 && !invocation_services::serves(request.interface))
         {
             return Err(protocol("invocation host authority mismatch"));
@@ -260,7 +260,7 @@ impl InvocationDispatch {
         let admission = invocation
             .try_admit()
             .map_err(|_| protocol("invocation host is closed"))?;
-        if binding.context.cancellation.is_cancelled() {
+        if binding.call.cancellation.is_cancelled() {
             return Err(bmux_plugin_sdk::PluginError::InvocationCancelled);
         }
         if request.kind != bmux_plugin_sdk::ServiceKind::Command {
@@ -291,12 +291,10 @@ impl HostServiceDispatch for InvocationDispatch {
         // Admission happens before scheduling, under the same runtime protocol as closure.
         let admission = self.admit(invocation, &request.as_request());
         let services = Arc::clone(&self.services);
-        let cancellation = self.binding.context.cancellation.clone();
+        let cancellation = self.binding.call.cancellation.clone();
         Box::pin(async move {
             let _admission = admission?;
             if !invocation_services::serves(&request.interface) {
-                // These operations block until the host answers; they never run on the
-                // thread that polls the plugin.
                 return Err(protocol("this invocation service is synchronous"));
             }
             tokio::select! {
@@ -315,34 +313,17 @@ fn dispatch_bound(
     binding: &Binding,
     request: &bmux_plugin_sdk::HostServiceRequest<'_>,
 ) -> bmux_plugin_sdk::Result<Vec<u8>> {
-    if request.interface == invocation_host::settings_contract::INTERFACE_ID_STR {
-        if request.operation != invocation_host::settings_contract::OP_READ.as_str()
-            || !invocation_host::is_settings_request(request.payload)
-        {
-            return Err(protocol("unexpected invocation settings request"));
-        }
-        return invocation_host::settings_response(&ProductInvocationSettings {
-            config: binding.context.config.clone(),
-            transient_progress_limits: binding.context.transient_progress_limits,
-        })
-        .map_err(|_| protocol("invocation settings encoding failed"));
+    if request.interface != invocation_host::settings_contract::INTERFACE_ID_STR
+        || request.operation != invocation_host::settings_contract::OP_READ.as_str()
+        || !invocation_host::is_settings_request(request.payload)
+    {
+        return Err(protocol("unexpected invocation settings request"));
     }
-    let product_request = invocation_host::decode_service_call(request.operation, request.payload)
-        .ok_or_else(|| protocol("invalid invocation host operation"))?;
-    let outcome = match binding.context.bridge.request(&product_request) {
-        // Proven rejection before dispatch stays a typed port rejection, so the
-        // author sees cancellation without the host call poisoning its port.
-        Err(bcode_plugin_sdk::ServiceBridgeError::Host { status })
-            if status == crate::NATIVE_BRIDGE_CANCELLED_BEFORE_DISPATCH =>
-        {
-            return Err(bmux_plugin_sdk::PluginError::InvocationCancelled);
-        }
-        // After dispatch, success and failure alike are product outcomes the
-        // author must observe; the port transport itself succeeded.
-        result => bcode_plugin_sdk::definition::ProductHostOutcome::from_result(result),
-    };
-    invocation_host::outcome_response(&outcome)
-        .map_err(|_| protocol("product host response encoding failed"))
+    invocation_host::settings_response(&ProductInvocationSettings {
+        config: binding.call.config.clone(),
+        transient_progress_limits: binding.call.progress_limits,
+    })
+    .map_err(|_| protocol("invocation settings encoding failed"))
 }
 /// Explicit extension-call services bound to one real invocation scope.
 pub struct ExtensionDispatch {
@@ -416,31 +397,18 @@ fn protocol(details: &str) -> bmux_plugin_sdk::PluginError {
 mod tests {
     use super::*;
 
-    fn context(label: &str) -> bcode_plugin_sdk::NativeServiceContext {
-        bcode_plugin_sdk::NativeServiceContext {
-            plugin_id: "test.authority".to_string(),
-            request: bcode_plugin_sdk::ServiceRequest {
-                interface_id: "test-service".to_string(),
-                operation: "read".to_string(),
-                payload: Vec::new(),
-            },
-            config: bcode_plugin_sdk::PluginConfigContext {
-                config: serde_json::json!({"selected": label}),
-                redacted_config: serde_json::Value::Null,
-                state_root: None,
-                durable_state_root: None,
-            },
-            events: bcode_plugin_sdk::ServiceEventEmitter::default(),
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-            bridge: bcode_plugin_sdk::ServiceBridge::default(),
-            host: bcode_plugin_sdk::InvocationHostPort::default(),
-            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-        }
+    fn context(label: &str) -> ServiceCall {
+        let request = bcode_plugin_sdk::ServiceRequest {
+            interface_id: "test-service".to_string(),
+            operation: "read".to_string(),
+            payload: Vec::new(),
+        };
+        let mut call = ServiceCall::new("test.authority".to_string(), request);
+        call.config.config = serde_json::json!({"selected": label});
+        call
     }
     static SETTINGS_OPERATION: bmux_plugin_sdk::OperationId =
         invocation_host::settings_contract::OP_READ;
-    static SERVICE_OPERATION: bmux_plugin_sdk::OperationId =
-        invocation_host::contract::OP_INVOKE_SERVICE;
     static SETTINGS_REQUEST: std::sync::LazyLock<Vec<u8>> =
         std::sync::LazyLock::new(|| invocation_host::settings_request().expect("settings frame"));
     fn request() -> bmux_plugin_sdk::HostServiceRequest<'static> {
@@ -454,7 +422,7 @@ mod tests {
     }
     fn dispatch(
         invocation: &bmux_plugin_runtime::InvocationScope,
-        context: bcode_plugin_sdk::NativeServiceContext,
+        context: ServiceCall,
     ) -> InvocationDispatch {
         InvocationDispatch::new(
             Binding {
@@ -462,7 +430,7 @@ mod tests {
                 instance: invocation.instance_id(),
                 activation: invocation.activation_id().expect("activation"),
                 invocation: invocation.id(),
-                context,
+                call: context,
             },
             HostAuthority::default(),
         )
@@ -591,71 +559,6 @@ mod tests {
     }
 
     #[test]
-    fn native_bridge_cancellation_preserves_completed_reply_and_uncertain_errors() {
-        use crate::invocation_callbacks::CallbackRegistration;
-        use bcode_plugin_sdk::{
-            ServiceBridge, ServiceBridgeError, ServiceBridgeRequest, ServiceBridgeResponse,
-        };
-        let request =
-            ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
-                invocation_id: "phase-test".to_string(),
-                request_id: "nested".to_string(),
-                route_id: None,
-                interface_id: "test/v1".to_string(),
-                operation: "run".to_string(),
-                payload: serde_json::Value::Null,
-            });
-        let calls = std::sync::atomic::AtomicUsize::new(0);
-        for (cancel_before, handler_fails) in [(true, false), (false, false), (false, true)] {
-            let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
-            if cancel_before {
-                cancellation.cancel();
-            }
-            let mut handler = |_, token: bcode_plugin_sdk::ServiceCancellation| {
-                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                token.cancel();
-                if handler_fails {
-                    return Err("post-effect outcome unavailable".to_string());
-                }
-                Ok(ServiceBridgeResponse::Service(
-                    bcode_tool::ToolInvocationServiceResolution::Responded {
-                        payload: serde_json::json!({"committed": true}),
-                    },
-                ))
-            };
-            let mut state = crate::ServiceBridgeCallbackState {
-                on_bridge: &mut handler,
-                cancellation,
-            };
-            let registration = CallbackRegistration::new(&mut state);
-            let bridge = ServiceBridge::new(
-                Some(crate::native_product_bridge_callback),
-                registration.user_data(),
-                bcode_plugin_sdk::ServiceCancellation::default(),
-            );
-            let result = bridge.request(&request);
-            if cancel_before {
-                assert!(
-                    matches!(result, Err(ServiceBridgeError::Host { status }) if status == crate::NATIVE_BRIDGE_CANCELLED_BEFORE_DISPATCH)
-                );
-                assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-            } else if handler_fails {
-                assert!(
-                    matches!(result, Err(ServiceBridgeError::Host { status }) if status == crate::SERVICE_BRIDGE_STATUS_FAILED)
-                );
-            } else {
-                assert!(
-                    matches!(result, Ok(ServiceBridgeResponse::Service(_))),
-                    "successful post-effect reply survives concurrent cancellation"
-                );
-            }
-            drop(bridge);
-            drop(registration);
-        }
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-    }
-
-    #[test]
     fn extension_v2_acquisition_is_exact_invocation_and_never_falls_back() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let instance = bmux_plugin_runtime::InstanceScope::new(
@@ -724,11 +627,11 @@ mod tests {
             first_dispatch.invoke(&first, wrong_kind).is_err(),
             "the invocation host takes command semantics only"
         );
-        let mut bridge_query = request();
-        bridge_query.operation = SERVICE_OPERATION.as_str();
+        let mut other_operation = request();
+        other_operation.operation = "write";
         assert!(
-            first_dispatch.invoke(&first, bridge_query).is_err(),
-            "a settings request cannot masquerade as a bridge effect"
+            first_dispatch.invoke(&first, other_operation).is_err(),
+            "the settings can only be read"
         );
         std::thread::scope(|threads| {
             let response = threads
@@ -845,7 +748,7 @@ mod tests {
                 SensitiveCredential::new("synthetic-secret".into()).map_err(|_| ())
             })
         });
-        let bound = |credentials, context: bcode_plugin_sdk::NativeServiceContext| {
+        let bound = |credentials, context: ServiceCall| {
             let binding = dispatch(&invocation, context).binding;
             InvocationDispatch::new(
                 binding,
@@ -1015,7 +918,7 @@ mod tests {
         let invocation = activation.begin_invocation().expect("invocation");
         let sibling = activation.begin_invocation().expect("sibling");
         let reached = Arc::new(Reached::default());
-        let bound = |context: bcode_plugin_sdk::NativeServiceContext| {
+        let bound = |context: ServiceCall| {
             let binding = dispatch(&invocation, context).binding;
             let host = Arc::clone(&reached) as Arc<dyn bcode_plugin_sdk::InvocationHost>;
             InvocationDispatch::new(

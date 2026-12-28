@@ -81,16 +81,16 @@ async fn a_native_harness_call_reaches_no_host_service() {
     };
     // With the credentials of an admitted call, and without a declared provider.
     let admitted = credentials_only(Arc::new(|_, _| Box::pin(std::future::ready(Err(())))));
-    for bridge in [Some(admitted), None] {
+    for authority in [Some(admitted), None] {
         plugins
-            .invoke_service_with_bridge_scoped(
+            .invoke_service_with_authority_scoped(
                 PLUGIN,
                 contract::INTERFACE_ID_STR,
                 contract::OP_STATUS.as_str(),
                 bcode_plugin_sdk::endpoint_request_payload::<client::StatusEndpoint>(&status)
                     .expect("request"),
                 bcode_plugin::PluginInvocationScope::Global,
-                bridge,
+                authority,
             )
             .await
             .expect("the plugin answers");

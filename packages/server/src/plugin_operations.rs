@@ -461,15 +461,15 @@ async fn invoke_prepared_service(
     let authorized_session_id =
         super::command_invocation_session(&interface_id, &operation, &payload);
     let command = command_identity(&plugin_id, &interface_id, &operation, &payload);
-    let (bridge, service_calls) = super::nested_services::services_only();
+    let (authority, service_calls) = super::nested_services::services_only();
     let invocation = async {
-        let call = state.plugins.invoke_service_with_bridge_scoped(
+        let call = state.plugins.invoke_service_with_authority_scoped(
             &plugin_id,
             interface_id,
             operation,
             payload,
             bcode_plugin::PluginInvocationScope::Global,
-            Some(bridge),
+            Some(authority),
         );
         if model_owner.is_some() {
             tokio::select! {

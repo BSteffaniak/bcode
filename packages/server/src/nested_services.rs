@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use bcode_model::host_operation::contract as model_host;
 use bcode_model::judgement::{self, application_contract};
-use bcode_plugin::PluginInvocationBridge;
+use bcode_plugin::PluginInvocationAuthority;
 use bcode_plugin_sdk::background_interaction::host_contract as interaction_host;
 use bcode_plugin_sdk::background_job::host_contract as job_host;
 use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
@@ -255,16 +255,15 @@ impl InvocationHost for ServiceHost {
 /// The calls one invocation makes, received by the loop that drives it.
 pub type Calls = mpsc::UnboundedReceiver<Asked>;
 
-/// A bridge that offers an invocation nothing but typed services.
-pub fn services_only() -> (PluginInvocationBridge, Calls) {
+/// An authority that offers an invocation nothing but typed services.
+pub fn services_only() -> (PluginInvocationAuthority, Calls) {
     let (sender, calls) = mpsc::unbounded_channel();
     (typed_only(Arc::new(ServiceHost::new(sender))), calls)
 }
 
-/// A bridge that offers an invocation nothing but what `host` answers.
-pub fn typed_only(host: Arc<dyn InvocationHost>) -> PluginInvocationBridge {
-    PluginInvocationBridge::new(|_, _| Err("this invocation has no other host services".to_owned()))
-        .with_host(host)
+/// An authority that offers an invocation nothing but what `host` answers.
+pub fn typed_only(host: Arc<dyn InvocationHost>) -> PluginInvocationAuthority {
+    PluginInvocationAuthority::default().with_host(host)
 }
 
 /// The calls of one invocation being answered, each on its own.

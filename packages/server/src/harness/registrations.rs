@@ -22,7 +22,7 @@ where
     let request = bcode_plugin_sdk::endpoint_request::<E>(request)
         .map_err(|_| ManagedHarnessError::Invalid)?;
     let response = view
-        .invoke_service_with_bridge_scoped(
+        .invoke_service_with_authority_scoped(
             PLUGIN,
             request.interface_id,
             request.operation,

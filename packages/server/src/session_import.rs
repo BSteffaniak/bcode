@@ -161,7 +161,7 @@ impl ServerState {
             .map_err(|_| HistoryRetrievalError::from("history request could not be encoded"))?;
         let response = self
             .plugins
-            .invoke_service_response_with_bridge_scoped_cancellable(
+            .invoke_service_response_with_authority_scoped_cancellable(
                 provider_plugin_id,
                 E::INTERFACE_ID.as_str(),
                 E::OPERATION.as_str(),

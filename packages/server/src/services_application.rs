@@ -63,7 +63,7 @@ impl<'a> ServicesApplicationHandle<'a> {
             .await
             .map_err(|_| invalid())?;
         let response = view
-            .invoke_service_with_bridge_scoped(
+            .invoke_service_with_authority_scoped(
                 &plugin,
                 interface,
                 operation,

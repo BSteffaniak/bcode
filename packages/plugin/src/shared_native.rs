@@ -776,39 +776,38 @@ impl SharedNative {
 
     pub(super) fn invoke(
         &self,
-        context: &bcode_plugin_sdk::NativeServiceContext,
+        call: &super::service_call::ServiceCall,
         authority: super::shared_invocation_host::HostAuthority,
     ) -> Result<bcode_plugin_sdk::ServiceResponse, PluginLoadError> {
-        if context.cancellation.is_cancelled() {
-            return Err(error(&context.plugin_id, "cancelled_before_admission"));
+        if call.cancellation.is_cancelled() {
+            return Err(error(&call.plugin_id, "cancelled_before_admission"));
         }
         let cancellation = bmux_plugin_sdk::ServiceCancellation::new();
-        let service = service_context(&self.host.native, context);
-        let events =
-            bmux_plugin_sdk::ServiceEventSinkHandle::new(ProductEvents(context.events.clone()));
-        let invocation = self.admit_active(&context.plugin_id, "native_scope_admission", || {
+        let service = service_context(&self.host.native, call);
+        let events = bmux_plugin_sdk::ServiceEventSinkHandle::new(call.events.clone());
+        let invocation = self.admit_active(&call.plugin_id, "native_scope_admission", || {
             self.execution.begin_invocation_scope()
         })?;
         let Ok(activation) = invocation.activation_id() else {
-            self.retire_unused_scope(&context.plugin_id, invocation)?;
-            return Err(error(&context.plugin_id, "native_activation_identity"));
+            self.retire_unused_scope(&call.plugin_id, invocation)?;
+            return Err(error(&call.plugin_id, "native_activation_identity"));
         };
         let binding = super::shared_invocation_host::Binding {
             runtime: invocation.runtime_id(),
             instance: invocation.instance_id(),
             activation,
             invocation: invocation.id(),
-            context: context.clone(),
+            call: call.clone(),
         };
         let dispatch = Arc::new(super::shared_invocation_host::InvocationDispatch::new(
             binding, authority,
         ));
         // A component streams only the operations its contracts declare as emitting events.
         let streaming = self.streaming.contains(&(
-            context.request.interface_id.clone(),
-            context.request.operation.clone(),
+            call.request.interface_id.clone(),
+            call.request.operation.clone(),
         ));
-        let admitted = self.admit_active(&context.plugin_id, "native_stream_admission", || {
+        let admitted = self.admit_active(&call.plugin_id, "native_stream_admission", || {
             if streaming {
                 self.execution.begin_streaming_with_dispatch(
                     bmux_plugin_sdk::NativeStreamingServiceContext { service, events },
@@ -833,11 +832,11 @@ impl SharedNative {
         let id = match admitted {
             Ok(id) => id,
             Err(failure) => {
-                self.retire_unused_scope(&context.plugin_id, invocation)?;
+                self.retire_unused_scope(&call.plugin_id, invocation)?;
                 return Err(failure);
             }
         };
-        match self.settle_cancelled(id, &context.plugin_id, Some(&context.cancellation))? {
+        match self.settle_cancelled(id, &call.plugin_id, Some(&call.cancellation))? {
             NativeOutcome::Service(response) => Ok(bcode_plugin_sdk::ServiceResponse {
                 payload: response.payload,
                 error: response.error.map(|error| bcode_plugin_sdk::ServiceError {
@@ -845,7 +844,7 @@ impl SharedNative {
                     message: error.message,
                 }),
             }),
-            _ => Err(error(&context.plugin_id, "native_service_outcome")),
+            _ => Err(error(&call.plugin_id, "native_service_outcome")),
         }
     }
 
@@ -894,21 +893,21 @@ impl SharedNative {
     }
     pub(super) fn event(
         &self,
-        context: bcode_plugin_sdk::NativeEventContext,
+        id: &str,
+        event: &bcode_plugin_sdk::PluginEvent,
     ) -> Result<(), PluginLoadError> {
-        let id = context.plugin_id;
         let event = bmux_plugin_sdk::PluginEvent::typed(
             bmux_plugin_sdk::PluginEventKind::from_owned(
                 bcode_plugin_sdk::definition::PRODUCT_EVENT_KIND.to_string(),
             ),
-            &context.event,
+            event,
         )
-        .map_err(|_| error(&id, "event_encode"))?;
-        let operation = self.admit_active(&id, "event_admission", || {
+        .map_err(|_| error(id, "event_encode"))?;
+        let operation = self.admit_active(id, "event_admission", || {
             self.execution.begin(NativeOperation::Event(event))
         })?;
-        if !matches!(self.settle(operation, &id)?, NativeOutcome::Unit) {
-            return Err(error(&id, "event_outcome"));
+        if !matches!(self.settle(operation, id)?, NativeOutcome::Unit) {
+            return Err(error(id, "event_outcome"));
         }
         Ok(())
     }
@@ -1055,27 +1054,6 @@ impl SharedNative {
         Ok(())
     }
 }
-/// The host's end of a dynamic library's event stream: the guest asks `emit_ready` (answered
-/// from the consumer's credit window) before each frame, so a frame arriving here already holds
-/// credit and is handed off without waiting.
-pub struct ProductEvents(pub bcode_plugin_sdk::ServiceEventEmitter);
-impl bmux_plugin_sdk::ServiceEventSink for ProductEvents {
-    fn poll_ready(
-        &self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<bmux_plugin_sdk::Result<()>> {
-        self.0
-            .poll_ready(cx)
-            .map_err(|details| bmux_plugin_sdk::PluginError::ServiceProtocol { details })
-    }
-
-    fn emit_event(&self, event: bmux_plugin_sdk::ServiceEvent) -> bmux_plugin_sdk::Result<()> {
-        self.0
-            .emit_now(&event.payload)
-            .map_err(|details| bmux_plugin_sdk::PluginError::ServiceProtocol { details })
-    }
-}
-
 impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedNative {
     fn product_host_session(
         &self,
@@ -1396,27 +1374,27 @@ async fn observe_cancellable<T>(
     tokio::try_join!(observed, answered)
 }
 
-/// The generic service context of one product invocation, as the shared runtime serves it.
+/// The generic service context of one call, as the shared runtime serves it.
 // bmux shares these collections (Arc) in newer revisions and owns them in older ones;
 // `into` fits both, whichever the lock names.
 #[allow(clippy::useless_conversion)]
 pub fn service_context(
     native: &bmux_plugin_sdk::NativeLifecycleContext,
-    context: &bcode_plugin_sdk::NativeServiceContext,
+    call: &super::service_call::ServiceCall,
 ) -> bmux_plugin_sdk::NativeServiceContext {
     bmux_plugin_sdk::NativeServiceContext {
-        plugin_id: context.plugin_id.clone(),
+        plugin_id: call.plugin_id.clone(),
         request: bmux_plugin_sdk::ServiceRequest {
             caller_plugin_id: "bcode".to_string(),
             service: bmux_plugin_sdk::RegisteredService {
                 capability: bmux_plugin_sdk::HostScope::new("bcode.product")
                     .expect("static capability"),
                 kind: bmux_plugin_sdk::ServiceKind::Command,
-                interface_id: context.request.interface_id.clone(),
-                provider: bmux_plugin_sdk::ProviderId::Plugin(context.plugin_id.clone()),
+                interface_id: call.request.interface_id.clone(),
+                provider: bmux_plugin_sdk::ProviderId::Plugin(call.plugin_id.clone()),
             },
-            operation: context.request.operation.clone(),
-            payload: context.request.payload.clone(),
+            operation: call.request.operation.clone(),
+            payload: call.request.payload.clone(),
         },
         required_capabilities: native.required_capabilities.clone().into(),
         provided_capabilities: native.provided_capabilities.clone().into(),

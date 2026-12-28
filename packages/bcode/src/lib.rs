@@ -4922,16 +4922,15 @@ async fn execute_plugin_tool(
         message: "embedded plugins require a native Tokio runtime; no compatible execution host is configured".to_owned(),
     })?;
     let host = plugin_invocation_host::ScopeHost::new(scope.clone(), runtime, reads);
-    let bridge = bcode_plugin::PluginInvocationBridge::new(|_, _| Err("unused".to_owned()))
-        .with_host(Arc::new(host));
+    let authority = bcode_plugin::PluginInvocationAuthority::default().with_host(Arc::new(host));
     let mut invocation = plugins
-        .invoke_service_with_events_and_bridge_scoped(
+        .invoke_service_with_events_and_authority_scoped(
             plugin_id,
             request.interface_id,
             request.operation,
             request.payload,
             plugin_scope,
-            Some(bridge),
+            Some(authority),
         )
         .await
         .map_err(|error| RuntimeError::ToolExecution {
@@ -5007,16 +5006,14 @@ type JudgedCall = (Arc<dyn PermissionPolicy>, RuntimePermissionRequest);
 /// The host services of one provider turn, which `caller_plugin_id` serves: the custody of its
 /// own credentials, when the application has a configuration.
 #[cfg(feature = "embedded-plugins")]
-fn provider_invocation_bridge(
+fn provider_invocation_authority(
     invoker: &PluginModelProviderInvoker,
     caller_plugin_id: &str,
     runtime: tokio::runtime::Handle,
-) -> bcode_plugin::PluginInvocationBridge {
-    let bridge = bcode_plugin::PluginInvocationBridge::new(|_, _| {
-        Err("a provider turn has no other host services".to_owned())
-    });
+) -> bcode_plugin::PluginInvocationAuthority {
+    let authority = bcode_plugin::PluginInvocationAuthority::default();
     #[cfg(feature = "config")]
-    let bridge = bridge
+    let authority = authority
         .with_host(Arc::new(plugin_invocation_host::ProviderHost::new(
             invoker.clone(),
             caller_plugin_id.to_owned(),
@@ -5025,7 +5022,7 @@ fn provider_invocation_bridge(
         .with_refresh_settlement();
     #[cfg(not(feature = "config"))]
     let _ = (invoker, caller_plugin_id, runtime);
-    bridge
+    authority
 }
 
 /// Provider invoker backed by a loaded Bcode plugin runtime.
@@ -5387,19 +5384,19 @@ impl ModelProviderInvoker for PluginModelProviderInvoker {
                     "embedded plugin providers require a native Tokio runtime".into(),
                 )
             })?;
-            let bridge = provider_invocation_bridge(self, &provider_plugin_id, runtime);
+            let authority = provider_invocation_authority(self, &provider_plugin_id, runtime);
             // Dropping the invocation before its final response requests cancellation, so
             // abandoning this future cancels the plugin's turn as well. The invocation is the
             // turn's live stream and must outlive the loop below.
             let mut invocation = self
                 .plugins
-                .invoke_service_with_events_and_bridge_scoped(
+                .invoke_service_with_events_and_authority_scoped(
                     &provider_plugin_id,
                     bcode_model::contract::INTERFACE_ID_STR,
                     bcode_model::contract::OP_RUN_TURN.as_str(),
                     payload,
                     bcode_plugin::PluginInvocationScope::Global,
-                    Some(bridge),
+                    Some(authority),
                 )
                 .await
                 .map_err(|error| RuntimeError::ProviderInvocation(error.to_string()))?;

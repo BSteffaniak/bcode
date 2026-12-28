@@ -142,7 +142,6 @@ pub fn invoke_with_host(
         payload,
         None,
         |_| {},
-        |_, _| Err("no bridge operation is expected".to_owned()),
         cancellation,
     )
 }
@@ -197,7 +196,6 @@ fn call_with<E: TypedServiceEndpoint>(
             bcode_plugin_sdk::endpoint_request_payload::<E>(request).expect("request encodes"),
             None,
             |event| events.push(event),
-            |_, _| Err("no bridge operation is expected".to_owned()),
             cancellation,
         )
         .expect("the invocation settles");
