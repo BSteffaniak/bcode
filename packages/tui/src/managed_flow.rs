@@ -337,6 +337,7 @@ pub fn apply_queue_result(
         .unwrap_or("The native agent")
         .to_owned();
     let Ok(queue) = result else {
+        settle_doubtful(chat, None);
         if withdrawal.is_some() {
             chat.app
                 .set_status("Could not withdraw that message; it stays queued".into());
@@ -373,6 +374,51 @@ pub fn apply_queue_result(
     let held: Vec<bcode_session_models::external_harness::QueuedNativeInput> =
         queue.queued.into_iter().map(Into::into).collect();
     chat.app.sync_managed_queue(&held);
+    settle_doubtful(chat, Some(&held));
+}
+
+/// Find out what became of the message that an earlier view of the conversation sent, now that the
+/// daemon told what it holds, or that it does not tell.
+fn settle_doubtful(
+    chat: &mut ActiveChat,
+    held: Option<&[bcode_session_models::external_harness::QueuedNativeInput]>,
+) {
+    use bcode_session_view::external_projection::original_submission_id;
+    let Some(doubtful) = chat.app.take_doubtful() else {
+        return;
+    };
+    let id = doubtful.id().clone();
+    if held.is_some_and(|held| {
+        held.iter()
+            .any(|input| original_submission_id(&input.submission_id) == id.0)
+    }) {
+        chat.app.mark_managed_queued(&id);
+        chat.app.settle_released(&id);
+        chat.app
+            .set_status("Reconnected. Your last message is queued.".to_owned());
+        return;
+    }
+    if doubtful.repeatable {
+        // The daemon compares the identities: it answers what became of it, or takes it now.
+        chat.app
+            .managed_composer
+            .requests
+            .insert(id.0.clone(), doubtful.request.clone());
+        let directory = chat
+            .app
+            .working_directory()
+            .map_or_default(std::path::Path::to_path_buf);
+        if super::chat_loop::resend_retained_native(chat, &id.0, &directory) {
+            return;
+        }
+    }
+    if doubtful.was_taken() {
+        chat.app.settle_released(&id);
+        chat.app
+            .set_status("Reconnected. Your last message arrived.".to_owned());
+        return;
+    }
+    super::chat_loop::give_back_uncertain(chat, &id, doubtful.text());
 }
 
 /// Withdraw the newest queued message, returning its text to the composer when `edit`.

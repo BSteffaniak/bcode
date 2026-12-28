@@ -1,7 +1,7 @@
 //! TUI app state.
 
 mod agent_start;
-pub use agent_start::skill_action_id;
+pub use agent_start::{DoubtfulMessage, skill_action_id};
 mod monitor;
 mod workspace;
 /// Read-only previews of child sessions.
@@ -392,6 +392,8 @@ pub struct BmuxApp {
     /// Native input the daemon holds for this conversation, oldest first.
     /// `None` while the daemon's queue was not read yet, so that it may hold anything.
     managed_queue: Option<Vec<bcode_session_models::external_harness::QueuedNativeInput>>,
+    /// A message that an earlier view of this conversation sent, without an answer so far.
+    doubtful_message: Option<agent_start::DoubtfulMessage>,
     /// The usage limit this conversation waits for.
     limit_wait: Option<bcode_plugin_sdk::managed_session::ManagedLimitWait>,
     /// Bcode agent last announced to the native agent, with the native compaction count then.
@@ -615,6 +617,7 @@ impl BmuxApp {
             interactive_history: None,
             managed_composer: ManagedComposerState::default(),
             managed_queue: Some(Vec::new()),
+            doubtful_message: None,
             limit_wait: None,
             native_agent_announced: None,
             native_resends: std::collections::BTreeMap::new(),

@@ -798,8 +798,7 @@ impl super::TerminalShell {
                 ManagedJourneyStep::End(ManagedJourneyEnd::Closed) => return Ok(()),
                 ManagedJourneyStep::End(ManagedJourneyEnd::Failed(message)) => {
                     if let Some(message) = notes.keep_readable(message) {
-                        self.show_error_without_retry(&message).await?;
-                        return Ok(());
+                        return self.fail_journey(&notes.carried, message).await;
                     }
                 }
                 ManagedJourneyStep::End(ManagedJourneyEnd::Navigate(target)) => {
@@ -949,6 +948,91 @@ pub struct ManagedEntryNotes {
     pub resumed: bool,
     /// Another model for the agent, asked for by the first entry in which it runs.
     pub change: Option<ModelChange>,
+    /// What the entry before left behind.
+    pub carried: Carried,
+}
+
+/// What goes from one view of a conversation to the next of the same journey. The daemon may be gone
+/// between them, so it does not depend on what the daemon has stored.
+#[derive(Debug, Clone, Default)]
+pub struct Carried(std::sync::Arc<std::sync::Mutex<Option<LeftBehind>>>);
+
+/// What a view of a conversation left behind.
+#[derive(Debug)]
+pub struct LeftBehind {
+    /// What was written and not given to the daemon.
+    draft: String,
+    /// The daemon has stored the draft.
+    stored: bool,
+    /// The message on its way, of which nobody knows whether the daemon got it.
+    doubtful: Option<bcode_session_models::ExternalHarnessRequest>,
+}
+
+impl LeftBehind {
+    /// Go on in the view of `attached`, whose agent runs as `generation`, or does not run. Returns
+    /// the message of which has to be found out what became of it.
+    pub fn go_on(
+        self,
+        attached: &mut bcode_client::AttachedSessionHistory,
+        generation: Option<u64>,
+    ) -> Option<super::app::DoubtfulMessage> {
+        // It is newer than what the daemon has stored.
+        attached.draft = Some(self.draft);
+        let request = self.doubtful?;
+        let text = chat_loop::written_text(chat_loop::submitted_text(&request)?).to_owned();
+        // Another generation, or an agent that does not run, takes no old request.
+        let repeatable = generation == Some(request.target().1);
+        super::app::DoubtfulMessage::new(request, text, &attached.history, repeatable)
+    }
+}
+
+impl Carried {
+    /// `draft` goes into the first view of a journey.
+    #[must_use]
+    pub fn of(draft: Option<String>) -> Self {
+        let carried = Self::default();
+        if let Some(draft) = draft {
+            carried.put(LeftBehind {
+                draft,
+                stored: false,
+                doubtful: None,
+            });
+        }
+        carried
+    }
+
+    /// A view ended and left this.
+    pub fn put(&self, left: LeftBehind) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = Some(left);
+        }
+    }
+
+    /// The next view begins with this, and only that one.
+    #[must_use]
+    pub fn take(&self) -> Option<LeftBehind> {
+        self.0.lock().ok()?.take()
+    }
+
+    /// No further view follows: `message`, and with it the text that is stored nowhere else.
+    #[must_use]
+    pub fn told_in(&self, mut message: String) -> String {
+        use std::fmt::Write as _;
+        let Some(left) = self.take() else {
+            return message;
+        };
+        if let Some(text) = left.doubtful.as_ref().and_then(chat_loop::submitted_text) {
+            let _ = write!(
+                message,
+                "\n\nIt is not certain that this message arrived: {}",
+                chat_loop::written_text(text)
+            );
+        }
+        if !left.stored && !left.draft.trim().is_empty() {
+            let _ = write!(message, "\n\nThis was not sent: {}", left.draft);
+        }
+        message
+    }
 }
 
 /// Another model that the agent of a conversation gets as soon as it runs there again.
@@ -1059,6 +1143,7 @@ impl ManagedEntryNotes {
             handover: std::mem::take(&mut self.handover),
             resumed: std::mem::take(&mut self.resumed),
             change: self.change.clone().filter(|change| !change.is_requested()),
+            carried: self.carried.clone(),
         }
     }
 
@@ -1166,11 +1251,12 @@ async fn run_managed_reopen<W: Write + Send>(
         change: change
             .filter(|change| change.session_id == request.session_id)
             .cloned(),
+        carried: Carried::of(request.draft),
         ..ManagedEntryNotes::default()
     };
     loop {
         let window = history_flow::initial_transcript_window_request(terminal.area());
-        let (connection, mut attached, binding) = match prepare_managed_reattachment(
+        let (connection, attached, binding) = match prepare_managed_reattachment(
             bcode_client::ManagedSessionClient::default_endpoint(),
             request.session_id,
             &request.instance_id,
@@ -1184,19 +1270,16 @@ async fn run_managed_reopen<W: Write + Send>(
                 if let Some(change) = &notes.change {
                     change.withdraw();
                 }
-                return Ok(ManagedJourneyEnd::Failed(format!(
+                return Ok(ManagedJourneyEnd::Failed(notes.carried.told_in(format!(
                     "The managed conversation could not be attached ({error}). {}",
                     reopen_hint(&ManagedJourneyTarget {
                         session_id: request.session_id,
                         instance_id: &request.instance_id,
                         generation,
                     })
-                )));
+                ))));
             }
         };
-        if let Some(draft) = &request.draft {
-            attached.draft = Some(draft.clone());
-        }
         let exit = Box::pin(run_managed_chat_bound(
             terminal,
             connection,
@@ -1230,7 +1313,7 @@ async fn run_managed_reopen<W: Write + Send>(
             }
             ManagedJourneyStep::End(ManagedJourneyEnd::Failed(message)) => {
                 if let Some(message) = notes.keep_readable(message) {
-                    return Ok(ManagedJourneyEnd::Failed(message));
+                    return Ok(ManagedJourneyEnd::Failed(notes.carried.told_in(message)));
                 }
             }
             ManagedJourneyStep::End(end) => return Ok(end),
@@ -1318,7 +1401,7 @@ pub async fn run_managed_chat<W: Write + Send>(
 async fn run_managed_chat_bound<W: Write + Send>(
     terminal: &mut Terminal<&mut W>,
     connection: bcode_client::ManagedSessionConnection,
-    attached: bcode_client::AttachedSessionHistory,
+    mut attached: bcode_client::AttachedSessionHistory,
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
     launch_options: super::TuiLaunchOptions,
     expected_binding: Option<&bcode_plugin_sdk::managed_session::ManagedSessionTargetSnapshot>,
@@ -1330,7 +1413,9 @@ async fn run_managed_chat_bound<W: Write + Send>(
         handover,
         resumed,
         change,
+        carried,
     } = notes;
+    let left = carried.take();
     let session_id = connection.session_id();
     if attached.session.id != session_id {
         return Err(TuiError::Client(bcode_client::ClientError::Protocol(
@@ -1413,8 +1498,19 @@ async fn run_managed_chat_bound<W: Write + Send>(
             connection,
             event_sender,
         ));
+        let reentered = left.is_some();
+        let running = resume_unavailable.is_none().then_some(generation);
+        let doubtful = left.and_then(|left| left.go_on(&mut attached, running));
         session_flow::complete_switch_session(&mut chat, session_id, Ok((attached, task)));
         chat.app.set_managed_execution(session_id);
+        let status = if doubtful.is_some() {
+            Some("Reconnected. Checking whether your last message arrived…".to_owned())
+        } else {
+            status
+        };
+        if let Some(doubtful) = doubtful {
+            chat.app.await_doubtful(doubtful);
+        }
         settings.announce_configuration_notices(&mut chat);
         // Input held for this conversation (also across restarts) shows as queued rows.
         chat.app.mark_queue_unread();
@@ -1452,7 +1548,7 @@ async fn run_managed_chat_bound<W: Write + Send>(
         if let Some(change) = change {
             change.request(&mut chat, &mut loop_state);
         }
-        run_managed_root_runtime(terminal, chat, settings, loop_state)
+        run_managed_root_runtime(terminal, chat, settings, loop_state, reentered, carried)
     };
     let outcome = finish_managed_attachment(run.await, commands.detach_commands()).await?;
     Ok(match outcome {
@@ -1503,14 +1599,31 @@ fn managed_root_model(
     chat: session_flow::ActiveChat,
     settings: chat_loop::TuiRuntimeSettings,
     loop_state: chat_loop::ChatLoopState,
+    reentered: bool,
 ) -> root_program::BcodeRuntimeModel {
-    let handed_over = chat.app.has_waiting_messages() || !chat.app.composer().is_empty();
+    // An earlier view may have ended before it could store its text.
+    let handed_over =
+        reentered || chat.app.has_waiting_messages() || !chat.app.composer().is_empty();
     let mut model = root_program::BcodeRuntimeModel::new(chat, settings, loop_state);
     if handed_over {
         // What was written before the session existed is not stored with it yet.
         model.draft_autosave.mark_dirty_now();
     }
     model
+}
+
+/// What the view of `model`, which has ended, did not bring to an end.
+pub fn leave_behind(model: &mut root_program::BcodeRuntimeModel) -> LeftBehind {
+    let app = &mut model.chat.app;
+    LeftBehind {
+        draft: app.unsent_text().into_owned(),
+        stored: false,
+        // It may have ended while the message of the view before still was in doubt.
+        doubtful: app
+            .take_doubtful()
+            .map(|doubtful| doubtful.request)
+            .or_else(|| app.take_dispatched()),
+    }
 }
 
 // Keep root construction and the returned model in a separate poll frame from
@@ -1520,6 +1633,8 @@ fn run_managed_root_runtime<'a, 'b, W: Write + Send + 'b>(
     chat: session_flow::ActiveChat,
     settings: chat_loop::TuiRuntimeSettings,
     loop_state: chat_loop::ChatLoopState,
+    reentered: bool,
+    carried: Carried,
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<ManagedRootOutcome, TuiError>> + Send + 'a>,
 >
@@ -1528,21 +1643,26 @@ where
 {
     let run = {
         let input_gate = loop_state.input_gate.clone();
-        let (runtime, handle) =
-            root_program::runtime(terminal, managed_root_model(chat, settings, loop_state));
+        let (runtime, handle) = root_program::runtime(
+            terminal,
+            managed_root_model(chat, settings, loop_state, reentered),
+        );
         Box::pin(root_program::run(runtime, handle, input_gate))
     };
     Box::pin(async move {
         // run owns the model and drains input/accepted operations before reentry.
         let mut model = run.await?;
-        if model.chat.app.has_unsent_messages() {
-            // Nobody received them: they are this conversation's draft now.
-            let text = model.chat.app.unsent_text().into_owned();
-            if let Some(commands) = model.loop_state.managed_commands() {
-                let save = commands.set_composer_draft(text);
-                let _ = tokio::time::timeout(Duration::from_secs(2), save).await;
-            }
+        // Nobody received them: they are this conversation's draft now.
+        let mut left = leave_behind(&mut model);
+        let goes_on = model.chat.app.managed_exit_request().is_some();
+        if (goes_on || model.chat.app.has_unsent_messages())
+            && let Some(commands) = model.loop_state.managed_commands()
+        {
+            let save = commands.set_composer_draft(left.draft.clone());
+            let saved = tokio::time::timeout(Duration::from_secs(2), save).await;
+            left.stored = matches!(saved, Ok(Ok(())));
         }
+        carried.put(left);
         let outcome = if let Some(request) = model.loop_state.execution_picker.take() {
             ManagedRootOutcome::ExecutionPicker(request)
         } else if model.chat.app.managed_auth_requested() {

@@ -15,6 +15,98 @@ pub struct StartingAgent {
     draft_read: bool,
 }
 
+/// A message that was given to the daemon by a view that ended before the answer came.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoubtfulMessage {
+    /// What was given to the daemon.
+    pub request: bcode_session_models::ExternalHarnessRequest,
+    id: bcode_session_models::SubmissionId,
+    text: String,
+    /// The conversation shows it already.
+    recorded: bool,
+    /// The agent did not take it.
+    refused: bool,
+    /// Asking with the same identities is still possible: the daemon answers what became of it, or
+    /// takes it now, but never twice.
+    pub repeatable: bool,
+}
+
+impl DoubtfulMessage {
+    /// The message in `request`, of which the user wrote `text`, as far as `history` tells of it.
+    #[must_use]
+    pub fn new(
+        request: bcode_session_models::ExternalHarnessRequest,
+        text: String,
+        history: &[bcode_session_models::SessionEvent],
+        repeatable: bool,
+    ) -> Option<Self> {
+        use bcode_session_models::{
+            ExternalHarnessOperationRecord as Record, ExternalHarnessRequestKind as Request,
+            ExternalHarnessResponseKind as Response, SessionEventKind,
+        };
+        let Request::Submit { submission, .. } = &request.kind else {
+            return None;
+        };
+        let id = bcode_session_models::SubmissionId(submission.submission_id.clone());
+        let (mut recorded, mut refused) = (false, false);
+        for event in history {
+            let SessionEventKind::ExternalHarnessOperation { operation } = &event.kind else {
+                continue;
+            };
+            let (Record::DeliveryClaimed { request } | Record::DeliveryCompleted { request, .. }) =
+                &operation.record
+            else {
+                continue;
+            };
+            // The daemon sends a queued message again under an identity made from the first one.
+            if !matches!(&request.kind, Request::Submit { submission, .. }
+                if bcode_session_view::external_projection::original_submission_id(
+                    &submission.submission_id,
+                ) == id.0)
+            {
+                continue;
+            }
+            recorded = true;
+            refused = matches!(&operation.record, Record::DeliveryCompleted { response, .. }
+            if match &response.kind {
+                Response::Failure(failure) => {
+                    *failure != bcode_harness_models::HarnessFailure::Uncertain
+                }
+                Response::Receipt(receipt) => {
+                    receipt.state == bcode_harness_models::HarnessDeliveryState::Rejected
+                }
+                _ => false,
+            });
+        }
+        Some(Self {
+            request,
+            id,
+            text,
+            recorded,
+            refused,
+            repeatable,
+        })
+    }
+
+    /// Whether the conversation shows that the agent has it, or may have it.
+    #[must_use]
+    pub const fn was_taken(&self) -> bool {
+        self.recorded && !self.refused
+    }
+
+    /// Its identity.
+    #[must_use]
+    pub const fn id(&self) -> &bcode_session_models::SubmissionId {
+        &self.id
+    }
+
+    /// What the user wrote.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
 impl BmuxApp {
     /// Show that `chosen` starts.
     pub fn begin_agent_start(&mut self, chosen: ChosenAgent) {
@@ -175,6 +267,30 @@ impl BmuxApp {
         self.pending_submissions.released() == Some(id)
     }
 
+    /// Take the message on its way that was given to the daemon, with the identities by which the
+    /// daemon knows it again.
+    pub fn take_dispatched(&mut self) -> Option<bcode_session_models::ExternalHarnessRequest> {
+        let id = self.pending_submissions.released()?;
+        self.managed_composer.requests.remove(&id.0)
+    }
+
+    /// An earlier view of this conversation sent `message` and ended without an answer. Later
+    /// messages wait until it is known what became of it.
+    pub fn await_doubtful(&mut self, message: DoubtfulMessage) {
+        let id = message.id().clone();
+        if !message.recorded {
+            self.pending_submissions
+                .show_sending(id.clone(), message.text.clone());
+        }
+        self.pending_submissions.set_released(Some(id));
+        self.doubtful_message = Some(message);
+    }
+
+    /// Take the message of an earlier view, to find out what became of it.
+    pub const fn take_doubtful(&mut self) -> Option<DoubtfulMessage> {
+        self.doubtful_message.take()
+    }
+
     /// The daemon's queue may hold messages that are not shown yet.
     pub fn mark_queue_unread(&mut self) {
         self.managed_queue = None;
@@ -221,7 +337,7 @@ impl BmuxApp {
         // Bcode's own agent may have it, whatever is prepared here.
         self.managed_execution_session()?;
         let id = self.pending_submissions.released()?;
-        if self.managed_composer.requests.contains_key(&id.0) {
+        if self.managed_composer.requests.contains_key(&id.0) || self.doubtful_message.is_some() {
             return None;
         }
         self.pending_submissions

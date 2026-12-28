@@ -56,6 +56,13 @@ impl PendingSubmissions {
         self.released = id;
     }
 
+    /// Show a message on its way again, which was sent before under `id`.
+    pub fn show_sending(&mut self, id: bcode_session_models::SubmissionId, text: String) {
+        let mut item = PendingSubmission::queued(id, text);
+        item.mark_sending();
+        self.items.push(item);
+    }
+
     /// Texts that wait for the agent, oldest first.
     pub fn waiting(&self) -> impl Iterator<Item = &str> {
         self.items
