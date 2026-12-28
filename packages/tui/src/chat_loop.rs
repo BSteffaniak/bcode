@@ -5964,8 +5964,15 @@ fn dispatch_prepared_managed_composer(
         .contains_key(&request.submission_id.0)
         && chat.app.managed_composer.requests.len() >= 128
     {
+        chat.app.settle_released(&request.submission_id);
+        take_back_undelivered(
+            chat,
+            &request.submission_id,
+            Some(&retained),
+            &request.message,
+        );
         chat.app.set_status(
-            "Native pending request limit reached; inspect unresolved requests before sending"
+            "Too many messages without an answer from the agent; this one is back in the composer"
                 .into(),
         );
         return;

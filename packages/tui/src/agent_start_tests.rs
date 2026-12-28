@@ -416,6 +416,115 @@ async fn an_uncertain_delivery_is_not_overtaken_and_blocks_nothing() {
 }
 
 #[tokio::test]
+async fn a_message_over_the_limit_of_open_requests_comes_back_and_blocks_nothing() {
+    let mut model = started(&["one", "two"]);
+    let session_id = model.chat.attached_session_id().unwrap();
+    let mut request = model
+        .chat
+        .pending_effects
+        .drain_runtime()
+        .0
+        .into_iter()
+        .find_map(|entry| match entry.effect {
+            TuiEffect::SubmitMessage { request } => Some(request),
+            _ => None,
+        })
+        .unwrap();
+    let id = request.submission_id.clone();
+    let event = crate::managed_progress_tests::delivery_claimed(session_id, &id.0, "one");
+    let bcode_session_models::SessionEventKind::ExternalHarnessOperation { operation } = event.kind
+    else {
+        panic!("expected a delivery");
+    };
+    let bcode_session_models::ExternalHarnessOperationRecord::DeliveryClaimed { request: prepared } =
+        operation.record
+    else {
+        panic!("expected a claim");
+    };
+    for number in 0..128 {
+        model
+            .chat
+            .app
+            .managed_composer
+            .requests
+            .insert(format!("open-{number}"), prepared.clone());
+    }
+    request.managed = Some(prepared);
+    let mut result = SubmitMessageResult::empty(session_id);
+    result.prepared_request = Some(request);
+    model
+        .update(RuntimeEvent::Message(BcodeRuntimeMessage::EffectCompleted(
+            Box::new(TuiEffectResult::SubmitMessage {
+                submission_id: id,
+                message: "one".into(),
+                result: Box::new(Ok(result)),
+            }),
+        )))
+        .unwrap();
+    assert_eq!(submissions(&mut model.chat), [] as [&str; 0]);
+    assert_eq!(model.chat.app.composer().text(), "one\n\ntwo");
+    assert_eq!(model.chat.app.pending_submissions().len(), 0);
+    crate::chat_loop::request_execution_picker(&mut model.chat, &mut model.loop_state);
+    assert!(!model.chat.app.status().contains("being sent"));
+    drop(model);
+}
+
+#[tokio::test]
+async fn a_message_waits_until_the_agent_has_the_new_model() {
+    use bcode_harness_models::HarnessServiceResponseKind as Kind;
+    for accepted in [true, false] {
+        let mut model = started(&[]);
+        let setting = bcode_harness_models::HarnessSessionSetting::Model {
+            model_id: "other".into(),
+        };
+        model.loop_state.set_managed_generation_for_test(1);
+        crate::managed_flow::start_configure(
+            &mut model.chat,
+            &mut model.loop_state,
+            setting.clone(),
+        );
+        send(&mut model, "one");
+        nothing_happens(&mut model);
+        assert_eq!(submissions(&mut model.chat), [] as [&str; 0]);
+        assert_eq!(waiting(&model), ["one"]);
+        let mutation_id = model
+            .loop_state
+            .managed_configure_in_flight
+            .clone()
+            .unwrap();
+        crate::managed_flow::apply_configure_result(
+            &mut model.chat,
+            &mut model.loop_state,
+            &mutation_id,
+            &setting,
+            &Ok(bcode_harness_models::HarnessServiceResponse {
+                schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
+                request_id: mutation_id.clone(),
+                operation: bcode_harness_models::HarnessOperation::Configure,
+                kind: if accepted {
+                    Kind::Acknowledged {
+                        mutation_id: mutation_id.clone(),
+                    }
+                } else {
+                    Kind::Failure {
+                        response: bcode_harness_models::HarnessFailure::InvalidRequest,
+                    }
+                },
+            }),
+        );
+        nothing_happens(&mut model);
+        if accepted {
+            assert_eq!(submissions(&mut model.chat), ["one"]);
+        } else {
+            // Not to the old model either.
+            assert_eq!(submissions(&mut model.chat), [] as [&str; 0]);
+            assert_eq!(model.chat.app.composer().text(), "one");
+        }
+        drop(model);
+    }
+}
+
+#[tokio::test]
 async fn a_message_that_only_is_prepared_still_counts_as_unsent() {
     let mut model = started(&["one", "two"]);
     model

@@ -3620,6 +3620,7 @@ impl BcodeRuntimeModel {
             self.settings.launch_options(),
             &mut self.chat,
             placement,
+            self.loop_state.managed_configure_in_flight.is_some(),
         ) {
             super::composer_flow::RootSubmission::MessageStaged(staged) => {
                 if staged {
@@ -6299,6 +6300,7 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
             self.settings.launch_working_directory(),
             self.settings.launch_options(),
             &mut self.chat,
+            self.loop_state.managed_configure_in_flight.is_some(),
         ) {
             self.invalidation = self
                 .invalidation

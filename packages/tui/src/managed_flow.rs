@@ -505,7 +505,7 @@ pub fn apply_configure_result(
         loop_state.managed_configure_in_flight = None;
     }
     let label = setting_label(setting);
-    let status = match result {
+    let mut status = match result {
         Ok(response) => match &response.kind {
             HarnessServiceResponseKind::Acknowledged { .. } => {
                 chat.app.apply_managed_setting(setting);
@@ -541,6 +541,13 @@ pub fn apply_configure_result(
         }
         Err(error) => format!("Switching to {label} did not complete: {error}; it was not retried"),
     };
+    let applied = matches!(result, Ok(response)
+        if matches!(response.kind, HarnessServiceResponseKind::Acknowledged { .. }));
+    if !applied && chat.app.has_waiting_messages() {
+        // They were written for the new setting, so the user decides again.
+        chat.app.return_waiting_to_composer(None);
+        status.push_str(". Your message is back in the composer");
+    }
     chat.app.set_status(status);
 }
 
