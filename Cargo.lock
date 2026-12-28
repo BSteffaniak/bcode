@@ -1890,6 +1890,7 @@ dependencies = [
  "bcode_claude_code_session_import_plugin",
  "bcode_code_review_models",
  "bcode_code_review_plugin",
+ "bcode_codespaces_plugin",
  "bcode_codex_harness_plugin",
  "bcode_codex_session_import_plugin",
  "bcode_command",

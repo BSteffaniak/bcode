@@ -156,6 +156,8 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(auth_broker_provider_plugin());
     #[cfg(feature = "static-bundled-boat-plugin")]
     plugins.push(boat_plugin());
+    #[cfg(feature = "static-bundled-codespaces-plugin")]
+    plugins.push(codespaces_plugin());
     #[cfg(feature = "static-bundled-github-agents-plugin")]
     plugins.push(github_agents_plugin());
     #[cfg(feature = "static-bundled-github-machines-plugin")]
@@ -260,6 +262,14 @@ fn boat_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
         bcode_boat_plugin::PLUGIN_MANIFEST,
         bcode_boat_plugin::plugin_definition,
+    )
+}
+
+#[cfg(feature = "static-bundled-codespaces-plugin")]
+fn codespaces_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
+        bcode_codespaces_plugin::PLUGIN_MANIFEST,
+        bcode_codespaces_plugin::plugin_definition,
     )
 }
 

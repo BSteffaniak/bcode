@@ -22,8 +22,11 @@ bcode_blims_plugin                      = { workspace = true, optional = true }
 bcode_bmux_plugin                       = { workspace = true, optional = true }
 bcode_boat_plugin                       = { workspace = true, optional = true }
 bcode_claude_code_plugin                = { workspace = true, optional = true }
+bcode_claude_code_session_import_plugin = { workspace = true, optional = true }
 bcode_code_review_plugin                = { workspace = true, optional = true }
+bcode_codespaces_plugin                 = { workspace = true, optional = true }
 bcode_codex_harness_plugin              = { workspace = true, optional = true }
+bcode_codex_session_import_plugin       = { workspace = true, optional = true }
 bcode_compressed_session_search_plugin  = { workspace = true, optional = true }
 bcode_default_agents_plugin             = { workspace = true, optional = true }
 bcode_document_plugin                   = { workspace = true, optional = true }
@@ -47,8 +50,6 @@ bcode_model_plugin                      = { workspace = true, optional = true }
 bcode_ocr_plugin                        = { workspace = true, optional = true }
 bcode_open_plugin                       = { workspace = true, optional = true }
 bcode_openai_compatible_provider_plugin = { workspace = true, optional = true }
-bcode_claude_code_session_import_plugin = { workspace = true, optional = true }
-bcode_codex_session_import_plugin       = { workspace = true, optional = true }
 bcode_opencode_harness_plugin           = { workspace = true, optional = true }
 bcode_opencode_session_import_plugin    = { workspace = true, optional = true }
 bcode_page_plugin                       = { workspace = true, optional = true }
@@ -58,12 +59,12 @@ bcode_plugin_sdk                        = { workspace = true, features = ["tui"]
 bcode_prompt_profile_plugin             = { workspace = true, optional = true }
 bcode_question_plugin                   = { workspace = true, optional = true }
 bcode_read_plugin                       = { workspace = true, optional = true }
+bcode_s3_store_plugin                   = { workspace = true, optional = true }
 bcode_sdk_session_import_plugin         = { workspace = true, optional = true }
 bcode_session_derivation_plugin         = { workspace = true, optional = true }
 bcode_session_milestones_plugin         = { workspace = true, optional = true }
 bcode_shell_plugin                      = { workspace = true, optional = true }
 bcode_skills_plugin                     = { workspace = true, optional = true }
-bcode_s3_store_plugin                   = { workspace = true, optional = true }
 bcode_sprites_plugin                    = { workspace = true, optional = true }
 bcode_ssh_plugin                        = { workspace = true, optional = true }
 bcode_tantivy_session_search_plugin     = { workspace = true, optional = true }
@@ -137,11 +138,18 @@ static-bundled-blims-plugin = ["dep:bcode_blims_plugin"]
 static-bundled-bmux-plugin = ["dep:bcode_bmux_plugin", "bcode_bmux_plugin/tui"]
 static-bundled-boat-plugin = ["dep:bcode_boat_plugin"]
 static-bundled-claude-code-plugin = ["dep:bcode_claude_code_plugin"]
+static-bundled-claude-code-session-import-plugin = [
+    "dep:bcode_claude_code_session_import_plugin",
+]
 static-bundled-code-review-plugin = [
     "dep:bcode_code_review_plugin",
     "bcode_code_review_plugin/tui",
 ]
+static-bundled-codespaces-plugin = ["dep:bcode_codespaces_plugin"]
 static-bundled-codex-harness-plugin = ["dep:bcode_codex_harness_plugin"]
+static-bundled-codex-session-import-plugin = [
+    "dep:bcode_codex_session_import_plugin",
+]
 static-bundled-compressed-session-search-plugin = [
     "dep:bcode_compressed_session_search_plugin",
 ]
@@ -184,12 +192,6 @@ static-bundled-model-plugin = ["dep:bcode_model_plugin"]
 static-bundled-ocr-plugin = ["dep:bcode_ocr_plugin", "bcode_ocr_plugin/tui"]
 static-bundled-openai-compatible-provider-plugin = [
     "dep:bcode_openai_compatible_provider_plugin",
-]
-static-bundled-claude-code-session-import-plugin = [
-    "dep:bcode_claude_code_session_import_plugin",
-]
-static-bundled-codex-session-import-plugin = [
-    "dep:bcode_codex_session_import_plugin",
 ]
 static-bundled-opencode-harness-plugin = ["dep:bcode_opencode_harness_plugin"]
 static-bundled-opencode-session-import-plugin = [
@@ -242,6 +244,7 @@ static-bundled-plugins-without-lua = [
     "static-bundled-auth-broker-plugin",
     "static-bundled-auth-broker-provider-plugin",
     "static-bundled-boat-plugin",
+    "static-bundled-codespaces-plugin",
     "static-bundled-github-agents-plugin",
     "static-bundled-github-machines-plugin",
     "static-bundled-s3-store-plugin",
