@@ -36,7 +36,7 @@ use switchy::database::query::{
 use switchy::database::schema::{Column, DataType, create_table};
 use switchy::database::{Database, DatabaseError, DatabaseValue, Row};
 use switchy::schema::discovery::code::{CodeMigration, CodeMigrationSource};
-use switchy::schema::runner::MigrationRunner;
+use switchy::schema::{MigrationError, runner::MigrationRunner};
 
 use crate::access::AccessTurn;
 
@@ -514,12 +514,28 @@ async fn open_database(path: &Path) -> Result<Box<dyn Database>, String> {
         ),
         None,
     ));
-    MigrationRunner::new(Box::new(source))
-        .with_table_name(MIGRATIONS_TABLE.to_owned())
-        .run(database.as_ref())
+    let runner =
+        MigrationRunner::new(Box::new(source)).with_table_name(MIGRATIONS_TABLE.to_owned());
+    migrate(database.as_ref(), &runner)
         .await
         .map_err(|error| error.to_string())?;
     Ok(database)
+}
+
+/// Run the pending migrations in one transaction. A cache without any is not written.
+async fn migrate(
+    database: &dyn Database,
+    runner: &MigrationRunner<'_>,
+) -> Result<(), MigrationError> {
+    if runner.plan(database).await?.is_empty() {
+        return Ok(());
+    }
+    let transaction = database.begin_transaction().await?;
+    if let Err(error) = runner.run(&*transaction).await {
+        let _ = transaction.rollback().await;
+        return Err(error);
+    }
+    Ok(transaction.commit().await?)
 }
 
 /// Drop up to [`EXPIRE_CHUNK`] expired entries, then keep each kind to its size. `Ok(true)`
