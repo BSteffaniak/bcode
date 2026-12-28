@@ -10,28 +10,28 @@ expression: screen(&mut panel)
 │    shell: cargo publish --dry-run --package shop-cart · …││ boat.dev · rust · 4 cpu · stops in 3h 20m                │
 │  ? tests                                    needs you 4m ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%│
 │    Which database should the tests use? · 3h left · fix/…││ ╭───────────────────────────────────────────────────────╮│
-│  ✗ login                                       failed 4m ││ │ ? Question 1 of 2                                     ││
+│  ✗ login                                       failed 4m ││ │ Question 1 of 2                                       ││
 │    the model is overloaded · 3h left · fix/login         ││ │ Which database should the tests use?                  ││
-│  ! far                                     no contact 4m ││ │ 1 SQLite  fast and in memory                          ││
-│    connection timed out · 3h left · fix/old              ││ │ 2 Postgres  as in production                          ││
-│  ◌ docs                                       silent 25m ││ │ or answer in your own words: m                        ││
-│    cargo doc · 3h left · fix/docs                        ││ ╰───────────────────────────────────────────────────────╯│
-│  ● duo                                           working ││ Earlier: o opens the whole session                       │
-│    2 agents · 3h left                                    ││ › Please fix the total of the cart.                      │
-│    ● Add a search field                       working 4m ││                                                          │
-│    Edit src/search.rs · fix/search                       ││ ● The total rounds each line. I will sum first and round │
-│    ✓ Review the API                          finished 4m ││   once at the end, as the invoice does.                  │
-│    fix/done                                              ││                                                          │
-│ working 1                                                ││ ▸ Read src/cart.rs                                       │
-│  ● search                                     working 4m ││ ▸ Edit src/cart.rs                                       │
-│    Edit src/search.rs · 3h left · disk 93% · fix/search  ││                                                          │
-│ without work 2                                           ││ ✗ cargo test: 1 failed                                   │
+│  ! far                                     no contact 4m ││ │ 1. ( ) SQLite                                         ││
+│    connection timed out · 3h left · fix/old              ││ │        fast and in memory                             ││
+│  ◌ docs                                       silent 25m ││ │ 2. ( ) Postgres                                       ││
+│    cargo doc · 3h left · fix/docs                        ││ │        as in production                               ││
+│  ● duo                                           working ││ │ or answer in your own words: m                        ││
+│    2 agents · 3h left                                    ││ ╰───────────────────────────────────────────────────────╯│
+│    ● Add a search field                       working 4m ││ Earlier: o opens the whole session                       │
+│    Edit src/search.rs · fix/search                       ││ › Please fix the total of the cart.                      │
+│    ✓ Review the API                          finished 4m ││                                                          │
+│    fix/done                                              ││ ● The total rounds each line. I will sum first and round │
+│ working 1                                                ││   once at the end, as the invoice does.                  │
+│  ● search                                     working 4m ││                                                          │
+│    Edit src/search.rs · 3h left · disk 93% · fix/search  ││ ▸ Read src/cart.rs                                       │
+│ without work 2                                           ││ ▸ Edit src/cart.rs                                       │
 │  ◐ fresh                                        changing ││                                                          │
-│    its disk arrives · 3h left                            ││ ● One test expected the old rounding.                    │
+│    its disk arrives · 3h left                            ││ ✗ cargo test: 1 failed                                   │
 │  ○ tower                                            idle ││                                                          │
-│    ready for a task                                      ││   I corrected it.                                        │
+│    ready for a task                                      ││ ● One test expected the old rounding.                    │
 │ off 1                                                    ││                                                          │
-│  ■ archive                                       stopped ││                                                          │
+│  ■ archive                                       stopped ││   I corrected it.                                        │
 │    off, its disk is kept                                 ││                                                          │
 │                                                          ││ ┌───────────────────────────────────────────────────────┐│
 │                                                          ││ │ Answer in your own words (m)                          ││

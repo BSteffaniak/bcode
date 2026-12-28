@@ -8,13 +8,13 @@ expression: screen(&mut small)
  claude-code · opus · fix/cart · ~/shop
  cart · boat.dev · rust · 4 cpu · stops…
  ╭─────────────────────────────────────╮
- │ ? May it use shell?                 │
+ │ Permission requested: shell         │
  │ cargo publish --dry-run --package   │
  │ shop-cart                           │
- │  Allow a   Always A   Deny d        │
+ │  Approve once a   Remember allow A  │
+ │  Deny once d                        │
  ╰─────────────────────────────────────╯
   Machine  Costs  Fix the cart total
- ● One test expected the old rounding. │
                                        │
    I corrected it.                     ┃
  ┌─────────────────────────────────────┐

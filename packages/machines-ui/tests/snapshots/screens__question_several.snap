@@ -10,11 +10,11 @@ expression: screen(&mut panel)
 │    shell: cargo publish --dry-run --package shop-cart · …││ boat.dev · rust · 4 cpu · stops in 3h 20m                │
 │  ? tests                                    needs you 4m ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%│
 │    Which database should the tests use? · 3h left · fix/…││ ╭───────────────────────────────────────────────────────╮│
-│  ✗ login                                       failed 4m ││ │ ? Question 2 of 2                                     ││
+│  ✗ login                                       failed 4m ││ │ Question 2 of 2                                       ││
 │    the model is overloaded · 3h left · fix/login         ││ │ Which checks should run?                              ││
-│  ! far                                     no contact 4m ││ │ 1 ☑ fmt                                               ││
-│    connection timed out · 3h left · fix/old              ││ │ 2 ☐ clippy                                            ││
-│  ◌ docs                                       silent 25m ││ │ 3 ☑ tests                                             ││
+│  ! far                                     no contact 4m ││ │ 1. [x] fmt                                            ││
+│    connection timed out · 3h left · fix/old              ││ │ 2. [ ] clippy                                         ││
+│  ◌ docs                                       silent 25m ││ │ 3. [x] tests                                          ││
 │    cargo doc · 3h left · fix/docs                        ││ │  Send ⏎                                               ││
 │  ● duo                                           working ││ ╰───────────────────────────────────────────────────────╯│
 │    2 agents · 3h left                                    ││ Earlier: o opens the whole session                       │

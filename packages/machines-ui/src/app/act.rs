@@ -428,7 +428,7 @@ impl MachinesUi {
             Action::Help => self.show(Modal::Help(Cell::default())),
             Action::Quit => return self.quit(now),
             _ if action.scope() == Scope::Panels => self.arrange_panels(action, now),
-            _ => self.navigate(action),
+            _ => self.navigate(action, now),
         }
         Response::REDRAW
     }

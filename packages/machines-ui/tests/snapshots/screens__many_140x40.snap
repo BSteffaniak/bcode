@@ -10,9 +10,9 @@ expression: "screen(&mut cart((width, height)))"
 │  ? cart            needs you   shell: cargo publ…   4m    3h       ││ boat.dev · rust · 4 cpu · stops in 3h 20m                          │
 │  ? tests           needs you   Which database sh…   4m    3h       ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%          │
 │  ✗ login           failed      the model is over…   4m    3h       ││ ╭─────────────────────────────────────────────────────────────────╮│
-│  ! far             no contact  connection timed …   4m    3h       ││ │ ? May it use shell?                                             ││
+│  ! far             no contact  connection timed …   4m    3h       ││ │ Permission requested: shell                                     ││
 │  ◌ docs            silent      cargo doc           25m    3h       ││ │ cargo publish --dry-run --package shop-cart                     ││
-│  ● duo             working     2 agents                   3h       ││ │  Allow a   Always A   Deny d                                    ││
+│  ● duo             working     2 agents                   3h       ││ │  Approve once a   Remember allow A   Deny once d                ││
 │    ● Add a searc…  working     Edit src/search.rs   4m             ││ ╰─────────────────────────────────────────────────────────────────╯│
 │    ✓ Review the …  finished                         4m             ││ Earlier: o opens the whole session                                 │
 │                                                                    ││ › Please fix the total of the cart.                                │

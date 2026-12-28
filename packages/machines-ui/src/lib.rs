@@ -33,7 +33,7 @@ pub use bcode_machines_ui_models as models;
 pub use bmux_tui_components::theme::ComponentTheme;
 pub use host::{
     Cancel, Feed, FeedEvent, FeedState, HostError, HostFuture, HostTask, MachinesHost, Outcome,
-    Progress, Redraw,
+    Progress, Redraw, Transcript, TranscriptState,
 };
 pub use panels::Pane;
 pub use rows::Grouping;

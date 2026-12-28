@@ -2,12 +2,11 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use bcode_machines_ui_models::{
-    Ability, AgentStatus, AskKind, Conversation, Life, MachineStatus, OffUntil, Reach, Speaker,
-    Standing,
+    Ability, AgentStatus, AskKind, Life, MachineStatus, OffUntil, Reach, Speaker, Standing,
 };
 use bmux_tui::{
     chrome::Border,
-    component::{Element, LayoutId},
+    component::{Component, Element, LayoutId},
     composition::{Column, Flex, HitArea, Keyed, Padding, Row, SizeBox, Surface, TextBlock},
     geometry::{Insets, Point, Rect},
     style::Modifier,
@@ -31,13 +30,14 @@ use super::{
     frame::{Empty, about_machine, doing},
     on_pane, one_line,
     scroll::{Reading, ScrollArea},
+    transcript::TranscriptArea,
     wrapped,
 };
 use crate::{
     app::{Focus, MachinesUi},
     form::TEXT,
     keymap::Action,
-    live::{Live, Phase},
+    live::Phase,
     panels::Pane,
     rows::{Target, provider_name},
     styles::{Styles, glyph},
@@ -62,10 +62,19 @@ pub struct Vital {
 pub struct AskView {
     title: Line,
     body: Vec<Line>,
-    /// Options of a question, with what a press on them means.
-    options: Vec<(String, Vec<Line>)>,
+    /// Options of a question.
+    options: Vec<OptionView>,
     note: Option<Line>,
     buttons: Vec<ButtonView>,
+}
+
+/// An option of a question.
+#[derive(Debug)]
+pub struct OptionView {
+    /// What a press on it is known by.
+    id: String,
+    mark: Line,
+    lines: Vec<Line>,
 }
 
 /// Something that was said or done.
@@ -93,7 +102,14 @@ pub enum Page {
     Conversation {
         entries: Vec<EntryView>,
         parts: Vec<LayoutId>,
+        /// Why it is only plain text.
+        because: Option<Line>,
         note: Option<Line>,
+    },
+    /// The conversation as Bcode draws it.
+    Transcript {
+        note: Option<Line>,
+        now: Instant,
     },
     Lines(Vec<Line>),
     Load {
@@ -270,7 +286,7 @@ impl PanelView {
         }
         view.page = match pane {
             Pane::Conversation | Pane::Own(_) => {
-                super::conversation::page(ui, pane, machine, agent, spin)
+                super::conversation::page(ui, pane, machine, agent, spin, now)
             }
             Pane::Work => Page::Lines(work(styles, machine)),
             Pane::Load => load(ui, machine),
@@ -539,10 +555,11 @@ fn vitals(styles: &Styles, machine: &MachineStatus) -> Vec<Vital> {
     ]
 }
 
-fn styled(text: impl Into<String>, style: bmux_tui::style::Style) -> Line {
+pub(super) fn styled(text: impl Into<String>, style: bmux_tui::style::Style) -> Line {
     Line::from_spans(vec![Span::styled(text, style)])
 }
 
+/// What is asked, in the words and with the marks that a session has for it.
 #[allow(clippy::too_many_lines)] // One arm for each kind of question.
 fn ask(ui: &MachinesUi, now: Instant, clicks: &mut Vec<(String, Click)>) -> Option<AskView> {
     let ask = ui.ask()?;
@@ -552,7 +569,7 @@ fn ask(ui: &MachinesUi, now: Instant, clicks: &mut Vec<(String, Click)>) -> Opti
     let title = |text: String| {
         Line::from_spans(vec![Span::styled(
             text,
-            styles.warning().add_modifier(Modifier::BOLD),
+            styles.accent().add_modifier(Modifier::BOLD),
         )])
     };
     let waiting = ui.selected_agent().map_or(0, |agent| agent.asks.len());
@@ -579,13 +596,20 @@ fn ask(ui: &MachinesUi, now: Instant, clicks: &mut Vec<(String, Click)>) -> Opti
             detail,
             can_remember,
         } => {
-            let mut buttons = vec![act(Action::Allow, "Allow", 0)];
-            if *can_remember {
-                buttons.push(act(Action::AllowAlways, "Always", 1));
-            }
-            buttons.push(act(Action::Deny, "Deny", 2));
+            let buttons = if *can_remember {
+                vec![
+                    act(Action::Allow, "Approve once", 0),
+                    act(Action::AllowAlways, "Remember allow", 1),
+                    act(Action::Deny, "Deny once", 2),
+                ]
+            } else {
+                vec![
+                    act(Action::Allow, "Approve", 0),
+                    act(Action::Deny, "Deny", 2),
+                ]
+            };
             AskView {
-                title: title(format!("? May it use {tool}?")),
+                title: title(format!("Permission requested: {tool}")),
                 body: detail
                     .lines()
                     .map(|line| styled(line, styles.text()))
@@ -596,7 +620,7 @@ fn ask(ui: &MachinesUi, now: Instant, clicks: &mut Vec<(String, Click)>) -> Opti
             }
         }
         AskKind::Other { text } => AskView {
-            title: title("? It waits for you".to_owned()),
+            title: title("It waits for you".to_owned()),
             body: text
                 .lines()
                 .map(|line| styled(line, styles.text()))
@@ -625,44 +649,40 @@ fn ask(ui: &MachinesUi, now: Instant, clicks: &mut Vec<(String, Click)>) -> Opti
                 .map(|(index, option)| {
                     let id = format!("machines.option.{index}");
                     clicks.push((id.clone(), Click::Option(index)));
-                    let mut spans = vec![Span::styled(
-                        // Only nine have a key. The others can be pressed.
-                        if index < 9 {
-                            format!("{} ", index + 1)
-                        } else {
-                            "  ".to_owned()
-                        },
-                        styles.accent().add_modifier(Modifier::BOLD),
-                    )];
-                    if question.several {
-                        spans.push(Span::styled(
-                            if ui.draft.marked.contains(&index) {
-                                "☑ "
-                            } else {
-                                "☐ "
-                            },
-                            styles.accent(),
-                        ));
+                    // Only nine have a key. The others can be pressed.
+                    let key = if index < 9 {
+                        format!("{}. ", index + 1)
+                    } else {
+                        "   ".to_owned()
+                    };
+                    let mark = match (question.several, ui.draft.marked.contains(&index)) {
+                        (true, true) => "[x] ",
+                        (true, false) => "[ ] ",
+                        (false, _) => "( ) ",
+                    };
+                    OptionView {
+                        id,
+                        mark: Line::from_spans(vec![
+                            Span::styled(key, styles.muted()),
+                            Span::styled(mark, styles.accent()),
+                        ]),
+                        lines: std::iter::once(styled(option.label.clone(), styles.text()))
+                            .chain(option.about.iter().flat_map(|about| {
+                                about.lines().map(|line| styled(line, styles.muted()))
+                            }))
+                            .collect(),
                     }
-                    spans.push(Span::styled(option.label.clone(), styles.text()));
-                    if let Some(about) = &option.about {
-                        spans.push(Span::styled(
-                            format!("  {}", about.replace('\n', " ")),
-                            styles.muted(),
-                        ));
-                    }
-                    (id, vec![Line::from_spans(spans)])
                 })
                 .collect();
             AskView {
                 title: title(if questions.len() > 1 {
                     format!(
-                        "? Question {} of {}",
+                        "Question {} of {}",
                         ui.draft.position() + 1,
                         questions.len()
                     )
                 } else {
-                    "? It asks".to_owned()
+                    "Question".to_owned()
                 }),
                 body: question
                     .text
@@ -693,14 +713,16 @@ fn ask(ui: &MachinesUi, now: Instant, clicks: &mut Vec<(String, Click)>) -> Opti
     })
 }
 
+/// What was said as plain text, or why there is nothing.
 pub(super) fn conversation(
     ui: &MachinesUi,
-    talk: &Live<Conversation>,
+    pane: &Pane,
     machine: &MachineStatus,
     agent: Option<&AgentStatus>,
     spin: &str,
 ) -> Page {
     let styles = &ui.styles;
+    let talk = ui.talks.of(ui.session_of(pane).as_ref());
     let note = |text: &str| Page::Lines(vec![styled(text, styles.muted())]);
     if agent.is_none() {
         return if machine.life == Life::Running {
@@ -768,6 +790,8 @@ pub(super) fn conversation(
         .state()
         .reason()
         .map(|reason| styled(format!("! not followed now: {reason}"), styles.error()));
+    let because = (ui.talks.plain_because(pane))
+        .map(|why| styled(format!("Plain text: {why}"), styles.muted()));
     let earlier = conversation.earlier.then(|| {
         styled(
             format!(
@@ -780,6 +804,7 @@ pub(super) fn conversation(
     Page::Conversation {
         parts: entries.iter().map(|entry| entry.id.clone()).collect(),
         entries,
+        because,
         note: stale.or(earlier),
     }
 }
@@ -1175,8 +1200,11 @@ fn vitals_strip<'a>(ui: &'a MachinesUi, vitals: &'a [Vital]) -> Element<'a> {
 fn ask_card<'a>(ui: &'a MachinesUi, ask: &'a AskView, rows: Option<u64>) -> Element<'a> {
     let styles = &ui.styles;
     let mut text = Column::new().child_element(wrapped(ask.body.clone()));
-    for (id, lines) in &ask.options {
-        text = text.child(HitArea::from_element(id.clone(), wrapped(lines.clone())));
+    for option in &ask.options {
+        text = text.child(HitArea::from_element(
+            option.id.clone(),
+            beside(option.mark.clone(), option.lines.clone()),
+        ));
     }
     let area = ScrollArea::new(
         ASK,
@@ -1201,7 +1229,7 @@ fn ask_card<'a>(ui: &'a MachinesUi, ask: &'a AskView, rows: Option<u64>) -> Elem
     }
     Element::new(
         Surface::new(column)
-            .border(Border::rounded().style(styles.warning()))
+            .border(Border::rounded().style(styles.accent()))
             .padding(Insets::new(0, 0, 0, 1)),
     )
 }
@@ -1230,6 +1258,18 @@ fn request_rest(ui: &MachinesUi, rest: u64) -> Element<'_> {
     ))
 }
 
+/// A line that stays above what fills the rest.
+fn above<'a>(line: Option<&Line>, rest: impl Component + 'a) -> Element<'a> {
+    match line {
+        None => Element::new(rest),
+        Some(line) => Element::new(
+            Column::new()
+                .child_element(one_line(line.clone()))
+                .flex(Flex::new(1, rest)),
+        ),
+    }
+}
+
 fn page_view<'a>(ui: &'a MachinesUi, pane: &Pane, content: &'a Page) -> Element<'a> {
     let styles = &ui.styles;
     let Some(read) = ui.pages.get(pane) else {
@@ -1254,6 +1294,7 @@ fn page_view<'a>(ui: &'a MachinesUi, pane: &Pane, content: &'a Page) -> Element<
         Page::Conversation {
             entries,
             parts,
+            because,
             note,
         } => {
             let mut column = Column::new();
@@ -1269,11 +1310,20 @@ fn page_view<'a>(ui: &'a MachinesUi, pane: &Pane, content: &'a Page) -> Element<
                     beside(entry.symbol.clone(), entry.lines.clone()),
                 ));
             }
-            Element::new(scroll(Element::new(column)).reading(Reading {
+            let text = scroll(Element::new(column)).reading(Reading {
                 place: &read.place,
                 parts,
-            }))
+            });
+            above(because.as_ref(), text)
         }
+        Page::Transcript { note, now } => above(
+            note.as_ref(),
+            TranscriptArea {
+                pane: pane.clone(),
+                transcript: ui.talks.transcript(pane),
+                now: *now,
+            },
+        ),
         Page::Load { histories, since } => Element::new(scroll(Element::new(ByWidth(move |_| {
             let mut column = Column::new();
             for history in histories {

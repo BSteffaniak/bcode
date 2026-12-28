@@ -9,9 +9,9 @@ expression: screen(&mut panel)
  cart · boat.dev · rust · 4 cpu · stops in 3h 20m
  load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%
  ╭─────────────────────────────────────────────────────────────────────────────╮
- │ ? May it use shell?                                                         │
+ │ Permission requested: shell                                                 │
  │ cargo publish --dry-run --package shop-cart                                 │
- │  Allow a   Always A   Deny d                                                │
+ │  Approve once a   Remember allow A   Deny once d                            │
  ╰─────────────────────────────────────────────────────────────────────────────╯
   Conversation  Work  Load  Machine  Costs
  ▸ Read src/cart.rs                                                            │

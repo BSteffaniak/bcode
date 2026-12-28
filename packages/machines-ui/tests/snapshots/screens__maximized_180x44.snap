@@ -10,10 +10,12 @@ expression: screen(&mut panel)
 │ boat.dev · rust · 4 cpu · stops in 3h 20m                                                                                                                                        │
 │ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%                                                                                                                        │
 │ ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮│
-│ │ ? Question 1 of 2                                                                                                                                                             ││
+│ │ Question 1 of 2                                                                                                                                                               ││
 │ │ Which database should the tests use?                                                                                                                                          ││
-│ │ 1 SQLite  fast and in memory                                                                                                                                                  ││
-│ │ 2 Postgres  as in production                                                                                                                                                  ││
+│ │ 1. ( ) SQLite                                                                                                                                                                 ││
+│ │        fast and in memory                                                                                                                                                     ││
+│ │ 2. ( ) Postgres                                                                                                                                                               ││
+│ │        as in production                                                                                                                                                       ││
 │ │ or answer in your own words: m                                                                                                                                                ││
 │ ╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯│
 │ Earlier: o opens the whole session                                                                                                                                               │
@@ -29,8 +31,6 @@ expression: screen(&mut panel)
 │ ● One test expected the old rounding.                                                                                                                                            │
 │                                                                                                                                                                                  │
 │   I corrected it.                                                                                                                                                                │
-│                                                                                                                                                                                  │
-│                                                                                                                                                                                  │
 │                                                                                                                                                                                  │
 │                                                                                                                                                                                  │
 │                                                                                                                                                                                  │

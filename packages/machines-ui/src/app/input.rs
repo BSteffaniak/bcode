@@ -1,5 +1,8 @@
 //! Keys and the pointer.
-use std::{cell::Cell, time::Instant};
+use std::{
+    cell::{Cell, RefMut},
+    time::Instant,
+};
 
 use bcode_machines_ui_models::{AgentStatus, MachineStatus};
 use bmux_keyboard::{KeyCode, KeyStroke, Modifiers};
@@ -12,9 +15,10 @@ use bmux_tui_components::{
     text_input::{TextInputControl, TextInputOutcome},
 };
 
-use super::{Focus, MachinesUi, Response, Tone, care::suit_deeds};
+use super::{Focus, MachinesUi, Pointer, Response, Tone, care::suit_deeds};
 use crate::{
     form::{Control, Field, TEXT, text_state, typed},
+    host::Transcript,
     keymap::{Action, Resolution, Scope},
     modal::{Deed, Menu, Modal, NotesView, Offer, Told},
     panels::Pane,
@@ -75,7 +79,7 @@ impl MachinesUi {
         match event {
             Event::Key(stroke) => self.key(*stroke, now),
             Event::Mouse(mouse) => self.mouse(*mouse, event, now),
-            Event::Paste(text) => self.paste(text),
+            Event::Paste(text) => self.paste(text, now),
             Event::Resize(_) => {
                 self.reveal.set(true);
                 Response::REDRAW
@@ -122,7 +126,95 @@ impl MachinesUi {
         if self.ask().is_none() {
             scopes.rotate_left(1);
         }
-        self.action_key(&scopes, stroke, now)
+        let key = Event::Key(stroke);
+        let goes_on = !self.pending.is_empty();
+        if !goes_on
+            && self.is_in_transcript()
+            && let Some(response) = self.transcript_event(&self.page, &key, now)
+        {
+            return response;
+        }
+        let response = self.action_key(&scopes, stroke, now);
+        if response.handled || goes_on || self.focus != Focus::Detail {
+            return response;
+        }
+        // What the panel does not use works as in a session.
+        self.transcript_event(&self.page, &key, now)
+            .unwrap_or(response)
+    }
+
+    /// Whether the user is inside of the conversation, which then hears of keys first.
+    fn is_in_transcript(&self) -> bool {
+        self.focus == Focus::Detail && self.shown_transcript().is_some_and(|one| one.has_focus())
+    }
+
+    /// Give this to the conversation of a panel where it can be seen. Returns nothing when it does
+    /// not use it.
+    fn transcript_event(&self, pane: &Pane, event: &Event, now: Instant) -> Option<Response> {
+        self.retained.transcripts.get(pane)?;
+        let outcome = self.talks.transcript(pane)?.borrow_mut().event(event, now);
+        outcome.is_handled().then(|| Response {
+            handled: true,
+            redraw: outcome == EventOutcome::Redraw,
+            exit: false,
+        })
+    }
+
+    /// Give the pointer to the conversation that it is over, and to the one where a button was
+    /// pressed until it is released. The right button is for the panel.
+    fn transcript_mouse(&mut self, mouse: MouseEvent, now: Instant) -> Option<Response> {
+        let kind = mouse.kind;
+        if matches!(
+            kind,
+            MouseEventKind::Down(MouseButton::Right)
+                | MouseEventKind::Drag(MouseButton::Right)
+                | MouseEventKind::Up(MouseButton::Right)
+        ) {
+            return None;
+        }
+        let mut shown = self.retained.transcripts.iter();
+        let under = shown.find(|(_, area)| area.contains(mouse.position));
+        let under = under.map(|(pane, _)| pane.clone());
+        // It keeps to the coordinates of the terminal, as its selection does.
+        let on_terminal = |at: i64| u16::try_from(at.max(0)).unwrap_or(u16::MAX);
+        let (left, top) = self.origin;
+        let mut there = mouse;
+        there.position.x = on_terminal(i64::from(mouse.position.x) + i64::from(left));
+        there.position.y = on_terminal(i64::from(mouse.position.y) + top);
+        let event = Event::Mouse(there);
+        if matches!(kind, MouseEventKind::Down(_)) {
+            let Some(pane) = under else {
+                self.pointer = Pointer::Away;
+                return None;
+            };
+            self.pointer = Pointer::Held(pane.clone());
+            self.go_to(pane.clone());
+            let _ = self.transcript_event(&pane, &event, now);
+            return Some(Response::REDRAW);
+        }
+        let over = under.clone().map_or(Pointer::Away, Pointer::Over);
+        match std::mem::replace(&mut self.pointer, over) {
+            Pointer::Held(pane) => {
+                if !matches!(kind, MouseEventKind::Up(_)) {
+                    self.pointer = Pointer::Held(pane.clone());
+                }
+                return self.transcript_event(&pane, &event, now);
+            }
+            // It also hears that the pointer left.
+            Pointer::Over(pane) if under.as_ref() != Some(&pane) => {
+                let left = self.transcript_event(&pane, &event, now);
+                let Some(under) = under else {
+                    return left;
+                };
+                let entered = self.transcript_event(&under, &event, now);
+                return entered.map_or(left, |entered| {
+                    let redraw = entered.redraw || left.is_some_and(|left| left.redraw);
+                    Some(Response { redraw, ..entered })
+                });
+            }
+            Pointer::Over(_) | Pointer::Away => {}
+        }
+        self.transcript_event(&under?, &event, now)
     }
 
     /// Do what this key is bound to in the first of these scopes, also as the last of several.
@@ -420,7 +512,7 @@ impl MachinesUi {
         }
     }
 
-    fn paste(&mut self, text: &str) -> Response {
+    fn paste(&mut self, text: &str, now: Instant) -> Response {
         let control = TextInputControl::new(&TEXT);
         let paste = |input: &std::cell::RefCell<_>| {
             control.handle_paste(&mut input.borrow_mut(), text);
@@ -444,13 +536,18 @@ impl MachinesUi {
                 paste(&self.filter);
                 self.arrange();
             }
-            (None, _) => return Response::IGNORED,
+            (None, _) => {
+                let response = (self.is_in_transcript()).then(|| {
+                    self.transcript_event(&self.page, &Event::Paste(text.to_owned()), now)
+                });
+                return response.flatten().unwrap_or(Response::IGNORED);
+            }
         }
         Response::REDRAW
     }
 
     /// Everything that only changes what is shown.
-    pub(super) fn navigate(&mut self, action: Action) {
+    pub(super) fn navigate(&mut self, action: Action, now: Instant) {
         match action {
             Action::Up => self.move_selection(-1),
             Action::Down => self.move_selection(1),
@@ -467,15 +564,23 @@ impl MachinesUi {
                 self.move_selection(1);
             }
             Action::MarkAll => self.mark_all(),
-            Action::ScrollUp => self.scroll_by(-1),
-            Action::ScrollDown => self.scroll_by(1),
-            Action::ScrollPageUp => self.scroll_by(-self.page_rows()),
-            Action::ScrollPageDown => self.scroll_by(self.page_rows()),
-            Action::ScrollTop => self.scroll_by(-isize::MAX),
+            Action::ScrollUp => self.scroll_by(-1, now),
+            Action::ScrollDown => self.scroll_by(1, now),
+            Action::ScrollPageUp => self.scroll_by(-self.page_rows(), now),
+            Action::ScrollPageDown => self.scroll_by(self.page_rows(), now),
+            Action::ScrollTop => {
+                if self.scroll_request(-i64::MAX) {
+                } else if let Some(mut transcript) = self.shown_transcript() {
+                    transcript.scroll_to_start(now);
+                } else {
+                    self.scroll_by(-isize::MAX, now);
+                }
+            }
             Action::ScrollEnd => {
-                if !self.scroll_request(i64::MAX)
-                    && let Some(page) = self.pages.get(&self.page)
-                {
+                if self.scroll_request(i64::MAX) {
+                } else if let Some(mut transcript) = self.shown_transcript() {
+                    transcript.scroll_to_end(now);
+                } else if let Some(page) = self.pages.get(&self.page) {
                     let mut state = page.scroll.get();
                     state.set_follow_bottom(true);
                     page.scroll.set(state);
@@ -544,8 +649,19 @@ impl MachinesUi {
         moved
     }
 
-    fn scroll_by(&self, rows: isize) {
-        if self.scroll_request(i64::try_from(rows).unwrap_or(i64::MIN)) {
+    /// The conversation of the panel that is used, where it can be seen.
+    fn shown_transcript(&self) -> Option<RefMut<'_, Box<dyn Transcript>>> {
+        self.retained.transcripts.get(&self.page)?;
+        Some(self.talks.transcript(&self.page)?.borrow_mut())
+    }
+
+    fn scroll_by(&self, rows: isize, now: Instant) {
+        let lines = i64::try_from(rows).unwrap_or(i64::MIN);
+        if self.scroll_request(lines) {
+            return;
+        }
+        if let Some(mut transcript) = self.shown_transcript() {
+            transcript.scroll(lines, now);
             return;
         }
         let Some(page) = self.pages.get(&self.page) else {
@@ -696,6 +812,12 @@ impl MachinesUi {
                 self.tree_event(event, now);
                 return Response::REDRAW;
             }
+        }
+        if self.modal.is_none()
+            && !dragging
+            && let Some(response) = self.transcript_mouse(mouse, now)
+        {
+            return response;
         }
         let before = self.selected.clone();
         if let (Some(button @ (MouseButton::Left | MouseButton::Right)), false) = (press, dragging)

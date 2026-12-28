@@ -2,13 +2,14 @@
 #![allow(dead_code)]
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use bcode_machines_ui::{
     Cancel, ComponentTheme, Feed, FeedEvent, FeedState, HostError, HostFuture, HostTask,
-    MachinesHost, MachinesUi, Outcome, Progress, Response,
+    MachinesHost, MachinesUi, Outcome, Progress, Response, Transcript, TranscriptState,
     models::{
         Abilities, Ability, AgentStatus, Allowance, Ask, AskKind, Checkout, Choice, Choices,
         Command, Configured, Conversation, Credential, Doing, Ending, Entry, Fleet, Life,
@@ -16,10 +17,12 @@ use bcode_machines_ui::{
         Relevance, Replaced, Sample, SessionKey, Snapshot, Speaker, Usage,
     },
 };
-use bmux_keyboard::parse_key_stroke;
+use bmux_keyboard::{KeyCode, parse_key_stroke};
 use bmux_tui::{
-    event::{Event, MouseButton, MouseEvent, MouseEventKind, MouseModifiers},
-    geometry::Point,
+    event::{Event, EventOutcome, MouseButton, MouseEvent, MouseEventKind, MouseModifiers},
+    geometry::{Point, Rect},
+    paint::{LocalRect, PaintCx},
+    text::Line,
 };
 use tokio::sync::{mpsc::Sender, oneshot};
 
@@ -46,6 +49,8 @@ pub struct FakeHost {
     /// Where the panels are remembered.
     pub layout: Option<std::path::PathBuf>,
     pub followed: Mutex<Vec<SessionKey>>,
+    /// What draws conversations and what the panel did to it, where the test has one.
+    pub drawn: Option<Arc<Mutex<Drawn>>>,
     pub given: Mutex<Vec<Given>>,
     pub opened: Mutex<Vec<String>>,
     pub choices: Mutex<Choices>,
@@ -74,6 +79,7 @@ impl FakeHost {
             known: Mutex::default(),
             layout: None,
             followed: Mutex::default(),
+            drawn: None,
             given: Mutex::default(),
             opened: Mutex::default(),
             choices: Mutex::new(choices()),
@@ -136,6 +142,13 @@ impl MachinesHost for FakeHost {
         self.conversation.lock().unwrap().push(sender);
         self.followed.lock().unwrap().push(session);
         Ok(feed)
+    }
+
+    fn open_transcript(&self, session: SessionKey) -> Result<Box<dyn Transcript>, Option<String>> {
+        let drawn = self.drawn.as_ref().ok_or(None)?;
+        let mut all = drawn.lock().unwrap();
+        all.opened.push(session.session);
+        Ok(Box::new(Drawer(Arc::clone(drawn), all.opened.len())))
     }
 
     fn refresh(&self, _everything: bool) {}
@@ -241,6 +254,115 @@ impl MachinesHost for FakeHost {
     }
 
     fn request_redraw(&self) {}
+}
+
+/// A conversation that somebody else draws.
+#[derive(Default)]
+pub struct Drawn {
+    /// The sessions, in the order in which they were opened. Transcripts are numbered by it.
+    pub opened: Vec<String>,
+    /// The numbers of those that are followed now.
+    pub followed: BTreeSet<usize>,
+    pub state: Option<TranscriptState>,
+    /// Where one was drawn last, on the terminal, and where each was.
+    pub area: Rect,
+    pub areas: BTreeMap<usize, Rect>,
+    /// What it was told, where it uses all of it that is no letter.
+    pub told: Vec<String>,
+    /// By whom each of it was heard.
+    pub heard_by: Vec<usize>,
+    pub has_focus: bool,
+    pub notice: Option<String>,
+    pub is_empty: bool,
+    pub due: Option<Instant>,
+}
+
+struct Drawer(Arc<Mutex<Drawn>>, usize);
+
+impl Drop for Drawer {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().followed.remove(&self.1);
+    }
+}
+
+impl Transcript for Drawer {
+    fn set_followed(&mut self, followed: bool) {
+        let mut drawn = self.0.lock().unwrap();
+        if followed {
+            drawn.followed.insert(self.1);
+        } else {
+            drawn.followed.remove(&self.1);
+        }
+    }
+
+    fn state(&self) -> TranscriptState {
+        let state = self.0.lock().unwrap().state.clone();
+        state.unwrap_or(TranscriptState::Followed)
+    }
+
+    fn poll(&mut self, _now: Instant) -> bool {
+        false
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.0.lock().unwrap().due
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().is_empty
+    }
+
+    fn paint(&mut self, cx: &mut PaintCx<'_, '_>, _now: Instant) {
+        let mut drawn = self.0.lock().unwrap();
+        drawn.area = cx.clip();
+        drawn.areas.insert(self.1, cx.clip());
+        drop(drawn);
+        let height = cx.area().height;
+        for y in 0..height {
+            let row = LocalRect::new(0, i64::from(y), cx.area().width, 1);
+            cx.write_line(row, &Line::raw(format!("drawn {y} {}", "~".repeat(300))));
+        }
+    }
+
+    fn event(&mut self, event: &Event, _now: Instant) -> EventOutcome {
+        let mut drawn = self.0.lock().unwrap();
+        let told = match event {
+            Event::Mouse(mouse) => {
+                let at = mouse.position;
+                format!("{:?} {},{}", mouse.kind, at.x, at.y)
+            }
+            Event::Key(stroke) => format!("{:?}", stroke.key),
+            other => format!("{other:?}"),
+        };
+        drawn.told.push(told);
+        drawn.heard_by.push(self.1);
+        match event {
+            Event::Key(stroke) if matches!(stroke.key, KeyCode::Char(_)) && !drawn.has_focus => {
+                EventOutcome::Ignored
+            }
+            _ => EventOutcome::Redraw,
+        }
+    }
+
+    fn has_focus(&self) -> bool {
+        self.0.lock().unwrap().has_focus
+    }
+
+    fn scroll(&mut self, rows: i64, _now: Instant) {
+        self.0.lock().unwrap().told.push(format!("scroll {rows}"));
+    }
+
+    fn scroll_to_start(&mut self, _now: Instant) {
+        self.0.lock().unwrap().told.push("start".to_owned());
+    }
+
+    fn scroll_to_end(&mut self, _now: Instant) {
+        self.0.lock().unwrap().told.push("end".to_owned());
+    }
+
+    fn take_notice(&mut self) -> Option<String> {
+        self.0.lock().unwrap().notice.take()
+    }
 }
 
 /// The panel with what a user does to it.

@@ -9,6 +9,7 @@ mod dialog;
 mod frame;
 mod list;
 mod scroll;
+mod transcript;
 
 use std::cell::RefCell;
 
@@ -37,6 +38,7 @@ use bmux_tui_components::{
 pub use detail::{TABS, first_tab, tab_at};
 pub use frame::Frame;
 pub use scroll::Place;
+pub use transcript::transcript_id;
 
 use crate::{
     app::MachinesUi, keymap::Action, panels::Pane, rows::Only, section::Section, styles::Styles,
@@ -218,30 +220,29 @@ pub fn button<'a>(ui: &'a MachinesUi, view: &'a ButtonView) -> Element<'a> {
     ))
 }
 
-/// Buttons beside each other, or below each other where they do not fit.
+/// Buttons beside each other, in as many rows as they need.
 pub fn buttons<'a>(ui: &'a MachinesUi, views: &'a [ButtonView]) -> Element<'a> {
     Element::new(ByWidth(move |width| {
-        let parts: Vec<_> = views.iter().map(|view| button(ui, view)).collect();
-        let needed: u64 = parts
-            .iter()
-            .map(|part| {
-                part.layout(
-                    Constraints::new(0, width, 0, Some(1)),
-                    &mut LayoutCx::default(),
-                )
+        let mut rows: Vec<(u64, Vec<Element<'a>>)> = Vec::new();
+        for part in views.iter().map(|view| button(ui, view)) {
+            let constraints = Constraints::new(0, width, 0, Some(1));
+            let needed = part
+                .layout(constraints, &mut LayoutCx::default())
                 .size
-                .width
-                    + 1
-            })
-            .sum();
-        if needed <= width + 1 {
-            let row = parts
-                .into_iter()
-                .fold(Row::new().gap(1), Row::child_element);
-            Element::new(SizeBox::new(row).height(1))
-        } else {
-            Element::new(parts.into_iter().fold(Column::new(), Column::child_element))
+                .width;
+            match rows.last_mut() {
+                Some((used, row)) if *used + 1 + needed <= width => {
+                    *used += 1 + needed;
+                    row.push(part);
+                }
+                _ => rows.push((needed, vec![part])),
+            }
         }
+        let rows = rows.into_iter().map(|(_, row)| {
+            let row = row.into_iter().fold(Row::new().gap(1), Row::child_element);
+            SizeBox::new(row).height(1)
+        });
+        Element::new(rows.fold(Column::new(), Column::child))
     }))
 }
 

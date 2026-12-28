@@ -1143,12 +1143,12 @@ fn a_held_key_or_a_double_click_answers_one_request_only() {
     assert_eq!(asked(&mut panel), ["p2"]);
 
     let mut panel = Panel::with(two(), WIDE);
-    let button = panel.find("Allow a").expect("the button");
+    let button = panel.find("Approve once a").expect("the button");
     panel.click_at(button);
     panel.click_at(button);
     assert_eq!(asked(&mut panel), ["p1"]);
     panel.pause();
-    panel.click("Allow a");
+    panel.click("Approve once a");
     assert_eq!(asked(&mut panel), ["p2"]);
 }
 
@@ -1169,7 +1169,7 @@ fn what_arrives_between_a_frame_and_a_key_changes_nothing() {
 
     // A click where another button is by now.
     let mut panel = Panel::with(asking(permission("p1")), WIDE);
-    let button = panel.find("Allow a").expect("the button");
+    let button = panel.find("Approve once a").expect("the button");
     let mut longer = asking(permission("p2"));
     longer.machines[0].agents[0].asks[0].kind = AskKind::Permission {
         tool: "shell".to_owned(),
@@ -1431,7 +1431,7 @@ fn a_long_request_is_read_with_the_keyboard() {
     let text = panel.text();
     assert!(!text.contains("Write to the agent"), "{text}");
     assert!(text.matches("line-").count() > 20, "{text}");
-    assert!(text.contains("Allow a"), "{text}");
+    assert!(text.contains("Approve a"), "{text}");
     panel.keys("v");
     assert!(panel.text().contains("Write to the agent"));
 }

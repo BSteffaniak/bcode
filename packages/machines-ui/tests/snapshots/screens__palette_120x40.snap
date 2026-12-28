@@ -12,7 +12,7 @@ expression: screen(&mut panel)
 │    Which database should the tests use? · 3h left · fix/…││ ╭───────────────────────────────────────────────────────╮│
 │  ✗ login            ╭ What to do: cart ────────────────────────────────────────────────────────╮                    ││
 │    the model is over│  ┌─────────────────────────────────────────────────────────────────────┐ │shop-cart           ││
-│  ! far              │  │ type to find an action                                              │ │                    ││
+│  ! far              │  │ type to find an action                                              │ │   Deny once d      ││
 │    connection timed │  └─────────────────────────────────────────────────────────────────────┘ │────────────────────╯│
 │  ◌ docs             │   Allow what the agent asks for                                      a ┃ │                     │
 │    cargo doc · 3h le│   Allow it, now and from now on                                      A ┃ │                     │

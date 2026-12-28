@@ -12,7 +12,7 @@ expression: screen(&mut panel)
 │    Which database should the tests use? · 3h left · fix/…││ ╭───────────────────────────────────────────────────────╮│
 │  ✗ login            ╭ Start work at boat.dev ──────────────────────────────────────────────────╮                    ││
 │    the model is over│  price not known · ends by itself after 2h                               │shop-cart           ││
-│  ! far              │  What is to be done?                                                     │                    ││
+│  ! far              │  What is to be done?                                                     │   Deny once d      ││
 │    connection timed │  ┌────────────────────────────────────────────────────────────────────┐  │────────────────────╯│
 │  ◌ docs             │  │ Empty: makes a machine, and Bcode opens there                      │  │                     │
 │    cargo doc · 3h le│  └────────────────────────────────────────────────────────────────────┘  │                     │

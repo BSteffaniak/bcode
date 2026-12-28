@@ -10,15 +10,15 @@ expression: screen(&mut panel)
 │  ? cart                      needs you   shell: cargo publish --dry-…   4m    3h       ││ boat.dev · rust · 4 cpu · stops in 3h 20m                                              │
 │  ? tests                     needs you   Which database should the t…   4m    3h       ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%                              │
 │  ✗ login                     failed      the model is overloaded        4m    3h       ││ ╭─────────────────────────────────────────────────────────────────────────────────────╮│
-│  ! far                       no contact  connection timed out           4m    3h       ││ │ ? Question 1 of 2                                                                   ││
+│  ! far                       no contact  connection timed out           4m    3h       ││ │ Question 1 of 2                                                                     ││
 │  ◌ docs                      silent      cargo doc                     25m    3h       ││ │ Which database should the tests use?                                                ││
 │  ● duo                       working     2 agents ╭ Panels ──────────────────────────────────────────────────────────────────╮                                                  ││
 │    ● Add a search field      working     Edit src/│  ┌─────────────────────────────────────────────────────────────────────┐ │                                                  ││
 │    ✓ Review the API          finished             │  │ type to find an action                                              │ │                                                  ││
-│                                                   │  └─────────────────────────────────────────────────────────────────────┘ │──────────────────────────────────────────────────╯│
-│ working 1                                         │   Keep this conversation in a panel of its own                        w  │ry.                                                │
-│  ● search                    working     Edit src/│   Show the conversation                                            ^w 2  │                                                   │
-│                                                   │   Show the load: processor, memory and disk                        ^w 4  │                                                   │
+│                                                   │  └─────────────────────────────────────────────────────────────────────┘ │                                                  ││
+│ working 1                                         │   Keep this conversation in a panel of its own                        w  │                                                  ││
+│  ● search                    working     Edit src/│   Show the conversation                                            ^w 2  │──────────────────────────────────────────────────╯│
+│                                                   │   Show the load: processor, memory and disk                        ^w 4  │ry.                                                │
 │ without work 2                                    │   Show what the machine is                                         ^w 5  │                                                   │
 │  ◐ fresh                     changing    its disk │   Show the costs                                                   ^w 6  │                                                   │
 │  ○ tower                     idle        ready for│   Move the panel to the left                                       ^w H  │                                                   │

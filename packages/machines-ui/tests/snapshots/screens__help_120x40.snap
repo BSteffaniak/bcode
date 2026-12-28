@@ -12,7 +12,7 @@ expression: screen(&mut panel)
 │    Which database sh│    1…9        Choose an option of a question                           ┃ │────────────────────╮│
 │  ✗ login            │                                                                        ┃ │                    ││
 │    the model is over│  Machines and agents                                                   ┃ │shop-cart           ││
-│  ! far              │    m          Write to the agent                                       ┃ │                    ││
+│  ! far              │    m          Write to the agent                                       ┃ │   Deny once d      ││
 │    connection timed │    o          Open the whole session                                   │ │────────────────────╯│
 │  ◌ docs             │    w          Keep this conversation in a panel of its own             │ │                     │
 │    cargo doc · 3h le│    i          Interrupt the agent                                      │ │                     │

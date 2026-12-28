@@ -179,6 +179,18 @@ struct Retained {
     layout: Option<LayoutNode>,
     clicks: Vec<(Rect, Click)>,
     list: Rect,
+    /// Where the conversations are that somebody else draws.
+    transcripts: BTreeMap<Pane, Rect>,
+}
+
+/// Which of these conversations the pointer is about.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum Pointer {
+    #[default]
+    Away,
+    Over(Pane),
+    /// Pressed there and not released yet, wherever it is now.
+    Held(Pane),
 }
 
 /// The control panel.
@@ -201,6 +213,9 @@ pub struct MachinesUi {
     /// Requests that were answered here, until a snapshot is without them.
     answered: BTreeSet<String>,
     pub(crate) talks: Talks,
+    pointer: Pointer,
+    /// Where the panel begins on the terminal.
+    origin: (i32, i64),
     /// The agent that the keys are for.
     followed: Option<SessionKey>,
     /// The agent that is shown for the selection.
@@ -335,6 +350,8 @@ impl MachinesUi {
             fleet: Fleet::default(),
             answered: BTreeSet::new(),
             talks: Talks::default(),
+            pointer: Pointer::Away,
+            origin: (0, 0),
             followed: None,
             shown: None,
             choices: None,
@@ -601,7 +618,7 @@ impl MachinesUi {
     /// Collect what the host brought. Returns whether to draw a frame, which takes it in.
     pub fn poll(&mut self, now: Instant) -> bool {
         let machines = self.live.poll();
-        let conversation = self.talks.poll();
+        let conversation = self.talks.poll(now);
         let choices = self.choices_feed.poll();
         self.arrived.extend(self.completions.1.try_iter());
         machines
@@ -625,7 +642,9 @@ impl MachinesUi {
         if choices || machines {
             self.renew_work();
         }
-        self.talks.take();
+        if let Some(notice) = self.talks.take() {
+            self.say(notice, Tone::Note, now);
+        }
         for completion in std::mem::take(&mut self.arrived) {
             self.complete(completion, now);
         }
@@ -965,7 +984,9 @@ impl MachinesUi {
             .map(|(_, since)| *since + PAUSE)
             .filter(|at| *at > now);
         let ends = self.toast.as_ref().map(|toast| toast.until.max(now));
-        [read, ends].into_iter().flatten().chain([tick]).min()
+        let transcript = self.talks.next_deadline().map(|at| at.max(now));
+        let due = [read, ends, transcript].into_iter().flatten();
+        due.chain([tick]).min()
     }
 
     /// Bring the state of the panels and lists in line with that of the whole, and follow the
@@ -993,19 +1014,23 @@ impl MachinesUi {
         self.body = body;
         let tab = tab.map(|tab| tab - self.first_tab);
         self.tabs.borrow_mut().set_selected(tab);
-        let visible: BTreeSet<_> = placed
+        let visible = placed
             .panels
             .iter()
             .filter(|one| one.key.is_conversation() && !one.shape.minimized())
             .filter(|_| !view::is_too_small(size))
-            .filter_map(|one| self.session_of(&one.key))
+            .filter_map(|one| Some((one.key.clone(), self.session_of(&one.key)?)))
             .collect();
-        let belongs = (self.shown.iter().cloned())
-            .chain(self.panels.own())
+        let own = self.panels.own().into_iter();
+        let shown = self.shown.iter().cloned();
+        let belongs = (shown.map(|session| (Pane::Conversation, session)))
+            .chain(own.map(|session| (Pane::Own(session.clone()), session)))
             .collect();
         self.talks.follow(&visible, &belongs, &*self.host);
-        self.talks.poll();
-        self.talks.take();
+        self.talks.poll(now);
+        if let Some(notice) = self.talks.take() {
+            self.say(notice, Tone::Note, now);
+        }
         self.placed = Some(placed);
     }
 
@@ -1058,6 +1083,8 @@ impl MachinesUi {
         self.follow_theme();
         self.prepare(size, now);
         self.ask_extent.set(ScrollExtent::default());
+        let clip = cx.clip();
+        self.origin = (i32::from(clip.x) - area.x, i64::from(clip.y) - area.y);
         let (retained, dialog, asked) = {
             let frame = Frame::new(self, size, now);
             let root = view::tree(self, &frame);
@@ -1073,10 +1100,16 @@ impl MachinesUi {
                 .collect();
             let list = [view::TABLE, view::LIST].iter().find_map(|id| find(id));
             let (dialog, asked) = (is_shown(view::DIALOG), is_shown(view::ASK));
+            let panes = self.pages.keys().filter(|pane| pane.is_conversation());
+            let transcripts = panes
+                .filter_map(|pane| Some((pane.clone(), find(&view::transcript_id(pane))?)))
+                .filter(|(_, area)| !area.is_empty())
+                .collect();
             let retained = Retained {
                 size,
                 clicks,
                 list: list.unwrap_or_default(),
+                transcripts,
                 layout: Some(layout),
             };
             (retained, dialog, asked)

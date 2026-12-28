@@ -10,14 +10,14 @@ expression: "screen(&mut cart((width, height)))"
 │    shell: cargo publish --dry-run --package s…┃││ boat.dev · rust · 4 cpu · stops in 3h 20m      │
 │  ? tests                         needs you 4m ┃││ load 41%  memory 37%  disk 35%                 │
 │    Which database should the tests use? · 3h …┃││ ╭─────────────────────────────────────────────╮│
-│  ✗ login                            failed 4m ┃││ │ ? May it use shell?                         ││
+│  ✗ login                            failed 4m ┃││ │ Permission requested: shell                 ││
 │    the model is overloaded · 3h left · fix/lo…┃││ │ cargo publish --dry-run --package shop-cart ││
-│  ! far                          no contact 4m ┃││ │  Allow a   Always A   Deny d                ││
-│    connection timed out · 3h left · fix/old   ┃││ ╰─────────────────────────────────────────────╯│
-│  ◌ docs                            silent 25m ┃││                                               ││
+│  ! far                          no contact 4m ┃││ │  Approve once a   Remember allow A          ││
+│    connection timed out · 3h left · fix/old   ┃││ │  Deny once d                                ││
+│  ◌ docs                            silent 25m ┃││ ╰─────────────────────────────────────────────╯│
 │    cargo doc · 3h left · fix/docs             ┃││ ● The total rounds each line. I will sum first││
-│  ● duo                                working ┃││   and round once at the end, as the invoice   ┃│
-│    2 agents · 3h left                         ┃││   does.                                       ┃│
+│  ● duo                                working ┃││   and round once at the end, as the invoice   ││
+│    2 agents · 3h left                         ┃││   does.                                       ││
 │    ● Add a search field            working 4m ┃││                                               ┃│
 │    Edit src/search.rs · fix/search            ┃││ ▸ Read src/cart.rs                            ┃│
 │    ✓ Review the API               finished 4m ┃││ ▸ Edit src/cart.rs                            ┃│

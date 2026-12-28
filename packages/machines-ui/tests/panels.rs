@@ -167,13 +167,13 @@ fn a_request_is_shown_before_it_is_answered_whatever_is_closed() {
     let mut panel = Panel::with(asks, WIDE);
     // Another panel in front shows it too.
     panel.keys("ctrl+w 3");
-    assert!(panel.text().contains("May it use shell?"));
+    assert!(panel.text().contains("Permission requested: shell"));
     for pane in 2..=6 {
         panel.keys(&format!("ctrl+w {pane} ctrl+w c"));
     }
     panel.keys("a");
     assert!(panel.commands().is_empty());
-    assert!(panel.text().contains("May it use shell?"));
+    assert!(panel.text().contains("Permission requested: shell"));
     panel.pause();
     panel.keys("a");
     assert_eq!(panel.commands().len(), 1);
@@ -266,7 +266,7 @@ fn a_request_is_answered_only_in_the_panel_that_is_used() {
     panel.keys("w j");
     panel.pause();
     let text = panel.text();
-    assert_eq!(text.matches("Allow a").count(), 1, "{text}");
+    assert_eq!(text.matches("Approve ").count(), 1, "{text}");
     let at = title(&mut panel, "Fix the cart");
     panel.click_at(at);
     // What is asked there could not be read before.
@@ -447,7 +447,7 @@ fn every_size_is_usable_with_every_arrangement() {
                         "Write to the agent",
                         "your own words",
                         "I corrected it",
-                        "May it use"
+                        "Permission requested"
                     ]
                     .iter()
                     .any(|part| text.contains(part)),

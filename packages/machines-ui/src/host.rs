@@ -6,11 +6,17 @@
 //!   [`MachinesHost::spawn`]. Nothing here may block. What was given with
 //!   [`MachinesHost::carry_out`] goes on when the panel is closed, until its [`Cancel`] tells
 //!   otherwise.
-use std::{collections::BTreeMap, future::Future, path::PathBuf, pin::Pin, sync::Arc};
+use std::{
+    collections::BTreeMap, future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Instant,
+};
 
 use bcode_machines_ui_models::{
     Choices, Command, Conversation, Credential, Ending, Fleet, MachineKey, Notes, Replaced,
     SessionKey,
+};
+use bmux_tui::{
+    event::{Event, EventOutcome},
+    paint::PaintCx,
 };
 use bmux_tui_components::theme::ComponentTheme;
 use tokio::sync::{mpsc, oneshot};
@@ -149,6 +155,64 @@ impl<T> Feed<T> {
     }
 }
 
+/// How far a [`Transcript`] follows its session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TranscriptState {
+    /// It shows what happens.
+    Followed,
+    /// It is not followed now, and that is as it should be: nobody asked for it yet, or its machine
+    /// is off or left alone.
+    Resting,
+    /// It does not hear of it now, for this reason, and tries again.
+    Waiting(String),
+    /// Its machine cannot tell enough to draw it, for this reason. There is only plain text
+    /// ([`MachinesHost::subscribe_conversation`]).
+    Unable(String),
+}
+
+/// A session of a machine, drawn by somebody who knows how sessions look.
+///
+/// The panel gives it an area and what the user does there. All of its content is another
+/// computer's.
+pub trait Transcript: Send {
+    /// Follow the session from now on, or stop that and keep what is known. It begins without.
+    fn set_followed(&mut self, followed: bool);
+
+    /// How far it is followed, as of the last [`Self::poll`].
+    fn state(&self) -> TranscriptState;
+
+    /// Take in what came and what is due. Returns whether to draw a frame.
+    fn poll(&mut self, now: Instant) -> bool;
+
+    /// When [`Self::poll`] is due without a call that asks for the panel to be drawn.
+    fn next_deadline(&self) -> Option<Instant>;
+
+    /// Whether nothing of the session was read yet.
+    fn is_empty(&self) -> bool;
+
+    /// Draw into everything that `cx` may draw on.
+    fn paint(&mut self, cx: &mut PaintCx<'_, '_>, now: Instant);
+
+    /// Take a key, a paste or the pointer, whose position is where it is on the terminal.
+    /// Whatever is ignored belongs to the panel.
+    fn event(&mut self, event: &Event, now: Instant) -> EventOutcome;
+
+    /// Whether the user is inside of it or has selected some of it, so that keys are for it first.
+    fn has_focus(&self) -> bool;
+
+    /// Scroll by so many rows, up when negative.
+    fn scroll(&mut self, rows: i64, now: Instant);
+
+    /// Show the beginning of the session.
+    fn scroll_to_start(&mut self, now: Instant);
+
+    /// Show the newest, and follow it.
+    fn scroll_to_end(&mut self, now: Instant);
+
+    /// What there is to tell about the last thing that the user did there, once.
+    fn take_notice(&mut self) -> Option<String>;
+}
+
 /// What the panel needs from its host.
 pub trait MachinesHost: Send + Sync {
     /// The colors and shapes to draw with.
@@ -186,6 +250,17 @@ pub trait MachinesHost: Send + Sync {
     ///
     /// * When it cannot be followed at all.
     fn subscribe_conversation(&self, session: SessionKey) -> Result<Feed<Conversation>, HostError>;
+
+    /// A conversation drawn as it is elsewhere in Bcode, for one place on the screen.
+    ///
+    /// # Errors
+    ///
+    /// * When nobody here draws it, with the reason if that is of use to the user. There is only
+    ///   plain text then.
+    fn open_transcript(&self, session: SessionKey) -> Result<Box<dyn Transcript>, Option<String>> {
+        let _ = session;
+        Err(None)
+    }
 
     /// Look the machines up again now. Only when the user wants to see `everything` anew are those
     /// asked too that are left alone so that they can fall asleep.

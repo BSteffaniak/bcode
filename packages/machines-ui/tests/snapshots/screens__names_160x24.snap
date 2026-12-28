@@ -10,9 +10,9 @@ expression: "screen(&mut Panel::with(fleet.clone(), (width, height)))"
 │  ? a-machine-with-a-name…  needs you   shell: cargo publish --dr…   4m    3h ││ boat.dev · rust · 4 cpu · stops in 3h 20m                                    │
 │  ? 買い物かごの機械        needs you   shell: cargo publish --dr…   4m    3h ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%                    │
 │  ? 👩‍🚀-éclair               needs you   shell: cargo publish --dr…   4m    3h ││ ╭───────────────────────────────────────────────────────────────────────────╮│
-│                                                                              ││ │ ? May it use shell?                                                       ││
+│                                                                              ││ │ Permission requested: shell                                               ││
 │                                                                              ││ │ cargo publish --dry-run --package shop-cart                               ││
-│                                                                              ││ │  Allow a   Always A   Deny d                                              ││
+│                                                                              ││ │  Approve once a   Remember allow A   Deny once d                          ││
 │                                                                              ││ ╰───────────────────────────────────────────────────────────────────────────╯│
 │                                                                              ││ ⠹ reading                                                                    │
 │                                                                              ││                                                                              │
