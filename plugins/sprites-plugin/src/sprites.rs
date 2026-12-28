@@ -9,7 +9,7 @@ use bcode_machine_models::{
     AccountCheck, Machine, MachineAmount, MachineCommand, MachineCreateRequest,
     MachineProviderInfo, MachineState, MachineUsage,
 };
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, SecondsFormat};
 use rand::TryRngCore as _;
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -550,7 +550,12 @@ impl Sprites {
         let service = self.service()?;
         let sprite = find(&service, id).await?;
         let path = format!("/usage/{}", sprite.name);
-        let query = [("start", &*sprite.created_at)];
+        // It takes no time finer than a millisecond, though it tells finer ones.
+        let start = DateTime::parse_from_rfc3339(&sprite.created_at).map_or_else(
+            |_| sprite.created_at.clone(),
+            |made| made.to_rfc3339_opts(SecondsFormat::Millis, true),
+        );
+        let query = [("start", &*start)];
         let usage: Usage = self.usage_service()?.read(&path, &query).await?;
         let sum = |part: fn(&Bucket) -> f64| usage.usage.iter().map(part).sum::<f64>();
         let amount = |amount: f64, unit: &str| MachineAmount {

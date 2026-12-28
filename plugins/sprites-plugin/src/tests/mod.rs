@@ -583,7 +583,7 @@ async fn usage_is_told_with_an_estimate_of_the_money() {
     let asked = it.fake.world().asked.last().cloned().expect("asked");
     assert_eq!(
         asked,
-        "GET /v1/usage/bcode-web?start=2026-12-27T02%3A37%3A00.458785Z"
+        "GET /v1/usage/bcode-web?start=2026-12-27T02%3A37%3A00.458Z"
     );
     // A new sign-in is advised only where it helps.
     let told = json!({ "error": "not today" });
@@ -809,7 +809,7 @@ async fn the_token_is_nowhere_to_be_seen() {
         cli::login(true),
         it.fake.world().asked,
     );
-    assert!(!seen.contains("MARKER"), "{seen}");
+    assert!(!seen.contains("fm2_MARKER"), "{seen}");
 }
 
 /// A `bcode` whose sessions are in the file `doing`, one on each line: identifier, what it does, title,

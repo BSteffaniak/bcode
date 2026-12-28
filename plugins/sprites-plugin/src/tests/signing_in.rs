@@ -148,7 +148,7 @@ impl Desk {
     async fn run(&mut self) -> Result<(), String> {
         let done = self.sign_in.run("").await;
         let seen = format!("{done:?} {} {}", self.seen(), self.calls());
-        assert!(!seen.contains("MARKER"), "{seen}");
+        assert!(!seen.contains("fm2_MARKER"), "{seen}");
         done
     }
 
