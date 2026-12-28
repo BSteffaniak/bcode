@@ -652,7 +652,7 @@ mod tests {
             &format!(
                 "{}
                 [ ! -e .cache/bcode-pack ] || exit 1
-                while [ -e web/.bcode-replaced ]; do sleep 0.1; done
+                for _ in $(seq 600); do [ -e web/.bcode-replaced ] || break; sleep 0.1; done
                 touch -d '2020-01-02 03:04:05.123456789' web",
                 arrived()
             ),

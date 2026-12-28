@@ -7,6 +7,15 @@ fn shell(script: &str) -> tokio::process::Command {
     command
 }
 
+/// A loop for `sh` that goes on while this holds, but never much longer than its test: only while its
+/// directory is there, and for about a minute when nobody could remove that.
+fn while_tested(place: &Path, holds: &str) -> String {
+    let place = place.display();
+    format!(
+        "n=0; while [ -d {place} ] && [ $n -lt 600 ] && {holds}; do n=$((n + 1)); sleep 0.1; done"
+    )
+}
+
 /// What is told while it works.
 fn steps() -> (Arc<Mutex<Vec<String>>>, Progress) {
     let steps = Arc::<Mutex<Vec<String>>>::default();
@@ -60,10 +69,11 @@ async fn cancelling_ends_everything_that_a_program_started() {
     let place = tempfile::tempdir().expect("directory");
     // What it started ignores the first signal, and the program itself is gone after it.
     let script = format!(
-        "sh -c 'trap \"\" TERM; echo $$ >{0}/inner; while :; do sleep 0.1; done' &
+        "sh -c 'trap \"\" TERM; echo $$ >{0}/inner; {goes_on}' &
          trap 'echo cleaned >{0}/cleaned; exit' TERM
-         while :; do sleep 0.1; done",
-        place.path().display()
+         {goes_on}",
+        place.path().display(),
+        goes_on = while_tested(place.path(), ":")
     );
     let works = Arc::<Works>::default();
     let work = works.begin("Copying".to_owned(), true);
@@ -91,7 +101,11 @@ async fn what_takes_long_goes_on_without_the_panel() {
     let place = tempfile::tempdir().expect("directory");
     let end = place.path().join("end");
     let script = format!(
-        "echo begun >&2; until [ -e {0}/go ]; do sleep 0.05; done; cat >{0}/end; echo finished",
+        "echo begun >&2; {}; cat >{1}/end; echo finished",
+        while_tested(
+            place.path(),
+            &format!("[ ! -e {}/go ]", place.path().display())
+        ),
         place.path().display()
     );
     let works = Arc::<Works>::default();
