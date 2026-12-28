@@ -24,7 +24,6 @@ use bcode_agent_runtime::{
 use bcode_model::ProviderCapabilitiesRequest;
 use bcode_plugin_sdk::path::display_from_current_dir;
 #[cfg(feature = "embedded-plugins")]
-use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse};
 pub use bcode_session_models::{
     ReasoningActivityEvent, ReasoningActivityStatus, ReasoningContentKind, ReasoningContentRole,
     SessionId,
@@ -105,14 +104,14 @@ pub mod openai {
         OpenAiTruncation,
     };
 }
+pub use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
 pub use bcode_tool::PreparedToolInvocation;
 pub use bcode_tool::{
     ToolArtifactWriteRequest, ToolArtifactWriteResolution, ToolDefinition, ToolExchangeRequest,
     ToolExchangeResolution, ToolExchangeResponsePolicy, ToolExecutionOptions,
     ToolInvocationDescriptor, ToolInvocationInput, ToolInvocationInputResolution,
     ToolInvocationLifecycleEvent, ToolInvocationLifecycleStage, ToolInvocationResponse,
-    ToolInvocationResult, ToolInvocationServiceRequest, ToolInvocationServiceResolution, ToolList,
-    ToolPreparationRequest, ToolPreparationResponse,
+    ToolInvocationResult, ToolList, ToolPreparationRequest, ToolPreparationResponse,
 };
 
 /// Result alias for Bcode SDK operations.
@@ -4920,9 +4919,11 @@ async fn execute_plugin_tool(
         .with_work_id(scope.invocation_id());
     let runtime = tokio::runtime::Handle::try_current().map_err(|_| RuntimeError::ToolExecution {
         tool_name: descriptor.tool_name.clone(),
-        message: "embedded plugin bridge requires a native Tokio runtime; no compatible execution host is configured".to_owned(),
+        message: "embedded plugins require a native Tokio runtime; no compatible execution host is configured".to_owned(),
     })?;
-    let bridge = scope_bridge(scope, runtime, reads);
+    let host = plugin_invocation_host::ScopeHost::new(scope.clone(), runtime, reads);
+    let bridge = bcode_plugin::PluginInvocationBridge::new(|_, _| Err("unused".to_owned()))
+        .with_host(Arc::new(host));
     let mut invocation = plugins
         .invoke_service_with_events_and_bridge_scoped(
             plugin_id,
@@ -5002,81 +5003,6 @@ impl bcode_agent_runtime::InvocationCancellation for PluginInvocationCancellatio
 /// A running call and the policy that judged it.
 #[cfg(feature = "embedded-plugins")]
 type JudgedCall = (Arc<dyn PermissionPolicy>, RuntimePermissionRequest);
-
-/// The nested services and the host services of one plugin invocation within `scope`.
-#[cfg(feature = "embedded-plugins")]
-fn scope_bridge(
-    scope: &InvocationScope,
-    runtime: tokio::runtime::Handle,
-    reads: Option<JudgedCall>,
-) -> bcode_plugin::PluginInvocationBridge {
-    let host = plugin_invocation_host::ScopeHost::new(scope.clone(), runtime.clone(), reads);
-    let scope = scope.clone();
-    bcode_plugin::PluginInvocationBridge::new(move |request, _| {
-        let ServiceBridgeRequest::InvokeService(request) = request;
-        drive_plugin_bridge_callback(&runtime, async {
-            let resolution = scope.invoke_service(request).await;
-            Ok(ServiceBridgeResponse::Service(resolution))
-        })
-    })
-    .with_host(Arc::new(host))
-}
-
-// The bridge is synchronous, but its caller may be polling a native plugin
-// future on a Tokio worker. Never nest Handle::block_on on that thread. Scope
-// the worker so borrowed invocation authority cannot outlive the callback.
-#[cfg(feature = "embedded-plugins")]
-fn drive_plugin_bridge_callback(
-    handle: &tokio::runtime::Handle,
-    work: impl std::future::Future<Output = std::result::Result<ServiceBridgeResponse, String>> + Send,
-) -> std::result::Result<ServiceBridgeResponse, String> {
-    std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new()
-            .name("bcode-plugin-bridge".to_owned())
-            .spawn_scoped(scope, move || handle.block_on(work))
-            .map_err(|_| "plugin bridge callback worker could not start".to_owned())?;
-        worker.join().unwrap_or_else(|_| {
-            Err("plugin bridge callback panicked; effects may be unresolved".to_owned())
-        })
-    })
-}
-
-#[cfg(all(test, feature = "embedded-plugins"))]
-mod plugin_bridge_callback_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn synchronous_bridge_can_drive_work_from_an_async_worker() {
-        let caller = std::thread::current().id();
-        let result = drive_plugin_bridge_callback(&tokio::runtime::Handle::current(), async move {
-            assert_ne!(std::thread::current().id(), caller);
-            tokio::task::yield_now().await;
-            Err("bridge response".to_owned())
-        });
-        assert!(matches!(result, Err(message) if message == "bridge response"));
-    }
-
-    #[tokio::test]
-    async fn bridge_panic_is_not_unwound_through_callback_authority() {
-        let handle = tokio::runtime::Handle::current();
-        let authority = std::sync::Mutex::new(());
-        let result = {
-            let _guard = authority.lock().unwrap();
-            drive_plugin_bridge_callback(&handle, async {
-                panic!("private callback panic detail");
-            })
-        };
-        assert!(matches!(result, Err(message)
-            if message == "plugin bridge callback panicked; effects may be unresolved"));
-        // The invocation callback remains usable after a worker panic.
-        let _guard = authority
-            .lock()
-            .expect("callback authority must not be poisoned");
-        let result =
-            drive_plugin_bridge_callback(&handle, async { Err("later callback".to_owned()) });
-        assert!(matches!(result, Err(message) if message == "later callback"));
-    }
-}
 
 /// The host services of one provider turn, which `caller_plugin_id` serves: the custody of its
 /// own credentials, when the application has a configuration.

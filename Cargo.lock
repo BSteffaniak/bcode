@@ -1623,6 +1623,7 @@ dependencies = [
  "bcode_agent_profile",
  "bcode_model",
  "bcode_model_schema",
+ "bcode_plugin_sdk",
  "bcode_session_models",
  "bcode_tool",
  "bcode_xray",

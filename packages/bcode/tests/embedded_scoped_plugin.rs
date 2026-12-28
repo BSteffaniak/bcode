@@ -2,13 +2,16 @@
 
 use bcode::{
     Agent, ArtifactCommitGuard, InvocationArtifactSink, InvocationCapabilityFuture,
-    InvocationExchangeBroker, InvocationInputRouter, InvocationServiceRouter, PreparationScope,
-    PreparedToolInvocation, RegisteredTool, ToolArtifactWriteRequest, ToolArtifactWriteResolution,
-    ToolAuthorizationCoordinator, ToolAuthorizationDecision, ToolAuthorizationRequest, ToolCall,
-    ToolDefinition, ToolExchangeRequest, ToolExchangeResolution, ToolInvocationInput,
-    ToolInvocationInputResolution, ToolInvocationServiceRequest, ToolInvocationServiceResolution,
-    ToolInvoker, TurnEventObservability,
+    InvocationExchangeBroker, InvocationInputRouter, InvocationServiceRouter, NestedCall,
+    PreparationScope, PreparedToolInvocation, RegisteredTool, ServiceOutcome,
+    ToolArtifactWriteRequest, ToolArtifactWriteResolution, ToolAuthorizationCoordinator,
+    ToolAuthorizationDecision, ToolAuthorizationRequest, ToolCall, ToolDefinition,
+    ToolExchangeRequest, ToolExchangeResolution, ToolInvocationInput,
+    ToolInvocationInputResolution, ToolInvoker, TurnEventObservability,
 };
+use bcode_hello_plugin::contract::client::EchoEndpoint;
+use bcode_tool::admission::read_admission::ReadSelection;
+use bcode_tool::admission::read_admission::client::{SelectEndpoint, SelectRequest};
 use bcode_tool::{ToolInvocationResponse, ToolPreparationRequest, ToolPreparationResponse};
 use std::sync::{
     Arc, Mutex,
@@ -66,14 +69,19 @@ impl InvocationInputRouter for Capabilities {
 impl InvocationServiceRouter for Capabilities {
     fn invoke(
         &self,
-        request: ToolInvocationServiceRequest,
-    ) -> InvocationCapabilityFuture<'_, ToolInvocationServiceResolution> {
-        self.record(request.invocation_id);
-        Box::pin(async {
-            ToolInvocationServiceResolution::Responded {
-                payload: serde_json::json!({"readable": []}),
-            }
-        })
+        invocation_id: &str,
+        call: NestedCall,
+    ) -> InvocationCapabilityFuture<'_, ServiceOutcome> {
+        self.record(invocation_id.to_owned());
+        let outcome = if let Some(request) = call.read::<EchoEndpoint>() {
+            ServiceOutcome::answer::<EchoEndpoint>(&format!("application {}", request.message))
+        } else if let Some(SelectRequest { paths }) = call.read::<SelectEndpoint>() {
+            let readable = paths.iter().map(|path| path == "/readable").collect();
+            ServiceOutcome::answer::<SelectEndpoint>(&ReadSelection { readable })
+        } else {
+            ServiceOutcome::Unsupported
+        };
+        Box::pin(std::future::ready(outcome))
     }
 }
 
@@ -104,13 +112,12 @@ fn definition() -> ToolDefinition {
     }
 }
 
-#[tokio::test]
-async fn embedded_plugin_uses_same_scope_and_capabilities_as_direct_tools() {
+fn static_hello_runtime() -> bcode_plugin::PluginRuntimeHost {
     let bundled = [bcode_plugin::StaticBundledPlugin::from_definition(
         include_str!("../../../examples/hello-plugin/bcode-plugin.toml"),
         bcode_hello_plugin::plugin_definition,
     )];
-    let plugins = bcode_plugin::PluginRuntimeHost::from(
+    bcode_plugin::PluginRuntimeHost::from(
         bcode_plugin::PluginHost::load_discovered_with_static_bundled_and_config(
             &bcode_plugin::PluginSelection::all_enabled(),
             Vec::new(),
@@ -121,7 +128,12 @@ async fn embedded_plugin_uses_same_scope_and_capabilities_as_direct_tools() {
             )]),
         )
         .expect("hello shared definition should activate statically"),
-    );
+    )
+}
+
+#[tokio::test]
+async fn embedded_plugin_uses_same_scope_and_capabilities_as_direct_tools() {
+    let plugins = static_hello_runtime();
     let capabilities = Arc::new(Capabilities::default());
     let agent = Agent::builder()
         .plugin_runtime(plugins)
@@ -153,6 +165,70 @@ async fn embedded_plugin_uses_same_scope_and_capabilities_as_direct_tools() {
             .as_slice(),
         ["call-plugin", "call-plugin", "call-plugin", "call-plugin"]
     );
+}
+
+/// An application serves its plugins any typed service, and says itself what a call may read
+/// when it authorizes calls itself. What it does not answer, a plugin does not get.
+#[tokio::test]
+async fn static_and_dynamic_plugins_call_the_services_of_the_application() {
+    for plugins in [
+        static_hello_runtime(),
+        dynamic_plugin_runtime("hello", "example.hello"),
+    ] {
+        let builder = || {
+            Agent::builder()
+                .plugin_runtime(plugins.clone())
+                .plugin_tool(definition(), "example.hello")
+        };
+        let ask = async |agent: &Agent, arguments: serde_json::Value| {
+            let call = ToolCall {
+                id: "call-plugin".to_string(),
+                name: "hello_bridge".to_string(),
+                arguments,
+            };
+            let output = agent.execute_tool_call(&call).await.expect("the tool runs");
+            serde_json::from_str::<serde_json::Value>(&output.invocation.output).expect("JSON")
+        };
+        let echo = serde_json::json!({"echo": "hello"});
+        let read = |path: &str| serde_json::json!({ "read": path });
+
+        let services = Arc::new(Capabilities::default());
+        let agent = builder()
+            .service_router(services.clone())
+            .authorization_coordinator(Arc::new(AllowAuthorization))
+            .build();
+        assert_eq!(
+            ask(&agent, echo.clone()).await,
+            serde_json::json!({"answer": "application hello"})
+        );
+        for (path, readable) in [("/readable", true), ("/other", false)] {
+            assert_eq!(
+                ask(&agent, read(path)).await,
+                serde_json::json!({"answer": {"readable": [readable]}})
+            );
+        }
+        assert_eq!(services.0.lock().expect("capability IDs lock").len(), 3);
+
+        // The agent's own policy judges the call here, so it also says what the call may read.
+        let services = Arc::new(Capabilities::default());
+        let agent = builder().service_router(services.clone()).build();
+        assert_eq!(
+            ask(&agent, echo.clone()).await,
+            serde_json::json!({"answer": "application hello"})
+        );
+        ask(&agent, read("/readable")).await;
+        assert_eq!(services.0.lock().expect("capability IDs lock").len(), 1);
+
+        let agent = builder()
+            .authorization_coordinator(Arc::new(AllowAuthorization))
+            .build();
+        for asked in [echo, read("/readable")] {
+            assert_eq!(
+                ask(&agent, asked).await,
+                serde_json::json!({"error": "the host does not offer this service"})
+            );
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -372,8 +448,15 @@ fn dynamic_plugin_runtime(domain: &str, plugin_id: &str) -> bcode_plugin::Plugin
         "{variable} must select an existing absolute packaged artifact: {}",
         library.display(),
     );
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("../../plugins/{}-plugin", domain.replace('_', "-")));
+    let parent = if domain == "hello" {
+        "examples"
+    } else {
+        "plugins"
+    };
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../{parent}/{}-plugin",
+        domain.replace('_', "-")
+    ));
     let plugin = bcode_plugin::read_registered_plugin(&root.join("bcode-plugin.toml"))
         .expect("plugin manifest should be read");
     assert_eq!(plugin.manifest.id, plugin_id);

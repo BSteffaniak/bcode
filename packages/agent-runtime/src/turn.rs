@@ -25,10 +25,11 @@
 //!   invocation-correlated `Cancelled` lifecycle bookkeeping event is accepted.
 
 use crate::{AgentRuntimeEvent, CancellationToken};
+use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
 use bcode_tool::{
     ToolArtifactWriteRequest, ToolArtifactWriteResolution, ToolContributionEvent,
     ToolExchangeRequest, ToolExchangeResolution, ToolInvocationInputResolution,
-    ToolInvocationLifecycleEvent, ToolInvocationServiceRequest, ToolInvocationServiceResolution,
+    ToolInvocationLifecycleEvent,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -442,11 +443,16 @@ pub trait InvocationInputRouter: Send + Sync {
 
 /// Host router for nested services requested by active invocations.
 pub trait InvocationServiceRouter: Send + Sync {
-    /// Route one opaque service request.
+    /// Answer the `call` of invocation `invocation_id`, or say that it is
+    /// [`Unsupported`](ServiceOutcome::Unsupported).
+    ///
+    /// `call` names an operation of a BPDL contract: [`NestedCall::read`] gives its request, and
+    /// [`ServiceOutcome::answer`] makes its response.
     fn invoke(
         &self,
-        request: ToolInvocationServiceRequest,
-    ) -> InvocationCapabilityFuture<'_, ToolInvocationServiceResolution>;
+        invocation_id: &str,
+        call: NestedCall,
+    ) -> InvocationCapabilityFuture<'_, ServiceOutcome>;
 }
 
 /// Runtime-owned final-commit gate for one invocation artifact operation.
@@ -540,9 +546,10 @@ impl InvocationInputRouter for UnsupportedInvocationCapabilities {
 impl InvocationServiceRouter for UnsupportedInvocationCapabilities {
     fn invoke(
         &self,
-        _request: ToolInvocationServiceRequest,
-    ) -> InvocationCapabilityFuture<'_, ToolInvocationServiceResolution> {
-        Box::pin(async { ToolInvocationServiceResolution::Unsupported })
+        _invocation_id: &str,
+        _call: NestedCall,
+    ) -> InvocationCapabilityFuture<'_, ServiceOutcome> {
+        Box::pin(async { ServiceOutcome::Unsupported })
     }
 }
 
@@ -1405,45 +1412,36 @@ impl InvocationScope {
         }
     }
 
-    /// Invoke one nested host service, bounded by turn cancellation.
-    pub async fn invoke_service(
-        &self,
-        request: ToolInvocationServiceRequest,
-    ) -> ToolInvocationServiceResolution {
+    /// Call one service of the host for this invocation, bounded by turn cancellation.
+    pub async fn invoke_service(&self, call: NestedCall) -> ServiceOutcome {
         let _duration = InvocationOperationDuration::start("service");
         let mut observation =
             super::RuntimeObservation::start(self.capture_context(), "service_wait");
-        if request.invocation_id != self.invocation_id.as_ref() {
-            observation.finish("rejected_invocation_mismatch");
-            return ToolInvocationServiceResolution::Failed {
-                code: "invocation_id_mismatch".to_string(),
-                message: "service request does not belong to this invocation scope".to_string(),
-            };
-        }
         if !self.accepts_work() {
             observation.finish("cancelled_before_dispatch");
-            return ToolInvocationServiceResolution::Cancelled;
+            return ServiceOutcome::Cancelled;
         }
         let cancellation = self.cancellation();
-        let resolution = tokio::select! {
+        let services = &self.turn.capabilities.services;
+        let outcome = tokio::select! {
             biased;
-            () = cancellation.cancelled() => ToolInvocationServiceResolution::Cancelled,
-            resolution = self.turn.capabilities.services.invoke(request) => resolution,
+            () = cancellation.cancelled() => ServiceOutcome::Cancelled,
+            outcome = services.invoke(&self.invocation_id, call) => outcome,
         };
         observation.finish(if self.accepts_work() {
-            match &resolution {
-                ToolInvocationServiceResolution::Responded { .. } => "responded",
-                ToolInvocationServiceResolution::Cancelled => "cancelled_outcome_unknown",
-                ToolInvocationServiceResolution::Unsupported => "unsupported",
-                ToolInvocationServiceResolution::Failed { .. } => "failed",
+            match &outcome {
+                ServiceOutcome::Responded { .. } => "responded",
+                ServiceOutcome::Cancelled => "cancelled_outcome_unknown",
+                ServiceOutcome::Unsupported => "unsupported",
+                ServiceOutcome::Failed { .. } => "failed",
             }
         } else {
             "cancelled_outcome_unknown"
         });
         if self.accepts_work() {
-            resolution
+            outcome
         } else {
-            ToolInvocationServiceResolution::Cancelled
+            ServiceOutcome::Cancelled
         }
     }
 
@@ -1859,13 +1857,10 @@ mod tests {
             .await;
         let input = scope.receive_input().await;
         let service = scope
-            .invoke_service(ToolInvocationServiceRequest {
-                invocation_id: "invoke".to_string(),
-                request_id: "request".to_string(),
-                route_id: None,
-                interface_id: "example.service/v1".to_string(),
-                operation: "run".to_string(),
-                payload: serde_json::Value::Null,
+            .invoke_service(NestedCall {
+                interface_id: "example.service/v1".to_owned(),
+                operation: "run".to_owned(),
+                request: Vec::new(),
             })
             .await;
         let artifact = scope
@@ -1880,7 +1875,7 @@ mod tests {
 
         assert_eq!(exchange, ToolExchangeResolution::NoCompatibleConsumer);
         assert_eq!(input, ToolInvocationInputResolution::Closed);
-        assert_eq!(service, ToolInvocationServiceResolution::Unsupported);
+        assert_eq!(service, ServiceOutcome::Unsupported);
         assert!(matches!(
             artifact,
             ToolArtifactWriteResolution::Failed { ref code, .. }
@@ -2288,8 +2283,9 @@ mod tests {
     impl InvocationServiceRouter for BlockingInvocationCapabilities {
         fn invoke(
             &self,
-            _request: ToolInvocationServiceRequest,
-        ) -> InvocationCapabilityFuture<'_, ToolInvocationServiceResolution> {
+            _invocation_id: &str,
+            _call: NestedCall,
+        ) -> InvocationCapabilityFuture<'_, ServiceOutcome> {
             Box::pin(std::future::pending())
         }
     }
@@ -2415,13 +2411,10 @@ mod tests {
         let input = tokio::spawn(async move { input_scope.receive_input().await });
         let service = tokio::spawn(async move {
             service_scope
-                .invoke_service(ToolInvocationServiceRequest {
-                    invocation_id: "invoke".to_string(),
-                    request_id: "service".to_string(),
-                    route_id: None,
-                    interface_id: "example.service/v1".to_string(),
-                    operation: "run".to_string(),
-                    payload: serde_json::Value::Null,
+                .invoke_service(NestedCall {
+                    interface_id: "example.service/v1".to_owned(),
+                    operation: "run".to_owned(),
+                    request: Vec::new(),
                 })
                 .await
         });
@@ -2453,14 +2446,14 @@ mod tests {
             .expect("artifact task should not panic");
 
         assert_eq!(input, ToolInvocationInputResolution::Cancelled);
-        assert_eq!(service, ToolInvocationServiceResolution::Cancelled);
+        assert_eq!(service, ServiceOutcome::Cancelled);
         assert_eq!(artifact, ToolArtifactWriteResolution::Cancelled);
     }
 
     struct LateResolutionCapabilities {
         exchange: Mutex<Option<tokio::sync::oneshot::Receiver<ToolExchangeResolution>>>,
         input: Mutex<Option<tokio::sync::oneshot::Receiver<ToolInvocationInputResolution>>>,
-        service: Mutex<Option<tokio::sync::oneshot::Receiver<ToolInvocationServiceResolution>>>,
+        service: Mutex<Option<tokio::sync::oneshot::Receiver<ServiceOutcome>>>,
     }
 
     impl InvocationExchangeBroker for LateResolutionCapabilities {
@@ -2504,19 +2497,16 @@ mod tests {
     impl InvocationServiceRouter for LateResolutionCapabilities {
         fn invoke(
             &self,
-            _request: ToolInvocationServiceRequest,
-        ) -> InvocationCapabilityFuture<'_, ToolInvocationServiceResolution> {
+            _invocation_id: &str,
+            _call: NestedCall,
+        ) -> InvocationCapabilityFuture<'_, ServiceOutcome> {
             let receiver = self
                 .service
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()
                 .expect("one service wait");
-            Box::pin(async move {
-                receiver
-                    .await
-                    .unwrap_or(ToolInvocationServiceResolution::Unsupported)
-            })
+            Box::pin(async move { receiver.await.unwrap_or(ServiceOutcome::Unsupported) })
         }
     }
 
@@ -2560,13 +2550,10 @@ mod tests {
         let input = tokio::spawn(async move { input_scope.receive_input().await });
         let service = tokio::spawn(async move {
             invocation
-                .invoke_service(ToolInvocationServiceRequest {
-                    invocation_id: "invoke".to_string(),
-                    request_id: "service".to_string(),
-                    route_id: None,
-                    interface_id: "example.service/v1".to_string(),
-                    operation: "run".to_string(),
-                    payload: serde_json::Value::Null,
+                .invoke_service(NestedCall {
+                    interface_id: "example.service/v1".to_owned(),
+                    operation: "run".to_owned(),
+                    request: Vec::new(),
                 })
                 .await
         });
@@ -2583,7 +2570,7 @@ mod tests {
         );
         assert_eq!(
             service.await.expect("service task"),
-            ToolInvocationServiceResolution::Cancelled
+            ServiceOutcome::Cancelled
         );
         assert!(!turn.accepts_work());
 
@@ -2610,8 +2597,8 @@ mod tests {
         );
         assert!(
             service_tx
-                .send(ToolInvocationServiceResolution::Responded {
-                    payload: serde_json::json!({"late": true}),
+                .send(ServiceOutcome::Responded {
+                    response: b"late".to_vec()
                 })
                 .is_err()
         );

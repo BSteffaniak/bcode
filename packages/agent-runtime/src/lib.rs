@@ -5029,12 +5029,12 @@ mod xray_observation_tests {
 mod tests {
     use super::*;
     use bcode_model::{ProviderTurnEvent, StopReason};
+    use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
     use bcode_tool::{
         ToolArtifactWriteRequest, ToolArtifactWriteResolution, ToolContributionEvent,
         ToolContributionOperation, ToolContributionPersistence, ToolExchangeRequest,
         ToolExchangeResolution, ToolExchangeResponsePolicy, ToolInvocationInput,
         ToolInvocationInputResolution, ToolInvocationLifecycleEvent, ToolInvocationLifecycleStage,
-        ToolInvocationServiceRequest, ToolInvocationServiceResolution,
     };
     use std::collections::VecDeque;
     use std::sync::Mutex as StdMutex;
@@ -7038,12 +7038,13 @@ mod tests {
     impl InvocationServiceRouter for DirectInvocationHost {
         fn invoke(
             &self,
-            request: ToolInvocationServiceRequest,
-        ) -> InvocationCapabilityFuture<'_, ToolInvocationServiceResolution> {
+            _invocation_id: &str,
+            call: NestedCall,
+        ) -> InvocationCapabilityFuture<'_, ServiceOutcome> {
             self.services.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
-                ToolInvocationServiceResolution::Responded {
-                    payload: serde_json::json!({"operation": request.operation}),
+                ServiceOutcome::Responded {
+                    response: call.operation.into_bytes(),
                 }
             })
         }
@@ -7134,16 +7135,13 @@ mod tests {
                 ));
                 assert!(matches!(
                     scope
-                        .invoke_service(ToolInvocationServiceRequest {
-                            invocation_id: invocation_id.clone(),
-                            request_id: "service".to_string(),
-                            route_id: None,
-                            interface_id: "test.service/v1".to_string(),
-                            operation: "execute".to_string(),
-                            payload: serde_json::Value::Null,
+                        .invoke_service(NestedCall {
+                            interface_id: "test.service/v1".to_owned(),
+                            operation: "execute".to_owned(),
+                            request: Vec::new(),
                         })
                         .await,
-                    ToolInvocationServiceResolution::Responded { .. }
+                    ServiceOutcome::Responded { .. }
                 ));
                 assert!(matches!(
                     scope

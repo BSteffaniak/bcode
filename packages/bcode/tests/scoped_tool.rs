@@ -1,10 +1,10 @@
 use bcode::{
     Agent, ArtifactCommitGuard, InvocationArtifactSink, InvocationCapabilityFuture,
     InvocationExchangeBroker, InvocationInputRouter, InvocationScope, InvocationServiceRouter,
-    ToolArtifactWriteRequest, ToolArtifactWriteResolution, ToolCall, ToolDefinition,
-    ToolExchangeRequest, ToolExchangeResolution, ToolExchangeResponsePolicy, ToolInvocationInput,
-    ToolInvocationInputResolution, ToolInvocationResponse, ToolInvocationServiceRequest,
-    ToolInvocationServiceResolution, TurnEventObservability,
+    NestedCall, ServiceOutcome, ToolArtifactWriteRequest, ToolArtifactWriteResolution, ToolCall,
+    ToolDefinition, ToolExchangeRequest, ToolExchangeResolution, ToolExchangeResponsePolicy,
+    ToolInvocationInput, ToolInvocationInputResolution, ToolInvocationResponse,
+    TurnEventObservability,
 };
 use bcode_tool::{
     ToolContributionEvent, ToolContributionOperation, ToolContributionPersistence,
@@ -80,17 +80,16 @@ impl InvocationInputRouter for Capabilities {
 impl InvocationServiceRouter for Capabilities {
     fn invoke(
         &self,
-        request: ToolInvocationServiceRequest,
-    ) -> InvocationCapabilityFuture<'_, ToolInvocationServiceResolution> {
+        invocation_id: &str,
+        call: NestedCall,
+    ) -> InvocationCapabilityFuture<'_, ServiceOutcome> {
         self.invocation_ids
             .lock()
             .expect("capability IDs lock")
-            .push(request.invocation_id);
-        Box::pin(async {
-            ToolInvocationServiceResolution::Responded {
-                payload: serde_json::json!({"service": true}),
-            }
-        })
+            .push(invocation_id.to_owned());
+        Box::pin(std::future::ready(ServiceOutcome::Responded {
+            response: call.request,
+        }))
     }
 }
 
@@ -172,13 +171,10 @@ async fn direct_tool_receives_canonical_scope_and_all_capabilities() {
                 .await;
             let input = scope.receive_input().await;
             let service = scope
-                .invoke_service(ToolInvocationServiceRequest {
-                    invocation_id: invocation_id.clone(),
-                    request_id: "service".to_string(),
-                    route_id: None,
-                    interface_id: "test.service/v1".to_string(),
-                    operation: "run".to_string(),
-                    payload: serde_json::Value::Null,
+                .invoke_service(NestedCall {
+                    interface_id: "test.service/v1".to_owned(),
+                    operation: "run".to_owned(),
+                    request: b"request".to_vec(),
                 })
                 .await;
             let artifact = scope
@@ -195,10 +191,12 @@ async fn direct_tool_receives_canonical_scope_and_all_capabilities() {
                 input,
                 ToolInvocationInputResolution::Received { .. }
             ));
-            assert!(matches!(
+            assert_eq!(
                 service,
-                ToolInvocationServiceResolution::Responded { .. }
-            ));
+                ServiceOutcome::Responded {
+                    response: b"request".to_vec()
+                }
+            );
             assert!(matches!(
                 artifact,
                 ToolArtifactWriteResolution::Written { .. }

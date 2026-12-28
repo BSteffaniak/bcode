@@ -321,7 +321,8 @@ impl contract::v1::ExampleHello for HelloPlugin {
     }
 }
 
-/// One tool, which uses the same host services as `use-host-services`.
+/// One tool, which uses the same host services as `use-host-services`. With the argument `echo`
+/// it asks the host's `echo` service instead, and with `read` whether the call may read that path.
 impl bcode_tool::contract::v2::Tool for HelloPlugin {
     fn list_tools(&self, _cx: &Call) -> impl Future<Output = author::Result<ToolList>> + Send {
         std::future::ready(Ok(ToolList::with_runtime_stable_discovery(
@@ -355,9 +356,30 @@ impl bcode_tool::contract::v2::Tool for HelloPlugin {
         if request.name != "hello_bridge" {
             return Err(author::Error::service("unsupported_tool", request.name));
         }
-        use_every_host_service(&product_invocation(cx)?.host).await?;
+        let host = product_invocation(cx)?.host;
+        let text = |name: &str| {
+            request
+                .arguments
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+        };
+        let output = if let Some(message) = text("echo") {
+            let message = message.to_owned();
+            let echo = contract::client::EchoRequest { message };
+            answered(host.invoke::<contract::client::EchoEndpoint>(&echo).await).to_string()
+        } else if let Some(path) = text("read") {
+            let paths = vec![path.to_owned()];
+            answered(
+                host.invoke::<SelectEndpoint>(&SelectRequest { paths })
+                    .await,
+            )
+            .to_string()
+        } else {
+            use_every_host_service(&host).await?;
+            request.tool_call_id
+        };
         Ok(ToolInvocationResponse {
-            output: request.tool_call_id,
+            output,
             is_error: false,
             content: Vec::new(),
             full_output: None,
