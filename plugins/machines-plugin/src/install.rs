@@ -1,5 +1,6 @@
 //! Putting Bcode on machines that come without it.
 use crate::{
+    cli::printable,
     providers::Provider,
     setup::{login, quote, remote},
 };
@@ -11,15 +12,87 @@ const RELEASES: &str = "https://github.com/BSteffaniak/bcode/releases";
 /// Separates an answer from what a login shell prints first.
 const MARK: &str = "--- bcode ---";
 
+/// What a machine's Bcode says when it is too old to be given a task, before its version.
+const TOO_OLD: &str = "--- too old for tasks ---";
+
+/// A command that only runs where Bcode can be given a task. Asking for help does nothing else, and
+/// fails for a command that is not known.
+pub fn for_tasks(command: &str) -> String {
+    format!(
+        "if bcode session start --help </dev/null >/dev/null 2>&1; then {command}; else \
+         echo '{TOO_OLD}'; \
+         if [ \"$(command -v bcode)\" -ef \"$HOME/.local/lib/bcode/bcode\" ]; then echo ours; \
+         else echo other; fi; bcode --version </dev/null 2>/dev/null || :; fi"
+    )
+}
+
+/// The Bcode of a machine that cannot be given a task.
+#[derive(Debug, Eq, PartialEq)]
+pub struct TooOld {
+    /// Empty when none starts there.
+    version: String,
+    /// Whether this plugin put it there.
+    is_ours: bool,
+}
+
+impl TooOld {
+    /// What the command of [`for_tasks`] said, unless Bcode there is new enough.
+    pub fn told(output: &str) -> Option<Self> {
+        let (_, told) = output.rsplit_once(TOO_OLD)?;
+        let mut lines = told.trim().lines();
+        let is_ours = lines.next() == Some("ours");
+        let version = lines.next().unwrap_or_default();
+        let version = version.trim_start_matches("bcode ").trim();
+        Some(Self {
+            version: printable(version),
+            is_ours,
+        })
+    }
+
+    /// Whether installing it again brings another one: a build of the user's, or the release of
+    /// this version.
+    fn can_change(&self, has_build: bool) -> bool {
+        let release = self.version.trim_start_matches('v');
+        let release = release.split("-dev").next();
+        self.is_ours && (has_build || release != Some(env!("CARGO_PKG_VERSION")))
+    }
+
+    /// What is wrong with the Bcode on a machine, and how to change it.
+    pub fn advice(&self, name: &str, has_build: bool) -> String {
+        let version = &self.version;
+        if version.is_empty() {
+            return format!("no Bcode starts there. Install it with `bcode machine setup {name}`");
+        }
+        let how = if self.can_change(has_build) {
+            format!("Update it with `bcode machine setup {name}`")
+        } else if self.is_ours {
+            format!(
+                "This computer would install the same release again. Set `bcode` in the settings of \
+                 machines to a newer build for that system, then use `bcode machine setup {name}`"
+            )
+        } else {
+            "It was not installed from here, so update it there".to_owned()
+        };
+        format!("its Bcode, {version}, is too old to be given one. {how}")
+    }
+}
+
 /// Install Bcode unless the machine has it: the `local` build when there is one, else the
-/// published release of this version, else the newest release.
+/// published release of this version, else the newest release. One that was installed so and is too
+/// old for tasks is replaced.
 pub async fn ensure(
     provider: &Provider<'_>,
     machine: &Machine,
     local: Option<&Path>,
 ) -> Result<(), String> {
-    if runs(provider, machine).await? {
-        return Ok(());
+    let old = match there(provider, machine).await? {
+        There::Current => return Ok(()),
+        There::Old(old) if !old.can_change(local.is_some()) => return Ok(()),
+        There::Old(old) => Some(old),
+        There::Nothing => None,
+    };
+    if let Some(old) = &old {
+        eprintln!("{}: updating Bcode, {}", machine.name, old.version);
     }
     let (source, input) = match local {
         Some(path) => {
@@ -35,23 +108,43 @@ pub async fn ensure(
     remote(provider, machine, &login(&script), &input)
         .await
         .map_err(|_| format!("Bcode could not be installed on {}", machine.name))?;
-    if runs(provider, machine).await? {
-        Ok(())
-    } else {
-        Err(format!(
+    match there(provider, machine).await? {
+        There::Current => Ok(()),
+        There::Old(new) => {
+            if old.is_some() {
+                eprintln!(
+                    "{}: {} is too old for tasks as well",
+                    machine.name, new.version
+                );
+            }
+            Ok(())
+        }
+        There::Nothing => Err(format!(
             "Bcode was installed on {} but does not start there",
             machine.name
-        ))
+        )),
     }
 }
 
-async fn runs(provider: &Provider<'_>, machine: &Machine) -> Result<bool, String> {
-    let command = format!("echo '{MARK}'; if bcode --version >/dev/null 2>&1; then echo yes; fi");
+/// The Bcode on a machine.
+enum There {
+    Current,
+    Old(TooOld),
+    Nothing,
+}
+
+async fn there(provider: &Provider<'_>, machine: &Machine) -> Result<There, String> {
+    let command = format!("echo '{MARK}'; {}", for_tasks("echo yes"));
     let output = remote(provider, machine, &login(&command), &[]).await?;
     let (_, answer) = output
         .rsplit_once(MARK)
         .ok_or("unexpected output from the machine")?;
-    Ok(answer.trim() == "yes")
+    Ok(match TooOld::told(answer) {
+        Some(old) if old.version.is_empty() => There::Nothing,
+        Some(old) => There::Old(old),
+        None if answer.trim() == "yes" => There::Current,
+        None => There::Nothing,
+    })
 }
 
 /// Take `$new/archive` as a release or as the program itself, and put it in place only once it
@@ -207,6 +300,59 @@ mod tests {
         std::fs::write(build.path().join("beside"), "two\n").expect("file");
         assert!(works(&pack(build.path(), &archive)));
         assert_eq!(installed(home.path()), "two\n");
+    }
+
+    #[test]
+    fn one_that_is_too_old_says_how_to_change_it() {
+        let home = tempfile::tempdir().expect("home");
+        let build = tempfile::tempdir().expect("build");
+        let ask = || {
+            let bin = home.path().join(".local/bin");
+            let output = Command::new("/bin/sh")
+                .args(["-c", &for_tasks("echo yes")])
+                .env("HOME", home.path())
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .expect("shell");
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).expect("text")
+        };
+        let put = |version: &str| {
+            let old = format!("[ \"$1\" = --version ] || exit 2\necho bcode {version}");
+            let input = program(build.path(), &old);
+            assert!(install(home.path(), RECEIVE, &input).status.success());
+            TooOld::told(&ask()).expect("old")
+        };
+        let same = put(TAG);
+        assert!(!same.can_change(false) && same.can_change(true));
+        let advice = same.advice("web", false);
+        assert!(
+            advice.contains(TAG) && advice.contains("Set `bcode`"),
+            "{advice}"
+        );
+        let advice = put("v0.0.0").advice("web", false);
+        assert!(
+            advice.ends_with("Update it with `bcode machine setup web`"),
+            "{advice}"
+        );
+
+        // One of the user's is theirs to update.
+        let own = home.path().join(".local/bin/bcode");
+        std::fs::remove_file(&own).expect("removed");
+        std::fs::copy(home.path().join(".local/lib/bcode/bcode"), &own).expect("copied");
+        let theirs = TooOld::told(&ask()).expect("old");
+        assert!(!theirs.can_change(true));
+        assert!(theirs.advice("web", true).ends_with("update it there"));
+
+        std::fs::remove_file(&own).expect("removed");
+        let none = TooOld::told(&ask()).expect("none");
+        assert!(none.advice("web", false).contains("no Bcode starts"));
+        assert!(
+            install(home.path(), RECEIVE, &program(build.path(), ""))
+                .status
+                .success()
+        );
+        assert_eq!(ask(), "yes\n");
     }
 
     #[test]

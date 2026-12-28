@@ -618,6 +618,10 @@ agent = { model = "sonnet" }
 * The tool must be installed and signed in there. On a new machine it may answer slowly at first, so
   Bcode tries for some minutes, but never gives a task twice. When a task cannot begin, the machine
   stays, and you are told how to give the task later, and whether an agent may have it already.
+* The Bcode there must have `bcode session start`, which the release v0.0.1-alpha.1 has not. Without it
+  nothing is sent, and you are told how to update it: `bcode machine setup NAME` replaces one that is too
+  old, if it was installed from here and there is another to install, such as the build that `bcode` names
+  in the [configuration](#configuration). The old server there goes on until `bcode server stop`.
 * `bcode machine sessions` shows which sessions are `working`, which are at a usage limit and until when,
   and which `waits for you`. Open one to answer it.
 * What the agent should do besides the task, such as how to hand in its work, belongs in your
@@ -770,6 +774,9 @@ Where a provider can copy machines, `copy_of = "base"` in the profile starts new
 `base`. No store is needed, but some providers take minutes to copy a large disk. Packs are used
 instead when there are some for the provider. Keep one such machine for each profile that is worth
 it, so that none carries the builds of another.
+
+`create --copy-of NAME` gives the copy the profile of that machine, or none if it has none. Name another
+with `--profile`. When this computer does not know it, as for a prepared machine, the usual profile counts.
 
 ## Machines that run out of time
 

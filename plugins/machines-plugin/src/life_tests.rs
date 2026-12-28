@@ -310,6 +310,42 @@ async fn a_machine_that_sleeps_is_prepared_without_being_turned_on_or_off() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_copy_has_the_profile_of_its_source_unless_one_is_named() {
+    let fakes = able(["copy-web", "copy-bare", "copy-gone", "copy-unknown"]).fakes();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    for (name, profile) in [
+        ("copy-web", Some("web")),
+        ("copy-bare", None),
+        ("copy-gone", Some("gone")),
+    ] {
+        let record = Record {
+            profile: profile.map(str::to_owned),
+            ..Record::default()
+        };
+        record::save(provider, &machine(name, name), &record).expect("saved");
+    }
+    let settings = Settings::of("profile = \"usual\"\n[profiles.usual]\n[profiles.web]\n");
+    let profile = |source| profile_for(&providers, &settings, None, Some(source));
+    assert_eq!(profile("copy-web").await, Ok(Some("web".to_owned())));
+    assert_eq!(profile("copy-bare").await, Ok(None));
+    assert_eq!(profile("copy-unknown").await, Ok(Some("usual".to_owned())));
+    let gone = profile("copy-gone").await.expect_err("gone");
+    assert!(gone.contains("--profile"), "{gone}");
+
+    let create = async |more: &[&str]| {
+        let words = ["create", "copy-new", "--no-setup", "--copy-of", "copy-gone"];
+        does_with(&settings, &fakes, &[&words, more].concat()).await
+    };
+    assert_eq!(create(&[]).await, Err(gone));
+    assert_eq!(create(&["--profile", "web"]).await, Ok(()));
+    assert_eq!(fakes.changes(), ["create copy-new"]);
+    for name in ["copy-web", "copy-bare", "copy-gone"] {
+        record::forget("one", name).expect("forgotten");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_log_that_may_be_of_several_machines_asks_which() {
     let each = [("one", able([]).fake), ("two", able([]).fake)];
     let fakes = Fakes::new(each);

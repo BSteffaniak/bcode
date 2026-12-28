@@ -430,7 +430,7 @@ pub(crate) struct Create {
 /// What a new machine is like.
 #[derive(Clone, Debug, Default, Args, PartialEq)]
 pub(crate) struct Fresh {
-    /// Kind of machine, from the configuration.
+    /// Kind of machine, from the configuration [default: that of the machine to copy, else the usual].
     #[arg(long, value_name = "NAME")]
     pub profile: Option<String>,
     /// Add this layer and what it needs. May be repeated.
@@ -2101,18 +2101,18 @@ struct Sought<'s> {
     without_copy: bool,
 }
 
-/// Find out where a new machine may be made. A copy has to be made where the original is.
+/// Find out where a new machine with this profile may be made. A copy has to be made where the
+/// original is.
 async fn seek<'s>(
     client: &BcodeClient,
     providers: &Providers<'_>,
     settings: &'s Settings,
     fresh: &Fresh,
+    profile: Option<&str>,
     origin: Option<&str>,
     packs: Option<&Packs<'_>>,
 ) -> Result<Sought<'s>, String> {
     let config = &settings.placement;
-    let profile = settings.profile(fresh.profile.as_deref())?;
-    let profile = profile.as_deref();
     let named = fresh.provider.as_ref().or(fresh.at_provider.as_ref());
     let (snapshot, provider) =
         from_snapshot(providers, fresh.snapshot.clone(), named.cloned()).await?;
@@ -2213,11 +2213,19 @@ async fn show_place(
 ) -> Result<(), String> {
     let Place { why, fresh } = arguments;
     let origin = origin().await;
-    let profile = settings.profile(fresh.profile.as_deref())?;
+    let profile = profile_for(
+        providers,
+        settings,
+        fresh.profile.as_deref(),
+        fresh.copy_of.as_deref(),
+    )
+    .await?;
     let (_, layers) = wanted_layers(settings, profile.as_deref(), fresh.with.clone())?;
     let packs = packed(client, settings, &layers).await;
     let origin = origin.as_deref();
-    let sought = seek(client, providers, settings, &fresh, origin, packs.as_ref()).await?;
+    let profile = profile.as_deref();
+    let packs = packs.as_ref();
+    let sought = seek(client, providers, settings, &fresh, profile, origin, packs).await?;
     let search = sought.search;
     let decision = search.decide(&search.starts.read());
     if let Some(first) = decision.ranked.first() {
@@ -2426,6 +2434,28 @@ pub(crate) async fn able_to_replace(
     if copies { Err(refused) } else { Ok(()) }
 }
 
+/// The profile for a new machine: the named one, else that of the machine it copies, which may have
+/// none. The usual one without a source, or when this computer did not set that up as a machine, as
+/// with a prepared one.
+async fn profile_for(
+    providers: &Providers<'_>,
+    settings: &Settings,
+    named: Option<&str>,
+    copy_of: Option<&str>,
+) -> Result<Option<String>, String> {
+    let (None, Some(source)) = (named, copy_of) else {
+        return settings.profile(named);
+    };
+    let (owner, machine) = find(providers, source).await?;
+    match record::load(&owner.info.provider_id, &machine) {
+        Some(Record { profile: None, .. }) => Ok(None),
+        Some(Record { profile, .. }) => settings.profile(profile.as_deref()).map_err(|error| {
+            format!("{error}, as which {source} was created; choose one with --profile")
+        }),
+        None => settings.profile(None),
+    }
+}
+
 /// How long a place may take to start a machine before the next one is tried, unless it is
 /// configured, in minutes.
 const START_WITHIN: f64 = 10.0;
@@ -2457,7 +2487,13 @@ async fn make<'a, 'b>(
     }
     look_back(providers).await;
     let fresh = &arguments.fresh;
-    let profile = settings.profile(fresh.profile.as_deref())?;
+    let profile = profile_for(
+        providers,
+        settings,
+        fresh.profile.as_deref(),
+        fresh.copy_of.as_deref(),
+    )
+    .await?;
     let (wanted, layers) = wanted_layers(settings, profile.as_deref(), fresh.with.clone())?;
     let packs = if fresh.copy_of.is_some() || fresh.snapshot.is_some() || arguments.no_setup {
         None
@@ -2465,7 +2501,9 @@ async fn make<'a, 'b>(
         packed(client, settings, &layers).await
     };
     let origin = arguments.origin.as_deref();
-    let sought = seek(client, providers, settings, fresh, origin, packs.as_ref()).await?;
+    let its = profile.as_deref();
+    let packed = packs.as_ref();
+    let sought = seek(client, providers, settings, fresh, its, origin, packed).await?;
     let mut plan = Plan {
         client,
         settings,
@@ -2849,10 +2887,11 @@ async fn start_task(
     file: Option<&Path>,
 ) -> Result<(), String> {
     let (record, config) = settings_of(settings, provider, machine)?;
+    let has_build = config.bcode.is_some();
     let agent = agent_for_task(config, record, chosen);
     let session = task::give(provider, machine, &agent, task)
         .await
-        .map_err(|failure| not_given(&machine.name, &agent, &failure, file))?;
+        .map_err(|failure| not_given(&machine.name, &agent, &failure, file, has_build))?;
     eprintln!(
         "An agent on {} has the task. Look at it with:",
         machine.name
@@ -2872,8 +2911,15 @@ fn agent_for_task(
     config.agent.with(machines).with(chosen)
 }
 
-/// Says that a task was not given, and how to give it later. `file` is where its text came from.
-fn not_given(name: &str, agent: &AgentConfig, failure: &NotGiven, file: Option<&Path>) -> String {
+/// Says that a task was not given, and how to give it later. `file` is where its text came from, and
+/// `has_build` tells that the user named a build of Bcode for machines.
+fn not_given(
+    name: &str,
+    agent: &AgentConfig,
+    failure: &NotGiven,
+    file: Option<&Path>,
+    has_build: bool,
+) -> String {
     let text = file.map_or_else(
         || "\"TASK\"".to_owned(),
         |file| format!("--file {}", file.display()),
@@ -2899,6 +2945,10 @@ fn not_given(name: &str, agent: &AgentConfig, failure: &NotGiven, file: Option<&
                  Give it later with `{again}`."
             )
         }
+        NotGiven::TooOld(old) => format!(
+            "No agent on {name} works on the task: {}.\nGive it later with `{again}`.",
+            old.advice(name, has_build)
+        ),
         NotGiven::Perhaps(reason) => {
             let reason = there(reason);
             format!(
@@ -3698,19 +3748,20 @@ mod tests {
             &tool,
             &NotGiven::Certainly(reason()),
             Some(Path::new("a.md")),
+            false,
         );
         assert!(message.contains("`bcode machine task web --file a.md`"));
         assert!(message.contains("it is slow") && !message.contains("machine sessions"));
         let busy = NotGiven::Certainly("end its work with `bcode server stop`".to_owned());
         assert!(
-            not_given("web", &tool, &busy, None)
+            not_given("web", &tool, &busy, None, false)
                 .contains("`bcode machine run web bcode server stop`"),
             "the daemon of this computer is not meant"
         );
         assert!(!message.contains("--harness"));
-        let message = not_given("web", &own, &NotGiven::Certainly(reason()), None);
+        let message = not_given("web", &own, &NotGiven::Certainly(reason()), None, false);
         assert!(message.contains("Bcode's own agent") && message.contains("--harness"));
-        let message = not_given("web", &own, &NotGiven::Perhaps(reason()), None);
+        let message = not_given("web", &own, &NotGiven::Perhaps(reason()), None, false);
         assert!(message.contains("`bcode machine task web \"TASK\"`"));
         assert!(message.contains("`bcode machine sessions` first"));
     }
