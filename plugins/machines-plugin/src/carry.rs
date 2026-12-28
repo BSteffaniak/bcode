@@ -273,6 +273,8 @@ pub async fn go_on(
         .map_err(|error| {
             format!("{error}\nTry again with `bcode machine continue {name} --as {target}`.")
         })?;
+    // It may have been made for this, or for other work, and must not be given up any more.
+    Starts::here().has_work(&owner.info.provider_id, &machine.id)?;
     if !failed.is_empty() {
         return Err(lacking(&target, &failed));
     }

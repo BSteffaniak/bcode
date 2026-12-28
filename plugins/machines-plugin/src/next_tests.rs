@@ -656,3 +656,27 @@ async fn a_new_machine_that_could_not_be_given_up_is_given_up_later() {
         assert!(there.goes_on(), "nobody was interrupted");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_machine_on_which_the_user_goes_on_is_not_given_up_any_more() {
+    let mut there = There::new("", Typed::default());
+    there.hands_over(now()).await.expect("asked for");
+    there.settles().await;
+    there.fakes.changes();
+    let set = |there: &mut There, keeps_all| {
+        there.fakes.plugins.get_mut("two").expect("two").keeps_all = keeps_all;
+    };
+    there.fakes.plugins.get_mut("one").expect("one").machines = Vec::new();
+    set(&mut there, Some("not now"));
+    let words = ["continue", "web", "--as", "web-m2", "--yes"];
+    assert_eq!(there.does(&words).await, Ok(()));
+    assert!(there.has_work("web-m2"));
+    let new = start("web-m2");
+    assert_eq!((new.moves, new.kept, new.note), (None, None, None));
+    // It could be deleted now, and nobody does that.
+    set(&mut there, None);
+    assert_eq!(Starts::here().orphans().len(), 0);
+    there.hands_over(now()).await.expect("nothing to do");
+    assert_eq!(there.fakes.changes(), NOTHING);
+    assert_eq!(there.means("web-m2").await.as_deref(), Some("web-m2"));
+}

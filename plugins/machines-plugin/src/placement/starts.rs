@@ -1504,6 +1504,16 @@ impl Starts {
         })
     }
 
+    /// The user had work put onto this machine, which is one like any other from then on.
+    pub fn has_work(&self, provider: &str, id: &str) -> Result<(), String> {
+        self.follow(provider, id, |start| {
+            if start.moves.take().is_some() {
+                start.kept = None;
+                start.note = None;
+            }
+        })
+    }
+
     /// No work moves on to this machine, which is still there, for this reason. With `for_now`, somebody
     /// tries again to delete it.
     pub fn is_kept(&self, next: &Start, why: &str, for_now: bool) -> Result<(), String> {
