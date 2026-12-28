@@ -16,8 +16,6 @@ use std::{
 use toml::{Table, Value};
 
 const PLUGIN_ID: &str = "bcode.machines";
-/// How many of the default configuration files, the last ones, belong to the repository.
-const REPOSITORY_FILES: usize = 2;
 /// What a machine gets from this computer. `inherit = false` clears these of every earlier level.
 const SHARED: [&str; 9] = [
     "claude",
@@ -295,8 +293,11 @@ impl Settings {
     }
 
     fn load_with(overrides: &ConfigLoadOverrides) -> Result<Self, String> {
-        let users = bcode_config::load_config_from_paths_with_overrides(&user_files(), overrides)
-            .map_err(|error| error.to_string())?;
+        let users = bcode_config::load_config_from_paths_with_overrides(
+            &bcode_config::user_config_paths(),
+            overrides,
+        )
+        .map_err(|error| error.to_string())?;
         Self::read(&users)
     }
 
@@ -584,13 +585,6 @@ fn message(error: &toml::de::Error) -> String {
     error.message().to_owned()
 }
 
-/// The configuration files that are the user's own, and not a repository's.
-pub fn user_files() -> Vec<PathBuf> {
-    let mut paths = bcode_config::default_config_paths();
-    paths.truncate(paths.len().saturating_sub(REPOSITORY_FILES));
-    paths
-}
-
 /// What the user put over those files for this invocation.
 pub fn overrides() -> ConfigLoadOverrides {
     let mut overrides = ConfigLoadOverrides::from_environment();
@@ -822,19 +816,5 @@ mod tests {
             assert!(unknown.contains(part), "{unknown}");
         }
         assert!(!read("hours = \"two\"").contains("newer"));
-    }
-
-    #[test]
-    fn the_last_files_are_the_repositorys() {
-        let repository = tempfile::tempdir().expect("directory");
-        std::fs::create_dir(repository.path().join(".git")).expect("repository");
-        let paths = bcode_config::default_config_paths_from(repository.path());
-        let (users, repositorys) = paths.split_at(paths.len() - REPOSITORY_FILES);
-        assert!(
-            repositorys
-                .iter()
-                .all(|path| path.starts_with(repository.path()))
-        );
-        assert!(!users.iter().any(|path| path.starts_with(repository.path())));
     }
 }

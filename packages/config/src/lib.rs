@@ -21,7 +21,7 @@ pub use bcode_config_layers::{
     ConfigEnvironment, ConfigLoadOverrides, DEFAULT_CONFIG_FILE_NAME, ProcessConfigEnvironment,
     default_config_paths, default_config_paths_from, default_config_paths_from_with_environment,
     default_config_paths_with_environment, merge_config_values, model_profile_override_toml,
-    user_state::SavedTuiAppearance,
+    user_config_paths, user_state::SavedTuiAppearance,
 };
 pub mod shell_presentation;
 pub use shell_presentation::{

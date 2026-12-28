@@ -262,6 +262,25 @@ pub fn default_config_paths() -> Vec<PathBuf> {
     default_config_paths_with_environment(&ProcessConfigEnvironment)
 }
 
+/// Return the user's own default config paths in merge order, without a repository's.
+///
+/// They are for settings that a repository must not decide, such as what may cost money.
+#[must_use]
+pub fn user_config_paths() -> Vec<PathBuf> {
+    user_config_paths_with_environment(&ProcessConfigEnvironment)
+}
+
+fn user_config_paths_with_environment(environment: &impl ConfigEnvironment) -> Vec<PathBuf> {
+    let directory = if let Some(config_home) = environment.non_empty_var("XDG_CONFIG_HOME") {
+        PathBuf::from(config_home)
+    } else if let Some(home) = environment.non_empty_var("HOME") {
+        PathBuf::from(home).join(".config")
+    } else {
+        return Vec::new();
+    };
+    vec![directory.join("bcode").join(DEFAULT_CONFIG_FILE_NAME)]
+}
+
 /// Return default config paths in merge order for an explicit environment.
 #[must_use]
 pub fn default_config_paths_with_environment(environment: &impl ConfigEnvironment) -> Vec<PathBuf> {
@@ -286,21 +305,7 @@ pub fn default_config_paths_from_with_environment(
     start: &Path,
     environment: &impl ConfigEnvironment,
 ) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Some(config_home) = environment.non_empty_var("XDG_CONFIG_HOME") {
-        paths.push(
-            PathBuf::from(config_home)
-                .join("bcode")
-                .join(DEFAULT_CONFIG_FILE_NAME),
-        );
-    } else if let Some(home) = environment.non_empty_var("HOME") {
-        paths.push(
-            PathBuf::from(home)
-                .join(".config")
-                .join("bcode")
-                .join(DEFAULT_CONFIG_FILE_NAME),
-        );
-    }
+    let mut paths = user_config_paths_with_environment(environment);
     let root = discover_config_root(start).unwrap_or_else(|| start.to_path_buf());
     paths.push(root.join(DEFAULT_CONFIG_FILE_NAME));
     paths.push(root.join(".bcode").join(DEFAULT_CONFIG_FILE_NAME));
@@ -924,6 +929,11 @@ mod tests {
         let paths = default_config_paths_from_with_environment(start, &environment("/home/user"));
         assert_eq!(paths.len(), 3);
         assert_eq!(paths[0], Path::new("/home/user/.config/bcode/bcode.toml"));
+        // Those of the user alone have none of the project's.
+        let own = user_config_paths_with_environment(&environment("/home/user"));
+        assert_eq!(own, paths[..1]);
+        let nobodys = user_config_paths_with_environment(&environment(""));
+        assert_eq!(nobodys, Vec::<PathBuf>::new());
         let paths = default_config_paths_from_with_environment(start, &environment(""));
         assert!(
             paths.iter().all(|path| path.starts_with(start)),

@@ -686,7 +686,7 @@ pub fn read_text(path: &Path) -> Result<String, String> {
 fn settings(config: &MachinesConfig, overrides: &ConfigLoadOverrides) -> Result<Value, String> {
     let mut settings = if config.inherits() {
         bcode_config_layers::load_raw_layers::<bcode_config_layers::LayersError>(
-            &config::user_files(),
+            &bcode_config::user_config_paths(),
             overrides,
             |_, _| Ok(()),
         )
