@@ -68,7 +68,7 @@ fn let_time_pass(watch: &Watch) {
     });
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn only_a_machine_on_which_an_agent_works_is_looked_at_again() {
     let machines = Machines::new(["busy", "done", "waits"]);
     machines.agents("busy", &[working("Fix it")]);
@@ -100,7 +100,7 @@ async fn only_a_machine_on_which_an_agent_works_is_looked_at_again() {
     assert_eq!(round(&watch).await, Vec::<String>::new());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_machine_that_the_user_uses_is_looked_at_for_a_while() {
     let (_, _, watch) = watch(Machines::new(["web"]), false);
     round(&watch).await;
@@ -114,7 +114,7 @@ async fn a_machine_that_the_user_uses_is_looked_at_for_a_while() {
     assert!(watch.read(|seen| seen.machines[&web].next_look.is_some()));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn one_that_fell_asleep_since_the_last_list_is_not_woken() {
     let mut machines = Machines::new(["naps"]);
     let session = working("Fix it");
@@ -141,7 +141,7 @@ async fn one_that_fell_asleep_since_the_last_list_is_not_woken() {
     assert_eq!(reached(fakes), 0);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn the_conversation_of_one_that_is_left_alone_is_read_once() {
     let machines = Machines::new(["web"]);
     let session = finished("Fixed it");
@@ -164,7 +164,7 @@ async fn the_conversation_of_one_that_is_left_alone_is_read_once() {
     assert_eq!(read.lines().count(), before.lines().count() + 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn an_open_panel_leaves_those_that_sleep_or_are_off_alone() {
     let mut machines = Machines::new(["naps", "off"]);
     for machine in &mut machines.fake.machines {
@@ -187,7 +187,7 @@ async fn an_open_panel_leaves_those_that_sleep_or_are_off_alone() {
     assert_eq!(fakes.changes(), Vec::<String>::new());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn machines_that_never_sleep_are_looked_at_as_before() {
     let (_, fakes, watch) = watch(Machines::new(["web"]), true);
     round(&watch).await;
@@ -198,7 +198,7 @@ async fn machines_that_never_sleep_are_looked_at_as_before() {
     assert_eq!(reached(fakes), 1, "the connection is kept");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn fifty_machines_are_asked_some_at_a_time_and_shown_together() {
     let names: Vec<_> = (0..50).map(|n| format!("m{n}")).collect();
     let (_, fakes, watch) = watch(Machines::new(names.iter().map(|name| &**name)), true);

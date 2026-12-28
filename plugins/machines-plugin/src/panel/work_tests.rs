@@ -39,7 +39,7 @@ fn is_there(process: &str) -> bool {
     state.status.success() && !state.stdout.trim_ascii().starts_with(b"Z")
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_program_gets_its_input_and_tells_its_steps_and_result() {
     let works = Arc::<Works>::default();
     let work = works.begin("Trying".to_owned(), true);
@@ -55,7 +55,7 @@ async fn a_program_gets_its_input_and_tells_its_steps_and_result() {
     assert_eq!(done, Err("no room".to_owned()));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn cancelling_ends_everything_that_a_program_started() {
     let place = tempfile::tempdir().expect("directory");
     // What it started ignores the first signal, and the program itself is gone after it.
@@ -86,7 +86,7 @@ async fn cancelling_ends_everything_that_a_program_started() {
     assert!(!is_there(&inner));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn what_takes_long_goes_on_without_the_panel() {
     let place = tempfile::tempdir().expect("directory");
     let end = place.path().join("end");
@@ -122,7 +122,7 @@ async fn what_takes_long_goes_on_without_the_panel() {
     panic!("it did not tell that it finished");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn whoever_closes_the_panel_waits_for_an_answer_and_hears_of_a_failure() {
     let works = Arc::<Works>::default();
     let work = works.begin("Answering web".to_owned(), true);
