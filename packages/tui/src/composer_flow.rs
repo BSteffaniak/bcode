@@ -67,7 +67,8 @@ pub fn stage_root_submission(
         chat.app.clear_pending_submission(&message);
         return RootSubmission::MessageStaged(false);
     }
-    if chat.app.agent_is_starting() || chat.app.has_waiting_messages() {
+    if chat.app.agent_is_starting() || chat.app.has_waiting_messages() || chat.app.awaits_receipt()
+    {
         chat.app.clear_pending_submission(&message);
         chat.app.hold_message(message);
         return RootSubmission::MessageStaged(true);
@@ -110,8 +111,8 @@ fn works_without_agent(message: &str) -> bool {
 
 /// Send the oldest message that was written while the agent started, once the agent can take it.
 ///
-/// One goes out after the other: the next only when the agent, or its queue, has the last. If the
-/// agent turns out not to run, all go back to the composer.
+/// One goes out after the other: the next only when the agent answered that it, or its queue, has
+/// the last. If the agent turns out not to run, all go back to the composer.
 pub fn release_waiting_message(
     launch_working_directory: &std::path::Path,
     launch_options: super::TuiLaunchOptions,

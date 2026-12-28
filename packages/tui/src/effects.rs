@@ -2541,7 +2541,7 @@ pub struct SubmitMessageResult {
 }
 
 impl SubmitMessageResult {
-    const fn empty(session_id: SessionId) -> Self {
+    pub(crate) const fn empty(session_id: SessionId) -> Self {
         Self {
             session_id,
             created_session: None,

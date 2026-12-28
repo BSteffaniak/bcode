@@ -16,13 +16,19 @@ pub struct StartedAgent {
     pub target: Option<bcode_harness_models::HarnessSessionTarget>,
 }
 
+/// What was chosen for a conversation that has no session yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChosenAgent {
+    /// Name of the agent, such as "Claude Code".
+    pub label: String,
+    /// Name of the chosen model.
+    pub model: String,
+}
+
 /// One start that runs already.
 #[derive(Debug)]
 pub struct AgentStart {
-    /// Name of the agent, such as "Claude Code".
-    pub(crate) label: String,
-    /// Name of the chosen model.
-    pub(crate) model: String,
+    pub(crate) chosen: ChosenAgent,
     outcome: tokio::sync::oneshot::Receiver<Result<StartedAgent, String>>,
 }
 
@@ -42,8 +48,7 @@ impl AgentStart {
             let _ = sender.send(start.await);
         });
         Self {
-            label,
-            model,
+            chosen: ChosenAgent { label, model },
             outcome,
         }
     }
@@ -59,6 +64,8 @@ impl AgentStart {
 /// An agent's session, and what was written while it started.
 #[derive(Debug)]
 pub struct OpenedAgent {
+    /// What was chosen, to go on with if the session cannot be opened.
+    pub chosen: ChosenAgent,
     /// The session to open.
     pub started: StartedAgent,
     /// Text of the composer.

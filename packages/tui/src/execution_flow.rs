@@ -16,6 +16,9 @@ use std::{collections::BTreeMap, path::PathBuf};
 pub struct ExecutionPickerRequest {
     /// Conversation to retain when selection is cancelled or fails.
     pub session_id: Option<SessionId>,
+    /// The agent that could not be used in a conversation without a session. Whoever returns
+    /// there still has to choose, so that no text goes to Bcode's own agent instead.
+    pub unstarted: Option<Box<crate::agent_start::ChosenAgent>>,
     /// Unsubmitted input retained only when returning to this conversation.
     pub draft: String,
     /// Workspace for a newly selected backend.
@@ -26,6 +29,18 @@ pub struct ExecutionPickerRequest {
     pub current_effort: Option<String>,
     /// What the in-conversation switcher already decided, if anything.
     pub pending: Option<PendingSwitch>,
+}
+
+impl ExecutionPickerRequest {
+    /// The conversation that the request came from.
+    pub(crate) fn origin(&self) -> Opening {
+        match &self.unstarted {
+            Some(chosen) if self.session_id.is_none() => {
+                Opening::Unstarted(chosen.as_ref().clone())
+            }
+            _ => Opening::Session(self.session_id),
+        }
+    }
 }
 
 /// A decision made in the conversation's switcher that needs the terminal to carry out.
@@ -132,12 +147,7 @@ impl TerminalShell {
         options: crate::TuiLaunchOptions,
     ) -> Result<(), TuiError> {
         let opening = Box::pin(self.select_or_return(&request)).await?;
-        let keep = match &opening {
-            Opening::Session(session_id) => *session_id == request.session_id,
-            Opening::Agent(_) => request.session_id.is_none(),
-        };
-        let draft = keep.then_some(request.draft);
-        Box::pin(self.run_opening(opening, plugins, options, draft)).await
+        Box::pin(self.run_chosen(opening, request, plugins, options)).await
     }
 
     pub(crate) async fn select_execution(
@@ -168,7 +178,7 @@ impl TerminalShell {
                 }
             };
             match exit {
-                crate::SwitcherExit::Close => return Ok(Opening::Session(request.session_id)),
+                crate::SwitcherExit::Close => return Ok(request.origin()),
                 crate::SwitcherExit::Setup => {
                     // The conversation goes on, so that the setup offers no other start.
                     run_native_setup_in_shell(self, false, None).await?;
@@ -196,7 +206,7 @@ impl TerminalShell {
                 }
             }
             if self.stop_requested() {
-                return Ok(Opening::Session(request.session_id));
+                return Ok(request.origin());
             }
         }
     }

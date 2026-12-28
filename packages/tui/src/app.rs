@@ -3025,7 +3025,7 @@ impl BmuxApp {
                 .map(|model| model.model_id.clone());
         }
         if let Some(agent) = &self.starting_agent {
-            return Some(agent.model.clone());
+            return Some(agent.chosen.model.clone());
         }
         let model = self
             .session_view
@@ -5117,7 +5117,7 @@ impl BmuxApp {
             .or_else(|| {
                 self.starting_agent
                     .as_ref()
-                    .map(|agent| agent.label.as_str())
+                    .map(|agent| agent.chosen.label.as_str())
             })
     }
 

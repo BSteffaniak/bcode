@@ -158,6 +158,15 @@ impl Session {
     }
 }
 
+/// The record that the daemon claimed a submission for its agent, ahead of the agent's answer.
+pub fn delivery_claimed(session_id: SessionId, submission_id: &str, text: &str) -> SessionEvent {
+    Session {
+        id: session_id,
+        sequence: 0,
+    }
+    .claimed(submission_id, text)
+}
+
 #[test]
 fn a_managed_turn_replaces_its_sending_row_and_shows_native_progress() {
     let mut session = Session {

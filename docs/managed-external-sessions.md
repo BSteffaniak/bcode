@@ -988,11 +988,18 @@ Cancellation returns to the originating conversation without provider fallback.
 
 The new conversation opens at once and its agent starts behind it, exactly once. What is sent
 meanwhile waits in the client, because the daemon admits input only for a confirmed session, and
-goes out in order when the agent is ready. Until then the text is stored as the draft of the
-directory, so that closing Bcode does not lose it. A start that fails leaves the text in the
-composer and asks for another model; it never sends to Bcode's own agent instead. After an
-uncertain start, look in Sessions before choosing again. A start is not undone by leaving its
-conversation: the session that it created is in Sessions.
+goes out in order when the agent is ready. The next message goes out only on the receipt for the one
+before; that its delivery was recorded is not enough. If the agent refuses one, it and all later ones
+return to the composer, before what was written since. If a delivery is uncertain, only the later ones
+return. Until the agent is ready the text is stored as the draft of the directory, so that closing
+Bcode does not lose it.
+
+A start that fails, or a session that cannot be opened, leaves the text in a conversation that has no
+agent. It sends nothing until a model is chosen, also after the picker or Setup was closed without a
+choice; the text never goes to Bcode's own agent instead. After an uncertain start, look in Sessions
+before choosing again. Opening another conversation or closing Bcode wins over an agent that becomes
+ready at the same time. A start is not undone by leaving its conversation: the session that it created
+is in Sessions.
 
 ### Models that an agent listed last
 

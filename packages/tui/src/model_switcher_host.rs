@@ -298,6 +298,10 @@ fn hand_off(chat: &ActiveChat, state: &mut ChatLoopState, pending: PendingSwitch
     );
     state.execution_picker = Some(ExecutionPickerRequest {
         session_id: chat.attached_session_id(),
+        unstarted: chat
+            .app
+            .starting_agent()
+            .map(|agent| Box::new(agent.chosen.clone())),
         draft: chat.app.unsent_text().into_owned(),
         working_directory,
         current,
@@ -886,7 +890,10 @@ mod tests {
         chat.app = crate::app::BmuxApp::new_with_history(None, &[], &[]);
         chat.app.set_effective_keymap(keymap);
         chat.attachment = crate::session_flow::ChatSessionAttachment::Draft;
-        chat.app.begin_agent_start("Example".into(), "Model".into());
+        chat.app.begin_agent_start(crate::agent_start::ChosenAgent {
+            label: "Example".into(),
+            model: "Model".into(),
+        });
         chat.app.hold_message("first".into());
         chat.app.replace_composer_with("second");
         let mut state = ChatLoopState::new_access(None, None, None, false);
@@ -906,6 +913,11 @@ mod tests {
         let request = state.execution_picker.take().expect("handed off");
         assert_eq!(request.session_id, None);
         assert_eq!(request.draft, "first\n\nsecond");
+        // Going back without a choice still asks for one.
+        assert!(matches!(
+            request.origin(),
+            crate::terminal_shell::Opening::Unstarted(chosen) if chosen.label == "Example"
+        ));
         drop(chat);
     }
 }

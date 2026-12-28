@@ -7,6 +7,8 @@ use super::pending_submission::PendingSubmission;
 pub struct PendingSubmissions {
     items: Vec<PendingSubmission>,
     staged: Option<String>,
+    /// The message that waited and went out last, until the agent answered for it.
+    released: Option<bcode_session_models::SubmissionId>,
 }
 
 impl PendingSubmissions {
@@ -35,10 +37,10 @@ impl PendingSubmissions {
             .map(PendingSubmission::text)
     }
 
-    /// Stage the oldest waiting text, unless a submission is in flight: one after the other keeps
-    /// their order.
+    /// Stage the oldest waiting text, unless the agent still has to answer for the one before.
+    /// That its row is gone is no answer: the record of the delivery comes before the refusal.
     pub fn stage_waiting(&mut self) -> bool {
-        if self.sending().is_some() {
+        if self.released.is_some() {
             return false;
         }
         let Some(next) = self.items.iter_mut().find(|item| item.is_waiting()) else {
@@ -46,7 +48,21 @@ impl PendingSubmissions {
         };
         next.mark_sending();
         self.staged = Some(next.text().to_owned());
+        self.released = Some(next.id().clone());
         true
+    }
+
+    /// The message that waited and is on its way.
+    #[must_use]
+    pub const fn released(&self) -> Option<&bcode_session_models::SubmissionId> {
+        self.released.as_ref()
+    }
+
+    /// The agent answered for `id`, or never will.
+    pub fn settle_released(&mut self, id: &bcode_session_models::SubmissionId) {
+        if self.released.as_ref() == Some(id) {
+            self.released = None;
+        }
     }
 
     /// The newest submission in flight, which is the staged one if any is staged.
@@ -140,15 +156,19 @@ mod tests {
         assert!(pending.stage_waiting());
         assert_eq!(pending.take_staged(), "same");
         assert!(!pending.stage_waiting(), "one is on its way");
+        let first = pending.sending().unwrap().id().clone();
         // The first is confirmed by its text; the equal one still waits.
         pending.remove("same");
         assert_eq!(pending.waiting().collect::<Vec<_>>(), ["same", "last"]);
+        assert!(!pending.stage_waiting(), "the agent has not answered yet");
+        pending.settle_released(&first);
         assert!(pending.stage_waiting());
         let id = pending.sending().unwrap().id().clone();
         pending.mark_queued_id(&id);
+        pending.settle_released(&id);
         assert!(pending.stage_waiting(), "the agent's queue has the second");
         assert_eq!(pending.take_staged(), "last");
         assert_eq!(pending.waiting().count(), 0);
-        assert!(!pending.stage_waiting() && pending.take_waiting().is_empty());
+        assert_eq!(pending.take_waiting(), [] as [String; 0]);
     }
 }
