@@ -4,7 +4,7 @@ expression: screen(&mut panel)
 ---
  Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished  ● 1 ◐ 1 ○ 1 ■ 1              ● live
  boat.dev 38h left, la╭ Keys and symbols ────────────────────────────────────────────────────────╮
-┌ 10 machines by state│  Answer an agent                                                       ┃ │─────────────────────┐
+┌ 10 machines, 9 on, b│  Answer an agent                                                       ┃ │─────────────────────┐
 │ needs somebody 6    │    a          Allow what the agent asks for                            ┃ │l                    │
 │  ? cart             │    A          Allow it, now and from now on                            ┃ │· ~/shop             │
 │    shell: cargo publ│    d          Deny it                                                  ┃ │s in 3h 20m          │

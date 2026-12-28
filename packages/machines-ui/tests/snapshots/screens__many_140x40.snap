@@ -4,7 +4,7 @@ expression: "screen(&mut cart((width, height)))"
 ---
  Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished  ● 1 ◐ 1 ○ 1 ■ 1                                  ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
-┌ 10 machines by state ─────────────────────────────────────────────────────┐┌ cart ───────────────────────────────────────────────────────┐
+┌ 10 machines, 9 on, by state ──────────────────────────────────────────────┐┌ cart ───────────────────────────────────────────────────────┐
 │  Machine           State       Now                        For  Left  Disk ││ ? needs you  Fix the cart total                             │
 │ needs somebody 6                                                          ││ claude-code · opus · fix/cart · ~/shop                      │
 │  ? cart            needs you   shell: cargo publish --d…   4m    3h       ││ boat.dev · rust · 4 cpu · stops in 3h 20m                   │

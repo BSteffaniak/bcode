@@ -4,7 +4,7 @@ expression: screen(&mut panel)
 ---
  Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished  ● 1 ◐ 1 ○ 1 ■ 1                                  ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
-┌ 10 machines by state ─────────────────────────────────────────────────────┐┌ search ─────────────────────────────────────────────────────┐
+┌ 10 machines, 9 on, by state ──────────────────────────────────────────────┐┌ search ─────────────────────────────────────────────────────┐
 │  Machine           State       Now                        For  Left  Disk ││ ● working  Add a search field                               │
 │ needs somebody 6                                                          ││ claude-code · opus · fix/search · ~/shop                    │
 │  ? cart            needs you   shell: cargo publish --d…   4m    3h       ││ boat.dev · rust · 4 cpu · stops in 3h 20m                   │

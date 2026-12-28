@@ -4,7 +4,7 @@ expression: "screen(&mut cart((width, height)))"
 ---
  Machines ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1                            ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
-┌ 10 machines by state ────────────────────────────────────────────────────────┐
+┌ 10 machines, 9 on, by state ─────────────────────────────────────────────────┐
 │  Machine            State       Now                          For  Left  Disk │
 │ needs somebody 6                                                             │
 │  ? cart             needs you   shell: cargo publish --dry…   4m    3h       │

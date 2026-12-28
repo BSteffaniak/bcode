@@ -125,7 +125,7 @@ impl<'a> Frame<'a> {
                         .count(),
                     "machine",
                 )),
-                Span::raw(" by "),
+                Span::raw(format!(", {} on, by ", machines_on(ui))),
                 Span::raw(ui.grouping.label()),
                 Span::raw(" "),
             ]),
@@ -176,6 +176,18 @@ impl<'a> Frame<'a> {
             .iter()
             .filter(move |(id, _)| !covered || id.starts_with("machines.dialog"))
     }
+}
+
+/// How many of the listed machines are on, whatever their agents do.
+fn machines_on(ui: &MachinesUi) -> usize {
+    ui.rows
+        .iter()
+        .filter_map(|row| match row {
+            Row::Machine { machine, .. } => ui.fleet.machines.get(*machine),
+            _ => None,
+        })
+        .filter(|machine| !machine.life.is_off() && machine.life != Life::Failed)
+        .count()
 }
 
 fn chips(ui: &MachinesUi, clicks: &mut Vec<(String, Click)>) -> Vec<Chip> {

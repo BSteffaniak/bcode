@@ -4,7 +4,7 @@ expression: screen(&mut stale)
 ---
  Machines ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1                              ! offline, as of <1m ago
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
-┌ 10 machines by state ───────────────────────────────┐┌ cart ─────────────────────────────────────┐
+┌ 10 machines, 9 on, by state ────────────────────────┐┌ cart ─────────────────────────────────────┐
 │ needs somebody 6                                   ┃││ ? needs you  Fix the cart total           │
 │  ? cart                               needs you 4m ┃││ claude-code · opus · fix/cart · ~/shop    │
 │    shell: cargo publish --dry-run --package shop-c…┃││ boat.dev · rust · 4 cpu · stops in 3h 20m │
