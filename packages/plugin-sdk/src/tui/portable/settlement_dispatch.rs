@@ -184,6 +184,8 @@ impl AuthorFrontend {
             | Request::EditStatus { resource }
             | Request::NavigationFinished { resource, .. }
             | Request::PageMessage { resource, .. }
+            | Request::ShowInteraction { resource, .. }
+            | Request::TakeInteractionInput { resource }
             | Request::Effects { resource } => Some(*resource),
             _ => None,
         };

@@ -21,6 +21,7 @@ use bmux_tui::{
     geometry::Rect,
     paint::PaintCx,
 };
+use bmux_tui_runtime::InvalidationSignal;
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::{
@@ -34,13 +35,13 @@ type HostBinding = Arc<Mutex<Option<bmux_plugin_sdk::definition::PluginHostServi
 /// What dynamically loaded frontends answer on workers, beside their registries.
 #[derive(Clone, Default)]
 pub struct RemoteFrontends {
-    ready: bmux_tui_runtime::InvalidationSignal,
+    ready: InvalidationSignal,
     status: Arc<Mutex<std::collections::BTreeMap<String, Arc<super::status::RemoteStatus>>>>,
     composer: Arc<Mutex<std::collections::BTreeMap<String, Arc<super::composer::RemoteComposer>>>>,
 }
 impl RemoteFrontends {
     /// Requested whenever an answer waits for the frame loop.
-    pub(super) const fn ready(&self) -> &bmux_tui_runtime::InvalidationSignal {
+    pub(super) const fn ready(&self) -> &InvalidationSignal {
         &self.ready
     }
 
@@ -346,6 +347,7 @@ impl PortableFrontendAdapter for DynamicFrontendAdapter {
                 return Err("selected frontend did not declare a registry".to_owned());
             };
             if declaration.surfaces.len() > 128
+                || declaration.interactions.len() > 128
                 || declaration.commands.len() > 128
                 || declaration.composer.len() > 128
                 || declaration.actions.len() > 1024
@@ -384,11 +386,14 @@ impl PortableFrontendAdapter for DynamicFrontendAdapter {
                 .map_err(|_| "frontend bindings unavailable")?
                 .get(&descriptor.plugin_id)
                 .cloned();
+            let mut interactions = declaration.interactions;
             for kind in declaration.surfaces {
                 if kind.is_empty() || kind.len() > 256 || !seen.insert(kind.clone()) {
                     return Err("invalid or duplicate selected surface kind".to_owned());
                 }
                 registry.register_factory(Box::new(Factory {
+                    interaction: interactions.remove(&kind),
+                    ready: self.remote.ready.clone(),
                     kind,
                     owner: owner.clone(),
                     runtime: self.runtime.clone(),
@@ -445,25 +450,49 @@ struct Factory {
     correlated: Option<Arc<CorrelatedFrontend>>,
     binding: Option<HostBinding>,
     kind: String,
+    /// The interaction kind that the surface presents durably.
+    interaction: Option<String>,
     owner: ProductExtensions,
     runtime: tokio::runtime::Handle,
     view: Arc<RetainedFrontend>,
     actions: Vec<keymap::KeymapAction>,
+    ready: InvalidationSignal,
 }
 impl PluginTuiSurfaceFactory for Factory {
     fn surface_kind(&self) -> &str {
         &self.kind
     }
+    fn canonical_interaction_kind(&self) -> Option<&str> {
+        self.interaction.as_deref()
+    }
+    fn open_canonical(&self, snapshot: serde_json::Value) -> PluginTuiSurfaceFuture {
+        let Some(kind) = self.interaction.clone() else {
+            return Box::pin(async { Err("canonical terminal adapter unavailable".into()) });
+        };
+        self.open_remote(
+            wire::Request::OpenInteraction { kind, snapshot },
+            Some(RemoteInteraction::default()),
+        )
+    }
     fn open(&self, request: PluginTuiSurfaceOpenRequest) -> PluginTuiSurfaceFuture {
-        let owner = self.owner.clone();
         let kind = self.kind.clone();
+        self.open_remote(wire::Request::Open { kind, request }, None)
+    }
+}
+impl Factory {
+    fn open_remote(
+        &self,
+        request: wire::Request,
+        interaction: Option<RemoteInteraction>,
+    ) -> PluginTuiSurfaceFuture {
+        let owner = self.owner.clone();
+        let ready = self.ready.clone();
         let view = Arc::clone(&self.view);
         let runtime = self.runtime.clone();
         let actions = self.actions.clone();
         let binding = self.binding.clone();
         let correlated = self.correlated.clone();
         Box::pin(async move {
-            let request = wire::Request::Open { kind, request };
             let (opened, opening) = if let Some(session) = &correlated {
                 session.execute(request).await
             } else {
@@ -512,6 +541,7 @@ impl PluginTuiSurfaceFactory for Factory {
                     local,
                     view: Arc::clone(&view),
                     stopped: Arc::clone(&stopped),
+                    ready,
                 },
                 receive,
                 completed,
@@ -527,6 +557,10 @@ impl PluginTuiSurfaceFactory for Factory {
                 completions,
                 revision: None,
                 projection: None,
+                projection_offset: 0,
+                interaction,
+                sent_events: VecDeque::new(),
+                ignored_events: VecDeque::new(),
                 viewport: None,
                 destination: Rect::new(0, 0, 0, 0),
                 actions,
@@ -565,6 +599,14 @@ struct SurfaceProxy {
     completions: mpsc::Receiver<Completion>,
     revision: Option<u64>,
     projection: Option<wire::Projection>,
+    /// First logical row that `projection` shows.
+    projection_offset: u16,
+    /// The durable interaction it presents.
+    interaction: Option<RemoteInteraction>,
+    /// The events of input that was not answered yet, oldest first.
+    sent_events: VecDeque<Event>,
+    /// Those of them that the frontend ignored and the host did not take back yet.
+    ignored_events: VecDeque<Event>,
     viewport: Option<wire::Viewport>,
     destination: Rect,
     actions: Vec<keymap::KeymapAction>,
@@ -580,6 +622,21 @@ struct SurfaceProxy {
     edit_result: Option<PluginTuiFocusedTextFieldEditResult>,
     updates: Option<PluginTuiSurfaceUpdateReceiver>,
     stopped: Arc<AtomicBool>,
+}
+
+/// The host's end of a durable interaction that a surface presents.
+#[derive(Default)]
+struct RemoteInteraction {
+    /// A recorded state that did not fit into the worker's queue. Nothing else about the
+    /// interaction is sent before it.
+    snapshot: Option<serde_json::Value>,
+    /// An input that arrived and was not handed over.
+    taken: Option<bcode_tool::InteractionInput>,
+    /// Whether an input is asked for and the answer has not arrived.
+    asked: bool,
+    /// Whether the frontend may have input: something reached the surface since the last
+    /// answer that there is none.
+    may_have_input: bool,
 }
 
 type WorkerResult = Result<wire::Response, String>;
@@ -1150,10 +1207,13 @@ struct Completion {
     result: WorkerResult,
     received: oneshot::Sender<()>,
     effects: Option<Arc<CompletionEffectRecord>>,
+    /// The first logical row that was asked for, of a projection.
+    logical_row_offset: u16,
 }
 
 enum CompletionSlot {
-    Stream(mpsc::OwnedPermit<Completion>),
+    /// Collected by the surface when the frame loop gets to it, which the signal asks for.
+    Stream(mpsc::OwnedPermit<Completion>, InvalidationSignal),
     Direct(oneshot::Sender<Completion>),
 }
 
@@ -1161,6 +1221,7 @@ impl CompletionSlot {
     async fn reserve(
         completed: &mpsc::Sender<Completion>,
         direct: Option<oneshot::Sender<Completion>>,
+        ready: &InvalidationSignal,
     ) -> Option<Self> {
         if let Some(direct) = direct {
             return (!direct.is_closed()).then_some(Self::Direct(direct));
@@ -1170,37 +1231,46 @@ impl CompletionSlot {
             .reserve_owned()
             .await
             .ok()
-            .map(Self::Stream)
+            .map(|permit| Self::Stream(permit, ready.clone()))
     }
 
     async fn deliver(self, result: WorkerResult) {
-        self.deliver_correlated(result, None).await;
+        self.deliver_correlated(result, None, 0).await;
     }
 
     async fn deliver_correlated(
         self,
         result: WorkerResult,
         effects: Option<Arc<CompletionEffectRecord>>,
+        logical_row_offset: u16,
     ) {
         if let Some(record) = effects.as_ref() {
             monitor_completion(Arc::clone(record));
         }
         let (received, receipt) = oneshot::channel();
+        // A surface that is gone needs no picture of it. Everything else may be an effect.
+        let observation = effects.is_none()
+            && matches!(
+                result,
+                Ok(wire::Response::Projection(_) | wire::Response::Applied)
+            );
         let completion = Completion {
             result: result.clone(),
             received,
             effects,
+            logical_row_offset,
         };
         match self {
-            Self::Stream(permit) => {
+            Self::Stream(permit, ready) => {
                 permit.send(completion);
+                ready.request();
             }
             Self::Direct(sender) => {
                 let _ = sender.send(completion);
             }
         }
         drop(result);
-        if receipt.await.is_err() {
+        if receipt.await.is_err() && !observation {
             // Observation ended, not execution authority. Keep the result and worker's
             // owner resident until an explicit settlement path can reconcile them.
             std::future::pending::<()>().await;
@@ -1259,6 +1329,13 @@ fn retain_action(
     Ok(())
 }
 
+/// Close a surface whose frontend stopped.
+fn unavailable() -> PluginTuiAction {
+    PluginTuiAction::Close {
+        outcome: serde_json::to_value(wire::SurfaceFailure::FrontendUnavailable).ok(),
+    }
+}
+
 struct SurfaceExecution {
     owner: ProductExtensions,
     correlated: Option<Arc<CorrelatedFrontend>>,
@@ -1266,6 +1343,7 @@ struct SurfaceExecution {
     local: EmbeddedResourceId,
     view: Arc<RetainedFrontend>,
     stopped: Arc<AtomicBool>,
+    ready: InvalidationSignal,
 }
 
 async fn worker(
@@ -1280,6 +1358,7 @@ async fn worker(
         local,
         view,
         stopped,
+        ready,
     } = execution;
     let mut viewport = None;
     let mut bindings = wire::Bindings::default();
@@ -1294,18 +1373,21 @@ async fn worker(
                 request: wire::Request::Prepare { resource: remote, viewport: viewport.clone().expect("guarded"), bindings: bindings.clone() }, completion: None,
             },
         };
-        let Some(completion) = CompletionSlot::reserve(&completed, direct).await else {
+        let Some(completion) = CompletionSlot::reserve(&completed, direct, &ready).await else {
             break;
         };
         if stopped.load(Ordering::Acquire) {
             break;
         }
+        let preparing = matches!(request, wire::Request::Prepare { .. });
+        let mut logical_row_offset = 0;
         if let wire::Request::Prepare {
             viewport: next,
             bindings: next_bindings,
             ..
         } = &request
         {
+            logical_row_offset = next.logical_row_offset;
             viewport = Some(next.clone());
             bindings = next_bindings.clone();
         }
@@ -1317,7 +1399,7 @@ async fn worker(
             };
             let (result, effects) = deliver_input(&display, request, &mut executor).await;
             let failed = result.is_err();
-            completion.deliver_correlated(result, effects).await;
+            completion.deliver_correlated(result, effects, 0).await;
             if failed {
                 break;
             }
@@ -1351,13 +1433,20 @@ async fn worker(
                 })
                 .map(|_| wire::Response::Projection(projection.clone()));
         }
+        if preparing && effects.is_none() && matches!(result, Ok(wire::Response::Applied)) {
+            // Nothing changed, so there is nothing to collect.
+            continue;
+        }
         let failed = result.is_err();
-        completion.deliver_correlated(result, effects).await;
+        completion
+            .deliver_correlated(result, effects, logical_row_offset)
+            .await;
         if failed {
             break;
         } // ambiguous mutations are never silently replayed
     }
     stopped.store(true, Ordering::Release);
+    ready.request();
     let _ = view.apply(EmbeddedSurfaceRequest::Destroy { resource: local });
     close_surface(&owner, correlated, remote).await;
 }
@@ -1603,6 +1692,7 @@ impl SurfaceProxy {
                 result,
                 received,
                 effects,
+                logical_row_offset,
             }) = self.completions.try_recv()
             else {
                 break;
@@ -1626,8 +1716,29 @@ impl SurfaceProxy {
                         self.queue_action(projection.action.clone());
                     }
                     self.projection = Some(*projection);
+                    self.projection_offset = logical_row_offset;
                 }
-                Ok(wire::Response::Event(result)) => self.queue_completion(result.action, token),
+                Ok(wire::Response::Event(result)) => {
+                    let event = self.sent_events.pop_front();
+                    if result.outcome == EventOutcome::Ignored
+                        && matches!(result.action, PluginTuiAction::None)
+                        && let Some(event) = event
+                    {
+                        if self.ignored_events.len() >= INPUT_BACKLOG_CAPACITY {
+                            self.ignored_events.pop_front();
+                        }
+                        self.ignored_events.push_back(event);
+                    }
+                    self.queue_completion(result.action, token);
+                }
+                Ok(wire::Response::InteractionInput(input)) => {
+                    if let Some(interaction) = &mut self.interaction {
+                        interaction.asked = false;
+                        interaction.may_have_input |= input.is_some();
+                        interaction.taken = input;
+                    }
+                    self.queue_completion(PluginTuiAction::None, token);
+                }
                 Ok(wire::Response::Edit(result)) => {
                     if self.edit_pending {
                         self.edit_remote_pending =
@@ -1643,6 +1754,7 @@ impl SurfaceProxy {
                 }
                 Ok(wire::Response::EditStatus(result)) => {
                     self.edit_poll_pending = false;
+                    self.input_reached_surface();
                     if self.edit_pending {
                         self.edit_result = result;
                         if let Some(token) = token {
@@ -1652,7 +1764,7 @@ impl SurfaceProxy {
                 }
                 Ok(wire::Response::Action(action)) => self.queue_completion(action, token),
                 Ok(wire::Response::Stale { revision }) => self.fail_input(
-                    wire::InputDeliveryFailure::FrontendInputReplayExhausted {
+                    wire::SurfaceFailure::FrontendInputReplayExhausted {
                         attempts: MAX_INPUT_REPLAYS,
                         revision,
                     },
@@ -1667,6 +1779,31 @@ impl SurfaceProxy {
             let _ = received.send(());
         }
     }
+    /// Whatever reaches the surface may leave input for the interaction.
+    const fn input_reached_surface(&mut self) {
+        if let Some(interaction) = &mut self.interaction {
+            interaction.may_have_input = true;
+        }
+    }
+    /// Send the recorded state that waits for room in the worker's queue. Returns whether none
+    /// waits any more.
+    fn send_snapshot(&mut self) -> bool {
+        let Some(snapshot) = self
+            .interaction
+            .as_mut()
+            .and_then(|interaction| interaction.snapshot.take())
+        else {
+            return true;
+        };
+        let sent = self.enqueue(wire::Request::ShowInteraction {
+            resource: self.remote,
+            snapshot: snapshot.clone(),
+        });
+        if !sent && let Some(interaction) = &mut self.interaction {
+            interaction.snapshot = Some(snapshot);
+        }
+        sent
+    }
     fn queue_action(&mut self, action: PluginTuiAction) {
         self.queue_completion(action, None);
     }
@@ -1674,7 +1811,7 @@ impl SurfaceProxy {
     /// Later input would apply out of order, so the surface stops accepting input.
     fn fail_input(
         &mut self,
-        failure: wire::InputDeliveryFailure,
+        failure: wire::SurfaceFailure,
         token: Option<FrontendEffectResponsibility>,
     ) {
         self.input_backlog.clear();
@@ -1712,7 +1849,7 @@ impl SurfaceProxy {
         };
         if self.input_backlog.len() >= INPUT_BACKLOG_CAPACITY {
             self.fail_input(
-                wire::InputDeliveryFailure::FrontendInputBacklogExceeded {
+                wire::SurfaceFailure::FrontendInputBacklogExceeded {
                     capacity: INPUT_BACKLOG_CAPACITY,
                 },
                 None,
@@ -1836,6 +1973,7 @@ impl SurfaceProxy {
             return PluginTuiEventResult::consumed();
         };
         let bindings = capture_bindings(host, &self.actions, Some(event));
+        let original = event.clone();
         let mut event = event.clone();
         if let Event::Mouse(mouse) = &mut event {
             if !self.destination.contains(mouse.position) {
@@ -1851,6 +1989,8 @@ impl SurfaceProxy {
             bindings,
             focused,
         });
+        self.sent_events.push_back(original);
+        self.input_reached_surface();
         PluginTuiEventResult {
             outcome: EventOutcome::Handled,
             action: PluginTuiAction::None,
@@ -1858,6 +1998,50 @@ impl SurfaceProxy {
     }
 }
 impl PluginTuiSurface for SurfaceProxy {
+    fn remote_state(&self) -> Option<bcode_plugin_sdk::tui::RemoteSurfaceState> {
+        use bcode_plugin_sdk::tui::RemoteSurfaceState;
+        Some(if self.projection.is_some() {
+            RemoteSurfaceState::Shown
+        } else {
+            RemoteSurfaceState::Opening
+        })
+    }
+    fn take_ignored_event(&mut self) -> Option<Event> {
+        self.ignored_events.pop_front()
+    }
+    fn take_canonical_input(&mut self) -> Option<bcode_tool::InteractionInput> {
+        self.collect();
+        let sent = self.send_snapshot();
+        let interaction = self.interaction.as_mut()?;
+        if let Some(input) = interaction.taken.take() {
+            return Some(input);
+        }
+        // Behind every input sent before, so that its answer covers them.
+        let ask = sent
+            && interaction.may_have_input
+            && !interaction.asked
+            && self.input_backlog.is_empty();
+        if ask
+            && self.enqueue(wire::Request::TakeInteractionInput {
+                resource: self.remote,
+            })
+            && let Some(interaction) = &mut self.interaction
+        {
+            interaction.asked = true;
+            interaction.may_have_input = false;
+        }
+        None
+    }
+    /// The frontend checks the snapshot when it arrives there; one it rejects ends the surface.
+    fn apply_canonical_snapshot(&mut self, snapshot: serde_json::Value) -> Result<(), String> {
+        let interaction = self
+            .interaction
+            .as_mut()
+            .ok_or("canonical terminal presentation unsupported")?;
+        interaction.snapshot = Some(snapshot);
+        self.send_snapshot();
+        Ok(())
+    }
     fn take_completion_responsibility(
         &mut self,
     ) -> Result<Option<Box<dyn FrontendCompletionResponsibility>>, CompletionResponsibilityError>
@@ -1899,7 +2083,10 @@ impl PluginTuiSurface for SurfaceProxy {
         self.prepare(area, offset, None);
         if let Some(revision) = self.revision
             && self.projection.as_ref().is_some_and(|projection| {
-                projection.scene.width == area.width && projection.scene.height == area.height
+                // The next picture is on its way when the size changed. Until it arrives, the
+                // rows that did not move show what they showed.
+                projection.scene.width == area.width
+                    && (projection.scene.height == area.height || self.projection_offset == offset)
             })
         {
             let _ = self.view.paint((self.local, 1, revision), area, 0, cx);
@@ -2003,6 +2190,7 @@ impl PluginTuiSurface for SurfaceProxy {
             })
         {
             self.edit_pending = true;
+            self.input_reached_surface();
             return PluginTuiFocusedTextFieldEditResult {
                 event: PluginTuiEventResult::consumed(),
                 edit_result: FocusedTextFieldEditResult::Pending,
@@ -2107,9 +2295,7 @@ impl PluginTuiSurface for SurfaceProxy {
             return action;
         }
         if self.stopped.load(Ordering::Acquire) {
-            return PluginTuiAction::Close {
-                outcome: Some(serde_json::json!({"status":"frontend_unavailable"})),
-            };
+            return unavailable();
         }
         if self.projection.is_some() {
             host.request_redraw();
@@ -2127,9 +2313,7 @@ impl PluginTuiSurface for SurfaceProxy {
                 return action;
             }
             if self.stopped.load(Ordering::Acquire) {
-                return PluginTuiAction::Close {
-                    outcome: Some(serde_json::json!({"status":"frontend_unavailable"})),
-                };
+                return unavailable();
             }
             let (send, receive) = oneshot::channel();
             let work = Work {
@@ -2144,9 +2328,7 @@ impl PluginTuiSurface for SurfaceProxy {
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     self.view.display_failed();
                     self.stopped.store(true, Ordering::Release);
-                    return PluginTuiAction::Close {
-                        outcome: Some(serde_json::json!({"status":"frontend_unavailable"})),
-                    };
+                    return unavailable();
                 }
             }
             let mut receive = receive;
@@ -2161,6 +2343,7 @@ impl PluginTuiSurface for SurfaceProxy {
                 result: Ok(wire::Response::Action(action)),
                 received,
                 effects,
+                logical_row_offset: _,
             }) = completion
             {
                 let Ok(token) = effects.map(|record| record.take_handoff()).transpose() else {
@@ -2180,9 +2363,7 @@ impl PluginTuiSurface for SurfaceProxy {
             } else {
                 self.view.display_failed();
                 self.stopped.store(true, Ordering::Release);
-                PluginTuiAction::Close {
-                    outcome: Some(serde_json::json!({"status":"frontend_unavailable"})),
-                }
+                unavailable()
             }
         })
     }
@@ -2900,8 +3081,9 @@ mod retention_tests {
     #[tokio::test]
     async fn completion_capacity_blocks_dispatch_until_observation() {
         let (send, mut receive) = mpsc::channel(1);
-        let mut first = Some(CompletionSlot::reserve(&send, None).await.unwrap());
-        let mut reserve = Box::pin(CompletionSlot::reserve(&send, None));
+        let ready = super::InvalidationSignal::default();
+        let mut first = Some(CompletionSlot::reserve(&send, None, &ready).await.unwrap());
+        let mut reserve = Box::pin(CompletionSlot::reserve(&send, None, &ready));
         assert!(
             std::future::poll_fn(|cx| {
                 std::task::Poll::Ready(reserve.as_mut().poll(cx).is_pending())
@@ -2918,6 +3100,7 @@ mod retention_tests {
             result,
             received,
             effects: _effects,
+            logical_row_offset: _,
         } = receive.recv().await.unwrap();
         assert!(matches!(
             result,
@@ -2940,7 +3123,9 @@ mod retention_tests {
         let released = Arc::new(AtomicBool::new(false));
         let owner = Owner(Arc::clone(&released));
         let (send, receive) = mpsc::channel(1);
-        let slot = CompletionSlot::reserve(&send, None).await.unwrap();
+        let slot = CompletionSlot::reserve(&send, None, &super::InvalidationSignal::default())
+            .await
+            .unwrap();
         let delivery = tokio::spawn(async move {
             slot.deliver(Ok(wire::Response::Action(PluginTuiAction::Close {
                 outcome: Some(serde_json::json!("committed")),
@@ -2952,7 +3137,11 @@ mod retention_tests {
         tokio::task::yield_now().await;
         assert!(!delivery.is_finished());
         assert!(!released.load(Ordering::Acquire));
-        assert!(CompletionSlot::reserve(&send, None).await.is_none());
+        assert!(
+            CompletionSlot::reserve(&send, None, &super::InvalidationSignal::default())
+                .await
+                .is_none()
+        );
         // Explicit test teardown only; production does not abort retained delivery.
         delivery.abort();
         assert!(delivery.await.unwrap_err().is_cancelled());
@@ -2963,7 +3152,11 @@ mod retention_tests {
         let (send, _receive) = mpsc::channel(1);
         let (direct, observer) = oneshot::channel();
         drop(observer);
-        assert!(CompletionSlot::reserve(&send, Some(direct)).await.is_none());
+        assert!(
+            CompletionSlot::reserve(&send, Some(direct), &super::InvalidationSignal::default())
+                .await
+                .is_none()
+        );
     }
 
     #[test]
@@ -3291,6 +3484,8 @@ mod input_replay_tests {
             .await
             .unwrap();
             let surface = Factory {
+                interaction: None,
+                ready: super::InvalidationSignal::default(),
                 correlated: None,
                 binding: None,
                 kind: "recording".to_owned(),
@@ -3442,11 +3637,11 @@ mod input_replay_tests {
         })
         .await
         .expect("exhausted replay must be visible");
-        let failure: wire::InputDeliveryFailure =
+        let failure: wire::SurfaceFailure =
             serde_json::from_value(outcome.expect("typed outcome")).unwrap();
         assert!(matches!(
             failure,
-            wire::InputDeliveryFailure::FrontendInputReplayExhausted { attempts, .. }
+            wire::SurfaceFailure::FrontendInputReplayExhausted { attempts, .. }
                 if attempts == MAX_INPUT_REPLAYS
         ));
         assert_eq!(harness.recorded(), Vec::<char>::new());

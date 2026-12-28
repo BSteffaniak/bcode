@@ -113,6 +113,9 @@ impl Request {
         match self {
             Self::Describe => contract::OP_DESCRIBE,
             Self::Open { .. } => contract::OP_OPEN,
+            Self::OpenInteraction { .. } => contract::OP_OPEN_INTERACTION,
+            Self::ShowInteraction { .. } => contract::OP_SHOW_INTERACTION,
+            Self::TakeInteractionInput { .. } => contract::OP_TAKE_INTERACTION_INPUT,
             Self::Prepare { .. } => contract::OP_PREPARE,
             Self::Input { .. } => contract::OP_INPUT,
             Self::Update { .. } => contract::OP_UPDATE,
@@ -147,6 +150,33 @@ impl Request {
                         request: json(request)?,
                     },
                 })
+            }
+            Self::OpenInteraction { kind, snapshot } => {
+                endpoint_extension_call::<client::OpenInteractionEndpoint>(
+                    &client::OpenInteractionRequest {
+                        request: contract::OpenInteractionRequest {
+                            kind: kind.clone(),
+                            snapshot: snapshot.clone(),
+                        },
+                    },
+                )
+            }
+            Self::ShowInteraction { resource, snapshot } => {
+                endpoint_extension_call::<client::ShowInteractionEndpoint>(
+                    &client::ShowInteractionRequest {
+                        request: contract::InteractionSnapshotRequest {
+                            resource: (*resource).into(),
+                            snapshot: snapshot.clone(),
+                        },
+                    },
+                )
+            }
+            Self::TakeInteractionInput { resource } => {
+                endpoint_extension_call::<client::TakeInteractionInputEndpoint>(
+                    &client::TakeInteractionInputRequest {
+                        resource: (*resource).into(),
+                    },
+                )
             }
             Self::Prepare {
                 resource,
@@ -357,6 +387,31 @@ impl Request {
                 document: std::sync::Arc::new(call.document.into()),
             })
         } else {
+            Self::decode_interaction(operation, frame)
+        }
+    }
+
+    /// The calls about a durable interaction.
+    fn decode_interaction(operation: &str, frame: &[u8]) -> Option<Self> {
+        let is = |endpoint: bmux_plugin_sdk::OperationId| operation == endpoint.as_str();
+        if is(contract::OP_OPEN_INTERACTION) {
+            let call = decoded::<client::OpenInteractionEndpoint>(frame)?.request;
+            Some(Self::OpenInteraction {
+                kind: call.kind,
+                snapshot: call.snapshot,
+            })
+        } else if is(contract::OP_SHOW_INTERACTION) {
+            let call = decoded::<client::ShowInteractionEndpoint>(frame)?.request;
+            Some(Self::ShowInteraction {
+                resource: call.resource.into_inner(),
+                snapshot: call.snapshot,
+            })
+        } else if is(contract::OP_TAKE_INTERACTION_INPUT) {
+            let call = decoded::<client::TakeInteractionInputEndpoint>(frame)?;
+            Some(Self::TakeInteractionInput {
+                resource: call.resource.into_inner(),
+            })
+        } else {
             None
         }
     }
@@ -461,6 +516,7 @@ impl Response {
             Self::Descriptor(descriptor) if is(contract::OP_DESCRIBE) => {
                 endpoint_extension_response::<client::DescribeEndpoint>(&contract::Descriptor {
                     surfaces: descriptor.surfaces.clone(),
+                    interactions: descriptor.interactions.clone(),
                     commands: descriptor.commands.clone(),
                     actions: json(&descriptor.actions)?,
                     reports_status: descriptor.reports_status,
@@ -471,12 +527,18 @@ impl Response {
                 resource,
                 id,
                 title,
-            } if is(contract::OP_OPEN) => {
+            } if is(contract::OP_OPEN) || is(contract::OP_OPEN_INTERACTION) => {
+                // Both answer `opened`; its frame is the same.
                 endpoint_extension_response::<client::OpenEndpoint>(&contract::Opened {
                     resource: (*resource).into(),
                     id: id.clone(),
                     title: title.clone(),
                 })
+            }
+            Self::InteractionInput(input) if is(contract::OP_TAKE_INTERACTION_INPUT) => {
+                endpoint_extension_response::<client::TakeInteractionInputEndpoint>(
+                    &input.as_ref().map(json).transpose()?,
+                )
             }
             Self::Projection(value) if is(contract::OP_PREPARE) => {
                 endpoint_extension_response::<client::PrepareEndpoint>(
@@ -535,6 +597,7 @@ impl Response {
             }
             Self::Applied
                 if is(contract::OP_UPDATE)
+                    || is(contract::OP_SHOW_INTERACTION)
                     || is(contract::OP_NAVIGATION_FINISHED)
                     || is(contract::OP_CLOSE)
                     || is(contract::OP_CONFIGURE)
@@ -559,18 +622,25 @@ impl Response {
             let descriptor = answer::<client::DescribeEndpoint>(frame)?;
             Ok(Self::Descriptor(Descriptor {
                 surfaces: descriptor.surfaces,
+                interactions: descriptor.interactions,
                 commands: descriptor.commands,
                 actions: value(descriptor.actions).ok_or_else(invalid)?,
                 reports_status: descriptor.reports_status,
                 composer: descriptor.composer,
             }))
-        } else if is(contract::OP_OPEN) {
+        } else if is(contract::OP_OPEN) || is(contract::OP_OPEN_INTERACTION) {
             let opened = answer::<client::OpenEndpoint>(frame)?;
             Ok(Self::Opened {
                 resource: opened.resource.into_inner(),
                 id: opened.id,
                 title: opened.title,
             })
+        } else if is(contract::OP_TAKE_INTERACTION_INPUT) {
+            Ok(Self::InteractionInput(
+                answer::<client::TakeInteractionInputEndpoint>(frame)?
+                    .map(read)
+                    .transpose()?,
+            ))
         } else if is(contract::OP_PREPARE) {
             Ok(match answer::<client::PrepareEndpoint>(frame)? {
                 contract::Prepared::Projection(projection) => {
@@ -622,6 +692,7 @@ impl Response {
                     .collect(),
             ))
         } else if is(contract::OP_UPDATE)
+            || is(contract::OP_SHOW_INTERACTION)
             || is(contract::OP_NAVIGATION_FINISHED)
             || is(contract::OP_CLOSE)
             || is(contract::OP_CONFIGURE)

@@ -2,13 +2,16 @@
 use bcode_plugin_sdk::composer::{
     ComposerActivation, ComposerDocument, ComposerTextRange, PluginComposerContributor,
 };
+use bcode_plugin_sdk::interaction::{
+    InteractionControlId, InteractionInput, InteractionOutput, InteractionValue, PluginInteraction,
+};
 use bcode_plugin_sdk::tui::{
     BoxedPluginTuiSurface, FocusedTextFieldAdapter, FocusedTextFieldEdit,
     FocusedTextFieldEditResult, FocusedTextFieldSnapshot, PluginTuiAction, PluginTuiEventResult,
     PluginTuiFocusedTextFieldEditResult, PluginTuiHost, PluginTuiHostError, PluginTuiRegistry,
     PluginTuiSessionState, PluginTuiSessionStatus, PluginTuiStatusReporter, PluginTuiSurface,
     PluginTuiSurfaceFactory, PluginTuiSurfaceFuture, PluginTuiSurfaceOpenRequest,
-    PluginWorkingDocumentFuture,
+    PluginWorkingDocumentFuture, TerminalInteractionInput, TerminalInteractionRenderer,
 };
 use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_text_edit::TextEditBuffer;
@@ -21,6 +24,7 @@ use bmux_tui::{
     text::{Line, line_viewport},
     text_width::display_width,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const SOURCE: &str = "H界e\u{301}";
@@ -28,10 +32,124 @@ const SOURCE: &str = "H界e\u{301}";
 pub fn registry() -> PluginTuiRegistry {
     let mut registry = PluginTuiRegistry::default();
     registry.register_factory(Box::new(ProbeFactory));
+    registry.register_canonical_interactive_surface::<NameForm, NameRenderer>();
     registry.register_status_reporter(std::sync::Arc::new(Reporter));
     // A fresh registry has no contributor of this kind.
     let _ = registry.register_composer_contributor(Box::new(Greetings));
     registry
+}
+
+/// What the name form shows.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct NameSnapshot {
+    name: String,
+}
+
+/// Asks for a name.
+struct NameForm(NameSnapshot);
+impl PluginInteraction for NameForm {
+    const KIND: &'static str = "example.hello.name";
+    type Request = serde_json::Value;
+    type Snapshot = NameSnapshot;
+
+    fn new(_request: Self::Request) -> Self {
+        Self(NameSnapshot::default())
+    }
+    fn snapshot(&self) -> NameSnapshot {
+        self.0.clone()
+    }
+    fn handle_input(&mut self, input: InteractionInput) -> InteractionOutput {
+        match input {
+            InteractionInput::Change {
+                value: InteractionValue::String(name),
+                ..
+            } => {
+                self.0.name = name;
+                InteractionOutput::Redraw
+            }
+            InteractionInput::Submit => InteractionOutput::Submitted {
+                payload: serde_json::json!({ "name": self.0.name }),
+            },
+            _ => InteractionOutput::None,
+        }
+    }
+    fn restore_snapshot(snapshot: serde_json::Value) -> Option<Self> {
+        serde_json::from_value(snapshot).ok().map(Self)
+    }
+}
+
+/// Draws the name form: the name, and a greeting below it once there is one.
+#[derive(Default)]
+struct NameRenderer;
+impl TerminalInteractionRenderer<NameForm> for NameRenderer {
+    const SURFACE_KIND: &'static str = "hello-name";
+
+    fn id(&self) -> &'static str {
+        "hello-name"
+    }
+    fn title(&self) -> &'static str {
+        "Hello name"
+    }
+    fn preferred_height(&mut self, snapshot: &NameSnapshot, _width: u16) -> u16 {
+        1 + u16::from(!snapshot.name.is_empty())
+    }
+    fn render(&mut self, snapshot: &NameSnapshot, area: Rect, frame: &mut PaintCx<'_, '_>) {
+        self.render_slice(snapshot, 2, 0, area, frame);
+    }
+    fn render_slice(
+        &mut self,
+        snapshot: &NameSnapshot,
+        _logical_height: u16,
+        logical_row_offset: u16,
+        destination: Rect,
+        frame: &mut PaintCx<'_, '_>,
+    ) {
+        let rows = [
+            format!("Name: {}", snapshot.name),
+            format!("Hello {}!", snapshot.name),
+        ];
+        let shown = 1 + usize::from(!snapshot.name.is_empty());
+        for (row, text) in rows
+            .iter()
+            .take(shown)
+            .skip(usize::from(logical_row_offset))
+            .take(usize::from(destination.height))
+            .enumerate()
+        {
+            frame.write_line(
+                LocalRect::new(
+                    i32::from(destination.x),
+                    i64::from(destination.y) + i64::try_from(row).unwrap_or(i64::MAX),
+                    destination.width,
+                    1,
+                ),
+                &Line::from(text.as_str()),
+            );
+        }
+    }
+    fn input(
+        &mut self,
+        event: &Event,
+        snapshot: &NameSnapshot,
+        _host: &dyn PluginTuiHost,
+    ) -> TerminalInteractionInput {
+        let Event::Key(KeyStroke { key, modifiers }) = event else {
+            return TerminalInteractionInput::Ignored;
+        };
+        if !modifiers.is_empty() {
+            return TerminalInteractionInput::Ignored;
+        }
+        match key {
+            KeyCode::Char(character) => {
+                TerminalInteractionInput::Semantic(InteractionInput::Change {
+                    control_id: InteractionControlId::new("name"),
+                    value: InteractionValue::String(format!("{}{character}", snapshot.name)),
+                })
+            }
+            KeyCode::Enter => TerminalInteractionInput::Semantic(InteractionInput::Submit),
+            _ => TerminalInteractionInput::Ignored,
+        }
+    }
 }
 
 /// Completes a greeting: a text that is one word behind a `%`.

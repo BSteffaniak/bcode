@@ -89,7 +89,9 @@ pub use bpdl::tui_frontend as contract;
 ///
 /// Version 8 adds [`Request::ReportStatus`], the status reporter of a registry
 /// ([`PluginTuiRegistry::register_status_reporter`]), and [`Request::ActivateComposer`], its
-/// composer contributors ([`PluginTuiRegistry::register_composer_contributor`]). What a registry has is known from its
+/// composer contributors ([`PluginTuiRegistry::register_composer_contributor`]), and
+/// [`Request::OpenInteraction`], the surfaces that present a durable interaction
+/// ([`PluginTuiRegistry::register_canonical_interactive_surface`]). What a registry has is known from its
 /// [`Descriptor`] alone, so this is a version of the contract and not one beside it. Version 7
 /// peers are not accepted.
 pub const TUI_FRONTEND_CONTRACT: &str = contract::INTERFACE_ID_STR;
@@ -159,6 +161,8 @@ impl PluginTuiTextInputResolver for Bindings {
 #[derive(Debug, Clone)]
 pub struct Descriptor {
     pub surfaces: Vec<String>,
+    /// The interaction kinds that surfaces present durably, by surface kind.
+    pub interactions: BTreeMap<String, String>,
     pub commands: Vec<String>,
     pub actions: Vec<keymap::KeymapAction>,
     /// Whether the registry has a status reporter.
@@ -241,6 +245,20 @@ pub enum Request {
     ReportStatus {
         status: PluginTuiSessionStatus,
     },
+    /// Open the presentation of a durable interaction (version 8).
+    OpenInteraction {
+        kind: String,
+        snapshot: serde_json::Value,
+    },
+    /// Show the state the host recorded for the interaction.
+    ShowInteraction {
+        resource: uuid::Uuid,
+        snapshot: serde_json::Value,
+    },
+    /// Take the oldest input for the interaction.
+    TakeInteractionInput {
+        resource: uuid::Uuid,
+    },
     /// Ask the composer contributors about one revision of the text (version 8). Needs no
     /// turn among the operations of surfaces and commands.
     ActivateComposer {
@@ -290,6 +308,8 @@ pub enum Response {
         /// Reports that the session leaves the terminal, for whenever it does.
         leave: Vec<u8>,
     },
+    /// The input that [`Request::TakeInteractionInput`] took.
+    InteractionInput(Option<crate::interaction::InteractionInput>),
     /// The activations of a text by contributor kind. Hosts validate each against the text.
     ComposerActivations(BTreeMap<String, ComposerActivation>),
     EditStatus(Option<PluginTuiFocusedTextFieldEditResult>),
@@ -303,14 +323,17 @@ pub enum Response {
     },
 }
 
-/// Typed host outcome when plain surface input could not be delivered.
+/// Typed host outcome when a surface's frontend is of no more use.
 ///
-/// Hosts surface it as the `outcome` of a closing [`PluginTuiAction::Close`]: once an
-/// input is lost, later input would apply out of order, so the surface fails closed
-/// visibly instead of silently dropping a keystroke.
+/// Hosts surface it as the `outcome` of a closing [`PluginTuiAction::Close`]. It is no answer
+/// of the plugin: a host must not hand it to who waits for one. Once an input is lost, later
+/// input would apply out of order, so the surface fails closed visibly instead of silently
+/// dropping a keystroke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-pub enum InputDeliveryFailure {
+pub enum SurfaceFailure {
+    /// The frontend stopped, or an operation of the surface failed.
+    FrontendUnavailable,
     /// Stale input was re-delivered `attempts` times while the surface kept advancing.
     FrontendInputReplayExhausted {
         /// Re-deliveries attempted after the original delivery.
@@ -323,6 +346,14 @@ pub enum InputDeliveryFailure {
         /// The backlog bound that was exceeded.
         capacity: usize,
     },
+}
+
+impl SurfaceFailure {
+    /// The failure that the `outcome` of a closing action reports, if it does.
+    #[must_use]
+    pub fn from_outcome(outcome: Option<&serde_json::Value>) -> Option<Self> {
+        Self::deserialize(outcome?).ok()
+    }
 }
 
 struct Surface {
@@ -702,6 +733,14 @@ pub fn extensions_with_settlement(
 fn describe(registry: &PluginTuiRegistry) -> Descriptor {
     Descriptor {
         surfaces: registry.factories.keys().cloned().collect(),
+        interactions: registry
+            .factories
+            .iter()
+            .filter_map(|(surface, factory)| {
+                let interaction = factory.canonical_interaction_kind()?;
+                Some((surface.clone(), interaction.to_owned()))
+            })
+            .collect(),
         commands: registry.frontend_commands.keys().cloned().collect(),
         actions: registry.keymap_actions.clone(),
         reports_status: registry.status_reporter.is_some(),
@@ -948,8 +987,12 @@ impl AuthorFrontend {
         }
         let response = match request {
             Request::Open { kind, request } => {
-                self.open_surface(state, &registry, &kind, request, services, tasks)
+                self.open_surface(state, registry.open(&kind, request), services, tasks)
                     .await
+            }
+            Request::OpenInteraction { kind, snapshot } => {
+                let opening = registry.open_canonical(&kind, snapshot);
+                self.open_surface(state, opening, services, tasks).await
             }
             Request::Configure { configuration } => {
                 configuration
@@ -1007,17 +1050,16 @@ impl AuthorFrontend {
     async fn open_surface(
         &self,
         state: &mut State,
-        registry: &PluginTuiRegistry,
-        kind: &str,
-        request: PluginTuiSurfaceOpenRequest,
+        opening: impl Future<
+            Output = Result<BoxedPluginTuiSurface, Box<dyn std::error::Error + Send + Sync>>,
+        > + Send,
         services: Option<bmux_plugin_sdk::definition::PluginHostServices>,
         tasks: Arc<AuthorTasks>,
     ) -> PluginResult<Response> {
         if state.surfaces.len() >= MAX_SURFACES {
             return Err(failure("frontend resource budget exceeded"));
         }
-        let mut surface = registry
-            .open(kind, request)
+        let mut surface = opening
             .await
             .map_err(|_| failure("frontend surface open failed"))?;
         let id = surface.id().to_owned();
@@ -1055,6 +1097,8 @@ impl AuthorFrontend {
             Request::Prepare { resource, .. }
             | Request::Input { resource, .. }
             | Request::Update { resource, .. }
+            | Request::ShowInteraction { resource, .. }
+            | Request::TakeInteractionInput { resource }
             | Request::Edit { resource, .. }
             | Request::EditStatus { resource }
             | Request::NavigationFinished { resource, .. }
@@ -1108,6 +1152,17 @@ impl AuthorFrontend {
                 Ok(Response::Event(result))
             }
             Request::Update { update, .. } => surface.deliver_update(update),
+            Request::ShowInteraction { snapshot, .. } => {
+                surface
+                    .implementation
+                    .apply_canonical_snapshot(snapshot)
+                    .map_err(|_| failure("frontend rejected an interaction snapshot"))?;
+                surface.dirty = true;
+                Ok(Response::Applied)
+            }
+            Request::TakeInteractionInput { .. } => Ok(Response::InteractionInput(
+                surface.implementation.take_canonical_input(),
+            )),
             Request::Edit {
                 expected_revision,
                 edit,

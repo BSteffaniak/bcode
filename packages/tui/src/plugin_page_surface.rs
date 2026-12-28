@@ -447,6 +447,14 @@ impl PluginTuiSurface for PageSurfaceView {
         self.inner.page_message(message, host)
     }
 
+    fn remote_state(&self) -> Option<bcode_plugin_sdk::tui::RemoteSurfaceState> {
+        self.inner.remote_state()
+    }
+
+    fn take_ignored_event(&mut self) -> Option<Event> {
+        self.inner.take_ignored_event()
+    }
+
     fn take_canonical_input(&mut self) -> Option<InteractionInput> {
         self.inner.take_canonical_input()
     }

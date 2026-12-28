@@ -4,7 +4,8 @@ use bcode_plugin::PluginLoadError;
 #[cfg(test)]
 use bcode_plugin_sdk::tui::PluginTuiHost;
 use bcode_plugin_sdk::tui::{
-    BoxedPluginTuiSurface, PluginTuiAction, PluginTuiSurfaceOpenRequest, TokioPluginTuiHost,
+    BoxedPluginTuiSurface, PluginTuiAction, PluginTuiSurfaceOpenRequest, RemoteSurfaceState,
+    TokioPluginTuiHost, portable::SurfaceFailure,
 };
 use bcode_session_models::ToolExchangeResolution;
 use bcode_tui_components::answer_guard::AnswerGuard;
@@ -86,6 +87,8 @@ const MAX_SURFACE_OPEN_RETRY_DELAY: Duration = Duration::from_secs(30);
 const REPORTED_OPEN_ATTEMPTS: u32 = 3;
 /// Rows the host adds below a session-owned surface: how to reach it, or how to leave it.
 const GUIDE_ROWS: u16 = 1;
+/// Actions that one answer of a frontend beside this program is asked for.
+const MAX_POLLED_ACTIONS: usize = 32;
 const MAX_INTERACTION_LOGICAL_ROWS: u16 = 4_096;
 const MAX_INTERACTION_VISIBLE_ROWS: u16 = 512;
 const MAX_INTERACTION_VISIBLE_CELLS: usize = 131_072;
@@ -336,6 +339,9 @@ pub enum InteractiveSurfaceEventOutcome {
     Relayout,
     /// The surface completed the interaction with a canonical resolution.
     Resolved(ToolExchangeResolution),
+    /// The frontend that draws the surface stopped. That answers nothing: the interaction stays
+    /// open, and the surface says so until the user dismisses it.
+    Unavailable,
 }
 
 use bcode_plugin_sdk::interaction_application::{
@@ -564,6 +570,31 @@ impl bcode_plugin_sdk::tui::PluginTuiSurface for NativeDurableSurface {
         self.refresh();
         self.renderer.prepare_keymap(host);
     }
+    fn remote_state(&self) -> Option<RemoteSurfaceState> {
+        self.renderer.remote_state()
+    }
+    fn take_ignored_event(&mut self) -> Option<Event> {
+        self.renderer.take_ignored_event()
+    }
+    /// A renderer beside this program answers later. Its input is for the interaction's owner,
+    /// and only its failure closes the surface from here.
+    fn poll(&mut self, host: &dyn bcode_plugin_sdk::tui::PluginTuiHost) -> PluginTuiAction {
+        self.refresh();
+        let action = self.renderer.poll(host);
+        self.send_next();
+        match action {
+            PluginTuiAction::Close { outcome }
+                if SurfaceFailure::from_outcome(outcome.as_ref()).is_some() =>
+            {
+                if let Ok(mut state) = self.state.lock() {
+                    state.failure = Some(InteractionControllerError::Unavailable);
+                }
+                PluginTuiAction::Close { outcome }
+            }
+            PluginTuiAction::None => PluginTuiAction::None,
+            _ => PluginTuiAction::Redraw,
+        }
+    }
     fn preferred_height(&mut self, width: u16) -> u16 {
         self.refresh();
         self.renderer.preferred_height(width)
@@ -653,6 +684,10 @@ pub struct InteractiveSurfaceState {
     focused: bool,
     /// Keys that turn to it, as configured.
     focus_keys: String,
+    /// Keys that dismiss it, as configured.
+    dismiss_keys: String,
+    /// Whether the frontend that draws it stopped.
+    unavailable: bool,
     /// Whether keys may answer it: its focused control has to be read first.
     key_guard: AnswerGuard,
     /// Whether clicks may answer it: any part of it has to be read first.
@@ -668,11 +703,10 @@ struct PaintedParts {
     focused: bool,
 }
 
-fn focus_keys(keymap: &BmuxKeyMap) -> String {
-    let keys = keymap.registry().keys_for_action(
-        BmuxScope::Chat.id(),
-        BmuxAction::InteractionFocusActive.id(),
-    );
+fn keys_of(keymap: &BmuxKeyMap, action: BmuxAction) -> String {
+    let keys = keymap
+        .registry()
+        .keys_for_action(BmuxScope::Chat.id(), action.id());
     // The last binding is the one every terminal can send: Ctrl-I is Tab in many.
     keys.last().map_or_default(|key| (*key).to_owned())
 }
@@ -704,7 +738,9 @@ impl InteractiveSurfaceState {
             request,
             session_owned,
             focused: false,
-            focus_keys: focus_keys(keymap),
+            focus_keys: keys_of(keymap, BmuxAction::InteractionFocusActive),
+            dismiss_keys: keys_of(keymap, BmuxAction::AppInterrupt),
+            unavailable: false,
             key_guard: AnswerGuard::default(),
             pointer_guard: AnswerGuard::default(),
             painted: None,
@@ -714,6 +750,11 @@ impl InteractiveSurfaceState {
     /// Note that the frame being painted shows the rows `visible` of the surface, `width` cells
     /// wide, with nothing over them.
     pub fn note_painted(&mut self, visible: &std::ops::Range<u16>, width: u16) {
+        if !self.unavailable && self.surface.remote_state() == Some(RemoteSurfaceState::Opening) {
+            // Rows that wait for what the frontend draws in them cannot be read.
+            self.painted = None;
+            return;
+        }
         let focused = self
             .surface
             .focused_row_range(width)
@@ -946,7 +987,8 @@ impl InteractiveSurfaceState {
                 keymap: keymap.clone(),
                 escape_leaves: self.session_owned,
             }));
-        self.focus_keys = focus_keys(keymap);
+        self.focus_keys = keys_of(keymap, BmuxAction::InteractionFocusActive);
+        self.dismiss_keys = keys_of(keymap, BmuxAction::AppInterrupt);
         self.surface.prepare_keymap(&self.host);
     }
 
@@ -997,12 +1039,24 @@ impl InteractiveSurfaceState {
     }
 
     fn height_with_guide(&mut self, width: u16) -> u16 {
-        bounded_surface_height(
-            width,
-            self.surface
-                .preferred_height(width)
-                .saturating_add(self.guide_rows()),
-        )
+        let height = if self.unavailable {
+            1
+        } else {
+            self.surface.preferred_height(width)
+        };
+        bounded_surface_height(width, height.saturating_add(self.guide_rows()))
+    }
+
+    /// What the surface shows once its frontend stopped.
+    fn unavailable_text(&self) -> String {
+        if self.dismiss_keys.is_empty() {
+            "This form stopped working. Nothing was answered.".to_owned()
+        } else {
+            format!(
+                "This form stopped working. Nothing was answered; {} dismisses it.",
+                self.dismiss_keys
+            )
+        }
     }
 
     fn preferred_height_for_event(&mut self) -> u16 {
@@ -1033,7 +1087,15 @@ impl InteractiveSurfaceState {
         let surface_rows = surface_height
             .saturating_sub(logical_row_offset)
             .min(destination.height);
-        if surface_rows > 0 {
+        if surface_rows > 0 && self.unavailable {
+            frame.write_line(
+                LocalRect::terminal(Rect {
+                    height: 1,
+                    ..destination
+                }),
+                &bmux_tui::prelude::Line::from(self.unavailable_text()),
+            );
+        } else if surface_rows > 0 {
             let cursor = frame.cursor();
             self.surface.render_slice_with_host(
                 surface_height,
@@ -1179,7 +1241,8 @@ impl InteractiveSurfaceState {
 
     /// Return only the opted-in field from an unresolved owner.
     pub fn focused_text_field(&self) -> Option<bcode_plugin_sdk::tui::FocusedTextFieldSnapshot> {
-        if self.pending_resolution.is_some() || self.retry_resolution.is_some() {
+        if self.unavailable || self.pending_resolution.is_some() || self.retry_resolution.is_some()
+        {
             return None;
         }
         self.surface.focused_text_field()
@@ -1224,10 +1287,50 @@ impl InteractiveSurfaceState {
         ))
     }
 
+    /// Take what the frontend of the surface answered, when it runs beside this program. `None`
+    /// for a surface that draws itself.
+    pub fn poll(&mut self) -> Option<InteractiveSurfaceEventOutcome> {
+        self.surface.remote_state()?;
+        if self.unavailable || self.pending_resolution.is_some() || self.retry_resolution.is_some()
+        {
+            return Some(InteractiveSurfaceEventOutcome::Consumed);
+        }
+        for _ in 0..MAX_POLLED_ACTIONS {
+            let action = self.surface.poll(&self.host);
+            if matches!(action, PluginTuiAction::None) {
+                break;
+            }
+            let outcome = self.reconcile_event_result(
+                bcode_plugin_sdk::tui::PluginTuiEventResult::from_legacy(action),
+            );
+            if matches!(
+                outcome,
+                InteractiveSurfaceEventOutcome::Resolved(_)
+                    | InteractiveSurfaceEventOutcome::Unavailable
+            ) {
+                return Some(outcome);
+            }
+        }
+        // It may show something new without an action.
+        Some(
+            self.reconcile_event_result(bcode_plugin_sdk::tui::PluginTuiEventResult::from_legacy(
+                PluginTuiAction::Redraw,
+            )),
+        )
+    }
+
+    /// Take the oldest event that the surface was given and turned out to ignore.
+    pub fn take_ignored_event(&mut self) -> Option<Event> {
+        self.surface.take_ignored_event()
+    }
+
     /// Handle an input event, report consumption, and retain close resolution until confirmation.
     pub fn handle_event_outcome(&mut self, event: &Event) -> InteractiveSurfaceEventOutcome {
         if let Some(resolution) = &self.pending_resolution {
             return InteractiveSurfaceEventOutcome::Resolved(resolution.clone());
+        }
+        if self.unavailable {
+            return InteractiveSurfaceEventOutcome::Consumed;
         }
         // The producer may already be closed after proposing completion. Retry the
         // exact retained proposal, never reconstruct an answer or mutate its owner.
@@ -1274,6 +1377,13 @@ impl InteractiveSurfaceState {
             PluginTuiAction::InvokePluginCommand { .. }
             | PluginTuiAction::OpenSession { .. }
             | PluginTuiAction::OpenSurface { .. } => InteractiveSurfaceEventOutcome::Consumed,
+            PluginTuiAction::Close { outcome }
+                if SurfaceFailure::from_outcome(outcome.as_ref()).is_some() =>
+            {
+                self.unavailable = true;
+                self.last_preferred_height = self.height_with_guide(self.last_width);
+                InteractiveSurfaceEventOutcome::Unavailable
+            }
             PluginTuiAction::Close { outcome } => InteractiveSurfaceEventOutcome::Resolved(
                 outcome.map_or_else(user_dismissed, |payload| {
                     ToolExchangeResolution::Responded { payload }
@@ -1298,6 +1408,7 @@ impl InteractiveSurfaceState {
             InteractiveSurfaceEventOutcome::Ignored
             | InteractiveSurfaceEventOutcome::Consumed
             | InteractiveSurfaceEventOutcome::Redraw
+            | InteractiveSurfaceEventOutcome::Unavailable
             | InteractiveSurfaceEventOutcome::Relayout => None,
         }
     }
@@ -1331,6 +1442,81 @@ fn bounded_render_destination(destination: Rect, remaining_rows: u16) -> Option<
 fn user_dismissed() -> ToolExchangeResolution {
     ToolExchangeResolution::Responded {
         payload: json!({"status": "dismissed"}),
+    }
+}
+
+/// The owner of a durable interaction, played by a test.
+#[cfg(test)]
+pub mod test_owner {
+    use super::*;
+
+    /// Records what the surface hands over, and answers like the daemon.
+    pub struct DurableOwner {
+        state: Arc<std::sync::Mutex<NativeCommitState>>,
+        inputs: mpsc::Receiver<DurableInteractionInput>,
+    }
+
+    /// The view of an interaction of `kind` that `producer` owns.
+    pub fn view(producer: &str, kind: &str, snapshot: serde_json::Value) -> DurableInteractionView {
+        let mut view = native_commit_tests::view();
+        for route in [&mut view.binding.capability.route, &mut view.snapshot.route] {
+            route.producer_id = producer.to_owned();
+            route.interaction_kind = kind.to_owned();
+        }
+        view.snapshot.snapshot = snapshot;
+        view
+    }
+
+    /// Present `view` with `renderer` as an open question.
+    pub fn open(
+        renderer: BoxedPluginTuiSurface,
+        view: DurableInteractionView,
+        keymap: &BmuxKeyMap,
+    ) -> (InteractiveSurfaceState, DurableOwner) {
+        let (sender, inputs) = mpsc::channel(1);
+        let painted_revision = view.revision;
+        let state = Arc::new(std::sync::Mutex::new(NativeCommitState {
+            view,
+            pending: None,
+            failure: None,
+        }));
+        let surface = NativeDurableSurface {
+            renderer,
+            state: Arc::clone(&state),
+            sender,
+            task: tokio::spawn(async {}),
+            painted_revision,
+        };
+        let surface = InteractiveSurfaceState::assemble(
+            InteractiveSurfaceRequest::new("exchange", "", "{}"),
+            Box::new(surface),
+            keymap,
+            Some(bcode_session_models::SessionId::new()),
+            false,
+        );
+        (surface, DurableOwner { state, inputs })
+    }
+
+    impl DurableOwner {
+        /// The input that was handed over, if one was.
+        pub fn input(&mut self) -> Option<DurableInteractionInput> {
+            self.inputs.try_recv().ok()
+        }
+
+        /// Record `input`: the interaction is now as `snapshot` says.
+        pub fn record(&self, input: DurableInteractionInput, snapshot: serde_json::Value) {
+            let mut state = self.state.lock().unwrap();
+            let mut view = state.view.clone();
+            view.revision += 1;
+            view.snapshot.revision += 1;
+            view.snapshot.snapshot = snapshot;
+            let receipt = DurableInteractionReceipt {
+                version: DURABLE_INTERACTION_VERSION,
+                input,
+                view,
+            };
+            state.acknowledge(receipt).unwrap();
+        }
     }
 }
 
@@ -1440,6 +1626,56 @@ mod tests {
                 ..Modifiers::NONE
             },
         })
+    }
+
+    /// A surface whose frontend has not drawn anything yet cannot be read, however long it is on
+    /// the screen, so what the user is typing does not answer it.
+    #[tokio::test]
+    async fn a_surface_that_waits_for_its_frontend_takes_no_answers() {
+        struct Remote(Arc<std::sync::Mutex<RemoteSurfaceState>>);
+        impl bcode_plugin_sdk::tui::PluginTuiSurface for Remote {
+            fn remote_state(&self) -> Option<RemoteSurfaceState> {
+                Some(*self.0.lock().unwrap())
+            }
+            fn id(&self) -> &'static str {
+                "remote"
+            }
+            fn title(&self) -> &'static str {
+                "Remote"
+            }
+            fn preferred_height(&mut self, _width: u16) -> u16 {
+                1
+            }
+            fn render(&mut self, _area: Rect, _frame: &mut PaintCx<'_, '_>) {}
+            fn handle_event(
+                &mut self,
+                _event: &Event,
+                _host: &dyn PluginTuiHost,
+            ) -> PluginTuiAction {
+                PluginTuiAction::None
+            }
+        }
+        let shown = Arc::new(std::sync::Mutex::new(RemoteSurfaceState::Opening));
+        let mut state = InteractiveSurfaceState::from_surface_for_test(
+            "remote",
+            Box::new(Remote(Arc::clone(&shown))),
+            &BmuxKeyMap::from_config(&bcode_config::TuiConfig::default()),
+        );
+        let mut now = Instant::now();
+        for (arrived, readable) in [
+            (RemoteSurfaceState::Opening, false),
+            (RemoteSurfaceState::Shown, true),
+        ] {
+            *shown.lock().unwrap() = arrived;
+            state.note_painted(&(0..1), 80);
+            state.presented(false, now);
+            now += Duration::from_secs(60);
+            state.elapse(now);
+            assert_eq!(
+                (state.takes_keys(), state.takes_clicks()),
+                (readable, readable)
+            );
+        }
     }
 
     async fn question_surface_with_config(

@@ -15,7 +15,8 @@
 /// bindings and an input's event outcome as declared types instead of JSON. Version 7 drains
 /// messages for the user beside frontend text; a refused command is one of them, not a failure.
 /// Version 8 carries what a frontend registers besides surfaces and commands: the status
-/// report of the shown session and the grammars of its composer contributors.
+/// report of the shown session, the grammars of its composer contributors, and surfaces that
+/// present a durable interaction.
 plugin bcode.tui_frontend version 1;
 
 import composer = bcode.composer;
@@ -31,6 +32,9 @@ interface tui-frontend {
     record descriptor {
         /// Surface kinds the registry opens.
         surfaces: list<string>,
+        /// The interaction kinds that surfaces present durably, by surface kind. A host opens
+        /// them with `open-interaction`.
+        interactions: map<string, string>,
         /// Frontend command ids.
         commands: list<string>,
         /// Keymap actions (a list of `KeymapAction`).
@@ -49,6 +53,25 @@ interface tui-frontend {
         kind: string,
         /// The factory's request (a `PluginTuiSurfaceOpenRequest`).
         request: json,
+    }
+
+    /// Open the presentation of a durable interaction. Its owner is the host's: the surface
+    /// decides nothing and hands every input to it.
+    @strict
+    record open-interaction-request {
+        /// The interaction kind.
+        kind: string,
+        /// The interaction's snapshot, as its controller wrote it.
+        snapshot: json,
+    }
+
+    /// Show a later state of the interaction.
+    @strict
+    record interaction-snapshot-request {
+        /// The surface.
+        resource: uuid,
+        /// The interaction's snapshot, as its controller wrote it.
+        snapshot: json,
     }
 
     /// An opened surface.
@@ -265,6 +288,18 @@ interface tui-frontend {
 
     /// Open a surface.
     command open(request: open-request) -> opened;
+
+    /// Open the presentation of a durable interaction.
+    command open-interaction(request: open-interaction-request) -> opened;
+
+    /// Show the state the host recorded. Input that was not taken yet stays, and applies on
+    /// top of it.
+    command show-interaction(request: interaction-snapshot-request) -> unit;
+
+    /// Take the oldest input for the interaction (an `InteractionInput`), if there is one. The
+    /// host records it and answers with `show-interaction` before it takes the next, so typing
+    /// meanwhile stays one input.
+    command take-interaction-input(resource: uuid) -> json?;
 
     /// Prepare a surface's projection.
     command prepare(request: prepare-request) -> prepared;

@@ -41,6 +41,10 @@ Terminal rendering is optional and separate:
 registry.register_canonical_interactive_surface::<MyInteraction, MyTerminalRenderer>();
 ```
 
+This one registration serves a bundled and an installed plugin. The frontend of an installed one
+runs beside the TUI: it draws the snapshots that the host recorded, and the TUI takes the input it
+collected (`open-interaction`, `show-interaction` and `take-interaction-input` of `tui-frontend`).
+
 `MyTerminalRenderer` implements `TerminalInteractionRenderer<MyInteraction>` and is responsible
 for:
 

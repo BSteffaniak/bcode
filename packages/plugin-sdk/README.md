@@ -199,6 +199,11 @@ Version 8 carries the registrations that worked only for a bundled frontend befo
 take it back, so that a host which leaves the terminal has them at hand and never waits for
 a plugin. `activate-composer` asks every composer contributor about one revision of the
 composer's text at once, with the document and activation types of `composer/v1`.
+`interactions` in the descriptor names the durable interactions that a surface presents.
+`open-interaction` opens one from the snapshot of its controller, `take-interaction-input`
+takes what the user did, one input at a time, and `show-interaction` shows the state that the
+host recorded for it. The host alone decides whether an input counts; a frontend that stops
+answers nothing.
 
 Version 4 carries each projection as a BMUX embedded plugin surface
 (`bmux_plugin::surface::embedded::EmbeddedSurface`): a `PluginSurface` targeting the

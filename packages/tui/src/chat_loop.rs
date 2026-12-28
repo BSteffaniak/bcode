@@ -3446,6 +3446,16 @@ impl ChatLoopState {
         ))
     }
 
+    /// Take what the frontend of the open question answered, when it runs beside this program.
+    pub fn poll_interactive_surface(&mut self) -> Option<InteractiveSurfaceEventOutcome> {
+        self.interactive_surface.as_mut()?.poll()
+    }
+
+    /// Take the oldest event that the open question was given and turned out to ignore.
+    pub fn take_ignored_interactive_event(&mut self) -> Option<Event> {
+        self.interactive_surface.as_mut()?.take_ignored_event()
+    }
+
     pub fn handle_interactive_surface_event(
         &mut self,
         event: &Event,
@@ -3563,6 +3573,7 @@ impl ChatLoopState {
             InteractiveSurfaceEventOutcome::Ignored
             | InteractiveSurfaceEventOutcome::Consumed
             | InteractiveSurfaceEventOutcome::Redraw
+            | InteractiveSurfaceEventOutcome::Unavailable
             | InteractiveSurfaceEventOutcome::Relayout => None,
         }
     }

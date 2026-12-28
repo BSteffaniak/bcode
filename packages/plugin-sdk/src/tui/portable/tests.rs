@@ -158,6 +158,15 @@ fn requests_roundtrip_as_their_operation_calls() {
         },
         Request::Command { id: "run".into() },
         Request::DrainText,
+        Request::OpenInteraction {
+            kind: "example.name".into(),
+            snapshot: serde_json::json!({ "name": "界" }),
+        },
+        Request::ShowInteraction {
+            resource,
+            snapshot: serde_json::json!(null),
+        },
+        Request::TakeInteractionInput { resource },
         Request::ActivateComposer {
             document: Arc::new(composer_document()),
         },
@@ -175,6 +184,41 @@ fn requests_roundtrip_as_their_operation_calls() {
         assert_eq!(format!("{decoded:?}"), format!("{request:?}"));
     }
     assert!(Request::decode_call(br#"{"operation":"describe"}"#).is_none());
+}
+
+#[test]
+fn answers_about_an_interaction_roundtrip() {
+    let taken = contract::OP_TAKE_INTERACTION_INPUT;
+    for response in [
+        Response::InteractionInput(None),
+        Response::InteractionInput(Some(crate::interaction::InteractionInput::Submit)),
+    ] {
+        let frame = response.frame(taken.as_str()).unwrap();
+        let decoded = Response::decode(taken.as_str(), &frame).unwrap();
+        assert_eq!(format!("{decoded:?}"), format!("{response:?}"));
+    }
+    // An input that this host does not know is an error, not the lack of one.
+    let unknown = crate::definition::extensions::endpoint_extension_response::<
+        contract::client::TakeInteractionInputEndpoint,
+    >(&Some(serde_json::json!({ "type": "unheard" })))
+    .unwrap();
+    assert!(Response::decode(taken.as_str(), &unknown).is_err());
+}
+
+#[test]
+fn only_a_failure_of_the_surface_reads_as_one() {
+    let failure = serde_json::to_value(SurfaceFailure::FrontendUnavailable).unwrap();
+    assert_eq!(
+        SurfaceFailure::from_outcome(Some(&failure)),
+        Some(SurfaceFailure::FrontendUnavailable)
+    );
+    for answer in [
+        None,
+        Some(serde_json::json!("frontend_unavailable")),
+        Some(serde_json::json!({ "answers": [] })),
+    ] {
+        assert_eq!(SurfaceFailure::from_outcome(answer.as_ref()), None);
+    }
 }
 
 #[test]

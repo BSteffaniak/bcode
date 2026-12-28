@@ -8,6 +8,11 @@ description = "One real surface for selected native and portable frontend parity
 kind        = "hello-probe"
 title       = "Hello portable probe"
 
+[[tui_surfaces]]
+description = "Asks for a name, for a caller that waits or as a durable interaction"
+kind        = "hello-name"
+title       = "Hello name"
+
 [[services]]
 description  = "Echo service used by smoke tests"
 interface_id = "example-hello/v1"

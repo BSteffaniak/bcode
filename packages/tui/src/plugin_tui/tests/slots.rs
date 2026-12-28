@@ -289,3 +289,281 @@ mod status {
         drop(presentation);
     }
 }
+
+mod interactions {
+    use super::*;
+    use crate::interactive_surface::{
+        InteractiveSurfaceRequest, InteractiveSurfaceState, test_owner,
+    };
+    use crate::root_program::{
+        BcodeRuntimeMessage, BcodeRuntimeModel, bcode_runtime_presenter, review_test_model,
+    };
+    use bcode_tool::{InteractionControlId, InteractionInput, InteractionValue};
+    use bmux_tui::terminal::Terminal;
+    use bmux_tui_runtime::{Presenter as _, Program as _};
+
+    /// The program with a question of the hello plugin.
+    struct Form {
+        model: BcodeRuntimeModel,
+        terminal: Terminal<&'static mut std::io::Sink>,
+        presentation: Arc<PluginTuiPresentation>,
+        now: std::time::Instant,
+        installed: bool,
+    }
+
+    impl Form {
+        async fn new(installed: bool, root: &std::path::Path) -> Self {
+            let presentation = Arc::new(hello(installed, root).await);
+            let mut model = review_test_model(bcode_session_models::SessionId::new(), &[]);
+            let mut config = model.chat.app.tui_config().clone();
+            config.interactions.placement = bcode_config::TuiInteractionPlacement::Pinned;
+            model.chat.app.apply_tui_config(config);
+            model
+                .chat
+                .app
+                .set_plugin_presentation(Arc::clone(&presentation));
+            let now = std::time::Instant::now();
+            model.transcript_host_mut_for_test().set_scripted_now(now);
+            Self {
+                model,
+                terminal: Terminal::new(
+                    Box::leak(Box::new(std::io::sink())),
+                    bmux_tui::geometry::Rect::new(0, 0, 80, 24),
+                ),
+                presentation,
+                now,
+                installed,
+            }
+        }
+
+        /// Present `surface` until the user could read what it asks.
+        async fn show(&mut self, surface: InteractiveSurfaceState) {
+            self.model
+                .loop_state
+                .open_interactive_surface_for_test(surface);
+            self.until(|form| form.shows("Name:")).await;
+            assert!(!self.model.loop_state.interactive_surface_takes_keys());
+            self.read();
+            assert!(self.model.loop_state.interactive_surface_takes_keys());
+        }
+
+        /// Let the time pass that the user needs to read what is shown.
+        fn read(&mut self) {
+            self.now += std::time::Duration::from_secs(60);
+            self.model
+                .transcript_host_mut_for_test()
+                .set_scripted_now(self.now);
+            self.frame();
+        }
+
+        fn update(&mut self, message: BcodeRuntimeMessage) {
+            self.model
+                .update(bmux_tui_runtime::RuntimeEvent::Message(message))
+                .expect("update");
+        }
+
+        fn key(&mut self, key: &str) {
+            self.model
+                .update(bmux_tui_runtime::RuntimeEvent::Terminal(
+                    bmux_tui::event::Event::Key(bmux_keyboard::parse_key_stroke(key).unwrap()),
+                ))
+                .expect("update");
+        }
+
+        fn frame(&mut self) {
+            self.update(BcodeRuntimeMessage::TelemetryFlushDue);
+            let report = bcode_runtime_presenter(&mut self.terminal)
+                .present(&mut self.model)
+                .expect("frame");
+            let _ = self.model.presentation_committed(report);
+        }
+
+        fn shows(&self, text: &str) -> bool {
+            self.terminal.retained_buffer().is_some_and(|buffer| {
+                let cells = buffer
+                    .cells()
+                    .iter()
+                    .map(|cell| cell.symbol.as_str())
+                    .collect::<String>();
+                cells.contains(text)
+            })
+        }
+
+        /// Present frames until `done`. Only an installed frontend has to be waited for, and the
+        /// program is told when it answered.
+        async fn until(&mut self, mut done: impl FnMut(&mut Self) -> bool) {
+            loop {
+                self.frame();
+                if done(self) {
+                    return;
+                }
+                assert!(self.installed, "a bundled frontend answers at once");
+                answered(&self.presentation).await;
+                self.update(BcodeRuntimeMessage::FrontendReady);
+            }
+        }
+
+        /// The next input that the owner of the durable interaction is handed.
+        async fn handed_over(
+            &mut self,
+            owner: &mut test_owner::DurableOwner,
+        ) -> bcode_plugin_sdk::interaction_application::DurableInteractionInput {
+            let mut input = None;
+            self.until(|_| {
+                input = owner.input();
+                input.is_some()
+            })
+            .await;
+            input.expect("handed over")
+        }
+
+        async fn open_durable(&mut self) -> test_owner::DurableOwner {
+            let view = test_owner::view(
+                HELLO,
+                "example.hello.name",
+                serde_json::json!({ "name": "" }),
+            );
+            let renderer = self
+                .presentation
+                .open_canonical_interaction(&view)
+                .await
+                .expect("the plugin presents its interaction");
+            let (surface, owner) = test_owner::open(renderer, view, self.model.settings.keymap());
+            self.show(surface).await;
+            owner
+        }
+    }
+
+    fn named(name: &str) -> InteractionInput {
+        InteractionInput::Change {
+            control_id: InteractionControlId::new("name"),
+            value: InteractionValue::String(name.to_owned()),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_durable_interaction_is_answered_bundled_and_installed() {
+        for installed in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut form = Form::new(installed, root.path()).await;
+            let mut owner = form.open_durable().await;
+
+            // Typing shows at once, also a row that was not there, and reaches the owner.
+            form.key("a");
+            form.until(|form| form.shows("Hello a!")).await;
+            let first = form.handed_over(&mut owner).await;
+            assert_eq!(first.input, named("a"));
+            // What is typed while the owner records it stays one input.
+            for key in ["b", "c"] {
+                form.key(key);
+            }
+            form.until(|form| form.shows("Hello abc!")).await;
+            assert_eq!(owner.input(), None);
+            owner.record(first, serde_json::json!({ "name": "a" }));
+            let second = form.handed_over(&mut owner).await;
+            assert_eq!(second.input, named("abc"));
+            assert!(form.shows("Hello abc!"));
+
+            // The owner's state replaces what is shown, below input it does not know yet.
+            form.key("enter");
+            owner.record(second, serde_json::json!({ "name": "xyz" }));
+            let last = form.handed_over(&mut owner).await;
+            assert_eq!(last.input, InteractionInput::Submit);
+            form.until(|form| form.shows("Hello xyz!")).await;
+            assert!(form.model.loop_state.has_interactive_surface());
+            assert_eq!(
+                form.model.loop_state.latched_surface_outcome_for_test(),
+                None
+            );
+            drop(form);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_question_is_answered_bundled_and_installed() {
+        for installed in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut form = Form::new(installed, root.path()).await;
+            let surface = InteractiveSurfaceState::open_request_with_presentation(
+                &form.presentation,
+                &InteractiveSurfaceRequest::new("question", "hello-name", "{}"),
+                form.model.settings.keymap(),
+            )
+            .await
+            .expect("the plugin presents its form");
+            form.show(surface).await;
+            form.key("a");
+            form.until(|form| form.shows("Hello a!")).await;
+            // A key the form has no use for is the program's.
+            form.key("ctrl+p");
+            form.until(|form| form.model.loop_state.foreground().is_some())
+                .await;
+            form.key("escape");
+            form.until(|form| form.model.loop_state.foreground().is_none())
+                .await;
+            // The palette covered the form, so it has to be read again.
+            form.read();
+            form.key("enter");
+            let mut answer = None;
+            form.until(|form| {
+                answer = form.model.loop_state.latched_surface_outcome_for_test();
+                answer.is_some()
+            })
+            .await;
+            assert_eq!(
+                answer,
+                Some(bcode_session_models::ToolExchangeResolution::Responded {
+                    payload: serde_json::json!({ "name": "a" }),
+                })
+            );
+            drop(form);
+        }
+    }
+
+    /// A frontend that stops leaves the question open and says so; it answers nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_frontend_that_stops_answers_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let mut form = Form::new(true, root.path()).await;
+        let mut owner = form.open_durable().await;
+        form.key("a");
+        let input = form.handed_over(&mut owner).await;
+        owner.record(input, serde_json::json!("not a state of this form"));
+        form.until(|form| form.shows("This form stopped working"))
+            .await;
+        assert!(form.model.loop_state.has_interactive_surface());
+        assert_eq!(
+            form.model.loop_state.latched_surface_outcome_for_test(),
+            None
+        );
+        // The key that it names reaches the question.
+        form.read();
+        assert!(form.model.loop_state.interactive_surface_takes_keys());
+        drop(form);
+    }
+
+    /// A frontend has room for 128 surfaces. One that is gone gives its room back, also when a
+    /// picture of it was on its way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closed_surfaces_make_room() {
+        let root = tempfile::tempdir().unwrap();
+        let presentation = hello(true, root.path()).await;
+        let (redraw, _receiver) = tokio::sync::mpsc::channel(1);
+        let host = bcode_plugin_sdk::tui::TokioPluginTuiHost::current(redraw);
+        let area = bmux_tui::geometry::Rect::new(0, 0, 8, 1);
+        for _ in 0..160 {
+            let mut surface = open_native_hello(&presentation).await;
+            let mut buffer = bmux_tui::buffer::Buffer::empty(area);
+            let mut frame = bmux_tui::frame::Frame::new(&mut buffer);
+            surface.render_with_host(
+                area,
+                &mut bmux_tui::paint::PaintCx::new(&mut frame),
+                None,
+                &host,
+            );
+            answered(&presentation).await;
+            drop(surface);
+        }
+        drop(presentation);
+    }
+}

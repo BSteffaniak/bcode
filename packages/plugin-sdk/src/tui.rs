@@ -1871,6 +1871,15 @@ pub struct PluginTuiPageMessage {
     pub payload: String,
 }
 
+/// How far a surface is whose frontend runs beside the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteSurfaceState {
+    /// Nothing of it arrived yet, so there is nothing to read or to answer.
+    Opening,
+    /// The host has something to show for it.
+    Shown,
+}
+
 /// Native Rust plugin surface rendered directly with `bmux_tui`.
 pub trait PluginTuiSurface: Send {
     /// The page this surface mounts in its region, if any ([`PluginTuiPageSurface`]).
@@ -1890,6 +1899,20 @@ pub trait PluginTuiSurface: Send {
         _host: &dyn PluginTuiHost,
     ) -> PluginTuiAction {
         PluginTuiAction::None
+    }
+
+    /// How far a surface is whose frontend runs beside the host. It shows, and answers, later
+    /// than it is asked to: a host polls it when an answer arrived. `None` for a surface that
+    /// draws itself. Wrappers must forward this method.
+    fn remote_state(&self) -> Option<RemoteSurfaceState> {
+        None
+    }
+
+    /// Take the oldest input event that a surface with a [`Self::remote_state`] said it handled,
+    /// before its frontend turned out to ignore it. The host routes it on. Wrappers must forward
+    /// this method.
+    fn take_ignored_event(&mut self) -> Option<Event> {
+        None
     }
 
     /// Take semantic input queued by an explicitly canonical terminal adapter.
@@ -3557,7 +3580,7 @@ where
     fn surface_kind(&self) -> &'static str {
         R::SURFACE_KIND
     }
-    fn canonical_interaction_kind(&self) -> Option<&'static str> {
+    fn canonical_interaction_kind(&self) -> Option<&str> {
         Some(C::KIND)
     }
     fn open(&self, request: PluginTuiSurfaceOpenRequest) -> PluginTuiSurfaceFuture {
@@ -3601,7 +3624,7 @@ pub struct PluginTuiSurfaceOpenRequest {
 /// Factory for plugin-owned native TUI surfaces.
 pub trait PluginTuiSurfaceFactory: Send + Sync {
     /// Exact semantic interaction kind, only for explicitly registered canonical adapters.
-    fn canonical_interaction_kind(&self) -> Option<&'static str> {
+    fn canonical_interaction_kind(&self) -> Option<&str> {
         None
     }
 

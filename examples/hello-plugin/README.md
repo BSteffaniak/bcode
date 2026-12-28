@@ -4,7 +4,9 @@ The hello crate implements BMUX's author trait (`impl Plugin`) and serves its
 own contract, `example-hello/v1`, from the providers generated out of
 [`bpdl/hello.bpdl`](bpdl/hello.bpdl). It also serves one tool (`tool/v2`), a
 visual adapter (`tui-visual-adapter/v1`), an authentication provider, a TUI
-surface (`hello-probe`, in builds with `tui`) and two event subscriptions.
+frontend (in builds with `tui`) and two event subscriptions. The frontend has
+surfaces, commands, a status reporter, a composer contributor (`%he`) and a
+durable interaction (`hello-name`).
 
 `bcode_plugin_sdk::declared_plugin!` turns the type and its `bcode-plugin.toml`
 into the crate's `plugin_definition()`. Bundled hosts register that definition

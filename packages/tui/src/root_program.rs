@@ -4294,18 +4294,95 @@ impl BcodeRuntimeModel {
         })
     }
 
-    /// Give the answers of dynamically loaded frontends to what waits for them. The status
-    /// report takes its own after each update.
-    fn handle_frontend_ready(&self) -> super::invalidation::UiInvalidation {
-        if let Some(ready) = self
+    /// Let what waits for a dynamically loaded frontend take its answers. The composer and the
+    /// status report take theirs with each update. Returns what the open question made of its
+    /// own, and an event that it was given and turned out to ignore.
+    fn take_frontend_answers(
+        &mut self,
+    ) -> (
+        Option<bmux_tui_runtime::Update<BcodeRuntimeMessage>>,
+        Option<Event>,
+    ) {
+        use super::interactive_surface::InteractiveSurfaceEventOutcome;
+        let ready = self
             .chat
             .app
             .plugin_presentation()
-            .and_then(super::plugin_tui::PluginTuiPresentation::frontend_ready)
-        {
+            .and_then(super::plugin_tui::PluginTuiPresentation::frontend_ready);
+        if let Some(ready) = &ready {
             let _ = ready.take();
         }
-        super::invalidation::UiInvalidation::None
+        let Some(outcome) = self.loop_state.poll_interactive_surface() else {
+            return (None, None);
+        };
+        let resolved = matches!(outcome, InteractiveSurfaceEventOutcome::Resolved(_));
+        let update = self.interactive_surface_update(outcome);
+        // Something else may have changed with the same answer.
+        self.presentation_damage = bmux_tui::damage::Damage::Full;
+        if resolved {
+            return (update, None);
+        }
+        let ignored = self.loop_state.take_ignored_interactive_event();
+        if ignored.is_some()
+            && let Some(ready) = ready
+        {
+            // One at a time: it may open something that takes the next.
+            ready.request();
+        }
+        (update, ignored)
+    }
+
+    /// The update that `outcome` of the open question asks for. `None` if it ignored the event.
+    fn interactive_surface_update(
+        &mut self,
+        outcome: super::interactive_surface::InteractiveSurfaceEventOutcome,
+    ) -> Option<bmux_tui_runtime::Update<BcodeRuntimeMessage>> {
+        use super::interactive_surface::InteractiveSurfaceEventOutcome;
+        match outcome {
+            InteractiveSurfaceEventOutcome::Ignored => None,
+            InteractiveSurfaceEventOutcome::Consumed => Some(bmux_tui_runtime::Update::none()),
+            InteractiveSurfaceEventOutcome::Redraw => {
+                self.invalidation = self
+                    .invalidation
+                    .merge(super::invalidation::UiInvalidation::Paint);
+                let geometry = self
+                    .loop_state
+                    .active_interactive_surface_geometry()
+                    .filter(|geometry| !geometry.destination.is_empty());
+                self.presentation_damage =
+                    geometry.map_or(bmux_tui::damage::Damage::Full, |geometry| {
+                        bmux_tui::damage::Damage::regions(
+                            [geometry.destination],
+                            self.committed_area,
+                            bmux_tui::damage::DamagePolicy {
+                                max_regions: 1,
+                                max_area_percent: 100,
+                            },
+                        )
+                    });
+                Some(bmux_tui_runtime::Update::redraw())
+            }
+            InteractiveSurfaceEventOutcome::Relayout
+            | InteractiveSurfaceEventOutcome::Unavailable => {
+                self.invalidation = self
+                    .invalidation
+                    .merge(super::invalidation::UiInvalidation::Items);
+                self.presentation_damage = bmux_tui::damage::Damage::Full;
+                Some(bmux_tui_runtime::Update::redraw())
+            }
+            InteractiveSurfaceEventOutcome::Resolved(resolution) => {
+                let Some(interaction_id) = self
+                    .loop_state
+                    .active_interactive_surface_id()
+                    .map(ToOwned::to_owned)
+                else {
+                    return Some(bmux_tui_runtime::Update::none());
+                };
+                let command =
+                    self.interactive_surface_resolution_command(interaction_id, resolution);
+                Some(bmux_tui_runtime::Update::redraw().with_command(command))
+            }
+        }
     }
 
     fn reconcile_temporal_registry(&mut self) {
@@ -5795,53 +5872,9 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                             ),
                     };
                 if route_to_surface {
-                    match self.loop_state.handle_interactive_surface_event(&event) {
-                        super::interactive_surface::InteractiveSurfaceEventOutcome::Ignored => {}
-                        super::interactive_surface::InteractiveSurfaceEventOutcome::Consumed => {
-                            return Ok(bmux_tui_runtime::Update::none());
-                        }
-                        super::interactive_surface::InteractiveSurfaceEventOutcome::Redraw => {
-                            self.invalidation = self
-                                .invalidation
-                                .merge(super::invalidation::UiInvalidation::Paint);
-                            let geometry = self
-                                .loop_state
-                                .active_interactive_surface_geometry()
-                                .filter(|geometry| !geometry.destination.is_empty());
-                            self.presentation_damage =
-                                geometry.map_or(bmux_tui::damage::Damage::Full, |geometry| {
-                                    bmux_tui::damage::Damage::regions(
-                                        [geometry.destination],
-                                        self.committed_area,
-                                        bmux_tui::damage::DamagePolicy {
-                                            max_regions: 1,
-                                            max_area_percent: 100,
-                                        },
-                                    )
-                                });
-                            return Ok(bmux_tui_runtime::Update::redraw());
-                        }
-                        super::interactive_surface::InteractiveSurfaceEventOutcome::Relayout => {
-                            self.invalidation = self
-                                .invalidation
-                                .merge(super::invalidation::UiInvalidation::Items);
-                            self.presentation_damage = bmux_tui::damage::Damage::Full;
-                            return Ok(bmux_tui_runtime::Update::redraw());
-                        }
-                        super::interactive_surface::InteractiveSurfaceEventOutcome::Resolved(
-                            resolution,
-                        ) => {
-                            let Some(interaction_id) = self
-                                .loop_state
-                                .active_interactive_surface_id()
-                                .map(ToOwned::to_owned)
-                            else {
-                                return Ok(bmux_tui_runtime::Update::none());
-                            };
-                            let command = self
-                                .interactive_surface_resolution_command(interaction_id, resolution);
-                            return Ok(bmux_tui_runtime::Update::redraw().with_command(command));
-                        }
+                    let outcome = self.loop_state.handle_interactive_surface_event(&event);
+                    if let Some(update) = self.interactive_surface_update(outcome) {
+                        return Ok(update);
                     }
                 }
                 self.route_terminal_event(event)
@@ -5993,7 +6026,11 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                 }
             }
             bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::FrontendReady) => {
-                self.handle_frontend_ready()
+                match self.take_frontend_answers() {
+                    (_, Some(event)) => self.route_terminal_event(event),
+                    (Some(update), None) => return Ok(update),
+                    (None, None) => super::invalidation::UiInvalidation::None,
+                }
             }
             bmux_tui_runtime::RuntimeEvent::Message(
                 BcodeRuntimeMessage::PluginSurfaceInvalidated,
