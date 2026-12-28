@@ -976,7 +976,7 @@ end of that wait to whoever watches the session.
 
 `/model` opens the execution picker from ordinary and managed conversations. It lists
 provider and configured native models with their backend/account identity. The picker's
-setup/sign-in action uses the same native installation review and login journey as startup;
+setup/sign-in action uses the same native installation and login journey as startup;
 it remains reachable while discovery is pending or fails. Discovery never sends a test prompt.
 
 Selection uses the central execution resolver. Provider model changes retain ordinary
@@ -1020,8 +1020,9 @@ The harness plugin's own tools (`harness.delegate` and its description of the av
 use the same merge, so an agent added through Setup is a delegation target too; the host still
 refuses a child whose adapter plugin is not loaded.
 
-Registration uses a reviewed, freshly re-prepared native candidate and an optimistic state
-revision. Atomic replacement under a filesystem lock prevents lost updates; unsupported or
+Choosing an installation in Setup registers it; there is no second question. The daemon prepares
+the candidate again and registers it only if it is still exactly what Setup prepared, under an
+optimistic state revision. Atomic replacement under a filesystem lock prevents lost updates; unsupported or
 corrupt documents are preserved and fail closed within native discovery/setup. Normal provider
 operation does not depend on native registration health. Source verification can retain exact
 loader-selected symlink targets for reading without granting authority to edit those targets;
@@ -1029,8 +1030,8 @@ a changed target requires a new launch/review. Active native sessions retain the
 configuration rather than switching account or executable after a configuration change.
 
 Setup reuses a matching effective installation. Existing native login is inspected rather than
-persisted as readiness; sign-in uses the agent's own authentication flow. Cancelling before
-registration confirmation writes nothing. Cancelling login after registration leaves a registered
+persisted as readiness; sign-in uses the agent's own authentication flow. Leaving
+Setup without choosing an installation writes nothing. Cancelling login after registration leaves a registered
 installation whose authentication can be completed later. F2 remains available while model
 discovery is pending or fails; discovered unregistered tools are identified in picker status.
 
