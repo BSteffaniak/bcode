@@ -1,0 +1,75 @@
+/// Sessions of Bcode that are kept in other places, such as on other computers. A plugin that
+/// knows of such sessions tells of them here, so that they appear in the session list. It answers
+/// from what it already knows: it reaches no place, wakes none and waits for none.
+plugin bcode.elsewhere_sessions version 1;
+
+capability ELSEWHERE_SESSIONS = bcode.elsewhere_sessions.provider;
+
+/// What a plugin knows of sessions in other places.
+@capability(ELSEWHERE_SESSIONS)
+@interface-version(1)
+interface elsewhere-sessions {
+    /// What a session did when it was last seen.
+    enum elsewhere-session-state {
+        /// Nobody can tell.
+        @default unknown,
+        /// It works.
+        works,
+        /// It does not go on without somebody.
+        waits,
+        /// It does nothing.
+        idle,
+    }
+
+    /// One session in another place.
+    @strict
+    record elsewhere-session {
+        /// The place, unique among those of this plugin.
+        place_id: string,
+        /// What the user calls the place.
+        place: string,
+        /// The session, by its identifier in that place.
+        session_id: string,
+        /// The session of the same place that began it, if one did.
+        parent_id: string?,
+        /// Its title.
+        title: string?,
+        /// The agent that works in it, by the name of its instance. Absent for Bcode's own.
+        agent: string?,
+        /// Its model.
+        model: string?,
+        /// The directory it works in, in that place.
+        directory: string?,
+        /// The project it is about, as the user knows it.
+        project: string?,
+        /// Whether that is the project of the directory in the request.
+        @default here: bool,
+        /// What it did when it was last seen.
+        @default state: elsewhere-session-state,
+        /// When it last did something, in milliseconds since the Unix epoch.
+        last_activity_ms: u64,
+        /// When this was found out, in milliseconds since the Unix epoch.
+        seen_at_ms: u64,
+        /// The arguments with which Bcode's own program goes on with it in a terminal.
+        open: list<string>,
+    }
+
+    /// Which sessions are asked for.
+    @strict
+    record list-elsewhere-sessions-request {
+        /// The directory the user is in.
+        working_directory: string?,
+        /// The most sessions to answer with, the most recently used ones first.
+        limit: u32,
+    }
+
+    /// The sessions that are known, most recently used first.
+    @strict
+    record list-elsewhere-sessions-response {
+        sessions: list<elsewhere-session>,
+    }
+
+    /// Tell the sessions that are known now, without reaching the places they are in.
+    query list_sessions(request: list-elsewhere-sessions-request)
+        -> list-elsewhere-sessions-response;
+}

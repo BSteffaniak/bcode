@@ -30,6 +30,7 @@ bcode_machines_ui_models = { workspace = true }
 bcode_plugin_sdk = { workspace = true }
 bcode_project_instructions = { workspace = true }
 bcode_session_bridge = { workspace = true, optional = true }
+bcode_session_elsewhere = { workspace = true }
 bcode_session_models = { workspace = true }
 bcode_tui_theme = { workspace = true, features = [
     "components",
