@@ -88,6 +88,9 @@ pub struct MachinesConfig {
     /// Minutes without use after which a machine stops, or 0 for never. It starts again when it is
     /// used.
     pub idle_minutes: Option<u64>,
+    /// Whether a new task may use a machine of its project that is there already and idle. It does
+    /// without this.
+    pub reuse: Option<bool>,
     /// Whether a machine that keeps nothing once it is off is deleted meanwhile, after its work was
     /// saved. They are not without this, since not everything on them is saved.
     pub delete_for_limits: Option<bool>,

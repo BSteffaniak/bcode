@@ -76,6 +76,28 @@ impl Here {
         provider: &Provider<'_>,
         machine: &Machine,
     ) -> Result<Option<String>, String> {
+        self.bring_with(provider, machine, bring_command).await
+    }
+
+    /// The same on a machine that was used before and has nothing of its own: the project is then as
+    /// on a new one, but for files that Git ignores.
+    ///
+    /// # Errors
+    /// When it is not there afterwards.
+    pub async fn bring_afresh(
+        &self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+    ) -> Result<Option<String>, String> {
+        self.bring_with(provider, machine, afresh_command).await
+    }
+
+    async fn bring_with(
+        &self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+        command: fn(&str, &str, Option<&str>) -> String,
+    ) -> Result<Option<String>, String> {
         let Some(address) = &self.origin else {
             return Ok(None);
         };
@@ -98,7 +120,7 @@ impl Here {
         if let Some(other) = there.filter(|other| *other != project) {
             return Err(format!("~/{directory} there is {other}, and not {project}"));
         }
-        let command = login(&bring_command(address, &directory, self.branch.as_deref()));
+        let command = login(&command(address, &directory, self.branch.as_deref()));
         let output = remote(provider, machine, &command, &[]).await?;
         if let Some(branch) = &self.branch
             && output.lines().any(|line| line == NO_BRANCH)
@@ -182,6 +204,31 @@ fn bring_command(address: &str, directory: &str, branch: Option<&str>) -> String
          [ -e {directory}/.git ] || git clone -q -- {address} {directory} </dev/null >&2 || exit 1\n\
          cd {directory} || exit 1\n{to_branch}"
     )
+}
+
+/// Goes to where the server is, on the branch that is wanted or else on the usual one, wherever the
+/// last task left the checkout. Git refuses it where that would replace a file.
+fn afresh_command(address: &str, directory: &str, branch: Option<&str>) -> String {
+    let to_usual = "git remote set-head origin --auto </dev/null >&2 || :\n\
+         usual=$(git symbolic-ref -q --short refs/remotes/origin/HEAD) || exit 1\n\
+         git fetch -q origin \"+refs/heads/${usual#origin/}:refs/remotes/$usual\" </dev/null >&2 || exit 1\n\
+         git checkout -q -B \"${usual#origin/}\" \"$usual\" -- >&2 || exit 1\n";
+    let to_branch = branch.map_or_else(
+        || to_usual.to_owned(),
+        |branch| {
+            let remote = quote(&format!("origin/{branch}"));
+            let spec = quote(&format!(
+                "+refs/heads/{branch}:refs/remotes/origin/{branch}"
+            ));
+            let branch = quote(branch);
+            format!(
+                "if git fetch -q origin {spec} </dev/null >&2; then\n\
+                 git checkout -q -B {branch} {remote} -- >&2 || exit 1\n\
+                 else echo {NO_BRANCH}\n{to_usual}fi\n"
+            )
+        },
+    );
+    format!("{}{to_branch}", bring_command(address, directory, None))
 }
 
 /// What a new machine is called when nobody says it: after the project, with a number.
@@ -269,6 +316,30 @@ mod tests {
             bring(&at("home"), &address, Some("fix/tabs")),
             (true, String::new())
         );
+        // A machine that is used again goes where a new one would be.
+        let web = at("home/web");
+        std::fs::write(web.join("a"), "left by the last task").expect("written");
+        run(&web, &["checkout", "-q", "-b", "last-task"]);
+        run(&web, &["commit", "-q", "-a", "-m", "pushed since"]);
+        std::fs::write(web.join("ignored"), "built").expect("written");
+        let afresh = |branch| {
+            let done = Command::new("sh")
+                .current_dir(at("home"))
+                .args(["-c", &afresh_command(&address, "web", branch)])
+                .output()
+                .expect("sh");
+            assert!(done.status.success(), "{done:?}");
+            String::from_utf8_lossy(&done.stdout).into_owned()
+        };
+        assert_eq!(afresh(Some("fix/tabs")), "");
+        assert_eq!(std::fs::read_to_string(web.join("a")).expect("file"), "1");
+        assert!(web.join("ignored").exists());
+        assert_eq!(afresh(Some("mine")).trim(), NO_BRANCH);
+        assert_eq!(
+            git(&web, &["branch", "--show-current"]).await.as_deref(),
+            Some("main")
+        );
+        assert!(!web.join("a").exists(), "the usual branch does not have it");
         let (done, said) = bring(&at("home"), &address, Some("mine"));
         assert!(done && said.trim() == NO_BRANCH, "{said}");
 

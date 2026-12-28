@@ -140,8 +140,33 @@ pub async fn reserve(
         return Ok(reserved);
     };
     let told = plan(config, provider, &start).await;
-    reserved.before = write(config, provider, machine, until, told, true)?;
+    reserved.before = write(config, provider, machine, until, told, (true, may_pass()))?;
     Ok(reserved)
+}
+
+/// The same without anybody who may pass a rule.
+///
+/// # Errors
+/// When a rule forbids it, or when it cannot be written.
+pub async fn reserve_within(
+    config: &PlacementConfig,
+    provider: &Provider<'_>,
+    machine: &Machine,
+    until: u64,
+) -> Result<Reserved, String> {
+    let (on, id) = (&*provider.info.provider_id, &*machine.id);
+    let before = match Starts::here().of_machine(on, id) {
+        Some(start) => {
+            let told = plan(config, provider, &start).await;
+            write(config, provider, machine, until, told, (true, false))?
+        }
+        None => None,
+    };
+    Ok(Reserved {
+        provider: on.to_owned(),
+        machine: id.to_owned(),
+        before,
+    })
 }
 
 /// Reserve it with what the provider told. `is_given` when the machine has that time from now on.
@@ -151,12 +176,12 @@ fn write(
     machine: &Machine,
     until: u64,
     told: Option<Told>,
-    is_given: bool,
+    (is_given, may_pass): (bool, bool),
 ) -> Result<Option<Before>, String> {
     let (on, id, now) = (&*provider.info.provider_id, &*machine.id, now());
     Starts::here().go_on(on, id, (now, until), is_given, |ledger, start, new| {
         let against = against(config, ledger, start, new, told, now);
-        judged(&machine.name, against, may_pass())
+        judged(&machine.name, against, may_pass)
     })
 }
 
@@ -288,7 +313,7 @@ async fn go_on_with(
             machine,
             until,
             told.clone(),
-            is_given,
+            (is_given, may_pass()),
         )?,
     };
     if start.ends.as_deref() == Some(SLEEPS)

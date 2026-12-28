@@ -11,7 +11,7 @@ use crate::{
 use bcode_machine_models::{Pool, Price, Rate, Room, Size, SizeList};
 use serde_json::json;
 
-fn size(value: &str, processors: u32, hour: f64) -> Size {
+pub(super) fn size(value: &str, processors: u32, hour: f64) -> Size {
     Size {
         value: value.to_owned(),
         processors: Some(processors),
@@ -38,7 +38,7 @@ fn size(value: &str, processors: u32, hour: f64) -> Size {
 }
 
 /// A provider with these sizes that makes a machine at most once.
-fn seller(sizes: Vec<Size>) -> Fake {
+pub(super) fn seller(sizes: Vec<Size>) -> Fake {
     let mut fake = Fake::default().offering(&[Ability::Create, Ability::Copy]);
     fake.attempts = Attempts::Kept;
     fake.sizes = Some(SizeList {

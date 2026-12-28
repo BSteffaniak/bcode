@@ -7,6 +7,7 @@
 //! machines here. With the feature `tui` it also has a control panel for them, which `bcode machine`
 //! and `/machines` show.
 
+mod again;
 mod begin;
 mod care;
 mod carry;

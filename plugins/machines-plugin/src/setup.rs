@@ -33,10 +33,15 @@ pub fn login_shell(command: &str) -> String {
 /// The same, with a mark after the last of what it prints as errors. What follows is of the
 /// connection, see [`crate::channel::Errors`].
 pub fn login_shell_marked(command: &str) -> String {
+    login_shell_after("", command)
+}
+
+/// The same, after what a POSIX shell does before. That contains no single quotes.
+pub fn login_shell_after(before: &str, command: &str) -> String {
     let mark = crate::channel::MARK_ERRORS;
     // A word of its own instead of quotes within quotes, which shells read differently.
     format!(
-        "exec sh -c '\"${{SHELL:-sh}}\" -lc \"$1\"; s=$?; {}; exit \"$s\"' sh {}",
+        "exec sh -c '{before}\"${{SHELL:-sh}}\" -lc \"$1\"; s=$?; {}; exit \"$s\"' sh {}",
         mark.replace('\'', "\""),
         quote(command)
     )

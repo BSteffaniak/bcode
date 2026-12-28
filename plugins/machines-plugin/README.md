@@ -592,8 +592,33 @@ bcode machine create --memory 16 --system linux   # what the work needs; the pro
   task of a single word is refused, as it is more likely a machine's name without a task.
 * **When a place refuses**, or a machine there does not start within ten minutes, the next one is tried. That
   happens only when it is certain that no machine is left there. After a lost answer Bcode looks for the machine first.
+* **An idle machine of the project is used again** by `task "TASK"` and `open`, before a new one at the same place; see
+  [below](#a-machine-again).
 * A machine without a name is called after the project, such as `web-3`. **A name is used once** on all providers,
   unless you or your settings say where the machine goes.
+
+### A machine again
+
+```text
+web-2 (boat, default) again: idle, everything pushed, 3 hours left
+```
+
+`task "TASK"` and `open` take a machine that is there already when all of this is certain. What cannot be told counts
+as no:
+
+* It was made from this computer for the same project and profile, and Bcode gave it its name. One that you named is
+  only taken after `bcode machine reuse NAME`; `--never` keeps one from being taken.
+* No agent works, asks or waits there, no session or terminal is open, and no `bcode machine run` goes on.
+* No checkout has uncommitted files, stashes, or commits that no remote has. When that is why one is left alone, you
+  are told where that work is.
+* It has what the work needs. When its time is too short, it gets more, if its provider can and the limits allow it.
+
+Of several, one that is awake comes first. One that sleeps is woken when no other of that place will do, three at most
+for a task. Machines that are off stay off. Two tasks never take the same one. The checkout goes to where the server
+is; builds and other files that Git ignores stay.
+
+`create` always makes a new machine, and so does `--new`. `reuse = false` in the settings or a profile turns this off.
+`bcode machine place --why` tells why each machine would be taken or not.
 
 ### Rules
 
@@ -668,8 +693,8 @@ need = { processors = 4, memory_gb = 8 }
 * **Going on counts too.** `extend`, `start`, and an agent that you `open` or give something to on a machine whose time
   is over, first reserve the new time. Other commands reserve ten minutes, and again while they run. When a limit
   forbids it, you get a warning and it goes on; an agent and the process in the background are refused.
-* **Not yet:** `prepare` and work that moves on count for limits but are never refused by them. `prepare` counts for the configured target too, when that is at the same provider. Machines that are there already
-  are not used again for a new task.
+* **Not yet:** `prepare` and work that moves on count for limits but are never refused by them. `prepare` counts for
+  the configured target too, when that is at the same provider.
 * **When a command is interrupted**, what it reserved is given back once it is certain that no machine was made. Until
   then its name is taken, and the next start names it. Where nobody can tell, the name is free again after ten minutes,
   when the provider lists no such machine, and `bcode machine queue release NAME` gives up what is reserved.
@@ -1031,6 +1056,7 @@ github = "machine"    # or "host", "broker" or "none"; see above
 claude = "subscription"   # or "broker" or "none"; see below
 setup = "/home/me/machine-setup.sh"   # local script, run on each new machine
 save_work = true      # or `false`; by default for machines that can go for good
+reuse = true          # a task may use an idle machine of its project again; see above
 auto_continue = true  # work in progress there moves on to a new machine by itself
 stop_for_limits = true   # off while every agent there waits for a usage limit; see above
 idle_minutes = 30     # without use, then it stops until you use it again; 0 for never; see above
