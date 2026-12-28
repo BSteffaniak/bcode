@@ -11,7 +11,9 @@ use crate::{
     placement::{
         self,
         limits::Later,
-        starts::{CANCELLED, Held, Ledger, MOST_TRIES, Order, Start, Starts, State, Waits},
+        starts::{
+            CANCELLED, Held, Ledger, MOST_TRIES, Order, Start, Starts, State, Waits, free_name,
+        },
         told,
     },
     providers::{Provider, Providers},
@@ -116,7 +118,7 @@ async fn begin(
 fn note(mut held: Held, name: &str, failure: Untaken) {
     let has_machine = held.start.machine.is_some();
     let noted = match held.start.state {
-        // Its service has to be asked what became of it, which is done elsewhere.
+        // What became of it is found out elsewhere, or it is tried once more.
         State::Asked | State::Done | State::Cancelled => Ok(()),
         _ if !failure.is_certain => {
             // The user is told, and nobody sends it again.
@@ -387,6 +389,7 @@ fn one(ledger: &Ledger, start: &Start, now: u64) -> QueuedStart {
     let state = match start.state {
         State::Waiting => QueuedState::Waiting,
         State::Made if start.tries >= MOST_TRIES => QueuedState::NeedsUser,
+        State::Asked if start.unclear.is_some() => QueuedState::Unclear,
         _ => QueuedState::Starting,
     };
     let task = start
@@ -408,12 +411,35 @@ fn one(ledger: &Ledger, start: &Start, now: u64) -> QueuedStart {
         waits_for,
         expected_at_ms: expected_at.map(milliseconds),
         expected_after: expected_after.flatten(),
-        problem: if is_waiting {
-            waits.problem.clone()
-        } else {
-            start.note.clone()
+        problem: match state {
+            QueuedState::Waiting => waits.problem.clone(),
+            QueuedState::Unclear => Some(what_then(start)),
+            QueuedState::Starting | QueuedState::NeedsUser => start.note.clone(),
         },
     }
+}
+
+/// Why nobody knows whether a machine was made, and what happens then.
+pub(super) fn what_then(start: &Start) -> String {
+    let (name, on) = (&start.name, &start.commitment.provider);
+    let why = start.unclear.as_deref().unwrap_or_default();
+    let then = if start.tries_again() {
+        format!(
+            "It is tried once more when {on} lists no machine of this name, ten minutes after it \
+             was asked at the earliest."
+        )
+    } else if start.may_try_again() {
+        format!(
+            "It is not tried again by itself. `bcode machine queue start {name}` does that, and \
+             `bcode machine queue cancel {name}` gives it up."
+        )
+    } else {
+        "Nothing is left to do for it.".to_owned()
+    };
+    format!(
+        "{why}\n{then}\nLimits count it until `bcode machine queue release {name}`. Look for it with \
+         `bcode machine list`."
+    )
 }
 
 /// The machine of this computer at this target that ends first, with when it does.
@@ -463,6 +489,12 @@ pub(super) fn shown(queue: &MachinesQueue, all: bool) -> String {
                 text,
                 "{name}\tis there, but not ready: go on with `bcode machine queue start {name}`"
             ),
+            QueuedState::Unclear => {
+                let of = start.moves_on_from.as_ref().map_or_else(String::new, |of| {
+                    format!(", for the work of {}", printable(of))
+                });
+                writeln!(text, "{name}\tmay have been made{of}: nobody knows")
+            }
         };
         if let Some(task) = start.task.as_ref().filter(|_| all) {
             let _ = writeln!(text, "   “{}”", printable(task));
@@ -563,6 +595,10 @@ pub(super) async fn run(
             if let Some(held) = starts.waiting(&name) {
                 return Box::pin(start_now(client, providers, settings, held)).await;
             }
+            if let Some(held) = starts.unclear_one(&name) {
+                let held = once_more(providers, held).await?;
+                return Box::pin(start_now(client, providers, settings, held)).await;
+            }
             let mut held = starts.left(&name).ok_or_else(|| {
                 format!("nothing called {name} waits, unless a command works on it just now")
             })?;
@@ -578,11 +614,29 @@ pub(super) async fn run(
             starts.cancel(&name)?;
             starts.settle(providers, false).await;
             println!("{name}: cancelled");
+            if starts.unclear(now()).iter().any(|start| start.name == name) {
+                println!(
+                    "Nobody knows whether its machine was made: look for it with `bcode machine \
+                     list`. Limits count it until `bcode machine queue release {name}`."
+                );
+            }
         }
         // It needs no provider first.
         Some(Queue::Release { .. }) => {}
     }
     Ok(0)
+}
+
+/// The start that tries again what is unclear, once it is certain that no other machine has its name.
+async fn once_more(providers: &Providers<'_>, mut held: Held) -> Result<Held, String> {
+    free_name(providers, &mut held).await?;
+    if !held.start.name_is_free {
+        return Err(format!("{}: {}", held.start.name, what_then(&held.start)));
+    }
+    let id = held.try_again()?;
+    drop(held);
+    let new = Starts::here().waiting(&id);
+    new.ok_or_else(|| "it begins in the background just now".to_owned())
 }
 
 /// Begin one that waits now, also past a limit unless an agent says so. Returns the exit status.

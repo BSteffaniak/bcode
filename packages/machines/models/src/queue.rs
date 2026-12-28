@@ -61,7 +61,8 @@ pub struct QueuedStart {
     /// The machine whose end that is, for a place.
     #[serde(default)]
     pub expected_after: Option<String>,
-    /// What keeps it from starting by itself, such as a sign-in that only a terminal can read.
+    /// What keeps it from starting by itself, such as a sign-in that only a terminal can read, or
+    /// what is unclear and what happens then.
     #[serde(default)]
     pub problem: Option<String>,
 }
@@ -76,6 +77,9 @@ pub enum QueuedState {
     Starting,
     /// Its machine is there and costs what it costs, but the user has to see to it.
     NeedsUser,
+    /// Its provider was asked for a machine, and nobody knows whether there is one. It may cost what
+    /// it costs, and counts for limits.
+    Unclear,
 }
 
 /// Why a start does not begin at one place.

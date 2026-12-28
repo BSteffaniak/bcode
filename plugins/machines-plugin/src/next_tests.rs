@@ -1,10 +1,10 @@
 //! Work that moves on while its machine is still there.
 use super::place_tests::{seller, size};
-use super::queue_tests::{change, looks, start};
+use super::queue_tests::{change, is_shown_by_now, looks, start};
 use super::several_tests::{does_with, exits_with};
 use super::*;
 use crate::{
-    find::tests::{Fakes, machine},
+    find::tests::{Attempts, Fakes, machine},
     fleet::Fleet,
     next::{Followed, follow, hand_over},
     placement::limits::Commitment,
@@ -223,6 +223,48 @@ async fn work_moves_on_once_its_new_machine_is_ready() {
     there.settles().await;
     assert_eq!(there.fakes.changes(), NOTHING);
     assert!(!Starts::here().need_care(now()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_stays_while_nobody_knows_whether_its_new_machine_was_made() {
+    // Its old machine ends before it is tried once more, or after that.
+    for ends_first in [false, true] {
+        let _ = std::fs::remove_dir_all(record::directory());
+        let mut there = There::new("", Typed::default());
+        let two = there.fakes.plugins.get_mut("two").expect("two");
+        two.attempts = Attempts::Unknown;
+        two.create_fails = 1;
+        there.hands_over(now()).await.expect("asked for");
+        there.settles().await;
+        there.fakes.changes();
+        assert_eq!(start("web-m2").state, State::Asked);
+        for at in [there.ends - 200, there.ends - 10] {
+            let error = there.hands_over(at).await.expect_err("it stays");
+            assert!(error.contains("goes on until it ends"), "{error}");
+        }
+        assert!(there.goes_on(), "nobody was interrupted");
+        assert_eq!(there.fakes.changes(), NOTHING);
+        if ends_first {
+            // The old one told that before it ended.
+            let store = record::directory().with_file_name("store");
+            let told = store.join("work.tar.gz.in-use");
+            std::fs::write(told, format!("working 0 {WORKS}\n")).expect("told");
+            let one = there.fakes.plugins.get_mut("one").expect("one");
+            one.machines.clear();
+            there.hands_over(there.ends + 60).await.expect("waits");
+            assert_eq!(there.fakes.changes(), NOTHING);
+        }
+        is_shown_by_now("web-m2");
+        there.settles().await;
+        there.settles().await;
+        assert_eq!(there.fakes.changes(), ["create web-m2"]);
+        let two = there.fakes.plugins.get_mut("two").expect("two");
+        two.machines = vec![machine("web-m2", "web-m2")];
+        there.hands_over(there.ends + 60).await.expect("moved");
+        assert!(there.has_work("web-m2"));
+        assert_eq!(there.means("web").await.as_deref(), Some("web-m2"));
+        assert_eq!(there.sent("web-m2"), format!("{WORKS}\n"));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
