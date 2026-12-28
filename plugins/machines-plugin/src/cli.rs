@@ -368,7 +368,7 @@ struct Prepare {
 #[derive(Debug, Args)]
 pub(crate) struct Create {
     pub name: String,
-    /// Kind of machine, from the configuration.
+    /// Kind of machine, from the configuration [default: that of the machine to copy, else the usual].
     #[arg(long, value_name = "NAME")]
     pub profile: Option<String>,
     /// Add this layer and what it needs. May be repeated.
@@ -1717,6 +1717,23 @@ pub(crate) async fn able_to_replace(
     if copies { Err(refused) } else { Ok(()) }
 }
 
+/// The profile for a copy when none is named: that of its source, which may have none. The usual one
+/// when this computer did not set the source up as a machine, as with a prepared one.
+async fn profile_of_copy(
+    providers: &Providers<'_>,
+    settings: &Settings,
+    source: &str,
+) -> Result<Option<String>, String> {
+    let (owner, machine) = find(providers, source).await?;
+    match record::load(&owner.info.provider_id, &machine) {
+        Some(Record { profile: None, .. }) => Ok(None),
+        Some(Record { profile, .. }) => settings.profile(profile.as_deref()).map_err(|error| {
+            format!("{error}, as which {source} was created; choose one with --profile")
+        }),
+        None => settings.profile(None),
+    }
+}
+
 /// Create a machine and set it up.
 async fn make<'a, 'b>(
     client: &BcodeClient,
@@ -1746,7 +1763,10 @@ async fn make<'a, 'b>(
     check_name(&name)?;
     let (snapshot, chosen) = from_snapshot(providers, snapshot, chosen).await?;
     let plain = plain || snapshot.is_some();
-    let profile = settings.profile(profile.as_deref())?;
+    let profile = match (&copy_of, profile) {
+        (Some(source), None) => profile_of_copy(providers, settings, source).await?,
+        (_, profile) => settings.profile(profile.as_deref())?,
+    };
     let (wanted, layers) = wanted_layers(settings, profile.as_deref(), with.clone())?;
     let usual = settings.unplaced(profile.as_deref())?;
     let named = chosen.as_deref().or(usual.provider.as_deref());
@@ -1889,10 +1909,11 @@ async fn start_task(
     file: Option<&Path>,
 ) -> Result<(), String> {
     let (record, config) = settings_of(settings, provider, machine)?;
+    let has_build = config.bcode.is_some();
     let agent = agent_for_task(config, record, chosen);
     let session = task::give(provider, machine, &agent, task)
         .await
-        .map_err(|failure| not_given(&machine.name, &agent, &failure, file))?;
+        .map_err(|failure| not_given(&machine.name, &agent, &failure, file, has_build))?;
     eprintln!(
         "An agent on {} has the task. Look at it with:",
         machine.name
@@ -1912,8 +1933,15 @@ fn agent_for_task(
     config.agent.with(machines).with(chosen)
 }
 
-/// Says that a task was not given, and how to give it later. `file` is where its text came from.
-fn not_given(name: &str, agent: &AgentConfig, failure: &NotGiven, file: Option<&Path>) -> String {
+/// Says that a task was not given, and how to give it later. `file` is where its text came from, and
+/// `has_build` tells that the user named a build of Bcode for machines.
+fn not_given(
+    name: &str,
+    agent: &AgentConfig,
+    failure: &NotGiven,
+    file: Option<&Path>,
+    has_build: bool,
+) -> String {
     let text = file.map_or_else(
         || "\"TASK\"".to_owned(),
         |file| format!("--file {}", file.display()),
@@ -1939,6 +1967,10 @@ fn not_given(name: &str, agent: &AgentConfig, failure: &NotGiven, file: Option<&
                  Give it later with `{again}`."
             )
         }
+        NotGiven::TooOld(old) => format!(
+            "No agent on {name} works on the task: {}.\nGive it later with `{again}`.",
+            old.advice(name, has_build)
+        ),
         NotGiven::Perhaps(reason) => {
             let reason = there(reason);
             format!(
@@ -2534,19 +2566,20 @@ mod tests {
             &tool,
             &NotGiven::Certainly(reason()),
             Some(Path::new("a.md")),
+            false,
         );
         assert!(message.contains("`bcode machine task web --file a.md`"));
         assert!(message.contains("it is slow") && !message.contains("machine sessions"));
         let busy = NotGiven::Certainly("end its work with `bcode server stop`".to_owned());
         assert!(
-            not_given("web", &tool, &busy, None)
+            not_given("web", &tool, &busy, None, false)
                 .contains("`bcode machine run web bcode server stop`"),
             "the daemon of this computer is not meant"
         );
         assert!(!message.contains("--harness"));
-        let message = not_given("web", &own, &NotGiven::Certainly(reason()), None);
+        let message = not_given("web", &own, &NotGiven::Certainly(reason()), None, false);
         assert!(message.contains("Bcode's own agent") && message.contains("--harness"));
-        let message = not_given("web", &own, &NotGiven::Perhaps(reason()), None);
+        let message = not_given("web", &own, &NotGiven::Perhaps(reason()), None, false);
         assert!(message.contains("`bcode machine task web \"TASK\"`"));
         assert!(message.contains("`bcode machine sessions` first"));
     }

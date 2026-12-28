@@ -1,6 +1,7 @@
 //! Work for the agents of a machine: tasks that are given to them from here.
 use crate::{
     config::AgentConfig,
+    install::{TooOld, for_tasks},
     providers::Provider,
     setup::{login, quote, remote},
 };
@@ -12,6 +13,8 @@ use bcode_session_models::SessionId;
 pub enum NotGiven {
     /// No agent has it, so it can be given again.
     Certainly(String),
+    /// No agent has it, as Bcode there cannot be given any.
+    TooOld(TooOld),
     /// An agent may have it.
     Perhaps(String),
 }
@@ -53,7 +56,7 @@ fn start_command(agent: &AgentConfig) -> String {
         }
     }
     // What it prints when it fails tells whether an agent may have the task.
-    format!("{command} || :")
+    for_tasks(&format!("{command} || :"))
 }
 
 /// The session among what the command printed. A login shell may print more.
@@ -79,9 +82,13 @@ fn started(output: &str) -> Result<SessionId, NotGiven> {
             message_may_have_arrived: false,
         }) => Err(NotGiven::Certainly(error)),
         Some(Answer::Failed { error, .. }) => Err(NotGiven::Perhaps(error)),
-        // Earlier versions only say it for people.
-        None => Err(NotGiven::Perhaps(
-            "the machine did not say which session has the task".to_owned(),
+        // Some versions that can start one only say it for people.
+        None => Err(TooOld::told(output).map_or_else(
+            || {
+                let nothing = "the machine did not say which session has the task";
+                NotGiven::Perhaps(nothing.to_owned())
+            },
+            NotGiven::TooOld,
         )),
     }
 }
@@ -155,6 +162,14 @@ mod tests {
             started("welcome\n{}\n"),
             Err(NotGiven::Perhaps(_))
         ));
+        // It is certain where the task was not even sent.
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &start_command(&AgentConfig::default())])
+            .env("PATH", "/nowhere")
+            .output()
+            .expect("shell");
+        let output = String::from_utf8(output.stdout).expect("text");
+        assert!(matches!(started(&output), Err(NotGiven::TooOld(_))));
         // The command itself succeeds, so that the answer is read.
         let status = std::process::Command::new("/bin/sh")
             .args(["-c", &start_command(&AgentConfig::default())])

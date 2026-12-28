@@ -715,3 +715,39 @@ async fn nobody_is_waited_for_and_nobody_is_asked_without_a_need() {
     let refused = error(&fakes, &CREATE).await;
     assert!(refused.contains("install it"), "{refused}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_has_the_profile_of_its_source_unless_one_is_named() {
+    let fakes = able(["copy-web", "copy-bare", "copy-gone", "copy-unknown"]).fakes();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    for (name, profile) in [
+        ("copy-web", Some("web")),
+        ("copy-bare", None),
+        ("copy-gone", Some("gone")),
+    ] {
+        let record = Record {
+            profile: profile.map(str::to_owned),
+            ..Record::default()
+        };
+        record::save(provider, &machine(name, name), &record).expect("saved");
+    }
+    let settings = Settings::of("profile = \"usual\"\n[profiles.usual]\n[profiles.web]\n");
+    let profile = |source| profile_of_copy(&providers, &settings, source);
+    assert_eq!(profile("copy-web").await, Ok(Some("web".to_owned())));
+    assert_eq!(profile("copy-bare").await, Ok(None));
+    assert_eq!(profile("copy-unknown").await, Ok(Some("usual".to_owned())));
+    let gone = profile("copy-gone").await.expect_err("gone");
+    assert!(gone.contains("--profile"), "{gone}");
+
+    let create = async |more: &[&str]| {
+        let words = ["create", "copy-new", "--no-setup", "--copy-of", "copy-gone"];
+        does_with(&settings, &fakes, &[&words, more].concat()).await
+    };
+    assert_eq!(create(&[]).await, Err(gone));
+    assert_eq!(create(&["--profile", "web"]).await, Ok(()));
+    assert_eq!(fakes.changes(), ["create copy-new"]);
+    for name in ["copy-web", "copy-bare", "copy-gone"] {
+        record::forget("one", name).expect("forgotten");
+    }
+}
