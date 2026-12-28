@@ -836,27 +836,45 @@ async fn a_machine_that_nobody_used_is_deleted_later_when_that_failed() {
         set(&mut there, Some("not now"));
         there.hands_over(at).await.expect_err("it is still there");
         assert_eq!(did(&there), ["start web-m2", "stop web-m2"]);
-        // What the look told holds for as long as it is off.
-        there.hands_over(at).await.expect_err("it is still there");
-        assert_eq!(did(&there), NOTHING);
         if recovers {
             set(&mut there, None);
             assert_eq!(there.hands_over(at).await, Ok(()));
-            assert_eq!(did(&there), ["delete web-m2"]);
+            assert_eq!(did(&there), ["start web-m2", "delete web-m2"]);
             assert_eq!(Starts::here().orphans().len(), 0);
             continue;
         }
-        let mut tries = 2;
+        let mut tries = 1;
         while there.hands_over(at).await.is_err() {
             tries += 1;
             assert!(tries < 50, "it is tried for ever");
         }
         assert!(tries > 5);
-        assert_eq!(did(&there), NOTHING);
+        // It is looked at each time, and off after that.
+        let again = ["start web-m2", "stop web-m2"];
+        assert_eq!(did(&there), again.repeat(tries - 1));
         let new = start("web-m2");
         assert!(new.moves.is_none());
         let kept = new.kept.expect("shown");
         assert!(kept.contains("could not be deleted") && kept.contains("not now"));
         assert!(kept.contains("`bcode machine delete web-m2`"), "{kept}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_was_used_elsewhere_is_not_deleted_after_a_failed_deletion() {
+    let mut there = unneeded_and_off().await;
+    let at = there.ends - 200;
+    let set = |there: &mut There, keeps_all| {
+        there.fakes.plugins.get_mut("two").expect("two").keeps_all = keeps_all;
+    };
+    set(&mut there, Some("not now"));
+    there.hands_over(at).await.expect_err("it is still there");
+    // Another computer starts it, an agent works there, and it stops again. Nothing here tells that.
+    let states = format!("{WORKS} running\n");
+    there.fleet.write("web-m2", "states", &states);
+    set(&mut there, None);
+    did(&there);
+    there.hands_over(at).await.expect("it stays");
+    assert_eq!(did(&there), ["start web-m2"]);
+    assert!(start("web-m2").kept.expect("shown").contains("sessions"));
 }

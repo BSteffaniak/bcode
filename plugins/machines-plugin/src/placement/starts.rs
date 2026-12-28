@@ -187,9 +187,6 @@ pub struct Undeleted {
     pub tries: u32,
     /// Why the last one failed.
     pub why: String,
-    /// Since when nobody had used it then, when it was off for that. For as long as this is so, nothing
-    /// new is on it.
-    pub since: Option<u64>,
 }
 
 /// The machine whose work goes on where a start makes one.
@@ -332,7 +329,7 @@ pub struct Start {
     /// UNIX-seconds time at which it was off and was started to find out whether anything is on it that
     /// would be lost, which nobody knows so far. That is done once.
     pub woken: Option<u64>,
-    /// Nothing is on it that would be lost, but it could not be deleted.
+    /// Nothing was on it that would be lost, but it could not be deleted.
     pub undeleted: Option<Undeleted>,
     /// The user gives it up while a process works on it.
     pub cancels: bool,
@@ -1534,7 +1531,7 @@ impl Starts {
         })
     }
 
-    /// Nobody used this machine, but it could not be deleted.
+    /// Nobody used this machine, but it could not be deleted. It is looked at again before the next try.
     pub fn is_undeleted(&self, provider: &str, id: &str, now: &Undeleted) -> Result<(), String> {
         self.follow(provider, id, |start| {
             start.woken = None;

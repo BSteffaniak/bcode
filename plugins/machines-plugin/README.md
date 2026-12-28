@@ -1121,7 +1121,7 @@ when something changed, and twice shortly before the end.
   then, Bcode tries again, and `list` and the machine panel say that it is still there and why.
 * **A new one that nobody needs is deleted**, unless you used it already: with a task, a session, an open terminal or
   work that is only there, it stays as a machine of its own. One that is off is started once to find that out. When
-  that does not tell, it is off again and stays, and you are told how to delete it. When it is not needed but cannot be deleted, that is tried ten times.
+  that does not tell, it is off again and stays, and you are told how to delete it. When it is not needed but cannot be deleted, that is tried ten times, with a new look each time.
 * **This computer moves it.** It has the sign-ins, so machines need no right to create others. A small
   process waits in the background for as long as there are such machines; Bcode and every
   `bcode machine` command start it when needed. When this computer was off at the end, it goes on as
