@@ -21,7 +21,8 @@ The mode `eager` sends what Bcode sent before this setting existed, byte for byt
   other tool is needed to end a turn, because a turn ends when the model answers without a call.
 * `tool.find`, which returns the name, description and input schema of the best matches, and the
   names of further ones. An empty query lists all names.
-* `tool.call`, which calls a tool by its name: `{"name": "...", "arguments": {...}}`.
+* `tool.call`, which calls a tool by its name: `{"name": "...", "arguments": {...}}`. The model can
+  call a tool that a search returned, or that its instructions name.
 
 `always` can only leave definitions in: a tool in it that the turn may not use is still not sent.
 

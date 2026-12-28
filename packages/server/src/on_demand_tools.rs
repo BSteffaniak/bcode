@@ -593,8 +593,8 @@ fn host_definitions(groups: &[String]) -> [ToolDefinition; 2] {
         ToolDefinition {
             name: CALL_TOOL.to_owned(),
             description: format!(
-                "Call a tool that {FIND_TOOL} returned. The arguments must match that tool's \
-                 input schema."
+                "Call a tool that {FIND_TOOL} returned or that your instructions name. The \
+                 arguments must match that tool's input schema."
             ),
             input_schema: json!({
                 "type": "object",
