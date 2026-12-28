@@ -10,8 +10,8 @@ use bcode_machine_models::{
 };
 use chrono::{DateTime, FixedOffset};
 use rand::TryRngCore as _;
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+use serde_json::{Value, json};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -27,7 +27,7 @@ pub const LABEL: &str = "machine=managed";
 pub const USUAL_SIZE: &str = "default";
 /// By name: processors and gigabytes of memory. With more than 16, the service cannot keep the memory
 /// of one that sleeps.
-pub const SIZES: [(&str, u64, u64); 3] = [("default", 4, 8), ("small", 2, 4), ("large", 8, 16)];
+pub const SIZES: [(&str, u32, u32); 3] = [("default", 4, 8), ("small", 2, 4), ("large", 8, 16)];
 /// Gigabytes that a disk can hold. Only what is used costs anything, and a copy cannot have more.
 const DISK: u64 = 100;
 /// The longest name that the service takes.
@@ -41,48 +41,58 @@ pub struct Sprite {
     /// Another one, of its virtual machine, is wrong while it sleeps.
     status: String,
     created_at: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     labels: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     config: Option<Config>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     last_error: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     last_error_message: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     stop_reason: Option<StopReason>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     spend_limit: Option<SpendLimit>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     last_start: Option<LastStart>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 struct Config {
-    #[serde(default)]
-    max_cpus: Option<u64>,
-    #[serde(default)]
-    max_ram_gb: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    max_cpus: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
+    max_ram_gb: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 struct StopReason {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 struct SpendLimit {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     reached: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 struct LastStart {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     from: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     resumed: Option<bool>,
+}
+
+/// A field that is not needed. What cannot be read counts as missing, rather than hide the sprite.
+fn lenient<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 impl Sprite {
@@ -121,9 +131,11 @@ impl Sprite {
     fn size(&self) -> Option<String> {
         let config = self.config.as_ref()?;
         let (processors, memory) = (config.max_cpus?, config.max_ram_gb?);
+        // The service writes whole numbers with a fraction, too.
+        let is = |known: u32, told: f64| (f64::from(known) - told).abs() < 0.01;
         let known = SIZES
             .iter()
-            .find(|size| (size.1, size.2) == (processors, memory));
+            .find(|size| is(size.1, processors) && is(size.2, memory));
         Some(known.map_or_else(
             || format!("{processors} processors, {memory} GB"),
             |size| size.0.to_owned(),
@@ -572,7 +584,7 @@ impl Bucket {
 }
 
 /// What to tell when a sprite that was suspended ended its programs instead. Its answer says so only here.
-fn lost_memory(stopped: &serde_json::Value) -> Option<String> {
+fn lost_memory(stopped: &Value) -> Option<String> {
     let status = stopped["status"].as_str()?;
     let why = match stopped["reason"].as_str().unwrap_or_default() {
         "memory_too_large" => "it has too much memory",
@@ -588,7 +600,7 @@ fn lost_memory(stopped: &serde_json::Value) -> Option<String> {
 async fn listed(service: &Service, prefix: &str) -> Result<Vec<Sprite>, Failure> {
     #[derive(Deserialize)]
     struct Page {
-        sprites: Vec<Sprite>,
+        sprites: Vec<Value>,
         #[serde(default)]
         has_more: bool,
         #[serde(default)]
@@ -600,7 +612,9 @@ async fn listed(service: &Service, prefix: &str) -> Result<Vec<Sprite>, Failure>
         let mut query = vec![("prefix", prefix), ("max_results", "500")];
         query.extend(next.as_deref().map(|next| ("continuation_token", next)));
         let page: Page = service.read("/sprites", &query).await?;
-        found.extend(page.sprites);
+        // One that cannot be read must not hide the others.
+        let sprites = page.sprites.into_iter();
+        found.extend(sprites.filter_map(|sprite| serde_json::from_value::<Sprite>(sprite).ok()));
         match page.next_continuation_token.filter(|_| page.has_more) {
             // The same page again would never end.
             Some(token) if next.as_ref() != Some(&token) => next = Some(token),
@@ -686,8 +700,9 @@ async fn finished(service: &Service, new: New, seconds: u64) -> Result<Machine, 
     } else if let Err(failure) = end_after(service, &sprite.name, seconds).await {
         failure.message
     } else {
-        // That woke it.
+        // That woke it. No program ran there before.
         "running".clone_into(&mut sprite.status);
+        sprite.last_start = None;
         return Ok(sprite.machine());
     };
     let name = &sprite.name;
@@ -718,7 +733,7 @@ async fn run(service: &Service, name: &str, command: &str) -> Result<bool, Failu
             Repeat::Always,
         )
         .await?;
-    Ok(ran["exit_status"] == 0)
+    Ok(ran["exit_status"].as_f64() == Some(0.0))
 }
 
 /// The command that sets when `awake.sh` stops keeping a machine awake, by the machine's own clock.

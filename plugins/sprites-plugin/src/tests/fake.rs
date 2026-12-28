@@ -113,15 +113,30 @@ impl World {
 
     fn shown(&self, name: &str) -> Value {
         let sprite = &self.sprites[name];
+        let made = date(sprite.made_at) + Duration::from_micros(458_785);
+        let mut config = sprite.config.clone();
+        config["init"] = json!("auto");
+        config["ephemeral_disk"] = json!(false);
+        for size in ["max_ram_gb", "max_disk_gb"] {
+            config[size] = json!(config[size].as_f64());
+        }
         json!({
+            "type": "sprite",
+            "org_id": "my-org",
+            // The same for all.
+            "external_group_id": "my-org",
+            "created_at_ms": made.timestamp_millis(),
+            "updated_at": made.to_rfc3339_opts(SecondsFormat::Micros, true),
+            "last_warming_at": null,
+            "version": null,
             "id": sprite.id,
             "name": name,
             "organization": "my-org",
             "status": sprite.status,
-            "vm_snapshot": { "status": "running" },
+            "vm_snapshot": { "machine": { "vcpu_count": 2, "mem_size_mib": 4096 }, "status": "running" },
             "labels": sprite.labels,
-            "config": sprite.config,
-            "created_at": date(sprite.made_at).to_rfc3339_opts(SecondsFormat::Secs, true),
+            "config": config,
+            "created_at": made.to_rfc3339_opts(SecondsFormat::Micros, true),
             "last_start": sprite.last_start,
             "last_error": (sprite.status == "error").then_some("image_publish_failed"),
             "spend_limit": { "reached": sprite.is_spent },
@@ -142,7 +157,8 @@ impl World {
                 "cold" => "stopped",
                 other => other,
             };
-            sprite.last_start = json!({ "from": from, "resumed": resumed });
+            sprite.last_start =
+                json!({ "at_ms": 1, "from": from, "reason": null, "resumed": resumed });
         }
         let kind = if resumed { "sprite_resumed" } else { "vm" };
         json!({ "type": kind, "from": from })
@@ -196,6 +212,8 @@ impl World {
         self.add(&name, "running");
         let sprite = self.sprites.get_mut(&name).expect("sprite");
         sprite.config = body["config"].clone();
+        sprite.last_start =
+            json!({ "at_ms": 1, "from": "stopped", "reason": null, "resumed": false });
         (201, self.shown(&name).to_string())
     }
 

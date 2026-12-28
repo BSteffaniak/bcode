@@ -4,7 +4,7 @@ use bcode_machine_models::{Ability, MachineAbility, MachineChoice, Offers};
 
 /// Dollars for an hour with every processor and all memory in use, at the list prices of December
 /// 2026.
-fn hard_work(processors: u64, memory: u64) -> String {
+fn hard_work(processors: u32, memory: u32) -> String {
     // In thousandths of a cent, for whole numbers.
     let price = processors * 3850 + memory * 2188;
     let cents = (price + 500) / 1000;

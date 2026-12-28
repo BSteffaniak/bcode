@@ -131,7 +131,9 @@ async fn a_new_machine_is_marked_and_has_the_size_that_was_asked_for() {
     let taken = it.sprites.create(&wanted("web")).await.expect_err("taken");
     assert!(taken.message.contains("already"), "{}", taken.message);
     // That one is not touched.
-    assert_eq!(it.sprites.list().await.expect("listed"), [machine]);
+    assert_eq!(machine.detail, None);
+    let listed = it.sprites.list().await.expect("listed");
+    assert_eq!((listed.len(), &listed[0].id), (1, &machine.id));
 }
 
 #[tokio::test]
@@ -139,7 +141,9 @@ async fn a_machine_whose_answer_was_lost_is_found_again() {
     let it = setup();
     it.fake.fail("POST /v1/sprites", Fault::Lose);
     let machine = it.sprites.create(&wanted("web")).await.expect("found");
-    assert_eq!(it.sprites.list().await.expect("listed"), [machine]);
+    assert_eq!(machine.detail, None);
+    let listed = it.sprites.list().await.expect("listed");
+    assert_eq!((listed.len(), &listed[0].id), (1, &machine.id));
     let changed = it.fake.world().changed();
     let creates = |line: &&String| line.starts_with("POST /v1/sprites {");
     assert_eq!(changed.iter().filter(creates).count(), 1);
@@ -317,6 +321,41 @@ async fn others_are_neither_shown_nor_changed() {
         assert_eq!(deleted.is_ok(), code == NOT_FOUND, "{id}");
     }
     assert_eq!(it.fake.world().changed(), [""; 0]);
+}
+
+#[tokio::test]
+async fn an_answer_of_the_real_service_is_read() {
+    let it = setup();
+    let real = json!({
+        "id": "c1015b46-7d35-4a04-b3e7-e58c6d37134f", "name": "bcode-trial", "type": "sprite",
+        "status": "running", "organization": "ORG", "org_id": "ORG", "external_group_id": "ORG",
+        "labels": ["machine=managed"], "created_at": "2026-12-27T23:35:47.458785Z",
+        "created_at_ms": 1_798_414_547_457_u64, "updated_at": "2026-12-27T23:35:47.834124Z",
+        "last_running_at": "2026-12-27T23:35:49Z", "last_warming_at": null, "version": null,
+        "config": { "init": "auto", "ephemeral_disk": false, "max_cpus": 2, "max_disk_gb": 100.0,
+            "max_ram_gb": 4.0 },
+        "last_start": { "at_ms": 1_798_414_549_375_u64, "from": "stopped", "reason": null,
+            "resumed": false },
+        "vm_snapshot": { "machine": { "vcpu_count": 2, "mem_size_mib": 4096 },
+            "status": "running", "started_at": 1_798_414_548_288_u64 }
+    });
+    // What is not needed may look different, and one that cannot be read hides no other.
+    let mut odd = real.clone();
+    odd["name"] = json!("bcode-odd");
+    odd["config"] = json!({ "max_cpus": "2", "max_ram_gb": 6.5 });
+    odd["last_start"] = json!("never");
+    let page = json!({ "sprites": [{ "id": 7, "name": "bcode-bad" }, odd, real] });
+    it.fake
+        .fail("GET /v1/sprites?", Fault::Say(200, None, page));
+    let listed = it.sprites.list().await.expect("listed");
+    let seen: Vec<_> = (listed.iter())
+        .map(|it| (&*it.name, it.state, it.size.as_deref()))
+        .collect();
+    let running = MachineState::Running;
+    assert_eq!(
+        seen,
+        [("odd", running, None), ("trial", running, Some("small"))]
+    );
 }
 
 #[tokio::test]
@@ -545,7 +584,7 @@ async fn usage_is_told_with_an_estimate_of_the_money() {
     let asked = it.fake.world().asked.last().cloned().expect("asked");
     assert_eq!(
         asked,
-        "GET /v1/usage/bcode-web?start=2026-12-27T02%3A37%3A00Z"
+        "GET /v1/usage/bcode-web?start=2026-12-27T02%3A37%3A00.458785Z"
     );
 }
 
