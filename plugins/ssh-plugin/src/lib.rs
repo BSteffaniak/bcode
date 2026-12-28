@@ -6,10 +6,10 @@
 mod ssh;
 
 use bcode_machine_models::{
-    AccountCheck, KeptMachines, LogRequest, Machine, MachineCommand, MachineCommandRequest,
-    MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList, MachineLog,
-    MachineProviderInfo, MachineRequest, MachineUsage, Offers, RenameRequest, SignInRequest,
-    SignedOut, account, care, contract, offers,
+    AccountCheck, KeptMachines, KindOfMachines, LogRequest, Machine, MachineCommand,
+    MachineCommandRequest, MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList,
+    MachineLog, MachineProviderInfo, MachineRequest, MachineUsage, Offers, RenameRequest,
+    SignInRequest, SignedOut, account, care, contract, kind, offers,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::{
@@ -43,6 +43,7 @@ impl SshPlugin {
 impl Plugin for SshPlugin {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn contract::v1::MachineProvider>();
+        d.provide::<dyn kind::v1::MachineKind>();
         d.provide::<dyn offers::v1::MachineOffers>();
         d.provide::<dyn account::v1::MachineAccount>();
         d.provide::<dyn care::v1::MachineCare>();
@@ -198,10 +199,25 @@ fn unsupported() -> author::Error {
     )
 }
 
+impl kind::v1::MachineKind for SshPlugin {
+    fn kind(&self, _cx: &Call) -> impl Future<Output = author::Result<KindOfMachines>> + Send {
+        // They are the user's own computers.
+        ready(Ok(KindOfMachines {
+            private: true,
+            kept: true,
+            against_credentials: None,
+        }))
+    }
+}
+
 bcode_plugin_sdk::declared_plugin!(
     SshPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
     provides = [
+        (
+            kind::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
         (
             contract::SERVICE_DESCRIPTOR,
             bcode_machine_models::bpdl::SERVICE_PACKAGES

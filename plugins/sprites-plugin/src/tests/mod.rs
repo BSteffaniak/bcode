@@ -97,6 +97,7 @@ async fn the_contract_is_kept() {
     });
     let provider = Provider::new(&plugin, include_str!("../../bcode-plugin.toml"))
         .with_offers(&plugin)
+        .with_kind(&plugin)
         .with_account(&plugin)
         .with_sign_in(&plugin)
         .with_care(&plugin)

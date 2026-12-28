@@ -475,6 +475,7 @@ esac
         });
         let provider = Provider::new(&plugin, crate::PLUGIN_MANIFEST)
             .with_offers(&plugin)
+            .with_kind(&plugin)
             .with_account(&plugin)
             .with_care(&plugin);
         let given = Given {

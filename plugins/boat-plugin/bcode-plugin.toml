@@ -68,6 +68,12 @@ description  = "Whether a sign-in at boat.dev is missing"
 interface_id = "machine-sign-in/v1"
 name         = "boat.dev Sign-in"
 
+[[services]]
+class        = "service"
+description  = "Whether machines are private and kept"
+interface_id = "machine-kind/v1"
+name         = "boat.dev Kind of Machines"
+
 [concurrency]
 max  = 8
 type = "limited"

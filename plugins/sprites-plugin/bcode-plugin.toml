@@ -44,6 +44,12 @@ description  = "What Fly.io Sprites sizes have and cost"
 interface_id = "machine-sizes/v1"
 name         = "Sprites Sizes"
 
+[[services]]
+class        = "service"
+description  = "Whether machines are private and kept"
+interface_id = "machine-kind/v1"
+name         = "Sprites Kind of Machines"
+
 [concurrency]
 max  = 8
 type = "limited"

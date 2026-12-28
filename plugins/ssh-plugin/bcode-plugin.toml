@@ -26,6 +26,12 @@ description  = "Names of your own computers"
 interface_id = "machine-care/v1"
 name         = "SSH Care"
 
+[[services]]
+class        = "service"
+description  = "Whether machines are private and kept"
+interface_id = "machine-kind/v1"
+name         = "SSH Kind of Machines"
+
 [concurrency]
 max  = 8
 type = "limited"

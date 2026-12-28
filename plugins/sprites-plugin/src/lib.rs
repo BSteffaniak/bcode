@@ -13,11 +13,11 @@ mod sprites;
 mod token;
 
 use bcode_machine_models::{
-    AccountCheck, KeptMachines, LogRequest, Machine, MachineCommand, MachineCommandRequest,
-    MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList, MachineLog,
-    MachineProviderInfo, MachineRequest, MachineUsage, Offers, RenameRequest, SignInRequest,
-    SignInState, SignedOut, SizeList, SizesRequest, SleepingMachines, account,
-    bpdl::SERVICE_PACKAGES, care, contract, offers as offers_api, sign_in, sizes, sleep,
+    AccountCheck, KeptMachines, KindOfMachines, LogRequest, Machine, MachineCommand,
+    MachineCommandRequest, MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList,
+    MachineLog, MachineProviderInfo, MachineRequest, MachineUsage, Offers, RenameRequest,
+    SignInRequest, SignInState, SignedOut, SizeList, SizesRequest, SleepingMachines, account,
+    bpdl::SERVICE_PACKAGES, care, contract, kind, offers as offers_api, sign_in, sizes, sleep,
 };
 use bcode_model_provider_runtime::RetainedRuntime;
 use bmux_plugin_sdk::author::{self, Call, Deactivation, Declarations, Plugin};
@@ -63,6 +63,7 @@ fn missing<T>(ability: bcode_machine_models::Ability) -> author::Result<T> {
 impl Plugin for SpritesPlugin {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn contract::v1::MachineProvider>();
+        d.provide::<dyn kind::v1::MachineKind>();
         d.provide::<dyn sleep::v1::MachineSleep>();
         d.provide::<dyn offers_api::v1::MachineOffers>();
         d.provide::<dyn account::v1::MachineAccount>();
@@ -237,10 +238,23 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
     cli::registration()
 }
 
+impl kind::v1::MachineKind for SpritesPlugin {
+    fn kind(&self, _cx: &Call) -> impl Future<Output = author::Result<KindOfMachines>> + Send {
+        // Only the owner of the organization's token can get at a sprite, and one that sleeps keeps its
+        // disk.
+        ready(Ok(KindOfMachines {
+            private: true,
+            kept: true,
+            against_credentials: None,
+        }))
+    }
+}
+
 bcode_plugin_sdk::declared_plugin!(
     SpritesPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
     provides = [
+        (kind::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (contract::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (sleep::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (offers_api::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),

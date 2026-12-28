@@ -8,12 +8,12 @@ mod boat;
 
 use bcode_machine_models::{
     AccountCheck, ActionRequest, ActionResult, AttemptName, AttemptRequest, AttemptResult,
-    KeptMachines, LogRequest, Machine, MachineAllowance, MachineCommand, MachineCommandRequest,
-    MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList, MachineLog,
-    MachineProviderInfo, MachineRequest, MachineUsage, Offers, RenameRequest, Room, RoomRequest,
-    SignInRequest, SignInState, SignedOut, SizeList, SizesRequest, Snapshot, SnapshotCreateRequest,
-    SnapshotList, SnapshotRequest, SnapshotSaveRequest, account, actions, allowances, attempts,
-    care, contract, offers, room, sign_in, sizes, snapshots,
+    KeptMachines, KindOfMachines, LogRequest, Machine, MachineAllowance, MachineCommand,
+    MachineCommandRequest, MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList,
+    MachineLog, MachineProviderInfo, MachineRequest, MachineUsage, Offers, RenameRequest, Room,
+    RoomRequest, SignInRequest, SignInState, SignedOut, SizeList, SizesRequest, Snapshot,
+    SnapshotCreateRequest, SnapshotList, SnapshotRequest, SnapshotSaveRequest, account, actions,
+    allowances, attempts, care, contract, kind, offers, room, sign_in, sizes, snapshots,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::future::{Future, ready};
@@ -27,6 +27,7 @@ pub struct BoatPlugin {
 impl Plugin for BoatPlugin {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn contract::v1::MachineProvider>();
+        d.provide::<dyn kind::v1::MachineKind>();
         d.provide::<dyn allowances::v1::MachineAllowances>();
         d.provide::<dyn offers::v1::MachineOffers>();
         d.provide::<dyn account::v1::MachineAccount>();
@@ -297,10 +298,26 @@ fn answer<T>(result: Result<T, boat::Failure>) -> author::Result<T> {
     result.map_err(|failure| author::Error::service(failure.code, failure.message))
 }
 
+impl kind::v1::MachineKind for BoatPlugin {
+    fn kind(&self, _cx: &Call) -> impl Future<Output = author::Result<KindOfMachines>> + Send {
+        // Only the owner of the account can get at its machines, and a stopped one keeps its disk.
+        // Its terms count secrets among what users have there, and leave them to the user.
+        ready(Ok(KindOfMachines {
+            private: true,
+            kept: true,
+            against_credentials: None,
+        }))
+    }
+}
+
 bcode_plugin_sdk::declared_plugin!(
     BoatPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
     provides = [
+        (
+            kind::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
         (
             contract::SERVICE_DESCRIPTOR,
             bcode_machine_models::bpdl::SERVICE_PACKAGES

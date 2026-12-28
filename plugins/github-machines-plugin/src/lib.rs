@@ -10,15 +10,16 @@ mod pipe;
 
 use bcode_machine_models::{
     AccountCheck, ActionRequest, ActionResult, AttemptName, AttemptRequest, AttemptResult,
-    KeptMachines, LogRequest, Machine, MachineCommand, MachineCommandRequest, MachineCreateRequest,
-    MachineDeleted, MachineExtendRequest, MachineList, MachineLog, MachineProviderInfo,
-    MachineRequest, MachineUsage, Offers, RenameRequest, Room, RoomRequest, SignInRequest,
-    SignInState, SignedOut, SizeList, SizesRequest, account, actions, attempts, care, contract,
+    KeptMachines, KindOfMachines, LogRequest, Machine, MachineCommand, MachineCommandRequest,
+    MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList, MachineLog,
+    MachineProviderInfo, MachineRequest, MachineUsage, Offers, RenameRequest, Room, RoomRequest,
+    SignInRequest, SignInState, SignedOut, SizeList, SizesRequest, account, actions, attempts,
+    care, contract,
     credential::{
         self, CredentialCheck, CredentialCheckRequest, CredentialCreateRequest, CredentialKind,
         CredentialRevokeRequest, CredentialRevoked, CredentialSteps,
     },
-    offers, room, sign_in, sizes,
+    kind, offers, room, sign_in, sizes,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::future::{Future, ready};
@@ -33,6 +34,7 @@ pub struct GithubMachinesPlugin {
 impl Plugin for GithubMachinesPlugin {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn contract::v1::MachineProvider>();
+        d.provide::<dyn kind::v1::MachineKind>();
         d.provide::<dyn offers::v1::MachineOffers>();
         d.provide::<dyn account::v1::MachineAccount>();
         d.provide::<dyn care::v1::MachineCare>();
@@ -289,10 +291,25 @@ fn answer<T>(result: Result<T, github::Failure>) -> author::Result<T> {
     result.map_err(|failure| author::Error::service(failure.code, failure.message))
 }
 
+impl kind::v1::MachineKind for GithubMachinesPlugin {
+    fn kind(&self, _cx: &Call) -> impl Future<Output = author::Result<KindOfMachines>> + Send {
+        // Whoever may write to the repository can run code on its runners, and a runner keeps nothing.
+        ready(Ok(KindOfMachines {
+            private: false,
+            kept: false,
+            against_credentials: None,
+        }))
+    }
+}
+
 bcode_plugin_sdk::declared_plugin!(
     GithubMachinesPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
     provides = [
+        (
+            kind::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
         (
             contract::SERVICE_DESCRIPTOR,
             bcode_machine_models::bpdl::SERVICE_PACKAGES
