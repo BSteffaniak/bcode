@@ -18,10 +18,10 @@ use bcode_machine_models::{
     KeptMachines, LimitAnswer, LimitCheck, LimitRequest, LimitResult, LimitState, LogRequest,
     LookAnswer, Machine, MachineAllowance, MachineCommand, MachineCommandRequest,
     MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList, MachineLog,
-    MachineProviderInfo, MachineRequest, MachineUsage, NoticeRequest, Notices, Offers,
+    MachineProviderInfo, MachineRequest, MachineUsage, NoticeRequest, Notices, Offers, ProjectList,
     RenameRequest, Room, RoomRequest, SignInPage, SignInRequest, SignInState, SignedOut, SizeList,
     SizesRequest, account as account_api, actions, allowances, attempts, bpdl::SERVICE_PACKAGES,
-    care, contract, looks, notices as notices_api, offers as offers_api, room, sign_in,
+    care, contract, looks, notices as notices_api, offers as offers_api, projects, room, sign_in,
     sign_in_page, sizes, spending_limit,
 };
 use bcode_model_provider_runtime::RetainedRuntime;
@@ -76,6 +76,7 @@ impl Plugin for CodespacesPlugin {
         d.provide::<dyn attempts::v1::MachineAttempts>();
         d.provide::<dyn notices_api::v1::MachineNotices>();
         d.provide::<dyn looks::v1::MachineLooks>();
+        d.provide::<dyn projects::v1::MachineProjects>();
         d.provide::<dyn actions::v1::MachineActions>();
         d.provide::<dyn spending_limit::v1::MachineSpendingLimit>();
     }
@@ -278,6 +279,15 @@ impl actions::v1::MachineActions for CodespacesPlugin {
     }
 }
 
+impl projects::v1::MachineProjects for CodespacesPlugin {
+    async fn projects(&self, _cx: &Call, request: MachineRequest) -> author::Result<ProjectList> {
+        let projects = self.work(|it| async move { it.projects(&request.id).await });
+        Ok(ProjectList {
+            projects: projects.await?,
+        })
+    }
+}
+
 impl sign_in_page::v1::MachineSignInPage for CodespacesPlugin {
     fn page(&self, _cx: &Call) -> impl Future<Output = author::Result<SignInPage>> + Send {
         std::future::ready(Ok(SignInPage {
@@ -320,6 +330,7 @@ bcode_plugin_sdk::declared_plugin!(
         (attempts::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (notices_api::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (looks::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
+        (projects::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (actions::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (spending_limit::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
     ],

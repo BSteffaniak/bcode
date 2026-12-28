@@ -8,6 +8,7 @@ use crate::{
 };
 use bcode_machine_models::{
     KeptMachine, Machine, MachineCommand, MachineCreateRequest, MachineProviderInfo, MachineState,
+    Project,
 };
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -33,6 +34,8 @@ const MOST: usize = 48;
 const MOST_NAMED: usize = MOST - " [bcode 12345678]".len();
 /// Of what GitHub returns at once, the most there can be.
 const PAGE: usize = 100;
+/// How long one may take to be off before it can start again, and how often to look.
+const STOPPING: (Duration, Duration) = (Duration::from_mins(2), Duration::from_secs(2));
 /// Where a codespace keeps what happened as it was made, which `gh codespace logs` reads too.
 const LOG: &str = "/workspaces/.codespaces/.persistedshare/creation.log";
 
@@ -74,6 +77,11 @@ pub struct Kind {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+struct Repository {
+    full_name: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct Owner {
     pub login: String,
 }
@@ -89,6 +97,8 @@ pub struct Codespace {
     machine: Option<Kind>,
     #[serde(default)]
     pub billable_owner: Option<Owner>,
+    #[serde(default)]
+    repository: Option<Repository>,
     #[serde(default)]
     idle_timeout_minutes: Option<u64>,
     #[serde(default)]
@@ -485,7 +495,47 @@ impl Codespaces {
             return Ok(machine);
         }
         self.pays_if_own(one, Use::Start, &all).await?;
-        self.turn(id, "start").await
+        // GitHub takes one that is stopping for one that runs, and answers 409.
+        let until = tokio::time::Instant::now() + STOPPING.0;
+        let mut machine = machine;
+        loop {
+            if machine.state != MachineState::Stopping {
+                match self.turn(id, "start").await {
+                    Err(failure) if failure.status == Some(409) => {
+                        if tokio::time::Instant::now() > until {
+                            return Err(failure);
+                        }
+                    }
+                    turned => return turned,
+                }
+            } else if tokio::time::Instant::now() > until {
+                return Err(Failure::failed("GitHub is still stopping it"));
+            }
+            tokio::time::sleep(STOPPING.1).await;
+            machine = self.get(id).await?;
+            if matches!(
+                machine.state,
+                MachineState::Running | MachineState::Starting
+            ) {
+                return Ok(machine);
+            }
+        }
+    }
+
+    /// Where GitHub puts the repository that a codespace is of. Its blank template is nobody's
+    /// project.
+    pub async fn projects(&self, id: &str) -> Result<Vec<Project>, Failure> {
+        let one = self.find(id).await?;
+        let repository = one.repository.map(|repository| repository.full_name);
+        let repository = repository.filter(|name| !name.eq_ignore_ascii_case(BLANK));
+        let project = repository.and_then(|name| {
+            let directory = format!("/workspaces/{}", name.split_once('/')?.1);
+            Some(Project {
+                repository: format!("https://github.com/{name}"),
+                directory,
+            })
+        });
+        Ok(project.into_iter().collect())
     }
 
     pub async fn stop(&self, id: &str) -> Result<Machine, Failure> {

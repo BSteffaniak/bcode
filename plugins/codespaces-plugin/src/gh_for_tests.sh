@@ -9,7 +9,8 @@ missing() { fail "Not Found (HTTP 404)"; }
 one() {
     [ -e "$here/spaces/$1" ] || missing
     IFS='|' read -r title state cores idle payer started <"$here/spaces/$1"
-    printf '{"name":"%s","display_name":"%s","state":"%s","idle_timeout_minutes":%s,"billable_owner":{"login":"%s"},' \
+    printf '{"repository":{"full_name":"%s"},' "$(cat "$here/repository" 2>/dev/null || echo me/ready)"
+    printf '"name":"%s","display_name":"%s","state":"%s","idle_timeout_minutes":%s,"billable_owner":{"login":"%s"},' \
         "$1" "$title" "$state" "$idle" "$payer"
     printf '"last_used_at":"%s",' "${started:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
     [ "$state" != Shutdown ] || printf '"retention_expires_at":"2027-01-20T00:00:00Z","last_known_stop_notice":null,'
@@ -84,7 +85,12 @@ case "$method $path" in
     echo "$(field display_name)|$rest" >"$here/spaces/$name"
     one "$name" ;;
 "DELETE user/codespaces/"*) rm "$here/spaces/${path##*/}" 2>/dev/null || missing; echo '{}' ;;
-"POST user/codespaces/"*/start) name=${path%/start}; set_state "${name##*/}" Starting ;;
+"POST user/codespaces/"*/start)
+    name=${path%/start}
+    # It is told as off a little before it can start again.
+    if [ -e "$here/still-on" ]; then rm "$here/still-on"; fail "The codespace is already running. (HTTP 409)"; fi
+    ! grep -q '|ShuttingDown|' "$here/spaces/${name##*/}" || fail "The codespace is already running. (HTTP 409)"
+    set_state "${name##*/}" Starting ;;
 "POST user/codespaces/"*/stop) name=${path%/stop}; set_state "${name##*/}" ShuttingDown ;;
 "GET repos/"*"/codespaces/machines")
     printf '{"machines":['

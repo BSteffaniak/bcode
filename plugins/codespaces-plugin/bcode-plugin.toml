@@ -76,6 +76,12 @@ name         = "Codespaces Actions"
 
 [[services]]
 class        = "service"
+description  = "Where GitHub puts the repository"
+interface_id = "machine-projects/v1"
+name         = "Codespaces Projects"
+
+[[services]]
+class        = "service"
 description  = "The page of GitHub's sign-in"
 interface_id = "machine-sign-in-page/v1"
 name         = "Codespaces Sign-In Page"

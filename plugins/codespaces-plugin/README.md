@@ -18,9 +18,12 @@ bcode machine create web --provider codespaces --size 4-core --hours 4
   GitHub, with eight more characters where Bcode chose the place. Others are neither shown nor changed, and neither
   is one whose mark you removed there. A name has 31 characters at most.
 * **Sizes** are `2-core`, `4-core`, `8-core`, `16-core` and `32-core`, as far as GitHub offers them to you for the
-  repository. The smallest is the usual one.
+  repository. The smallest is the usual one, and suits light work: a layer that built a large project took more
+  than 25 minutes on its 2 processors, with 13 GB of disk free. Take `4-core` or more for such work, or bring the build
+  along in a [pack](../machines-plugin/README.md#packed).
 * `bcode machine logs` shows how a machine was made, while it runs. A stop ends its programs and empties
-  `/tmp`. Do not rebuild its container: GitHub then keeps only `/workspaces`, and Bcode works in the home directory.
+  `/tmp`. Do not rebuild its container: GitHub then keeps only `/workspaces`, and sessions, sign-ins and
+  Bcode itself are in the home directory.
 * **Secrets.** Every machine has a token of GitHub's own for the repository that it was made for, and the
   [Codespaces secrets](https://github.com/settings/codespaces) that you allowed for that repository. GitHub does
   not let Bcode leave these out. Bcode names yours before it makes a machine, never their values. Secrets that the
@@ -35,6 +38,9 @@ GitHub makes no codespace without a repository. Bcode never creates one, and nev
 * **Without a project**, it is [`github/codespaces-blank`](https://github.com/github/codespaces-blank), GitHub's own
   template for beginning with nothing.
 * `--project OWNER/REPOSITORY` names another one.
+
+GitHub puts the repository in `/workspaces`. Bcode uses it there and does not clone it again: `~/web` is a link to
+`/workspaces/web`.
 
 Commands reach a codespace only when its image has an SSH server. A repository without a dev container gets GitHub's
 usual image, [`mcr.microsoft.com/devcontainers/universal`](https://github.com/devcontainers/images/tree/main/src/universal),
@@ -168,12 +174,12 @@ bcode machine create try --provider codespaces --hours 1  # which secrets it get
 bcode machine limit codespaces                          # whether the page has these choices; also over SSH
 bcode machine status                                    # core-hours that are left; compare github.com/settings/billing
 bcode machine run try -- 'uname -a; id; echo "$HOME"'
-bcode machine run try -- 'exit 3'; echo $?               # 3
+bcode machine run try -- 'ls -l ~; exit 3'              # a link to /workspaces; only that the command failed
 bcode machine copy README.md try:                       # and back
 bcode machine logs try
 bcode machine rename try tried
 bcode machine stop tried && bcode machine list          # until when it is kept
-bcode machine start tried
+bcode machine start tried                               # at once: it waits until it is off, then starts it
 bcode machine delete tried
 cd / && bcode machine create blank --provider codespaces --hours 1  # from the blank template
 bcode machine delete blank

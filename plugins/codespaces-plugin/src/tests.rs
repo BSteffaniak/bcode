@@ -133,6 +133,7 @@ fn provider(plugin: &Arc<CodespacesPlugin>) -> Provider {
         .with_looks(plugin)
         .with_actions(plugin)
         .with_spending_limit(plugin)
+        .with_projects(plugin)
         .with_sign_in_page(plugin)
 }
 
@@ -796,6 +797,33 @@ async fn what_github_shows_of_an_organization_is_looked_at() {
     assert_eq!(check.found, LimitFound::Unknown);
     let state = codespaces.spending_limit(&org).await.expect("told");
     assert!(state.ask.is_none() && state.told.contains("administrators"));
+}
+
+#[tokio::test]
+async fn one_that_is_still_stopping_starts_once_it_is_off() {
+    let fake = Fake::new();
+    let codespaces = fake.codespaces();
+    codespaces.stop("runs-1").await.expect("stopped");
+    fake.put("still-on", "");
+    let started = codespaces.start("runs-1").await.expect("started");
+    assert_eq!(started.state, MachineState::Starting);
+    let calls = fake.calls();
+    let starts = calls.iter().filter(|call| call.contains("/start"));
+    assert_eq!(starts.count(), 2);
+}
+
+#[tokio::test]
+async fn the_repository_is_where_github_put_it() {
+    let fake = Fake::new();
+    let projects = fake.codespaces().projects("runs-1").await.expect("told");
+    let [project] = &projects[..] else {
+        panic!("{projects:?}")
+    };
+    assert_eq!(project.repository, "https://github.com/me/ready");
+    assert_eq!(project.directory, "/workspaces/ready");
+    fake.put("repository", BLANK);
+    let projects = fake.codespaces().projects("runs-1").await.expect("told");
+    assert_eq!(projects, []);
 }
 
 #[tokio::test]
