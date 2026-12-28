@@ -1,0 +1,20 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Checks that every place for an auth broker has to pass"
+edition     = { workspace = true }
+keywords    = ["bcode", "broker", "testing"]
+license     = { workspace = true }
+name        = "bcode_broker_contract_tests"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bcode_broker_models = { workspace = true }
+bmux_plugin_sdk     = { workspace = true }
+tokio               = { workspace = true, features = ["io-util", "process", "time"] }
+
+[features]
+default          = []
+fail-on-warnings = []

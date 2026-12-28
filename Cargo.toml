@@ -105,6 +105,8 @@ members = [
     "packages/bpdl-build",
     "packages/agent-runtime",
     "packages/bcode",
+    "packages/broker/contract-tests",
+    "packages/broker/models",
     "packages/build-info",
     "packages/bundled-plugins",
     "packages/cli",
@@ -309,6 +311,8 @@ bcode_blims_plugin                      = { version = "0.0.1-alpha.1", default-f
 bcode_bmux_plugin                       = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/bmux-plugin" }
 bcode_boat_plugin                       = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/boat-plugin" }
 bcode_bpdl_build                        = { version = "0.0.1-alpha.1", default-features = false, path = "packages/bpdl-build" }
+bcode_broker_contract_tests             = { version = "0.0.1-alpha.1", default-features = false, path = "packages/broker/contract-tests" }
+bcode_broker_models                     = { version = "0.0.1-alpha.1", default-features = false, path = "packages/broker/models" }
 bcode_build_info                        = { version = "0.0.1-alpha.1", default-features = false, path = "packages/build-info" }
 bcode_bundled_plugins                   = { version = "0.0.1-alpha.1", default-features = false, path = "packages/bundled-plugins" }
 bcode_claude_code_session_import_plugin = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/claude-code-session-import-plugin" }

@@ -1,0 +1,368 @@
+/// Where an auth broker can run, what it can offer, and who may use it. The broker itself is
+/// `auth-broker/v1` of the plugin that serves it.
+plugin bcode.broker version 1;
+
+capability BROKER = bcode.broker.manage;
+
+/// A place where a broker can run, such as a hosting service.
+///
+/// A place knows nothing of brokers. It is asked to keep one command running with a private
+/// directory, and to lead an HTTPS address to it. This computer, and every machine that
+/// `machine-provider` reaches, need no plugin of this kind.
+///
+/// Operations may take minutes, because a service may. Nothing is made before `apply`.
+@capability(BROKER)
+@interface-version(1)
+interface broker-place {
+    /// What something costs.
+    record place-cost {
+        /// The most for a month, when that is known.
+        @default month: f64?,
+        /// The currency of that, such as `USD`.
+        @default currency: string?,
+        /// What to know about it, in one sentence.
+        @default about: string?,
+    }
+
+    /// What the place is and whether it can be used now.
+    record place-info {
+        /// Short name the user selects it by.
+        place_id: string,
+        /// Name shown to the user.
+        display_name: string,
+        /// What the user has to do before it can be used. Absent when it is ready.
+        @default problem: string?,
+        /// How the broker stays up there, in one sentence.
+        stays_up: string,
+        /// Who can read what the broker keeps there, in one sentence.
+        secrets: string,
+        /// What to choose from, such as regions. Any text otherwise. The first is the usual one.
+        @default choices: list<string>,
+    }
+
+    /// What to plan for.
+    @strict
+    record place-plan-request {
+        /// One of the choices, or another that the service knows. The usual one otherwise.
+        @default choice: string?,
+    }
+
+    /// How a broker would be there. Planning makes nothing.
+    record place-plan {
+        /// The place's own name for it, which all other operations take: at most 128 letters,
+        /// digits, `-`, `_` and `.`.
+        name: string,
+        /// Its HTTPS origin, without a slash at the end. Absent when it gets none.
+        @default address: string?,
+        /// The socket address that the command has to serve plain HTTP on, such as `0.0.0.0:8080`.
+        listen: string,
+        /// What it costs, with what it is.
+        @default cost: place-cost?,
+        /// The account that it will be in, in the place's own words. Every later request brings it
+        /// back, so that the place can tell one that is gone from one that it cannot see.
+        @default account: string?,
+    }
+
+    /// A file for the command.
+    record place-file {
+        /// Name within the directory of files.
+        name: string,
+        /// Its text. It holds no secret.
+        text: string,
+    }
+
+    /// What to run.
+    @strict
+    record place-apply-request {
+        /// The planned name.
+        name: string,
+        /// The planned account.
+        @default account: string?,
+        /// The choice that it was planned with.
+        @default choice: string?,
+        /// Whether to make it when it is not there, which may cost something. Only the user can
+        /// agree to that.
+        @default may_make: bool,
+        /// Whether one that is there may become something that costs another amount, such as a larger
+        /// machine. Only the user can agree to that.
+        @default may_change_cost: bool,
+        /// Files for the command, in the directory that `FILES` names. They replace the earlier ones.
+        files: list<place-file>,
+        /// A POSIX shell command line that serves until it is ended. It runs as a user without
+        /// special rights. `HOME` is a directory that only it can read and that is kept for good.
+        command: string,
+        /// Where it serves, as planned.
+        listen: string,
+    }
+
+    /// How the command is.
+    enum place-state {
+        /// There is none of this name.
+        missing,
+        /// It is being started.
+        starting,
+        /// It runs.
+        running,
+        /// It is there and does not run.
+        stopped,
+        /// The place cannot tell, such as with another account than the planned one.
+        unknown,
+    }
+
+    /// What the place says about it.
+    record place-status {
+        /// How it is.
+        state: place-state,
+        /// One line about the state, when there is more to say.
+        @default detail: string?,
+    }
+
+    /// Names one.
+    @strict
+    record place-request {
+        /// The planned name.
+        name: string,
+        /// The planned account.
+        @default account: string?,
+    }
+
+    /// Which kind of command is needed.
+    @strict
+    record place-reach-request {
+        /// The planned name.
+        name: string,
+        /// The planned account.
+        @default account: string?,
+        /// Whether it gets a terminal.
+        @default terminal: bool,
+    }
+
+    /// A local program that reaches it. With one more argument, a POSIX shell command line, it runs
+    /// that there, as the same user and with the same `HOME` and `FILES` as the command. Input and
+    /// output pass through unchanged, and it succeeds exactly when that command does.
+    record place-command {
+        /// Local program.
+        program: string,
+        /// Its arguments. They hold no secret, as every user of the computer can see them.
+        args: list<string>,
+    }
+
+    /// The end of its log.
+    record place-log {
+        /// The latest lines, the newest last.
+        lines: list<string>,
+    }
+
+    /// Confirms that it is gone.
+    record place-removed {
+        /// The planned name.
+        name: string,
+        /// What the service still keeps of it for a while, in one sentence.
+        @default left: string?,
+    }
+
+    /// What the place is.
+    command describe() -> place-info;
+
+    /// How a new broker would be there, and what it would cost.
+    command plan(request: place-plan-request) -> place-plan;
+
+    /// Make it, or change one that is there to this. The command is started, or started again, and
+    /// from then on whenever it ends and after every restart of the place. Never two run at once.
+    /// Repeating it after a failure goes on. When it is not there and may not be made, it fails with
+    /// the error `place_missing`. When it would cost another amount and may not, nothing changes and
+    /// it fails with the error `place_cost_changed`.
+    command apply(request: place-apply-request) -> place-status;
+
+    /// How it is now. Asking changes nothing.
+    command state(request: place-request) -> place-status;
+
+    /// How to run commands there.
+    command reach(request: place-reach-request) -> place-command;
+
+    /// What it wrote.
+    command log(request: place-request) -> place-log;
+
+    /// End it and delete everything that was made for it, with its directory. Removing what is gone
+    /// succeeds. When the place cannot tell whether it is gone, it fails with the error
+    /// `place_unknown`.
+    command remove(request: place-request) -> place-removed;
+}
+
+/// Services whose sign-ins a broker can use for machines. The plugin that knows a service tells it.
+@capability(BROKER)
+@interface-version(1)
+interface broker-offers {
+    /// How the service takes its credential.
+    enum offer-header {
+        /// `Authorization: Bearer`.
+        bearer,
+        /// `x-api-key`.
+        api_key,
+    }
+
+    /// A sign-in of Bcode, which the broker's own Bcode keeps and renews.
+    record offer-sign-in {
+        /// The authentication provider.
+        provider_id: string,
+        /// The plugin that owns it.
+        owner_plugin_id: string,
+        /// Which of its credentials the service takes.
+        credential: string,
+    }
+
+    /// One service.
+    record broker-offer {
+        /// Name that machines are granted: at most 64 small letters, digits and `-`.
+        name: string,
+        /// What it is called.
+        title: string,
+        /// The tool on machines that uses it, such as `claude` or `codex`.
+        used_by: string,
+        /// HTTPS origin of the service, with an optional path prefix.
+        base_url: string,
+        /// How it takes its credential.
+        header: offer-header,
+        /// Requests that machines may make, as `auth-broker` takes them. Empty allows every one.
+        @default routes: list<string>,
+        /// The sign-in to use. Otherwise the user gives a key.
+        @default sign_in: offer-sign-in?,
+        /// What to know before it is used, in one sentence, such as where to get a key.
+        @default note: string?,
+    }
+
+    /// Every service that this plugin knows.
+    record broker-offer-list {
+        /// The services, the preferred one for a tool first.
+        offers: list<broker-offer>,
+    }
+
+    /// What a broker can offer. It asks no service.
+    command offers() -> broker-offer-list;
+}
+
+/// The user's broker, for whoever sets machines up. It says whether there is one and what it can do,
+/// and gives and ends the access of a machine. Whether to use it for a sign-in is up to the caller.
+@capability(BROKER)
+@interface-version(1)
+interface broker-access {
+    /// Something that a machine can be granted now.
+    record broker-credential {
+        /// The name to grant.
+        name: string,
+        /// What it is called.
+        title: string,
+        /// The tool on machines that uses it, such as `claude` or `codex`.
+        used_by: string,
+    }
+
+    /// The user's broker.
+    record broker-view {
+        /// Its origin, for `bcode auth-broker init` on a machine.
+        address: string,
+        /// Where it runs, for the user.
+        place: string,
+        /// Whether machines get to it through this computer rather than by themselves. They then
+        /// wait for it while this computer sleeps.
+        through_here: bool,
+        /// What is signed in there, the preferred one for a tool first.
+        credentials: list<broker-credential>,
+        /// The machine that it runs on, when it is one of the user's. Deleting that ends it.
+        @default host: broker-host?,
+    }
+
+    /// The machine that a broker runs on.
+    record broker-host {
+        /// The plugin that serves its `machine-provider`.
+        plugin_id: string,
+        /// Its identifier there.
+        machine: string,
+    }
+
+    /// Whether there is a broker.
+    record broker-look {
+        /// The broker, when the user set one up.
+        @default broker: broker-view?,
+    }
+
+    /// How a machine is reached, which takes the broker to one that cannot reach it by itself.
+    @strict
+    record broker-route {
+        /// The plugin that serves its `machine-provider`.
+        plugin_id: string,
+        /// Its identifier there.
+        machine: string,
+        /// Whether a lasting connection keeps it from sleeping, as with `machine-sleep`.
+        @default sleeps: bool,
+    }
+
+    /// The access of a machine, in place of any that it had under this name.
+    @strict
+    record broker-grant-request {
+        /// The name that its identity was made with.
+        name: string,
+        /// The public key that `bcode auth-broker init` printed there.
+        public_key: string,
+        /// Names of what it may use.
+        credentials: list<string>,
+        /// Tokens that it may use in one UTC day.
+        @default daily_tokens: u64?,
+        /// How it is reached.
+        route: broker-route,
+    }
+
+    /// Names a machine.
+    @strict
+    record broker-end-request {
+        /// The name that it was granted access under.
+        name: string,
+    }
+
+    /// Whose access it is.
+    record broker-granted {
+        /// The name.
+        name: string,
+    }
+
+    /// What became of an access.
+    record broker-ended {
+        /// The name.
+        name: string,
+        /// Why it has not ended yet, such as a broker that does not answer. It is ended as soon as
+        /// that is possible, without being asked again.
+        @default later: string?,
+    }
+
+    /// A machine that has another name or identifier now.
+    @strict
+    record broker-renamed-request {
+        /// The plugin that serves its `machine-provider`.
+        plugin_id: string,
+        /// The identifier that it had.
+        machine: string,
+        /// The one that it has now.
+        now: string,
+        /// Its name now.
+        name: string,
+    }
+
+    /// Whether that concerned the broker.
+    record broker-renamed {
+        /// It runs there, or is taken there.
+        is_known: bool,
+    }
+
+    /// Whether there is a broker, and what it can offer. It asks nobody.
+    command look() -> broker-look;
+
+    /// Let a machine use the broker. The error `broker_unreachable_for_machine` means that this one
+    /// cannot get to it, with the reason; give it its sign-ins in another way then.
+    command grant(request: broker-grant-request) -> broker-granted;
+
+    /// End the access of a machine at once, or later when the broker does not answer. That is no
+    /// reason to keep the machine. Ending one that has none succeeds.
+    command end(request: broker-end-request) -> broker-ended;
+
+    /// Follow a machine that was renamed, whether the broker runs there or is taken there.
+    command renamed(request: broker-renamed-request) -> broker-renamed;
+}
