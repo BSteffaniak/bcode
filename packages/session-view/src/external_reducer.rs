@@ -374,6 +374,17 @@ fn finish_external_tool(
 }
 
 impl SessionView {
+    /// The external agent that worked in the session, by name, as far as its history is loaded.
+    #[must_use]
+    pub fn external_agent(&self) -> Option<&str> {
+        self.external.label.as_deref()
+    }
+
+    /// Whether Bcode's own agent answers in `turn_id`, also where an external one did before.
+    pub(crate) fn is_own_turn(&self, turn_id: &str) -> bool {
+        self.snapshot.runtime.active_turn_id.as_deref() == Some(turn_id)
+    }
+
     fn external_projection_context(&self) -> ExternalProjectionContext<'_> {
         ExternalProjectionContext {
             label: self.external.label.as_deref(),

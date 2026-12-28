@@ -256,6 +256,12 @@ impl TranscriptEngine {
         &self.session
     }
 
+    /// The external agent that worked in the session, by name, as far as its history is loaded.
+    #[must_use]
+    pub fn external_agent(&self) -> Option<&str> {
+        self.session.external_agent()
+    }
+
     /// The resident window summary.
     #[must_use]
     pub const fn window(&self) -> &ResidentWindow {
