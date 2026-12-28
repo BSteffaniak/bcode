@@ -1858,3 +1858,92 @@ fn a_machine_that_nobody_needs_says_why_it_is_still_there() {
         assert!(text.contains("! it is still there: it does"), "{text}");
     }
 }
+
+/// Send this to the agent, and tell when it is done.
+fn send(panel: &mut Panel, text: &str) -> support::Given {
+    panel.paste(text);
+    panel.keys("enter");
+    let given = panel.given().pop().expect("a message");
+    assert!(matches!(&given.command, Command::Message { text: sent, .. } if sent == text));
+    given
+}
+
+fn fail(panel: &mut Panel, given: support::Given) {
+    let failed = HostError::failed("no route");
+    given.done.send(Err(failed)).expect("waited for");
+    panel.settle();
+}
+
+fn sent_text(panel: &mut Panel) -> String {
+    match &panel.commands()[..] {
+        [Command::Message { text, .. }] => text.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn messages_that_failed_come_back_in_the_order_in_which_they_were_sent() {
+    for (first_fails_first, since) in [(true, ""), (false, ""), (true, "third"), (false, "third")] {
+        let mut one = machine("one");
+        one.agents = vec![agent("a", "Fix the cart", Doing::Working)];
+        let mut panel = Panel::with(fleet(vec![one]), WIDE);
+        panel.keys("m");
+        let first = send(&mut panel, "first");
+        let second = send(&mut panel, "second");
+        if !since.is_empty() {
+            panel.paste(since);
+        }
+        let order = if first_fails_first {
+            [first, second]
+        } else {
+            [second, first]
+        };
+        for given in order {
+            fail(&mut panel, given);
+        }
+        panel.keys("enter");
+        let expected = format!("first\nsecond\n{since}");
+        assert_eq!(sent_text(&mut panel), expected.trim());
+    }
+}
+
+#[test]
+fn a_message_that_failed_does_not_get_into_an_answer() {
+    let mut one = machine("one");
+    one.agents = vec![agent("a", "Fix the cart", Doing::Working)];
+    let mut panel = Panel::with(fleet(vec![one]), WIDE);
+    panel.keys("m");
+    let message = send(&mut panel, "then run the tests");
+    panel.keys("esc");
+    let mut only = question("q1");
+    if let AskKind::Questions { questions } = &mut only.kind {
+        questions.truncate(1);
+    }
+    panel.show(asking(only));
+    panel.pause();
+    panel.keys("m");
+    panel.paste("Maria");
+    fail(&mut panel, message);
+    let text = panel.text();
+    assert!(text.contains("again after your answer"), "{text}");
+    panel.paste("DB");
+    panel.keys("enter");
+    let commands = panel.commands();
+    let [
+        Command::Answer {
+            answer: Answer::Questions { answers },
+            ..
+        },
+    ] = &commands[..]
+    else {
+        panic!("{commands:?}");
+    };
+    assert_eq!(answers[0].text.as_deref(), Some("MariaDB"));
+    // Then it is offered again, and goes as the message that it was.
+    let text = panel.text();
+    assert!(text.contains("then run the tests"), "{text}");
+    panel.pause();
+    panel.keys("enter");
+    assert_eq!(sent_text(&mut panel), "then run the tests");
+    assert!(panel.text().matches("then run the tests").count() == 1);
+}

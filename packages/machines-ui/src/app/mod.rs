@@ -42,7 +42,7 @@ use crate::{
     keymap::{Action, Keymap},
     live::Live,
     modal::{Modal, PAUSE},
-    operation::{Operation, Sent},
+    operation::{Operation, Returned, Sent},
     panels::{Pane, Panels},
     rows::{self, Filter, Grouping, Only, Row, Target},
     section::Section,
@@ -263,6 +263,8 @@ pub struct MachinesUi {
     whole: Option<String>,
     /// Texts that were begun for other agents.
     drafts: BTreeMap<SessionKey, String>,
+    /// Messages that did not arrive.
+    returned: BTreeMap<SessionKey, Returned>,
     pub(crate) operations: Vec<Operation>,
     /// Messages that no conversation has yet, the first one first.
     pub(crate) sent: Vec<Sent>,
@@ -380,6 +382,7 @@ impl MachinesUi {
             asked: None,
             whole: None,
             drafts: BTreeMap::new(),
+            returned: BTreeMap::new(),
             operations: Vec::new(),
             sent: Vec::new(),
             begun: Vec::new(),
@@ -1035,6 +1038,7 @@ impl MachinesUi {
             self.say(notice, Tone::Note, now);
         }
         self.leave_out_said(now);
+        self.offer_returned();
         self.placed = Some(placed);
     }
 

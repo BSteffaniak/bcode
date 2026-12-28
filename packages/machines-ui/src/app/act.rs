@@ -731,7 +731,7 @@ impl MachinesUi {
             // Whoever does it may have done it before it was told.
             Err(_) if self.operations[at].ends() => {
                 let operation = self.operations.remove(at);
-                self.take_back(&operation.command);
+                self.take_back(&operation.command, id);
                 self.keep_task(&operation);
                 let rest = if matches!(operation.command, Command::Create(_)) {
                     ". What was made so far is still there"
@@ -752,11 +752,15 @@ impl MachinesUi {
                 operation.failure = Some(error.message.clone());
                 operation.cancel = None;
                 let mut text = format!("{}: {}", operation.name, operation.text());
-                if matches!(operation.command, Command::Message { .. }) {
-                    text.push_str(". What you wrote is still there");
-                }
                 let command = operation.command.clone();
-                self.take_back(&command);
+                self.take_back(&command, id);
+                if let Command::Message { session, .. } = &command {
+                    text.push_str(if self.waits_returned(session) {
+                        ". What you wrote is there again after your answer"
+                    } else {
+                        ". What you wrote is still there"
+                    });
+                }
                 self.show_ended(&command, &error.message, true);
                 self.say(text, Tone::Failed, now);
             }
@@ -787,7 +791,7 @@ impl MachinesUi {
     }
 
     /// Ask again, and offer again what was written, when it did not arrive.
-    fn take_back(&mut self, command: &Command) {
+    fn take_back(&mut self, command: &Command, id: u64) {
         match command {
             Command::Answer { ask, .. } => {
                 self.answered.remove(ask);
@@ -797,21 +801,53 @@ impl MachinesUi {
                 }
             }
             Command::Message { session, text } => {
-                // What was written since stays too, after it.
-                let with = |since: &str| match since.trim() {
-                    "" => text.clone(),
-                    _ => format!("{text}\n{since}"),
-                };
+                let answers = self.may_answer(session);
+                let returned = self.returned.entry(session.clone()).or_default();
+                returned.waiting.insert(id, text.clone());
+                if answers {
+                    return;
+                }
                 if self.followed.as_ref() == Some(session) {
-                    self.composer = crate::form::text_state(&with(&typed(&self.composer)));
+                    let text = returned.offer(&typed(&self.composer));
+                    self.composer = crate::form::text_state(&text);
                 } else {
                     let since = self.drafts.get(session).map_or("", |text| text);
-                    let text = with(since);
+                    let text = returned.offer(since);
                     self.drafts.insert(session.clone(), text);
                     self.lay_out_texts();
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Whether what is written for this session may be the answer to a question.
+    fn may_answer(&self, session: &SessionKey) -> bool {
+        if self.followed.as_ref() == Some(session) {
+            let writes = self.focus == Focus::Composer && self.writes.is_some();
+            return writes || self.answered_by_text().is_some();
+        }
+        let machine = self.fleet.machine(&session.machine);
+        let agent = machine.and_then(|machine| machine.agent(&session.session));
+        agent.is_some_and(|agent| !agent.asks.is_empty())
+    }
+
+    /// Whether a message to this session did not arrive and is kept apart from an answer.
+    fn waits_returned(&self, session: &SessionKey) -> bool {
+        (self.returned.get(session)).is_some_and(|returned| !returned.waiting.is_empty())
+    }
+
+    /// Offer the messages again that were kept apart from an answer, once that is given.
+    pub(super) fn offer_returned(&mut self) {
+        let Some(session) = self.followed.clone() else {
+            return;
+        };
+        if self.waits_returned(&session)
+            && !self.may_answer(&session)
+            && typed(&self.composer).trim().is_empty()
+            && let Some(returned) = self.returned.get_mut(&session)
+        {
+            self.composer = crate::form::text_state(&returned.offer(""));
         }
     }
 

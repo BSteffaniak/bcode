@@ -1,5 +1,5 @@
 //! Things that are being done.
-use std::time::Instant;
+use std::{collections::BTreeMap, time::Instant};
 
 use crate::host::{Outcome, Said};
 use bcode_machines_ui_models::{Command, MachineKey, MachineStatus, SessionKey};
@@ -39,6 +39,38 @@ pub struct Sent {
     pub operation: u64,
     /// When it had arrived, or when its agent was last seen busy after that.
     pub arrived: Option<Instant>,
+}
+
+/// Messages to one agent that did not arrive, by what sent them, so the first one first.
+#[derive(Debug, Default)]
+pub struct Returned {
+    /// Those that its text begins with again.
+    offered: BTreeMap<u64, String>,
+    /// Those that wait until its text is no answer to a question.
+    pub waiting: BTreeMap<u64, String>,
+}
+
+impl Returned {
+    /// The text with what waited, in the order in which it was sent. What was written since stays
+    /// after it.
+    pub fn offer(&mut self, text: &str) -> String {
+        let joined = |all: &BTreeMap<u64, String>| {
+            let all: Vec<_> = all.values().map(String::as_str).collect();
+            all.join("\n")
+        };
+        let before = joined(&self.offered);
+        // Once that was changed or sent, it is as good as written since.
+        let since = text.strip_prefix(&before).unwrap_or_else(|| {
+            self.offered.clear();
+            text
+        });
+        self.offered.append(&mut self.waiting);
+        let returned = joined(&self.offered);
+        match since.trim() {
+            "" => returned,
+            since => format!("{returned}\n{since}"),
+        }
+    }
 }
 
 /// The clocks of two computers differ by less, in seconds.
