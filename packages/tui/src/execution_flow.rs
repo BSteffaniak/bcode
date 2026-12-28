@@ -41,15 +41,27 @@ impl ExecutionPickerRequest {
             _ => Opening::Session(self.session_id),
         }
     }
+}
 
-    /// Whether `route` belongs to the agent of the conversation.
-    fn same_agent(&self, route: &ExecutionRoute) -> bool {
-        self.session_id.is_some()
-            && matches!((&self.current.route, route), (
-                Some(ExecutionRoute::ManagedHarness { instance_id, .. }),
-                ExecutionRoute::ManagedHarness { instance_id: chosen, .. },
-            ) if instance_id == chosen)
-    }
+/// Whether the agent that `session_id` is bound to is the one that `route` means today.
+async fn is_bound_to(session_id: SessionId, route: &ExecutionRoute) -> Result<bool, TuiError> {
+    let ExecutionRoute::ManagedHarness { instance_id, .. } = route else {
+        return Ok(false);
+    };
+    let Some(binding) = bcode_client::ManagedSessionClient::default_endpoint()
+        .session_binding(session_id)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let configured = configured_instances().await?;
+    Ok(same_agent(&binding.instance, configured.get(instance_id)))
+}
+
+/// Whether a conversation of `bound` goes on with `configured`. Its name is not enough: after Setup
+/// changed its program or account, the choice means a new conversation.
+fn same_agent(bound: &HarnessInstance, configured: Option<&HarnessInstance>) -> bool {
+    configured == Some(bound)
 }
 
 /// A decision made in the conversation's switcher that needs the terminal to carry out.
@@ -194,7 +206,7 @@ impl TerminalShell {
                 }
                 crate::SwitcherExit::Chose(choice) => {
                     if let Some(session_id) = request.session_id
-                        && request.same_agent(&choice.entry.model.route)
+                        && is_bound_to(session_id, &choice.entry.model.route).await?
                     {
                         // Leaving the conversation released its agent. It changes the model
                         // itself when it is open again.

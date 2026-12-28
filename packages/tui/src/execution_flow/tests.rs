@@ -35,6 +35,22 @@ fn instance() -> HarnessInstance {
 }
 
 #[test]
+fn an_agent_whose_account_or_program_changed_is_another_one() {
+    let bound = instance();
+    assert!(same_agent(&bound, Some(&instance())));
+    let mut account = instance();
+    account.auth.profile = "other".into();
+    let mut program = instance();
+    program.executable = "/opt/other/claude".into();
+    for changed in [account, program] {
+        assert_eq!(changed.instance_id, bound.instance_id);
+        assert!(!same_agent(&bound, Some(&changed)));
+    }
+    // One that is gone cannot be started either, which the start says.
+    assert!(!same_agent(&bound, None));
+}
+
+#[test]
 fn open_refuses_unavailable_workspace_instead_of_substituting_current_directory() {
     let cwd = tempfile::tempdir().unwrap();
     assert!(
