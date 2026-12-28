@@ -8,7 +8,8 @@ use bcode_machine_models::{
     Notices, Offers, Refused, RenameRequest, Room, SignInState, SignedOut, SizeList,
     SleepingMachines, Snapshot, SnapshotCreateRequest, SnapshotList, SnapshotSaveRequest,
     SnapshotState, account, actions, allowances, attempts, care, contract, contract::client as api,
-    kind, looks, notices, offers, projects, room, sign_in, sizes, sleep, snapshots, spending_limit,
+    kind, looks, notices, offers, projects, reclaim, room, sign_in, sizes, sleep, snapshots,
+    spending_limit,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
@@ -45,6 +46,8 @@ pub struct Fake {
     /// What it says that speaks against credentials when it is asked, or how that fails.
     pub against: Option<Result<Option<CredentialsConcern>, &'static str>>,
     pub disposable: bool,
+    /// When its service takes back machines.
+    pub reclaims: Option<&'static str>,
     /// How many hours are left, and how many are used in one.
     pub allowance: Option<(f64, f64)>,
     /// Those that sleep, of the machines that are stopped.
@@ -143,8 +146,9 @@ impl Fake {
 }
 
 /// The interfaces beside the first, with their identities.
-const OPTIONAL: [(&str, &[u8]); 16] = [
+const OPTIONAL: [(&str, &[u8]); 17] = [
     (kind::INTERFACE_ID_STR, kind::SERVICE_CONTRACT),
+    (reclaim::INTERFACE_ID_STR, reclaim::SERVICE_CONTRACT),
     (allowances::INTERFACE_ID_STR, allowances::SERVICE_CONTRACT),
     (sleep::INTERFACE_ID_STR, sleep::SERVICE_CONTRACT),
     (sign_in::INTERFACE_ID_STR, sign_in::SERVICE_CONTRACT),
@@ -304,6 +308,7 @@ impl Fakes {
                 sleep::INTERFACE_ID_STR => !fake.asleep.is_empty(),
                 sign_in::INTERFACE_ID_STR => fake.signed_out.is_some(),
                 offers::INTERFACE_ID_STR if fake.undeclared => true,
+                reclaim::INTERFACE_ID_STR => fake.reclaims.is_some(),
                 sizes::INTERFACE_ID_STR => fake.sizes.is_some(),
                 room::INTERFACE_ID_STR => fake.room.is_some(),
                 attempts::INTERFACE_ID_STR => fake.attempts != Attempts::Unknown,

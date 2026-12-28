@@ -5,7 +5,7 @@
 //! was off then, it goes on with what the machine saved last.
 use crate::{
     cli::{Continue, Create, Fresh, able_to_replace, create, now, settings_of},
-    config::Settings,
+    config::{MachinesConfig, Settings},
     find::{Answers, Looked, Purpose, find, look_up},
     placement::starts::Starts,
     providers::{Provider, Providers},
@@ -61,6 +61,12 @@ pub async fn keep_work(
     }
 }
 
+/// Whether work is saved: as it is configured, and otherwise where a machine can go for good.
+fn saves_work(config: &MachinesConfig, provider: &Provider<'_>) -> bool {
+    let can_go = provider.info.disposable || provider.may_be_reclaimed();
+    config.save_work.unwrap_or(can_go)
+}
+
 async fn try_to_keep(
     client: &BcodeClient,
     settings: &Settings,
@@ -72,12 +78,15 @@ async fn try_to_keep(
     let Some(mut record) = record else {
         return Ok(());
     };
-    if info.existing || !config.save_work.unwrap_or(info.disposable) {
+    if info.existing || !saves_work(&config, provider) {
         return Ok(());
     }
-    let store = stores::choose(client, settings.store.as_deref())
-        .await?
-        .ok_or("that needs a store, such as `bcode s3-store login` sets up")?;
+    let store = stores::choose(client, settings.store.as_deref()).await?;
+    // Nobody asked for it, and the machine keeps its disk unless its service takes it back.
+    if store.is_none() && config.save_work.is_none() && !info.disposable {
+        return Ok(());
+    }
+    let store = store.ok_or("that needs a store, such as `bcode s3-store login` sets up")?;
     record.work = Some(work::keep(&store, provider, machine).await?);
     // One that can start again has its work.
     record.moves_on = info.disposable && config.auto_continue != Some(false);
@@ -736,6 +745,30 @@ mod tests {
         config::AgentConfig,
         find::tests::{Fake, Fakes, machine},
     };
+
+    #[tokio::test]
+    async fn work_is_saved_where_a_machine_can_go_for_good() {
+        let saves = async |disposable, reclaims, save_work| {
+            let fake = Fake {
+                disposable,
+                reclaims,
+                ..Fake::default()
+            };
+            let config = MachinesConfig {
+                save_work,
+                ..MachinesConfig::default()
+            };
+            let fakes = Fakes::new([("one", fake)]);
+            let providers = fakes.providers();
+            let one = providers.named("one").await.expect("provider");
+            saves_work(&config, one)
+        };
+        assert!(!saves(false, None, None).await);
+        assert!(saves(true, None, None).await);
+        assert!(saves(false, Some("idle"), None).await);
+        assert!(!saves(false, Some("idle"), Some(false)).await);
+        assert!(saves(false, None, Some(true)).await);
+    }
 
     #[tokio::test]
     async fn older_work_is_not_taken_for_work_that_cannot_be_told_about() {

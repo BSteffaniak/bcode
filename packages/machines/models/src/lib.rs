@@ -52,6 +52,7 @@ pub use bpdl::machine_provider::{
     Machine, MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineDeleted,
     MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, MachineState,
 };
+pub use bpdl::machine_reclaim::ReclaimRule;
 pub use bpdl::machine_room::{OtherUse, Pool, Room, RoomRequest};
 pub use bpdl::machine_sign_in::SignInState;
 pub use bpdl::machine_sign_in_page::SignInPage;
@@ -68,9 +69,10 @@ pub use bpdl::{
     machine_account as account, machine_actions as actions, machine_allowances as allowances,
     machine_attempts as attempts, machine_care as care, machine_kind as kind,
     machine_looks as looks, machine_notices as notices, machine_offers as offers,
-    machine_projects as projects, machine_room as room, machine_sign_in as sign_in,
-    machine_sign_in_page as sign_in_page, machine_sizes as sizes, machine_sleep as sleep,
-    machine_snapshots as snapshots, machine_spending_limit as spending_limit,
+    machine_projects as projects, machine_reclaim as reclaim, machine_room as room,
+    machine_sign_in as sign_in, machine_sign_in_page as sign_in_page, machine_sizes as sizes,
+    machine_sleep as sleep, machine_snapshots as snapshots,
+    machine_spending_limit as spending_limit,
 };
 
 /// The contract of services that keep files for machines, generated from `bpdl/file-store.bpdl`.
@@ -204,6 +206,11 @@ mod tests {
                 "machine-spending-limit",
                 crate::spending_limit::SERVICE_CONTRACT,
                 "c84513452ef1b764fb2c0973145bc892316dc8e63da839d079def325f9b2c0c8",
+            ),
+            (
+                "machine-reclaim",
+                crate::reclaim::SERVICE_CONTRACT,
+                "87edf8884597de40a388f439743a25affe57239b1a8ef20b8042f54c84df7b58",
             ),
         ] {
             let identity = identity.iter().fold(String::new(), |mut text, byte| {

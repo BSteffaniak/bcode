@@ -883,7 +883,8 @@ that could overwrite files of the new machine.
 
 The machine only gets links that store these two files and expire with it. The store holds your
 unpublished work, so keep it private. `save_work = true` also saves the work of machines that keep
-their disk, for `continue` to copy; `save_work = false` turns all of this off, and
+their disk, for `continue` to copy. Without it, that is done where a service may take back a machine that
+does too little, such as Oracle's free ones, once there is a store. `save_work = false` turns all of this off, and
 `auto_continue = false` leaves going on to you.
 
 ## Usage limits
@@ -991,7 +992,7 @@ git_author = true     # or `false` for none; `true` also requires both to be kno
 github = "machine"    # or "host", "broker" or "none"; see above
 claude = "subscription"   # or "broker" or "none"; see below
 setup = "/home/me/machine-setup.sh"   # local script, run on each new machine
-save_work = true      # or `false`; by default for machines that keep nothing
+save_work = true      # or `false`; by default for machines that can go for good
 auto_continue = true  # work in progress there moves on to a new machine by itself
 stop_for_limits = true   # off while every agent there waits for a usage limit; see above
 idle_minutes = 30     # without use, then it stops until you use it again; 0 for never; see above

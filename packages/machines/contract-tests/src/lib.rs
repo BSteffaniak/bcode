@@ -14,7 +14,8 @@ use bcode_machine_models::{
     MachineProviderInfo, MachineRequest, MachineState, NoticeRequest, Offered, Offers,
     RenameRequest, SignInRequest, SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest,
     account, actions, allowances, attempts, care, contract, credential, kind, looks, notices,
-    offers, projects, room, sign_in, sign_in_page, sizes, sleep, snapshots, spending_limit,
+    offers, projects, reclaim, room, sign_in, sign_in_page, sizes, sleep, snapshots,
+    spending_limit,
 };
 use bmux_plugin_sdk::author::Error;
 use std::{collections::BTreeSet, fmt::Debug, sync::Arc};
@@ -44,6 +45,7 @@ pub struct Provider {
     spending_limit: Option<spending_limit::v1::Client>,
     sign_in_page: Option<sign_in_page::v1::Client>,
     projects: Option<projects::v1::Client>,
+    reclaim: Option<reclaim::v1::Client>,
     manifest: String,
 }
 
@@ -70,6 +72,7 @@ impl Provider {
             spending_limit: None,
             sign_in_page: None,
             projects: None,
+            reclaim: None,
             manifest: manifest.to_owned(),
         }
     }
@@ -201,6 +204,13 @@ impl Provider {
         self.looks = Some(looks::v1::Client::direct(plugin.clone()));
         self
     }
+
+    /// Its service takes back machines that do too little.
+    #[must_use]
+    pub fn with_reclaim<P: reclaim::v1::MachineReclaim>(mut self, plugin: &Arc<P>) -> Self {
+        self.reclaim = Some(reclaim::v1::Client::direct(plugin.clone()));
+        self
+    }
 }
 
 /// What the stand-in for the service has.
@@ -253,6 +263,12 @@ pub async fn check(provider: &Provider, given: Given<'_>) {
     }
     if let Some(client) = &provider.kind {
         kind_is_told(client, &info).await;
+    }
+
+    if let Some(client) = &provider.reclaim {
+        let told = client.rule().await.expect("told when machines go");
+        is_line(&told.rule);
+        assert_ne!(told.after_seconds, Some(0));
     }
     sleep_works(provider).await;
     placing::sizes_are_told(provider, &told).await;
@@ -338,6 +354,7 @@ fn interfaces(provider: &Provider, offered: Offered<'_>) {
             provider.sign_in_page.is_some(),
         ),
         (projects::INTERFACE_ID_STR, provider.projects.is_some()),
+        (reclaim::INTERFACE_ID_STR, provider.reclaim.is_some()),
     ];
     let served = served.into_iter().filter(|(_, serves)| *serves);
     assert_eq!(named, served.map(|(id, _)| id).collect::<BTreeSet<_>>());

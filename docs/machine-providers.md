@@ -30,8 +30,10 @@ bundled ones do.
 | `machine-sign-in-page/v1` | The page that a sign-in leads to, so that its address is there where no browser opens. |
 | `machine-projects/v1` | The projects that the service itself puts on a machine, with their directories, so that nobody clones them again. |
 | `machine-spending-limit/v1` | A limit at the service itself, which stops what would cost money: a question that leads the user to it, and a look whether it is set. |
+| `machine-reclaim/v1` | The service takes back machines that do too little, with their disks. |
 
-`machine-sizes/v1`, `machine-room/v1` and `machine-attempts/v1` are for [choosing where a machine runs](machine-placement.md). Nothing asks them yet.
+`machine-sizes/v1`, `machine-room/v1` and `machine-attempts/v1` are for
+[choosing where a machine runs](machine-placement.md).
 
 Beside these, `machine-credential/v1` in `machine-credentials.bpdl` is for the plugin that owns a service
 whose [credentials](machine-credentials.md) machines get. It describes the kind, says how one is made,
@@ -63,8 +65,17 @@ always asks, and stopping then asks too and says that the losses are not known.
 
 Some things are told by serving their interface alone and have no ability: `machine-allowances/v1`,
 `machine-sign-in/v1`, `machine-sleep/v1`, `machine-sizes/v1`, `machine-room/v1`, `machine-attempts/v1`,
-`machine-notices/v1`, `machine-looks/v1`, `machine-projects/v1`, `machine-sign-in-page/v1` and `machine-spending-limit/v1`.
+`machine-notices/v1`, `machine-looks/v1`, `machine-projects/v1`, `machine-sign-in-page/v1`,
+`machine-spending-limit/v1` and `machine-reclaim/v1`.
 Where the service does not tell something, leave it out rather than guess: what is absent is not known.
+
+A provider whose service may take a machine back because it does too little serves `machine-reclaim/v1`, and says so
+in the `limit` of `create` too. `bcode machine` then saves the work of its machines by itself, when there is a store.
+`may_end_early` of a size is for places that go at any time, such as spot capacity: a machine is not made there when
+its work could not move on.
+
+A provider that reaches its machines over SSH can use the crate `bcode_machine_ssh` for the command of `reach`, a key
+that is only for its machines, and host keys that are known before the first connection.
 
 A provider that can `sign-in` should serve `machine-sign-in/v1`. When `describe` has a problem and `state`
 then says `missing`, a command that needs the provider signs in first, where there is a terminal, and goes

@@ -888,3 +888,21 @@ interface machine-spending-limit {
     /// exists, but tells of it.
     command answer(request: limit-answer) -> limit-result;
 }
+
+/// The service takes back machines that do too little, for good and with their disks. A provider
+/// without it does not know of anything like that.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-reclaim {
+    /// When a machine may be taken back.
+    record reclaim-rule {
+        /// Which ones and when, in one sentence for the user.
+        rule: string,
+        /// The least time that a machine does too little before it may go, in seconds. Absent when
+        /// that is not known.
+        @default after_seconds: u64?,
+    }
+
+    /// When a machine may be taken back. It asks no service.
+    command rule() -> reclaim-rule;
+}

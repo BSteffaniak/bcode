@@ -17,7 +17,7 @@ use bcode_machine_models::{
     SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest, account::client as account_api,
     actions::client as actions_api, allowances, attempts, care::client as care_api, contract,
     contract::client as api, credential, kind, looks, notices, offers,
-    offers::client as offers_api, projects, room, sign_in, sign_in_page, sizes, sleep,
+    offers::client as offers_api, projects, reclaim, room, sign_in, sign_in_page, sizes, sleep,
     snapshots::client as snapshots_api, spending_limit,
 };
 use bcode_plugin_sdk::{ServiceError, ServiceRequest, ServiceResponse};
@@ -443,6 +443,11 @@ impl Provider<'_> {
             problem.push('`');
         }
         self.lacks_sign_in = self.offered().can(Ability::SignIn);
+    }
+
+    /// Whether its service takes back machines that do too little.
+    pub fn may_be_reclaimed(&self) -> bool {
+        self.serves.contains(reclaim::INTERFACE_ID_STR)
     }
 
     /// Whether its machines may sleep.
