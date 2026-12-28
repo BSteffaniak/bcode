@@ -105,6 +105,10 @@ pub struct Waits {
     pub at: Vec<WaitsFor>,
     /// How many came before it, among those that waited then.
     pub number: u64,
+    /// Since when it waits, or 0 when that is since it was asked for.
+    pub from: u64,
+    /// When it had waited for too long. Nothing begins by itself after that.
+    pub over: Option<u64>,
     /// When that was last seen, and how many seconds later services are asked again.
     pub looked: u64,
     pub pause: u64,
@@ -140,7 +144,9 @@ impl Waits {
         };
         // Without either, nobody knows what it waits for.
         let asks = self.is_for_a_place() || self.problem.is_some() || self.at.is_empty();
+        // The clock was set back when that is still to come.
         self.looked == 0
+            || self.looked > now
             || self.looked <= changed && changed <= now
             || self.at.iter().any(has_passed)
             || asks && self.looked + self.pause <= now
@@ -430,7 +436,15 @@ impl Start {
 
     /// Whether the background finishes it, now or later.
     fn is_left(&self) -> bool {
-        self.state == State::Made && self.wanted.is_some() && self.tries < MOST_TRIES
+        self.state == State::Made
+            && self.wanted.is_some()
+            && self.tries < MOST_TRIES
+            && !self.is_deleted()
+    }
+
+    /// Whether its machine was deleted before it was ready.
+    pub const fn is_deleted(&self) -> bool {
+        matches!(self.state, State::Made) && self.commitment.gone.is_some()
     }
 
     /// Whether nobody can ask what became of it.
@@ -451,6 +465,27 @@ impl Start {
             && (self.waits.is_some() || self.moves.is_some())
     }
 
+    /// Whether it waited for too long, so that the user has to begin it.
+    pub fn is_over(&self) -> bool {
+        let waits = self.waits.as_ref();
+        self.state == State::Waiting && waits.is_some_and(|waits| waits.over.is_some())
+    }
+
+    /// Since when it waits.
+    pub fn waits_since(&self) -> u64 {
+        let from = self.waits.as_ref().map_or(0, |waits| waits.from);
+        if from == 0 { self.at } else { from }
+    }
+
+    /// What the user has to know once it has waited for too long.
+    pub fn told_over(&self) -> String {
+        let name = &self.name;
+        format!(
+            "It waited for too long, so it does not begin by itself any more. `bcode machine queue \
+             start {name}` begins it, and `bcode machine queue cancel {name}` drops it."
+        )
+    }
+
     /// Whether nobody wants it any more. Only for one that no process works on.
     fn is_given_up(&self) -> bool {
         self.cancels || self.is_attended()
@@ -463,10 +498,12 @@ impl Start {
 
     fn next(&self) -> Next {
         match self.state {
+            State::Waiting if self.is_over() => Next::NeedsUser(self.told_over()),
             State::Waiting => {
                 let waits = self.waits.as_ref();
                 Next::Waits(waits.and_then(|waits| waits.problem.clone()))
             }
+            State::Made if self.is_deleted() => Next::Gone,
             State::Made if self.tries >= MOST_TRIES => {
                 Next::NeedsUser(self.note.clone().unwrap_or_default())
             }
@@ -620,11 +657,11 @@ impl Ledger {
         }
     }
 
-    /// Those that wait, the first one first.
+    /// Those that wait and begin by themselves, the first one first.
     pub fn queue(&self) -> Vec<&Start> {
         let waiting = self.starts.iter();
         let mut waiting: Vec<_> = waiting
-            .filter(|start| start.state == State::Waiting)
+            .filter(|start| start.state == State::Waiting && !start.is_over())
             .collect();
         waiting.sort_by_key(|start| start.order());
         waiting
@@ -689,7 +726,8 @@ impl Ledger {
     /// # Errors
     /// When something is, or nobody knows whether it did.
     pub fn is_unused(&self, name: &str, now: u64) -> Result<(), String> {
-        if self.queue().iter().any(|start| start.name == name) {
+        let is_waiting = |start: &Start| start.state == State::Waiting && start.name == name;
+        if self.starts.iter().any(is_waiting) {
             return Err(format!(
                 "a machine called {name} waits in the queue already. `bcode machine queue` shows it, \
                  and `bcode machine queue cancel {name}` gives it up."
@@ -847,6 +885,7 @@ impl Held {
                 first: before.and_then(|waits| waits.first),
                 urgent: before.is_some_and(|waits| waits.urgent),
                 is_for_work: before.is_some_and(|waits| waits.is_for_work),
+                from: old.waits_since(),
                 ..Waits::default()
             };
             self.starts.write(&Start {
@@ -1249,6 +1288,7 @@ impl Starts {
             .starts
             .iter()
             .any(|start| match (&start.state, &start.attempt) {
+                (State::Waiting, _) if start.is_over() => start.is_given_up(),
                 (State::Chosen | State::Giving | State::Waiting, _) | (State::Asked, Some(_)) => {
                     true
                 }
@@ -1272,7 +1312,7 @@ impl Starts {
             let looks = match start.state {
                 State::Chosen | State::Asked | State::Giving => true,
                 // In the background nobody would read about it.
-                State::Made => !late || start.cancels,
+                State::Made => !late || start.cancels || start.is_deleted(),
                 State::Refused => {
                     let attempt = start.attempt.as_ref();
                     late && attempt
@@ -1305,7 +1345,9 @@ impl Starts {
     /// The starts whose machine is there but not ready, and that no process works on.
     pub fn left_behind(&self, now: u64) -> Vec<Held> {
         let is_due = |start: &Start| {
-            start.is_left() && (start.tries == 0 || start.tried + TRY_AGAIN_AFTER <= now)
+            // The clock was set back when that is still to come.
+            let is_early = (start.tried..start.tried + TRY_AGAIN_AFTER).contains(&now);
+            start.is_left() && (start.tries == 0 || !is_early)
         };
         let starts = self.read().starts.into_iter();
         starts
@@ -1350,10 +1392,44 @@ impl Starts {
         })
     }
 
-    /// One that waits, unless a process sees to it.
+    /// Those that have waited for more than `most` seconds do not begin by themselves any more, and the
+    /// user is told so. Who waits in a terminal sees to that there.
+    pub fn end_waiting(&self, most: u64, now: u64) {
+        let is_too_long = |start: &Start| {
+            let since = start.waits_since();
+            start.state == State::Waiting
+                && !start.is_over()
+                && !start.is_given_up()
+                && (since > now || since.saturating_add(most) <= now)
+        };
+        for start in self.read().starts.iter().filter(|start| is_too_long(start)) {
+            // Whoever works on it decides about it just now.
+            let Some(mut held) = self.take(&start.id) else {
+                continue;
+            };
+            if !is_too_long(&held.start) {
+                continue;
+            }
+            let since = held.start.waits_since();
+            let waits = held.start.waits.get_or_insert_default();
+            if since > now {
+                // The clock was set back since.
+                waits.from = now;
+            } else {
+                waits.over = Some(now);
+                held.start.note = Some(held.start.told_over());
+            }
+            if let Err(error) = held.save() {
+                eprintln!("{}: {error}", start.name);
+            }
+        }
+    }
+
+    /// One that waits, also when it does not begin by itself any more, unless a process sees to it.
     pub fn waiting(&self, name: &str) -> Option<Held> {
         let ledger = self.read();
-        let start = ledger.queue().into_iter().find(|it| it.is_called(name))?;
+        let mut waiting = (ledger.starts.iter()).filter(|start| start.state == State::Waiting);
+        let start = waiting.find(|start| start.is_called(name))?;
         let held = self.take(&start.id)?;
         (held.start.state == State::Waiting).then_some(held)
     }
@@ -1441,6 +1517,10 @@ impl Starts {
     pub fn move_first(&self, name: &str, now: u64) -> Result<(), String> {
         let _alone = self.alone()?;
         let ledger = self.read();
+        let is_over = |start: &&Start| start.is_over() && start.is_called(name);
+        if let Some(over) = ledger.starts.iter().find(is_over) {
+            return Err(format!("{}: {}", over.name, over.told_over()));
+        }
         let queue = ledger.queue();
         let start = queue.iter().find(|start| start.is_called(name));
         let mut start = (*start.ok_or_else(|| format!("nothing called {name} waits"))?).clone();
@@ -1455,7 +1535,8 @@ impl Starts {
     pub fn notes(&self) -> Vec<(String, String)> {
         let starts = self.read().starts.into_iter();
         let mut notes = Vec::new();
-        for start in starts.filter(|start| start.state == State::Done && start.note.is_some()) {
+        let is_told = |start: &Start| start.state == State::Done || start.is_over();
+        for start in starts.filter(|start| is_told(start) && start.note.is_some()) {
             if let Some(mut held) = self.take(&start.id)
                 && let Some(note) = held.start.note.take()
                 && held.save().is_ok()
@@ -1508,7 +1589,9 @@ impl Starts {
     /// A machine of this name that is not ready and that no process works on.
     pub fn left(&self, name: &str) -> Option<Held> {
         let mut starts = self.read().starts.into_iter();
-        let is_left = |start: &Start| start.state == State::Made && start.wanted.is_some();
+        let is_left = |start: &Start| {
+            start.state == State::Made && start.wanted.is_some() && !start.is_deleted()
+        };
         starts
             .find_map(|start| {
                 (is_left(&start) && start.is_called(name))
@@ -1677,6 +1760,8 @@ impl Starts {
     pub fn is_gone(&self, provider: &str, id: &str, now: u64) -> Result<(), String> {
         self.follow(provider, id, |start| {
             start.commitment.gone.get_or_insert(now);
+            // Whoever deleted it has nothing to do for it any more.
+            start.note = None;
         })
     }
 
@@ -1822,6 +1907,8 @@ async fn settle_one(
             ));
             return held.finish();
         }
+        // Nothing costs anything any more, and nothing is left to go on with.
+        State::Made if held.start.is_deleted() => return held.finish(),
         State::Asked | State::Made | State::Refused => {}
     }
     if was != State::Made {
@@ -1872,11 +1959,11 @@ async fn settle_one(
         if !left_halfway(providers, &held).await? {
             return held.finish();
         }
-        eprintln!(
-            "{0}: it was made for a command that ended before it was set up. It costs what it \
-             costs until its end. Go on with `bcode machine setup {0}`, or delete it.",
+        held.start.note = Some(format!(
+            "it was made for a command that ended before it was set up. It costs what it costs \
+             until its end. Go on with `bcode machine setup {}`, or delete it.",
             held.start.name
-        );
+        ));
         return held.finish();
     }
     Ok(())

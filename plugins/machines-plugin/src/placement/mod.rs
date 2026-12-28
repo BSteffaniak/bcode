@@ -63,8 +63,9 @@ pub struct Wish {
     pub on: Option<String>,
     pub target: Option<String>,
     pub provider: Option<String>,
-    /// An agent wants it, so that it obeys the rules as what is configured does.
-    pub is_agents: bool,
+    /// An agent wants it, or it begins in the background, so that it obeys the rules as what is
+    /// configured does.
+    pub obeys: bool,
 }
 
 /// The places that are considered.
@@ -191,7 +192,7 @@ async fn place_on(
         on: None,
         target,
         provider,
-        is_agents: false,
+        obeys: false,
     })
 }
 
@@ -231,7 +232,7 @@ pub async fn places(
     } else {
         configured
     };
-    let chosen = if is_typed && !wish.is_agents {
+    let chosen = if is_typed && !wish.obeys {
         Chosen::Typed
     } else {
         Chosen::Only

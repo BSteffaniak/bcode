@@ -80,6 +80,9 @@ pub enum QueuedState {
     /// Its provider was asked for a machine, and nobody knows whether there is one. It may cost what
     /// it costs, and counts for limits.
     Unclear,
+    /// It waited for longer than it may, so that it does not begin by itself any more. The user starts
+    /// it or drops it.
+    Expired,
 }
 
 /// Why a start does not begin at one place.

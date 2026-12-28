@@ -42,6 +42,7 @@ const ONLY_WHILE: &str =
 /// They are decided about one after the other, in their order, and then made all at once.
 pub(super) async fn look(client: &BcodeClient, providers: &Providers<'_>, settings: &Settings) {
     let starts = Starts::here();
+    starts.end_waiting(settings.placement.waits_for(), now());
     let mut running: FuturesUnordered<BoxFuture<'_, ()>> = FuturesUnordered::new();
     for held in starts.left_behind(now()) {
         running.push(Box::pin(finish(client, providers, settings, held)));
@@ -186,10 +187,9 @@ async fn finish_one(
     let provider = providers.named(&held.start.commitment.provider).await?;
     let id = held.start.machine.clone().unwrap_or_default();
     let Some(machine) = provider.look_up(&id).await? else {
-        held.start.note = Some("its machine was gone before it was ready".to_owned());
-        held.finish()?;
         Starts::here().is_gone(&provider.info.provider_id, &id, now())?;
-        return Ok(());
+        held.start.note = Some("its machine was gone before it was ready".to_owned());
+        return Ok(held.finish()?);
     };
     let machine = wait(provider, machine).await?;
     note_end(&Starts::here(), &provider.info.provider_id, &machine);
@@ -289,9 +289,10 @@ async fn set_up_again(
 }
 
 /// Let those that wait and may be possible now go first, for a moment.
-pub(super) async fn let_others_begin(order: &Order) {
+pub(super) async fn let_others_begin(settings: &Settings, order: &Order) {
     const POLL: Duration = Duration::from_millis(300);
     let starts = Starts::here();
+    starts.end_waiting(settings.placement.waits_for(), now());
     let is_due = || starts.is_due_before(order, now());
     if !is_due() || !carry::look_now() {
         return;
@@ -308,7 +309,7 @@ pub(super) async fn let_others_begin(order: &Order) {
 /// that gives its place up.
 ///
 /// # Errors
-/// When somebody gave it up.
+/// When somebody gave it up, or it waited for too long.
 pub(super) async fn wait_for_turn(settings: &Settings, held: &mut Held) -> Result<(), String> {
     const POLL: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 2 });
     let starts = Starts::here();
@@ -326,6 +327,18 @@ pub(super) async fn wait_for_turn(settings: &Settings, held: &mut Held) -> Resul
             return Err(format!("{}: {CANCELLED}", held.start.name));
         }
         let now = now();
+        if own.waits_since() > now {
+            // The clock was set back since.
+            held.start.waits.get_or_insert_default().from = now;
+            held.save()?;
+        } else if own.waits_since() + settings.placement.waits_for() <= now {
+            held.clear_up(None).await?;
+            return Err(format!(
+                "{}: it waited for {} hours, which is the most (`wait_hours`), and is given up",
+                held.start.name,
+                settings.placement.waits_for().div_ceil(3600)
+            ));
+        }
         if !ledger.due(now).iter().any(|start| start.id == own.id) {
             continue;
         }
@@ -348,8 +361,9 @@ pub(super) fn view(ledger: &Ledger, now: u64) -> MachinesQueue {
     let others = ledger.starts.iter().filter(|start| match start.state {
         State::Chosen | State::Giving => true,
         State::Asked => start.may_exist(now),
-        State::Made => start.wanted.is_some(),
-        State::Waiting | State::Done | State::Refused | State::Cancelled => false,
+        State::Made => start.wanted.is_some() && !start.is_deleted(),
+        State::Waiting => start.is_over(),
+        State::Done | State::Refused | State::Cancelled => false,
     });
     let starts = ledger.queue().into_iter().chain(others);
     MachinesQueue {
@@ -362,7 +376,7 @@ pub(super) fn view(ledger: &Ledger, now: u64) -> MachinesQueue {
 fn one(ledger: &Ledger, start: &Start, now: u64) -> QueuedStart {
     let unknown = Waits::default();
     let waits = start.waits.as_ref().unwrap_or(&unknown);
-    let is_waiting = start.state == State::Waiting;
+    let is_waiting = start.state == State::Waiting && !start.is_over();
     let mut expected: Option<(u64, Option<String>)> = None;
     let at = waits.at.iter().filter(|_| is_waiting);
     let waits_for = at.map(|one| {
@@ -387,6 +401,7 @@ fn one(ledger: &Ledger, start: &Start, now: u64) -> QueuedStart {
     });
     let waits_for = waits_for.collect();
     let state = match start.state {
+        State::Waiting if start.is_over() => QueuedState::Expired,
         State::Waiting => QueuedState::Waiting,
         State::Made if start.tries >= MOST_TRIES => QueuedState::NeedsUser,
         State::Asked if start.unclear.is_some() => QueuedState::Unclear,
@@ -414,6 +429,7 @@ fn one(ledger: &Ledger, start: &Start, now: u64) -> QueuedStart {
         problem: match state {
             QueuedState::Waiting => waits.problem.clone(),
             QueuedState::Unclear => Some(what_then(start)),
+            QueuedState::Expired => Some(start.told_over()),
             QueuedState::Starting | QueuedState::NeedsUser => start.note.clone(),
         },
     }
@@ -489,6 +505,13 @@ pub(super) fn shown(queue: &MachinesQueue, all: bool) -> String {
                 text,
                 "{name}\tis there, but not ready: go on with `bcode machine queue start {name}`"
             ),
+            QueuedState::Expired => {
+                let since = local_time(start.since_ms / 1000);
+                writeln!(
+                    text,
+                    "{name}\twanted since {since}, and does not begin any more"
+                )
+            }
             QueuedState::Unclear => {
                 let of = start.moves_on_from.as_ref().map_or_else(String::new, |of| {
                     format!(", for the work of {}", printable(of))
@@ -574,6 +597,7 @@ pub(super) async fn run(
         None => {
             // What commands left behind that ended is no longer in it.
             starts.settle(providers, false).await;
+            starts.end_waiting(settings.placement.waits_for(), now());
             let queue = view(&starts.read(), now());
             if options.json {
                 let text = serde_json::to_string_pretty(&queue);
@@ -644,8 +668,12 @@ async fn start_now(
     client: &BcodeClient,
     providers: &Providers<'_>,
     settings: &Settings,
-    held: Held,
+    mut held: Held,
 ) -> Result<u8, String> {
+    // It may wait for as long again.
+    let waits = held.start.waits.get_or_insert_default();
+    (waits.from, waits.over) = (now(), None);
+    held.start.note = None;
     let wanted = held.start.wanted.clone().unwrap_or_default();
     let name = held.start.name.clone();
     let asked = Create {
