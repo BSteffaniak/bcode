@@ -5887,7 +5887,14 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                     } if self.chat.attached_session_id() == Some(*session_id) => {
                         // Reattaching would hit the same refusal: pause and say why.
                         self.chat.app.suspend_managed_input();
-                        let message = managed_observation_refused_message(code);
+                        let mut message = managed_observation_refused_message(code);
+                        if self.chat.app.has_waiting_messages() {
+                            // Nothing goes out here any more, so they would wait for ever.
+                            self.chat.app.return_waiting_to_composer(None);
+                            message.push_str(
+                                " Your messages that were not sent are back in the composer.",
+                            );
+                        }
                         self.chat.app.set_status(message.clone());
                         self.chat.app.push_ephemeral_system_plain(message);
                     }
