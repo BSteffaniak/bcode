@@ -151,29 +151,24 @@ pub const LATEST_ACTION: &str = "tui.transcriptFocus.latest";
 /// Register the chat-scope transcript focus entry and detail cycling actions and every
 /// `transcript_focus` action (FO2–FO6), including Home/End to the session start / latest
 /// content (FO4).
-///
-/// # Errors
-/// Returns a conflicting registration (a contributor default already bound to the key).
-pub fn register_actions(
-    registry: &mut bcode_plugin_sdk::tui::keymap::KeymapRegistry,
-) -> Result<(), bcode_plugin_sdk::tui::keymap::KeymapError> {
+pub fn register_actions(actions: &mut Vec<bcode_plugin_sdk::tui::keymap::KeymapAction>) {
     use bcode_plugin_sdk::tui::keymap::KeymapAction;
-    registry.register(KeymapAction {
+    actions.push(KeymapAction {
         id: FOCUS_UNITS_ACTION.into(),
         scope: BmuxScope::Chat.id().into(),
         description: "Focus transcript units".into(),
         defaults: vec![FOCUS_UNITS_DEFAULT_KEY.into()],
-    })?;
+    });
     // Outside transcript focus detail cycling applies to every unit and group; in transcript
     // focus the `transcript_focus` binding cycles the focused target.
-    registry.register(KeymapAction {
+    actions.push(KeymapAction {
         id: CYCLE_DETAIL_ACTION.into(),
         scope: BmuxScope::Chat.id().into(),
         description: "Cycle every transcript unit collapsed, summary, expanded".into(),
         defaults: vec![CYCLE_DETAIL_DEFAULT_KEY.into()],
-    })?;
+    });
     for action in FocusKeyAction::ALL {
-        registry.register(KeymapAction {
+        actions.push(KeymapAction {
             id: action.id().into(),
             scope: FOCUS_SCOPE.into(),
             description: action.description().into(),
@@ -182,9 +177,8 @@ pub fn register_actions(
                 .iter()
                 .map(|key| (*key).to_owned())
                 .collect(),
-        })?;
+        });
     }
-    Ok(())
 }
 
 /// Transcript scroll and jump keys that work from either focus (FO5).

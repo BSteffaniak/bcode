@@ -419,38 +419,34 @@ impl BmuxKeyBinding {
 }
 
 /// Register host-owned dialog actions. Defaults are declarations, never dispatch fallbacks.
-fn register_host_actions(
-    registry: &mut bcode_plugin_sdk::tui::keymap::KeymapRegistry,
-) -> Result<(), bcode_plugin_sdk::tui::keymap::KeymapError> {
-    register_control_actions(registry)?;
-    register_model_actions(registry)?;
-    register_picker_actions(registry)?;
-    register_streaming_actions(registry)?;
-    register_form_editor_actions(registry)?;
-    register_onboarding_actions(registry)?;
-    super::transcript_v2_host::focus::register_actions(registry)?;
-    register_tool_disclosure_actions(registry)?;
-    Ok(())
+fn register_host_actions(actions: &mut Vec<bcode_plugin_sdk::tui::keymap::KeymapAction>) {
+    register_control_actions(actions);
+    register_model_actions(actions);
+    register_picker_actions(actions);
+    register_streaming_actions(actions);
+    register_form_editor_actions(actions);
+    register_onboarding_actions(actions);
+    super::transcript_v2_host::focus::register_actions(actions);
+    register_tool_disclosure_actions(actions);
 }
 
 /// Register the chat-scope tool-disclosure actions (`tui.tools.*`) without default keys, so a
 /// user binding resolves to them; the transcript runs each as its palette route.
 fn register_tool_disclosure_actions(
-    registry: &mut bcode_plugin_sdk::tui::keymap::KeymapRegistry,
-) -> Result<(), bcode_plugin_sdk::tui::keymap::KeymapError> {
+    actions: &mut Vec<bcode_plugin_sdk::tui::keymap::KeymapAction>,
+) {
     for action in [
         BmuxAction::ToolsExpandAll,
         BmuxAction::ToolsCollapseAll,
         BmuxAction::ToolsResetDisclosure,
     ] {
-        registry.register(bcode_plugin_sdk::tui::keymap::KeymapAction {
+        actions.push(bcode_plugin_sdk::tui::keymap::KeymapAction {
             id: action.id().into(),
             scope: BmuxScope::Chat.id().into(),
             description: action.description().into(),
             defaults: Vec::new(),
-        })?;
+        });
     }
-    Ok(())
 }
 
 /// The configured overrides by scope, with action aliases and former scopes resolved.
@@ -629,9 +625,7 @@ fn parse_key_sequence(key: &str) -> Option<Vec<KeyStroke>> {
     (!strokes.is_empty()).then_some(strokes)
 }
 
-fn register_control_actions(
-    registry: &mut bcode_plugin_sdk::tui::keymap::KeymapRegistry,
-) -> Result<(), bcode_plugin_sdk::tui::keymap::KeymapError> {
+fn register_control_actions(actions: &mut Vec<bcode_plugin_sdk::tui::keymap::KeymapAction>) {
     use bcode_plugin_sdk::tui::keymap::KeymapAction;
 
     for scope in [
@@ -685,12 +679,12 @@ fn register_control_actions(
             let Some(defaults) = control_defaults(scope, id, defaults) else {
                 continue;
             };
-            registry.register(KeymapAction {
+            actions.push(KeymapAction {
                 id: id.into(),
                 scope: scope.into(),
                 description: description.into(),
                 defaults: defaults.into_iter().map(str::to_owned).collect(),
-            })?;
+            });
         }
     }
 
@@ -699,12 +693,12 @@ fn register_control_actions(
         ("tui.timeline.prompts", "Show user prompts", "p"),
         ("tui.timeline.nextMilestonePage", "Next milestone page", "n"),
     ] {
-        registry.register(KeymapAction {
+        actions.push(KeymapAction {
             id: id.into(),
             scope: "timeline".into(),
             description: description.into(),
             defaults: vec![key.into()],
-        })?;
+        });
     }
     for (id, description, key) in [
         ("tui.jobs.stop", "Stop the selected background job", "s"),
@@ -714,18 +708,15 @@ fn register_control_actions(
             "l",
         ),
     ] {
-        registry.register(KeymapAction {
+        actions.push(KeymapAction {
             id: id.into(),
             scope: "jobs".into(),
             description: description.into(),
             defaults: vec![key.into()],
-        })?;
+        });
     }
-    Ok(())
 }
-fn register_model_actions(
-    registry: &mut bcode_plugin_sdk::tui::keymap::KeymapRegistry,
-) -> Result<(), bcode_plugin_sdk::tui::keymap::KeymapError> {
+fn register_model_actions(actions: &mut Vec<bcode_plugin_sdk::tui::keymap::KeymapAction>) {
     use bcode_plugin_sdk::tui::keymap::KeymapAction;
     for (id, description, defaults) in [
         (
@@ -759,28 +750,24 @@ fn register_model_actions(
             vec!["f2"],
         ),
     ] {
-        registry.register(KeymapAction {
+        actions.push(KeymapAction {
             id: id.into(),
             scope: "model_switcher".into(),
             description: description.into(),
             defaults: defaults.into_iter().map(str::to_owned).collect(),
-        })?;
+        });
     }
-
-    Ok(())
 }
 
-fn register_monitor_keys(
-    registry: &mut bcode_plugin_sdk::tui::keymap::KeymapRegistry,
-) -> Result<(), bcode_plugin_sdk::tui::keymap::KeymapError> {
+fn register_monitor_keys(actions: &mut Vec<bcode_plugin_sdk::tui::keymap::KeymapAction>) {
     use bcode_plugin_sdk::tui::keymap::KeymapAction;
     for number in 1..=9 {
-        registry.register(KeymapAction {
+        actions.push(KeymapAction {
             id: format!("tui.monitor.group{number}"),
             scope: "monitor".into(),
             description: format!("Toggle monitor group {number}"),
             defaults: vec![number.to_string()],
-        })?;
+        });
     }
 
     for (scope, id, description, defaults) in [
@@ -847,21 +834,18 @@ fn register_monitor_keys(
             vec!["alt+n"],
         ),
     ] {
-        registry.register(KeymapAction {
+        actions.push(KeymapAction {
             id: id.into(),
             scope: scope.into(),
             description: description.into(),
             defaults: defaults.into_iter().map(str::to_owned).collect(),
-        })?;
+        });
     }
-    Ok(())
 }
 
-fn register_monitor_actions(
-    registry: &mut bcode_plugin_sdk::tui::keymap::KeymapRegistry,
-) -> Result<(), bcode_plugin_sdk::tui::keymap::KeymapError> {
+fn register_monitor_actions(actions: &mut Vec<bcode_plugin_sdk::tui::keymap::KeymapAction>) {
     use bcode_plugin_sdk::tui::keymap::KeymapAction;
-    register_monitor_keys(registry)?;
+    register_monitor_keys(actions);
     for (scope, id, description, defaults) in [
         ("chat", "tui.session.search", "Session Search Open", vec![]),
         (
@@ -931,21 +915,18 @@ fn register_monitor_actions(
             vec!["alt+i"],
         ),
     ] {
-        registry.register(KeymapAction {
+        actions.push(KeymapAction {
             id: id.into(),
             scope: scope.into(),
             description: description.into(),
             defaults: defaults.into_iter().map(str::to_owned).collect(),
-        })?;
+        });
     }
-    Ok(())
 }
 
-fn register_picker_actions(
-    registry: &mut bcode_plugin_sdk::tui::keymap::KeymapRegistry,
-) -> Result<(), bcode_plugin_sdk::tui::keymap::KeymapError> {
+fn register_picker_actions(actions: &mut Vec<bcode_plugin_sdk::tui::keymap::KeymapAction>) {
     use bcode_plugin_sdk::tui::keymap::KeymapAction;
-    register_monitor_actions(registry)?;
+    register_monitor_actions(actions);
     for (scope, id, description, defaults) in [
         (
             "session_picker",
@@ -1014,19 +995,15 @@ fn register_picker_actions(
             vec!["?"],
         ),
     ] {
-        registry.register(KeymapAction {
+        actions.push(KeymapAction {
             id: id.into(),
             scope: scope.into(),
             description: description.into(),
             defaults: defaults.into_iter().map(str::to_owned).collect(),
-        })?;
+        });
     }
-
-    Ok(())
 }
-fn register_streaming_actions(
-    registry: &mut bcode_plugin_sdk::tui::keymap::KeymapRegistry,
-) -> Result<(), bcode_plugin_sdk::tui::keymap::KeymapError> {
+fn register_streaming_actions(actions: &mut Vec<bcode_plugin_sdk::tui::keymap::KeymapAction>) {
     use bcode_plugin_sdk::tui::keymap::KeymapAction;
     for (id, description, key) in [
         ("tui.streaming.restart", "Restart preview", "r"),
@@ -1042,19 +1019,15 @@ fn register_streaming_actions(
             "shift+right",
         ),
     ] {
-        registry.register(KeymapAction {
+        actions.push(KeymapAction {
             id: id.into(),
             scope: "streaming_configurator".into(),
             description: description.into(),
             defaults: vec![key.into()],
-        })?;
+        });
     }
-
-    Ok(())
 }
-fn register_form_editor_actions(
-    registry: &mut bcode_plugin_sdk::tui::keymap::KeymapRegistry,
-) -> Result<(), bcode_plugin_sdk::tui::keymap::KeymapError> {
+fn register_form_editor_actions(actions: &mut Vec<bcode_plugin_sdk::tui::keymap::KeymapAction>) {
     use bcode_plugin_sdk::tui::keymap::KeymapAction;
     for scope in [
         "setup_connection",
@@ -1083,33 +1056,29 @@ fn register_form_editor_actions(
                 if scope == "session_search" && *action == ControlAction::WordLeft {
                     definition.defaults.retain(|key| key != "alt+b");
                 }
-                registry.register(definition)?;
+                actions.push(definition);
             }
         }
     }
-    registry.register(KeymapAction {
+    actions.push(KeymapAction {
         id: "tui.setup.advanced".into(),
         scope: "setup_connection".into(),
         description: "Toggle advanced fields".into(),
         defaults: vec!["f2".into()],
-    })?;
-
-    Ok(())
+    });
 }
-fn register_onboarding_actions(
-    registry: &mut bcode_plugin_sdk::tui::keymap::KeymapRegistry,
-) -> Result<(), bcode_plugin_sdk::tui::keymap::KeymapError> {
+fn register_onboarding_actions(actions: &mut Vec<bcode_plugin_sdk::tui::keymap::KeymapAction>) {
     use bcode_plugin_sdk::tui::keymap::KeymapAction;
     for (id, description, defaults) in [
         ("tui.quick.connect", "Connect another account", vec!["c"]),
         ("tui.quick.advanced", "Open advanced setup", vec!["f2"]),
     ] {
-        registry.register(KeymapAction {
+        actions.push(KeymapAction {
             id: id.into(),
             scope: "quick_onboarding".into(),
             description: description.into(),
             defaults: defaults.into_iter().map(str::to_owned).collect(),
-        })?;
+        });
     }
     for (action, description, key) in [
         ("provider", "Connect an account", "p"),
@@ -1125,47 +1094,45 @@ fn register_onboarding_actions(
         ("contexts", "Select context", "o"),
         ("discover", "Discover models", "shift+m"),
     ] {
-        registry.register(KeymapAction {
+        actions.push(KeymapAction {
             id: format!("tui.onboarding.{action}"),
             scope: "onboarding".into(),
             description: description.into(),
             defaults: vec![key.into()],
-        })?;
+        });
     }
     for (id, description, key) in [
         ("tui.session.scopeToggle", "Toggle directory scope", "tab"),
         ("tui.session.catalogNextPage", "Next catalog page", "alt+p"),
         ("tui.session.catalogRestart", "Restart catalog", "alt+r"),
     ] {
-        registry.register(KeymapAction {
+        actions.push(KeymapAction {
             id: id.into(),
             scope: "session_picker".into(),
             description: description.into(),
             defaults: vec![key.into()],
-        })?;
+        });
     }
-    registry.register(KeymapAction {
+    actions.push(KeymapAction {
         id: "tui.session.childrenNextPage".into(),
         scope: "session_picker".into(),
         description: "Load next child page".into(),
         defaults: vec!["alt+n".into()],
-    })?;
+    });
     for (id, key) in [("tui.setup.retry", "r"), ("tui.setup.back", "b")] {
-        registry.register(KeymapAction {
+        actions.push(KeymapAction {
             id: id.into(),
             scope: "setup_auth_terminal".into(),
             description: id.into(),
             defaults: vec![key.into()],
-        })?;
+        });
     }
-    registry.register(KeymapAction {
+    actions.push(KeymapAction {
         id: "tui.session.search".into(),
         scope: "session_picker".into(),
         description: "Search transcripts".into(),
         defaults: vec!["ctrl+f".into()],
-    })?;
-
-    Ok(())
+    });
 }
 
 /// Compiled TUI keymap.
@@ -1240,19 +1207,20 @@ impl BmuxKeyMap {
         overrides: issues::Overrides,
     ) -> Result<Self, bcode_plugin_sdk::tui::keymap::KeymapError> {
         use bcode_plugin_sdk::tui::keymap::{KeymapAction, KeymapRegistry};
-        let mut registry = KeymapRegistry::default();
+        // Collected first and registered together: each registration resolves the whole table.
+        let mut actions = Vec::new();
         for (scope, bindings) in default_bindings() {
-            let mut actions: BTreeMap<BmuxAction, Vec<String>> = BTreeMap::new();
+            let mut keys: BTreeMap<BmuxAction, Vec<String>> = BTreeMap::new();
             for binding in bindings {
-                actions.entry(binding.action).or_default().push(binding.key);
+                keys.entry(binding.action).or_default().push(binding.key);
             }
-            for (action, defaults) in actions {
-                registry.register(KeymapAction {
+            for (action, defaults) in keys {
+                actions.push(KeymapAction {
                     id: action.id().into(),
                     scope: scope.id().into(),
                     description: action.description().into(),
                     defaults,
-                })?;
+                });
             }
         }
         // Chat actions without default keys: registered, so that they can be bound.
@@ -1260,14 +1228,16 @@ impl BmuxKeyMap {
             BmuxAction::TranscriptClearSelection,
             BmuxAction::DiffViewerLayoutCycle,
         ] {
-            registry.register(KeymapAction {
+            actions.push(KeymapAction {
                 id: action.id().into(),
                 scope: BmuxScope::Chat.id().into(),
                 description: action.description().into(),
                 defaults: Vec::new(),
-            })?;
+            });
         }
-        register_host_actions(&mut registry)?;
+        register_host_actions(&mut actions);
+        let mut registry = KeymapRegistry::default();
+        registry.register_all(actions)?;
         let host_actions = registry
             .actions()
             .map(|action| (action.scope.clone(), action.id.clone()))
