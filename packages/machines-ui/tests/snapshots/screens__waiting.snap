@@ -1,0 +1,20 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut waits)
+---
+ Machines                                                                                 ⠋ waiting
+
+
+
+
+
+                                    ⠋ Waiting for Bcode's daemon
+
+                             It starts by itself when it does not run.
+                             A new version takes longer the first time.
+
+
+
+
+
+: all actions · ? help · / filter · q quit

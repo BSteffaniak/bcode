@@ -4,7 +4,7 @@ mod support;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bcode_machines_ui::{
-    FeedEvent, Focus, HostError, Outcome,
+    FeedEvent, FeedState, Focus, HostError, Outcome,
     models::{
         Abilities, Ability, Answer, Ask, AskKind, Choice, Command, Conversation, Direction, Doing,
         Entry, Fleet, Life, MachineStatus, OffUntil, OwnAction, Parameter, QuestionAnswer,
@@ -340,6 +340,13 @@ fn what_keeps_the_first_list_away_is_told() {
     let text = panel.text();
     assert!(text.contains("the daemon is gone"), "{text}");
     assert!(!text.contains("Looking for"), "{text}");
+    let what = "the engine".to_owned();
+    panel.publish(FeedEvent::State(FeedState::Waiting { what }));
+    let text = panel.text();
+    assert!(text.contains("Waiting for the engine"), "{text}");
+    assert!(!text.contains("the daemon is gone"), "{text}");
+    panel.publish(FeedEvent::State(FeedState::Live));
+    assert!(panel.text().contains("Looking for your machines"));
     panel.publish(FeedEvent::Snapshot(three()));
     assert!(panel.text().contains("two"));
 }

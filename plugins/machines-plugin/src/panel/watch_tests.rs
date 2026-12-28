@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     find::tests::Fakes,
-    fleet::{Fleet as Machines, asking, finished, working},
+    fleet::{Fleet as Machines, asking, failed, finished, working},
 };
 use bcode_machines_ui::models::Life;
 
@@ -288,4 +288,57 @@ async fn fifty_machines_are_asked_some_at_a_time_and_shown_together() {
     assert_eq!(reached(fakes), 50);
     assert!(shown < 25, "{shown} times for 50 answers");
     assert!(redraws.load(std::sync::atomic::Ordering::Relaxed) <= shown);
+}
+
+#[tokio::test]
+async fn the_panel_shows_what_matters_now_first() {
+    let machines = Machines::new(["again"]);
+    let mut agents = vec![working("Now")];
+    agents.extend((0..12).map(|_| failed("Before", "cut off")));
+    let mut helper = asking("Helper", "a", "This or that?");
+    helper.glance.parent_id = Some(agents[0].glance.session_id);
+    agents.push(helper);
+    machines.agents("again", &agents);
+    let (_, _, watch) = watch(machines, true);
+    round(&watch).await;
+    let shown = watch.read(|seen| fleet::fleet(seen, crate::cli::now()));
+    let again = &shown.machines[0];
+    let titles: Vec<_> = again.agents.iter().map(|agent| &*agent.title).collect();
+    assert_eq!(titles[..3], ["Helper", "Now", "Before"]);
+    assert_eq!(again.present_agents().count(), 2);
+    // The others would only be more history.
+    assert_eq!(titles.len(), 8);
+}
+
+#[tokio::test]
+async fn whoever_waits_for_the_daemon_is_told_so_until_it_answers() {
+    let machines = Machines::new(["web"]);
+    let (_, _, watch) = watch(machines, true);
+    let watch = Arc::new(watch);
+    // Somebody else asks it already, and it does not answer.
+    let held = watch.providers.lock().await;
+    let (sender, mut feed) = bcode_machines_ui::Feed::channel();
+    let following = tokio::spawn(Arc::clone(&watch).follow(sender, || None));
+    let told = feed.events.recv().await;
+    assert!(
+        matches!(&told, Some(FeedEvent::State(FeedState::Waiting { what })) if what.contains("daemon")),
+        "{told:?}"
+    );
+    drop(held);
+    let told = feed.events.recv().await;
+    assert_eq!(told, Some(FeedEvent::State(FeedState::Live)));
+    let told = feed.events.recv().await;
+    assert!(
+        matches!(&told, Some(FeedEvent::Snapshot(fleet)) if fleet.machines.len() == 1),
+        "{told:?}"
+    );
+    // Whoever follows it next has nothing to wait for.
+    drop(feed);
+    following.await.expect("it ends");
+    let (sender, mut feed) = bcode_machines_ui::Feed::channel();
+    let following = tokio::spawn(Arc::clone(&watch).follow(sender, || None));
+    let told = feed.events.recv().await;
+    assert!(matches!(&told, Some(FeedEvent::Snapshot(_))), "{told:?}");
+    drop(feed);
+    following.await.expect("it ends");
 }

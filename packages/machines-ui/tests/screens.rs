@@ -1,7 +1,10 @@
 //! What the panel looks like, as text.
 mod support;
 
-use bcode_machines_ui::models::{Choice, Doing, Fleet, MachineStatus, ProviderState};
+use bcode_machines_ui::{
+    FeedEvent, FeedState,
+    models::{Choice, Doing, Fleet, MachineStatus, ProviderState},
+};
 use bmux_tui::event::{MouseButton, MouseEventKind};
 use support::{FakeHost, Panel, agent, fleet, machine, many, permission, talk};
 
@@ -111,6 +114,10 @@ fn loading_and_offline() {
         "loading",
         screen(&mut Panel::new(FakeHost::new(), (100, 16)))
     );
+    let mut waits = Panel::new(FakeHost::new(), (100, 16));
+    let what = "Bcode's daemon".to_owned();
+    waits.publish(FeedEvent::State(FeedState::Waiting { what }));
+    insta::assert_snapshot!("waiting", screen(&mut waits));
     let mut host = FakeHost::new();
     host.offline = true;
     insta::assert_snapshot!("offline", screen(&mut Panel::new(host, (100, 16))));

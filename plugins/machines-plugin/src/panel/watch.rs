@@ -21,7 +21,7 @@ use crate::{
     providers::{self, Provider, Providers},
     record::{self, Record},
 };
-use bcode_client::BcodeClient;
+use bcode_client::{BcodeClient, DaemonAvailability};
 use bcode_machine_models::{
     AgentState, Machine, MachineAllowance, MachineLook, MachineProviderInfo, MachineState, Offers,
 };
@@ -65,6 +65,8 @@ const ATTENDED: Duration = Duration::from_mins(1);
 const TICK: Duration = Duration::from_millis(500);
 /// A machine that did not answer for so long mostly waits, and holds no other up any more.
 const SLOW: Duration = Duration::from_secs(5);
+/// A daemon that takes longer than this to answer is told of as what the panel waits for.
+const PROMPT: Duration = Duration::from_secs(1);
 /// How long what was told is collected before it is shown, since many answer at about the same time.
 const TOGETHER: Duration = Duration::from_millis(100);
 /// How many samples of its use are kept of a machine.
@@ -434,6 +436,19 @@ impl Watch {
         Ok(providers)
     }
 
+    /// Whether the daemon answers promptly, or did already. This starts none.
+    async fn daemon_answers(&self) -> bool {
+        let answers = async {
+            if self.providers.lock().await.is_some() {
+                return true;
+            }
+            let client = DAEMON.clone();
+            let client = client.with_daemon_availability(DaemonAvailability::RequireRunning);
+            client.ping().await.is_ok()
+        };
+        tokio::time::timeout(PROMPT, answers).await.unwrap_or(false)
+    }
+
     /// The machine as it was listed last.
     fn machine(&self, key: &MachineKey) -> Result<(String, Machine), String> {
         self.read(|seen| {
@@ -670,6 +685,33 @@ impl Watch {
         Some(result)
     }
 
+    /// Wait until the daemon told which providers there are. It may have to start first, which takes
+    /// long for a new version, so the feed is told what it waits for. Returns when to list the
+    /// machines, unless nobody follows any more.
+    async fn await_daemon(
+        &self,
+        feed: &mpsc::Sender<FeedEvent<Fleet>>,
+        redraw: &(impl Fn() -> Option<Redraw> + Sync),
+    ) -> Option<Instant> {
+        let waits = !self.daemon_answers().await;
+        if waits {
+            let what = "Bcode's daemon".to_owned();
+            let waiting = FeedEvent::State(FeedState::Waiting { what });
+            tell(feed, waiting, redraw).await.then_some(())?;
+        }
+        let providers = tokio::select! {
+            () = feed.closed() => return None,
+            providers = self.providers() => providers,
+        };
+        let (state, next_list) = match providers {
+            Ok(_) if !waits => return Some(Instant::now()),
+            Ok(_) => (FeedState::Live, Instant::now()),
+            Err(reason) => (FeedState::Stale { reason }, Instant::now() + LIST_EVERY),
+        };
+        let told = tell(feed, FeedEvent::State(state), redraw).await;
+        told.then_some(next_list)
+    }
+
     /// Fill a feed until nobody follows it any more.
     pub async fn follow(
         self: Arc<Self>,
@@ -678,7 +720,9 @@ impl Watch {
     ) {
         let mut asked: FuturesUnordered<BoxFuture<'static, Answer>> = FuturesUnordered::new();
         let mut lists = false;
-        let mut next_list = Instant::now();
+        let Some(mut next_list) = self.await_daemon(&feed, &redraw).await else {
+            return;
+        };
         let mut listed_once = false;
         // When to show what was told since the last time.
         let mut next_show: Option<Instant> = None;

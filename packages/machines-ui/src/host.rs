@@ -87,6 +87,11 @@ pub struct Outcome {
 pub enum FeedState {
     /// It is current.
     Live,
+    /// The first snapshot waits for something, which may have to start.
+    Waiting {
+        /// What that is, for people.
+        what: String,
+    },
     /// It could not be renewed.
     Stale {
         /// Why.
@@ -104,8 +109,17 @@ impl FeedState {
     #[must_use]
     pub fn reason(&self) -> Option<&str> {
         match self {
-            Self::Live => None,
+            Self::Live | Self::Waiting { .. } => None,
             Self::Stale { reason } | Self::Disconnected { reason } => Some(reason),
+        }
+    }
+
+    /// What has to answer before the first snapshot comes.
+    #[must_use]
+    pub fn waits_for(&self) -> Option<&str> {
+        match self {
+            Self::Waiting { what } => Some(what),
+            _ => None,
         }
     }
 }

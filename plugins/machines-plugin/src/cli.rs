@@ -769,9 +769,11 @@ struct Add {
 #[must_use]
 pub fn registration() -> StaticCliRegistration {
     StaticCliRegistration {
-        requires_daemon: |matches| !match matches.subcommand() {
-            Some(("claude-token" | "github-login", options)) => options.get_flag("forget"),
-            command => matches!(command, Some(("watch", _))),
+        requires_daemon: |matches| match matches.subcommand() {
+            Some(("claude-token" | "github-login", options)) => !options.get_flag("forget"),
+            // The panel is drawn at once, and tells that it waits for the daemon.
+            None | Some(("watch", _)) => false,
+            Some(_) => true,
         },
         command: Cli::command,
         invoke,

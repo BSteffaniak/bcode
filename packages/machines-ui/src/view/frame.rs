@@ -278,7 +278,10 @@ fn needing(ui: &MachinesUi, clicks: &mut Vec<(String, Click)>) -> Vec<Chip> {
 fn status(ui: &MachinesUi, spin: &str) -> Line {
     let styles = &ui.styles;
     let (text, style) = match ui.live.phase() {
-        Phase::Loading => (format!("{spin} looking"), styles.muted()),
+        Phase::Loading => {
+            let does = ui.live.state().waits_for().map_or("looking", |_| "waiting");
+            (format!("{spin} {does}"), styles.muted())
+        }
         Phase::Failed(_) => ("✗ offline".to_owned(), styles.error()),
         Phase::Ready => {
             let age = ui.host.now().saturating_sub(ui.fleet.observed_at);
@@ -351,10 +354,24 @@ fn list_empty(ui: &MachinesUi, spin: &str) -> Option<Empty> {
         ])
     };
     Some(match ui.live.phase() {
-        Phase::Loading => Empty {
-            title: format!("{spin} Looking for your machines"),
-            ..Empty::default()
-        },
+        Phase::Loading => {
+            let waits_for = ui.live.state().waits_for();
+            let does = waits_for.map_or_else(
+                || "Looking for your machines".to_owned(),
+                |what| format!("Waiting for {what}"),
+            );
+            let body = waits_for.map_or_else(Vec::new, |_| {
+                vec![
+                    muted("It starts by itself when it does not run."),
+                    muted("A new version takes longer the first time."),
+                ]
+            });
+            Empty {
+                title: format!("{spin} {does}"),
+                body,
+                ..Empty::default()
+            }
+        }
         Phase::Failed(error) => Empty {
             title: "Bcode cannot be reached".to_owned(),
             body: error.lines().map(muted).collect(),
