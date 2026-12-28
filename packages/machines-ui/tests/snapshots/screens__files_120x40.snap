@@ -25,14 +25,14 @@ expression: screen(&mut panel)
 │ working 1           │  Where to put it                                                         │                     │
 │  ● search           │  ┌────────────────────────────────────────────────────────────────────┐  │                     │
 │    Edit src/search.r│  │ Empty: the home directory there, or the current one here           │  │                     │
-│ at rest 3           │  └────────────────────────────────────────────────────────────────────┘  │                     │
+│ on, without work 2  │  └────────────────────────────────────────────────────────────────────┘  │                     │
 │  ◐ fresh            │                                                                          │unding.              │
 │    its disk arrives │   Copy   Leave                                                           │                     │
 │  ○ tower            ╰──────────────────────────────────────────────────────────────────────────╯                     │
 │    ready for a task                                            ││                                                    │
+│ off 1                                                          ││                                                    │
 │  ■ archive                                             stopped ││                                                    │
 │    off, its disk is kept                                       ││                                                    │
-│                                                                ││                                                    │
 │                                                                ││                                                    │
 │                                                                ││                                                    │
 │                                                                ││                                                    │

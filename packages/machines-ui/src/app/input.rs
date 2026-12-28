@@ -567,7 +567,8 @@ impl MachinesUi {
     fn select(&mut self, target: Target) {
         self.selected = Some(target);
         self.reveal.set(true);
-        self.selection_changed();
+        // The rows of older agents are there only while one of them is selected.
+        self.arrange();
     }
 
     /// Select this row, or the nearest after it (or before it) that can be.
@@ -607,9 +608,11 @@ impl MachinesUi {
     fn next_waiting(&mut self) {
         let from = self.position().map_or(0, |row| row + 1);
         let agent_waits = |index: usize| match self.rows.get(index) {
-            Some(Row::Agent { machine, agent }) => (self.fleet.machines.get(*machine))
-                .and_then(|machine| machine.agents.get(*agent))
-                .is_some_and(|agent| Standing::of_agent(agent).needs_somebody()),
+            Some(Row::Agent { machine, agent } | Row::Older { machine, agent, .. }) => {
+                (self.fleet.machines.get(*machine))
+                    .and_then(|machine| machine.agents.get(*agent))
+                    .is_some_and(|agent| Standing::of_agent(agent).needs_somebody())
+            }
             _ => false,
         };
         // Where agents have rows of their own, the first of them is the most urgent one.
@@ -688,7 +691,7 @@ impl MachinesUi {
                 let again = before.as_ref() == Some(&target);
                 self.focus = Focus::List;
                 self.selected = Some(target);
-                self.selection_changed();
+                self.arrange();
                 let on_mark = mouse.position.x < self.retained.list.x + view::MARK_WIDTH;
                 if button == MouseButton::Right {
                     // Marks are for this only when it is on one of them.

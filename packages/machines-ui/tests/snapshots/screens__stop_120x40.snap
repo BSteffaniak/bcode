@@ -25,14 +25,14 @@ expression: screen(&mut panel)
 │ working 1           │    ! shop: 2 commits not pushed                                          │                     │
 │  ● search           │                                                                          │                     │
 │    Edit src/search.r│   Leave it   Stop                                                        │                     │
-│ at rest 3           ╰──────────────────────────────────────────────────────────────────────────╯                     │
+│ on, without work 2  ╰──────────────────────────────────────────────────────────────────────────╯                     │
 │  ◐ fresh                                              changing ││ ● One test expected the old rounding.              │
 │    its disk arrives · 3h left                                  ││                                                    │
 │  ○ tower                                                  idle ││   I corrected it.                                  │
 │    ready for a task                                            ││                                                    │
+│ off 1                                                          ││                                                    │
 │  ■ archive                                             stopped ││                                                    │
 │    off, its disk is kept                                       ││                                                    │
-│                                                                ││                                                    │
 │                                                                ││                                                    │
 │                                                                ││                                                    │
 │                                                                ││                                                    │

@@ -1589,3 +1589,67 @@ fn every_color_is_of_the_theme_also_when_that_changes() {
         }
     }
 }
+
+/// A machine with one agent that failed and four that are done, and one that is off.
+fn with_older_agents() -> Fleet {
+    let mut busy = machine("busy");
+    busy.agents = vec![agent("a", "Broken", Doing::Failed)];
+    for (id, title) in [
+        ("b", "Newest"),
+        ("c", "Second"),
+        ("d", "Third"),
+        ("e", "Oldest"),
+    ] {
+        busy.agents.push(agent(id, title, Doing::Finished));
+    }
+    let mut off = machine("resting");
+    off.life = Life::Stopped;
+    fleet(vec![busy, machine("spare"), off])
+}
+
+#[test]
+fn older_agents_that_are_done_share_a_row_until_one_is_selected() {
+    let mut panel = Panel::with(with_older_agents(), WIDE);
+    let text = panel.text();
+    assert!(
+        text.contains("Newest") && text.contains("3 older ones"),
+        "{text}"
+    );
+    assert!(!text.contains("Second"), "{text}");
+    // Past the machine, the one that failed and the newest.
+    panel.keys("down down down");
+    let text = panel.text();
+    assert!(!text.contains("older ones"), "{text}");
+    for title in ["Second", "Third", "Oldest"] {
+        assert!(text.contains(title), "{title}: {text}");
+    }
+    assert_eq!(panel.ui.selected_agent().unwrap().id, "c");
+    panel.keys("down down");
+    assert_eq!(panel.ui.selected_agent().unwrap().id, "e");
+    panel.keys("down");
+    assert_eq!(panel.ui.selected_machine().unwrap().name, "spare");
+    assert!(panel.text().contains("3 older ones"), "{}", panel.text());
+}
+
+#[test]
+fn a_filter_finds_older_agents() {
+    let mut panel = Panel::with(with_older_agents(), WIDE);
+    panel.keys("/ t h i r d");
+    let text = panel.text();
+    assert!(
+        text.contains("Third") && !text.contains("older ones"),
+        "{text}"
+    );
+}
+
+#[test]
+fn machines_that_are_on_are_apart_from_those_that_are_off() {
+    let mut panel = Panel::with(with_older_agents(), WIDE);
+    let text = panel.text();
+    let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what}: {text}"));
+    assert!(text.contains("3 machines, 2 on"), "{text}");
+    assert!(
+        at("on, without work 1") < at("spare") && at("spare") < at("off 1"),
+        "{text}"
+    );
+}

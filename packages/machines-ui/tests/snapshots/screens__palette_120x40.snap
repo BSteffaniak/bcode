@@ -25,14 +25,14 @@ expression: screen(&mut panel)
 │ working 1           │   Open a shell                                                       s │ │                     │
 │  ● search           │   Start work on a new machine…                                       c │ │                     │
 │    Edit src/search.r│   Extend the time left…                                              e │ │                     │
-│ at rest 3           │   Stop                                                               x │ │                     │
+│ on, without work 2  │   Stop                                                               x │ │                     │
 │  ◐ fresh            │   Let agents go on that a usage limit stopped                        U │ │unding.              │
 │    its disk arrives │   Send settings and sign-ins again                                   u │ │                     │
 │  ○ tower            │   Add layers…                                                        l │ │                     │
 │    ready for a task │   Copy files to it or from it…                                       f │ │                     │
-│  ■ archive          │   Rename…                                                            R │ │                     │
-│    off, its disk is │   Bring back one that does not answer                                B │ │                     │
-│                     │   What it used, and what was written down about it                   L │ │                     │
+│ off 1               │   Rename…                                                            R │ │                     │
+│  ■ archive          │   Bring back one that does not answer                                B │ │                     │
+│    off, its disk is │   What it used, and what was written down about it                   L │ │                     │
 │                     ╰──────────────────────────────────────────────────────────────────────────╯                     │
 │                                                                ││                                                    │
 │                                                                ││                                                    │

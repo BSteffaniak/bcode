@@ -18,11 +18,11 @@ expression: screen(&mut panel)
  w│  › cart · boat.dev, an agent works there                        3h left┃ │
   │    docs · boat.dev, an agent works there                        3h left┃ │%
   │    duo · boat.dev, an agent works there                         3h left┃ │
- a│    search · boat.dev, an agent works there                      3h left┃ │
+ o│    search · boat.dev, an agent works there                      3h left┃ │
   │    tests · boat.dev, an agent works there                       3h left┃ │
   │  ▸ More                                                                ┃ │
   │  harness, model, directory as configured                               ┃ │
-  │                                                                          │
+ o│                                                                          │
   │   Start   Leave                                                          │
   ╰──────────────────────────────────────────────────────────────────────────╯
 ⏎ unfold · tab next field · esc leave

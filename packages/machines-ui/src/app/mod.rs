@@ -785,6 +785,7 @@ impl MachinesUi {
             &self.operations,
             self.grouping,
             &self.filter_now(),
+            self.selected.as_ref(),
         );
         if self.position().is_none() && !self.holds() {
             self.selected = self.successor();

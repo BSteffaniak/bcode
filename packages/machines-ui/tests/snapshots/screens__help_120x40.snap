@@ -25,14 +25,14 @@ expression: screen(&mut panel)
 │ working 1           │    u          Send settings and sign-ins again                         │ │                     │
 │  ● search           │    l          Add layers…                                              │ │                     │
 │    Edit src/search.r│    f          Copy files to it or from it…                             │ │                     │
-│ at rest 3           │    R          Rename…                                                  │ │                     │
+│ on, without work 2  │    R          Rename…                                                  │ │                     │
 │  ◐ fresh            │    B          Bring back one that does not answer                      │ │unding.              │
 │    its disk arrives │    L          What it used, and what was written down about it         │ │                     │
 │  ○ tower            │    C          Keep a snapshot of its disk…                             │ │                     │
 │    ready for a task │    X          Delete a snapshot…                                       │ │                     │
-│  ■ archive          │    T          See, replace or revoke the credentials of machines…      │ │                     │
-│    off, its disk is │    D          Delete…                                                  │ │                     │
-│                     │    K          Cancel what is being done, or dismiss its failure        │ │                     │
+│ off 1               │    T          See, replace or revoke the credentials of machines…      │ │                     │
+│  ■ archive          │    D          Delete…                                                  │ │                     │
+│    off, its disk is │    K          Cancel what is being done, or dismiss its failure        │ │                     │
 │                     │                                                                        │ │                     │
 │                     │  The list                                                              │ │                     │
 │                     │    k          Previous                                                 │ │                     │

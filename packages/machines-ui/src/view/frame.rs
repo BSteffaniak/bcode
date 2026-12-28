@@ -389,6 +389,7 @@ fn row_views(ui: &MachinesUi, spin: &str) -> Vec<RowView> {
                     let agent = ui.fleet.machines.get(*machine)?.agents.get(*agent)?;
                     RowView::Entry(Box::new(agent_entry(ui, agent)))
                 }
+                Row::Older { count, .. } => RowView::Entry(Box::new(older_entry(ui, *count))),
             })
         })
         .collect()
@@ -487,6 +488,20 @@ fn agent_entry(ui: &MachinesUi, agent: &AgentStatus) -> Entry {
         ),
         age: age(ui, agent.since),
         branch: cell(agent.branch.clone().unwrap_or_default(), styles.muted()),
+        left: Line::default(),
+        disk: Line::default(),
+    }
+}
+
+/// The row of several agents that are done.
+fn older_entry(ui: &MachinesUi, count: usize) -> Entry {
+    let style = ui.styles.muted();
+    Entry {
+        name: cell(format!("    ▸ {count} older ones"), style),
+        state: cell(Standing::Finished.label(), style),
+        now: Line::default(),
+        age: Line::default(),
+        branch: Line::default(),
         left: Line::default(),
         disk: Line::default(),
     }

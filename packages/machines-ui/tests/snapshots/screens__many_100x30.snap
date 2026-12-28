@@ -25,9 +25,9 @@ expression: "screen(&mut cart((width, height)))"
 │ working 1                                          ┃││ ✗ cargo test: 1 failed                   ┃│
 │  ● search                               working 4m ┃││                                          ┃│
 │    Edit src/search.rs · 3h left · disk 93% · fix/s…┃││ ● One test expected the old rounding.    ┃│
-│ at rest 3                                          ┃││                                          ┃│
+│ on, without work 2                                 ┃││                                          ┃│
 │  ◐ fresh                                  changing ┃││   I corrected it.                        ┃│
-│    its disk arrives · 3h left                      ┃││ ┌────────────────────────────────────────┐│
+│    its disk arrives · 3h left                      │││ ┌────────────────────────────────────────┐│
 │  ○ tower                                      idle │││ │ Write to the agent (m)                 ││
 │    ready for a task                                │││ └────────────────────────────────────────┘│
 └─────────────────────────────────────────────────────┘└───────────────────────────────────────────┘

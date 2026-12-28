@@ -19,12 +19,12 @@ expression: screen(&mut panel)
 │ working 1                                                                 ││    19m ago                                              now │
 │  ● search          working     Edit src/search.rs          4m    3h   93% ││ Memory  37%, 3G of 8G                                       │
 │                                                                           ││ 100% ┤                                                      │
-│ at rest 3                                                                 ││      │                                                      │
+│ on, without work…                                                         ││      │                                                      │
 │  ◐ fresh           changing    its disk arrives                  3h       ││      │⡠⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠔⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉ │
 │  ○ tower           idle        ready for a task                           ││   0% ┤                                                      │
-│  ■ archive         stopped     off, its disk is kept                      ││      └┬───────────────────────────────────────────────────┬ │
-│                                                                           ││    19m ago                                              now │
-│                                                                           ││ Disk  93%, 93G of 100G                                      │
+│                                                                           ││      └┬───────────────────────────────────────────────────┬ │
+│ off 1                                                                     ││    19m ago                                              now │
+│  ■ archive         stopped     off, its disk is kept                      ││ Disk  93%, 93G of 100G                                      │
 │                                                                           ││ 100% ┤                                                      │
 │                                                                           ││      │                                                      │
 │                                                                           ││      │⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤ │

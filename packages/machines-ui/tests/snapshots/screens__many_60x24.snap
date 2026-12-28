@@ -19,10 +19,10 @@ expression: "screen(&mut cart((width, height)))"
     2 agents · 3h left                                     ┃
     ✓ Review the API                           finished 4m ┃
     fix/done                                               ┃
-    ● Add a search field                        working 4m ┃
+    ● Add a search field                        working 4m │
     Edit src/search.rs · fix/search                        │
  working 1                                                 │
   ● search                                      working 4m │
     Edit src/search.rs · 3h left · disk 93% · fix/search   │
- at rest 3                                                 │
+ on, without work 2                                        │
  for cart │ : all actions · ? help · a allow · d deny · ⏎ d…

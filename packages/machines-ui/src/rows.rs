@@ -1,7 +1,7 @@
 //! Which rows the list has: filtered, grouped and with the most urgent first.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range};
 
-use bcode_machines_ui_models::{Command, Fleet, MachineKey, MachineStatus, Standing};
+use bcode_machines_ui_models::{AgentStatus, Command, Fleet, MachineKey, MachineStatus, Standing};
 
 use crate::operation::Operation;
 
@@ -58,6 +58,13 @@ pub enum Row {
     Machine { machine: usize },
     /// One of several agents of the machine above.
     Agent { machine: usize, agent: usize },
+    /// Older agents of the machine above that are done. The first of them is what the row is about,
+    /// and once that is selected, each has a row of its own.
+    Older {
+        machine: usize,
+        agent: usize,
+        count: usize,
+    },
 }
 
 /// What a row is about, which stays the same while rows move.
@@ -76,7 +83,7 @@ impl Row {
             Self::Machine { machine } => {
                 Some(Target::Machine(fleet.machines.get(*machine)?.key.clone()))
             }
-            Self::Agent { machine, agent } => {
+            Self::Agent { machine, agent } | Self::Older { machine, agent, .. } => {
                 let machine = fleet.machines.get(*machine)?;
                 let agent = machine.agents.get(*agent)?;
                 Some(Target::Agent(machine.key.clone(), agent.id.clone()))
@@ -95,6 +102,10 @@ pub struct Filter {
 }
 
 impl Filter {
+    fn is_empty(&self) -> bool {
+        self.only.is_none() && self.text.trim().is_empty()
+    }
+
     fn admits(&self, fleet: &Fleet, machine: &MachineStatus) -> bool {
         let standing = self.only.is_none_or(|only| {
             machine.standing() == only
@@ -166,6 +177,7 @@ pub fn rows(
     operations: &[Operation],
     grouping: Grouping,
     filter: &Filter,
+    selected: Option<&Target>,
 ) -> Vec<Row> {
     let mut rows = Vec::new();
     let new: Vec<_> = operations
@@ -210,8 +222,10 @@ pub fn rows(
                     (0, NEEDING.to_owned())
                 } else if standing == Standing::Working {
                     (1, "working".to_owned())
+                } else if machine.life.is_off() {
+                    (3, "off".to_owned())
                 } else {
-                    (2, "at rest".to_owned())
+                    (2, "on, without work".to_owned())
                 }
             }
             Grouping::Provider => (0, provider_name(fleet, machine).to_owned()),
@@ -237,10 +251,52 @@ pub fn rows(
             }
             let mut order: Vec<_> = (0..agents.len()).collect();
             order.sort_by_key(|agent| Standing::of_agent(&agents[*agent]));
-            rows.extend(order.into_iter().map(|agent| Row::Agent { machine, agent }));
+            let shared = if filter.is_empty() {
+                older(agents, &order, &fleet.machines[machine].key, selected)
+            } else {
+                0..0
+            };
+            let folded = (!shared.is_empty()).then(|| Row::Older {
+                machine,
+                agent: order[shared.start],
+                count: shared.len(),
+            });
+            let row = |agent: &usize| Row::Agent {
+                machine,
+                agent: *agent,
+            };
+            rows.extend(order[..shared.start].iter().map(row));
+            rows.extend(folded);
+            rows.extend(order[shared.end..].iter().map(row));
         }
     }
     rows
+}
+
+/// Which agents, by their place in `order`, share one row: those that are done, but not the newest of
+/// them. They would push the other machines off the screen.
+fn older(
+    agents: &[AgentStatus],
+    order: &[usize],
+    machine: &MachineKey,
+    selected: Option<&Target>,
+) -> Range<usize> {
+    let is_done = |place: &usize| Standing::of_agent(&agents[order[*place]]) == Standing::Finished;
+    let Some(newest) = (0..order.len()).find(is_done) else {
+        return 0..0;
+    };
+    let start = newest + 1;
+    let end = (start..order.len())
+        .find(|place| !is_done(place))
+        .unwrap_or(order.len());
+    let is_open = matches!(selected, Some(Target::Agent(key, session))
+        if key == machine && order[start..end].iter().any(|agent| agents[*agent].id == *session));
+    // One row for one agent would save nothing.
+    if is_open || end - start < 2 {
+        0..0
+    } else {
+        start..end
+    }
 }
 
 /// How many machines are in each state.

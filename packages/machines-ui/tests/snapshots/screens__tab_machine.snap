@@ -19,12 +19,12 @@ expression: screen(&mut panel)
 │ working 1                                                                 ││ Repository  example/shop                                    │
 │  ● search          working     Edit src/search.rs          4m    3h   93% ││ Stops in    3h 20m                                          │
 │                                                                           ││ Left there  38h left, lasts 7.7h                            │
-│ at rest 3                                                                 ││ Used now    5h an hour                                      │
+│ on, without work…                                                         ││ Used now    5h an hour                                      │
 │  ◐ fresh           changing    its disk arrives                  3h       ││ Session     search                                          │
 │  ○ tower           idle        ready for a task                           ││ Directory   ~/shop                                          │
+│                                                                           ││                                                             │
+│ off 1                                                                     ││                                                             │
 │  ■ archive         stopped     off, its disk is kept                      ││                                                             │
-│                                                                           ││                                                             │
-│                                                                           ││                                                             │
 │                                                                           ││                                                             │
 │                                                                           ││                                                             │
 │                                                                           ││                                                             │

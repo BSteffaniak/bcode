@@ -25,14 +25,14 @@ expression: screen(&mut panel)
 │ working 1                                                      ││                                                    │
 │  ● search                                           working 4m ││                                                    │
 │    Edit src/search.rs · 3h left · disk 93% · fix/search        ││                                                    │
-│ at rest 3                                                      ││                                                    │
+│ on, without work 2                                             ││                                                    │
 │  ◐ fresh                                              changing ││                                                    │
 │    its disk arrives · 3h left                                  ││                                                    │
 │  ○ tower                                                  idle ││                                                    │
 │    ready for a task                                            ││                                                    │
+│ off 1                                                          ││                                                    │
 │  ■ archive                                             stopped ││                                                    │
 │    off, its disk is kept                                       ││                                                    │
-│                                                                ││                                                    │
 │                                                                ││ ┌─────────────────────────────────────────────────┐│
 │                                                                ││ │ Write to the agent (m)                          ││
 │                                                                ││ └─────────────────────────────────────────────────┘│
