@@ -1351,6 +1351,37 @@ async fn what_is_typed_between_two_views_goes_into_the_next_one() {
 }
 
 #[tokio::test]
+async fn a_view_ends_for_the_next_one_after_everything_typed_was_handled() {
+    for (lost, expected) in [
+        (true, crate::app::ManagedExitRequest::Recover),
+        (false, crate::app::ManagedExitRequest::Reattach),
+    ] {
+        let (session_id, carried, _) = left_with_one_in_doubt();
+        let mut model = next_view(session_id, &carried, Vec::new(), Some(GENERATION));
+        let update = if lost {
+            crate::history_flow::SessionStreamUpdate::ManagedOwnershipLost { session_id }
+        } else {
+            crate::history_flow::SessionStreamUpdate::ResyncStarted { session_id }
+        };
+        model
+            .update(RuntimeEvent::Message(BcodeRuntimeMessage::SessionStream(
+                Box::new(update),
+            )))
+            .unwrap();
+        assert_eq!(model.chat.app.managed_exit_request(), Some(expected));
+        assert!(stopping(&model) && !model.leaving());
+        // This was read before, and waits behind the news from the daemon.
+        model
+            .update(RuntimeEvent::Terminal(Event::Paste(" and more".into())))
+            .unwrap();
+        input_stopped(&mut model);
+        assert!(model.leaving());
+        assert_eq!(model.chat.app.composer().text(), "two and more");
+        drop(model);
+    }
+}
+
+#[tokio::test]
 async fn a_message_in_doubt_is_asked_for_again_with_the_same_identities() {
     use bcode_harness_models::HarnessDeliveryState::NativeAccepted;
     let (session_id, carried, id) = left_with_one_in_doubt();

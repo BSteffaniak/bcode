@@ -1108,7 +1108,8 @@ policy lives in `packages/tui/src/managed_controls.rs`; transitions in
   TUI shows an actionable message naming `bcode tui <id> --managed-instance <instance>
   --managed-generation <generation>`. No Start or native process is replayed.
   What was written goes from one view to the next in the client, because the daemon may be gone. The
-  screen in between keeps what is typed, and the next view takes it as if it was typed there. A
+  view that ends first handles everything that was typed there. The screen in between keeps what is
+  typed, and the next view takes it as if it was typed there. A
   message that was given to the daemon without an answer is looked for once the daemon's queue is
   read: if it is queued or recorded, it stays there. On the same generation it is asked for again
   with exactly the same identities, which the daemon answers from its record or takes once. On a

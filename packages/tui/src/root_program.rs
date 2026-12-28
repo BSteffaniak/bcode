@@ -3581,6 +3581,24 @@ impl BcodeRuntimeModel {
         }
     }
 
+    /// Whether another view of the same conversation follows this one.
+    fn is_followed_by_another_view(&self) -> bool {
+        matches!(
+            self.chat.app.managed_exit_request(),
+            Some(
+                super::app::ManagedExitRequest::Reattach | super::app::ManagedExitRequest::Recover
+            )
+        )
+    }
+
+    /// End this view for the next one of the same conversation. What was typed belongs there, so the
+    /// runner first stops reading the terminal, and this ends when all of it was handled.
+    fn end_for_the_next_view(&self) {
+        if self.is_followed_by_another_view() && !self.leaving() {
+            self.loop_state.input_gate.ask_to_stop();
+        }
+    }
+
     /// Go over to the started agent once nothing else is open. The runner first stops reading the
     /// terminal, so that every key pressed before is part of what goes along.
     fn hand_over_to_started_agent(&mut self) {
@@ -3600,6 +3618,10 @@ impl BcodeRuntimeModel {
     /// over to the agent; otherwise the terminal is read again.
     fn input_stopped(&mut self) {
         self.loop_state.input_gate.stopped();
+        if self.is_followed_by_another_view() {
+            self.exit_requested = true;
+            return;
+        }
         if self.screen == BcodeRuntimeScreen::Chat
             && self.chat.app.agent_is_starting()
             && !self.loop_state.command_running
@@ -3616,7 +3638,10 @@ impl BcodeRuntimeModel {
     fn leaving(&self) -> bool {
         self.exit_requested
             || self.chat.app.should_exit()
-            || self.chat.app.managed_exit_request().is_some()
+            || matches!(
+                self.chat.app.managed_exit_request(),
+                Some(super::app::ManagedExitRequest::Navigate(_))
+            )
             || self.loop_state.managed_open_requested()
             || self.loop_state.execution_picker.is_some()
             || self.loop_state.handed_over.is_some()
@@ -6409,6 +6434,7 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
             writer.observe(&self.chat.app);
         }
         self.hand_over_to_started_agent();
+        self.end_for_the_next_view();
         if super::composer_flow::release_waiting_message(
             self.settings.launch_working_directory(),
             self.settings.launch_options(),
