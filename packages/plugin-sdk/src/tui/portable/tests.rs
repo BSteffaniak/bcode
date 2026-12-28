@@ -402,7 +402,6 @@ async fn deferred_edit_status_delivers_one_terminal_result_without_replaying_mut
     let (redraw_sender, redraw) = mpsc::channel(1);
     let (updates, _) = mpsc::channel(1);
     let mut state = State {
-        registry: None,
         refusals: Vec::new(),
         surfaces: BTreeMap::from([(
             resource,
@@ -476,7 +475,6 @@ fn counting_state(
     let (redraw_sender, redraw) = mpsc::channel(1);
     let (updates, _) = mpsc::channel(1);
     let state = State {
-        registry: None,
         refusals: Vec::new(),
         surfaces: BTreeMap::from([(
             resource,
@@ -652,7 +650,7 @@ async fn dropped_author_task_is_not_joined_settlement() {
 }
 
 #[tokio::test]
-async fn admitted_state_has_no_mutex_guard_and_nested_calls_fail_closed() {
+async fn operations_take_turns_and_closing_retains_active_work() {
     let author = AuthorFrontend {
         context: PluginCreateContext {
             cli_command: None,
@@ -661,11 +659,8 @@ async fn admitted_state_has_no_mutex_guard_and_nested_calls_fail_closed() {
             role: crate::definition::ComponentRole::Frontend,
         },
         factory: registry,
-        state: std::sync::Mutex::new(Some(State {
-            registry: None,
-            surfaces: BTreeMap::new(),
-            refusals: Vec::new(),
-        })),
+        registry: std::sync::Mutex::new(None),
+        state: tokio::sync::Mutex::new(State::default()),
         closed: AtomicBool::new(false),
         executor: RetainedExecutor::starting_with(AuthorExecutor::new),
         tasks: Arc::new(AuthorTasks::new()),
@@ -675,16 +670,22 @@ async fn admitted_state_has_no_mutex_guard_and_nested_calls_fail_closed() {
         settlement: std::sync::Mutex::new(None),
         settlement_busy: AtomicBool::new(false),
     };
-    let lease = author.checkout().unwrap();
-    assert!(author.execute(Request::Describe).await.is_err());
-    drop(lease);
+    let turn = author.state.lock().await;
+    // What only the registry answers does not wait for a surface's work.
     assert!(matches!(
         author.execute(Request::Describe).await.unwrap(),
         Response::Descriptor(_)
     ));
-    let lease = author.checkout().unwrap();
+    {
+        let mut waiting = std::pin::pin!(author.execute(Request::DrainText));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waiting.as_mut().poll(&mut context).is_pending());
+        drop(turn);
+        assert!(matches!(waiting.await.unwrap(), Response::Text { .. }));
+    }
+    let turn = author.state.lock().await;
     assert!(author.close().is_err(), "active work retains cleanup state");
-    drop(lease);
+    drop(turn);
     author.close().unwrap();
     assert!(author.execute(Request::Describe).await.is_err());
 }

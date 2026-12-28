@@ -325,8 +325,9 @@ fn keep_latest(messages: &mut Vec<String>) {
     messages.drain(..messages.len().saturating_sub(MAX_MESSAGES));
 }
 
+/// What operations on surfaces and commands change, one operation at a time.
+#[derive(Default)]
 struct State {
-    registry: Option<Arc<PluginTuiRegistry>>,
     surfaces: BTreeMap<uuid::Uuid, Surface>,
     /// Reasons of refused commands, until the next drain.
     refusals: Vec<String>,
@@ -500,7 +501,12 @@ struct SettlementWork {
 pub struct AuthorFrontend {
     context: PluginCreateContext,
     factory: PluginTuiRegistryFactory,
-    state: std::sync::Mutex<Option<State>>,
+    /// The author registry, built by the first operation. Operations that need only it do not
+    /// wait for the turn of `state`.
+    registry: std::sync::Mutex<Option<Arc<PluginTuiRegistry>>>,
+    /// Held for the whole of an operation, also while author work in it waits. Operations of
+    /// independent surfaces and commands arrive at the same time and take turns, in order.
+    state: tokio::sync::Mutex<State>,
     closed: AtomicBool,
     executor: RetainedExecutor,
     tasks: Arc<AuthorTasks>,
@@ -623,11 +629,8 @@ fn author(factory: PluginTuiRegistryFactory, context: PluginCreateContext) -> Ar
         recovery_session: std::sync::Mutex::new(None),
         settlement: std::sync::Mutex::new(None),
         settlement_busy: AtomicBool::new(false),
-        state: std::sync::Mutex::new(Some(State {
-            registry: None,
-            surfaces: BTreeMap::new(),
-            refusals: Vec::new(),
-        })),
+        registry: std::sync::Mutex::new(None),
+        state: tokio::sync::Mutex::new(State::default()),
         closed: AtomicBool::new(context.role != crate::definition::ComponentRole::Frontend),
         context,
     })
@@ -665,18 +668,6 @@ pub fn extensions_with_settlement(
 
 fn failure(message: &str) -> PluginCommandError {
     PluginCommandError::failed(message)
-}
-
-struct StateLease<'a> {
-    owner: &'a AuthorFrontend,
-    state: Option<State>,
-}
-impl Drop for StateLease<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut slot) = self.owner.state.lock() {
-            *slot = self.state.take();
-        }
-    }
 }
 
 impl AuthorFrontend {
@@ -814,17 +805,18 @@ impl AuthorFrontend {
             .await
     }
 
-    fn checkout(&self) -> PluginResult<StateLease<'_>> {
-        let state = self
-            .state
+    /// The author registry, built on first use.
+    fn registry(&self) -> PluginResult<Arc<PluginTuiRegistry>> {
+        let mut registry = self
+            .registry
             .lock()
-            .map_err(|_| failure("frontend state unavailable"))?
-            .take()
-            .ok_or_else(|| failure("frontend operation busy; no nested admission"))?;
-        Ok(StateLease {
-            owner: self,
-            state: Some(state),
-        })
+            .map_err(|_| failure("frontend registry unavailable"))?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(failure("frontend activation closed"));
+        }
+        Ok(Arc::clone(
+            registry.get_or_insert_with(|| Arc::new((self.factory)())),
+        ))
     }
 
     #[cfg(test)]
@@ -861,11 +853,16 @@ impl AuthorFrontend {
         {
             return Err(failure("frontend activation closed"));
         }
-        let mut lease = self.checkout()?;
-        let state = lease
-            .state
-            .as_mut()
-            .ok_or_else(|| failure("frontend state unavailable"))?;
+        let registry = self.registry()?;
+        if matches!(request, Request::Describe) {
+            return Ok(Response::Descriptor(Descriptor {
+                surfaces: registry.factories.keys().cloned().collect(),
+                commands: registry.frontend_commands.keys().cloned().collect(),
+                actions: registry.keymap_actions.clone(),
+            }));
+        }
+        let mut turn = self.state.lock().await;
+        let state = &mut *turn;
         if self.closed.load(Ordering::Acquire) {
             return Err(failure("frontend activation closed"));
         }
@@ -873,16 +870,7 @@ impl AuthorFrontend {
         for surface in state.surfaces.values_mut() {
             surface.host = surface.host.clone().with_author_tasks(Arc::clone(&tasks));
         }
-        let registry = state
-            .registry
-            .get_or_insert_with(|| Arc::new((self.factory)()))
-            .clone();
         let response = match request {
-            Request::Describe => Ok(Response::Descriptor(Descriptor {
-                surfaces: registry.factories.keys().cloned().collect(),
-                commands: registry.frontend_commands.keys().cloned().collect(),
-                actions: registry.keymap_actions.clone(),
-            })),
             Request::Open { kind, request } => {
                 self.open_surface(state, &registry, &kind, request, services, tasks)
                     .await
@@ -936,7 +924,7 @@ impl AuthorFrontend {
             }
             request => Self::execute_surface(state, request).await,
         };
-        drop(lease);
+        drop(turn);
         response
     }
 
@@ -1246,7 +1234,7 @@ impl ProductComponentExtension for AuthorFrontend {
             let mut execution = std::pin::pin!(self.execute_retained(request, retained));
             // Enter on every poll: Tokio runtime TLS is image-local and a future
             // may resume on another host thread. Never block_on a caller thread.
-            // The borrowed adapter/state lease stays inside this admitted future;
+            // The borrowed adapter and its turn stay inside this admitted future;
             // cancellation drops it rather than detaching effectful work.
             let response = std::future::poll_fn(|cx| {
                 if call.cancellation.is_cancelled() {
@@ -1291,17 +1279,21 @@ impl ProductComponentExtension for AuthorFrontend {
                 .ensure_settled()
                 .map_err(|_| failure("frontend retained outcomes require explicit settlement"))?;
         }
-        let mut lease = self.checkout()?;
-        let state = lease
+        let mut state = self
             .state
-            .as_mut()
-            .ok_or_else(|| failure("frontend state unavailable"))?;
+            .try_lock()
+            .map_err(|_| failure("frontend operation in progress; cleanup required"))?;
         self.tasks.settle()?;
         state.surfaces.clear();
-        if let Some(registry) = state.registry.take() {
+        let registry = self
+            .registry
+            .lock()
+            .map_err(|_| failure("frontend registry unavailable"))?
+            .take();
+        if let Some(registry) = registry {
             registry.shutdown_frontend_commands();
         }
-        drop(lease);
+        drop(state);
         self.tasks.settle()
     }
 }
