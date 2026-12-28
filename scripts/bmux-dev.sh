@@ -432,13 +432,35 @@ cmd_status() {
     fi
 }
 
+# Packages (`name@version`) of every git source of which the lock holds several revisions.
+lock_split_packages() {
+    awk '
+        /^name = /    { name = $3 }
+        /^version = / { version = $3 }
+        /^source = "git\+/ {
+            source = $3
+            gsub(/"/, "", source); gsub(/"/, "", name); gsub(/"/, "", version)
+            split(source, part, "#")
+            count++
+            package[count] = name "@" version
+            from[count] = part[1]
+            if (!((part[1], part[2]) in seen)) { seen[part[1], part[2]] = 1; revisions[part[1]]++ }
+        }
+        END { for (i = 1; i <= count; i++) if (revisions[from[i]] > 1) print package[i] }
+    ' Cargo.lock
+}
+
 cmd_update() {
-    local before after revs bmux local_head
+    local before after revs bmux local_head package split=()
     bmux="$(state_get path)"
     bmux="${bmux:-${default_bmux}}"
     cmd_off "$@"
     before="$(locked_bmux_tui_rev)"
     cargo update -p bmux_tui
+    # That takes along only some packages of the repositories which BMUX uses too. Cargo builds a
+    # mix of revisions of one source wrongly, so move the others as well.
+    while IFS= read -r package; do split+=(-p "${package}"); done < <(lock_split_packages)
+    [[ ${#split[@]} -eq 0 ]] || cargo update "${split[@]}"
     after="$(locked_bmux_tui_rev)"
     revs="$(lock_bmux_sources | awk '{ n = split($2, part, "#"); print part[n] }' | sort -u)"
     if [[ "$(printf '%s\n' "${revs}" | awk 'END { print NR }')" -ne 1 ]]; then
