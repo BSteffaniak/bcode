@@ -3,7 +3,10 @@ mod support;
 
 use std::sync::{Arc, Mutex};
 
-use bcode_machines_ui::{Outcome, TranscriptState, models::Doing};
+use bcode_machines_ui::{
+    Outcome, TranscriptState,
+    models::{Doing, Fleet},
+};
 use bmux_tui::{
     buffer::Buffer,
     event::{MouseButton, MouseEventKind},
@@ -11,7 +14,7 @@ use bmux_tui::{
     geometry::{Point, Rect},
     paint::{LocalRect, PaintCx},
 };
-use support::{Drawn, FakeHost, Panel, many, talk};
+use support::{Drawn, FakeHost, NOW, Panel, many, talk};
 
 /// The panel with an agent that asks something, whose conversation is drawn elsewhere.
 fn panel(size: (u16, u16)) -> (Panel, Arc<Mutex<Drawn>>) {
@@ -22,6 +25,20 @@ fn panel(size: (u16, u16)) -> (Panel, Arc<Mutex<Drawn>>) {
     panel.show(many());
     panel.pause();
     (panel, drawn)
+}
+
+/// The panel with an agent that works, whose conversation is drawn elsewhere.
+fn working() -> (Panel, Arc<Mutex<Drawn>>) {
+    let (mut panel, drawn) = panel((140, 40));
+    panel.show(with_agent(Doing::Working));
+    panel.pause();
+    (panel, drawn)
+}
+
+fn with_agent(doing: Doing) -> Fleet {
+    let mut one = support::machine("one");
+    one.agents = vec![support::agent("a", "Fix the cart", doing)];
+    support::fleet(vec![one])
 }
 
 fn told(drawn: &Mutex<Drawn>) -> Vec<String> {
@@ -220,9 +237,7 @@ fn a_message_is_shown_at_once_until_the_conversation_has_it() {
         let mut host = FakeHost::new();
         host.drawn = Some(Arc::clone(&drawn));
         let mut panel = Panel::new(host, size);
-        let mut one = support::machine("one");
-        one.agents = vec![support::agent("a", "Fix the cart", Doing::Working)];
-        panel.show(support::fleet(vec![one]));
+        panel.show(with_agent(Doing::Working));
         panel.pause();
         panel.keys("m");
         panel.paste("go on");
@@ -250,4 +265,24 @@ fn a_message_is_shown_at_once_until_the_conversation_has_it() {
             "{text}"
         );
     }
+}
+
+#[test]
+fn the_same_text_from_before_is_not_the_message_when_the_conversation_is_loaded_late() {
+    let (mut panel, drawn) = working();
+    panel.keys("m");
+    panel.paste("go on");
+    panel.keys("enter");
+    // Only now it is known that this was said an hour ago.
+    let tell = |place, at| {
+        let mut drawn = drawn.lock().unwrap();
+        drawn.said = [(place, "go on".to_owned())].into();
+        drawn.said_at = Some(at);
+    };
+    tell(3, NOW - 3600);
+    panel.settle();
+    assert!(panel.text().contains("being sent"), "{}", panel.text());
+    tell(9, NOW - 5);
+    panel.settle();
+    assert!(!panel.text().contains("being sent"), "{}", panel.text());
 }

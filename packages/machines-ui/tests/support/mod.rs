@@ -9,7 +9,7 @@ use std::{
 
 use bcode_machines_ui::{
     Cancel, ComponentTheme, Feed, FeedEvent, FeedState, HostError, HostFuture, HostTask,
-    MachinesHost, MachinesUi, Outcome, Progress, Response, Transcript, TranscriptState,
+    MachinesHost, MachinesUi, Outcome, Progress, Response, Said, Transcript, TranscriptState,
     models::{
         Abilities, Ability, AgentStatus, Allowance, Ask, AskKind, Checkout, Choice, Choices,
         Command, Configured, Conversation, Credential, Doing, Ending, Entry, Fleet, Life,
@@ -276,6 +276,8 @@ pub struct Drawn {
     pub is_empty: bool,
     /// What the user said, by its place in the session.
     pub said: BTreeMap<u64, String>,
+    /// When it said all of that.
+    pub said_at: Option<u64>,
     pub due: Option<Instant>,
 }
 
@@ -314,10 +316,13 @@ impl Transcript for Drawer {
         self.0.lock().unwrap().is_empty
     }
 
-    fn said(&self, text: &str) -> Option<u64> {
+    fn said(&self, text: &str) -> Option<Said> {
         let drawn = self.0.lock().unwrap();
         let mut said = drawn.said.iter().rev();
-        said.find(|(_, said)| *said == text).map(|(at, _)| *at)
+        said.find(|(_, said)| *said == text).map(|(place, _)| Said {
+            place: *place,
+            at: drawn.said_at,
+        })
     }
 
     fn paint(&mut self, cx: &mut PaintCx<'_, '_>, _now: Instant) {

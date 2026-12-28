@@ -170,6 +170,15 @@ pub enum TranscriptState {
     Unable(String),
 }
 
+/// Something that the user said in a session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Said {
+    /// Its place, a number that is higher for what comes later.
+    pub place: u64,
+    /// When, in seconds since the Unix epoch, if that is known.
+    pub at: Option<u64>,
+}
+
 /// A session of a machine, drawn by somebody who knows how sessions look.
 ///
 /// The panel gives it an area and what the user does there. All of its content is another
@@ -190,9 +199,9 @@ pub trait Transcript: Send {
     /// Whether nothing of the session was read yet.
     fn is_empty(&self) -> bool;
 
-    /// Where in the session the user said this last, as a number that is higher for what comes later.
-    /// Until a message is there, the panel shows that it is on its way.
-    fn said(&self, text: &str) -> Option<u64> {
+    /// Where in the session the user said this last. Until a message is there, the panel shows that it
+    /// is on its way.
+    fn said(&self, text: &str) -> Option<Said> {
         let _ = text;
         None
     }

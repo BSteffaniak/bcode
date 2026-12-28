@@ -1,7 +1,7 @@
 //! Things that are being done.
 use std::time::Instant;
 
-use crate::host::Outcome;
+use crate::host::{Outcome, Said};
 use bcode_machines_ui_models::{Command, MachineKey, MachineStatus, SessionKey};
 use tokio::sync::oneshot;
 
@@ -31,12 +31,27 @@ pub struct Operation {
 pub struct Sent {
     pub session: SessionKey,
     pub text: String,
-    /// Where the same was said before, if it was ([`crate::Transcript::said`]).
+    /// Where the same was said before, if it was, as far as that was known.
     pub before: Option<u64>,
+    /// When it was written, in seconds since the Unix epoch.
+    pub at: u64,
     /// What sends it.
     pub operation: u64,
     /// When it had arrived.
     pub arrived: Option<Instant>,
+}
+
+/// The clocks of two computers differ by less, in seconds.
+const CLOCKS: u64 = 60;
+
+impl Sent {
+    /// Whether this in its conversation is the message, and not the same text from before.
+    pub fn is(&self, said: Said) -> bool {
+        // Without one, the conversation may not have been known yet.
+        let is_new = || said.at.is_none_or(|at| at + CLOCKS >= self.at);
+        self.before
+            .map_or_else(is_new, |before| said.place > before)
+    }
 }
 
 /// Whether a conversation has this text, of which it may show only the beginning and no control

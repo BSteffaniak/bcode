@@ -770,7 +770,8 @@ impl MachinesUi {
         let talks = &self.talks;
         self.sent.retain(|one| {
             let over = (one.arrived).is_some_and(|at| now.saturating_duration_since(at) >= LISTED);
-            !over && talks.said(&one.session, &one.text) <= one.before
+            let said = talks.said(&one.session, &one.text);
+            !over && !said.is_some_and(|said| one.is(said))
         });
     }
 
@@ -957,7 +958,8 @@ impl MachinesUi {
                 let sent = Sent {
                     session: session.clone(),
                     text: text.clone(),
-                    before: self.talks.said(&session, &text),
+                    before: (self.talks.said(&session, &text)).map(|said| said.place),
+                    at: self.host.now(),
                     operation: self.next_operation,
                     arrived: None,
                 };

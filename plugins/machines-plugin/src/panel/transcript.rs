@@ -1,7 +1,7 @@
 //! A session of a machine as Bcode draws sessions, with the transcript that its terminal interface
 //! lends ([`bcode_plugin_sdk::tui::transcript`]).
 use super::{events::Bridges, talk::Talk, watch::Watch};
-use bcode_machines_ui::{Redraw, Transcript, TranscriptState, is_same, models::MachineKey};
+use bcode_machines_ui::{Redraw, Said, Transcript, TranscriptState, is_same, models::MachineKey};
 use bcode_plugin_sdk::tui::transcript::{
     ForeignTranscript, TranscriptHistoryFuture, TranscriptLender, TranscriptRequest,
     TranscriptSource, TranscriptUpdate,
@@ -41,23 +41,27 @@ pub struct Reads {
     /// How often the user did something with the transcript.
     acts: u64,
     failed: Option<Failed>,
-    /// The newest that the user said, by its place in the session.
-    said: BTreeMap<u64, String>,
+    /// The newest that the user said, by its place in the session, and when in milliseconds.
+    said: BTreeMap<u64, (u64, String)>,
 }
 
 impl Reads {
     /// Where the user said this last.
-    fn said(&self, text: &str) -> Option<u64> {
+    fn said(&self, text: &str) -> Option<Said> {
         let mut said = self.said.iter().rev();
-        said.find(|(_, said)| is_same(said, text))
-            .map(|(at, _)| *at)
+        let (place, (at_ms, _)) = said.find(|(_, (_, said))| is_same(said, text))?;
+        Some(Said {
+            place: *place,
+            at: Some(at_ms / 1000),
+        })
     }
 
     /// Note what the user said with these events.
     fn note_said<'e>(&mut self, events: impl IntoIterator<Item = &'e SessionEvent>) {
         for event in events {
             if let Some(said) = Talk::said_in(event) {
-                self.said.insert(event.sequence, said);
+                let at_ms = event.timestamp_ms;
+                self.said.insert(event.sequence, (at_ms, said));
             }
         }
         while self.said.len() > MOST_SAID {
@@ -252,7 +256,7 @@ impl Transcript for Lent {
         self.inner.is_empty()
     }
 
-    fn said(&self, text: &str) -> Option<u64> {
+    fn said(&self, text: &str) -> Option<Said> {
         self.of.reads().said(text)
     }
 

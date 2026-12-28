@@ -588,7 +588,11 @@ async fn a_transcript_is_followed_only_when_it_is_wanted_and_tells_when_it_canno
     };
     let events = [by_user(4), said(session, 5, "go on"), by_user(6)];
     tell(machines, "new", "o1", &events);
-    polled(&mut new, |one| one.said("go on\n") == Some(6)).await;
+    polled(&mut new, |one| {
+        one.said("go on\n").is_some_and(|said| said.place == 6)
+    })
+    .await;
+    assert!(new.said("go on").expect("said").at.is_some());
     // Without anybody who looks the connection ends, and it is made again for the next.
     new.set_followed(false);
     let asked = |what: &str| {
