@@ -48,6 +48,7 @@ resources() {
         tell load "$(sysctl -n vm.loadavg 2>/dev/null | awk '{ print $2 }')"
     fi
     tell processors "$(getconf _NPROCESSORS_ONLN 2>/dev/null)"
+    tell "$(used)"
 }
 
 # Prints "NUMBER URL" of the open pull request of branch $2 in the checkout $1. GitHub is asked at

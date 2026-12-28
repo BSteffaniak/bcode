@@ -21,6 +21,7 @@ use crate::{
         show,
         size::Need,
         starts::{Failure, Held, Ledger, Start, Starts},
+        used::Earlier,
     },
     providers::{self, Begun, Provider, Providers},
     record::{self, Named, Record},
@@ -1993,6 +1994,7 @@ async fn make_to_prepare(
             chosen,
             ..Question::default()
         },
+        profile: profile.map(str::to_owned),
         told: BTreeMap::new(),
         starts: Starts::here(),
     };
@@ -2330,8 +2332,12 @@ async fn seek<'s>(
     if let Some((layer, architecture)) = layers::needed_architecture(&layers)? {
         need = need.with_layer(layer, architecture)?;
     }
+    let starts = Starts::here().read().starts;
     let question = Question {
-        need,
+        need: Need {
+            earlier: Earlier::of(&starts, repository.as_deref(), profile),
+            ..need
+        },
         repository,
         now: now(),
         urgent: fresh.urgent && !placement::is_agent(),
@@ -2343,6 +2349,7 @@ async fn seek<'s>(
         config,
         places,
         question,
+        profile: profile.map(str::to_owned),
         told: BTreeMap::new(),
         starts: Starts::here(),
     };
@@ -3063,6 +3070,7 @@ async fn start_task(
     let session = task::give(provider, machine, &agent, task)
         .await
         .map_err(|failure| not_given(&machine.name, &agent, &failure, file, has_build))?;
+    provider.note_task(&machine.id);
     eprintln!(
         "An agent on {} has the task. Look at it with:",
         machine.name

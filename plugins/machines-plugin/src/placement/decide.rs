@@ -115,6 +115,8 @@ pub struct Removed {
 pub struct Candidate {
     pub target: Target,
     pub size: Size,
+    /// What earlier tasks changed about the size, or could not.
+    pub size_note: Option<String>,
     /// It is the provider's usual one, and nobody named it.
     pub is_usual: bool,
     pub project: Option<String>,
@@ -195,7 +197,7 @@ impl Candidate {
 }
 
 /// The size that a target would take, and whether that is one the need asks for.
-fn sized(question: &Question, target: &Target, told: &Told) -> (Size, Option<String>) {
+fn sized(question: &Question, target: &Target, told: &Told) -> (size::Chosen, Option<String>) {
     let sizes = told.sizes.as_ref().map_or(&[][..], |list| &list.sizes);
     let named = question.size.as_ref().map(std::slice::from_ref);
     let allowed = named.unwrap_or_else(|| target.settings.size.list());
@@ -204,14 +206,18 @@ fn sized(question: &Question, target: &Target, told: &Told) -> (Size, Option<Str
         Ok(size) => (size, None),
         Err(why) => {
             let any = size::choose(sizes, allowed, price, &Need::default());
-            (any.unwrap_or_else(|_| size::unknown("")), Some(why))
+            let nothing = |_| size::Chosen {
+                size: size::unknown(""),
+                note: None,
+            };
+            (any.unwrap_or_else(nothing), Some(why))
         }
     }
 }
 
 /// The size that a target would take, by which its room is asked for.
 pub fn size_of(question: &Question, target: &Target, told: &Told) -> String {
-    sized(question, target, told).0.value
+    sized(question, target, told).0.size.value
 }
 
 /// How places are ranked.
@@ -328,8 +334,11 @@ fn judge(facts: &Facts<'_>, target: &Target) -> Result<Candidate, (Reason, bool)
     let question = &question;
     let facts = &Facts { question, ..*facts };
     let told = facts.told.get(&target.name).unwrap_or(&nothing);
-    let (size, unfit) = sized(question, target, told);
-    let candidate = candidate(facts, target, told, size);
+    let (sized, unfit) = sized(question, target, told);
+    let candidate = Candidate {
+        size_note: sized.note,
+        ..candidate(facts, target, told, sized.size)
+    };
     let is_free = candidate.about.is_some_and(|about| about <= 0.0);
     if let Some(cannot) = &told.cannot {
         let reason = Reason {
@@ -423,6 +432,7 @@ fn candidate(facts: &Facts<'_>, target: &Target, told: &Told, size: Size) -> Can
             .or_else(|| target.settings.project.clone()),
         about,
         about_an_hour,
+        size_note: None,
         instead_of_free: false,
         old_since: told.old_since,
         at_most: commitment.hour.map(|hour| hour * lasts),

@@ -107,6 +107,9 @@ pub fn table(decision: &Decision, need: &Need) -> String {
     let mut notes = String::new();
     for one in &decision.ranked {
         let name = &one.target.name;
+        if let Some(note) = &one.size_note {
+            let _ = writeln!(notes, "{name}: size: {note}");
+        }
         for warning in &one.warnings {
             let _ = writeln!(notes, "{name}: against a rule: {warning}");
         }
@@ -182,6 +185,21 @@ fn needs(need: &Need) -> String {
         if let Some(text) = text {
             let from = need.from.get(name).map_or("", |from| &**from);
             told.push(format!("{text} ({from})"));
+        }
+    }
+    if let Some(earlier) = &need.earlier {
+        let used = [
+            amount(earlier.processors, " processors"),
+            amount(earlier.memory_gb, " GB"),
+            amount(earlier.disk_gb, " GB disk"),
+        ];
+        let used: Vec<_> = used.into_iter().flatten().collect();
+        if !used.is_empty() {
+            let tasks = match earlier.tasks {
+                1 => "the last task".to_owned(),
+                tasks => format!("the last {tasks} tasks"),
+            };
+            told.push(format!("{} in use at most ({tasks})", used.join(", ")));
         }
     }
     told.join("; ")

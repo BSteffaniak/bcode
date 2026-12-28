@@ -27,7 +27,11 @@ pub const LIMIT: Duration = Duration::from_secs(30);
 pub const SILENT_AFTER: u64 = 15 * 60 * 1000;
 
 /// The script, which defines `look`.
-const SCRIPT: &str = concat!(include_str!("checkouts.sh"), include_str!("look.sh"));
+const SCRIPT: &str = concat!(
+    include_str!("checkouts.sh"),
+    include_str!("used.sh"),
+    include_str!("look.sh")
+);
 
 /// What to look at.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,6 +71,7 @@ pub async fn look(
     let answer = remote_within(provider, machine, &command, limit).await;
     provider.leave(&machine.id);
     let (output, cut) = answer?;
+    provider.note_use(&machine.id, &output);
     read(&output, at, cut)
 }
 

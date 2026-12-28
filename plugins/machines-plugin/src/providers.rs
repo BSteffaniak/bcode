@@ -3,7 +3,10 @@ use crate::{
     channel::Channels,
     cli::{printable, printable_lines, status},
     held::Concern,
-    placement::starts::{Attempt, Clock, Starts},
+    placement::{
+        starts::{Attempt, Clock, Starts},
+        used::Reading,
+    },
     service,
 };
 use bcode_client::BcodeClient;
@@ -816,6 +819,18 @@ impl Provider<'_> {
         if let Err(error) = note(&Starts::here(), &self.info.provider_id) {
             eprintln!("{id}: limits do not know what was done with it: {error}");
         }
+    }
+
+    /// What a look at a machine printed, for the size of later ones.
+    pub fn note_use(&self, id: &str, output: &str) {
+        if let Some(reading) = Reading::read(output) {
+            self.note(id, |starts, own| starts.uses(own, id, reading));
+        }
+    }
+
+    /// An agent has a task on a machine.
+    pub fn note_task(&self, id: &str) {
+        self.note(id, |starts, own| starts.has_task(own, id));
     }
 
     pub async fn extend(&self, id: &str, lifetime_seconds: u64) -> Result<Machine, String> {

@@ -288,6 +288,79 @@ async fn what_providers_told_a_moment_ago_is_not_asked_for_again() {
     );
 }
 
+#[test]
+fn a_machine_tells_what_is_in_use_there() {
+    let there = tempfile::tempdir().expect("directory");
+    let write = |name: &str, text: &str| {
+        std::fs::write(there.path().join(name), text).expect("written");
+    };
+    write(
+        "meminfo",
+        "MemTotal: 8000 kB\nMemFree: 1 kB\nMemAvailable: 6000 kB\n",
+    );
+    write("loadavg", "1.25 0.5 0.1 1/200 999\n");
+    write("uptime", "3600.55 100.0\n");
+    write("memory.events", "low 0\noom 2\noom_kill 1\n");
+    let tell = |proc: &Path| {
+        let script = format!("{}\nused", placement::used::SCRIPT);
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .env("BCODE_PROC", proc)
+            .env("BCODE_CGROUP", proc)
+            .env("HOME", there.path())
+            .output()
+            .expect("shell");
+        String::from_utf8(output.stdout).expect("text")
+    };
+    let told = tell(there.path());
+    let words: Vec<_> = told.split_whitespace().collect();
+    assert_eq!(words.len(), 10, "{told}");
+    assert_eq!(words[3..6], ["8000", "2000", "1.25"]);
+    assert_eq!(words[7..], ["-", "3600", "1"], "{told}");
+    // Where there is nothing of this, as on a Mac.
+    let told = tell(&there.path().join("none"));
+    let words: Vec<_> = told.split_whitespace().collect();
+    assert_eq!((words.len(), words[3], words[9]), (10, "-", "-"), "{told}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_whose_tasks_need_little_gets_a_smaller_size() {
+    let small = Size {
+        memory_bytes: Some(4_000_000_000),
+        ..size("small", 2, 0.1)
+    };
+    let fakes = Fakes::new([("one", seller(vec![size("usual", 4, 0.2), small]))]);
+    // The repository of the checkout that the tests run in.
+    let repository = origin().await.as_deref().and_then(placement::repository);
+    let line = "used 1000000 1000 7812500 400000 0.5 4 36000 3600 0";
+    for at in 0..3 {
+        let name = format!("small{at}");
+        started("one", &name, State::Done);
+        change(&name, |start| start["repository"] = json!(repository));
+        let providers = fakes.providers();
+        let provider = providers.named("one").await.expect("one");
+        // What was used before a task is not what a task used.
+        provider.note_use(
+            &name,
+            "used 1000000 1000 7812500 7812500 0.5 4 36000 3600 9",
+        );
+        provider.note_task(&name);
+        for _ in 0..3 {
+            provider.note_use(&name, line);
+        }
+        let made = create("", &fakes, &[&format!("next{at}")]).await;
+        let expected = if at == 2 && repository.is_some() {
+            format!("create next{at} Some(\"small\")")
+        } else {
+            format!("create next{at} None")
+        };
+        assert_eq!(made, Ok(vec![expected]));
+    }
+    // A size that is named holds.
+    let made = create("", &fakes, &["next9", "--size", "usual"]).await;
+    assert_eq!(made, Ok(vec!["create next9 Some(\"usual\")".to_owned()]));
+}
+
 /// A start of an hour ago that made this machine, or of which nobody knows.
 fn started(provider: &str, name: &str, state: State) {
     let at = now() - 3600;
