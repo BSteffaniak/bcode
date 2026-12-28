@@ -113,117 +113,120 @@ pub use credential_bpdl::machine_credential as credential;
 mod tests {
     use std::fmt::Write as _;
 
+    /// Each interface with its identity now, and the one that it was published with.
+    const PUBLISHED: &[(&str, &[u8], &str)] = &[
+        (
+            "machine-provider",
+            crate::contract::SERVICE_CONTRACT,
+            "61d3249b1491917eb762547068f94ee32e68320256ff303ad097ba427cb128c8",
+        ),
+        (
+            "machine-offers",
+            crate::offers::SERVICE_CONTRACT,
+            "0d1af6528c080951a48e9a23c58fc47152120419cfb3931468357aaf69a976a2",
+        ),
+        (
+            "machine-account",
+            crate::account::SERVICE_CONTRACT,
+            "21e8c9fd303c2247d8dfb58e389a81e1be4efbb699fdb94b4d6120b102896306",
+        ),
+        (
+            "machine-care",
+            crate::care::SERVICE_CONTRACT,
+            "b62021f13838d46aaf842b2673887c03588591dadb5a54e23983d760873ec727",
+        ),
+        (
+            "machine-snapshots",
+            crate::snapshots::SERVICE_CONTRACT,
+            "00cf80a2f0c3b7d4891d1dc6d0679f8b8114ed4b425b53c479e9fb12581e58bf",
+        ),
+        (
+            "machine-allowances",
+            crate::allowances::SERVICE_CONTRACT,
+            "fa9bf91a5367a8ed5fb676963abfb04e964049df4ab2bf1b7c4f61321fb59409",
+        ),
+        (
+            "machine-sleep",
+            crate::sleep::SERVICE_CONTRACT,
+            "b67073cdb6faea25746d108d1db0994d744f9e6e37d45789375f9465710c48c1",
+        ),
+        (
+            "machine-actions",
+            crate::actions::SERVICE_CONTRACT,
+            "4dbda4c3bda65a37bccbd6f07eacf6c961524da979fcf6a7e8c31c1caece12f8",
+        ),
+        (
+            "machine-sign-in",
+            crate::sign_in::SERVICE_CONTRACT,
+            "140d2084cbe4003d11c58527dcaf49151478c454c4d99042e3dc0efed1f79708",
+        ),
+        (
+            "machine-sizes",
+            crate::sizes::SERVICE_CONTRACT,
+            "b47c1ca8b0b63cc0a0d47e86efd48c3eeb30d06552adc3fdd5f69618cbbd786d",
+        ),
+        (
+            "machine-room",
+            crate::room::SERVICE_CONTRACT,
+            "0d03797f117ac793bc40b271721de9eac7adfb4ef42db4882804ab0ff3e64924",
+        ),
+        (
+            "machine-attempts",
+            crate::attempts::SERVICE_CONTRACT,
+            "4dda87c5af19365557437267dae951ff0aae133a83ae436fe952a35a83e7f6ec",
+        ),
+        (
+            "machine-kind",
+            crate::kind::SERVICE_CONTRACT,
+            "df945092368dc06d305ba15d9f4bbfd76a8561dea96755ea261cd8582f060aba",
+        ),
+        (
+            "machine-notices",
+            crate::notices::SERVICE_CONTRACT,
+            "febd250e3d6a566def2ff34c73b3ef5a354a6c86acdf3111e4c7ae894b37d145",
+        ),
+        (
+            "machine-looks",
+            crate::looks::SERVICE_CONTRACT,
+            "37e7c79da1b7962576856c5df25a259e36c78427442068d1793dd3a2683a8abd",
+        ),
+        (
+            "machine-projects",
+            crate::projects::SERVICE_CONTRACT,
+            "98a8dbda459529ff3218f65f20228f08149c4f38d3e08c489408327324e5aced",
+        ),
+        (
+            "machine-sign-in-page",
+            crate::sign_in_page::SERVICE_CONTRACT,
+            "283eba7bb15c3e50194d7bff49715cd514890a06e3811cb2fde0abc6e5676026",
+        ),
+        (
+            "machine-spending-limit",
+            crate::spending_limit::SERVICE_CONTRACT,
+            "c84513452ef1b764fb2c0973145bc892316dc8e63da839d079def325f9b2c0c8",
+        ),
+        (
+            "machine-start",
+            crate::starting::SERVICE_CONTRACT,
+            "fcc5d32a5f6264ee7e2b80a3171d7a62c6232b899b600d587a003aaf6cdcb059",
+        ),
+        (
+            "machine-reclaim",
+            crate::reclaim::SERVICE_CONTRACT,
+            "87edf8884597de40a388f439743a25affe57239b1a8ef20b8042f54c84df7b58",
+        ),
+    ];
+
     /// Plugins that were built with an interface send and expect its identity. A change of it locks
     /// all of them out, so what is new needs an interface of its own.
     #[test]
     fn published_interfaces_stay_as_they_are() {
-        for (interface, identity, published) in [
-            (
-                "machine-provider",
-                crate::contract::SERVICE_CONTRACT,
-                "61d3249b1491917eb762547068f94ee32e68320256ff303ad097ba427cb128c8",
-            ),
-            (
-                "machine-offers",
-                crate::offers::SERVICE_CONTRACT,
-                "0d1af6528c080951a48e9a23c58fc47152120419cfb3931468357aaf69a976a2",
-            ),
-            (
-                "machine-account",
-                crate::account::SERVICE_CONTRACT,
-                "21e8c9fd303c2247d8dfb58e389a81e1be4efbb699fdb94b4d6120b102896306",
-            ),
-            (
-                "machine-care",
-                crate::care::SERVICE_CONTRACT,
-                "b62021f13838d46aaf842b2673887c03588591dadb5a54e23983d760873ec727",
-            ),
-            (
-                "machine-snapshots",
-                crate::snapshots::SERVICE_CONTRACT,
-                "00cf80a2f0c3b7d4891d1dc6d0679f8b8114ed4b425b53c479e9fb12581e58bf",
-            ),
-            (
-                "machine-allowances",
-                crate::allowances::SERVICE_CONTRACT,
-                "fa9bf91a5367a8ed5fb676963abfb04e964049df4ab2bf1b7c4f61321fb59409",
-            ),
-            (
-                "machine-sleep",
-                crate::sleep::SERVICE_CONTRACT,
-                "b67073cdb6faea25746d108d1db0994d744f9e6e37d45789375f9465710c48c1",
-            ),
-            (
-                "machine-actions",
-                crate::actions::SERVICE_CONTRACT,
-                "4dbda4c3bda65a37bccbd6f07eacf6c961524da979fcf6a7e8c31c1caece12f8",
-            ),
-            (
-                "machine-sign-in",
-                crate::sign_in::SERVICE_CONTRACT,
-                "140d2084cbe4003d11c58527dcaf49151478c454c4d99042e3dc0efed1f79708",
-            ),
-            (
-                "machine-sizes",
-                crate::sizes::SERVICE_CONTRACT,
-                "b47c1ca8b0b63cc0a0d47e86efd48c3eeb30d06552adc3fdd5f69618cbbd786d",
-            ),
-            (
-                "machine-room",
-                crate::room::SERVICE_CONTRACT,
-                "0d03797f117ac793bc40b271721de9eac7adfb4ef42db4882804ab0ff3e64924",
-            ),
-            (
-                "machine-attempts",
-                crate::attempts::SERVICE_CONTRACT,
-                "4dda87c5af19365557437267dae951ff0aae133a83ae436fe952a35a83e7f6ec",
-            ),
-            (
-                "machine-kind",
-                crate::kind::SERVICE_CONTRACT,
-                "df945092368dc06d305ba15d9f4bbfd76a8561dea96755ea261cd8582f060aba",
-            ),
-            (
-                "machine-notices",
-                crate::notices::SERVICE_CONTRACT,
-                "febd250e3d6a566def2ff34c73b3ef5a354a6c86acdf3111e4c7ae894b37d145",
-            ),
-            (
-                "machine-looks",
-                crate::looks::SERVICE_CONTRACT,
-                "37e7c79da1b7962576856c5df25a259e36c78427442068d1793dd3a2683a8abd",
-            ),
-            (
-                "machine-projects",
-                crate::projects::SERVICE_CONTRACT,
-                "98a8dbda459529ff3218f65f20228f08149c4f38d3e08c489408327324e5aced",
-            ),
-            (
-                "machine-sign-in-page",
-                crate::sign_in_page::SERVICE_CONTRACT,
-                "283eba7bb15c3e50194d7bff49715cd514890a06e3811cb2fde0abc6e5676026",
-            ),
-            (
-                "machine-spending-limit",
-                crate::spending_limit::SERVICE_CONTRACT,
-                "c84513452ef1b764fb2c0973145bc892316dc8e63da839d079def325f9b2c0c8",
-            ),
-            (
-                "machine-start",
-                crate::starting::SERVICE_CONTRACT,
-                "fcc5d32a5f6264ee7e2b80a3171d7a62c6232b899b600d587a003aaf6cdcb059",
-            ),
-            (
-                "machine-reclaim",
-                crate::reclaim::SERVICE_CONTRACT,
-                "87edf8884597de40a388f439743a25affe57239b1a8ef20b8042f54c84df7b58",
-            ),
-        ] {
+        for (interface, identity, published) in PUBLISHED {
             let identity = identity.iter().fold(String::new(), |mut text, byte| {
                 let _ = write!(text, "{byte:02x}");
                 text
             });
-            assert_eq!(identity, published, "{interface}/v1 changed");
+            assert_eq!(identity, *published, "{interface}/v1 changed");
         }
     }
 }
