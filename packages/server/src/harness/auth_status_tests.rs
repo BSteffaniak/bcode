@@ -24,6 +24,8 @@ type = "native"
 abi_version = 5
 library = "unused-status-fixture"
 "#;
+/// The configuration of an agent whose user is not signed in.
+const SIGNED_OUT: &str = "/native/signed-out";
 static STATUS_CALLS: AtomicUsize = AtomicUsize::new(0);
 static MUTATION_CALLS: AtomicUsize = AtomicUsize::new(0);
 #[derive(Default)]
@@ -59,7 +61,11 @@ impl StatusOnly {
                         credential_namespace: request.instance.auth.credential_namespace.clone(),
                     },
                     custody: request.instance.auth.custody,
-                    readiness: bcode_provider_auth_models::managed::AuthReadiness::Ready,
+                    readiness: if request.instance.config_namespace == SIGNED_OUT {
+                        bcode_provider_auth_models::managed::AuthReadiness::LoginRequired
+                    } else {
+                        bcode_provider_auth_models::managed::AuthReadiness::Ready
+                    },
                 },
                 admission: None,
             }
@@ -101,6 +107,64 @@ fn retained_capabilities() -> HarnessCapabilities {
     }
 }
 
+fn instance() -> HarnessInstance {
+    HarnessInstance {
+        instance_id: "primary".into(),
+        plugin_id: "test.status-only".into(),
+        executable: "/not-executed".into(),
+        config_namespace: "/native/config".into(),
+        auth: HarnessAuthBinding {
+            provider_id: "native".into(),
+            profile: "native".into(),
+            credential_namespace: "/native/config".into(),
+            custody: HarnessAuthCustody::NativeManaged,
+        },
+    }
+}
+
+fn state_with_the_agent(sessions: bcode_session::SessionManager) -> Arc<crate::ServerState> {
+    let bundle = bcode_plugin::StaticBundledPlugin::from_definition(MANIFEST, || {
+        fixture_definition!(
+            StatusOnly,
+            MANIFEST,
+            [(
+                bcode_harness_models::contract::SERVICE_DESCRIPTOR,
+                bcode_harness_models::bpdl::SERVICE_PACKAGES
+            )]
+        )
+    });
+    let plugins =
+        crate::tests::load_test_plugins(&bcode_plugin::PluginSelection::all_enabled(), &[bundle])
+            .unwrap();
+    Arc::new(crate::tests::test_server_state_with_plugins(
+        sessions, plugins,
+    ))
+}
+
+#[tokio::test]
+async fn an_agent_is_signed_out_only_when_it_says_so_of_its_own_sign_in() {
+    let root = tempfile::tempdir().unwrap();
+    let (sessions, _) = Box::pin(retained_status_fixture(root.path())).await;
+    let agent = crate::harness::HarnessPluginTransport::new(state_with_the_agent(sessions));
+    let ready = instance();
+    let mut signed_out = instance();
+    signed_out.config_namespace = SIGNED_OUT.into();
+    let mut kept_by_bcode = signed_out.clone();
+    kept_by_bcode.auth.custody = HarnessAuthCustody::VaultManaged;
+    let mut unknown = signed_out.clone();
+    unknown.plugin_id = "test.missing".into();
+    let mut told = Vec::new();
+    for instance in [&ready, &signed_out, &kept_by_bcode, &unknown] {
+        told.push(agent.is_signed_out(instance).await);
+    }
+    drop(agent);
+    assert_eq!(
+        told,
+        [false, true, false, false],
+        "nobody can tell the last"
+    );
+}
+
 async fn retained_status_fixture(
     root: &std::path::Path,
 ) -> (
@@ -127,18 +191,7 @@ async fn retained_status_fixture(
         artifact_id: "status-fixture-artifact".into(),
         daemon_id: "prior-owner".into(),
     };
-    let instance = HarnessInstance {
-        instance_id: "primary".into(),
-        plugin_id: "test.status-only".into(),
-        executable: "/not-executed".into(),
-        config_namespace: "/native/config".into(),
-        auth: HarnessAuthBinding {
-            provider_id: "native".into(),
-            profile: "native".into(),
-            credential_namespace: "/native/config".into(),
-            custody: HarnessAuthCustody::NativeManaged,
-        },
-    };
+    let instance = instance();
     let capabilities = retained_capabilities();
     let open = HarnessRequest {
         schema_version: HARNESS_SCHEMA_VERSION,
@@ -194,22 +247,7 @@ async fn retained_status_fixture(
 async fn constrained_status_only_readiness_crosses_real_ipc_without_login_or_submission() {
     let root = tempfile::tempdir().unwrap();
     let (sessions, session_id) = Box::pin(retained_status_fixture(root.path())).await;
-    let bundle = bcode_plugin::StaticBundledPlugin::from_definition(MANIFEST, || {
-        fixture_definition!(
-            StatusOnly,
-            MANIFEST,
-            [(
-                bcode_harness_models::contract::SERVICE_DESCRIPTOR,
-                bcode_harness_models::bpdl::SERVICE_PACKAGES
-            )]
-        )
-    });
-    let plugins =
-        crate::tests::load_test_plugins(&bcode_plugin::PluginSelection::all_enabled(), &[bundle])
-            .unwrap();
-    let state = Arc::new(crate::tests::test_server_state_with_plugins(
-        sessions, plugins,
-    ));
+    let state = state_with_the_agent(sessions);
     install_canonical_backend(&state).unwrap();
     let sockets = crate::tests::test_socket_dir().unwrap();
     let endpoint = bcode_ipc::IpcEndpoint::unix_socket(sockets.path().join("status.sock"));
