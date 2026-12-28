@@ -5,6 +5,9 @@
 //!
 //! * [`open_web_url`] opens `http` and `https` addresses only. Use it for every address that comes
 //!   from outside, such as a provider, a plugin or a server.
+//! * [`show_web_page`] does the same for a command in a terminal: it always prints the address, and
+//!   opens a browser only where the user sees one. [`user_sees_a_browser`] tells that alone, for
+//!   pages that another program opens.
 //! * [`open_file`] opens a file the user chose or this program wrote ([`write_private_file`]).
 //!
 //! No command interpreter reads the target on any platform.
@@ -73,6 +76,75 @@ pub fn open_web_url(url: &str) -> Result<(), OpenError> {
     })
 }
 
+/// Whether a browser that this process opens appears where the user is.
+///
+/// It does not over SSH, unless `BROWSER` names a program, as editors do that forward addresses to
+/// the user's own computer. A session that began at the desktop and was joined over SSH later, as
+/// with `tmux`, cannot be told apart, so print the address in any case.
+#[must_use]
+pub fn user_sees_a_browser() -> bool {
+    let desktop = cfg!(any(not(unix), target_os = "macos"));
+    sees_a_browser(desktop, |variable| std::env::var_os(variable))
+}
+
+fn sees_a_browser(desktop: bool, variable: impl Fn(&str) -> Option<OsString>) -> bool {
+    let any = |names: &[&str]| {
+        names
+            .iter()
+            .any(|name| variable(name).is_some_and(|value| !value.is_empty()))
+    };
+    any(&["BROWSER"])
+        || !any(&["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]) && (desktop || any(&DESKTOPS))
+}
+
+/// Say on `output` which page is to be read, with its full address alone on a line.
+///
+/// So it can be copied into a browser anywhere. `about` names the page, such as `the budgets of
+/// your account`. `opens` says whether a browser is about to open it.
+///
+/// # Errors
+///
+/// * An error of the kind [`io::ErrorKind::InvalidInput`] when `url` is not an absolute `http` or
+///   `https` address. Nothing is written then.
+/// * The error of writing to `output`.
+pub fn tell_web_page(
+    output: &mut impl io::Write,
+    url: &str,
+    about: &str,
+    opens: bool,
+) -> io::Result<()> {
+    let url = web_url(url).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let about = about.replace(char::is_control, " ");
+    if opens {
+        writeln!(
+            output,
+            "Your browser opens {about}. If it does not, copy this address into one:"
+        )?;
+    } else {
+        writeln!(
+            output,
+            "Open {about} in a browser, on any computer, at this address:"
+        )?;
+    }
+    writeln!(output, "{url}")?;
+    output.flush()
+}
+
+/// Show a web page to the user of a terminal: [`tell_web_page`], and then open it where
+/// [`user_sees_a_browser`]. A browser that does not open is no error, as the address is there.
+///
+/// # Errors
+///
+/// * Those of [`tell_web_page`].
+pub fn show_web_page(output: &mut impl io::Write, url: &str, about: &str) -> io::Result<()> {
+    let opens = user_sees_a_browser();
+    tell_web_page(output, url, about, opens)?;
+    if opens {
+        let _ = open_web_url(url);
+    }
+    Ok(())
+}
+
 /// Open the file at `path` with its default program, without waiting for the program.
 ///
 /// # Errors
@@ -104,12 +176,14 @@ pub fn terminal_file_opener(path: &Path) -> Option<Vec<OsString>> {
     terminal_opener_for(path, |variable| std::env::var_os(variable))
 }
 
+/// Each tells of a desktop where it is set. Under WSL, that is Windows.
+const DESKTOPS: [&str; 3] = ["DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME"];
+
 fn terminal_opener_for(
     path: &Path,
     variable: impl Fn(&str) -> Option<OsString>,
 ) -> Option<Vec<OsString>> {
-    // Under WSL, Windows is the desktop.
-    let desktop = ["DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME"]
+    let desktop = DESKTOPS
         .iter()
         .any(|name| variable(name).is_some_and(|value| !value.is_empty()));
     let path = std::path::absolute(path).ok()?;
@@ -291,6 +365,39 @@ mod tests {
         ] {
             assert_eq!(opener(desktop), None);
         }
+    }
+
+    #[test]
+    fn a_browser_is_seen_at_the_desktop_and_through_a_forwarder_but_not_over_ssh() {
+        for (desktop, set, seen) in [
+            (true, &[][..], true),
+            (false, &[], false),
+            (false, &["DISPLAY"], true),
+            (false, &["WAYLAND_DISPLAY"], true),
+            (true, &["SSH_CONNECTION"], false),
+            (false, &["DISPLAY", "SSH_TTY"], false),
+            (false, &["SSH_CONNECTION", "BROWSER"], true),
+        ] {
+            let variable = |name: &str| set.contains(&name).then(|| OsString::from("x"));
+            assert_eq!(sees_a_browser(desktop, variable), seen, "{desktop} {set:?}");
+            assert!(!sees_a_browser(false, |_| Some(OsString::new())));
+        }
+    }
+
+    #[test]
+    fn the_address_of_a_page_is_alone_on_its_line() {
+        for opens in [true, false] {
+            let mut output = Vec::new();
+            let url = "https://example.test/a?b=1&c=2";
+            tell_web_page(&mut output, url, "the\u{1b}page", opens).expect("told");
+            let output = String::from_utf8(output).expect("text");
+            assert_eq!(output.lines().nth(1), Some(url));
+            assert!(output.contains("the page"), "{output}");
+        }
+        let mut output = Vec::new();
+        let error = tell_web_page(&mut output, "file:///x", "it", true).expect_err("refused");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(output, [] as [u8; 0]);
     }
 
     /// The test runs itself in a child whose only opener records its arguments.
