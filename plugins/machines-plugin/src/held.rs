@@ -92,7 +92,7 @@ impl Limits {
         &self.kind
     }
 
-    fn is_unsure(&self) -> bool {
+    pub fn is_unsure(&self) -> bool {
         self.concern.as_ref().is_some_and(|it| it.is_unsure)
     }
 

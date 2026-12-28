@@ -63,6 +63,10 @@ pub struct MachinesConfig {
     pub instructions: Vec<PathBuf>,
     /// Which agent works on tasks.
     pub agent: AgentConfig,
+    /// Whether that agent was chosen for such a machine. The general choice is not meant for a
+    /// computer that the user already had, on which nothing is installed for it.
+    #[serde(skip)]
+    pub agent_is_meant: bool,
     /// Files and directories to copy, relative to the home directory.
     pub files: Vec<String>,
     /// Who commits made there are from, where that differs from here.
@@ -519,6 +523,7 @@ impl Settings {
         named: bool,
     ) -> Result<MachinesConfig, String> {
         let mut settings = self.general.clone();
+        let mut agent_is_meant = !existing;
         keep_none(&mut settings);
         if existing {
             clear(&mut settings);
@@ -556,6 +561,9 @@ impl Settings {
                 clear(&mut settings);
             }
             let mut level = level.clone();
+            let agent = level.get("agent").and_then(|agent| agent.get("harness"));
+            let inherits = level.get("inherit").and_then(Value::as_bool) == Some(true);
+            agent_is_meant |= agent.is_some() || inherits;
             keep_none(&mut level);
             give_way(&mut settings, &level);
             if PLACES.iter().any(|name| level.contains_key(*name)) {
@@ -595,7 +603,10 @@ impl Settings {
             };
             settings = merged;
         }
-        typed(&settings)
+        Ok(MachinesConfig {
+            agent_is_meant,
+            ..typed(&settings)?
+        })
     }
 }
 

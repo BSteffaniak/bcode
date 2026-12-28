@@ -5,7 +5,7 @@
 //! says them in the words of those settings.
 use super::{
     plan::rules_for,
-    rules::{ALL, Settled, Way, settle},
+    rules::{ALL, Settled, Way, gives_nothing, settle},
 };
 use crate::{
     claude::ClaudeSignIn,
@@ -104,8 +104,10 @@ pub fn apply(
         let broker = config.broker.as_ref();
         broker.is_some_and(|broker| broker.credential(name).is_some())
     };
+    // Whoever wants this machine to have nothing means these too, whatever the settings say.
+    let is_set = !gives_nothing(&record.ways);
     // What was chosen for this machine alone, before there were rules, goes over its settings.
-    let has_setting = config.claude.or(record.claude).is_some();
+    let has_setting = record.claude.is_some() || (is_set && config.claude.is_some());
     if record.claude.is_none()
         && let Some(rule) = ruled(config, record, Slot::Claude, has_setting)
     {
@@ -118,7 +120,12 @@ pub fn apply(
         allowed: settle(&rules, Slot::Github.kind(), true).copies_to(limits.kind()),
         by_rule: false,
     };
-    if let Some(rule) = ruled(config, record, Slot::Github, config.github.is_some()) {
+    if let Some(rule) = ruled(
+        config,
+        record,
+        Slot::Github,
+        is_set && config.github.is_some(),
+    ) {
         let ready = (has(Slot::Github.kind()), copies.allowed);
         next.github = Some(for_github(first(&rule, Slot::Github, ready, Some(limits))?));
         config.github = Some(for_github(first(&rule, Slot::Github, ready, None)?));
@@ -180,6 +187,25 @@ mod tests {
         Slot::Github.save(&secret).expect("saved");
         let (config, _) = settled(ways, &none, &RUNNER);
         assert_eq!(config.github, Some(GithubSignIn::Machine));
+
+        // Nothing for one machine is nothing of these either, but for what the same command names.
+        let mut nothing = Record {
+            ways: [(ALL.to_owned(), Vec::new())].into(),
+            ..Record::default()
+        };
+        for text in [ways, "github = \"host\"\nclaude = \"subscription\""] {
+            nothing.claude = None;
+            let (config, _) = settled(text, &nothing, &PRIVATE);
+            assert_eq!(config.github, Some(GithubSignIn::None), "{text}");
+            assert_eq!(config.claude, Some(ClaudeSignIn::None), "{text}");
+            nothing.claude = Some(ClaudeSignIn::Broker);
+            let (config, _) = settled("claude = \"subscription\"", &nothing, &PRIVATE);
+            assert_eq!(
+                config.claude,
+                Some(ClaudeSignIn::Subscription),
+                "the flag is over it"
+            );
+        }
 
         // What was chosen for one machine goes over all of it.
         let alone = Record {

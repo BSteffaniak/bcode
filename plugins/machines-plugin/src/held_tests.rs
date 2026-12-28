@@ -401,3 +401,42 @@ async fn the_next_way_of_a_rule_is_used_when_the_first_has_to_stay() {
         assert!(note.contains("Claude") && note.contains("GitHub"), "{note}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_for_one_machine_is_nothing_and_a_name_that_nothing_has_is_refused() {
+    saved();
+    let mut fleet = Fleet::new(["web"]);
+    let settings = Settings::of(GENERAL);
+    let open = place(&mut fleet, Ok(None));
+    assert_eq!(
+        does_with(&settings, &open, &["setup", "web", "--yes"]).await,
+        Ok(())
+    );
+    assert_eq!(on(&fleet, "web"), [true; 3]);
+    for words in [
+        &["setup", "web", "--yes", "--sign-in", "codx=none"][..],
+        &["create", "new", "--yes", "--sign-in", "codx=copy"],
+        &["task", "Do it.", "--sign-in", "codx=none"],
+    ] {
+        let error = does_with(&settings, &open, words).await;
+        let error = error.expect_err("it has no meaning");
+        assert!(
+            error.contains("codx") && error.contains("github"),
+            "{error}"
+        );
+    }
+    assert_eq!(open.changes(), Vec::<String>::new());
+    let nothing = ["setup", "web", "--yes", "--sign-in", "*=none"];
+    assert_eq!(does_with(&settings, &open, &nothing).await, Ok(()));
+    // The npm token is a credential of the settings and no sign-in.
+    assert_eq!(on(&fleet, "web"), [false, false, true]);
+    // It stays so, and a later choice for one of them goes over it.
+    assert_eq!(
+        does_with(&settings, &open, &["sync", "web", "--yes"]).await,
+        Ok(())
+    );
+    assert_eq!(on(&fleet, "web"), [false, false, true]);
+    let one = ["setup", "web", "--yes", "--sign-in", "github=token"];
+    assert_eq!(does_with(&settings, &open, &one).await, Ok(()));
+    assert_eq!(on(&fleet, "web"), [false, true, true]);
+}

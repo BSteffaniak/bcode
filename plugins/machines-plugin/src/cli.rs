@@ -35,8 +35,8 @@ use crate::{
     share::{self, Share},
     sign_ins::{
         bring::{Bringing, where_to},
-        consent, older,
-        rules::{ChosenWays, chosen_ways},
+        consent, found, older,
+        rules::{self, ChosenWays, Way, chosen_ways, gives_nothing},
     },
     stores, talk,
     task::{self, NotGiven},
@@ -995,9 +995,11 @@ async fn run_with(
 ) -> Result<u8, String> {
     match command {
         Operation::Create(arguments) => {
+            check_typed(providers, &arguments.fresh).await?;
             Box::pin(create(client, providers, settings, *arguments)).await
         }
         Operation::Task(arguments) => {
+            check_typed(providers, &arguments.fresh).await?;
             Box::pin(give_task(client, providers, settings, *arguments)).await
         }
         Operation::Queue(options) => {
@@ -1030,6 +1032,7 @@ async fn do_with(
             Box::pin(carry::go_on(client, providers, settings, arguments)).await
         }
         Operation::Open(arguments) => {
+            check_typed(providers, &arguments.fresh).await?;
             Box::pin(open_on(client, providers, settings, *arguments)).await
         }
         Operation::Shell { name } => attach(providers, &name, true, None).await,
@@ -1154,6 +1157,44 @@ async fn reuse(providers: &Providers<'_>, name: &str, may: bool) -> Result<(), S
     Ok(())
 }
 
+/// Refuse the names that no sign-in has, which would otherwise change nothing without a word. What
+/// is on a machine is known too, whatever became of its plugin.
+async fn check_sign_ins(
+    providers: &Providers<'_>,
+    ways: &BTreeMap<String, Vec<Way>>,
+    record: &Record,
+) -> Result<(), String> {
+    let mut names: BTreeSet<_> = Slot::ALL.map(|slot| slot.kind().to_owned()).into();
+    names.extend(record.sign_ins.keys().chain(record.ways.keys()).cloned());
+    names.insert(rules::ALL.to_owned());
+    if ways.keys().all(|name| names.contains(name)) {
+        return Ok(());
+    }
+    let (host, plugins) = providers.sign_ins();
+    let all = found::ask(host, plugins).await;
+    names.extend(all.sign_ins.into_iter().map(|found| found.told.name));
+    let Some(unknown) = ways.keys().find(|name| !names.contains(*name)) else {
+        return Ok(());
+    };
+    names.retain(|name| found::is_name(name) && !name.starts_with("settings-"));
+    let names = names.into_iter().collect::<Vec<_>>().join(", ");
+    let mut text = format!(
+        "no sign-in is called {}. There are {names}, and `*` for all",
+        printable(unknown)
+    );
+    for problem in all.problems {
+        text.push('\n');
+        text.push_str(&printable_lines(&problem));
+    }
+    Err(text)
+}
+
+/// The same for what the user typed for a new machine.
+async fn check_typed(providers: &Providers<'_>, fresh: &Fresh) -> Result<(), String> {
+    let ways = fresh.sign_in.iter().cloned().collect();
+    Box::pin(check_sign_ins(providers, &ways, &Record::default())).await
+}
+
 /// Set a machine up again, with another profile or other sign-ins if any are given.
 async fn set_up_again(
     providers: &Providers<'_>,
@@ -1171,12 +1212,18 @@ async fn set_up_again(
         record.ways.remove(Slot::Claude.kind());
         record.claude = options.claude;
     }
-    if (options.sign_in.iter()).any(|(name, _)| name == Slot::Claude.kind()) {
+    let ways: BTreeMap<_, _> = options.sign_in.into_iter().collect();
+    check_sign_ins(providers, &ways, &record).await?;
+    if gives_nothing(&ways) {
+        record.ways.clear();
+    }
+    if ways.contains_key(Slot::Claude.kind()) || (gives_nothing(&ways) && options.claude.is_none())
+    {
         record.claude = None;
     }
     // What was refused is asked again, as the user may want it now.
     record.no_copy.clear();
-    record.ways.extend(options.sign_in);
+    record.ways.extend(ways);
     let wares = Wares::read(settings, provider, record, false).await?;
     wares.may_replace()?;
     wares.agree(provider, &machine, SET_UP, options.yes).await?;
@@ -1385,7 +1432,7 @@ pub(crate) async fn started(
     machine: Machine,
 ) -> Result<Machine, String> {
     let machine = wait(provider, machine).await?;
-    Box::pin(refresh_one(client, settings, provider, &machine, None)).await;
+    Box::pin(refresh_one(client, settings, provider, &machine, [])).await;
     // It ended with the machine.
     keep_work(client, settings, provider, &machine).await;
     Ok(machine)
@@ -1612,8 +1659,8 @@ pub(crate) struct Wares {
     may_be_sent: bool,
     /// What may go there because of where it is.
     limits: Limits,
-    /// A harness that was chosen for what is about to be done there.
-    harness: Option<String>,
+    /// The harnesses of agents that were chosen for what is about to be done there.
+    harnesses: BTreeSet<String>,
     /// Whether it may have a copy of the sign-in to GitHub, as one that got it before.
     had_github: bool,
     /// What its agents get, once that is settled.
@@ -1708,14 +1755,13 @@ impl Wares {
         self.share.complete().await?;
         self.agree_to_github(provider)?;
         if self.sign_ins.is_none() {
-            let harness = self.harness.as_deref();
             let (config, record) = (&self.config, &mut self.record);
             let settled = Bringing::settle(
                 provider,
                 &self.limits,
                 config,
                 record,
-                harness,
+                self.harnesses.iter().map(String::as_str),
                 ask_unless_quiet(provider),
             );
             let settled = Box::pin(settled).await?;
@@ -1739,6 +1785,9 @@ impl Wares {
         };
         if self.had_github || self.record.may_copy.contains(name) {
             return Ok(());
+        }
+        if may_copy_github_now(&self.record) {
+            self.record.no_copy.remove(name);
         }
         if !self.record.no_copy.contains(name) {
             let copy = consent::Copy {
@@ -1772,7 +1821,7 @@ impl Wares {
         let bringing = self.sign_ins.take().unwrap_or_default();
         let record = &mut self.record;
         Box::pin(bringing.bring(provider, machine, record, again)).await;
-        if again || self.harness.is_some() {
+        if again || !self.harnesses.is_empty() {
             for text in bringing.lacks(&machine.name) {
                 eprintln!("{}: {}", machine.name, printable_lines(&text));
             }
@@ -1867,7 +1916,7 @@ impl Wares {
             given,
             may_be_sent,
             limits,
-            harness: None,
+            harnesses: BTreeSet::new(),
             had_github,
             sign_ins: None,
         })
@@ -2006,7 +2055,14 @@ impl Wares {
 /// What a question says is done when a machine is set up.
 const SET_UP: (&str, &str) = ("Set up", "sent");
 
-/// Bring a running machine up to date before it is used, by an agent of `harness` if one is chosen.
+/// Whether the user allowed copies of this computer's sign-in to GitHub after they had refused one for
+/// this machine.
+fn may_copy_github_now(record: &Record) -> bool {
+    let name = Slot::Github.kind();
+    record.no_copy.contains(name) && consent::allowed().is_ok_and(|all| all.contains(name))
+}
+
+/// Bring a running machine up to date before it is used, by an agent of `harness` if one was chosen.
 /// Whatever goes wrong with that is shown, and the machine is used as it is.
 async fn refresh(
     client: &BcodeClient,
@@ -2026,8 +2082,9 @@ pub(crate) async fn refresh_one(
     settings: &Settings,
     provider: &Provider<'_>,
     machine: &Machine,
-    harness: Option<&str>,
+    harnesses: impl IntoIterator<Item = &str>,
 ) {
+    let harnesses: BTreeSet<_> = harnesses.into_iter().map(str::to_owned).collect();
     let name = &machine.name;
     let _used = rest::using(&provider.info.provider_id, &machine.id);
     let Some(mut record) = record::load(&provider.info.provider_id, machine) else {
@@ -2045,17 +2102,18 @@ pub(crate) async fn refresh_one(
     if let Err(error) = Box::pin(credentials::catch_up(provider, machine, &mut record)).await {
         eprintln!("{name} may still have an old credential: {error}");
     }
-    let sent = record.sent.clone();
+    // One that may have a copy now, after the user had said no, gets it with everything else.
+    let sent = (record.sent.clone()).filter(|_| !may_copy_github_now(&record));
     let result = match Wares::read(settings, provider, record, false).await {
         Ok(mut wares) if wares.record.sent == sent => {
             if let Some(text) = kept_briefly(name, &wares.record) {
                 eprintln!("{text}");
             }
-            wares.harness = harness.map(str::to_owned);
+            wares.harnesses = harnesses;
             Box::pin(wares.bring_alone(provider, machine)).await
         }
         Ok(mut wares) => {
-            wares.harness = harness.map(str::to_owned);
+            wares.harnesses = harnesses;
             eprintln!("{name}: sending what changed in your settings");
             let sent = wares.send(provider, machine, &Agreed::nothing()).await;
             if sent == Ok(true) {

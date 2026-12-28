@@ -590,7 +590,8 @@ ways = []                           # nothing on these
 They can also be in `providers.NAME`. A later level goes over an earlier one, also when one says `github` or `claude`
 and the other `sign_ins`: `none` and `ways = []` stay none unless a later level names the sign-in. For one
 machine, say `--sign-in codex=copy` or `--sign-in codex=none`. What a rule no longer gives is taken off the machine with
-the next `open`, `sync` or `setup`.
+the next `open`, `sync` or `setup`, also when nobody is signed in here any more. `--sign-in '*=none'` gives a machine
+none, but for those that the same command names. It is for sign-ins: what `credentials` names is sent as before.
 
 | Sign-in | On machines |
 | --- | --- |
@@ -962,7 +963,8 @@ Two harnesses have limits here:
 
 `add` takes whatever `ssh` does, such as a name from `~/.ssh/config`. Bcode is installed there when it
 is missing and nothing else is changed: such a computer inherits nothing, and Claude Code keeps its
-sign-in unless you pass `--claude`. `open`, `run`, `shell` and `sessions` then work as on any machine.
+sign-in unless you pass `--claude`. An agent such as Codex is installed there only when you choose it for
+that computer, with `--harness` or in `providers.ssh`. `open`, `run`, `shell` and `sessions` then work as on any machine.
 `delete` only forgets the computer.
 
 To share with them after all, say so where it counts for them:

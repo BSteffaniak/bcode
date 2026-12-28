@@ -246,7 +246,7 @@ fn a_machine_without_a_note_gets_one_only_when_nothing_can_go_away_unseen() {
                 ..Record::default()
             },
             given: given.to_owned(),
-            harness: None,
+            harnesses: std::collections::BTreeSet::new(),
             had_github: false,
             sign_ins: None,
         };
@@ -387,4 +387,46 @@ async fn stopping_a_machine_that_is_off_for_a_usage_limit_keeps_it_off() {
     assert_eq!(fakes.changes(), Vec::<String>::new());
     let record = record::load("one", machine).expect("record");
     assert_eq!((record.resting, record.may_rest_until), (None, None));
+}
+
+#[test]
+fn a_refused_copy_for_github_is_made_once_it_is_allowed_for_good() {
+    let share = || {
+        let mut share = Share::default();
+        share.is_copy = true;
+        share.github = Some(crate::github::Github {
+            token: "gho_here".to_owned(),
+            login: None,
+        });
+        share
+    };
+    let wares = || Wares {
+        may_be_sent: true,
+        limits: crate::held::Limits::open(crate::providers::UNKNOWN_KIND),
+        config: MachinesConfig::default(),
+        share: share(),
+        sign_in: None,
+        record: Record {
+            no_copy: ["github".to_owned()].into(),
+            ..Record::default()
+        },
+        given: String::new(),
+        harnesses: std::collections::BTreeSet::new(),
+        had_github: false,
+        sign_ins: None,
+    };
+    let fleet = Fleet::new(["web"]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let provider = runtime.block_on(providers.named("one")).expect("provider");
+    let mut refused = wares();
+    refused.agree_to_github(provider).expect("settled");
+    assert!(refused.share.github.is_none() && !may_copy_github_now(&refused.record));
+    crate::sign_ins::consent::allow(["github".to_owned()]).expect("allowed");
+    // So everything is sent again, and it is among that.
+    let mut allowed = wares();
+    assert!(may_copy_github_now(&allowed.record));
+    allowed.agree_to_github(provider).expect("settled");
+    assert!(allowed.share.github.is_some() && !may_copy_github_now(&allowed.record));
 }

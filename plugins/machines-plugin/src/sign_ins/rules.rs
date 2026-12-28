@@ -72,6 +72,11 @@ pub struct Rule {
     pub copy_to: Option<Vec<Trait>>,
 }
 
+/// Whether the ways that were chosen for one machine give it no sign-in, but for those that they name.
+pub fn gives_nothing(chosen: &BTreeMap<String, Vec<Way>>) -> bool {
+    chosen.get(ALL).is_some_and(Vec::is_empty)
+}
+
 /// The ways that one machine may use a sign-in in, by its name.
 pub type ChosenWays = (String, Vec<Way>);
 

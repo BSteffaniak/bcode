@@ -66,17 +66,46 @@ impl From<Way> for SignInWay {
     }
 }
 
+/// What follows the way in the mark of one that is not placed yet, or not known to be.
+const UNFINISHED: &str = "unfinished";
+
+impl Placed {
+    /// One that a machine may have from now on. No other mark is like this one, so that it is placed
+    /// again.
+    pub fn unfinished(way: Way) -> Self {
+        Self {
+            way: Some(way),
+            mark: format!("{}-{UNFINISHED}", way.name()),
+            renew_by: None,
+        }
+    }
+
+    /// One as the mark on a machine tells it, with what was known of it `before`.
+    pub fn of_mark(mark: String, before: Option<&Self>) -> Self {
+        if let Some(before) = before.filter(|before| before.mark == mark) {
+            return before.clone();
+        }
+        let mut ways = [Way::Relay, Way::Token, Way::Copy].into_iter();
+        Self {
+            way: ways.find(|way| mark.starts_with(&format!("{}-", way.name()))),
+            mark,
+            renew_by: None,
+        }
+    }
+}
+
 /// Without anything that means something to a shell.
 fn clean(text: &str) -> String {
     text.replace(|letter: char| !letter.is_ascii_alphanumeric(), "_")
 }
 
 /// Changes when a machine has to get another one: with the sign-in, its way and the broker's
-/// credential.
+/// credential. What the broker gives does not change with the sign-in here.
 pub fn mark(planned: &Planned) -> String {
+    let fingerprint = planned.found.told.fingerprint.as_deref();
     let parts = [
         Some(planned.way.name()),
-        planned.found.told.fingerprint.as_deref(),
+        fingerprint.filter(|_| planned.way != Way::Relay),
         planned.broker.as_deref(),
     ];
     let parts = parts.map(|part| part.map_or_else(String::new, clean));
@@ -129,21 +158,24 @@ impl Packing {
         }))
     }
 
-    /// Send it. What was there before of this name goes first, and what cannot be placed leaves
-    /// nothing behind.
+    /// Send it. What was there before of this name goes first. What cannot be placed is taken back,
+    /// and stays noted there when that fails too. Only one that was placed gets its `mark`.
     async fn send(
         self,
         provider: &Provider<'_>,
         machine: &Machine,
         packed: &PackedSignIn,
+        way: Option<Way>,
         mark: &str,
     ) -> Result<(), String> {
+        let unfinished =
+            way.map_or_else(|| UNFINISHED.to_owned(), |way| Placed::unfinished(way).mark);
         let one = self.directory.path().join(&self.name);
         for (file, text) in [
             ("place", Some(&*packed.place)),
             ("remove", Some(&*packed.remove)),
             ("check", packed.check.as_deref()),
-            ("mark", Some(mark)),
+            ("mark", Some(&unfinished)),
         ] {
             if let Some(text) = text {
                 std::fs::write(one.join(file), text).map_err(failed)?;
@@ -153,7 +185,8 @@ impl Packing {
         let archive = archive(self.directory.path(), &[name]).await?;
         let command = format!(
             "set -e; umask 077; {DIRECTORY}; n={name}; {SCRIPT}; mkdir -p \"$d\"; {TAKE_BACK}; \
-             tar -xf - -C \"$d\"; if ! run place; then run remove || :; rm -rf \"$d/$n\"; exit 1; fi"
+             tar -xf - -C \"$d\"; if ! run place; then if run remove; then rm -rf \"$d/$n\"; fi; exit 1; fi; \
+             echo '{mark}' >\"$d/$n/mark\""
         );
         remote(provider, machine, &login(&command), &archive)
             .await
@@ -161,11 +194,12 @@ impl Packing {
     }
 }
 
-/// Have the plugin pack a sign-in, and place it.
+/// Have the plugin pack a sign-in, and place it. `note` is called before anything there changes.
 pub async fn place(
     provider: &Provider<'_>,
     machine: &Machine,
     planned: &Planned,
+    note: impl FnOnce() -> Result<(), String>,
 ) -> Result<Placed, String> {
     let told = &planned.found.told;
     let packing = Packing::new(&told.name)?;
@@ -178,7 +212,9 @@ pub async fn place(
     };
     let packed = planned.found.pack(provider.sign_ins().0, request).await?;
     let mark = mark(planned);
-    let sent = packing.send(provider, machine, &packed, &mark).await;
+    note()?;
+    let way = Some(planned.way);
+    let sent = packing.send(provider, machine, &packed, way, &mark).await;
     sent.map_err(|error| format!("{} was not placed: {error}", told.title))?;
     Ok(Placed {
         way: Some(planned.way),
@@ -217,7 +253,8 @@ pub async fn send_settings(
     if let Some(before) = before.filter(|before| before.mark == mark) {
         return Ok(Some(before.clone()));
     }
-    packing.send(provider, machine, &packed, &mark).await?;
+    let sent = packing.send(provider, machine, &packed, None, &mark);
+    sent.await?;
     Ok(Some(Placed {
         way: None,
         mark,

@@ -38,6 +38,12 @@ pub struct Agent {
     place: Option<&'static str>,
     /// Its key can also be used through the broker.
     relays: bool,
+    /// Copies of its key end each other.
+    is_exclusive: bool,
+    /// How its sign-in is here, and whose, unless that is `one`.
+    here: Option<(SignInState, &'static str)>,
+    /// It cannot be packed.
+    has_none: bool,
     directories: Mutex<Vec<String>>,
 }
 
@@ -90,9 +96,19 @@ impl Host for Agent {
                     by_hand: None,
                 }],
             }),
-            "settings" => said(&PackedSettings { packed: None }),
+            "settings" => said(&PackedSettings {
+                packed: Some(PackedSignIn {
+                    place: "touch ~/.agent-settings".to_owned(),
+                    remove: "rm -f ~/.agent-settings".to_owned(),
+                    check: None,
+                    renew_by: None,
+                }),
+            }),
             "find" => {
-                let mut key = told("agent-key", "one");
+                let (state, whose) = self.here.unwrap_or((SignInState::SignedIn, "one"));
+                let mut key = told("agent-key", whose);
+                key.state = state;
+                key.ways[0].exclusive = self.is_exclusive;
                 if self.relays {
                     let mut relay = key.ways[0].clone();
                     relay.way = SignInWay::Relay;
@@ -102,10 +118,13 @@ impl Host for Agent {
                     sign_ins: vec![key, told("../bad", "x")],
                 })
             }
+            "pack" if self.has_none => ServiceResponse::error("failed", "none".to_owned()),
             "pack" => {
                 let wanted: agent_api::PackRequest = decode_service_message(body).expect("pack");
                 let directory = wanted.request.directory;
-                std::fs::write(Path::new(&directory).join("key"), SECRET).expect("packed");
+                let whose = self.here.map_or("", |(_, whose)| whose);
+                let secret = format!("{SECRET}{whose}");
+                std::fs::write(Path::new(&directory).join("key"), secret).expect("packed");
                 self.directories
                     .lock()
                     .expect("directories")
@@ -185,7 +204,9 @@ async fn placed(agent: &Agent, fleet: &Fleet) -> Result<(), String> {
     let providers = fakes.providers();
     let provider = providers.wanted("one").await.expect("provider");
     let machine = crate::find::tests::machine("web", "web");
-    place(provider, &machine, &plan.gets[0]).await.map(drop)
+    place(provider, &machine, &plan.gets[0], || Ok(()))
+        .await
+        .map(drop)
 }
 
 #[tokio::test]
@@ -300,7 +321,7 @@ async fn an_agent_that_is_chosen_later_gets_its_program_and_sign_in_after_one_qu
     let not_asked = |_: &[crate::sign_ins::consent::Copy], _: &str| panic!("asked again");
 
     // No agent is chosen: nothing is needed, and nothing is asked.
-    let none = Bringing::settle(provider, &limits, &shared, &mut record, None, not_asked);
+    let none = Bringing::settle(provider, &limits, &shared, &mut record, [], not_asked);
     let none = none.await.expect("settled");
     none.bring(provider, &machine, &mut record, false).await;
     assert!(!key.exists() && !program.exists());
@@ -323,7 +344,7 @@ async fn an_agent_that_is_chosen_later_gets_its_program_and_sign_in_after_one_qu
     assert!(program.exists() && asked.lacks("web").is_empty());
 
     // The answer and the agent stay with the machine.
-    let again = Bringing::settle(provider, &limits, &shared, &mut record, None, not_asked);
+    let again = Bringing::settle(provider, &limits, &shared, &mut record, [], not_asked);
     let again = again.await.expect("settled");
     again.bring(provider, &machine, &mut record, true).await;
     assert!(key.exists());
@@ -331,10 +352,10 @@ async fn an_agent_that_is_chosen_later_gets_its_program_and_sign_in_after_one_qu
 
     // A rule that gives it no more takes it back.
     let rule = config("sign_ins.agent-key.ways = []");
-    let gone = Bringing::settle(provider, &limits, &rule, &mut record, None, not_asked);
+    let gone = Bringing::settle(provider, &limits, &rule, &mut record, [], not_asked);
     let gone = gone.await.expect("settled");
     gone.bring(provider, &machine, &mut record, false).await;
-    assert!(!key.exists() && record.sign_ins.is_empty());
+    assert!(!key.exists() && !record.sign_ins.contains_key("agent-key"));
 }
 
 #[tokio::test]
@@ -551,4 +572,246 @@ async fn a_runner_gets_exactly_what_the_rules_say() {
         let _ = std::fs::remove_dir_all(fleet.home("web").join(".agent"));
         let _ = std::fs::remove_dir_all(fleet.home("web").join(".config"));
     }
+}
+
+/// What the record on the disk says of the key of `web`.
+fn noted() -> Option<Placed> {
+    let machine = crate::find::tests::machine("web", "web");
+    let record = crate::record::load("one", &machine)?;
+    record.sign_ins.get("agent-key").cloned()
+}
+
+/// The machine `web`, with what this computer noted of it.
+struct Web {
+    fleet: Fleet,
+    agent: Agent,
+    /// Whether the plugin of the agent is disabled.
+    is_off: bool,
+    record: crate::record::Record,
+    chosen: Vec<&'static str>,
+    _records: tempfile::TempDir,
+}
+
+impl Web {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().expect("directory");
+        crate::record::use_directory(directory.path().join("machines"));
+        let mut fleet = Fleet::new(["web"]);
+        fleet.fake.against = Some(Ok(None));
+        Self {
+            fleet,
+            agent: Agent::default(),
+            is_off: false,
+            record: crate::record::Record::default(),
+            chosen: vec!["agent"],
+            _records: directory,
+        }
+    }
+
+    fn key(&self) -> Option<String> {
+        std::fs::read_to_string(self.fleet.home("web").join(".agent/key")).ok()
+    }
+
+    fn has(&self, file: &str) -> bool {
+        self.fleet.home("web").join(file).exists()
+    }
+
+    async fn bring(&mut self, text: &str, again: bool) {
+        let fakes = Both::new(&self.agent, &self.fleet);
+        let mut providers = fakes.providers();
+        if self.is_off {
+            let serves = [
+                bcode_machine_models::contract::INTERFACE_ID_STR.to_owned(),
+                kind::INTERFACE_ID_STR.to_owned(),
+            ];
+            providers = Providers::new(&fakes, [("plugin.one".to_owned(), serves.into())]);
+        }
+        let provider = providers.wanted("one").await.expect("provider");
+        let settings = Settings::of(text);
+        let config = settings.placed(None, "one", provider.info.existing, false);
+        let config = config.expect("config");
+        let limits = Limits::of(&settings, provider).expect("limits");
+        let once = |_: &[crate::sign_ins::consent::Copy], _: &str| Word::Once;
+        let chosen = self.chosen.iter().copied();
+        let settled = Bringing::settle(provider, &limits, &config, &mut self.record, chosen, once);
+        let settled = settled.await.expect("settled");
+        let machine = crate::find::tests::machine("web", "web");
+        settled
+            .bring(provider, &machine, &mut self.record, again)
+            .await;
+    }
+}
+
+const NONE: &str = "sign_ins.agent-key.ways = []";
+
+#[tokio::test]
+async fn one_that_may_still_be_there_is_known_whatever_failed() {
+    let mut web = Web::new();
+    web.bring("", false).await;
+    assert_eq!(noted().expect("noted").mark, "copy-one-");
+
+    // Nothing was sent, so nothing changed.
+    web.agent.here = Some((SignInState::SignedIn, "two"));
+    web.agent.has_none = true;
+    web.bring("", false).await;
+    assert_eq!(web.record.sign_ins["agent-key"].mark, "copy-one-");
+    assert!(web.key().is_some());
+
+    // Nobody knows what became of it.
+    web.agent.has_none = false;
+    web.fleet.write("web", "unreachable", "");
+    web.bring("", false).await;
+    let now = noted().expect("noted");
+    assert_eq!(now.way, Some(Way::Copy));
+    assert_eq!(web.record.sign_ins["agent-key"], now);
+    std::fs::remove_file(web.fleet.home("web").join("unreachable")).expect("reachable");
+    // It is tried again.
+    web.bring("", false).await;
+    assert_eq!(noted().expect("noted").mark, "copy-two-");
+    // It is taken back later, too.
+    web.fleet.write("web", "unreachable", "");
+    web.agent.here = None;
+    web.bring("", false).await;
+    std::fs::remove_file(web.fleet.home("web").join("unreachable")).expect("reachable");
+    web.bring(NONE, false).await;
+    assert_eq!((web.key(), noted()), (None, None));
+}
+
+#[tokio::test]
+async fn an_interruption_leaves_a_note_of_what_may_be_there() {
+    let mut web = Web::new();
+    web.agent.place = Some(
+        "mkdir -p ~/.agent; cp \"$SIGN_IN_DIRECTORY/key\" ~/.agent/key; touch ~/placed; sleep 2",
+    );
+    let placed = web.fleet.home("web").join("placed");
+    let is_placed = async {
+        while !placed.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        () = web.bring("", false) => panic!("it is not done"),
+        () = is_placed => {}
+    }
+    assert_eq!(noted(), Some(Placed::unfinished(Way::Copy)));
+    web.agent.place = None;
+    let machine = crate::find::tests::machine("web", "web");
+    web.record = crate::record::load("one", &machine).expect("record");
+    web.bring(NONE, false).await;
+    assert_eq!((web.key(), noted()), (None, None));
+}
+
+#[tokio::test]
+async fn what_the_rules_forbid_is_taken_back_whatever_is_known_here() {
+    let mut web = Web::new();
+    let forbids = [
+        NONE,
+        "sign_ins.\"*\".ways = []",
+        "sign_ins.agent-key.ways = [\"relay\"]",
+        "sign_ins.agent-key.copy_to = [\"temporary\"]",
+    ];
+    for state in [
+        Some(SignInState::Unknown),
+        Some(SignInState::Ended),
+        Some(SignInState::SignedOut),
+        None,
+    ] {
+        for rule in forbids {
+            (web.agent.here, web.is_off) = (None, false);
+            web.bring("", false).await;
+            assert!(web.key().is_some());
+            web.agent.here = state.map(|state| (state, "one"));
+            web.is_off = state.is_none();
+            // As long as it is allowed and nobody can say more, it stays.
+            if state != Some(SignInState::SignedOut) {
+                web.bring("", false).await;
+                assert!(web.key().is_some(), "{state:?}");
+            }
+            web.bring(rule, false).await;
+            assert_eq!((web.key(), noted()), (None, None), "{state:?} {rule}");
+        }
+    }
+    // The choice for one machine does the same.
+    (web.agent.here, web.is_off) = (None, false);
+    web.bring("", false).await;
+    web.is_off = true;
+    web.record.ways = [("agent-key".to_owned(), Vec::new())].into();
+    web.bring("", false).await;
+    assert_eq!(web.key(), None);
+}
+
+#[tokio::test]
+async fn a_choice_of_nothing_for_one_machine_goes_over_what_the_settings_name() {
+    let mut web = Web::new();
+    let named = "sign_ins.agent-key.ways = [\"copy\"]";
+    web.bring(named, false).await;
+    assert!(web.key().is_some());
+    web.record.ways = [("*".to_owned(), Vec::new())].into();
+    web.bring(named, false).await;
+    assert_eq!(web.key(), None);
+    // But not over what the same command names.
+    let ways = &mut web.record.ways;
+    ways.insert("agent-key".to_owned(), vec![Way::Copy]);
+    web.bring(named, false).await;
+    assert!(web.key().is_some());
+}
+
+#[tokio::test]
+async fn another_account_replaces_a_copy_that_renews_itself() {
+    let mut web = Web::new();
+    web.agent.is_exclusive = true;
+    let named = "sign_ins.agent-key.ways = [\"copy\"]";
+    web.bring(named, true).await;
+    web.fleet.program("web", "some-agents-cli", "#!/bin/sh\n");
+    // The agent there renewed it, so that it is newer than the one here.
+    let renewed = "a-secret-renewed-there";
+    web.fleet.write("web", ".agent/key", renewed);
+    for again in [false, true] {
+        web.bring(named, again).await;
+        assert_eq!(web.key().as_deref(), Some(renewed));
+    }
+    std::fs::remove_file(web.fleet.home("web").join(".agent/key")).expect("removed");
+    web.agent.here = Some((SignInState::SignedIn, "two"));
+    web.bring(named, false).await;
+    assert_eq!(web.key(), Some(format!("{SECRET}two")));
+}
+
+#[tokio::test]
+async fn a_computer_that_the_user_had_is_left_as_it_is() {
+    let mut web = Web::new();
+    web.fleet.fake.access = crate::find::tests::Access::Own;
+    web.chosen.clear();
+    let general = "agent.harness = \"agent\"\n";
+    let own = [".agent-installed", ".agent/key", ".agent-settings"];
+    let has = |web: &Web| own.map(|file| web.has(file));
+    for again in [true, false] {
+        web.bring(general, again).await;
+        assert_eq!(has(&web), [false; 3]);
+    }
+    // One that was chosen for it is installed, and nothing of this computer goes along.
+    let chosen = format!("{general}providers.one.agent.harness = \"agent\"\n");
+    web.bring(&chosen, false).await;
+    assert_eq!(has(&web), [true, false, false]);
+    let shares = format!("{general}providers.one.inherit = true\n");
+    web.bring(&shares, false).await;
+    assert_eq!(has(&web), [true; 3]);
+}
+
+#[tokio::test]
+async fn what_needs_a_setup_is_told_once() {
+    let mut web = Web::new();
+    web.agent.relays = true;
+    let broker = COPY_OR_BROKER.replace("\"copy\", ", "");
+    web.bring(&broker, false).await;
+    assert!(web.record.told_to_set_up.contains("agent-key"));
+    let before = web.record.clone();
+    web.bring(&broker, false).await;
+    assert_eq!(web.record, before);
+    // The broker gives the same whoever is signed in here.
+    web.bring(&broker, true).await;
+    assert!(web.record.told_to_set_up.is_empty());
+    let before = web.record.clone();
+    web.agent.here = Some((SignInState::SignedIn, "two"));
+    web.bring(&broker, false).await;
+    assert_eq!(web.record, before);
 }

@@ -3,19 +3,22 @@ use super::{
     consent::{self, Copy, Word},
     found::{self, All, Program},
     place::{self, Works},
-    plan::{Fix, Left, Plan, plan},
-    rules::Way,
+    plan::{Fix, Left, Plan, plan, rules_for},
+    rules::{Rule, Way, settle},
 };
 use crate::{
     cli::now,
-    config::MachinesConfig,
+    config::{AgentConfig, MachinesConfig},
     held::Limits,
     providers::Provider,
-    record::Record,
+    record::{self, Record},
     setup::{login, remote},
 };
 use bcode_machine_models::{Machine, agent::SignInState};
-use std::{collections::BTreeSet, fmt::Write as _};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
 
 /// Separates an answer from what a login shell prints first.
 const MARK: &str = "--- program: ";
@@ -33,35 +36,50 @@ pub struct Bringing {
     limits: Option<Limits>,
     /// Whether the machine is new, so that it has nothing that it could keep.
     pub is_new: bool,
+    /// The rules for this machine, where they were asked, with whether it inherits the usual ones.
+    rules: Option<(BTreeMap<String, Rule>, bool)>,
+    /// Whether it gets the settings of its agents from this computer.
+    shares_settings: bool,
+}
+
+/// The agent that works there, unless it is only the general one and this is a computer that the user
+/// already had.
+fn agent_of(config: &MachinesConfig, record: &Record) -> AgentConfig {
+    let usual = config.agent_is_meant.then(|| config.agent.clone());
+    usual.unwrap_or_default().with(record.agent.clone())
 }
 
 impl Bringing {
     /// Settle it before the machine is touched. The question about copies is asked here, once, and
-    /// the answer is noted in the `record`. `harness` is one that was chosen just now.
+    /// the answer is noted in the `record`. `chosen` are the harnesses of agents that were chosen just now.
     ///
     /// # Errors
     /// When it cannot be read which copies the user allowed.
-    pub async fn settle(
+    pub async fn settle<'h>(
         provider: &Provider<'_>,
         limits: &Limits,
         config: &MachinesConfig,
         record: &mut Record,
-        harness: Option<&str>,
+        chosen: impl IntoIterator<Item = &'h str>,
         ask: impl FnOnce(&[Copy], &str) -> Word,
     ) -> Result<Self, String> {
         let (host, plugins) = provider.sign_ins();
         let asked = limits;
         let limits = Some(limits.clone());
+        let rules = Some((rules_for(config, &record.ways), config.inherits()));
         if plugins.is_empty() {
             return Ok(Self {
                 limits,
+                rules,
                 ..Self::default()
             });
         }
         let mut harnesses = record.harnesses.clone();
-        let usual = config.agent.clone().with(record.agent.clone());
-        let wanted = harness.or_else(|| usual.harness());
-        harnesses.extend(wanted.map(str::to_owned));
+        let mut chosen = chosen.into_iter().map(str::to_owned).peekable();
+        if chosen.peek().is_none() {
+            harnesses.extend(agent_of(config, record).harness().map(str::to_owned));
+        }
+        harnesses.extend(chosen);
         let all = found::ask(host, plugins).await;
         let mut plan = plan(&all, config, &record.ways, asked, &harnesses);
         let has = |name: &str| {
@@ -102,6 +120,8 @@ impl Bringing {
             harnesses,
             limits,
             is_new: false,
+            rules,
+            shares_settings: config.inherits(),
         })
     }
 
@@ -112,7 +132,7 @@ impl Bringing {
         record: &Record,
     ) -> Self {
         let (host, plugins) = provider.sign_ins();
-        let usual = config.agent.clone().with(record.agent.clone());
+        let usual = agent_of(config, record);
         let harnesses: BTreeSet<_> = usual.harness().map(str::to_owned).into_iter().collect();
         if plugins.is_empty() || harnesses.is_empty() {
             return Self::default();
@@ -122,6 +142,7 @@ impl Bringing {
         Self {
             all,
             harnesses,
+            shares_settings: config.inherits(),
             ..Self::default()
         }
     }
@@ -178,11 +199,11 @@ impl Bringing {
             if is_same && !again {
                 continue;
             }
-            // One that renews itself there may be newer than the one here.
+            // One that renews itself there may be newer than the one here, if it is of the same account.
             let renews = told.ways.iter().any(|offer| {
                 offer.exclusive && Way::from(offer.way) == planned.way && planned.way == Way::Copy
             });
-            if renews && before.is_some_and(|before| before.way == Some(planned.way)) {
+            if renews && before.is_some_and(|before| before.mark == place::mark(planned)) {
                 let works = place::check(provider, machine, &told.name).await;
                 if !again || works == Ok(Works::Yes) {
                     continue;
@@ -190,29 +211,34 @@ impl Bringing {
             }
             if planned.way == Way::Relay && !again {
                 // Only setting it up gives it access to one more credential of the broker.
-                tell(&format!(
-                    "{} is used through the broker after `bcode machine setup {}`",
-                    told.title, machine.name
-                ));
+                // An earlier version may have done so, which nobody noted, so once is enough.
+                if record.told_to_set_up.insert(told.name.clone()) {
+                    tell(&format!(
+                        "{} is used through the broker after `bcode machine setup {}`",
+                        told.title, machine.name
+                    ));
+                }
                 continue;
             }
-            match place::place(provider, machine, planned).await {
-                Ok(placed) => {
-                    record.sign_ins.insert(told.name.clone(), placed);
-                }
-                Err(error) => {
-                    record.sign_ins.remove(&told.name);
-                    tell(&error);
-                }
+            record.told_to_set_up.remove(&told.name);
+            if let Err(error) = give(provider, machine, record, planned).await {
+                tell(&error);
             }
         }
         self.take_back(provider, machine, record).await;
         for program in self.programs_there() {
             let name = place::settings_name(&program.told.harness);
-            let before = record.sign_ins.remove(&name);
-            match place::send_settings(provider, machine, program, before.as_ref()).await {
+            let before = record.sign_ins.get(&name);
+            let sent = if self.shares_settings {
+                place::send_settings(provider, machine, program, before).await
+            } else if before.is_some() {
+                place::remove(provider, machine, &name).await.map(|()| None)
+            } else {
+                continue;
+            };
+            match sent {
                 Ok(Some(placed)) => drop(record.sign_ins.insert(name, placed)),
-                Ok(None) => {}
+                Ok(None) => drop(record.sign_ins.remove(&name)),
                 Err(error) => tell(&format!(
                     "the settings of {} were not sent: {error}",
                     program.told.title
@@ -232,21 +258,27 @@ impl Bringing {
         let Ok(there) = place::there(provider, machine).await else {
             return;
         };
-        record.sign_ins.retain(|name, _| there.contains_key(name));
-        for (name, mark) in there {
-            let ways = [Way::Relay, Way::Token, Way::Copy];
-            let way = ways
-                .into_iter()
-                .find(|way| mark.starts_with(&format!("{}-", way.name())));
-            let known = record.sign_ins.entry(name).or_default();
-            if known.mark != mark {
-                *known = place::Placed {
-                    way,
-                    mark,
-                    renew_by: None,
-                };
-            }
+        let there = there.into_iter().map(|(name, mark)| {
+            let placed = place::Placed::of_mark(mark, record.sign_ins.get(&name));
+            (name, placed)
+        });
+        record.sign_ins = there.collect();
+    }
+
+    /// Whether the rules let no machine of this kind have this sign-in in the way that it has it,
+    /// whatever is known of the one on this computer.
+    fn forbids(&self, name: &str, placed: &place::Placed) -> bool {
+        let (Some((rules, inherits)), Some(way)) = (&self.rules, placed.way) else {
+            return false;
+        };
+        let rule = settle(rules, name, *inherits);
+        if !rule.ways().contains(&way) {
+            return true;
         }
+        // A kind that nobody could tell this time takes nothing off a machine that has it.
+        let limits = self.limits.as_ref();
+        let limits = limits.filter(|limits| self.is_new || !limits.is_unsure());
+        way == Way::Copy && limits.is_some_and(|limits| !rule.copies_to(limits.kind()))
     }
 
     /// Whether a machine keeps what it has of a sign-in that would stay here now. Nothing is taken off
@@ -257,8 +289,8 @@ impl Bringing {
             && (self.limits.as_ref()).is_some_and(|limits| !limits.clears)
     }
 
-    /// Take back what the rules no longer give it, or nobody is signed in with any more. What could
-    /// not be found out stays.
+    /// Take back what the rules no longer give it, or nobody is signed in with any more. Where nobody
+    /// can say whether somebody is, it stays as long as the rules allow it.
     async fn take_back(&self, provider: &Provider<'_>, machine: &Machine, record: &mut Record) {
         let mut gone = Vec::new();
         for (name, placed) in &record.sign_ins {
@@ -273,13 +305,20 @@ impl Bringing {
             // Also of one that nobody can tell anything about here.
             let is_barred = (limits.filter(|limits| limits.clears || self.is_new))
                 .is_some_and(|limits| placed.way.is_some_and(|way| !limits.lets(name, way)));
-            if is_barred || (known && !planned && !self.keeps(name)) {
+            let is_forbidden = is_barred || self.forbids(name, placed);
+            if is_forbidden || (known && !planned && !self.keeps(name)) {
                 gone.push(name.clone());
             }
         }
         for name in gone {
             match place::remove(provider, machine, &name).await {
-                Ok(()) => drop(record.sign_ins.remove(&name)),
+                Ok(()) => {
+                    eprintln!("{}: {name} was taken back", machine.name);
+                    let noted = record::note_sign_in(provider, machine, record, &name, None);
+                    if let Err(error) = noted {
+                        eprintln!("{}: {error}", machine.name);
+                    }
+                }
                 Err(error) => {
                     eprintln!("{}: {name} may still be there: {error}", machine.name);
                 }
@@ -303,6 +342,37 @@ impl Bringing {
             line
         });
         lines.collect()
+    }
+}
+
+/// Place one, and note it before, so that it is known whatever happens. When that fails, the machine
+/// is asked what it has now.
+async fn give(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    record: &mut Record,
+    planned: &super::plan::Planned,
+) -> Result<(), String> {
+    let name = &planned.found.told.name;
+    let before = record.sign_ins.get(name).cloned();
+    let mut is_sent = false;
+    let placed = place::place(provider, machine, planned, || {
+        let may_have = place::Placed::unfinished(planned.way);
+        record::note_sign_in(provider, machine, record, name, Some(&may_have))?;
+        is_sent = true;
+        Ok(())
+    });
+    let placed = placed.await;
+    match placed {
+        Ok(placed) => record::note_sign_in(provider, machine, record, name, Some(&placed)),
+        Err(error) => {
+            if is_sent && let Ok(mut there) = place::there(provider, machine).await {
+                let mark = there.remove(name);
+                let now = mark.map(|mark| place::Placed::of_mark(mark, before.as_ref()));
+                record::note_sign_in(provider, machine, record, name, now.as_ref())?;
+            }
+            Err(error)
+        }
     }
 }
 

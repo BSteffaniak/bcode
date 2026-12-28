@@ -57,7 +57,7 @@ copy_to = ["private"]                             # kinds of machines that may g
 ways = ["relay"]
 ```
 
-`ways = []` gives none. A named entry goes over `"*"`, and a later level over an earlier one. The older
+`ways = []` gives none, and what is on a machine is taken back whatever is known of the sign-in here. A named entry goes over `"*"`, and a later level over an earlier one. The older
 settings `github`, `claude`, `inherit` and `broker` stay valid and are read as such rules.
 
 The choice is the first allowed way that is ready. An `exclusive` copy is never chosen by itself, only by
@@ -90,4 +90,5 @@ It asks no service unless `--check` is given.
   For that, the plugins of GitHub and Claude Code serve their sign-ins and ways through the contract, and the
   rules hold for them, but the machines plugin still places, replaces and ends these two itself. It knows
   these two by name, and no other.
+* What a machine may have is noted before it is sent, so that a failure or an interruption hides nothing.
 * An older Bcode ignores the new records. A newer one takes over what an older one placed.

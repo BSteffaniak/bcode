@@ -1,7 +1,7 @@
 //! Which sign-ins one machine gets, by the rules, before anything is sent.
 use super::{
     found::{All, Found},
-    rules::{Choice, Rule, Way, choose, settle},
+    rules::{Choice, Rule, Way, choose, gives_nothing, settle},
 };
 use crate::{
     config::MachinesConfig,
@@ -60,12 +60,18 @@ pub struct Plan {
     pub held: BTreeMap<String, Held>,
 }
 
-/// The rules with the ways over them that were chosen for one machine.
+/// The rules with the ways over them that were chosen for one machine, which are a later level: when
+/// they give nothing, what an earlier one names gives nothing either.
 pub fn rules_for(
     config: &MachinesConfig,
     chosen: &BTreeMap<String, Vec<Way>>,
 ) -> BTreeMap<String, Rule> {
     let mut rules = config.sign_ins.clone();
+    if gives_nothing(chosen) {
+        for rule in rules.values_mut() {
+            rule.ways = None;
+        }
+    }
     for (name, ways) in chosen {
         rules.entry(name.clone()).or_default().ways = Some(ways.clone());
     }

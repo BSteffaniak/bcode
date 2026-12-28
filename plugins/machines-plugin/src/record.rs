@@ -104,6 +104,8 @@ pub struct Record {
     /// The sign-ins of which the user allowed this machine a copy, and those of which they did not.
     pub may_copy: BTreeSet<String>,
     pub no_copy: BTreeSet<String>,
+    /// The sign-ins that only setting it up would bring, which the user was told once.
+    pub told_to_set_up: BTreeSet<String>,
     /// It is off until a usage limit is reset.
     pub resting: Option<Resting>,
     /// UNIX-seconds time until which it is looked at for that, or for its use, when it should be.
@@ -444,6 +446,30 @@ pub fn note_holds(
         }
         _ => Ok(()),
     }
+}
+
+/// Note what a machine has of the sign-in of this name, here and in its `record`, whatever becomes of
+/// the command. Without a record there, nobody would know later that it got any.
+pub fn note_sign_in(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    record: &mut Record,
+    name: &str,
+    placed: Option<&Placed>,
+) -> Result<(), String> {
+    let set = |record: &mut Record| match placed {
+        Some(placed) => drop(record.sign_ins.insert(name.to_owned(), placed.clone())),
+        None => drop(record.sign_ins.remove(name)),
+    };
+    set(record);
+    let id = &provider.info.provider_id;
+    let _alone = alone()?;
+    let mut known = load(id, machine).unwrap_or_else(|| Record {
+        sent: None,
+        ..record.clone()
+    });
+    set(&mut known);
+    write_alone(id, &machine.id, &noted(provider, machine, &known))
 }
 
 /// A record with what is known of the machine now.
