@@ -715,6 +715,52 @@ async fn a_later_message_does_not_steer_past_one_that_had_to_be_queued() {
 }
 
 #[tokio::test]
+async fn a_later_message_does_not_steer_past_one_that_the_daemon_reports_as_queued() {
+    use bcode_ipc::PromptPlacement::{FollowUp, Steering};
+    let mut model = started(&[]);
+    // After a reconnect, or when the agent could not take it and it was queued again.
+    model.chat.app.sync_managed_queue(&[
+        bcode_session_models::external_harness::QueuedNativeInput {
+            submission_id: "one".into(),
+            attempt_id: "attempt".into(),
+            text: "one".into(),
+            queued_at_ms: 0,
+        },
+    ]);
+    model.chat.app.managed_composer.turn =
+        crate::composer_flow::NativeComposerTurn::Exact("turn".into());
+    model.chat.app.replace_composer_with("two");
+    model.chat.app.stage_submission();
+    model.stage_root_submission(Steering);
+    assert_eq!(prepared(&mut model, "").placement, FollowUp);
+    drop(model);
+}
+
+#[tokio::test]
+async fn waiting_messages_come_back_when_the_conversation_is_paused() {
+    let mut model = started(&["one", "two", "three"]);
+    let owner = model.chat.attached_session_id().unwrap();
+    let first = on_its_way(&model);
+    model
+        .update(RuntimeEvent::Message(BcodeRuntimeMessage::SessionStream(
+            Box::new(
+                crate::history_flow::SessionStreamUpdate::ManagedObservationRefused {
+                    session_id: owner,
+                    code: "example".into(),
+                },
+            ),
+        )))
+        .unwrap();
+    assert_eq!(waiting(&model), NOTHING);
+    assert_eq!(model.chat.app.composer().text(), "two\n\nthree");
+    assert!(model.chat.app.status().contains("back in the composer"));
+    // The one on its way comes before them if it was refused.
+    answer(&mut model, &first, "one", REFUSED);
+    assert_eq!(model.chat.app.composer().text(), "one\n\ntwo\n\nthree");
+    drop(model);
+}
+
+#[tokio::test]
 async fn a_message_that_only_is_prepared_still_counts_as_unsent() {
     let mut model = started(&["one", "two"]);
     model

@@ -27,7 +27,8 @@ impl PendingSubmission {
         }
     }
 
-    /// A submission held by the daemon under `id`, as reported after a restart.
+    /// A submission held by the daemon under `id`, as reported after a restart. Whether the user
+    /// queued it on purpose is not known, so nothing may go before it.
     #[must_use]
     pub const fn queued(id: bcode_session_models::SubmissionId, text: String) -> Self {
         Self {
@@ -37,7 +38,7 @@ impl PendingSubmission {
                 queue_position: None,
             },
             placement: bcode_session_models::PromptPlacement::FollowUp,
-            queued_by_choice: true,
+            queued_by_choice: false,
         }
     }
 
