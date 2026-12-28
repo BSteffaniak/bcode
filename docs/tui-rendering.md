@@ -205,13 +205,19 @@ One Enter is the whole choice: the switcher says beforehand that it opens a new 
 The first frame is made of what is known locally: provider previews, which cannot be chosen yet,
 and the models that each native tool listed last (`bcode_model_catalog::agent_models`), which can.
 Discovery then asks each tool on its own, so that a slow one holds up no other, and replaces its
-rows without moving a selection that can be used. A tool that is gone takes its rows along.
+rows. An answer never moves the selection, because an Enter for the row on screen may be on its way:
+if the answer lacks the selected row, that row stays as unavailable. Inside a conversation the
+switcher selects nothing by itself but the conversation's own model. Elsewhere, until all sources were
+asked, only a row that a tool listed itself or whose access is confirmed is selected without the user. The files are read off the UI
+thread when a conversation opens, ahead of the first picker.
 
 A native tool starts behind its conversation (`AgentStart`), which the same root shows with a
 composer from the first frame. Messages wait there as pending rows. When the tool has its session,
 the runner stops reading the terminal, the root handles every key that was read, and only then the
-terminal goes over to the session's own root with the draft and the waiting messages. That root
-sends them one after the other.
+terminal goes over to the session's own root with the draft and the waiting messages. If one of those
+keys opened something else, the runner reads the terminal again (`InputGate`) and the handover waits;
+if it led to another conversation or closed Bcode, there is no handover. The session's root sends the
+messages one after the other.
 Recent and favorite choices are runtime state (`model-choices.toml`), keyed by nonsecret route,
 model, and connection identity. Remembered provider choices do not require optional catalog
 discovery; remembered native choices inspect only their selected instance. Existing first-run

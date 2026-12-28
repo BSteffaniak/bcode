@@ -60,8 +60,8 @@ pub async fn run_prepared_plugin_surface<W: Write>(
             prepare_plugin_surface_model(terminal, plugin_id.clone(), surface, presentation);
         root_program::runtime(terminal, model)
     };
-    let input_stop = std::sync::Arc::default();
-    let mut model = Box::pin(root_program::run(runtime, handle, input_stop)).await?;
+    let input_gate = std::sync::Arc::default();
+    let mut model = Box::pin(root_program::run(runtime, handle, input_gate)).await?;
     let outcome = model
         .take_plugin_surface_result()
         .filter(|(closed_plugin_id, _)| closed_plugin_id == &plugin_id)
@@ -427,12 +427,20 @@ pub async fn run_prepared_chat_with_presentation<W: Write + Send>(
     Box::pin(run_root(terminal, initialized, connection.publisher, None)).await
 }
 
-/// Open the conversation of an agent that is still starting, with `draft` in the composer.
+/// How a conversation without a session belongs to an external agent.
+pub enum AgentEntry {
+    /// The agent starts.
+    Starting(crate::AgentStart),
+    /// It could not be used, so that another choice comes first.
+    Unstarted(crate::agent_start::ChosenAgent),
+}
+
+/// Open the conversation of an agent that has no session yet, with `draft` in the composer.
 ///
-/// Nothing is waited for: the daemon is not needed to write, and the start runs already.
-pub async fn run_starting_chat<W: Write + Send>(
+/// Nothing is waited for: the daemon is not needed to write, and a start runs already.
+pub async fn run_agent_entry_chat<W: Write + Send>(
     terminal: &mut Terminal<&mut W>,
-    start: crate::AgentStart,
+    entry: AgentEntry,
     presentation: PreparedPresentation,
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
     launch_options: super::TuiLaunchOptions,
@@ -444,12 +452,16 @@ pub async fn run_starting_chat<W: Write + Send>(
         static_plugins,
         launch_options,
         presentation,
-        Some(&start),
+        Some(&entry),
     );
     if !draft.is_empty() {
         initialized.chat.app.replace_composer_with(&draft);
     }
-    Box::pin(run_root(terminal, initialized, None, Some(start))).await
+    let start = match entry {
+        AgentEntry::Starting(start) => Some(start),
+        AgentEntry::Unstarted(_) => None,
+    };
+    Box::pin(run_root(terminal, initialized, None, start)).await
 }
 
 struct InitializedTui {
@@ -500,7 +512,7 @@ fn initialize_tui_with_presentation(
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
     launch_options: super::TuiLaunchOptions,
     presentation: PreparedPresentation,
-    start: Option<&crate::AgentStart>,
+    entry: Option<&AgentEntry>,
 ) -> InitializedTui {
     let PreparedPresentation {
         config,
@@ -531,8 +543,10 @@ fn initialize_tui_with_presentation(
         Ok(presentation) => app.set_plugin_presentation(presentation),
         Err(error) => app.set_status(format!("plugin presentation unavailable: {error}")),
     }
-    if let Some(start) = start {
-        app.begin_agent_start(start.label.clone(), start.model.clone());
+    match entry {
+        Some(AgentEntry::Starting(start)) => app.begin_agent_start(start.chosen.clone()),
+        Some(AgentEntry::Unstarted(chosen)) => app.await_agent_choice(chosen.clone()),
+        None => {}
     }
     let agents = session_flow::AgentCatalog::default();
     agents.refresh_app_agent_metadata(&mut app);
@@ -576,7 +590,7 @@ fn initialize_tui_with_presentation(
             super::render::transcript_area_for_frame(&chat.app, terminal_area),
         );
         session_flow::start_switch_session(&mut chat, session_id, initial_window_request);
-    } else if start.is_none() {
+    } else if entry.is_none() {
         chat.app.set_status("New draft".to_owned());
     }
     // Last, because opening a session replaces the app that holds the message. If the open fails,
@@ -914,15 +928,45 @@ fn resume_failure(error: &bcode_client::ClientError) -> String {
 }
 
 /// What a managed conversation shows as it is (re)entered.
-#[derive(Debug, Default, Clone)]
-struct ManagedEntryNotes {
+#[derive(Debug, Default)]
+pub struct ManagedEntryNotes {
     /// A status line for this entry, shown once.
-    status: Option<String>,
+    pub status: Option<String>,
     /// Why resuming the native agent failed: the conversation opens read-only with this
     /// reason, and is not resumed again in this journey.
-    resume_unavailable: Option<String>,
-    /// Messages written while the agent started, oldest first; sent by the first entry.
+    pub resume_unavailable: Option<String>,
+    /// What was written while the agent started; sent by the first entry.
+    pub handover: Handover,
+}
+
+/// Messages written while an agent started, oldest first, on their way to its conversation.
+#[derive(Debug, Default)]
+pub struct Handover {
     waiting: Vec<String>,
+    taken: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Handover {
+    /// Hand `waiting` over.
+    #[must_use]
+    pub fn of(waiting: Vec<String>) -> Self {
+        Self {
+            waiting,
+            ..Self::default()
+        }
+    }
+
+    /// Becomes true when the conversation has the messages. Before that nobody has them, so
+    /// whoever hands them over keeps them if the conversation does not open.
+    #[must_use]
+    pub fn taken(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.taken)
+    }
+
+    fn take(self) -> Vec<String> {
+        self.taken.store(true, std::sync::atomic::Ordering::Release);
+        self.waiting
+    }
 }
 
 impl ManagedEntryNotes {
@@ -931,7 +975,7 @@ impl ManagedEntryNotes {
         Self {
             status: self.status.take(),
             resume_unavailable: self.resume_unavailable.clone(),
-            waiting: std::mem::take(&mut self.waiting),
+            handover: std::mem::take(&mut self.handover),
         }
     }
 
@@ -1160,8 +1204,7 @@ pub async fn run_managed_chat<W: Write + Send>(
     attached: bcode_client::AttachedSessionHistory,
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
     launch_options: super::TuiLaunchOptions,
-    status: Option<String>,
-    waiting: Vec<String>,
+    notes: ManagedEntryNotes,
 ) -> Result<ManagedChatExit, TuiError> {
     Box::pin(run_managed_chat_bound(
         terminal,
@@ -1170,11 +1213,7 @@ pub async fn run_managed_chat<W: Write + Send>(
         static_plugins,
         launch_options,
         None,
-        ManagedEntryNotes {
-            status,
-            resume_unavailable: None,
-            waiting,
-        },
+        notes,
     ))
     .await
 }
@@ -1192,7 +1231,7 @@ async fn run_managed_chat_bound<W: Write + Send>(
     let ManagedEntryNotes {
         status,
         resume_unavailable,
-        waiting,
+        handover,
     } = notes;
     let session_id = connection.session_id();
     if attached.session.id != session_id {
@@ -1301,7 +1340,7 @@ async fn run_managed_chat_bound<W: Write + Send>(
         if let Some(status) = status {
             chat.app.set_status(status);
         }
-        for message in waiting {
+        for message in handover.take() {
             chat.app.hold_message(message);
         }
         if let Some(reason) = resume_unavailable {
@@ -1385,15 +1424,15 @@ where
     'b: 'a,
 {
     let run = {
-        let input_stop = loop_state.input_stop.clone();
+        let input_gate = loop_state.input_gate.clone();
         let (runtime, handle) =
             root_program::runtime(terminal, managed_root_model(chat, settings, loop_state));
-        Box::pin(root_program::run(runtime, handle, input_stop))
+        Box::pin(root_program::run(runtime, handle, input_gate))
     };
     Box::pin(async move {
         // run owns the model and drains input/accepted operations before reentry.
         let mut model = run.await?;
-        if model.chat.app.has_waiting_messages() {
+        if model.chat.app.has_unsent_messages() {
             // Nobody received them: they are this conversation's draft now.
             let text = model.chat.app.unsent_text().into_owned();
             if let Some(commands) = model.loop_state.managed_commands() {
@@ -1536,22 +1575,35 @@ impl LaunchDrafts {
     /// Settle what was written while an agent started: it goes on with the conversation, or it
     /// stays for the next time if the conversation was closed.
     async fn keep(self, navigation: &RootNavigation, unsent: String) {
-        let text = match navigation {
-            RootNavigation::Managed(None) => unsent,
-            _ => String::new(),
-        };
-        let save = async move {
-            if let Err(error) = self.client.set_composer_draft(self.scope, text).await {
-                tracing::debug!(target: "bcode_tui", %error, "could not settle the launch draft");
-            }
-        };
-        if matches!(navigation, RootNavigation::Managed(None)) {
-            // The program ends after this.
-            let _ = tokio::time::timeout(Duration::from_secs(2), save).await;
+        if matches!(navigation, RootNavigation::Managed(_)) {
+            self.save_now(unsent).await;
         } else {
-            tokio::spawn(save);
+            tokio::spawn(self.save(String::new()));
         }
     }
+
+    async fn save(self, text: String) {
+        if let Err(error) = self.client.set_composer_draft(self.scope, text).await {
+            tracing::debug!(target: "bcode_tui", %error, "could not settle the launch draft");
+        }
+    }
+
+    /// Save before the program may end, but do not hold it up for long.
+    async fn save_now(self, text: String) {
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.save(text)).await;
+    }
+}
+
+/// Store `text` as what was written in `launch_working_directory` without a session.
+pub async fn keep_launch_draft(launch_working_directory: std::path::PathBuf, text: String) {
+    LaunchDrafts {
+        client: BcodeClient::default_endpoint(),
+        scope: bcode_session_models::ComposerDraftScope::DraftSession {
+            launch_working_directory,
+        },
+    }
+    .save_now(text)
+    .await;
 }
 
 fn build_root_model(
@@ -1589,9 +1641,9 @@ fn run_root_runtime<W: Write>(
     terminal: &mut Terminal<&mut W>,
     model: root_program::BcodeRuntimeModel,
 ) -> impl std::future::Future<Output = Result<(RootNavigation, Option<String>), TuiError>> {
-    let input_stop = model.loop_state.input_stop.clone();
+    let input_gate = model.loop_state.input_gate.clone();
     let (runtime, handle) = root_program::runtime(terminal, model);
-    let run = Box::pin(root_program::run(runtime, handle, input_stop));
+    let run = Box::pin(root_program::run(runtime, handle, input_gate));
     async move {
         let mut model = run.await?;
         // Read before the conversation's parts are taken out of it.
@@ -1603,8 +1655,15 @@ fn run_root_runtime<W: Write>(
             .then(|| model.chat.app.unsent_text().into_owned());
         let navigation = if let Some(request) = model.loop_state.execution_picker.take() {
             RootNavigation::ExecutionPicker(request)
-        } else if let Some(started) = model.loop_state.started_agent.take() {
+        } else if let Some((started, chosen)) = model.loop_state.handed_over.take().zip(
+            model
+                .chat
+                .app
+                .starting_agent()
+                .map(|agent| agent.chosen.clone()),
+        ) {
             RootNavigation::Started(crate::agent_start::OpenedAgent {
+                chosen,
                 started,
                 waiting: model.chat.app.take_waiting_messages(),
                 draft: model.chat.app.composer().text().to_owned(),
@@ -1654,6 +1713,7 @@ mod managed_reattach_tests {
                 false,
                 ManagedRootOutcome::ExecutionPicker(crate::ExecutionPickerRequest {
                     session_id: Some(SessionId::new()),
+                    unstarted: None,
                     draft: "retained".into(),
                     working_directory: "/workspace".into(),
                     current: crate::model_switcher::inventory::CurrentChoice::default(),

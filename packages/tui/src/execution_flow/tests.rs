@@ -52,6 +52,7 @@ fn open_refuses_unavailable_workspace_instead_of_substituting_current_directory(
 async fn picker_exit_survives_teardown_and_retains_return_context() {
     let request = ExecutionPickerRequest {
         session_id: Some(SessionId::new()),
+        unstarted: None,
         draft: "unsent input".into(),
         working_directory: "/workspace".into(),
         current: crate::model_switcher::inventory::CurrentChoice::default(),

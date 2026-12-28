@@ -422,10 +422,14 @@ pub struct ChatLoopState {
     managed_open: Option<ManagedOpenRequest>,
     /// The agent that starts behind this conversation, until the root listens to it.
     pub(crate) agent_start: Option<crate::AgentStart>,
-    /// The agent has its session; the conversation goes over to it.
+    /// The agent has its session; the conversation goes over to it unless the user leaves first.
     pub(crate) started_agent: Option<crate::StartedAgent>,
-    /// Asks the root's runner to stop reading the terminal and to say when all is read.
-    pub(crate) input_stop: std::sync::Arc<tokio::sync::Notify>,
+    /// A command that was typed is carried out; it may lead to another conversation or end Bcode.
+    pub(crate) command_running: bool,
+    /// The conversation ends by going over to this session.
+    pub(crate) handed_over: Option<crate::StartedAgent>,
+    /// How the root has its runner stop and resume reading the terminal.
+    pub(crate) input_gate: std::sync::Arc<super::root_program::InputGate>,
     pub(crate) execution_picker: Option<crate::ExecutionPickerRequest>,
     viewport_input_task: Option<tokio::task::JoinHandle<()>>,
     viewport_input_connection:
@@ -555,7 +559,9 @@ impl ChatLoopState {
             managed_open: None,
             agent_start: None,
             started_agent: None,
-            input_stop: std::sync::Arc::default(),
+            command_running: false,
+            handed_over: None,
+            input_gate: std::sync::Arc::default(),
             execution_picker: None,
             foreground_client,
             passive_client: passive_client.cloned(),
@@ -4534,15 +4540,18 @@ pub fn apply_effect_result_with_frontend(
                 }
             }
         }
-        TuiEffectResult::SlashCommandExecuted { message, result } => match result {
-            Ok(outcome) => {
-                apply_root_slash_command_outcome(settings, chat, loop_state, &message, outcome);
+        TuiEffectResult::SlashCommandExecuted { message, result } => {
+            loop_state.command_running = false;
+            match result {
+                Ok(outcome) => {
+                    apply_root_slash_command_outcome(settings, chat, loop_state, &message, outcome);
+                }
+                Err(error) => {
+                    chat.app.restore_pending_submission(&message);
+                    report_nonfatal_client_error(chat, "Slash command failed", &error);
+                }
             }
-            Err(error) => {
-                chat.app.restore_pending_submission(&message);
-                report_nonfatal_client_error(chat, "Slash command failed", &error);
-            }
-        },
+        }
         TuiEffectResult::PluginSurfaceOpened { plugin_id, result } => match result {
             Ok(surface) => {
                 loop_state.queue_root_plugin_surface_over_session(
@@ -5032,7 +5041,9 @@ pub fn apply_effect_result_with_frontend(
                 session_id,
                 instance_id: binding.instance.instance_id.clone(),
                 generation: binding.target.generation(),
-                draft: Some(chat.app.composer().text().to_owned()),
+                // Nothing written meanwhile: the session keeps its own draft.
+                draft: Some(chat.app.composer().text().to_owned())
+                    .filter(|draft| !draft.is_empty()),
             });
             chat.app
                 .set_status("Opening the managed conversation…".to_owned());
@@ -5238,7 +5249,9 @@ fn apply_draft_status_result(
     if chat.viewing_session_id().is_some() {
         return;
     }
+    let accepted = chat.app.accepts_stored_draft();
     if let Some(draft) = composer_draft
+        && accepted
         && chat.app.composer().is_empty()
     {
         chat.app.replace_composer_with(&draft);
@@ -5974,6 +5987,7 @@ fn dispatch_prepared_managed_composer(
 fn apply_managed_composer_receipt(
     chat: &mut ActiveChat,
     submission_id: &bcode_session_models::SubmissionId,
+    message: &str,
     response: &bcode_session_models::ExternalHarnessResponse,
 ) {
     use bcode_session_models::ExternalHarnessResponseKind;
@@ -5984,14 +5998,26 @@ fn apply_managed_composer_receipt(
         .to_owned();
     let retained = chat.app.managed_composer.requests.remove(&submission_id.0);
     chat.app.forget_native_resends(&submission_id.0);
+    chat.app.settle_released(submission_id);
+    let mut held = false;
     let status = match &response.kind {
+        ExternalHarnessResponseKind::Receipt(receipt)
+            if receipt.state == bcode_harness_models::HarnessDeliveryState::Rejected =>
+        {
+            take_back_undelivered(chat, submission_id, retained.as_ref(), message);
+            format!("{label} refused that message; it is back in the composer")
+        }
         ExternalHarnessResponseKind::Receipt(receipt) => {
             let exact = retained.as_ref().is_some_and(|request| matches!(&request.kind,
                 bcode_session_models::ExternalHarnessRequestKind::Submit { submission, .. }
                 if submission.submission_id == receipt.submission_id && submission.attempt_id == receipt.attempt_id
                     && submission.generation == receipt.generation && submission.session_id == receipt.session_id));
             match receipt.state {
-                bcode_harness_models::HarnessDeliveryState::Uncertain => {}
+                bcode_harness_models::HarnessDeliveryState::Uncertain => {
+                    // Later messages must not overtake one that may not have arrived.
+                    held = chat.app.has_waiting_messages();
+                    chat.app.return_waiting_to_composer(None);
+                }
                 bcode_harness_models::HarnessDeliveryState::Accepted => {
                     chat.app.mark_managed_queued(submission_id);
                     chat.replace_effect(TuiEffect::LoadManagedQueue);
@@ -6021,7 +6047,12 @@ fn apply_managed_composer_receipt(
                                 .insert(submission_id.0.clone(), request);
                         }
                         format!(
-                            "Delivery to {label} is uncertain; its reply will show whether it arrived"
+                            "Delivery to {label} is uncertain; its reply will show whether it arrived{}",
+                            if held {
+                                ". Your later messages are back in the composer"
+                            } else {
+                                ""
+                            }
                         )
                     }
                     _ => "Sent".to_owned(),
@@ -6030,22 +6061,30 @@ fn apply_managed_composer_receipt(
                 "Sent".to_owned()
             }
         }
-        // Definitely not delivered: give the text back so it can be sent again.
         ExternalHarnessResponseKind::Failure(failure) => {
-            chat.app.forget_native_agent_announcement();
-            // Only what the user wrote comes back; the agent announcement is re-added on send.
-            if let Some(text) = retained.as_ref().and_then(submitted_text)
-                && chat.app.composer().text().is_empty()
-            {
-                let (_, message) = bcode_session_view::external_projection::split_agent_block(text);
-                chat.app.replace_composer_with(message);
-            }
+            take_back_undelivered(chat, submission_id, retained.as_ref(), message);
             format!("{label} did not take that message ({failure:?}); it is back in the composer")
         }
         _ => "Sent".to_owned(),
     };
     chat.app.set_status(status);
     ensure_session_stream_after_foreground_wake(chat);
+}
+
+/// `submission_id` definitely was not delivered: its text comes back before what was written since,
+/// and later messages come back with it, because they must not overtake it.
+fn take_back_undelivered(
+    chat: &mut ActiveChat,
+    submission_id: &bcode_session_models::SubmissionId,
+    retained: Option<&bcode_session_models::ExternalHarnessRequest>,
+    message: &str,
+) {
+    chat.app.forget_native_agent_announcement();
+    // Only what the user wrote comes back; the agent announcement is re-added on send.
+    let text = retained.and_then(submitted_text).unwrap_or(message);
+    let (_, text) = bcode_session_view::external_projection::split_agent_block(text);
+    chat.app.acknowledge_managed_composer(submission_id);
+    chat.app.return_waiting_to_composer(Some(text));
 }
 
 /// The text of a retained native submission.
@@ -6121,6 +6160,8 @@ fn recover_managed_preparation(
     message: &str,
     error: &ClientError,
 ) {
+    let waited = chat.app.awaits_receipt();
+    chat.app.settle_released(submission_id);
     if chat.app.managed_execution_session().is_none()
         || !chat
             .app
@@ -6136,6 +6177,9 @@ fn recover_managed_preparation(
             ),
             error,
         );
+        if waited {
+            chat.app.return_waiting_to_composer(None);
+        }
         return;
     }
     chat.app.acknowledge_managed_composer(submission_id);
@@ -6161,7 +6205,7 @@ fn apply_submit_message_result(
                 return;
             }
             if let Some(super::effects::ComposerReceipt::Managed(response)) = &result.receipt {
-                apply_managed_composer_receipt(chat, submission_id, response);
+                apply_managed_composer_receipt(chat, submission_id, message, response);
                 return;
             }
             if let Some(super::effects::ComposerReceipt::Model(receipt)) = &result.receipt
@@ -6232,6 +6276,7 @@ fn apply_submit_message_result(
                     ));
                 } else {
                     chat.app.managed_composer.requests.remove(&submission_id.0);
+                    chat.app.settle_released(submission_id);
                     chat.app.forget_native_resends(&submission_id.0);
                     chat.app.acknowledge_managed_composer(submission_id);
                     chat.app.return_waiting_to_composer(Some(message));
@@ -10393,12 +10438,12 @@ pub fn request_execution_picker(chat: &mut ActiveChat, state: &mut ChatLoopState
         // A second choice now could leave two sessions for what was meant as one.
         let status = format!(
             "{} is still starting. You can choose another model when it is ready.",
-            agent.label
+            agent.chosen.label
         );
         chat.app.set_status(status);
         return;
     }
-    if chat.app.has_waiting_messages() {
+    if chat.app.has_waiting_messages() || chat.app.awaits_receipt() {
         chat.app
             .set_status("Your messages are being sent. Try again in a moment.".into());
         return;

@@ -81,14 +81,52 @@ pub enum Opening {
     Session(Option<bcode_session_models::SessionId>),
     /// An external agent that is starting.
     Agent(crate::AgentStart),
+    /// A conversation whose agent could not be used: another choice comes before any message.
+    Unstarted(crate::agent_start::ChosenAgent),
 }
 
 impl Opening {
     const fn session(&self) -> Option<bcode_session_models::SessionId> {
         match self {
             Self::Session(session_id) => *session_id,
-            Self::Agent(_) => None,
+            Self::Agent(_) | Self::Unstarted(_) => None,
         }
+    }
+}
+
+/// The text of `request` that `opening` shows: text without a session goes along with the choice,
+/// other text stays with its own conversation.
+fn goes_along(opening: &Opening, request: &crate::ExecutionPickerRequest) -> Option<String> {
+    (request.session_id.is_none() || opening.session() == request.session_id)
+        .then(|| request.draft.clone())
+}
+
+/// Bcode closes between two conversations: text without a session is there again next time.
+async fn keep_for_next_time(request: &crate::ExecutionPickerRequest) {
+    if request.session_id.is_none() && !request.draft.is_empty() {
+        crate::runtime::keep_launch_draft(request.working_directory.clone(), request.draft.clone())
+            .await;
+    }
+}
+
+/// Where `texts`, written for `chosen`, go when its session cannot be opened. Not to a conversation of
+/// Bcode's own agent: Enter must not send them there.
+fn after_failed_open(
+    chosen: crate::agent_start::ChosenAgent,
+    texts: &[String],
+) -> (Opening, Option<String>) {
+    (
+        Opening::Unstarted(chosen),
+        (!texts.is_empty()).then(|| texts.join("\n\n")),
+    )
+}
+
+/// The draft of a session, followed by what was written while it opened.
+fn joined_draft(stored: Option<String>, written: String) -> Option<String> {
+    match stored.filter(|stored| !stored.trim().is_empty()) {
+        Some(stored) if written.trim().is_empty() || stored == written => Some(stored),
+        Some(stored) => Some(format!("{stored}\n\n{written}")),
+        None => (!written.is_empty()).then_some(written),
     }
 }
 
@@ -96,7 +134,7 @@ impl Opening {
 struct ManagedEntry {
     connection: bcode_client::ManagedSessionConnection,
     attached: bcode_client::AttachedSessionHistory,
-    waiting: Vec<String>,
+    handover: crate::runtime::Handover,
 }
 
 /// Attach exactly the session that the start acknowledged.
@@ -307,14 +345,25 @@ impl TerminalShell {
                 ChatEnd::ExecutionPicker(request) => request,
             };
             opening = Box::pin(self.select_or_return(&request)).await?;
-            // Text that belongs to no conversation yet goes along with the choice.
-            if request.session_id.is_none() || opening.session() == request.session_id {
-                draft = Some(request.draft);
-            }
+            draft = goes_along(&opening, &request);
             if self.stop_requested() {
+                keep_for_next_time(&request).await;
                 return Ok(());
             }
         }
+    }
+
+    /// Open what was chosen for `request`, with its text where that belongs.
+    #[allow(clippy::future_not_send)]
+    pub(crate) async fn run_chosen(
+        &mut self,
+        opening: Opening,
+        request: crate::ExecutionPickerRequest,
+        plugins: &[bcode_plugin::StaticBundledPlugin],
+        options: TuiLaunchOptions,
+    ) -> Result<(), TuiError> {
+        let draft = goes_along(&opening, &request);
+        Box::pin(self.run_opening(opening, plugins, options, draft)).await
     }
 
     /// What to open for `request`; its own conversation if the choice could not be carried out.
@@ -343,7 +392,7 @@ impl TerminalShell {
             "Could not switch: {reason} You are back in your conversation; nothing else changed."
         ))
         .await?;
-        Ok(Opening::Session(request.session_id))
+        Ok(request.origin())
     }
 
     /// Go over to the session of an agent that started behind its conversation.
@@ -355,6 +404,7 @@ impl TerminalShell {
         options: TuiLaunchOptions,
     ) -> Result<(), TuiError> {
         let crate::agent_start::OpenedAgent {
+            chosen,
             started,
             draft,
             waiting,
@@ -367,10 +417,10 @@ impl TerminalShell {
         let attached = attach_started(&started, request).await;
         let error = match attached {
             Ok((connection, mut attached)) => {
-                if !draft.is_empty() {
-                    attached.draft = Some(draft);
-                }
-                return Box::pin(self.run_managed_chat_bound(
+                attached.draft = joined_draft(attached.draft.take(), draft);
+                let handover = crate::runtime::Handover::of(waiting);
+                let taken = handover.taken();
+                let result = Box::pin(self.run_managed_chat_bound(
                     bcode_client::ManagedSessionClient::default_endpoint(),
                     started.session_id,
                     started.target,
@@ -379,27 +429,24 @@ impl TerminalShell {
                     Some(ManagedEntry {
                         connection,
                         attached,
-                        waiting,
+                        handover,
                     }),
                 ))
                 .await;
+                match result {
+                    // The conversation never opened, so all text still is here.
+                    Err(error) if !taken.load(std::sync::atomic::Ordering::Acquire) => error,
+                    result => return result,
+                }
             }
             Err(error) => error,
         };
         self.show_error_without_retry(&format!(
-            "The agent has started, but its conversation could not be opened: {error}. Open it from Sessions. Nothing was sent; your text is kept in a new conversation."
+            "The agent is ready, but its conversation could not be opened: {error}. Open it from Sessions. Nothing was sent, and your text is kept."
         ))
         .await?;
-        if self.stop_requested() {
-            return Ok(());
-        }
-        Box::pin(self.run_opening(
-            Opening::Session(None),
-            plugins,
-            options,
-            (!texts.is_empty()).then(|| texts.join("\n\n")),
-        ))
-        .await
+        let (opening, draft) = after_failed_open(chosen, &texts);
+        Box::pin(self.run_opening(opening, plugins, options, draft)).await
     }
 
     #[allow(clippy::future_not_send)]
@@ -431,13 +478,18 @@ impl TerminalShell {
                 }
             }
         };
-        let session_id = match opening {
-            Opening::Session(session_id) => session_id,
-            Opening::Agent(start) => {
+        let entry = match opening {
+            Opening::Session(session_id) => Ok(session_id),
+            Opening::Agent(start) => Err(crate::runtime::AgentEntry::Starting(start)),
+            Opening::Unstarted(chosen) => Err(crate::runtime::AgentEntry::Unstarted(chosen)),
+        };
+        let session_id = match entry {
+            Ok(session) => session,
+            Err(entry) => {
                 // No progress screen here: it would take the keys that are meant for the composer.
-                return Box::pin(crate::runtime::run_starting_chat(
+                return Box::pin(crate::runtime::run_agent_entry_chat(
                     &mut self.terminal()?,
-                    start,
+                    entry,
                     Box::pin(preparation).await?,
                     plugins,
                     options,
@@ -555,7 +607,7 @@ impl TerminalShell {
         Ok(prepared.map(|(connection, attached)| ManagedEntry {
             connection,
             attached,
-            waiting: Vec::new(),
+            handover: crate::runtime::Handover::default(),
         }))
     }
 
@@ -588,7 +640,7 @@ impl TerminalShell {
             let ManagedEntry {
                 connection,
                 attached,
-                waiting,
+                handover,
             } = entry;
             let binding = connection.binding().await?;
             validate_selected_target(selected_target.as_ref(), &binding.target)?;
@@ -611,8 +663,11 @@ impl TerminalShell {
                 attached,
                 plugins,
                 options,
-                status.take(),
-                waiting,
+                crate::runtime::ManagedEntryNotes {
+                    status: status.take(),
+                    handover,
+                    ..crate::runtime::ManagedEntryNotes::default()
+                },
             ))
             .await?;
             let target = crate::runtime::ManagedJourneyTarget {
@@ -1236,6 +1291,30 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn text_for_a_session_that_cannot_be_opened_waits_for_another_choice() {
+        let chosen = crate::agent_start::ChosenAgent {
+            label: "Example".into(),
+            model: "Model".into(),
+        };
+        let texts = ["first".to_owned(), "second".to_owned()];
+        let (opening, draft) = super::after_failed_open(chosen.clone(), &texts);
+        assert!(matches!(opening, super::Opening::Unstarted(agent) if agent == chosen));
+        assert_eq!(draft.as_deref(), Some("first\n\nsecond"));
+    }
+
+    #[test]
+    fn a_stored_draft_and_new_text_both_stay() {
+        let joined = |stored: Option<&str>, written: &str| {
+            super::joined_draft(stored.map(str::to_owned), written.to_owned())
+        };
+        assert_eq!(joined(None, ""), None);
+        assert_eq!(joined(None, "new").as_deref(), Some("new"));
+        assert_eq!(joined(Some("old"), "").as_deref(), Some("old"));
+        assert_eq!(joined(Some("same"), "same").as_deref(), Some("same"));
+        assert_eq!(joined(Some("old"), "new").as_deref(), Some("old\n\nnew"));
     }
 
     #[test]

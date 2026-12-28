@@ -17,6 +17,9 @@ use super::invalidation::{InvalidationKey, TemporalRegistry};
 use super::session_flow::ActiveChat;
 use bcode_page_models::contract::client::ServeEndpoint as PageServeEndpoint;
 
+/// Told when an agent has started that the user no longer waits for.
+const LEFT_AGENT_READY: &str = "The agent that you chose is ready. Open it from Sessions.";
+
 /// Typed Bcode event admitted to the root TUI runtime.
 #[allow(dead_code)]
 pub enum BcodeRuntimeMessage {
@@ -103,7 +106,7 @@ pub enum BcodeRuntimeMessage {
     Invalidations(Vec<InvalidationKey>),
     /// The agent that starts behind this conversation has its session, or a reason why not.
     AgentStartSettled(Result<crate::StartedAgent, String>),
-    /// The terminal is no longer read, and everything read before was handled.
+    /// The terminal is not read any more, and everything read before was handled.
     InputStopped,
     /// Draft autosave deadline.
     DraftSaveDue,
@@ -2362,10 +2365,11 @@ impl BcodeRuntimeModel {
         }
         if self.chat.app.external_agent_only() {
             // A focused page or transcript focus owns its keys (esc leaves it, tab moves
-            // through it), so managed shortcuts never pre-empt them.
+            // through it), and so does a dialog, so managed shortcuts never pre-empt them.
             if let Event::Key(stroke) = &event
                 && !self.chat.app.child_panel_focused()
                 && !self.transcript_owns_keys()
+                && !self.loop_state.modal_foreground()
             {
                 let action = self.settings.keymap().action("chat", *stroke);
                 if action == Some("app.interrupt") {
@@ -3543,12 +3547,12 @@ impl BcodeRuntimeModel {
             .app
             .starting_agent()
             .filter(|agent| !agent.failed)
-            .map(|agent| agent.label.clone())
+            .map(|agent| agent.chosen.label.clone())
         else {
             // The user went to another conversation meanwhile.
             self.chat.app.set_status(match outcome {
-                Ok(_) => "The agent that you chose has started. Open it from Sessions.".into(),
-                Err(reason) => format!("The agent that you chose did not start: {reason}"),
+                Ok(_) => LEFT_AGENT_READY.into(),
+                Err(reason) => format!("The model that you chose cannot be used: {reason}"),
             });
             return;
         };
@@ -3563,11 +3567,43 @@ impl BcodeRuntimeModel {
 
     /// Go over to the started agent once nothing else is open. The runner first stops reading the
     /// terminal, so that every key pressed before is part of what goes along.
-    fn hand_over_to_started_agent(&self) {
-        if self.loop_state.started_agent.is_some() && self.screen == BcodeRuntimeScreen::Chat {
-            // Asking again changes nothing: the runner listens once.
-            self.loop_state.input_stop.notify_one();
+    fn hand_over_to_started_agent(&mut self) {
+        if self.loop_state.started_agent.is_none() {
+            return;
         }
+        if !self.chat.app.agent_is_starting() {
+            // The user went to another conversation, which stays open.
+            self.loop_state.started_agent = None;
+            self.chat.app.set_status(LEFT_AGENT_READY.into());
+        } else if self.screen == BcodeRuntimeScreen::Chat && !self.loop_state.command_running {
+            self.loop_state.input_gate.ask_to_stop();
+        }
+    }
+
+    /// Everything that was typed is handled. If none of it led elsewhere, the conversation goes
+    /// over to the agent; otherwise the terminal is read again.
+    fn input_stopped(&mut self) {
+        self.loop_state.input_gate.stopped();
+        if self.screen == BcodeRuntimeScreen::Chat
+            && self.chat.app.agent_is_starting()
+            && !self.loop_state.command_running
+            && !self.leaving()
+        {
+            self.loop_state.handed_over = self.loop_state.started_agent.take();
+        }
+        if self.loop_state.handed_over.is_none() {
+            self.loop_state.input_gate.resume.notify_one();
+        }
+    }
+
+    /// Whether this root ends after the current update.
+    fn leaving(&self) -> bool {
+        self.exit_requested
+            || self.chat.app.should_exit()
+            || self.chat.app.managed_exit_request().is_some()
+            || self.loop_state.managed_open_requested()
+            || self.loop_state.execution_picker.is_some()
+            || self.loop_state.handed_over.is_some()
     }
 
     fn stage_root_submission(&mut self, placement: bcode_ipc::PromptPlacement) {
@@ -3625,6 +3661,7 @@ impl BcodeRuntimeModel {
                     .working_directory()
                     .unwrap_or_else(|| self.settings.launch_working_directory())
                     .to_path_buf();
+                self.loop_state.command_running = true;
                 self.chat
                     .replace_effect(super::effects::TuiEffect::ExecuteSlashCommand {
                         preset_import: self.loop_state.preset_import.clone(),
@@ -6218,7 +6255,7 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                 super::invalidation::UiInvalidation::Structural
             }
             bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::InputStopped) => {
-                self.exit_requested = self.loop_state.started_agent.is_some();
+                self.input_stopped();
                 super::invalidation::UiInvalidation::None
             }
             bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::DraftSaveDue) => {
@@ -6285,12 +6322,7 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
             | super::invalidation::UiInvalidation::Items
             | super::invalidation::UiInvalidation::Structural => bmux_tui_runtime::Update::redraw(),
         };
-        if self.exit_requested
-            || self.chat.app.should_exit()
-            || self.chat.app.managed_exit_request().is_some()
-            || self.loop_state.managed_open_requested()
-            || self.loop_state.execution_picker.is_some()
-        {
+        if self.leaving() {
             update = update.merge(bmux_tui_runtime::Update::exit());
             self.status_report.leave();
         } else {
@@ -6380,41 +6412,88 @@ pub fn finish_runtime<P>(
 pub fn run<W: std::io::Write>(
     runtime: bmux_tui_runtime::Runtime<BcodeRuntimeModel, BcodeRuntimePresenter<'_, '_, W>>,
     handle: bmux_tui_runtime::RuntimeHandle<BcodeRuntimeMessage>,
-    input_stop: std::sync::Arc<tokio::sync::Notify>,
+    input_gate: std::sync::Arc<InputGate>,
 ) -> impl std::future::Future<Output = Result<BcodeRuntimeModel, TuiError>> {
     let runtime = Box::pin(runtime.run());
-    let stopped = handle.clone();
     async move {
-        let mut input = bmux_tui_runtime::TerminalInput::start_with_colors::<BcodeRuntimeModel>(
-            handle,
-            BcodeRuntimeMessage::TerminalInputFailed,
-            super::theme::terminal_colors(),
-        );
-        let outcome = run_with_input(runtime, stopped, input_stop, input.shutdown()).await;
-        input.shutdown().await;
+        let read = || {
+            bmux_tui_runtime::TerminalInput::start_with_colors::<BcodeRuntimeModel>(
+                handle.clone(),
+                BcodeRuntimeMessage::TerminalInputFailed,
+                super::theme::terminal_colors(),
+            )
+        };
+        let outcome = run_with_input(runtime, &handle, &input_gate, read).await;
         Box::pin(finish_runtime_result(outcome)).await
     }
 }
 
-/// Run `runtime` to its end. When the root asks on `input_stop`, `stop_input` ends the reading of
-/// the terminal, and the root then is told that nothing more comes.
-async fn run_with_input<T>(
-    mut runtime: impl std::future::Future<Output = T> + Unpin,
-    handle: bmux_tui_runtime::RuntimeHandle<BcodeRuntimeMessage>,
-    input_stop: std::sync::Arc<tokio::sync::Notify>,
-    stop_input: impl std::future::Future<Output = ()>,
-) -> T {
-    tokio::select! {
-        biased;
-        outcome = &mut runtime => return outcome,
-        () = async {
-            input_stop.notified().await;
-            stop_input.await;
-            // Admission is in order: this comes after every key that was read.
-            let _ = handle.send(BcodeRuntimeMessage::InputStopped).await;
-        } => {}
+/// How a root has the reading of the terminal stopped, so that nothing typed is lost when another
+/// root takes the terminal, and resumed when it keeps the terminal after all.
+#[derive(Debug, Default)]
+pub struct InputGate {
+    stop: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    /// Asked to stop, and the runner has not said yet that it did.
+    stopping: std::sync::atomic::AtomicBool,
+}
+
+impl InputGate {
+    /// Have the reading stopped, unless that was asked for already.
+    fn ask_to_stop(&self) {
+        if !self
+            .stopping
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.stop.notify_one();
+        }
     }
-    runtime.await
+
+    /// The runner said that the reading stopped.
+    fn stopped(&self) {
+        self.stopping
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Something that reads the terminal for a root until it is stopped.
+trait TerminalReader {
+    /// Stop, after everything that was read is with the root.
+    fn stop(&mut self) -> impl std::future::Future<Output = ()> + Send;
+}
+
+impl TerminalReader for bmux_tui_runtime::TerminalInput {
+    async fn stop(&mut self) {
+        self.shutdown().await;
+    }
+}
+
+/// Run `runtime` to its end while the terminal is read by `read`. When the root asks for it, the
+/// reading stops and the root is told that nothing more comes; it may have it resumed.
+async fn run_with_input<T, I: TerminalReader>(
+    mut runtime: impl std::future::Future<Output = T> + Unpin,
+    handle: &bmux_tui_runtime::RuntimeHandle<BcodeRuntimeMessage>,
+    gate: &InputGate,
+    read: impl Fn() -> I,
+) -> T {
+    loop {
+        let mut input = read();
+        let outcome = tokio::select! {
+            biased;
+            outcome = &mut runtime => Some(outcome),
+            () = async {
+                gate.stop.notified().await;
+                input.stop().await;
+                // Admission is in order: this comes after every key that was read.
+                let _ = handle.send(BcodeRuntimeMessage::InputStopped).await;
+                gate.resume.notified().await;
+            } => None,
+        };
+        if let Some(outcome) = outcome {
+            input.stop().await;
+            return outcome;
+        }
+    }
 }
 
 type RootRuntimeResult<P> = Result<

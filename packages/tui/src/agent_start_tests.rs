@@ -1,9 +1,9 @@
 //! A conversation whose agent starts slowly: what happens in which order, on a simulated clock.
 
 use super::{BcodeRuntimeMessage, BcodeRuntimeModel};
-use crate::agent_start::{AgentStart, StartedAgent};
+use crate::agent_start::{AgentStart, ChosenAgent, StartedAgent};
 use crate::chat_loop::{ChatLoopState, TuiRuntimeSettings};
-use crate::effects::TuiEffect;
+use crate::effects::{ComposerReceipt, SubmitMessageResult, TuiEffect, TuiEffectResult};
 use crate::pending_submission::PendingSubmissionState;
 use crate::session_flow::{ActiveChat, AgentCatalog, ChatSessionAttachment};
 use bcode_session_models::SessionId;
@@ -68,16 +68,48 @@ fn chat(session_id: Option<SessionId>) -> ActiveChat {
     }
 }
 
+fn chosen() -> ChosenAgent {
+    ChosenAgent {
+        label: "Example".into(),
+        model: "Large".into(),
+    }
+}
+
 /// The conversation of "Example", with no daemon behind it.
 fn starting(start: Option<AgentStart>) -> BcodeRuntimeModel {
     let mut chat = chat(None);
-    chat.app.begin_agent_start("Example".into(), "Large".into());
+    chat.app.begin_agent_start(chosen());
     let settings = TuiRuntimeSettings::bootstrap(std::path::PathBuf::from("."), &[]);
     chat.app
         .set_effective_keymap(settings.keymap().shared_registry());
     let mut state = ChatLoopState::new_access(None, None, None, false);
     state.agent_start = start;
     BcodeRuntimeModel::new(chat, settings, state)
+}
+
+/// A keyboard whose last keys are read at the very moment at which the reading stops.
+#[derive(Clone)]
+struct Keyboard {
+    root: bmux_tui_runtime::RuntimeHandle<BcodeRuntimeMessage>,
+    last: Arc<Mutex<Vec<Event>>>,
+}
+
+impl Keyboard {
+    fn new(root: &bmux_tui_runtime::RuntimeHandle<BcodeRuntimeMessage>, last: Vec<Event>) -> Self {
+        Self {
+            root: root.clone(),
+            last: Arc::new(Mutex::new(last)),
+        }
+    }
+}
+
+impl super::TerminalReader for Keyboard {
+    async fn stop(&mut self) {
+        let last = std::mem::take(&mut *self.last.lock().unwrap());
+        for event in last {
+            let _ = self.root.send_terminal(event).await;
+        }
+    }
 }
 
 fn enter() -> Event {
@@ -134,10 +166,10 @@ async fn writing_goes_on_while_a_slow_agent_starts_and_goes_along_when_it_is_rea
     let screen = Screen::default();
     let mut writer = screen.clone();
     let mut terminal = Terminal::new(&mut writer, Rect::new(0, 0, 100, 30));
-    let (input_stop, (runtime, handle)) = {
+    let (gate, (runtime, handle)) = {
         let model = starting(Some(start));
-        let input_stop = Arc::clone(&model.loop_state.input_stop);
-        (input_stop, super::runtime(&mut terminal, model))
+        let gate = Arc::clone(&model.loop_state.input_gate);
+        (gate, super::runtime(&mut terminal, model))
     };
 
     let keys = handle.clone();
@@ -157,21 +189,16 @@ async fn writing_goes_on_while_a_slow_agent_starts_and_goes_along_when_it_is_rea
         std::future::pending::<()>().await;
     };
     // The last key is read at the very moment at which reading stops.
-    let last_key = handle.clone();
-    let stop = async move {
-        last_key
-            .send_terminal(Event::Paste("notyetsent".into()))
-            .await
-            .unwrap();
-    };
-    let run = super::run_with_input(Box::pin(runtime.run()), handle, input_stop, stop);
+    let reader = Keyboard::new(&handle, vec![Event::Paste("notyetsent".into())]);
+    let read = || reader.clone();
+    let run = super::run_with_input(Box::pin(runtime.run()), &handle, &gate, read);
     let output = tokio::select! {
         output = run => output,
         () = user => unreachable!("the user waits"),
     };
     assert!(begun.elapsed() >= SLOW);
     let mut model = output.unwrap_or_else(|_| panic!("the root ends")).program;
-    assert_eq!(model.loop_state.started_agent, Some(started));
+    assert_eq!(model.loop_state.handed_over, Some(started));
     assert_eq!(waiting(&model), ["firstmessage", "secondmessage"]);
     assert_eq!(model.chat.app.composer().text(), "notyetsent");
     assert_eq!(submissions(&mut model.chat), [] as [&str; 0]);
@@ -227,57 +254,421 @@ async fn commands_for_the_agent_wait_in_the_composer() {
     drop(model);
 }
 
-#[test]
-fn waiting_messages_reach_the_agent_once_each_and_in_order() {
+/// The conversation of a started agent, over to which `texts` were handed.
+fn started(texts: &[&str]) -> BcodeRuntimeModel {
     let owner = SessionId::new();
     let mut chat = chat(Some(owner));
     chat.app.set_managed_execution(owner);
-    for text in ["one", "two", "three"] {
-        chat.app.hold_message(text.into());
+    for text in texts {
+        chat.app.hold_message((*text).into());
     }
-    let release = |chat: &mut ActiveChat| {
-        crate::composer_flow::release_waiting_message(
-            std::path::Path::new("."),
-            crate::TuiLaunchOptions::default(),
-            chat,
-        )
-    };
-    assert!(release(&mut chat));
-    assert!(!release(&mut chat), "the first is on its way");
-    assert_eq!(submissions(&mut chat), ["one"]);
-    // The agent works on the first, so its queue takes the second.
-    let sent = |chat: &ActiveChat| chat.app.staged_submission().unwrap().id().clone();
-    let first = sent(&chat);
-    chat.app.acknowledge_managed_composer(&first);
-    assert!(release(&mut chat));
-    assert_eq!(submissions(&mut chat), ["two"]);
-    let second = sent(&chat);
-    chat.app.mark_managed_queued(&second);
-    assert!(release(&mut chat));
-    assert_eq!(submissions(&mut chat), ["three"]);
-    let third = sent(&chat);
-    chat.app.acknowledge_managed_composer(&third);
-    assert!(!release(&mut chat));
-    assert_eq!(submissions(&mut chat), [] as [&str; 0]);
-    drop(chat);
+    let settings = TuiRuntimeSettings::bootstrap(std::path::PathBuf::from("."), &[]);
+    chat.app
+        .set_effective_keymap(settings.keymap().shared_registry());
+    let state = ChatLoopState::new_access(None, None, None, false);
+    // Its stream of events is open.
+    chat.event_task = Some(tokio::spawn(std::future::pending()));
+    let mut model = BcodeRuntimeModel::new(chat, settings, state);
+    nothing_happens(&mut model);
+    model
 }
 
-#[test]
-fn a_message_that_does_not_go_out_holds_back_the_later_ones() {
-    let owner = SessionId::new();
-    let mut chat = chat(Some(owner));
-    chat.app.set_managed_execution(owner);
-    chat.app.hold_message("one".into());
-    chat.app.hold_message("two".into());
-    chat.app.replace_composer_with("three");
-    assert!(chat.app.stage_waiting_message());
-    assert_eq!(chat.app.unsent_text(), "two\n\nthree");
-    let failed = chat.app.staged_submission().unwrap().id().clone();
-    chat.app.acknowledge_managed_composer(&failed);
-    chat.app.return_waiting_to_composer(Some("one"));
-    assert_eq!(chat.app.composer().text(), "one\n\ntwo\n\nthree");
-    assert!(!chat.app.has_waiting_messages());
-    drop(chat);
+/// Let the conversation do what it does after every event.
+fn nothing_happens(model: &mut BcodeRuntimeModel) {
+    model
+        .update(RuntimeEvent::Message(BcodeRuntimeMessage::Invalidations(
+            Vec::new(),
+        )))
+        .unwrap();
+}
+
+/// The agent answers for the message on its way.
+fn answer(
+    model: &mut BcodeRuntimeModel,
+    id: &bcode_session_models::SubmissionId,
+    text: &str,
+    kind: bcode_session_models::ExternalHarnessResponseKind,
+) {
+    let session_id = model.chat.attached_session_id().unwrap();
+    let mut result = SubmitMessageResult::empty(session_id);
+    result.receipt = Some(ComposerReceipt::Managed(Box::new(
+        bcode_session_models::ExternalHarnessResponse {
+            schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
+            request_id: id.0.clone(),
+            operation: bcode_harness_models::HarnessOperation::Submit,
+            kind,
+        },
+    )));
+    model
+        .update(RuntimeEvent::Message(BcodeRuntimeMessage::EffectCompleted(
+            Box::new(TuiEffectResult::SubmitMessage {
+                submission_id: id.clone(),
+                message: text.into(),
+                result: Box::new(Ok(result)),
+            }),
+        )))
+        .unwrap();
+}
+
+fn receipt(
+    id: &bcode_session_models::SubmissionId,
+    state: bcode_harness_models::HarnessDeliveryState,
+) -> bcode_session_models::ExternalHarnessResponseKind {
+    bcode_session_models::ExternalHarnessResponseKind::Receipt(
+        bcode_harness_models::HarnessReceipt {
+            submission_id: id.0.clone(),
+            attempt_id: "attempt".into(),
+            session_id: "session".into(),
+            generation: 1,
+            state,
+            native_request_id: None,
+        },
+    )
+}
+
+const REFUSED: bcode_session_models::ExternalHarnessResponseKind =
+    bcode_session_models::ExternalHarnessResponseKind::Failure(
+        bcode_harness_models::HarnessFailure::Conflict,
+    );
+
+fn on_its_way(model: &BcodeRuntimeModel) -> bcode_session_models::SubmissionId {
+    model.chat.app.staged_submission().unwrap().id().clone()
+}
+
+/// The record of the delivery reaches the conversation, which drops the row of the message.
+fn claimed(model: &mut BcodeRuntimeModel, id: &bcode_session_models::SubmissionId, text: &str) {
+    let session_id = model.chat.attached_session_id().unwrap();
+    let event = crate::managed_progress_tests::delivery_claimed(session_id, &id.0, text);
+    model.chat.app.absorb_session_event(&event);
+    assert!(
+        !model
+            .chat
+            .app
+            .pending_submissions()
+            .iter()
+            .any(|row| row.id() == id)
+    );
+    nothing_happens(model);
+}
+
+#[tokio::test]
+async fn waiting_messages_reach_the_agent_once_each_and_in_order() {
+    use bcode_harness_models::HarnessDeliveryState::{Accepted, NativeAccepted};
+    let mut model = started(&["one", "two", "three"]);
+    assert_eq!(submissions(&mut model.chat), ["one"]);
+    let first = on_its_way(&model);
+    // What the agent recorded is no answer yet; it still may refuse.
+    claimed(&mut model, &first, "one");
+    assert_eq!(submissions(&mut model.chat), [] as [&str; 0]);
+    answer(&mut model, &first, "one", receipt(&first, NativeAccepted));
+    assert_eq!(submissions(&mut model.chat), ["two"]);
+    // The agent works on the first, so its queue takes the second.
+    let second = on_its_way(&model);
+    answer(&mut model, &second, "two", receipt(&second, Accepted));
+    assert_eq!(submissions(&mut model.chat), ["three"]);
+    // One that is written now still goes behind the last of them.
+    send(&mut model, "four");
+    assert_eq!(submissions(&mut model.chat), [] as [&str; 0]);
+    let third = on_its_way(&model);
+    answer(&mut model, &third, "three", receipt(&third, Accepted));
+    assert_eq!(submissions(&mut model.chat), ["four"]);
+    drop(model);
+}
+
+#[tokio::test]
+async fn a_refused_message_holds_back_the_later_ones_and_all_come_back() {
+    // With the record of the delivery before the refusal, and without it.
+    for recorded in [true, false] {
+        let mut model = started(&["one", "two"]);
+        assert_eq!(submissions(&mut model.chat), ["one"]);
+        model
+            .update(RuntimeEvent::Terminal(Event::Paste("three".into())))
+            .unwrap();
+        let first = on_its_way(&model);
+        if recorded {
+            claimed(&mut model, &first, "one");
+        }
+        answer(&mut model, &first, "one", REFUSED);
+        assert_eq!(model.chat.app.composer().text(), "one\n\ntwo\n\nthree");
+        assert!(model.chat.app.status().contains("back in the composer"));
+        assert_eq!(model.chat.app.pending_submissions().len(), 0);
+        nothing_happens(&mut model);
+        assert_eq!(submissions(&mut model.chat), [] as [&str; 0]);
+        // Nothing blocks another choice.
+        crate::chat_loop::request_execution_picker(&mut model.chat, &mut model.loop_state);
+        assert!(!model.chat.app.status().contains("being sent"));
+        drop(model);
+    }
+}
+
+#[tokio::test]
+async fn an_uncertain_delivery_is_not_overtaken_and_blocks_nothing() {
+    let mut model = started(&["one", "two"]);
+    let first = on_its_way(&model);
+    let state = bcode_harness_models::HarnessDeliveryState::Uncertain;
+    submissions(&mut model.chat);
+    answer(&mut model, &first, "one", receipt(&first, state));
+    assert_eq!(submissions(&mut model.chat), [] as [&str; 0]);
+    assert_eq!(model.chat.app.composer().text(), "two");
+    assert!(!model.chat.app.has_waiting_messages());
+    assert!(!model.chat.app.awaits_receipt());
+    drop(model);
+}
+
+#[tokio::test]
+async fn a_message_that_only_is_prepared_still_counts_as_unsent() {
+    let mut model = started(&["one", "two"]);
+    model
+        .update(RuntimeEvent::Terminal(Event::Paste("three".into())))
+        .unwrap();
+    // Closing now stores all three, in order.
+    assert_eq!(model.chat.app.unsent_text(), "one\n\ntwo\n\nthree");
+    drop(model);
+}
+
+fn carried_out(
+    model: &mut BcodeRuntimeModel,
+    message: &str,
+    outcome: crate::slash_commands::SlashCommandOutcome,
+) {
+    model
+        .update(RuntimeEvent::Message(BcodeRuntimeMessage::EffectCompleted(
+            Box::new(TuiEffectResult::SlashCommandExecuted {
+                message: message.into(),
+                result: Ok(outcome),
+            }),
+        )))
+        .unwrap();
+}
+
+/// Type a command, which leads to `outcome`.
+fn command(
+    model: &mut BcodeRuntimeModel,
+    message: &str,
+    outcome: crate::slash_commands::SlashCommandOutcome,
+) {
+    send(model, message);
+    carried_out(model, message, outcome);
+}
+
+fn agent_ready(model: &mut BcodeRuntimeModel) {
+    model
+        .update(RuntimeEvent::Message(
+            BcodeRuntimeMessage::AgentStartSettled(Ok(StartedAgent {
+                session_id: SessionId::new(),
+                target: None,
+            })),
+        ))
+        .unwrap();
+}
+
+fn stopping(model: &BcodeRuntimeModel) -> bool {
+    let gate = &model.loop_state.input_gate;
+    gate.stopping.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn input_stopped(model: &mut BcodeRuntimeModel) {
+    model
+        .update(RuntimeEvent::Message(BcodeRuntimeMessage::InputStopped))
+        .unwrap();
+}
+
+fn open_session(model: &mut BcodeRuntimeModel, session_id: SessionId) {
+    crate::session_flow::start_switch_session(
+        &mut model.chat,
+        session_id,
+        crate::history_flow::initial_transcript_window_request(Rect::new(0, 0, 80, 24)),
+    );
+}
+
+#[tokio::test]
+async fn a_session_that_is_opened_meanwhile_wins_over_the_agent() {
+    let mut model = starting(None);
+    command(
+        &mut model,
+        "/sessions",
+        crate::slash_commands::SlashCommandOutcome::PickSession,
+    );
+    assert_eq!(model.screen, super::BcodeRuntimeScreen::SessionPicker);
+    // The agent does not break into the list of sessions.
+    agent_ready(&mut model);
+    assert!(model.loop_state.started_agent.is_some());
+    assert!(!stopping(&model));
+
+    let other = SessionId::new();
+    model
+        .update(RuntimeEvent::Terminal(Event::Key(KeyStroke::simple(
+            KeyCode::Escape,
+        ))))
+        .unwrap();
+    open_session(&mut model, other);
+    nothing_happens(&mut model);
+    assert_eq!(model.chat.viewing_session_id(), Some(other));
+    assert_eq!(model.loop_state.started_agent, None);
+    assert!(model.chat.app.status().contains("Sessions"));
+    input_stopped(&mut model);
+    assert_eq!(model.loop_state.handed_over, None);
+    assert!(!model.leaving());
+    drop(model);
+}
+
+#[tokio::test]
+async fn a_session_that_is_opened_just_before_the_handover_wins_too() {
+    let mut model = starting(None);
+    agent_ready(&mut model);
+    assert!(stopping(&model));
+    // This was typed before the reading stopped.
+    let other = SessionId::new();
+    open_session(&mut model, other);
+    model
+        .update(RuntimeEvent::Terminal(Event::Paste("for the other".into())))
+        .unwrap();
+    input_stopped(&mut model);
+    assert_eq!(model.loop_state.handed_over, None);
+    assert_eq!(model.chat.viewing_session_id(), Some(other));
+    assert_eq!(model.chat.app.composer().text(), "for the other");
+    assert!(!model.leaving());
+    // The terminal is read again.
+    let resumed = model.loop_state.input_gate.resume.notified();
+    assert!(futures_now(resumed).await, "the reading goes on");
+    drop(model);
+}
+
+/// Whether `future` is ready without waiting.
+async fn futures_now(future: impl Future<Output = ()>) -> bool {
+    tokio::select! {
+        biased;
+        () = future => true,
+        () = std::future::ready(()) => false,
+    }
+}
+
+#[tokio::test]
+async fn leaving_bcode_just_before_the_handover_wins() {
+    let mut model = starting(None);
+    agent_ready(&mut model);
+    // The command still is carried out when everything typed was handled.
+    send(&mut model, "/exit");
+    input_stopped(&mut model);
+    assert_eq!(model.loop_state.handed_over, None);
+    assert!(!stopping(&model), "the agent waits for the command");
+    carried_out(
+        &mut model,
+        "/exit",
+        crate::slash_commands::SlashCommandOutcome::Exit,
+    );
+    assert!(model.leaving());
+    input_stopped(&mut model);
+    assert_eq!(model.loop_state.handed_over, None);
+    drop(model);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_terminal_is_read_again_when_the_last_key_leads_elsewhere() {
+    let start = AgentStart::begin("Example".into(), "Large".into(), async {
+        Ok(StartedAgent {
+            session_id: SessionId::new(),
+            target: None,
+        })
+    });
+    let mut writer = Screen::default();
+    let mut terminal = Terminal::new(&mut writer, Rect::new(0, 0, 100, 30));
+    let (gate, (runtime, handle)) = {
+        let model = starting(Some(start));
+        let gate = Arc::clone(&model.loop_state.input_gate);
+        (gate, super::runtime(&mut terminal, model))
+    };
+    let begun = Arc::new(Mutex::new(0));
+    // The last key opens the list of commands, over which the conversation does not go away.
+    let palette = KeyStroke {
+        key: KeyCode::Char('p'),
+        modifiers: bmux_keyboard::Modifiers {
+            ctrl: true,
+            ..bmux_keyboard::Modifiers::NONE
+        },
+    };
+    let keyboard = Keyboard::new(&handle, vec![Event::Key(palette)]);
+    let read = || {
+        *begun.lock().unwrap() += 1;
+        keyboard.clone()
+    };
+    let user = async {
+        while *begun.lock().unwrap() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Read again. Closing the list leaves nothing in the way of the agent.
+        let escape = Event::Key(KeyStroke::simple(KeyCode::Escape));
+        handle.send_terminal(escape).await.unwrap();
+        std::future::pending::<()>().await;
+    };
+    let run = super::run_with_input(Box::pin(runtime.run()), &handle, &gate, read);
+    let output = tokio::select! {
+        output = run => output,
+        () = user => unreachable!("the user waits"),
+    };
+    let model = output.unwrap_or_else(|_| panic!("the root ends")).program;
+    assert!(model.loop_state.handed_over.is_some());
+    assert_eq!(*begun.lock().unwrap(), 2);
+    drop(model);
+}
+
+#[tokio::test]
+async fn text_without_an_agent_is_never_sent_to_another_one() {
+    let mut model = starting(None);
+    send(&mut model, "first");
+    model
+        .update(RuntimeEvent::Message(
+            BcodeRuntimeMessage::AgentStartSettled(Err("it is not signed in".into())),
+        ))
+        .unwrap();
+    // Setup, as the reason advises, and then no choice after all.
+    crate::chat_loop::request_execution_picker(&mut model.chat, &mut model.loop_state);
+    model
+        .update(RuntimeEvent::Terminal(Event::Key(KeyStroke::simple(
+            KeyCode::F(2),
+        ))))
+        .unwrap();
+    let request = model.loop_state.execution_picker.take().unwrap();
+    assert_eq!(request.draft, "first");
+    let crate::terminal_shell::Opening::Unstarted(chosen) = request.origin() else {
+        panic!("a choice still is missing");
+    };
+    drop(model);
+
+    // The conversation that opens then asks for a model on Enter and sends nothing.
+    let mut model = starting(None);
+    model.chat.app.await_agent_choice(chosen);
+    model.chat.app.replace_composer_with(&request.draft);
+    model.update(RuntimeEvent::Terminal(enter())).unwrap();
+    assert!(model.loop_state.has_model_picker());
+    assert_eq!(model.chat.app.composer().text(), "first");
+    assert_eq!(submissions(&mut model.chat), [] as [&str; 0]);
+    drop(model);
+}
+
+#[tokio::test]
+async fn the_stored_draft_does_not_double_a_waiting_message() {
+    let mut model = starting(None);
+    let draft_read = |model: &mut BcodeRuntimeModel, draft: &str| {
+        model
+            .update(RuntimeEvent::Message(BcodeRuntimeMessage::EffectCompleted(
+                Box::new(TuiEffectResult::DraftStatusLoaded {
+                    daemon_connected: true,
+                    model: None,
+                    composer_draft: Some(draft.into()),
+                    error: None,
+                }),
+            )))
+            .unwrap();
+    };
+    draft_read(&mut model, "from last time");
+    assert_eq!(model.chat.app.composer().text(), "from last time");
+    model.update(RuntimeEvent::Terminal(enter())).unwrap();
+    assert_eq!(waiting(&model), ["from last time"]);
+    // Clearing the theme reads the configuration and the draft again.
+    draft_read(&mut model, "from last time");
+    assert_eq!(model.chat.app.composer().text(), "");
+    drop(model);
 }
 
 #[tokio::test]

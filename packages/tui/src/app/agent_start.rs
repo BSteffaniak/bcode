@@ -2,27 +2,50 @@
 //! that wait for the agent.
 
 use super::BmuxApp;
+use crate::agent_start::ChosenAgent;
 
 /// An external agent that was chosen for this conversation and has no session yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartingAgent {
-    /// Name of the agent, such as "Claude Code".
-    pub label: String,
-    /// Name of the chosen model.
-    pub model: String,
+    /// The agent and its model.
+    pub chosen: ChosenAgent,
     /// The start did not succeed. Nothing is sent until another choice is made.
     pub failed: bool,
+    /// The stored draft was read. From then on it only repeats what was written here.
+    draft_read: bool,
 }
 
 impl BmuxApp {
-    /// Show that `label` starts with `model`.
-    pub fn begin_agent_start(&mut self, label: String, model: String) {
-        self.set_status(format!("{label} is starting. You can write already."));
+    /// Show that `chosen` starts.
+    pub fn begin_agent_start(&mut self, chosen: ChosenAgent) {
+        self.set_status(format!(
+            "{} is starting. You can write already.",
+            chosen.label
+        ));
         self.starting_agent = Some(StartingAgent {
-            label,
-            model,
+            chosen,
             failed: false,
+            draft_read: false,
         });
+    }
+
+    /// Open without a session after `chosen` could not be used: a model is chosen before anything
+    /// is sent.
+    pub fn await_agent_choice(&mut self, chosen: ChosenAgent) {
+        self.starting_agent = Some(StartingAgent {
+            chosen,
+            failed: true,
+            draft_read: false,
+        });
+        self.set_status("Nothing is running here. Choose a model with /model.".to_owned());
+    }
+
+    /// Whether the stored draft that just was read may be shown. While an agent starts, only the
+    /// first one: a later one holds the messages that wait, or an earlier state of them.
+    pub fn accepts_stored_draft(&mut self) -> bool {
+        self.starting_agent
+            .as_mut()
+            .is_none_or(|agent| !std::mem::replace(&mut agent.draft_read, true))
     }
 
     /// The agent that starts, or could not start, here.
@@ -71,7 +94,7 @@ impl BmuxApp {
         };
         let message = format!(
             "{} did not start: {reason}{end} Your text is kept. Choose a model with /model.",
-            agent.label
+            agent.chosen.label
         );
         self.return_waiting_to_composer(None);
         self.set_status(message.clone());
@@ -87,6 +110,36 @@ impl BmuxApp {
     #[must_use]
     pub fn has_waiting_messages(&self) -> bool {
         self.pending_submissions.waiting().next().is_some()
+    }
+
+    /// Whether a message that waited is on its way and the agent has not answered yet.
+    #[must_use]
+    pub const fn awaits_receipt(&self) -> bool {
+        self.pending_submissions.released().is_some()
+    }
+
+    /// The agent answered for `id`, or never will: a later message may go out.
+    pub fn settle_released(&mut self, id: &bcode_session_models::SubmissionId) {
+        self.pending_submissions.settle_released(id);
+    }
+
+    /// Whether something was sent here that certainly nobody received.
+    #[must_use]
+    pub fn has_unsent_messages(&self) -> bool {
+        self.has_waiting_messages() || self.unsent_released().is_some()
+    }
+
+    /// The message on its way, as long as it only is prepared.
+    fn unsent_released(&self) -> Option<&str> {
+        let id = self.pending_submissions.released()?;
+        if self.managed_composer.requests.contains_key(&id.0) {
+            return None;
+        }
+        self.pending_submissions
+            .items()
+            .iter()
+            .find(|item| item.id() == id)
+            .map(super::PendingSubmission::text)
     }
 
     /// Take every waiting message, oldest first.
@@ -130,10 +183,11 @@ impl BmuxApp {
     #[must_use]
     pub fn unsent_text(&self) -> std::borrow::Cow<'_, str> {
         let composer = self.composer().text();
-        if !self.has_waiting_messages() {
+        if !self.has_unsent_messages() {
             return composer.into();
         }
-        let mut texts: Vec<&str> = self.pending_submissions.waiting().collect();
+        let mut texts: Vec<&str> = self.unsent_released().into_iter().collect();
+        texts.extend(self.pending_submissions.waiting());
         if !composer.trim().is_empty() {
             texts.push(composer);
         }
