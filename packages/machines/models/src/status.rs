@@ -163,6 +163,9 @@ pub struct AgentStatus {
     pub directory: Option<String>,
     /// What it does.
     pub state: AgentState,
+    /// When it began, by the machine's clock. Absent when its Bcode does not tell.
+    #[serde(default)]
+    pub created_at_ms: Option<u64>,
     /// When it last did something, by the machine's clock.
     pub last_activity_ms: u64,
     /// The beginning of what the agent said last.

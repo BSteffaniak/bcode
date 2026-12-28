@@ -2,10 +2,10 @@
 source: packages/machines-ui/tests/screens.rs
 expression: screen(&mut panel)
 ---
- Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known  ? 2 ✗ 1 ! 1 ◌ 1                          ● live
+ Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known  ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1                      ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
 ┌ 10 machines, 9 on, by state ─────────────────────┤ ▾ ⤢ ├─┐┌ Conversation │ Work │ Load │ Machine │ Costs ────── cart ┐
-│ needs somebody 5                                         ││ ? needs you  Fix the cart total                          │
+│ needs somebody 6                                         ││ ? needs you  Fix the cart total                          │
 │  ? cart                                     needs you 4m ││ claude-code · opus · fix/cart · ~/shop                   │
 │    shell: cargo publish --dry-run --package shop-cart · …││ boat.dev · rust · 4 cpu · stops in 3h 20m                │
 │  ? tests                                    needs you 4m ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%│
@@ -16,13 +16,13 @@ expression: screen(&mut panel)
 │    connection timed out · 3h left · fix/old              ││ ╰───────────────────────────────────────────────────────╯│
 │  ◌ docs                                       silent 25m ││ Earlier: o opens the whole session                       │
 │    cargo doc · 3h le╭ Copy files: cart ────────────────────────────────────────────────────────╮                     │
-│ working 2           │  Which way                                                               │                     │
-│  ● duo              │   to the machine   from the machine                                      │ sum first and round │
-│    2 agents · 3h lef│  File or directory *                                                     │es.                  │
-│    ● Add a search fi│  ┌────────────────────────────────────────────────────────────────────┐  │                     │
-│    Edit src/search.r│  │ On a machine it begins at the home directory there                 │  │                     │
-│    ✓ Review the API │  └────────────────────────────────────────────────────────────────────┘  │                     │
-│    fix/done         │  Where to put it                                                         │                     │
+│  ● duo              │  Which way                                                               │                     │
+│    2 agents · 3h lef│   to the machine   from the machine                                      │ sum first and round │
+│    ● Add a search fi│  File or directory *                                                     │es.                  │
+│    Edit src/search.r│  ┌────────────────────────────────────────────────────────────────────┐  │                     │
+│    ✓ Review the API │  │ On a machine it begins at the home directory there                 │  │                     │
+│    fix/done         │  └────────────────────────────────────────────────────────────────────┘  │                     │
+│ working 1           │  Where to put it                                                         │                     │
 │  ● search           │  ┌────────────────────────────────────────────────────────────────────┐  │                     │
 │    Edit src/search.r│  │ Empty: the home directory there, or the current one here           │  │                     │
 │ without work 2      │  └────────────────────────────────────────────────────────────────────┘  │.                    │

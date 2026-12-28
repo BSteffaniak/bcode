@@ -261,7 +261,8 @@ pub fn rows(
             let machine = &fleet.machines[*index];
             // One that waits for a limit goes on by itself, whatever its state is called.
             let rests = !machine.needs_somebody();
-            (rests, machine.standing(), machine.name.clone())
+            let standing = machine.needs().unwrap_or_else(|| machine.standing());
+            (rests, standing, machine.name.clone())
         });
         rows.push(Row::Group {
             label,
@@ -329,14 +330,13 @@ pub fn uses(fleet: &Fleet) -> Vec<(MachineUse, usize)> {
         .collect()
 }
 
-/// How many machines need somebody, by their state.
+/// How many machines need somebody, by the most urgent reason of each.
 pub fn needing(fleet: &Fleet) -> Vec<(Standing, usize)> {
     Standing::ALL
         .into_iter()
         .map(|standing| {
             let machines = fleet.machines.iter();
-            let such = machines
-                .filter(|machine| machine.standing() == standing && machine.needs_somebody());
+            let such = machines.filter(|machine| machine.needs() == Some(standing));
             (standing, such.count())
         })
         .filter(|(_, count)| *count > 0)

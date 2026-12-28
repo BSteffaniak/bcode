@@ -2,7 +2,7 @@
 source: packages/machines-ui/tests/screens.rs
 expression: screen(&mut panel)
 ---
- Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known   ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent                                            ● live
+ Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known   ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished                             ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
 ┌ Conversation │ Work │ Machine │ Costs ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── tests ─┤ ▾ ⤡ × ├─┐
 │ ? needs you  Speed up the tests                                                                                                                                                  │

@@ -2,9 +2,9 @@
 source: packages/machines-ui/tests/screens.rs
 expression: "screen(&mut cart((width, height)))"
 ---
-● 3 ○ 5 ■ 1 ~ 1 ? 2 ✗ 1 ! 1 ◌ 1  ● live
+● 3 ○ 5 ■ 1 ~ 1 ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1
  boat.dev 38h left, lasts 7.7h  │  Your…
- needs somebody 5                      ┃
+ needs somebody 6                      ┃
   ? cart                  needs you 4m ┃
     shell: cargo publish --dry-run --p…┃
   ? tests                 needs you 4m ┃
@@ -15,10 +15,10 @@ expression: "screen(&mut cart((width, height)))"
     connection timed out · 3h left · f…┃
   ◌ docs                    silent 25m ┃
     cargo doc · 3h left · fix/docs     │
- working 2                             │
   ● duo                        working │
     2 agents · 3h left                 │
     ● Add a search field    working 4m │
     Edit src/search.rs · fix/search    │
     ✓ Review the API       finished 4m │
+    fix/done                           │
  for cart │ : all actions · ? help · a …

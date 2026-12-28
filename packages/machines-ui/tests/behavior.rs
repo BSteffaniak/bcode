@@ -1722,6 +1722,30 @@ fn what_is_history_needs_nobody() {
 }
 
 #[test]
+fn a_failure_beside_an_agent_that_works_needs_somebody() {
+    let mut machines = ["beside", "works"].map(machine);
+    machines[0].agents = vec![
+        agent("goes-on", "Goes on", Doing::Working),
+        agent("broke", "Broke", Doing::Failed),
+    ];
+    machines[1].agents = vec![agent("busy", "Busy", Doing::Working)];
+    let mut fleet = fleet(machines.to_vec());
+    // It ended while the other one worked already.
+    fleet.machines[0].agents[1].relevance = Relevance::Ended;
+    let mut panel = Panel::with(fleet, WIDE);
+    let text = panel.text();
+    for told in ["needs somebody 1", "● 2 working", "✗ 1 failed", "✗ Broke"] {
+        assert!(text.contains(told), "{told}: {text}");
+    }
+    // What works matters most, and what is looked for is the failure rather than the machine.
+    assert_eq!(panel.ui.selected_agent().unwrap().id, "goes-on");
+    for _ in 0..2 {
+        panel.keys("n");
+        assert_eq!(panel.ui.selected_agent().unwrap().id, "broke");
+    }
+}
+
+#[test]
 fn one_that_goes_on_by_itself_after_a_limit_is_among_those_that_work() {
     let mut machines = ["asks", "limited", "works"].map(machine);
     for (machine, doing) in

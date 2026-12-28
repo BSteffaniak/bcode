@@ -13,7 +13,7 @@ use bcode_machines_ui::{
         Abilities, Ability, AgentStatus, Allowance, Ask, AskKind, Checkout, Choice, Choices,
         Command, Configured, Conversation, Credential, Doing, Ending, Entry, Fleet, Life,
         MachineKey, MachineStatus, Notes, ProviderState, ProviderStatus, Question, Reach,
-        Relevance, Replaced, Sample, SessionKey, Snapshot, Speaker, Turn, Usage, relevance,
+        Relevance, Replaced, Sample, SessionKey, Snapshot, Speaker, Usage,
     },
 };
 use bmux_keyboard::parse_key_stroke;
@@ -673,22 +673,20 @@ pub fn providers() -> Vec<ProviderStatus> {
     ]
 }
 
-/// Tell how much each agent matters beside the others, as a host does. They come newest first.
+/// Tell how much each agent matters, as a host does. They come newest first, and each began after those
+/// below it had ended.
 pub fn weigh(machine: &mut MachineStatus) {
-    let turns: Vec<_> = (machine.agents.iter())
-        .map(|agent| {
-            let turn = match agent.doing {
-                Doing::NeedsAnswer => Turn::Waits,
-                Doing::Silent => Turn::Silent,
-                Doing::Working => Turn::Works,
-                Doing::Idle => Turn::None,
-                _ => Turn::Ended,
-            };
-            (turn, false)
-        })
-        .collect();
-    for (agent, relevance) in machine.agents.iter_mut().zip(relevance(&turns)) {
-        agent.relevance = relevance;
+    let mut followed = false;
+    for agent in &mut machine.agents {
+        agent.relevance = match agent.doing {
+            Doing::NeedsAnswer => Relevance::Waits,
+            Doing::Silent => Relevance::Silent,
+            Doing::Working => Relevance::Works,
+            _ if followed => Relevance::Past,
+            Doing::Idle => Relevance::Unused,
+            _ => Relevance::Ended,
+        };
+        followed |= agent.doing != Doing::Idle;
     }
     machine.agents.sort_by_key(|agent| agent.relevance);
 }

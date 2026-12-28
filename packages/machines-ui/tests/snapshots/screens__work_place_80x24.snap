@@ -2,7 +2,7 @@
 source: packages/machines-ui/tests/screens.rs
 expression: screen(&mut panel)
 ---
- Machines ● 3 working ○ 5 no work ■ 1 off ~ 1 not known ? 2 ✗ 1 ! 1 ◌ 1  ● live
+● 3 working ○ 5 no work ■ 1 off ~ 1 not known ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1        ● live
  b╭ Start work at boat.dev · small ──────────────────────────────────────────╮a…
   │  price not known · ends by itself after 2h                               │k
  n│  What is to be done?                                                   ┃ │
@@ -12,10 +12,10 @@ expression: screen(&mut panel)
   │  Where                                                                 ┃ │
   │  A new machine                                                         ┃ │
   │    boat.dev · as configured                                    38h left┃ │
- w│    boat.dev · default, 4 processors, 8 GB                              ┃ │
+  │    boat.dev · default, 4 processors, 8 GB                              ┃ │
   │  › boat.dev · small, 2 processors, 4 GB, at half the rate              ┃ │
   │    boat.dev · large, 8 processors, 16 GB, at twice the rate, on larger ┃ │
-  │    plans                                                               │ │
+ w│    plans                                                               │ │
   │    boat.dev · xlarge, 16 processors, 32 GB, at 5.6 times the rate, on  │ │%
   │    the largest plans                                                   │ │
  w│    GitHub Actions · as configured                       price not known│ │

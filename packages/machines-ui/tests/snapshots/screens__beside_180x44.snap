@@ -2,21 +2,21 @@
 source: packages/machines-ui/tests/screens.rs
 expression: screen(&mut panel)
 ---
- Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known   ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent                                            ● live
+ Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known   ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished                             ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
 ┌ 10 machines, 9 on, by state ───────────────────────────────────┤ ▾ ⤢ ├─┐┌ Load ─────────────────── tests ┐┌ Conversation │ Work │ Machine…─┐┌ Fix the cart total ────────── cart ┐
 │  Machine             State       Now                   For  Left  Disk ││ ? needs you  Speed up the tests││ State       running            ││ ? needs you  Fix the cart total    │
-│ needs somebody 5                                                       ││ claude-code · opus · fix/tests…││ Provider    boat.dev           ││ claude-code · opus · fix/cart · ~/…│
+│ needs somebody 6                                                       ││ claude-code · opus · fix/tests…││ Provider    boat.dev           ││ claude-code · opus · fix/cart · ~/…│
 │  ? cart              needs you   shell: cargo publis…   4m    3h       ││ boat.dev · rust · 4 cpu · stop…││ Identifier  tests              ││ boat.dev · rust · 4 cpu · stops in…│
 │  ? tests             needs you   Which database shou…   4m    3h       ││ load 41%  memory 37%  disk 35% ││ Size        4 cpu              ││ ? shell: cargo publish --dry-run -…│
 │  ✗ login             failed      the model is overlo…   4m    3h       ││ ╭─────────────────────────────╮││ Profile     rust               ││                                    │
 │  ! far               no contact  connection timed out   4m    3h       ││ │ ? Question 1 of 2           │││ Layers      rust, docker       ││ Earlier: o opens the whole session │
 │  ◌ docs              silent      cargo doc             25m    3h       ││ │ Which database should the   │││ Repository  example/shop       ││ › Please fix the total of the      │
-│                                                                        ││ │ tests use?                  │││ Stops in    3h 20m             ││   cart.                            │
-│ working 2                                                              ││ │ 1 SQLite  fast and in       │││ Session     tests              ││                                    │
-│  ● duo               working     2 agents                     3h       ││ │ memory                      │││ Directory   ~/shop             ││ ● The total rounds each line. I    │
-│    ● Add a search …  working     Edit src/search.rs     4m             ││ │ 2 Postgres  as in           │││                                ││   will sum first and round once at │
-│    ✓ Review the API  finished                           4m             ││ │ production                  │││                                ││   the end, as the invoice does.    │
+│  ● duo               working     2 agents                     3h       ││ │ tests use?                  │││ Stops in    3h 20m             ││   cart.                            │
+│    ● Add a search …  working     Edit src/search.rs     4m             ││ │ 1 SQLite  fast and in       │││ Session     tests              ││                                    │
+│    ✓ Review the API  finished                           4m             ││ │ memory                      │││ Directory   ~/shop             ││ ● The total rounds each line. I    │
+│                                                                        ││ │ 2 Postgres  as in           │││                                ││   will sum first and round once at │
+│ working 1                                                              ││ │ production                  │││                                ││   the end, as the invoice does.    │
 │  ● search            working     Edit src/search.rs     4m    3h   93% ││ │ or answer in your own words…│││                                ││                                    │
 │                                                                        ││ ╰─────────────────────────────╯││                                ││ ▸ Read src/cart.rs                 │
 │ without work 2                                                         ││ Load  41% of its processors    ││                                ││ ▸ Edit src/cart.rs                 │

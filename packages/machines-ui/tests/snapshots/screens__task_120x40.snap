@@ -2,10 +2,10 @@
 source: packages/machines-ui/tests/screens.rs
 expression: screen(&mut panel)
 ---
- Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known  ? 2 ✗ 1 ! 1 ◌ 1                          ● live
+ Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known  ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1                      ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
 ┌ 10 machines, 9 on, by state ─────────────────────┤ ▾ ⤢ ├─┐┌ Conversation │ Work │ Load │ Machine │ Costs ────── cart ┐
-│ needs somebody 5                                         ││ ? needs you  Fix the cart total                          │
+│ needs somebody 6                                         ││ ? needs you  Fix the cart total                          │
 │  ? cart                                     needs you 4m ││ claude-code · opus · fix/cart · ~/shop                   │
 │    shell: cargo publish --dry-run --package shop-cart · …││ boat.dev · rust · 4 cpu · stops in 3h 20m                │
 │  ? tests                                    needs you 4m ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%│
@@ -16,13 +16,13 @@ expression: screen(&mut panel)
 │    connection timed │  ┌────────────────────────────────────────────────────────────────────┐  │────────────────────╯│
 │  ◌ docs             │  │ Empty: Bcode opens there                                           │  │                     │
 │    cargo doc · 3h le│  └────────────────────────────────────────────────────────────────────┘  │                     │
-│ working 2           │  Where                                                                   │                     │
-│  ● duo              │  A new machine                                                           │ sum first and round │
-│    2 agents · 3h lef│    boat.dev                                                    38h left  │es.                  │
-│    ● Add a search fi│    GitHub Actions                                   run `gh auth login`  │                     │
-│    Edit src/search.r│  A machine that you have                                                 │                     │
-│    ✓ Review the API │    login · boat.dev, idle                                       3h left  │                     │
-│    fix/done         │    tower · Your computers, idle                                          │                     │
+│  ● duo              │  Where                                                                   │                     │
+│    2 agents · 3h lef│  A new machine                                                           │ sum first and round │
+│    ● Add a search fi│    boat.dev                                                    38h left  │es.                  │
+│    Edit src/search.r│    GitHub Actions                                   run `gh auth login`  │                     │
+│    ✓ Review the API │  A machine that you have                                                 │                     │
+│    fix/done         │    login · boat.dev, idle                                       3h left  │                     │
+│ working 1           │    tower · Your computers, idle                                          │                     │
 │  ● search           │  › cart · boat.dev, an agent works there                        3h left  │                     │
 │    Edit src/search.r│    docs · boat.dev, an agent works there                        3h left  │                     │
 │ without work 2      │    duo · boat.dev, an agent works there                         3h left  │.                    │

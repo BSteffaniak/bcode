@@ -2,21 +2,21 @@
 source: packages/machines-ui/tests/screens.rs
 expression: "screen(&mut cart((width, height)))"
 ---
- Machines ● 3 working ○ 5 no work ■ 1 off ~ 1 not known ? 2 ✗ 1 ! 1 ◌ 1  ● live
+● 3 working ○ 5 no work ■ 1 off ~ 1 not known ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1        ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
 ┌ 10 machines, 9 on, by state ─────────────────────────────────────────┤ ▾ ⤢ ├─┐
 │  Machine                State       Now                      For  Left  Disk │
-│ needs somebody 5                                                             │
+│ needs somebody 6                                                             │
 │  ? cart                 needs you   shell: cargo publish -…   4m    3h       │
 │  ? tests                needs you   Which database should …   4m    3h       │
 │  ✗ login                failed      the model is overloaded   4m    3h       │
 │  ! far                  no contact  connection timed out      4m    3h       │
 │  ◌ docs                 silent      cargo doc                25m    3h       │
-│                                                                              │
-│ working 2                                                                    │
 │  ● duo                  working     2 agents                        3h       │
 │    ● Add a search fie…  working     Edit src/search.rs        4m             │
 │    ✓ Review the API     finished                              4m             │
+│                                                                              │
+│ working 1                                                                    │
 │  ● search               working     Edit src/search.rs        4m    3h   93% │
 │                                                                              │
 │ without work 2                                                               │

@@ -2,10 +2,10 @@
 source: packages/machines-ui/tests/screens.rs
 expression: screen(&mut panel)
 ---
- Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known  ? 2 ✗ 1 ! 1 ◌ 1                          ● live
+ Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known  ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1                      ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
 ┌ 10 machines, 9 on, by state ─────────────────────┤ ▾ ⤢ ├─┐┌ Conversation │ Work │ Load │ Machine │ Costs ────── cart ┐
-│ needs somebody 5                                         ││ ? needs you  Fix the cart total                          │
+│ needs somebody 6                                         ││ ? needs you  Fix the cart total                          │
 │  ? cart                                     needs you 4m ││ claude-code · opus · fix/cart · ~/shop                   │
 │    shell: cargo publish --dry-run --package shop-cart · …││ boat.dev · rust · 4 cpu · stops in 3h 20m                │
 │  ? tests                                    needs you 4m ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%│
@@ -16,13 +16,13 @@ expression: screen(&mut panel)
 │    connection timed out · 3h left · fix/old              ││ ╰───────────────────────────────────────────────────────╯│
 │  ◌ docs                                       silent 25m ││ Earlier: o opens the whole session                       │
 │    cargo doc · 3h left · fix/docs                        ││ › Please fix the total of the cart.                      │
-│ working 2                                                ││                                                          │
-│  ● duo                                           working ││ ● The total rounds each line. I will sum first and round │
-│    2 agents · 3h left                                    ││   once at the end, as the invoice does.                  │
-│    ● Add a search fi╭ Add layers to cart ──────────────────────────────────────────────────────╮                     │
-│    Edit src/search.r│  Layers                                                                  │                     │
-│    ✓ Review the API │  › ☐ node  installs node                                                 │                     │
-│    fix/done         │                                                                          │                     │
+│  ● duo                                           working ││                                                          │
+│    2 agents · 3h left                                    ││ ● The total rounds each line. I will sum first and round │
+│    ● Add a search field                       working 4m ││   once at the end, as the invoice does.                  │
+│    Edit src/search.r╭ Add layers to cart ──────────────────────────────────────────────────────╮                     │
+│    ✓ Review the API │  Layers                                                                  │                     │
+│    fix/done         │  › ☐ node  installs node                                                 │                     │
+│ working 1           │                                                                          │                     │
 │  ● search           │   Add   Leave                                                            │                     │
 │    Edit src/search.r╰──────────────────────────────────────────────────────────────────────────╯                     │
 │ without work 2                                           ││ ● One test expected the old rounding.                    │

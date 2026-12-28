@@ -136,9 +136,13 @@ mod tests {
             agent(Doing::Working, Relevance::Works),
         ];
         assert_eq!(machine.standing(), Standing::Working);
-        assert!(!machine.needs_somebody());
+        // It works, and somebody should look at what is done.
+        assert_eq!(machine.needs(), Some(Standing::Finished));
+        machine.agents.push(agent(Doing::Failed, Relevance::Ended));
+        assert_eq!(machine.needs(), Some(Standing::Failed));
+        assert_eq!(machine.standing(), Standing::Working);
         assert_eq!(machine.used(), MachineUse::Works);
-        assert_eq!(machine.present_agents().count(), 2);
+        assert_eq!(machine.present_agents().count(), 3);
         machine.reach = Reach::Unreachable("no route".to_owned());
         assert_eq!(machine.standing(), Standing::Unreachable);
         assert!(machine.needs_somebody());
@@ -177,6 +181,15 @@ mod tests {
         assert_eq!(machine.used(), MachineUse::WithoutWork);
         machine.agents_unknown = true;
         assert_eq!(machine.used(), MachineUse::Unknown);
+        machine.agents_unknown = false;
+        machine.agents = vec![
+            agent(Doing::Finished, Relevance::Ended),
+            agent(Doing::Unknown, Relevance::Past),
+        ];
+        assert_eq!(machine.used(), MachineUse::Unknown, "that one may work");
+        machine.agents.push(agent(Doing::Working, Relevance::Works));
+        assert_eq!(machine.used(), MachineUse::Works);
+        machine.agents.clear();
         machine.life = Life::Starting;
         assert_eq!(machine.used(), MachineUse::WithoutWork);
     }

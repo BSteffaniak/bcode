@@ -220,14 +220,20 @@ fn machine(key: &MachineKey, one: &One, existing: bool, now: u64) -> MachineStat
         left_alone_since: one.left_alone_since(),
         left_alone: one.leave.clone().filter(|_| runs),
         agents: look.filter(|_| runs).map_or_else(Vec::new, |look| {
-            shown(&look.agents)
+            // Its clock may be another.
+            let there = now.saturating_add_signed(-one.found.ahead) * 1000;
+            shown(&look.agents, there)
                 .map(|(relevance, told)| AgentStatus {
                     relevance,
                     ..agent(&one.found, told, now)
                 })
                 .collect()
         }),
-        agents_unknown: look.is_some_and(|look| runs && look.agents_unknown),
+        agents_unknown: look.filter(|_| runs).is_some_and(|look| {
+            // Also when that agent is too old to be shown.
+            let mut agents = look.agents.iter();
+            look.agents_unknown || agents.any(|agent| agent.state == AgentState::Unknown)
+        }),
         checkouts: look.map_or_else(Vec::new, |look| {
             look.checkouts
                 .iter()
@@ -277,9 +283,9 @@ pub fn usage(resources: &MachineResources) -> Option<Usage> {
 
 /// The agents to show, those that matter most now first: every one that is not history, and the
 /// newest of the others that a person began.
-fn shown(agents: &[Told]) -> impl Iterator<Item = (Relevance, &Told)> {
+fn shown(agents: &[Told], now_ms: u64) -> impl Iterator<Item = (Relevance, &Told)> {
     let mut left = MOST_AGENTS;
-    by_relevance(agents)
+    by_relevance(agents, now_ms)
         .into_iter()
         .filter(move |(relevance, agent)| {
             let present = *relevance != Relevance::Past;

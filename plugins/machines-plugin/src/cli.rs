@@ -4141,11 +4141,13 @@ async fn list(providers: &Providers<'_>, settings: &Settings, json: bool) -> Res
         kept.get(&key).copied()
     };
     if json {
+        let now_ms = current_unix_timestamp_ms();
         let machines: Vec<_> = machines
             .iter()
             .map(|(provider, machine, look)| {
-                let agent =
-                    (look.as_ref()).and_then(|look| overview::present(look).first().copied());
+                let agent = look
+                    .as_ref()
+                    .and_then(|look| overview::present(look, now_ms).first().copied());
                 serde_json::json!({
                     "provider": provider.info.provider_id,
                     "machine": machine,
@@ -4227,24 +4229,33 @@ fn with_looks<'a, 'b>(
             (provider, machine, look.flatten())
         })
         .collect();
+    let now_ms = current_unix_timestamp_ms();
     machines.sort_by_cached_key(|(_, machine, look)| {
-        let urgency = overview::urgency(machine, look.is_none(), look.as_ref());
+        let urgency = overview::urgency(machine, look.is_none(), look.as_ref(), now_ms);
         (urgency, crate::choose::natural(&machine.name))
     });
     machines
 }
 
-/// What the agent that matters most did at this look.
+/// What the agent that matters most did at this look, and the most urgent other one if that is more
+/// urgent, such as one that failed while another works.
 fn did(look: &MachineLook) -> String {
-    let agent = overview::present(look).first().copied();
-    let does = agent.map_or("no agent", |agent| overview::word(&agent.state));
-    let does = if agent.is_none() && look.agents_unknown {
-        "unknown"
-    } else {
-        does
+    let now = current_unix_timestamp_ms();
+    let agents = overview::present(look, now);
+    let does = match (
+        agents.first(),
+        agents.iter().min_by_key(|one| one.state.urgency()),
+    ) {
+        (Some(first), Some(urgent)) if urgent.state.urgency() < first.state.urgency() => {
+            let [first, urgent] = [first, urgent].map(|agent| overview::word(&agent.state));
+            format!("{first} and {urgent}")
+        }
+        (Some(first), _) => overview::word(&first.state).to_owned(),
+        _ if look.agents_unknown => "unknown".to_owned(),
+        _ => "no agent".to_owned(),
     };
-    let age = current_unix_timestamp_ms().saturating_sub(look.observed_at_ms);
-    format!(", {does} {} ago", overview::span(age))
+    let age = overview::span(now.saturating_sub(look.observed_at_ms));
+    format!(", {does}, seen {age} ago")
 }
 
 /// What this computer knows about a machine beside its state: when it starts again, and what could

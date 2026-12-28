@@ -143,6 +143,7 @@ async fn a_machine_whose_bcode_cannot_tell_is_no_machine_without_agents() {
 fn a_newer_bcode_is_understood_as_far_as_possible() {
     let mut ask = asking("Tabs", "p1", "Run ls");
     ask.working_directory = Some("/home/me/web".into());
+    ask.created_at_ms = Some(7);
     let mut newer = serde_json::to_value(working("Docs")).expect("session");
     newer["glance"]["activity"]["states"] = serde_json::json!(["dreaming"]);
     newer["glance"]["work"]["outcome"] = serde_json::json!({"outcome": "dreamt"});

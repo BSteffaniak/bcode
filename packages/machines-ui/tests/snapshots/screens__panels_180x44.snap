@@ -2,21 +2,21 @@
 source: packages/machines-ui/tests/screens.rs
 expression: screen(&mut panel)
 ---
- Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known   ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent                                            ● live
+ Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known   ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished                             ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
 ┌ 10 machines, 9 on, by state ───────────────────────────────────────────────────────────┐┌ Conversation │ Work │ Load │ Machine │ Costs ──────────────────────── tests ─┤ ▾ ⤢ × ├─┐
 │  Machine                     State       Now                           For  Left  Disk ││ ? needs you  Speed up the tests                                                        │
-│ needs somebody 5                                                                       ││ claude-code · opus · fix/tests · ~/shop                                                │
+│ needs somebody 6                                                                       ││ claude-code · opus · fix/tests · ~/shop                                                │
 │  ? cart                      needs you   shell: cargo publish --dry-…   4m    3h       ││ boat.dev · rust · 4 cpu · stops in 3h 20m                                              │
 │  ? tests                     needs you   Which database should the t…   4m    3h       ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%                              │
 │  ✗ login                     failed      the model is overloaded        4m    3h       ││ ╭─────────────────────────────────────────────────────────────────────────────────────╮│
 │  ! far                       no contact  connection timed out           4m    3h       ││ │ ? Question 1 of 2                                                                   ││
 │  ◌ docs                      silent      cargo doc                     25m    3h       ││ │ Which database should the tests use?                                                ││
-│                                                   ╭ Panels ──────────────────────────────────────────────────────────────────╮                                                  ││
-│ working 2                                         │  ┌─────────────────────────────────────────────────────────────────────┐ │                                                  ││
-│  ● duo                       working     2 agents │  │ type to find an action                                              │ │                                                  ││
-│    ● Add a search field      working     Edit src/│  └─────────────────────────────────────────────────────────────────────┘ │──────────────────────────────────────────────────╯│
-│    ✓ Review the API          finished             │   Keep this conversation in a panel of its own                        w  │ry.                                                │
+│  ● duo                       working     2 agents ╭ Panels ──────────────────────────────────────────────────────────────────╮                                                  ││
+│    ● Add a search field      working     Edit src/│  ┌─────────────────────────────────────────────────────────────────────┐ │                                                  ││
+│    ✓ Review the API          finished             │  │ type to find an action                                              │ │                                                  ││
+│                                                   │  └─────────────────────────────────────────────────────────────────────┘ │──────────────────────────────────────────────────╯│
+│ working 1                                         │   Keep this conversation in a panel of its own                        w  │ry.                                                │
 │  ● search                    working     Edit src/│   Show the conversation                                            ^w 2  │                                                   │
 │                                                   │   Show the load: processor, memory and disk                        ^w 4  │                                                   │
 │ without work 2                                    │   Show what the machine is                                         ^w 5  │                                                   │

@@ -308,6 +308,7 @@ fn agent(session: SessionStatus, observed_at_ms: u64) -> AgentStatus {
         directory: (session.working_directory)
             .map(|directory| directory.to_string_lossy().into_owned()),
         state,
+        created_at_ms: session.created_at_ms,
         last_activity_ms,
         last_text: glance.work.last_text,
         harness: glance.work.harness,
@@ -390,6 +391,7 @@ fn earlier(output: &str) -> Vec<AgentStatus> {
             state: activities
                 .get(&session.id)
                 .map_or(AgentState::Unknown, |states| earlier_state(states)),
+            created_at_ms: Some(session.created_at_ms),
             last_activity_ms: session.updated_at_ms,
             last_text: None,
             harness: None,

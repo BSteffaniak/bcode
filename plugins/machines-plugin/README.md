@@ -234,17 +234,20 @@ asks, why it failed or what it said last.
 
 `status`, `list` and the control panel go by one rule. Of the agents of a machine, first comes one that waits for
 an answer, however long already, then one that is silent, then one that works, and then the newest that ended.
-The first of them is what the machine shows, and by it the machines are sorted.
+The first of them is what the machine shows. The machines are sorted by the most urgent of those that count.
 
-An agent that ended is history once a newer one followed on the same machine, also when it failed. History needs
-nobody: `status` leaves it out, and the panel has it under "older". An agent that others began only counts when
-it asks something, or works while none that a person began does.
+An agent that ended is history once another one began on the same machine after that, also when it failed. History
+needs nobody: `status` leaves it out, and the panel has it under "older". One that ended while another worked
+beside it still counts, so that a machine can be working and need somebody. An older Bcode there does not tell when
+agents began: then what ended is history a day after it, if another agent did something later. An agent that others
+began only counts when it asks something, or works while none that a person began does.
 
 A machine is working when an agent works there, also a silent one. It is on without work when none does, also
-when an agent waits for you or has failed. Of one that does not answer, that is not known.
+when an agent waits for you or has failed. Of one that does not answer, or cannot tell what an agent does while no
+other works, that is not known.
 
 `list` asks only the services. What an agent did is from the last look of this computer, with its age, as in
-`running, finished 5m ago`; `status` looks again. `list --json` has the agent as `agent` and the time as
+`running, finished, seen 5m ago`; `status` looks again. `list --json` has the agent as `agent` and the time as
 `seen_at_ms`.
 
 ### Looking again, and machines that sleep

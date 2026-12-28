@@ -193,7 +193,7 @@ pub struct MachineStatus {
     pub left_alone: Option<String>,
     /// Its agents, those that matter most now first.
     pub agents: Vec<AgentStatus>,
-    /// Whether there may be others that it did not tell of.
+    /// Whether there may be others that it did not tell of, or that it cannot tell what they do.
     #[serde(default)]
     pub agents_unknown: bool,
     /// Its Git checkouts.
@@ -226,15 +226,23 @@ impl MachineStatus {
         self.agents.iter().filter(|agent| !agent.is_past())
     }
 
+    /// Why somebody should look at it: the most urgent state of itself or of an agent that is not
+    /// history, also while another agent works.
+    #[must_use]
+    pub fn needs(&self) -> Option<Standing> {
+        match (self.life, &self.reach) {
+            (Life::Running, Reach::Unasked | Reach::Reached) => (self.agents.iter())
+                .filter(|agent| agent.needs_somebody())
+                .map(Standing::of_agent)
+                .min(),
+            _ => Some(self.standing()).filter(|standing| standing.needs_somebody()),
+        }
+    }
+
     /// Whether somebody should look at it.
     #[must_use]
     pub fn needs_somebody(&self) -> bool {
-        match (self.life, &self.reach) {
-            (Life::Running, Reach::Unasked | Reach::Reached) => {
-                (self.leading_agent()).is_some_and(AgentStatus::needs_somebody)
-            }
-            _ => self.standing().needs_somebody(),
-        }
+        self.needs().is_some()
     }
 
     /// Whether an agent works on it.
@@ -243,12 +251,14 @@ impl MachineStatus {
         let answers = !matches!(self.reach, Reach::Unreachable(_));
         // Until it is asked, what was known of it before counts.
         let asked = self.reach != Reach::Unasked || !self.agents.is_empty();
+        let tells_all =
+            !self.agents_unknown && (self.agents.iter()).all(|agent| agent.doing != Doing::Unknown);
         MachineUse::of(
             !self.life.is_off() && self.life != Life::Failed,
             (self.agents.iter())
                 .filter(|_| answers)
                 .map(|agent| agent.relevance),
-            self.life != Life::Running || answers && asked && !self.agents_unknown,
+            self.life != Life::Running || answers && asked && tells_all,
         )
     }
 

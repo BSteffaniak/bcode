@@ -2,10 +2,10 @@
 source: packages/machines-ui/tests/screens.rs
 expression: screen(&mut panel)
 ---
- Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known  ? 2 ✗ 1 ! 1 ◌ 1                          ● live
+ Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known  ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1                      ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
 ┌ 10 machines, 9 on, by state ─────────────────────┤ ▾ ⤢ ├─┐┌ Conversation │ Work │ Load │ Machine │ Costs ───── tests ┐
-│ needs somebody 5                                         ││ ? needs you  Speed up the tests                          │
+│ needs somebody 6                                         ││ ? needs you  Speed up the tests                          │
 │  ? cart                                     needs you 4m ││ claude-code · opus · fix/tests · ~/shop                  │
 │    shell: cargo publish --dry-run --package shop-cart · …││ boat.dev · rust · 4 cpu · stops in 3h 20m                │
 │  ? tests                                    needs you 4m ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%│
@@ -16,13 +16,13 @@ expression: screen(&mut panel)
 │    connection timed out · 3h left · fix/old              ││ │ 2 Postgres  as in production                          ││
 │  ◌ docs                                       silent 25m ││ │ or answer in your own words: m                        ││
 │    cargo doc · 3h left · fix/docs                        ││ ╰───────────────────────────────────────────────────────╯│
-│ working 2                                                ││ Earlier: o opens the whole session                       │
-│  ● duo                                           working ││ › Please fix the total of the cart.                      │
-│    2 agents · 3h left                                    ││                                                          │
-│    ● Add a search field                       working 4m ││ ● The total rounds each line. I will sum first and round │
-│    Edit src/search.rs · fix/search                       ││   once at the end, as the invoice does.                  │
-│    ✓ Review the API                          finished 4m ││                                                          │
-│    fix/done                                              ││ ▸ Read src/cart.rs                                       │
+│  ● duo                                           working ││ Earlier: o opens the whole session                       │
+│    2 agents · 3h left                                    ││ › Please fix the total of the cart.                      │
+│    ● Add a search field                       working 4m ││                                                          │
+│    Edit src/search.rs · fix/search                       ││ ● The total rounds each line. I will sum first and round │
+│    ✓ Review the API                          finished 4m ││   once at the end, as the invoice does.                  │
+│    fix/done                                              ││                                                          │
+│ working 1                                                ││ ▸ Read src/cart.rs                                       │
 │  ● search                                     working 4m ││ ▸ Edit src/cart.rs                                       │
 │    Edit src/search.rs · 3h left · disk 93% · fix/search  ││                                                          │
 │ without work 2                                           ││ ✗ cargo test: 1 failed                                   │

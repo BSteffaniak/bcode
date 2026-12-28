@@ -211,6 +211,7 @@ fn an_agent_is_shown_with_the_innermost_branch_and_the_reason_it_failed() {
         state: AgentState::Failed {
             reason: Some("no\nroom".to_owned()),
         },
+        created_at_ms: None,
         last_activity_ms: 1_000_000,
         last_text: Some("Trying".to_owned()),
         harness: None,

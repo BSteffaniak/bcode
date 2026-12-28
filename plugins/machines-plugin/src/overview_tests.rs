@@ -118,6 +118,20 @@ async fn those_that_need_somebody_come_first_and_nobody_holds_up_the_others() {
 }
 
 #[tokio::test]
+async fn a_machine_that_cannot_tell_what_an_agent_does_is_not_without_work() {
+    let fleet = Fleet::new(["untold", "works", "done"]);
+    let unknown = || session("Old", &[SessionActivityState::Unknown], None, 9);
+    fleet.agents("untold", &[finished("New"), unknown()]);
+    fleet.agents("works", &[working("New"), unknown()]);
+    fleet.agents("done", &[finished("New")]);
+    let fakes = fleet.fakes();
+    let found = gather(&fakes.providers(), &all(), look::LIMIT, None).await;
+    let text = shown(&found);
+    let uses = "machines: 1 working, 1 on without work, 1 not known";
+    assert!(text.lines().any(|line| line == uses), "{text}");
+}
+
+#[tokio::test]
 async fn an_old_look_is_shown_with_its_age() {
     let mut fleet = Fleet::new(["seen-before"]);
     fleet.agents("seen-before", &[working("Tabs")]);

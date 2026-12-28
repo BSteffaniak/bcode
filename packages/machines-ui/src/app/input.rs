@@ -640,10 +640,13 @@ impl MachinesUi {
             }
             _ => false,
         };
-        // Where agents have rows of their own, the first of them matters most.
+        // Where the agent that needs somebody has a row of its own, that is the one to go to.
         let waiting = |index: usize| match &self.rows[index] {
             Row::Machine { machine } => {
-                !agent_waits(index + 1)
+                let agents = (index + 1..self.rows.len()).take_while(|below| {
+                    matches!(self.rows[*below], Row::Agent { .. } | Row::Older { .. })
+                });
+                !agents.into_iter().any(agent_waits)
                     && (self.fleet.machines.get(*machine))
                         .is_some_and(MachineStatus::needs_somebody)
             }

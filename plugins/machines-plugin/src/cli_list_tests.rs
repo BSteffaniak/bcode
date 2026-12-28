@@ -38,14 +38,18 @@ async fn a_list_that_may_not_be_whole_fails() {
 async fn a_list_tells_what_was_seen_last_by_the_rule_of_the_status() {
     let directory = tempfile::tempdir().expect("directory");
     record::use_directory(directory.path().join("machines"));
-    let mut fleet = Fleet::new(["a-new", "b-again", "c-fixed", "d-off"]);
+    let mut fleet = Fleet::new(["a-new", "b-again", "c-fixed", "d-off", "e-beside"]);
     fleet.agents("b-again", &[working("Now"), failed("Before", "cut off")]);
     fleet.agents("c-fixed", &[failed("Before", "cut off"), finished("After")]);
+    // The one that failed worked beside the other.
+    let mut beside = working("Now");
+    beside.created_at_ms = Some(1);
+    fleet.agents("e-beside", &[beside, failed("Before", "cut off")]);
     fleet.fake.machines[3].state = MachineState::Stopped;
     let fakes = fleet.fakes();
     let providers = fakes.providers();
     let provider = providers.all().await[0];
-    for machine in &fleet.fake.machines[1..3] {
+    for machine in [1, 2, 4].map(|at| &fleet.fake.machines[at]) {
         let looked = look::look(provider, machine, look::At::Agents, look::LIMIT).await;
         look::keep(provider, machine, &looked.expect("look"));
     }
@@ -56,11 +60,18 @@ async fn a_list_tells_what_was_seen_last_by_the_rule_of_the_status() {
         .map(|(_, machine, look)| (machine.name, look.map(|look| did(&look))))
         .collect();
     let told = |at: usize| (&*listed[at].0, listed[at].1.as_deref().unwrap_or_default());
-    // Nobody knows yet what is on the first one, which may need somebody.
-    assert_eq!(told(0), ("a-new", ""));
-    assert!(matches!(told(1), ("c-fixed", did) if did.starts_with(", finished ")));
-    assert!(matches!(told(2), ("b-again", did) if did.starts_with(", working ")));
-    assert_eq!(told(3), ("d-off", ""));
+    // The age is that of the look, not of what was seen.
+    let seen = |at: usize, name: &str, does: &str| {
+        let (machine, did) = told(at);
+        assert_eq!(machine, name);
+        assert!(did.starts_with(&format!(", {does}, seen ")), "{did}");
+    };
+    seen(0, "e-beside", "working and failed");
+    // Nobody knows yet what is on this one, which may need somebody.
+    assert_eq!(told(1), ("a-new", ""));
+    seen(2, "c-fixed", "finished");
+    seen(3, "b-again", "working");
+    assert_eq!(told(4), ("d-off", ""));
     // It connects to none of them.
     assert!(!fakes.asked().iter().any(|it| it.ends_with(" reach")));
 }

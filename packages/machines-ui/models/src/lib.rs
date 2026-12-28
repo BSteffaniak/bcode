@@ -27,5 +27,5 @@ pub use fleet::{
     Fleet, Life, MachineKey, MachineStatus, Notes, OffUntil, ProviderState, ProviderStatus,
     Question, Reach, Sample, SessionKey, Snapshot, Usage,
 };
-pub use now::{MachineUse, Relevance, Turn, relevance};
+pub use now::{MachineUse, Relevance};
 pub use standing::Standing;

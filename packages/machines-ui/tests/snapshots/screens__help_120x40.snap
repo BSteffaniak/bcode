@@ -2,10 +2,10 @@
 source: packages/machines-ui/tests/screens.rs
 expression: screen(&mut panel)
 ---
- Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known  ? 2 ✗ 1 ! 1 ◌ 1                          ● live
+ Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known  ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1                      ● live
  boat.dev 38h left, la╭ Keys and symbols ────────────────────────────────────────────────────────╮
 ┌ 10 machines, 9 on, b│  Answer an agent                                                       ┃ │ │ Costs ────── cart ┐
-│ needs somebody 5    │    a          Allow what the agent asks for                            ┃ │                     │
+│ needs somebody 6    │    a          Allow what the agent asks for                            ┃ │                     │
 │  ? cart             │    A          Allow it, now and from now on                            ┃ │op                   │
 │    shell: cargo publ│    d          Deny it                                                  ┃ │h 20m                │
 │  ? tests            │    v          Show the whole request, or less of it                    ┃ │7%  disk ▃▃▃▃▃▃▃▃ 35%│
@@ -16,13 +16,13 @@ expression: screen(&mut panel)
 │    connection timed │    o          Open the whole session                                   │ │────────────────────╯│
 │  ◌ docs             │    w          Keep this conversation in a panel of its own             │ │                     │
 │    cargo doc · 3h le│    i          Interrupt the agent                                      │ │                     │
-│ working 2           │    t          Give a new task…                                         │ │                     │
-│  ● duo              │    s          Open a shell                                             │ │ sum first and round │
-│    2 agents · 3h lef│    c          Start work on a new machine…                             │ │es.                  │
-│    ● Add a search fi│    e          Extend the time left…                                    │ │                     │
-│    Edit src/search.r│    x          Stop                                                     │ │                     │
-│    ✓ Review the API │    S          Start…                                                   │ │                     │
-│    fix/done         │    U          Let agents go on that a usage limit stopped              │ │                     │
+│  ● duo              │    t          Give a new task…                                         │ │                     │
+│    2 agents · 3h lef│    s          Open a shell                                             │ │ sum first and round │
+│    ● Add a search fi│    c          Start work on a new machine…                             │ │es.                  │
+│    Edit src/search.r│    e          Extend the time left…                                    │ │                     │
+│    ✓ Review the API │    x          Stop                                                     │ │                     │
+│    fix/done         │    S          Start…                                                   │ │                     │
+│ working 1           │    U          Let agents go on that a usage limit stopped              │ │                     │
 │  ● search           │    u          Send settings and sign-ins again                         │ │                     │
 │    Edit src/search.r│    l          Add layers…                                              │ │                     │
 │ without work 2      │    f          Copy files to it or from it…                             │ │.                    │

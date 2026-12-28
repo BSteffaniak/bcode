@@ -2,21 +2,21 @@
 source: packages/machines-ui/tests/screens.rs
 expression: "screen(&mut cart((width, height)))"
 ---
- Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known   ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent                                                                ● live
+ Machines  ● 3 working   ○ 5 on without work   ■ 1 off   ~ 1 not known   ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished                                                 ● live
  boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
 ┌ 10 machines, 9 on, by state ─────────────────────────────────────────────────────────────┤ ▾ ⤢ ├─┐┌ Conversation │ Work │ Load │ Machine │ Costs ────────────────────────────────────────────── cart ┐
 │  Machine                          State       Now                                For  Left  Disk ││ ? needs you  Fix the cart total                                                                  │
-│ needs somebody 5                                                                                 ││ claude-code · opus · fix/cart · ~/shop                                                           │
+│ needs somebody 6                                                                                 ││ claude-code · opus · fix/cart · ~/shop                                                           │
 │  ? cart                           needs you   shell: cargo publish --dry-run -…   4m    3h       ││ boat.dev · rust · 4 cpu · stops in 3h 20m                                                        │
 │  ? tests                          needs you   Which database should the tests …   4m    3h       ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%                                        │
 │  ✗ login                          failed      the model is overloaded             4m    3h       ││ ╭───────────────────────────────────────────────────────────────────────────────────────────────╮│
 │  ! far                            no contact  connection timed out                4m    3h       ││ │ ? May it use shell?                                                                           ││
 │  ◌ docs                           silent      cargo doc                          25m    3h       ││ │ cargo publish --dry-run --package shop-cart                                                   ││
-│                                                                                                  ││ │  Allow a   Always A   Deny d                                                                  ││
-│ working 2                                                                                        ││ ╰───────────────────────────────────────────────────────────────────────────────────────────────╯│
-│  ● duo                            working     2 agents                                  3h       ││ Earlier: o opens the whole session                                                               │
-│    ● Add a search field           working     Edit src/search.rs                  4m             ││ › Please fix the total of the cart.                                                              │
-│    ✓ Review the API               finished                                        4m             ││                                                                                                  │
+│  ● duo                            working     2 agents                                  3h       ││ │  Allow a   Always A   Deny d                                                                  ││
+│    ● Add a search field           working     Edit src/search.rs                  4m             ││ ╰───────────────────────────────────────────────────────────────────────────────────────────────╯│
+│    ✓ Review the API               finished                                        4m             ││ Earlier: o opens the whole session                                                               │
+│                                                                                                  ││ › Please fix the total of the cart.                                                              │
+│ working 1                                                                                        ││                                                                                                  │
 │  ● search                         working     Edit src/search.rs                  4m    3h   93% ││ ● The total rounds each line. I will sum first and round once at the end, as the invoice does.   │
 │                                                                                                  ││                                                                                                  │
 │ without work 2                                                                                   ││ ▸ Read src/cart.rs                                                                               │

@@ -2,7 +2,7 @@
 source: packages/machines-ui/tests/screens.rs
 expression: screen(&mut panel)
 ---
- Machines ● 3 working ○ 5 no work ■ 1 off ~ 1 not known ? 2 ✗ 1 ! 1 ◌ 1  ● live
+● 3 working ○ 5 no work ■ 1 off ~ 1 not known ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1        ● live
  b╭ Start work on cart ──────────────────────────────────────────────────────╮a…
   │  price not known · ends in 3h                                            │k
  n│    plans                                                               │ │
@@ -12,10 +12,10 @@ expression: screen(&mut panel)
   │    GitHub Actions · ubuntu-24.04, Linux, the usual one                 │ │
   │    GitHub Actions · ubuntu-24.04-arm, Linux on ARM                     │ │
   │    GitHub Actions · macos-15, macOS on Apple silicon                   │ │
- w│  A machine that you have                                               ┃ │
+  │  A machine that you have                                               ┃ │
   │    login · boat.dev, idle                                       3h left┃ │
   │    tower · Your computers, idle                                        ┃ │
-  │  › cart · boat.dev, an agent works there                        3h left┃ │
+ w│  › cart · boat.dev, an agent works there                        3h left┃ │
   │    docs · boat.dev, an agent works there                        3h left┃ │%
   │    duo · boat.dev, an agent works there                         3h left┃ │
  w│    search · boat.dev, an agent works there                      3h left┃ │

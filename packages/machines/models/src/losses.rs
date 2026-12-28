@@ -205,6 +205,7 @@ mod tests {
             title: Some(title.to_owned()),
             directory: None,
             state,
+            created_at_ms: None,
             last_activity_ms: 0,
             last_text: None,
             harness: None,
