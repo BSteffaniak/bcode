@@ -53,6 +53,25 @@ impl Need {
         need
     }
 
+    /// The same for a layer that only works on these processors.
+    ///
+    /// # Errors
+    /// When the work needs others.
+    pub fn with_layer(mut self, layer: &str, architecture: &str) -> Result<Self, String> {
+        match &self.values.architecture {
+            Some(wanted) if wanted != architecture => Err(format!(
+                "the layer {layer} is for {architecture}, but the machine is to have {wanted}"
+            )),
+            Some(_) => Ok(self),
+            None => {
+                self.values.architecture = Some(architecture.to_owned());
+                let from = format!("layer {layer}");
+                self.from.insert("architecture".to_owned(), from);
+                Ok(self)
+            }
+        }
+    }
+
     /// Whether anything is asked of the size.
     const fn is_firm(&self) -> bool {
         let values = &self.values;
@@ -346,6 +365,24 @@ pub mod tests {
     fn chosen(told: &[Size], allowed: &[&str], need: &Need) -> Result<String, String> {
         let allowed: Vec<_> = allowed.iter().map(|&name| name.to_owned()).collect();
         choose(told, &allowed, None, need).map(|size| size.value)
+    }
+
+    #[test]
+    fn a_layer_for_one_processor_only_goes_where_that_is() {
+        let intel = size("intel", 4, 8, Some(0.01));
+        let arm = Size {
+            architecture: Some("aarch64".to_owned()),
+            ..size("arm", 4, 8, Some(0.02))
+        };
+        let layered = need(None, 1.0)
+            .with_layer("tools", "aarch64")
+            .expect("need");
+        let told = [intel.clone(), arm];
+        assert_eq!(chosen(&told, &[], &layered), Ok("arm".to_owned()));
+        let error = chosen(&[intel], &[], &layered).expect_err("none");
+        assert!(error.contains("aarch64"), "{error}");
+        let error = layered.with_layer("other", "x86_64").expect_err("both");
+        assert!(error.contains("the layer other is for x86_64"), "{error}");
     }
 
     #[test]

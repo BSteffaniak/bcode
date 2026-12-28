@@ -250,8 +250,12 @@ mod tests {
 
     /// Run an install as a Linux machine would, whatever this one is.
     fn install(home: &Path, source: &str, input: &[u8]) -> Output {
+        install_on("x86_64", home, source, input)
+    }
+
+    fn install_on(processor: &str, home: &Path, source: &str, input: &[u8]) -> Output {
         let script = format!(
-            "uname() {{ case $1 in -s) echo Linux ;; -m) echo x86_64 ;; esac; }}\n\
+            "uname() {{ case $1 in -s) echo Linux ;; -m) echo {processor} ;; esac; }}\n\
              {}",
             install_script(source)
         );
@@ -382,5 +386,34 @@ mod tests {
         std::fs::write(&checksum, sum.stdout).expect("checksum");
         assert!(install(home.path(), &releases, &[]).status.success());
         assert_eq!(installed(home.path()), "released\n");
+    }
+
+    #[test]
+    fn an_arm_machine_gets_the_release_for_it() {
+        let published = tempfile::tempdir().expect("releases");
+        let release = published.path().join("download").join(TAG);
+        std::fs::create_dir_all(&release).expect("release");
+        for processor in ["x86_64", "aarch64"] {
+            let build = tempfile::tempdir().expect("build");
+            program(build.path(), &format!("echo {processor}"));
+            let name = format!("bcode-{TAG}-{processor}-unknown-linux-gnu.tar.gz");
+            pack(build.path(), &release.join(&name));
+            let sum = Command::new("sh")
+                .args(["-c", "sha256sum \"$0\" 2>/dev/null || shasum -a 256 \"$0\""])
+                .arg(release.join(&name))
+                .output()
+                .expect("sum");
+            std::fs::write(release.join(format!("{name}.sha256")), sum.stdout).expect("checksum");
+        }
+        let releases = download(&format!("file://{}", published.path().display()));
+        for (processor, wanted) in [("aarch64", "aarch64\n"), ("arm64", "aarch64\n")] {
+            let home = tempfile::tempdir().expect("home");
+            let output = install_on(processor, home.path(), &releases, &[]);
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(installed(home.path()), wanted);
+        }
+        let home = tempfile::tempdir().expect("home");
+        let output = install_on("riscv64", home.path(), &releases, &[]);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("no Bcode is published"));
     }
 }

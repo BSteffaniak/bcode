@@ -2290,8 +2290,13 @@ async fn seek<'s>(
     }
     let hours = fresh.hours.or(usual.hours).unwrap_or(DEFAULT_HOURS);
     let need = fresh.need.read()?;
+    let mut need = placement::need(settings, &need, profile, repository.as_deref(), hours);
+    let (_, layers) = wanted_layers(settings, profile, fresh.with.clone())?;
+    if let Some((layer, architecture)) = layers::needed_architecture(&layers)? {
+        need = need.with_layer(layer, architecture)?;
+    }
     let question = Question {
-        need: placement::need(settings, &need, profile, repository.as_deref(), hours),
+        need,
         repository,
         now: now(),
         urgent: fresh.urgent && !placement::is_agent(),

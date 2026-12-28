@@ -281,6 +281,9 @@ and `repository`. Each value has its source, and the first of these that tells i
 2. what the project's last tasks used
 3. the estimate of a session's agent that asks for a machine
 
+A layer with an `architecture` is as firm as a flag: the machine has to be known to have such processors, and one
+that contradicts a flag or the profile is an error.
+
 The first are firm. The others are wishes: they are dropped, and said to be, when no target would be left.
 A size that you name is firm too.
 

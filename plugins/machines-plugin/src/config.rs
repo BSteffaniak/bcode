@@ -217,6 +217,8 @@ pub struct CredentialTarget {
 pub struct LayerConfig {
     /// Layers that have to be there first.
     pub needs: Vec<String>,
+    /// The only processors it works on, such as `x86_64` or `aarch64`. Any otherwise.
+    pub architecture: Option<String>,
     /// Git repository to clone into the home directory, or to update there. The script runs in it.
     pub repository: Option<String>,
     /// The script itself.

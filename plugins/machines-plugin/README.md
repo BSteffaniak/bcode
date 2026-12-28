@@ -760,6 +760,7 @@ run = "npm ci && npm run build"   # in the checkout, ~/web
 [plugins.config."bcode.machines".layers.api]
 needs = ["node"]
 script = "~/machines/api.sh"  # a local file instead
+architecture = "x86_64"       # only for a layer that works on no other processors, such as `aarch64`
 
 [plugins.config."bcode.machines".profiles.web]
 layers = ["web"]
@@ -770,6 +771,8 @@ size = "large"                # also provider, copy_of and hours
 
 * `create` runs a profile's layers last, so they have your files and sign-ins. `--with LAYER` adds
   one for this machine.
+* A layer with an `architecture` only gets machines with such processors. On any other it stops with a sentence that
+  says so, before it does anything. Bcode itself is installed for the processors that a machine has.
 * `apply` adds layers to any running machine, including a computer you `add`ed, which gets none
   otherwise.
 * A layer with a `repository` clones it into the home directory, or updates the checkout there, and

@@ -27,6 +27,8 @@ pub struct Layer {
     script: Vec<u8>,
     /// Changes with the script and with every layer below it.
     key: String,
+    /// The only processors that it works on.
+    architecture: Option<String>,
     /// What to clone or update first, and the directory for it. The script runs there.
     repository: Option<(String, String)>,
     /// What to run on every machine, also where the layer already is.
@@ -137,6 +139,7 @@ fn visit<'a>(
         name: name.to_owned(),
         script,
         key,
+        architecture: architecture(name, layer)?,
         repository,
         always: layer.always.clone(),
         keeps: layer.keeps.clone(),
@@ -144,6 +147,46 @@ fn visit<'a>(
         exclude: layer.exclude.clone(),
     });
     Ok(())
+}
+
+/// The processors of a layer, by the name that Linux has for them.
+fn architecture(name: &str, layer: &LayerConfig) -> Result<Option<String>, String> {
+    let Some(told) = &layer.architecture else {
+        return Ok(None);
+    };
+    let word = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_';
+    if told.is_empty() || !told.bytes().all(word) {
+        return Err(format!(
+            "the machine layer {name} has an `architecture` that is none, such as `x86_64`"
+        ));
+    }
+    let same = match &**told {
+        "arm64" => "aarch64",
+        "amd64" => "x86_64",
+        other => other,
+    };
+    Ok(Some(same.to_owned()))
+}
+
+/// The processors that these layers need together, with the first layer that does.
+pub fn needed_architecture(layers: &[Layer]) -> Result<Option<(&str, &str)>, String> {
+    let mut needed = None;
+    for layer in layers {
+        let Some(its) = layer.architecture.as_deref() else {
+            continue;
+        };
+        match needed {
+            None => needed = Some((&*layer.name, its)),
+            Some((_, same)) if same == its => {}
+            Some((other, others)) => {
+                return Err(format!(
+                    "no machine can have both layers: {other} is for {others}, and {} is for {its}",
+                    layer.name
+                ));
+            }
+        }
+    }
+    Ok(needed)
 }
 
 fn script(name: &str, layer: &LayerConfig) -> Result<Vec<u8>, String> {
@@ -240,6 +283,16 @@ cd {directory} || exit 1
                 directory = quote(directory),
             )
         });
+    let suits = layer.architecture.as_ref().map_or_else(String::new, |its| {
+        format!(
+            r#"has=$(uname -m)
+case $has in arm64) has=aarch64 ;; amd64) has=x86_64 ;; esac
+if [ "$has" != {its} ]; then
+    echo "the layer {name} is for {its}, and this machine has $has" >&2; exit 1; fi
+"#,
+            name = layer.name,
+        )
+    });
     let always = layer.always.as_ref().map_or_else(String::new, |always| {
         format!(
             "(cd && exec sh -ec {}) </dev/null >&2 || exit 1\n",
@@ -256,7 +309,7 @@ cd {directory} || exit 1
         _ => String::new(),
     };
     format!(
-        r#"{always}notes="${{XDG_STATE_HOME:-$HOME/.local/state}}/bcode/machine-layers"
+        r#"{suits}{always}notes="${{XDG_STATE_HOME:-$HOME/.local/state}}/bcode/machine-layers"
 note="$notes"/{name}
 if {again}[ "$(cat "$note" 2>/dev/null)" = {key} ]; then {update}
     echo '{PRESENT}'; exit 0; fi
@@ -426,6 +479,45 @@ mod tests {
         }
         let runs = std::fs::read_to_string(home.path().join("runs")).expect("runs");
         assert_eq!(runs, "always\nonce\nalways\n");
+    }
+
+    #[test]
+    fn a_layer_for_another_processor_is_refused_before_it_does_anything() {
+        let home = tempfile::tempdir().expect("home");
+        let layer = |name: &str, architecture: &str| {
+            let layer = LayerConfig {
+                architecture: Some(architecture.to_owned()),
+                always: Some("echo always >>runs".into()),
+                run: Some("echo once >>runs".into()),
+                ..LayerConfig::default()
+            };
+            (name.to_owned(), layer)
+        };
+        let config: BTreeMap<_, _> = [
+            layer("here", std::env::consts::ARCH),
+            layer("arm", "arm64"),
+            layer("arms", "aarch64"),
+            layer("intel", "amd64"),
+            layer("other", "riscv64"),
+            layer("odd", "$(reboot)"),
+        ]
+        .into();
+        let other = resolved(&config, &["other"]).expect("layer").remove(0);
+        let output = run(home.path(), &other);
+        assert!(!output.status.success());
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains("the layer other is for riscv64, and this machine has"));
+        assert!(!home.path().join("runs").exists());
+        let here = resolved(&config, &["here"]).expect("layer").remove(0);
+        assert!(run(home.path(), &here).status.success());
+
+        resolved(&config, &["odd"]).expect_err("no processor");
+        let arms = resolved(&config, &["arm", "arms"]).expect("layers");
+        let needed = needed_architecture(&arms).expect("the same");
+        assert_eq!(needed, Some(("arm", "aarch64")));
+        let both = resolved(&config, &["arm", "intel"]).expect("layers");
+        let error = needed_architecture(&both).expect_err("both");
+        assert!(error.contains("arm is for aarch64, and intel is for x86_64"));
     }
 
     #[test]
