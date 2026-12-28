@@ -3669,6 +3669,10 @@ pub struct ToolsConfig {
     /// Tool ids disabled even if exposed by the default posture.
     #[serde(default)]
     pub disabled: BTreeSet<String>,
+    /// Which tool definitions a model gets with every request.
+    #[config_doc(nested)]
+    #[serde(default)]
+    pub loading: ToolLoadingConfig,
     /// Tool execution scheduling configuration.
     #[config_doc(nested)]
     #[serde(default)]
@@ -3689,6 +3693,7 @@ impl Default for ToolsConfig {
             default: ToolDefaultMode::Agent,
             enabled: BTreeSet::new(),
             disabled: BTreeSet::new(),
+            loading: ToolLoadingConfig::default(),
             execution: ToolExecutionConfig::default(),
             shell: ShellToolConfig::default(),
             question: QuestionToolConfig::default(),
@@ -3707,6 +3712,54 @@ impl ToolsConfig {
         }
         disabled
     }
+}
+
+/// When a model gets the definitions of the tools it may use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDocEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolLoadingMode {
+    /// Send every definition with every request.
+    #[default]
+    Eager,
+    /// Send the definitions in `always`; the model searches for the others and calls them by name.
+    OnDemand,
+}
+
+/// Loading of tool definitions (experimental).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
+#[config_doc(section = "loading")]
+pub struct ToolLoadingConfig {
+    /// Loading mode. With `on-demand`, `tool.find` searches definitions and `tool.call` calls a found tool.
+    #[serde(default)]
+    pub mode: ToolLoadingMode,
+    /// Tool ids whose definitions are always sent in the mode `on-demand`. Tools that ask the user a question are always sent too.
+    #[serde(default = "default_tool_loading_always")]
+    pub always: BTreeSet<String>,
+}
+
+impl Default for ToolLoadingConfig {
+    fn default() -> Self {
+        Self {
+            mode: ToolLoadingMode::default(),
+            always: default_tool_loading_always(),
+        }
+    }
+}
+
+/// What a coding agent uses in nearly every session.
+fn default_tool_loading_always() -> BTreeSet<String> {
+    [
+        "filesystem.edit",
+        "filesystem.find",
+        "filesystem.grep",
+        "filesystem.list",
+        "filesystem.read",
+        "filesystem.write",
+        "shell.run",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 const fn default_tool_execution_parallel() -> bool {
@@ -9821,6 +9874,27 @@ scheme = "api_key"
                 .expect("thinking config should validate");
             assert_eq!(config.tui.thinking.mode, expected);
         }
+    }
+
+    #[test]
+    fn tools_load_eagerly_unless_the_user_chooses_otherwise() {
+        let default = BcodeConfig::default().tools.loading;
+        assert_eq!(default.mode, super::ToolLoadingMode::Eager);
+
+        let parse = |text: &str| {
+            toml::from_str::<BcodeConfig>(text)
+                .expect("tool loading settings")
+                .tools
+                .loading
+        };
+        assert_eq!(parse(""), default);
+        let on_demand = parse("[tools.loading]\nmode = \"on-demand\"\n");
+        assert_eq!(on_demand.mode, super::ToolLoadingMode::OnDemand);
+        assert_eq!(on_demand.always, default.always);
+        assert_eq!(
+            parse("[tools.loading]\nalways = []\n").always,
+            BTreeSet::new()
+        );
     }
 
     #[test]
