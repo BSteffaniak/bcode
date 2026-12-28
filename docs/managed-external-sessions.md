@@ -1001,7 +1001,8 @@ meanwhile waits in the client, because the daemon admits input only for a confir
 goes out in order when the agent is ready. In every conversation, also with an agent that runs already
 and while a message is tried again, the next message goes out only on the receipt for the one before;
 that its delivery was recorded is not enough. `/native retry` and skills count as messages here; while
-something is being sent, they and `/native composer` are refused and stay in the composer. A message
+something is being sent, they and `/native composer` are refused and stay in the composer, unless
+something else was typed there: then the status names the command. A message
 does not steer past one that had to be queued, unless the user queued that one on purpose in this view;
 after a reconnect that is no longer known, and nothing steers past it. Nothing steers either while
 the daemon's queue was not read yet, or while a queued message is just being delivered. An answer only
