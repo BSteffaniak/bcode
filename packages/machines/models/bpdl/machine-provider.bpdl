@@ -737,3 +737,41 @@ interface machine-kind {
     /// no service. When it fails, no credential goes there, as with `against_credentials`.
     command kind() -> kind-of-machines;
 }
+
+/// What the user should know before a machine is made, beyond what `declare` says of all of them.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-notices {
+    /// As in `machine-create-request`.
+    @strict
+    record notice-request {
+        @default project: string?,
+        @default origin: string?,
+    }
+
+    record notices {
+        /// One line for each, such as which secrets of the account the machine gets. Never a secret
+        /// itself. Empty when there is nothing to say. What is not known is said to be not known.
+        lines: list<string>,
+    }
+
+    /// What to say before `create` makes a machine for this request. Clients show it and go on.
+    command before-create(request: notice-request) -> notices;
+}
+
+/// Whether a machine may be looked at when nobody asked for it.
+///
+/// Clients run commands on machines now and then, to see whether anybody still uses them. Where that
+/// counts as use, it keeps the machine on. `reach` cannot tell such a look from what a user does.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-looks {
+    record look-answer {
+        /// Why to leave it alone, in one line. Absent when it may be looked at.
+        @default leave: string?,
+    }
+
+    /// Asked before each such look at a machine that runs. A user who names it reaches it all the
+    /// same.
+    command may-look(request: machine-provider.machine-request) -> look-answer;
+}

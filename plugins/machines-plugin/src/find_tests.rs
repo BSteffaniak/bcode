@@ -2,12 +2,13 @@ use super::*;
 use crate::providers::Host;
 use bcode_machine_models::{
     Ability, AccountCheck, ActionRequest, ActionResult, AttemptResult, CredentialsConcern,
-    KeptMachine, KeptMachines, KindOfMachines, MachineAbility, MachineAllowance, MachineAmount,
-    MachineCommand, MachineCreateRequest, MachineDeleted, MachineList, MachineLog,
-    MachineProviderInfo, MachineState, MachineUsage, Offers, Refused, RenameRequest, Room,
+    KeptMachine, KeptMachines, KindOfMachines, LookAnswer, MachineAbility, MachineAllowance,
+    MachineAmount, MachineCommand, MachineCreateRequest, MachineDeleted, MachineList, MachineLog,
+    MachineProviderInfo, MachineState, MachineUsage, Notices, Offers, Refused, RenameRequest, Room,
     SignInState, SignedOut, SizeList, SleepingMachines, Snapshot, SnapshotCreateRequest,
     SnapshotList, SnapshotSaveRequest, SnapshotState, account, actions, allowances, attempts, care,
-    contract, contract::client as api, kind, offers, room, sign_in, sizes, sleep, snapshots,
+    contract, contract::client as api, kind, looks, notices, offers, room, sign_in, sizes, sleep,
+    snapshots,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
@@ -75,6 +76,10 @@ pub struct Fake {
     pub stays: Option<MachineState>,
     /// Stopping fails, though the machine may have stopped.
     pub stops: Option<bool>,
+    /// What it says before it makes a machine.
+    pub notice: Option<&'static str>,
+    /// The machine that it wants to be left alone.
+    pub leaves: Option<&'static str>,
 }
 
 impl Fake {
@@ -134,7 +139,7 @@ impl Fake {
 }
 
 /// The interfaces beside the first, with their identities.
-const OPTIONAL: [(&str, &[u8]); 12] = [
+const OPTIONAL: [(&str, &[u8]); 14] = [
     (kind::INTERFACE_ID_STR, kind::SERVICE_CONTRACT),
     (allowances::INTERFACE_ID_STR, allowances::SERVICE_CONTRACT),
     (sleep::INTERFACE_ID_STR, sleep::SERVICE_CONTRACT),
@@ -147,6 +152,8 @@ const OPTIONAL: [(&str, &[u8]); 12] = [
     (sizes::INTERFACE_ID_STR, sizes::SERVICE_CONTRACT),
     (room::INTERFACE_ID_STR, room::SERVICE_CONTRACT),
     (attempts::INTERFACE_ID_STR, attempts::SERVICE_CONTRACT),
+    (notices::INTERFACE_ID_STR, notices::SERVICE_CONTRACT),
+    (looks::INTERFACE_ID_STR, looks::SERVICE_CONTRACT),
 ];
 
 /// Stands in for the daemon and its plugins, and notes what they are asked.
@@ -291,6 +298,8 @@ impl Fakes {
                 sizes::INTERFACE_ID_STR => fake.sizes.is_some(),
                 room::INTERFACE_ID_STR => fake.room.is_some(),
                 attempts::INTERFACE_ID_STR => fake.attempts != Attempts::Unknown,
+                notices::INTERFACE_ID_STR => fake.notice.is_some(),
+                looks::INTERFACE_ID_STR => fake.leaves.is_some(),
                 _ => fake.offers.is_some(),
             });
             let serves = serves.map(|(interface, _)| *interface);
@@ -479,6 +488,24 @@ impl Fakes {
         }
     }
 
+    /// What it says before something is done.
+    fn answer_before(fake: &Fake, operation: &str, body: &[u8]) -> ServiceResponse {
+        match operation {
+            "before-create" => said(&Notices {
+                lines: fake.notice.iter().map(|line| (*line).to_owned()).collect(),
+            }),
+            "may-look" => {
+                let wanted: looks::client::MayLookRequest =
+                    decode_service_message(body).expect("look");
+                let leave = fake.leaves == Some(&*wanted.request.id);
+                said(&LookAnswer {
+                    leave: leave.then(|| "it would cost something".to_owned()),
+                })
+            }
+            other => panic!("{other} was not expected"),
+        }
+    }
+
     fn answer_more(&self, fake: &Fake, operation: &str, body: &[u8]) -> ServiceResponse {
         let change = |what: String| self.changes.lock().expect("changes").push(what);
         match operation {
@@ -488,6 +515,7 @@ impl Fakes {
             }
             "sizes" => said(fake.sizes.as_ref().expect("sizes")),
             "room" => said(fake.room.as_ref().expect("room")),
+            "before-create" | "may-look" => Self::answer_before(fake, operation, body),
             "create-once" | "find-attempt" => self.answer_attempt(fake, operation, body),
             "declare" if fake.undeclared => {
                 ServiceResponse::error("failed", "it lost its list".to_owned())

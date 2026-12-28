@@ -25,6 +25,8 @@ bundled ones do.
 | `machine-room/v1` | Whether another machine can run now, and what else takes the places. |
 | `machine-attempts/v1` | Create a machine at most once, and say for certain when none was made. |
 | `machine-kind/v1` | Whether machines are private and kept, and what speaks against credentials there. |
+| `machine-notices/v1` | What to know before a machine is made, such as which secrets of the account it gets. |
+| `machine-looks/v1` | Whether a machine may be looked at when nobody asked for it. |
 
 `machine-sizes/v1`, `machine-room/v1` and `machine-attempts/v1` are for [choosing where a machine runs](machine-placement.md). Nothing asks them yet.
 
@@ -57,7 +59,8 @@ would be lost. Listing and reaching machines goes on. So does ending them, as th
 always asks, and stopping then asks too and says that the losses are not known.
 
 Some things are told by serving their interface alone and have no ability: `machine-allowances/v1`,
-`machine-sign-in/v1`, `machine-sleep/v1`, `machine-sizes/v1`, `machine-room/v1` and `machine-attempts/v1`.
+`machine-sign-in/v1`, `machine-sleep/v1`, `machine-sizes/v1`, `machine-room/v1`, `machine-attempts/v1`,
+`machine-notices/v1` and `machine-looks/v1`.
 Where the service does not tell something, leave it out rather than guess: what is absent is not known.
 
 A provider that can `sign-in` should serve `machine-sign-in/v1`. When `describe` has a problem and `state`
@@ -116,7 +119,11 @@ a name that the service keeps with the machine, such as a label, and `find-attem
 ### Rules
 
 * Only show and change machines that were created through the plugin, never others of the account.
-* Create machines without the account's own secrets.
+* Create machines without the account's own secrets. Where the service gives them all the same, name them in
+  `before-create` of `machine-notices/v1`: Bcode shows its lines before each machine, and goes on.
+* Bcode looks at machines that run every few minutes, to stop those that nobody uses. Where a connection counts
+  as use and that may cost what you cannot answer for, say so in `may-look` of `machine-looks/v1`. The machine is
+  then left alone until the user names it, and is not stopped for being unused either.
 * Return promptly. A machine may be `starting`; it is asked for with `get` until it is ready.
 * A machine that sleeps is `stopped` in `machine-provider/v1`, and `asleep` of `machine-sleep/v1` names it. No
   operation that reads may wake it. Clients reach it only for a command that names it.

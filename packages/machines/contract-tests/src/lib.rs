@@ -11,9 +11,9 @@
 use bcode_machine_models::{
     Ability, ActionRequest, LogRequest, Machine, MachineChoice, MachineCommandRequest,
     MachineCreateRequest, MachineExtendRequest, MachineProviderInfo, MachineRequest, MachineState,
-    Offered, Offers, RenameRequest, SignInRequest, SnapshotCreateRequest, SnapshotRequest,
-    SnapshotSaveRequest, account, actions, allowances, attempts, care, contract, credential, kind,
-    offers, room, sign_in, sizes, sleep, snapshots,
+    NoticeRequest, Offered, Offers, RenameRequest, SignInRequest, SnapshotCreateRequest,
+    SnapshotRequest, SnapshotSaveRequest, account, actions, allowances, attempts, care, contract,
+    credential, kind, looks, notices, offers, room, sign_in, sizes, sleep, snapshots,
 };
 use bmux_plugin_sdk::author::Error;
 use std::{collections::BTreeSet, fmt::Debug, sync::Arc};
@@ -38,6 +38,8 @@ pub struct Provider {
     sizes: Option<sizes::v1::Client>,
     room: Option<room::v1::Client>,
     attempts: Option<attempts::v1::Client>,
+    notices: Option<notices::v1::Client>,
+    looks: Option<looks::v1::Client>,
     manifest: String,
 }
 
@@ -59,6 +61,8 @@ impl Provider {
             sizes: None,
             room: None,
             attempts: None,
+            notices: None,
+            looks: None,
             manifest: manifest.to_owned(),
         }
     }
@@ -149,6 +153,20 @@ impl Provider {
         self.attempts = Some(attempts::v1::Client::direct(plugin.clone()));
         self
     }
+
+    /// It has something to say before a machine is made.
+    #[must_use]
+    pub fn with_notices<P: notices::v1::MachineNotices>(mut self, plugin: &Arc<P>) -> Self {
+        self.notices = Some(notices::v1::Client::direct(plugin.clone()));
+        self
+    }
+
+    /// It tells which machines to leave alone.
+    #[must_use]
+    pub fn with_looks<P: looks::v1::MachineLooks>(mut self, plugin: &Arc<P>) -> Self {
+        self.looks = Some(looks::v1::Client::direct(plugin.clone()));
+        self
+    }
 }
 
 /// What the stand-in for the service has.
@@ -205,6 +223,7 @@ pub async fn check(provider: &Provider, given: Given<'_>) {
     sleep_works(provider).await;
     placing::sizes_are_told(provider, &told).await;
     placing::room_is_told(provider, &told).await;
+    notices_are_lines(provider, given).await;
     // First what needs the machine that runs, as the other stops it.
     care_works(provider, offered, given).await;
     first_interface(provider, offered, given).await;
@@ -265,6 +284,8 @@ fn interfaces(provider: &Provider, offered: Offered<'_>) {
         (sizes::INTERFACE_ID_STR, provider.sizes.is_some()),
         (room::INTERFACE_ID_STR, provider.room.is_some()),
         (attempts::INTERFACE_ID_STR, provider.attempts.is_some()),
+        (notices::INTERFACE_ID_STR, provider.notices.is_some()),
+        (looks::INTERFACE_ID_STR, provider.looks.is_some()),
         (sign_in::INTERFACE_ID_STR, provider.sign_in.is_some()),
         (kind::INTERFACE_ID_STR, provider.kind.is_some()),
     ];
@@ -442,6 +463,25 @@ async fn kind_is_told(client: &kind::v1::Client, info: &MachineProviderInfo) {
     }
     let again = client.kind().await.expect("told again");
     assert_eq!(again, kind, "the kind of a place does not change by itself");
+}
+
+/// What is said before a machine is made, and why one is left alone.
+async fn notices_are_lines(provider: &Provider, given: Given<'_>) {
+    if let Some(client) = &provider.notices {
+        let nothing = NoticeRequest {
+            project: None,
+            origin: None,
+        };
+        let told = client.before_create(nothing).await.expect("told");
+        told.lines.iter().for_each(|line| is_line(line));
+    }
+    if let Some(client) = &provider.looks {
+        let answer = client.may_look(request(given.running)).await;
+        let leave = answer.expect("told whether to look").leave;
+        if let Some(why) = &leave {
+            is_line(why);
+        }
+    }
 }
 
 /// Reading leaves those that sleep asleep.

@@ -105,6 +105,21 @@ async fn without_rules_the_cheapest_place_is_taken_and_the_only_one_as_before() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_provider_has_its_say_before_a_machine_is_made() {
+    for attempts in [Attempts::Kept, Attempts::Unknown] {
+        let mut fake = seller(vec![size("a", 4, 0.5)]);
+        fake.attempts = attempts;
+        fake.notice = Some("it gets your secret TOKEN");
+        let fakes = Fakes::new([("one", fake)]);
+        create("", &fakes, &["w1"]).await.expect("made");
+        let asked = fakes.asked();
+        let at = |what: &str| asked.iter().position(|asked| asked.ends_with(what));
+        let made = at("create-once").or_else(|| at(" create"));
+        assert!(at("before-create").expect("told") < made.expect("made"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_size_is_chosen_by_what_the_work_needs() {
     let sizes = vec![
         size("usual", 4, 0.1),

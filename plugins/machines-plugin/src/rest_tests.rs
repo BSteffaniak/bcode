@@ -620,6 +620,32 @@ async fn a_machine_that_nobody_uses_is_off_until_it_is_used() {
     assert!(keep_running(provider, &web).await.is_err());
 }
 
+#[tokio::test]
+async fn a_machine_is_left_alone_when_its_provider_says_so() {
+    let there = There::new();
+    let mut fakes = there.fakes(false);
+    let settings = Settings::default();
+    assert!(calm(&there, &fakes, &settings, &Record::default()).await);
+    fakes.plugins.get_mut("one").expect("fake").leaves = Some("a");
+    let done = look_until(&fakes, &settings, NOW, NOW + 40 * 60).await;
+    assert_eq!(done, []);
+    let providers = fakes.providers();
+    let client = BcodeClient::default_endpoint_without_runtime_context();
+    fakes.asked();
+    let looked = look(&client, &providers, &settings, "plugin.one", "a", NOW).await;
+    looked.expect("left alone");
+    let asked = fakes.asked();
+    assert!(!asked.contains(&"plugin.one reach".to_owned()), "{asked:?}");
+    // Whoever names it reaches it.
+    let provider = providers.all().await[0];
+    provider.reach("a", false).await.expect("reached");
+    drop(providers);
+    // It says so only of that one.
+    fakes.plugins.get_mut("one").expect("fake").leaves = Some("b");
+    let done = look_until(&fakes, &settings, NOW, NOW + 40 * 60).await;
+    assert_eq!(done, [(30 * 60, "plugin.one stop".to_owned())]);
+}
+
 /// What tells that a machine may be used, and how that begins.
 type Sign = (&'static str, fn(&There));
 

@@ -11,12 +11,12 @@ use bcode_machine_models::{
     Ability, AccountCheck, ActionRequest, ActionResult, AttemptName, AttemptRequest, AttemptResult,
     KeptMachine, LogRequest, Machine, MachineAllowance, MachineCommand, MachineCommandRequest,
     MachineCreateRequest, MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest,
-    MachineState, MachineUsage, Offered, Offers, Refused, RenameRequest, Room, RoomRequest,
-    SignInRequest, SizeList, SizesRequest, Snapshot, SnapshotCreateRequest, SnapshotRequest,
-    SnapshotSaveRequest, account::client as account_api, actions::client as actions_api,
-    allowances, attempts, care::client as care_api, contract, contract::client as api, credential,
-    kind, offers, offers::client as offers_api, room, sign_in, sizes, sleep,
-    snapshots::client as snapshots_api,
+    MachineState, MachineUsage, NoticeRequest, Offered, Offers, Refused, RenameRequest, Room,
+    RoomRequest, SignInRequest, SizeList, SizesRequest, Snapshot, SnapshotCreateRequest,
+    SnapshotRequest, SnapshotSaveRequest, account::client as account_api,
+    actions::client as actions_api, allowances, attempts, care::client as care_api, contract,
+    contract::client as api, credential, kind, looks, notices, offers,
+    offers::client as offers_api, room, sign_in, sizes, sleep, snapshots::client as snapshots_api,
 };
 use bcode_plugin_sdk::{ServiceError, ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::TypedServiceEndpoint;
@@ -703,6 +703,36 @@ impl Provider<'_> {
         }
         let request = room::client::RoomRequest { request };
         Some(self.call::<room::client::RoomEndpoint>(&request).await)
+    }
+
+    /// What the user should know before it makes a machine for this request.
+    pub async fn notices(&self, request: &MachineCreateRequest) -> Vec<String> {
+        if !self.serves.contains(notices::INTERFACE_ID_STR) {
+            return Vec::new();
+        }
+        let request = NoticeRequest {
+            project: request.project.clone(),
+            origin: request.origin.clone(),
+        };
+        let request = notices::client::BeforeCreateRequest { request };
+        let told = self.call::<notices::client::BeforeCreateEndpoint>(&request);
+        match told.await {
+            Ok(notices) => notices.lines,
+            Err(error) => vec![format!("what to know before is not known: {error}")],
+        }
+    }
+
+    /// Why one of its machines is to be left alone while nobody asks for it, if so.
+    pub async fn left_alone(&self, id: &str) -> Result<Option<String>, String> {
+        if !self.serves.contains(looks::INTERFACE_ID_STR) {
+            return Ok(None);
+        }
+        let request = MachineRequest { id: id.to_owned() };
+        let request = looks::client::MayLookRequest { request };
+        let answer = self
+            .call::<looks::client::MayLookEndpoint>(&request)
+            .await?;
+        Ok(answer.leave)
     }
 
     /// A change of one of its machines, for what was reserved for that. Limits then count the

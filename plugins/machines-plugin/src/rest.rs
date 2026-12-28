@@ -356,6 +356,10 @@ pub async fn look(
     if !rests && limit.is_none() || !is_harmless(provider) {
         return Ok(());
     }
+    // A look could keep it on, which costs what its provider cannot answer for.
+    if provider.left_alone(id).await?.is_some() {
+        return Ok(());
+    }
     let does = async {
         let looked = work::look_over(provider, &machine, None).await?;
         if rests && may_rest(&looked, now) {

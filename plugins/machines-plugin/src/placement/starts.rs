@@ -374,6 +374,9 @@ impl Held {
         snapshot: Option<String>,
     ) -> Result<Machine, Failure> {
         let name = self.start.name.clone();
+        for line in provider.notices(&request).await {
+            eprintln!("{name}: {}", crate::cli::printable(&line));
+        }
         let its = provider.knows_attempts();
         self.start.ask(Clock::now(), request.project.clone(), its);
         self.save()?;

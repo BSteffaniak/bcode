@@ -39,6 +39,8 @@ pub use bpdl::machine_care::{
     KeptMachine, KeptMachines, LogRequest, MachineAmount, MachineLog, MachineUsage, RenameRequest,
 };
 pub use bpdl::machine_kind::{CredentialsConcern, KindOfMachines};
+pub use bpdl::machine_looks::LookAnswer;
+pub use bpdl::machine_notices::{NoticeRequest, Notices};
 pub use bpdl::machine_offers::{
     MachineAbility, MachineAction, MachineChoice, MachineParameter, Offers,
 };
@@ -60,8 +62,9 @@ pub use bpdl::machine_snapshots::{
 pub use bpdl::{
     machine_account as account, machine_actions as actions, machine_allowances as allowances,
     machine_attempts as attempts, machine_care as care, machine_kind as kind,
-    machine_offers as offers, machine_room as room, machine_sign_in as sign_in,
-    machine_sizes as sizes, machine_sleep as sleep, machine_snapshots as snapshots,
+    machine_looks as looks, machine_notices as notices, machine_offers as offers,
+    machine_room as room, machine_sign_in as sign_in, machine_sizes as sizes,
+    machine_sleep as sleep, machine_snapshots as snapshots,
 };
 
 /// The contract of services that keep files for machines, generated from `bpdl/file-store.bpdl`.
@@ -170,6 +173,16 @@ mod tests {
                 "machine-kind",
                 crate::kind::SERVICE_CONTRACT,
                 "df945092368dc06d305ba15d9f4bbfd76a8561dea96755ea261cd8582f060aba",
+            ),
+            (
+                "machine-notices",
+                crate::notices::SERVICE_CONTRACT,
+                "febd250e3d6a566def2ff34c73b3ef5a354a6c86acdf3111e4c7ae894b37d145",
+            ),
+            (
+                "machine-looks",
+                crate::looks::SERVICE_CONTRACT,
+                "37e7c79da1b7962576856c5df25a259e36c78427442068d1793dd3a2683a8abd",
             ),
         ] {
             let identity = identity.iter().fold(String::new(), |mut text, byte| {
