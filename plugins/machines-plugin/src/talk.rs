@@ -326,7 +326,7 @@ async fn start_rested(
         ));
     }
     let hours = record::load(&provider.info.provider_id, &machine).and_then(|record| record.hours);
-    start_again(client, settings, provider, &machine, hours).await
+    start_again(client, settings, provider, &machine, hours, false).await
 }
 
 /// What a machine tells of its agents that a usage limit stopped.

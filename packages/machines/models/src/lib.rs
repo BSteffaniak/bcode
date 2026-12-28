@@ -65,6 +65,7 @@ pub use bpdl::machine_snapshots::{
 pub use bpdl::machine_spending_limit::{
     LimitAnswer, LimitCheck, LimitFound, LimitQuestion, LimitRequest, LimitResult, LimitState,
 };
+pub use bpdl::machine_start::{StartRequest, StartResult};
 pub use bpdl::{
     machine_account as account, machine_actions as actions, machine_allowances as allowances,
     machine_attempts as attempts, machine_care as care, machine_kind as kind,
@@ -72,7 +73,7 @@ pub use bpdl::{
     machine_projects as projects, machine_reclaim as reclaim, machine_room as room,
     machine_sign_in as sign_in, machine_sign_in_page as sign_in_page, machine_sizes as sizes,
     machine_sleep as sleep, machine_snapshots as snapshots,
-    machine_spending_limit as spending_limit,
+    machine_spending_limit as spending_limit, machine_start as starting,
 };
 
 /// The contract of services that keep files for machines, generated from `bpdl/file-store.bpdl`.
@@ -206,6 +207,11 @@ mod tests {
                 "machine-spending-limit",
                 crate::spending_limit::SERVICE_CONTRACT,
                 "c84513452ef1b764fb2c0973145bc892316dc8e63da839d079def325f9b2c0c8",
+            ),
+            (
+                "machine-start",
+                crate::starting::SERVICE_CONTRACT,
+                "fcc5d32a5f6264ee7e2b80a3171d7a62c6232b899b600d587a003aaf6cdcb059",
             ),
             (
                 "machine-reclaim",

@@ -13,9 +13,9 @@ use bcode_machine_models::{
     MachineChoice, MachineCommandRequest, MachineCreateRequest, MachineExtendRequest,
     MachineProviderInfo, MachineRequest, MachineState, NoticeRequest, Offered, Offers,
     RenameRequest, SignInRequest, SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest,
-    account, actions, allowances, attempts, care, contract, credential, kind, looks, notices,
-    offers, projects, reclaim, room, sign_in, sign_in_page, sizes, sleep, snapshots,
-    spending_limit,
+    StartRequest, account, actions, allowances, attempts, care, contract, credential, kind, looks,
+    notices, offers, projects, reclaim, room, sign_in, sign_in_page, sizes, sleep, snapshots,
+    spending_limit, starting,
 };
 use bmux_plugin_sdk::author::Error;
 use std::{collections::BTreeSet, fmt::Debug, sync::Arc};
@@ -46,6 +46,7 @@ pub struct Provider {
     sign_in_page: Option<sign_in_page::v1::Client>,
     projects: Option<projects::v1::Client>,
     reclaim: Option<reclaim::v1::Client>,
+    start: Option<starting::v1::Client>,
     manifest: String,
 }
 
@@ -73,6 +74,7 @@ impl Provider {
             sign_in_page: None,
             projects: None,
             reclaim: None,
+            start: None,
             manifest: manifest.to_owned(),
         }
     }
@@ -205,6 +207,13 @@ impl Provider {
         self
     }
 
+    /// The user may have to know something before a start.
+    #[must_use]
+    pub fn with_start<P: starting::v1::MachineStart>(mut self, plugin: &Arc<P>) -> Self {
+        self.start = Some(starting::v1::Client::direct(plugin.clone()));
+        self
+    }
+
     /// Its service takes back machines that do too little.
     #[must_use]
     pub fn with_reclaim<P: reclaim::v1::MachineReclaim>(mut self, plugin: &Arc<P>) -> Self {
@@ -270,6 +279,7 @@ pub async fn check(provider: &Provider, given: Given<'_>) {
         is_line(&told.rule);
         assert_ne!(told.after_seconds, Some(0));
     }
+    start_works(provider, offered, given).await;
     sleep_works(provider).await;
     placing::sizes_are_told(provider, &told).await;
     placing::room_is_told(provider, &told).await;
@@ -355,6 +365,7 @@ fn interfaces(provider: &Provider, offered: Offered<'_>) {
         ),
         (projects::INTERFACE_ID_STR, provider.projects.is_some()),
         (reclaim::INTERFACE_ID_STR, provider.reclaim.is_some()),
+        (starting::INTERFACE_ID_STR, provider.start.is_some()),
     ];
     let served = served.into_iter().filter(|(_, serves)| *serves);
     assert_eq!(named, served.map(|(id, _)| id).collect::<BTreeSet<_>>());
@@ -615,6 +626,39 @@ async fn a_limit_is_asked_about_once(provider: &Provider) {
         let state = client.state(request(true)).await.expect("told");
         assert!(state.ask.is_some(), "the user cannot come back to it");
     }
+}
+
+/// A start gives a machine or a question, and one that the user agreed to asks nothing.
+async fn start_works(provider: &Provider, offered: Offered<'_>, given: Given<'_>) {
+    let Some(client) = &provider.start else {
+        return;
+    };
+    assert!(offered.can(Ability::Start), "nothing can be started");
+    let wanted = |id: &str, agreed| StartRequest {
+        id: id.to_owned(),
+        lifetime_seconds: 3600,
+        agreed,
+    };
+    let gone = client.start(wanted(given.gone, true)).await;
+    gone.expect_err("started one that is gone");
+    let Some(stopped) = given.stopped else {
+        return;
+    };
+    let first = client.start(wanted(stopped, false)).await.expect("asked");
+    assert_ne!(first.started.is_some(), first.ask.is_some(), "one of them");
+    if let Some(ask) = &first.ask {
+        is_line(ask);
+        let machine = provider.machines.get(request(stopped)).await;
+        assert_eq!(machine.expect("found").state, MachineState::Stopped);
+    }
+    let agreed = client.start(wanted(stopped, true)).await.expect("started");
+    is_machine(&agreed.started.expect("nothing more to ask"));
+    // Whatever comes next expects it to be off.
+    provider
+        .machines
+        .stop(request(stopped))
+        .await
+        .expect("stopped");
 }
 
 /// Reading leaves those that sleep asleep.

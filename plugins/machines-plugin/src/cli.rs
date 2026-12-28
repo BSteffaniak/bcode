@@ -155,7 +155,7 @@ enum Operation {
         which: Which,
         #[command(flatten)]
         stays: Stays,
-        /// Do not ask, should the provider say that something is lost with it.
+        /// Do not ask, should the provider say that something is lost with it, or that it might cost money.
         #[arg(long, short)]
         yes: bool,
     },
@@ -1054,25 +1054,27 @@ async fn start(
             Box::pin(async move {
                 rest::stay_on(provider, &machine, stays.idle.stay_on)?;
                 let machine =
-                    start_again(client, settings, provider, &machine, stays.hours).await?;
+                    start_again(client, settings, provider, &machine, stays.hours, yes).await?;
                 Ok(status(&machine))
             })
         })
         .await
 }
 
-/// Start a machine that is stopped, and give it what it needs to be used again.
+/// Start a machine that is stopped, and give it what it needs to be used again. With `yes`, the user
+/// agreed to whatever there is to know about that.
 pub(crate) async fn start_again(
     client: &BcodeClient,
     settings: &Settings,
     provider: &Provider<'_>,
     machine: &Machine,
     hours: Option<f64>,
+    yes: bool,
 ) -> Result<Machine, String> {
     let lifetime = usual_lifetime(settings, provider, machine, hours)?;
     // Until it is off, a service may take it for one that runs, and refuse.
     let machine = stopped(provider, machine.clone()).await?;
-    let machine = turn_on(provider, &machine, lifetime).await?;
+    let machine = turn_on(provider, &machine, lifetime, yes).await?;
     started(client, settings, provider, machine).await
 }
 
@@ -1081,6 +1083,7 @@ async fn turn_on(
     provider: &Provider<'_>,
     machine: &Machine,
     lifetime: u64,
+    yes: bool,
 ) -> Result<Machine, String> {
     let tells = async {
         let mut pause = Duration::from_secs(10);
@@ -1092,7 +1095,7 @@ async fn turn_on(
         }
     };
     tokio::select! {
-        started = provider.start(&machine.id, lifetime) => started,
+        started = provider.start(machine, lifetime, yes) => started,
         () = tells => Err(format!("{} did not start", machine.name)),
     }
 }
@@ -1896,6 +1899,7 @@ async fn turned_on(
     owner: &Provider<'_>,
     machine: Machine,
     lifetime_seconds: u64,
+    yes: bool,
 ) -> Result<Machine, String> {
     if is_ready(owner, &machine) {
         return Ok(machine);
@@ -1904,7 +1908,7 @@ async fn turned_on(
         owner.extend(&machine.id, lifetime_seconds).await?
     } else {
         let machine = stopped(owner, machine).await?;
-        turn_on(owner, &machine, lifetime_seconds).await?
+        turn_on(owner, &machine, lifetime_seconds, yes).await?
     };
     wait(owner, machine).await
 }
@@ -2082,7 +2086,7 @@ async fn prepare(
     ending::agree_told(&does, ("Prepare", "prepared"), &[(owner, &name)], yes)?;
     let is_new = known.is_none();
     let machine = if let Some((_, machine)) = known {
-        turned_on(owner, machine, lifetime_seconds).await?
+        turned_on(owner, machine, lifetime_seconds, yes).await?
     } else {
         let (profile, config) = (wares.record.profile.as_deref(), &wares.config);
         make_to_prepare(

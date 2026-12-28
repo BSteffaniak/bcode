@@ -7,9 +7,9 @@ use bcode_machine_models::{
     MachineDeleted, MachineList, MachineLog, MachineProviderInfo, MachineState, MachineUsage,
     Notices, Offers, Refused, RenameRequest, Room, SignInState, SignedOut, SizeList,
     SleepingMachines, Snapshot, SnapshotCreateRequest, SnapshotList, SnapshotSaveRequest,
-    SnapshotState, account, actions, allowances, attempts, care, contract, contract::client as api,
-    kind, looks, notices, offers, projects, reclaim, room, sign_in, sizes, sleep, snapshots,
-    spending_limit,
+    SnapshotState, StartResult, account, actions, allowances, attempts, care, contract,
+    contract::client as api, kind, looks, notices, offers, projects, reclaim, room, sign_in, sizes,
+    sleep, snapshots, spending_limit, starting,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
@@ -46,6 +46,8 @@ pub struct Fake {
     /// What it says that speaks against credentials when it is asked, or how that fails.
     pub against: Option<Result<Option<CredentialsConcern>, &'static str>>,
     pub disposable: bool,
+    /// What the user has to know before one of its machines is started.
+    pub asks_first: Option<&'static str>,
     /// When its service takes back machines.
     pub reclaims: Option<&'static str>,
     /// How many hours are left, and how many are used in one.
@@ -146,8 +148,9 @@ impl Fake {
 }
 
 /// The interfaces beside the first, with their identities.
-const OPTIONAL: [(&str, &[u8]); 17] = [
+const OPTIONAL: [(&str, &[u8]); 18] = [
     (kind::INTERFACE_ID_STR, kind::SERVICE_CONTRACT),
+    (starting::INTERFACE_ID_STR, starting::SERVICE_CONTRACT),
     (reclaim::INTERFACE_ID_STR, reclaim::SERVICE_CONTRACT),
     (allowances::INTERFACE_ID_STR, allowances::SERVICE_CONTRACT),
     (sleep::INTERFACE_ID_STR, sleep::SERVICE_CONTRACT),
@@ -308,6 +311,7 @@ impl Fakes {
                 sleep::INTERFACE_ID_STR => !fake.asleep.is_empty(),
                 sign_in::INTERFACE_ID_STR => fake.signed_out.is_some(),
                 offers::INTERFACE_ID_STR if fake.undeclared => true,
+                starting::INTERFACE_ID_STR => fake.asks_first.is_some(),
                 reclaim::INTERFACE_ID_STR => fake.reclaims.is_some(),
                 sizes::INTERFACE_ID_STR => fake.sizes.is_some(),
                 room::INTERFACE_ID_STR => fake.room.is_some(),
@@ -548,6 +552,23 @@ impl Fakes {
         }
     }
 
+    fn answer_start(&self, fake: &Fake, body: &[u8]) -> ServiceResponse {
+        let wanted: starting::client::StartRequest = decode_service_message(body).expect("start");
+        let wanted = wanted.request;
+        if !wanted.agreed {
+            return said(&StartResult {
+                started: None,
+                ask: fake.asks_first.map(str::to_owned),
+            });
+        }
+        let running = Some(MachineState::Running);
+        let did = format!("start {} {}", wanted.id, wanted.lifetime_seconds);
+        said(&StartResult {
+            started: Some(self.change(fake, &wanted.id, &did, running)),
+            ask: None,
+        })
+    }
+
     fn answer_more(&self, fake: &Fake, operation: &str, body: &[u8]) -> ServiceResponse {
         let change = |what: String| self.changes.lock().expect("changes").push(what);
         match operation {
@@ -584,6 +605,7 @@ impl Fakes {
                 change("sign out".to_owned());
                 said(&SignedOut { note: None })
             }
+            "start" => self.answer_start(fake, body),
             "rename" => {
                 let wanted: care::client::RenameRequest =
                     decode_service_message(body).expect("rename");

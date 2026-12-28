@@ -14,11 +14,11 @@ use bcode_machine_models::{
     MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, MachineState,
     MachineUsage, NoticeRequest, Offered, Offers, Project, Refused, RenameRequest, Room,
     RoomRequest, SignInPage, SignInRequest, SizeList, SizesRequest, Snapshot,
-    SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest, account::client as account_api,
-    actions::client as actions_api, allowances, attempts, care::client as care_api, contract,
-    contract::client as api, credential, kind, looks, notices, offers,
-    offers::client as offers_api, projects, reclaim, room, sign_in, sign_in_page, sizes, sleep,
-    snapshots::client as snapshots_api, spending_limit,
+    SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest, StartRequest,
+    account::client as account_api, actions::client as actions_api, allowances, attempts,
+    care::client as care_api, contract, contract::client as api, credential, kind, looks, notices,
+    offers, offers::client as offers_api, projects, reclaim, room, sign_in, sign_in_page, sizes,
+    sleep, snapshots::client as snapshots_api, spending_limit, starting,
 };
 use bcode_plugin_sdk::{ServiceError, ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::TypedServiceEndpoint;
@@ -79,7 +79,7 @@ pub struct Providers<'a> {
     channels: BTreeMap<String, Arc<Channels>>,
     /// The identifier of the one machine that a name may stand for, whatever is called so now.
     only: Mutex<Option<String>>,
-    /// Whether somebody is there who can sign in when only that is missing.
+    /// Whether somebody is there who can sign in when only that is missing, or answer a question.
     pub lets_sign_in: bool,
     /// Why a sign-in failed, by plugin. It is tried once, and one at a time has the terminal.
     failed: tokio::sync::Mutex<BTreeMap<String, String>>,
@@ -302,6 +302,7 @@ impl<'a> Providers<'a> {
                 asleep: Mutex::default(),
                 agreed: Mutex::default(),
                 concern,
+                can_ask: self.lets_sign_in,
                 lacks_sign_in: false,
             };
             provider.see_sign_in().await;
@@ -390,6 +391,8 @@ pub struct Provider<'a> {
     asleep: Mutex<BTreeSet<String>>,
     /// What may lose something, and the user agreed to.
     agreed: Mutex<BTreeSet<Ability>>,
+    /// Whether somebody is there to answer a question about it.
+    can_ask: bool,
 }
 
 /// A machine as a provider told of it, without anything in its texts that controls a terminal.
@@ -821,17 +824,67 @@ impl Provider<'_> {
         Ok(told(machine))
     }
 
-    pub async fn start(&self, id: &str, lifetime_seconds: u64) -> Result<Machine, String> {
+    /// Start a machine. Some providers first want the user to know something, such as that it might
+    /// cost money. With `yes`, the user agreed to that before.
+    ///
+    /// # Errors
+    /// It was not started, or the user did not agree, or there is nobody to ask.
+    pub async fn start(
+        &self,
+        machine: &Machine,
+        lifetime_seconds: u64,
+        yes: bool,
+    ) -> Result<Machine, String> {
         self.may(Ability::Start, Some(lifetime_seconds))?;
-        let request = MachineExtendRequest {
-            id: id.to_owned(),
-            lifetime_seconds,
+        let id = machine.id.clone();
+        let started = if self.serves.contains(starting::INTERFACE_ID_STR) {
+            self.start_after_question(machine, lifetime_seconds, yes)
+                .await?
+        } else {
+            let request = MachineExtendRequest {
+                id: id.clone(),
+                lifetime_seconds,
+            };
+            self.call::<api::StartEndpoint>(&api::StartRequest { request })
+                .await?
         };
-        let machine = self
-            .call::<api::StartEndpoint>(&api::StartRequest { request })
-            .await?;
-        self.runs(id, lifetime_seconds);
-        Ok(told(machine))
+        self.runs(&id, lifetime_seconds);
+        Ok(told(started))
+    }
+
+    async fn start_after_question(
+        &self,
+        machine: &Machine,
+        lifetime_seconds: u64,
+        yes: bool,
+    ) -> Result<Machine, String> {
+        let start = async |agreed| {
+            let request = StartRequest {
+                id: machine.id.clone(),
+                lifetime_seconds,
+                agreed,
+            };
+            let request = starting::client::StartRequest { request };
+            self.call::<starting::client::StartEndpoint>(&request).await
+        };
+        let no_answer = || self.says("it did not say whether it started the machine");
+        let first = start(yes).await?;
+        if let Some(started) = first.started {
+            return Ok(started);
+        }
+        let ask = self.says(&printable(&first.ask.ok_or_else(no_answer)?));
+        let name = printable(&machine.name);
+        if yes || !self.can_ask {
+            return Err(format!(
+                "{ask}\n{name} was not started. If you mean it, use `bcode machine start {}/{name} \
+                 --yes`.",
+                self.info.provider_id
+            ));
+        }
+        if !crate::ending::confirm(&format!("{ask}\nStart {name} anyway?"))? {
+            return Err(format!("{name} was not started"));
+        }
+        start(true).await?.started.ok_or_else(no_answer)
     }
 
     fn runs(&self, id: &str, seconds: u64) {

@@ -159,6 +159,33 @@ async fn whatever_a_provider_says_is_lost_is_asked_about_first() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_the_user_has_to_agree_to_waits_for_that() {
+    let mut fleet = able(["web", "off"]);
+    fleet.fake.machines[1].state = MachineState::Stopped;
+    fleet.fake.asks_first = Some("it might cost money");
+    let mut fakes = fleet.fakes();
+    for somebody in [false, true] {
+        // Even where somebody could answer, nothing starts without an answer.
+        fakes.somebody = somebody;
+        error(&fakes, &["start", "off"]).await;
+        assert_eq!(fakes.changes(), Vec::<String>::new());
+    }
+    fakes.somebody = false;
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    let off = provider.get("off").await.expect("machine");
+    let refused = provider.start(&off, 60, false).await.expect_err("asks");
+    assert!(
+        refused.contains("it might cost money")
+            && refused.contains("`bcode machine start one/off --yes`"),
+        "{refused}"
+    );
+    let words = ["start", "off", "--hours", "1", "--yes"];
+    assert_eq!(does(&fakes, &words).await, Ok(()));
+    assert_eq!(fakes.changes(), ["start off 3600"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_provider_that_cannot_say_what_it_can_do_changes_nothing() {
     let mut fleet = Fleet::new(["web", "off"]);
     fleet.fake.machines[1].state = MachineState::Stopped;

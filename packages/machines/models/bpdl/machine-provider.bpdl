@@ -889,6 +889,33 @@ interface machine-spending-limit {
     command answer(request: limit-answer) -> limit-result;
 }
 
+/// Starting a machine where the user may have to know something first, such as that it might cost money.
+/// `start` of `machine-provider` then refuses, and says how to start it all the same.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-start {
+    @strict
+    record start-request {
+        /// The provider's own identifier.
+        id: string,
+        /// Seconds from now until it stops by itself.
+        lifetime_seconds: u64,
+        /// Whether the user agreed to start it whatever there is to know. It allows nothing that the
+        /// provider would refuse otherwise.
+        @default agreed: bool,
+    }
+
+    /// Exactly one of them.
+    record start-result {
+        /// The machine, which is on or about to be.
+        @default started: machine-provider.machine?,
+        /// What the user has to know first, in one sentence. Nothing was started.
+        @default ask: string?,
+    }
+
+    command start(request: start-request) -> start-result;
+}
+
 /// The service may take back machines that do too little. It does not promise that anything on them is
 /// kept then. A provider without it does not know of anything like that.
 @capability(MACHINES)

@@ -292,7 +292,7 @@ fn start_off<'a>(
         let settings = Settings::load()?;
         let hours =
             record::load(&provider.info.provider_id, &machine).and_then(|record| record.hours);
-        let started = start_again(&client, &settings, provider, &machine, hours).await;
+        let started = start_again(&client, &settings, provider, &machine, hours, false).await;
         let Err(error) = started else {
             return started;
         };
@@ -521,7 +521,7 @@ async fn wake_up(
     // Unless somebody was faster.
     let machine = if machine.state == MachineState::Stopped {
         eprintln!("{}: starting it again after the usage limit", machine.name);
-        start_again(client, settings, provider, &machine, record.hours).await?
+        start_again(client, settings, provider, &machine, record.hours, false).await?
     } else if matches!(machine.state, MachineState::Running) {
         note(settings, provider, &machine, now)?;
         machine
