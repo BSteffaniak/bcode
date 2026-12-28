@@ -153,6 +153,8 @@ pub async fn route(
     let result;
     {
         let mut shell = bcode_tui::TerminalShell::enter()?;
+        // The daemon may have to start before anything else can be shown.
+        shell.announce("Opening Bcode…")?;
         let backend = if should_route_backends(&config, readiness.is_ok()) {
             Box::pin(route_backend_selection(
                 &host,

@@ -835,6 +835,15 @@ impl TerminalShell {
         .map(|_| ())
     }
 
+    /// Show `text` at once and return. The terminal is not read, so that keys pressed meanwhile are
+    /// there for the next screen.
+    ///
+    /// # Errors
+    /// Returns terminal errors.
+    pub fn announce(&mut self, text: &str) -> Result<(), TuiError> {
+        paint_text(&mut self.terminal()?, text).map_err(Into::into)
+    }
+
     /// Display caller-owned initialization progress while awaiting an operation.
     ///
     /// Escape or Ctrl-C requests a safe stop: progress changes while the operation drains.
