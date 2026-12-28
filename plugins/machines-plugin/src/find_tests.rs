@@ -301,6 +301,12 @@ impl Fakes {
         states.insert(id.to_owned(), Some(state));
     }
 
+    /// A machine is gone, as when its service ended it.
+    pub fn set_gone(&self, id: &str) {
+        let mut states = self.states.lock().expect("states");
+        states.insert(id.to_owned(), None);
+    }
+
     /// Its machines as they are now.
     fn machines(&self, fake: &Fake) -> Vec<Machine> {
         let states = self.states.lock().expect("states");

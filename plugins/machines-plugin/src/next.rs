@@ -32,6 +32,9 @@ const CHOOSE: u64 = 15 * 60;
 const EARLY: u64 = 4 * 60;
 /// How many times in a row the next machine may not be right for the work, which takes over an hour.
 const MOST_REFUSED: u32 = 10;
+/// How often and after which pause a session is told to go on that did not hear it.
+const MOST_TOLD: u32 = 3;
+const TOLD_AGAIN: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 10 });
 /// How long it may take to find out whether somebody uses the next machine.
 const LOOK_WITHIN: Duration = Duration::from_mins(2);
 /// How long the start of one that is off may take with all that follows it, such as sending it what
@@ -46,12 +49,19 @@ const UP_TO_DATE_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 10 } els
 pub fn moves_at(work: &Work, record: &Record, next: &Next, clock: u64) -> u64 {
     // What left its machine because of a usage limit goes on after the reset.
     let resting = record.resting.as_ref().map_or(0, |resting| resting.until);
-    if is_for_size(record) {
-        // The machine has time, and only waits until the new one is ready.
-        let waits = matches!(next, Next::Waits(None) | Next::Starting);
-        return if waits { u64::MAX } else { 0 };
-    }
     let early = work.ends.saturating_sub(EARLY);
+    if let Some(doing) = record.sizing.moves() {
+        // It has time, and only waits until the new one is ready.
+        let at = match next {
+            Next::Waits(None) | Next::Starting => u64::MAX,
+            Next::Unclear(_) => doing.is_given_up(),
+            _ => resting,
+        };
+        // It may also end by itself, as without that.
+        if !record.moves_on || clock < early && at != u64::MAX {
+            return at;
+        }
+    }
     match (next, &record.moving) {
         // It is saved then, however long the pause after a failure is, and whatever failed.
         (Next::Ready(_), None) if resting == 0 && clock >= early => early,
@@ -61,11 +71,6 @@ pub fn moves_at(work: &Work, record: &Record, next: &Next, clock: u64) -> u64 {
         // The new machine is seen to elsewhere.
         (_, Some(_)) => u64::MAX,
     }
-}
-
-/// Whether work moves on to have another size, and not because its machine ends.
-fn is_for_size(record: &Record) -> bool {
-    (record.sizing.doing.as_ref()).is_some_and(|doing| doing.moves)
 }
 
 /// A name for the new machine at its provider, which takes each name once.
@@ -105,7 +110,7 @@ pub fn ask_for(
             })
     };
     let name = free_name(&work.name, is_taken);
-    let sized = record.sizing.doing.as_ref().filter(|doing| doing.moves);
+    let sized = record.sizing.moves();
     let asked = Continue {
         // Whoever has work saved wants it to go on, and nobody is there to ask.
         yes: true,
@@ -157,13 +162,14 @@ fn take_choices(new: &mut Record, old: &Record) {
 async fn in_the_way(
     owner: &Provider<'_>,
     machine: &Machine,
-    made_at: u64,
+    ready: &Start,
 ) -> Result<Option<&'static str>, String> {
     let look = async {
         let (_moment, machine) = rest::reach_to_look(owner, machine).await?;
         let looked = work::look_over(owner, &machine, None).await?;
         // A copy of another machine has the sessions of that one, which are older.
-        let has_sessions = looked.changed >= made_at || !looked.in_use.is_empty();
+        let own_since = ready.copied.unwrap_or(ready.at);
+        let has_sessions = looked.changed >= own_since || !looked.in_use.is_empty();
         if has_sessions {
             return Ok(Some("there are sessions on it"));
         }
@@ -172,6 +178,10 @@ async fn in_the_way(
         }
         if !looked.is_known {
             return Err("Bcode there does not tell its sessions".to_owned());
+        }
+        if ready.copied.is_some() {
+            // Its checkouts are those of the other one too.
+            return Ok(None);
         }
         let unsaved = unsaved::on(owner, &machine).await?;
         Ok((!unsaved.is_empty()).then_some("there is work in its checkouts"))
@@ -304,7 +314,7 @@ async fn delete_if_unused(
             return stays(ready, name, GOT_TASK);
         }
         // Also while a command uses it: once a shell is closed, nothing tells that it was there.
-        let looked = in_the_way(owner, &machine, ready.at).await;
+        let looked = in_the_way(owner, &machine, ready).await;
         if let Ok(Some(why)) = looked {
             return stays(ready, name, why);
         }
@@ -463,7 +473,7 @@ pub async fn hand_over(
 
 /// What comes after a look at a machine whose work may move on.
 #[derive(Debug, Eq, PartialEq)]
-enum Look {
+pub enum Look {
     Over,
     /// The new machine is right for the work now, which goes on meanwhile.
     Again,
@@ -483,7 +493,9 @@ async fn look_at(
     let Some((work, mut record)) = record::with_work().into_iter().find(of_it) else {
         return (give_up(client, settings, providers, provider, id).await).map(|()| Look::Over);
     };
-    if !record.moves_on && rests.is_none() && record::after(provider, id).is_none() {
+    let is_for_size = record.sizing.moves().is_some();
+    if !(record.moves_on || is_for_size) && rests.is_none() && record::after(provider, id).is_none()
+    {
         // It does not any more, so what was made for that is not needed.
         return (give_up(client, settings, providers, provider, id).await).map(|()| Look::Over);
     }
@@ -513,16 +525,27 @@ async fn look_at(
     }
     if let Some(machine) = &old {
         let there = (owner, machine);
-        if is_for_size(&record) {
-            // It may stay for ever where it is, so nothing hurries when the new one is not right.
-            let done = sizing::moves(&moving, there, record, now);
-            return Box::pin(done).await.map(|()| Look::Over);
+        // It moves on all the same when it ends or rests, and goes on to that machine then.
+        if is_for_size && !moving.hurries(&record, now) && rests.is_none() {
+            return Box::pin(sizing::moves(&moving, there, record, now, is_right)).await;
+        }
+        if is_for_size && let Some(why) = moving.has_none() {
+            let why = format!("there was no machine of that size before this one ends: {why}");
+            return (sizing::stays(&moving, there, &why, now).await).map(|()| Look::Over);
         }
         if !is_right && let Some(next) = moving.next_to_check(&record, rests.as_ref(), now) {
             return moving.check(there, &record, &next, now).await;
         }
         let done = moving.before_its_end(there, record, rests, now);
         return Box::pin(done).await.map(|()| Look::Over);
+    }
+    if is_for_size && (moving.has_none().is_some() || record.moving.is_none() && !record.moves_on) {
+        // What was wanted cannot be had, and the work goes on without it, unless nobody was to move it.
+        record.sizing.doing = None;
+        record.moves_on |= record.moving.is_some();
+        record::save_for(&work, &record)?;
+        let gives_up = give_up(client, settings, providers, provider, id);
+        return gives_up.await.map(|()| Look::Over);
     }
     if record.moving.is_none() {
         // It ended while this computer was off.
@@ -570,6 +593,20 @@ impl Moving<'_, '_> {
         .await
     }
 
+    /// Whether the machine ends so soon that its work has to move on now, whatever its size.
+    const fn hurries(&self, record: &Record, now: u64) -> bool {
+        record.moves_on && now + CHOOSE + 60 >= self.work.ends
+    }
+
+    /// Why there is no new machine and will be none without the user.
+    fn has_none(&self) -> Option<String> {
+        match self.next() {
+            Next::Waits(Some(why)) | Next::Unclear(why) | Next::NeedsUser(why) => Some(why),
+            Next::Gone => Some(sizing::GIVEN_UP.to_owned()),
+            _ => None,
+        }
+    }
+
     /// All of it waits for a usage limit, so that it needs no machine until then.
     async fn rest(&self, record: &mut Record, resting: rest::Resting) -> Result<(), String> {
         self.give_up().await?;
@@ -597,7 +634,7 @@ impl Moving<'_, '_> {
 
     /// Bring the new machine up to date while everything goes on. When that fails, the work stays.
     /// Whatever hangs there, this is over when the work has to be saved.
-    async fn check(
+    pub async fn check(
         &self,
         there: (&Provider<'_>, &Machine),
         record: &Record,
@@ -607,7 +644,8 @@ impl Moving<'_, '_> {
         let (owner, machine) = there;
         let checked = async {
             let in_use = in_use_there(owner, machine, record, None).await?;
-            if in_use.is_none_or(|in_use| rest::until_reset(&in_use, now).is_some()) {
+            let stays = in_use.is_none_or(|in_use| rest::until_reset(&in_use, now).is_some());
+            if stays && record.sizing.moves().is_none() {
                 // It does not move there.
                 return Ok(());
             }
@@ -618,10 +656,32 @@ impl Moving<'_, '_> {
                 .await)
                 .map(drop)
         };
-        let left = Duration::from_secs(self.work.ends.saturating_sub(now + EARLY));
+        let left = if record.moves_on {
+            Duration::from_secs(self.work.ends.saturating_sub(now + EARLY))
+        } else {
+            // It does not end for good.
+            UP_TO_DATE_WITHIN * 2
+        };
         let checked = tokio::time::timeout(left, Box::pin(checked)).await;
+        let hurries = self.hurries(record, now);
         // Without an answer by then, no time is left to find out more.
-        checked.unwrap_or(Ok(())).map(|()| Look::Again)
+        (checked.unwrap_or_else(|_| {
+            if hurries {
+                Ok(())
+            } else {
+                Err(format!(
+                    "the new machine of {} does not answer",
+                    self.work.name
+                ))
+            }
+        }))
+        .map(|()| Look::Again)
+    }
+
+    /// Whether the new machine was not right for the work too many times.
+    pub fn is_refused(&self) -> bool {
+        let refused = self.recorded().and_then(|record| record.refused);
+        refused.is_some_and(|refused| refused.tries >= MOST_REFUSED)
     }
 
     /// What is noted of the old machine now.
@@ -640,6 +700,15 @@ impl Moving<'_, '_> {
         };
         let tries = record.refused.as_ref().map_or(0, |it| it.tries) + 1;
         let is_last = tries >= MOST_REFUSED;
+        if record.sizing.moves().is_some() && !self.hurries(&record, crate::cli::now()) {
+            // The machine goes on, and whoever wants the other size gives that up.
+            record.refused = Some(Refused {
+                tries,
+                why: why.clone(),
+            });
+            record::save_for(self.work, &record)?;
+            return Ok(why);
+        }
         let why = if is_last {
             let name = &self.work.name;
             format!(
@@ -654,6 +723,7 @@ impl Moving<'_, '_> {
             why: why.clone(),
         });
         record.moves_on &= !is_last;
+        record.sizing.doing.take_if(|doing| is_last && doing.moves);
         record::save_for(self.work, &record)?;
         if is_last && let Err(error) = self.give_up().await {
             let why = format!("{why}\n{error}");
@@ -826,7 +896,16 @@ impl Moving<'_, '_> {
             .ok_or("saved work is in a store, and none is ready")?;
         let (used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
         let _used = (self.bring_up_to_date(&record, provider, &machine, used)).await?;
-        let failed = put_back(&store, work, (provider, &machine), &work.name).await?;
+        // What is there from now on is here too, so that it can be deleted when this fails.
+        let starts = Starts::here();
+        starts.gets_copy(own, &machine.id, crate::cli::now())?;
+        let failed = match put_back(&store, work, (provider, &machine), &work.name).await {
+            Ok(failed) => failed,
+            Err(error) => {
+                starts.gets_copy(own, &machine.id, crate::cli::now() + 1)?;
+                return Err(error);
+            }
+        };
         let in_use = record.moving.clone().unwrap_or_default();
         let mut new = record::load(own, &machine).unwrap_or_default();
         take_choices(&mut new, &record);
@@ -881,8 +960,14 @@ impl Moving<'_, '_> {
             // Its work is there, so that the others and the user go on.
             let told = sizing::told_after_move(&old_record, session);
             let text = told.as_deref().unwrap_or(work::GO_ON);
-            if let Err(error) = work::tell(provider, &machine, session, text, false).await {
-                eprintln!("{name}: could not tell session {session} to go on: {error}");
+            let mut tries = 1;
+            while let Err(error) = work::tell(provider, &machine, session, text, false).await {
+                if tries == MOST_TOLD {
+                    eprintln!("{name}: could not tell session {session} to go on: {error}");
+                    break;
+                }
+                tries += 1;
+                tokio::time::sleep(TOLD_AGAIN).await;
             }
         }
         let limited = old_record.moving.as_ref().map(|it| it.limited.is_empty());

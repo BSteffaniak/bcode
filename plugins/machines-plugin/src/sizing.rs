@@ -16,7 +16,7 @@ use crate::{
     carry::{all_saved, its_target, saves_from_now},
     cli::{printable, settings_of, started, stopped, usual_lifetime},
     config::{MachinesConfig, Settings, SizeUp},
-    next::{self, Moving},
+    next::{self, Look, Moving},
     placement::{
         going,
         larger::{costs, described, hourly, is_covered, is_free, larger},
@@ -68,6 +68,13 @@ pub struct Sizing {
     pub quiet_until: u64,
     /// Why it has no larger size.
     pub problem: Option<String>,
+}
+
+impl Sizing {
+    /// What is done when the work moves on to have another size, and not because its machine ends.
+    pub fn moves(&self) -> Option<&Doing> {
+        (self.doing.as_ref()).filter(|doing| doing.moves && !doing.is_off)
+    }
 }
 
 /// A step that did not work yet.
@@ -144,6 +151,8 @@ pub struct Doing {
     pub moves: bool,
     /// Since when, in UNIX seconds.
     pub since: u64,
+    /// The new machine was right for the work before anybody was told of it.
+    pub was_right: bool,
     /// Since when whoever is busy there has time to bring that to an end.
     pub notice: Option<u64>,
     /// Since when it is off for this.
@@ -272,8 +281,15 @@ pub fn answer(
     }
     let said = if agrees {
         let is_off = !is_starting(machine);
-        let when = if is_off { " when it starts next" } else { "" };
-        let said = format!("it gets the size {}{when}", asked.to);
+        let to = &asked.to;
+        let said = match (asked.moves, is_off) {
+            (false, false) => format!("it gets the size {to}"),
+            (false, true) => format!("it gets the size {to} when it starts next"),
+            (true, false) => format!("its work moves on to a machine of the size {to}"),
+            (true, true) => {
+                format!("its work moves on to a machine of the size {to} once it runs again")
+            }
+        };
         record.sizing.doing = Some(Doing {
             to: asked.to,
             moves: asked.moves,
@@ -306,9 +322,7 @@ pub fn is_over(provider: &str, id: &str, record: &mut Record) {
     if let Some(before) = &doing.before {
         let _ = Starts::here().has_as_before(provider, id, before);
     }
-    // Its work was to move on only for that.
-    record.moves_on &= !doing.moves;
-    if doing.step == Step::Waits && !doing.moves && !doing.was_off {
+    if doing.step == Step::Waits && !doing.was_off && record.moving.is_none() {
         doing.waits_off();
         record.sizing.doing = Some(doing);
     }
@@ -1277,25 +1291,29 @@ impl Sizer<'_, '_> {
         Ok(Stand::Done(done))
     }
 
-    /// Have the work of a machine move on to a new one with the wanted size. The rest is done where work
-    /// moves on.
+    /// Have a machine save its work, as that is to move on to a new one with the wanted size. The rest is
+    /// done where work moves on.
     async fn begin_to_move(&self, machine: &Machine, now: u64) -> Result<Stand, String> {
-        let mut record = self.record(machine);
-        let is_begun = record.moves_on && record.work.is_some();
-        if is_begun {
+        let record = self.record(machine);
+        let is_off = (record.sizing.doing.as_ref()).is_some_and(|doing| doing.is_off);
+        if machine.state != MachineState::Running {
             return Ok(Stand::Waits);
         }
-        let doing = record.sizing.doing.clone().unwrap_or_default();
-        let sizes = Sizes::of(self.settings, self.provider, machine, &record).await?;
-        if !sizes.holds(&doing) {
-            return (self.asks_anew(machine, &sizes)).map(|why| Stand::Done(Err(why)));
+        if is_off {
+            self.turn(machine, |doing| doing.is_off = false)?;
+        }
+        if record.work.is_some() {
+            return Ok(Stand::Waits);
         }
         let saves = saves_from_now(self.client, self.settings, self.provider, machine);
         match saves.await {
             Ok(work) => {
-                record.work = Some(work);
-                record.moves_on = true;
-                record::save(self.provider, machine, &record)?;
+                // The user may have stopped it meanwhile.
+                let mut record = self.record(machine);
+                if record.sizing.moves().is_some() {
+                    record.work = Some(work);
+                    record::save(self.provider, machine, &record)?;
+                }
                 Ok(Stand::Waits)
             }
             Err(error) => {
@@ -1314,10 +1332,18 @@ const fn is_starting(machine: &Machine) -> bool {
 }
 
 impl Doing {
+    /// When nobody waits any longer for a machine that nobody knows of.
+    pub const fn is_given_up(&self) -> u64 {
+        self.since + TRIED
+    }
+
     /// What the user should know of it. `name` is the machine's, with its provider.
     fn noted(&self, name: &str) -> String {
         let to = &self.to;
         let what = match self.step {
+            Step::Waits if self.moves && self.is_off => {
+                format!("its work moves on to a machine of the size {to} once it runs again")
+            }
             Step::Waits if self.moves => {
                 format!("its work moves on to a machine of the size {to}, which gets ready")
             }
@@ -1390,7 +1416,7 @@ impl Doing {
 
     /// What ran for this agent, or for one that nobody knows.
     fn cut_off(&self, session: SessionId) -> String {
-        if !self.ended && !self.moves {
+        if !self.ended && !self.moves && self.cut.is_empty() {
             return "Programs that ran there run on.".to_owned();
         }
         let is_its = |runs: &&Runs| runs.session.is_none_or(|id| id == session);
@@ -1481,13 +1507,16 @@ pub async fn start_kept(
     Ok(None)
 }
 
-/// The machine runs again, which Bcode could not start for long: tell its agents.
+/// A machine runs again: tell its agents what Bcode could not start it for, or have its work move on, if
+/// the user agreed to that meanwhile.
 ///
 /// # Errors
 /// When something has to be tried again.
 pub async fn runs_again(sizer: Sizer<'_, '_>, machine: &Machine) -> Result<(), String> {
     let doing = sizer.record(machine).sizing.doing;
-    if doing.is_none_or(|doing| doing.moves || doing.step != Step::Returns) {
+    // One that got no size when it started is not stopped at once.
+    let waits = |doing: &Doing| doing.is_off && (doing.moves || doing.step == Step::Returns);
+    if !doing.as_ref().is_some_and(waits) {
         return Ok(());
     }
     let done = sizer.go_on(machine.clone(), crate::cli::now()).await;
@@ -1501,41 +1530,79 @@ pub fn told_after_move(record: &Record, session: SessionId) -> Option<String> {
     Some(doing.message(session, None))
 }
 
-/// Move the work of a machine on to one with another size, while the old one runs. It is deleted only
-/// when the new one has everything.
+pub const GIVEN_UP: &str = "the new machine was given up, or is gone";
+
+/// Move the work of a machine on to one with another size, while the old one runs. Until all of it is
+/// ready, everything goes on there, and the old one is deleted only when the new one has everything.
+/// `is_right` tells that the new one was just brought up to date.
 pub async fn moves(
     moving: &Moving<'_, '_>,
     there: (&Provider<'_>, &Machine),
     mut record: Record,
     now: u64,
-) -> Result<(), String> {
+    is_right: bool,
+) -> Result<Look, String> {
     let (provider, machine) = there;
     let sizer = Sizer {
         client: moving.client,
         settings: moving.settings,
         provider,
     };
-    if machine.state != MachineState::Running {
-        return stays(moving, there, "the machine is off", now).await;
+    let Some(doing) = record.sizing.moves().cloned() else {
+        return Ok(Look::Over);
+    };
+    if record.moving.is_none() && machine.state != MachineState::Running {
+        if machine.state != MachineState::Starting {
+            // It moves on once it runs, and nobody pays for two until then.
+            sizer.waits_off(machine)?;
+            moving.give_up().await?;
+        }
+        return Ok(Look::Over);
     }
     let why = match moving.next() {
         Next::Unasked => {
-            let asked = next::ask_for(moving.settings, moving.work, &mut record, now);
-            match asked {
-                Ok(()) => return Ok(()),
+            let choice = Sizes::of(moving.settings, provider, machine, &record).await?;
+            if !choice.holds(&doing) {
+                return sizer.asks_anew(machine, &choice).map(|_| Look::Over);
+            }
+            // The user may have done something meanwhile.
+            record = sizer.record(machine);
+            if record.sizing.moves().is_none() {
+                return Ok(Look::Over);
+            }
+            sizer.turn(machine, |doing| doing.since = now)?;
+            match next::ask_for(moving.settings, moving.work, &mut record, now) {
+                Ok(()) => return Ok(Look::Over),
                 Err(error) => error,
             }
         }
-        Next::Starting | Next::Waits(None) => return Ok(()),
+        Next::Starting | Next::Waits(None) => return Ok(Look::Over),
+        Next::Unclear(_) if now < doing.is_given_up() => return Ok(Look::Over),
         Next::Waits(Some(why)) | Next::Unclear(why) | Next::NeedsUser(why) => why,
-        Next::Gone => "the new machine was given up, or is gone".to_owned(),
+        Next::Gone => GIVEN_UP.to_owned(),
         Next::Ready(next) => {
             let in_use = if let Some(in_use) = record.moving.clone() {
                 in_use
             } else {
-                let Some(in_use) = sizer.is_time(machine, now).await? else {
-                    return Ok(());
+                // Nobody is told or interrupted for a machine that is not right for the work.
+                let is_time = if doing.was_right || is_right {
+                    sizer.turn(machine, |doing| doing.was_right = true)?;
+                    sizer.is_time(machine, now).await?
+                } else {
+                    Some(InUse::default())
                 };
+                let Some(in_use) = is_time else {
+                    return Ok(Look::Over);
+                };
+                if !is_right {
+                    let checked = moving.check(there, &record, &next, now).await;
+                    return match checked {
+                        Err(error) if moving.is_refused() => {
+                            stays(moving, there, &error, now).await.map(|()| Look::Over)
+                        }
+                        checked => checked,
+                    };
+                }
                 let cut = sizer.runs_there(machine).await;
                 let doing = sizer.turn(machine, |doing| doing.note(&in_use, cut))?;
                 record.sizing.doing = Some(doing.clone());
@@ -1553,57 +1620,41 @@ pub async fn moves(
                     {
                         error
                     }
-                    moved => return moved,
+                    moved => return moved.map(|()| Look::Over),
                 },
             }
         }
     };
-    stays(moving, there, &why, now).await
+    stays(moving, there, &why, now).await.map(|()| Look::Over)
 }
 
-/// The work stays where it is: nothing is left of the new machine, and the agents go on.
-async fn stays(
+/// The work stays where it is: the agents go on, and nothing is left of the new machine.
+pub async fn stays(
     moving: &Moving<'_, '_>,
     (provider, machine): (&Provider<'_>, &Machine),
     why: &str,
     now: u64,
 ) -> Result<(), String> {
-    let id = &provider.info.provider_id;
-    let mut record = record::load(id, machine).unwrap_or_default();
-    let Some(doing) = record.sizing.doing.take() else {
+    let sizer = Sizer {
+        client: moving.client,
+        settings: moving.settings,
+        provider,
+    };
+    let mut record = sizer.record(machine);
+    let left = record.moving.take();
+    let Some(doing) = record.sizing.doing.as_mut().filter(|doing| doing.moves) else {
         return Ok(());
     };
-    let moving_on = record.moving.take();
-    // Those that were only told of it brought what they did to an end.
-    let mut sessions = doing.told;
-    if let Some(moving_on) = &moving_on {
-        sessions.extend(&moving_on.working);
-    }
-    sessions.sort_unstable();
-    sessions.dedup();
-    let (_, config) = settings_of(moving.settings, provider, machine)?;
-    // One that keeps nothing moves on when it ends, as before.
-    record.moves_on = provider.info.disposable && config.auto_continue != Some(false);
-    let problem = format!("its work could not move on to the size {}: {why}", doing.to);
-    record.sizing.problem = Some(printable(&problem));
-    record.sizing.quiet_until = now + QUIET;
-    eprintln!("{}: {problem}", machine.name);
+    // From here on it is a machine whose size did not change, and whose agents still have to hear that.
+    doing.note(&left.clone().unwrap_or_default(), Vec::new());
+    doing.ended = left.is_some();
+    doing.moves = false;
+    doing.fails(printable(why), None);
+    record.refused = None;
+    eprintln!("{}: its work stays: {why}", machine.name);
     record::save(provider, machine, &record)?;
-    if moving_on.is_some_and(|it| !it.limited.is_empty()) {
-        // It goes on with these by itself.
-        work::start_bcode(provider, machine).await?;
-    }
-    for session in sessions {
-        let text = format!(
-            "Your work was to move on to a larger machine, which did not work ({why}). So everything \
-             stays here as it was. Go on with what you were doing."
-        );
-        if let Err(error) = work::tell(provider, machine, session, &text, false).await {
-            eprintln!(
-                "{}: could not tell session {session}: {error}",
-                machine.name
-            );
-        }
-    }
-    moving.give_up().await
+    // First those who wait for a word. Whoever does not hear it is told later.
+    let told = sizer.go_on(machine.clone(), now).await;
+    moving.give_up().await?;
+    told.map(drop)
 }

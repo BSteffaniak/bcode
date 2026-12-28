@@ -334,6 +334,8 @@ pub struct Start {
     pub woken: Option<u64>,
     /// Nothing was on it that would be lost, but it could not be deleted.
     pub undeleted: Option<Undeleted>,
+    /// Since when it has what another machine saved, in UNIX seconds, though it did not take over yet.
+    pub copied: Option<u64>,
     /// The user gives it up while a process works on it.
     pub cancels: bool,
     /// Set for one that waits or did.
@@ -1532,6 +1534,12 @@ impl Starts {
                 start.note = None;
             }
         })
+    }
+
+    /// A machine gets the work of another one now, so that what is on it is only a copy. Whatever changes
+    /// after that is its own.
+    pub fn gets_copy(&self, provider: &str, id: &str, now: u64) -> Result<(), String> {
+        self.follow(provider, id, |start| start.copied = Some(now))
     }
 
     /// Nobody used this machine, but it could not be deleted. It is looked at again before the next try.

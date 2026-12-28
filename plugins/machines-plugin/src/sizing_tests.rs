@@ -479,6 +479,27 @@ async fn a_yes_while_it_is_off_is_kept_for_the_next_start() {
 }
 
 #[tokio::test]
+async fn a_machine_whose_work_is_to_move_on_is_one_like_any_other_until_then() {
+    let sized = Sized::new(0.3);
+    Sized::remembers(|record| {
+        record.work = saving().work;
+        record.sizing.doing = Some(sizing::Doing {
+            to: "large".to_owned(),
+            moves: true,
+            agreed: true,
+            ..sizing::Doing::default()
+        });
+    });
+    assert_eq!(due(&record(), Some(NOW)), NOW + LOOK);
+    // Nobody uses it while the new one waits for a place.
+    let idle = "idle_minutes = 10\n";
+    assert_eq!(sized.looks(idle, NOW).await, Ok(vec![]));
+    let changes = sized.looks(idle, NOW + 11 * 60).await;
+    assert_eq!(changes, Ok(vec!["stop a".to_owned()]));
+    assert!(record().sizing.doing.is_some(), "the yes is kept");
+}
+
+#[tokio::test]
 async fn one_that_was_started_elsewhere_gets_the_size_that_was_kept() {
     let sized = Sized::new(0.3);
     sized.is_short(NOBODY_IDLE).await;

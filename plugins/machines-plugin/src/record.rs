@@ -437,7 +437,10 @@ pub fn is_known(provider: &str, id: &str) -> bool {
 /// Whether the work of this machine moves on by itself.
 pub fn moves_on(provider: &str, id: &str) -> bool {
     let mut all = with_work().into_iter();
-    all.any(|(work, record)| record.moves_on && work.provider == provider && work.machine == id)
+    all.any(|(work, record)| {
+        let moves = record.moves_on || record.sizing.moves().is_some();
+        moves && work.provider == provider && work.machine == id
+    })
 }
 
 /// The machine that took over the work of this one, with its record.

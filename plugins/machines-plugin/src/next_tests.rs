@@ -412,6 +412,10 @@ const PLACED: &str = ".config/bcode/machine/sign-ins/agent-key";
 
 /// Have the new machine be ready, with a sign-in that is taken back by this script.
 async fn is_ready(there: &There, remove: &str) {
+    is_ready_at(there, "two", remove).await;
+}
+
+async fn is_ready_at(there: &There, provider: &str, remove: &str) {
     assert_eq!(there.hands_over(now()).await, Ok(()));
     there.settles().await;
     let directory = there.fleet.home("web-m2").join(PLACED);
@@ -419,12 +423,12 @@ async fn is_ready(there: &There, remove: &str) {
     let script = format!("{PLACED}/remove");
     there.fleet.write("web-m2", &script, remove);
     let new = machine("web-m2", "web-m2");
-    let mut record = record::load("two", &new).unwrap_or_default();
+    let mut record = record::load(provider, &new).unwrap_or_default();
     let copy = crate::sign_ins::place::Placed::unfinished(crate::sign_ins::rules::Way::Copy);
     record.sign_ins = [("agent-key".to_owned(), copy)].into();
     let providers = there.fakes.providers();
-    let two = providers.named("two").await.expect("provider");
-    record::save(two, &new, &record).expect("saved");
+    let owner = providers.named(provider).await.expect("provider");
+    record::save(owner, &new, &record).expect("saved");
 }
 
 /// Change what is noted of the old machine.
@@ -894,7 +898,8 @@ async fn a_machine_that_hangs_after_its_start_is_off_again() {
     assert!(kept.contains("was not ready within"), "{kept}");
 }
 
-/// The user agreed that the work moves on to a machine of this size at `one`, for so much an hour.
+/// The user agreed that the work moves on to a machine of this size at `one`, for so much an hour. Its own
+/// lasts for long.
 fn is_to_grow(to: &str, hour: f64) {
     let costs = crate::placement::larger::costs(&size(to, 4, hour));
     let mut record = record::load("one", &machine("a", "web")).expect("record");
@@ -907,8 +912,15 @@ fn is_to_grow(to: &str, hour: f64) {
         since: now(),
         ..sizing::Doing::default()
     });
-    let work = record.work.clone().expect("work");
+    let work = record.work.as_mut().expect("work");
+    work.ends = now() + 40 * 60 * 60;
+    let work = work.clone();
     record::save_for(&work, &record).expect("saved");
+}
+
+/// Its machine ends then after all.
+fn ends(there: &There) {
+    changes(|record| record.work.as_mut().expect("work").ends = there.ends);
 }
 
 fn its_sizing() -> sizing::Sizing {
@@ -942,7 +954,13 @@ async fn work_moves_on_to_a_larger_machine_long_before_its_own_ends() {
 #[tokio::test(flavor = "multi_thread")]
 async fn work_stays_when_there_is_no_larger_machine_for_it() {
     // Its place takes only one.
-    let there = There::new(NEAR, at("near"));
+    let mut there = There::new(NEAR, at("near"));
+    let one = there.fakes.plugins.get_mut("one").expect("one");
+    one.sizes
+        .as_mut()
+        .expect("sizes")
+        .sizes
+        .push(size("large", 8, 0.9));
     is_to_grow("large", 0.9);
     assert_eq!(there.hands_over(now()).await, Ok(()));
     there.settles().await;
@@ -961,18 +979,33 @@ async fn work_stays_when_there_is_no_larger_machine_for_it() {
     );
 }
 
+/// An hour of the large size costs so much at this provider.
+fn costs(there: &mut There, name: &str, hour: f64) {
+    let its = there.fakes.plugins.get_mut(name).expect("fake");
+    let sizes = &mut its.sizes.as_mut().expect("sizes").sizes;
+    sizes.truncate(1);
+    sizes.push(size("large", 8, hour));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_larger_machine_is_where_the_user_was_told_and_costs_no_more() {
     // Nothing was typed of its place, and the other one is cheaper.
     let mut there = There::new("", Typed::default());
-    let two = there.fakes.plugins.get_mut("two").expect("two");
-    let sizes = two.sizes.as_mut().expect("sizes");
-    sizes.sizes.push(size("large", 8, 0.1));
-    let one = there.fakes.plugins.get_mut("one").expect("one");
-    let sizes = one.sizes.as_mut().expect("sizes");
-    sizes.sizes.push(size("large", 8, 0.9));
+    costs(&mut there, "two", 0.1);
+    costs(&mut there, "one", 0.9);
     is_to_grow("large", 0.8);
     assert_eq!(there.hands_over(now()).await, Ok(()));
+    let sizing = its_sizing();
+    assert_eq!(sizing.doing, None);
+    let asked = sizing.asks.expect("asked again").text;
+    assert!(
+        asked.contains("0.90 USD") && asked.contains("new one at one"),
+        "{asked}"
+    );
+    // It becomes dearer while it waits to be made.
+    is_to_grow("large", 0.9);
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    costs(&mut there, "one", 1.1);
     there.settles().await;
     assert_eq!(there.fakes.changes(), NOTHING);
     let why = start("web-m2").waits.expect("waits").problem;
@@ -985,6 +1018,13 @@ async fn a_larger_machine_is_where_the_user_was_told_and_costs_no_more() {
     assert_eq!(there.hands_over(now()).await, Ok(()));
     assert_eq!(its_sizing().doing, None);
     assert!(its_sizing().problem.is_some_and(|it| it.contains(&why)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_larger_machine_is_not_made_elsewhere_though_that_is_cheaper() {
+    let mut there = There::new("", Typed::default());
+    costs(&mut there, "two", 0.1);
+    costs(&mut there, "one", 0.9);
     is_to_grow("large", 0.9);
     assert_eq!(there.hands_over(now()).await, Ok(()));
     there.settles().await;
@@ -993,6 +1033,156 @@ async fn a_larger_machine_is_where_the_user_was_told_and_costs_no_more() {
     let ledger = Starts::here().read();
     let new = ledger.starts.iter().find(|start| start.moves.is_some());
     assert_eq!(new.expect("new").commitment.provider, "one");
+}
+
+/// The machine lasts for long, and its work is to move on to a large one.
+fn grows(settings: &str) -> There {
+    let mut there = There::new(settings, at("one"));
+    let one = there.fakes.plugins.get_mut("one").expect("one");
+    one.machines[0].stops_at = Some(now() + 40 * 60 * 60);
+    let sizes = one.sizes.as_mut().expect("sizes");
+    sizes.sizes.push(size("large", 8, 0.9));
+    is_to_grow("large", 0.9);
+    there
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_is_told_of_a_larger_machine_that_is_not_right_for_the_work() {
+    let there = grows("sign_ins.agent-key.ways = []\n");
+    is_ready_at(&there, "one", "exit 1\n").await;
+    there.fakes.changes();
+    let mut tries = 0;
+    while its_sizing().doing.is_some() {
+        assert_eq!(there.fakes.changes(), NOTHING);
+        let _ = there.hands_over(now()).await;
+        tries += 1;
+        assert!(tries < 50, "it is tried for ever");
+    }
+    assert!(tries > 5, "{tries}");
+    assert!(there.goes_on(), "nobody was interrupted");
+    assert_eq!(there.sent("a"), "", "nobody was told");
+    let problem = its_sizing().problem.expect("told");
+    assert!(
+        problem.contains("agent-key may still be there"),
+        "{problem}"
+    );
+    assert_eq!(there.fakes.changes(), ["delete web-m2"]);
+    let old = record::load("one", &machine("a", "web")).expect("record");
+    assert!(
+        old.moves_on && old.refused.is_none(),
+        "it does when it ends"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_larger_machine_that_is_right_later_gets_the_work() {
+    let there = grows("sign_ins.agent-key.ways = []\n");
+    is_ready_at(&there, "one", "exit 1\n").await;
+    there.hands_over(now()).await.expect_err("not right");
+    let script = format!("{PLACED}/remove");
+    there.fleet.write("web-m2", &script, "exit 0\n");
+    let at = now();
+    assert_eq!(there.hands_over(at).await, Ok(()));
+    assert_eq!(there.sent("a"), format!("{WORKS}\n"), "now it is told");
+    assert_eq!(there.hands_over(at + sizing::NOTICE + 60).await, Ok(()));
+    assert!(there.has_work("web-m2"));
+    assert_eq!(there.means("web").await.as_deref(), Some("web-m2"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_larger_machine_with_only_a_part_of_the_work_does_not_stay() {
+    let there = grows("");
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    there.settles().await;
+    there.fakes.changes();
+    // The last of what was saved cannot be written, after the sessions are there.
+    let store = record::directory().with_file_name("store");
+    let codex = store.join("work/.codex/sessions");
+    std::fs::create_dir_all(&codex).expect("directory");
+    std::fs::write(codex.join("one"), "").expect("session");
+    let packed = std::process::Command::new("tar")
+        .current_dir(store.join("work"))
+        .args(["-czf", "../work.tar.gz", "home", "sessions", ".codex"])
+        .status();
+    assert!(packed.expect("tar").success());
+    let codex = there.fleet.home("web-m2").join(".codex/sessions");
+    std::fs::create_dir_all(&codex).expect("directory");
+    std::os::unix::fs::symlink("/nowhere/at/all", codex.join("one")).expect("link");
+    let at = now();
+    assert_eq!(there.hands_over(at).await, Ok(()));
+    assert_eq!(there.hands_over(at + sizing::NOTICE + 60).await, Ok(()));
+    assert!(there.has_work("web-m2"), "it got its sessions");
+    assert_eq!(there.fakes.changes(), ["delete web-m2"]);
+    assert_eq!(there.means("web").await.as_deref(), Some("a"));
+    // Before, and that it goes on after all.
+    assert_eq!(there.sent("a"), format!("{WORKS}\n{WORKS}\n"));
+    assert_eq!(its_sizing().doing, None);
+    assert!(its_sizing().problem.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_moves_on_when_its_machine_ends_before_a_larger_one_is_there() {
+    // Its place takes only one, so that the larger one waits.
+    let there = There::new(NEAR, at("near"));
+    is_to_grow("large", 0.9);
+    ends(&there);
+    let work = |ends| {
+        let mut record = record::load("one", &machine("a", "web")).expect("record");
+        let mut work = record.work.take().expect("work");
+        work.ends = ends;
+        (work, record)
+    };
+    // Whatever the larger one waits for, the work is saved in time.
+    let (its, record) = work(there.ends);
+    let due = |next: &Next, clock| crate::next::moves_at(&its, &record, next, clock);
+    for next in [Next::Waits(None), Next::Starting] {
+        assert_eq!(due(&next, now()), there.ends - 4 * 60);
+    }
+    // One that does not move on when it ends only waits.
+    let mut other = record.clone();
+    other.moves_on = false;
+    let due = crate::next::moves_at(&its, &other, &Next::Starting, there.ends);
+    assert_eq!(due, u64::MAX);
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    assert_eq!(there.hands_over(there.ends - 200).await, Ok(()));
+    let saved = there.fleet.home("a").join("saved");
+    assert!(saved.exists(), "its work is saved");
+    assert_eq!(there.fakes.changes(), ["delete a"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_goes_on_without_the_larger_machine_that_cannot_be_had() {
+    // The larger one costs more than the user agreed to, so that it is not made.
+    let mut there = There::new("", at("one"));
+    let one = there.fakes.plugins.get_mut("one").expect("one");
+    one.sizes
+        .as_mut()
+        .expect("sizes")
+        .sizes
+        .push(size("large", 8, 0.9));
+    is_to_grow("large", 0.8);
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    there.settles().await;
+    // Meanwhile its machine ends.
+    ends(&there);
+    changes(|record| {
+        record.moving = Some(work::InUse {
+            working: vec![WORKS.parse().expect("id")],
+            ..work::InUse::default()
+        });
+    });
+    there.fakes.set_gone("a");
+    let late = there.ends + 60;
+    assert_eq!(there.hands_over(late).await, Ok(()));
+    assert_eq!(its_sizing().doing, None);
+    assert_eq!(there.hands_over(late).await, Ok(()));
+    there.settles().await;
+    let changes = there.fakes.changes();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert!(
+        changes[0].ends_with("Some(\"a\")") || changes[0].ends_with("None"),
+        "{changes:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -487,6 +487,9 @@ pub fn allowed_copies(record: &Record) -> BTreeSet<String> {
 /// Whether work waits that moves on by itself.
 fn is_waiting(work: &Work, record: &Record, next: &Next, now: u64) -> bool {
     let end = (record.resting.as_ref()).map_or(work.ends, |resting| resting.until.max(work.ends));
+    if record.sizing.moves().is_some() {
+        return true;
+    }
     // One that waits for its machine goes on however long that takes.
     record.moves_on && (now < end + LATE || next.is_coming() || matches!(next, Next::Ready(_)))
 }
