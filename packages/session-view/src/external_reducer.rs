@@ -379,6 +379,12 @@ impl SessionView {
             label: self.external.label.as_deref(),
             capabilities: self.external.capabilities.as_deref(),
             generation: self.external.generation,
+            model: self
+                .snapshot
+                .runtime
+                .managed_model
+                .as_ref()
+                .map(|model| model.model_id.as_str()),
         }
     }
 
