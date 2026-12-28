@@ -35,8 +35,8 @@ fn is_there(process: &str) -> bool {
         .args(["-o", "stat=", "-p", &process.as_raw_nonzero().to_string()])
         .output()
         .expect("ps");
-    let state = String::from_utf8(state.stdout).expect("text");
-    !state.trim().is_empty() && !state.trim().starts_with('Z')
+    // Some leave the state empty.
+    state.status.success() && !state.stdout.trim_ascii().starts_with(b"Z")
 }
 
 #[tokio::test(flavor = "multi_thread")]
