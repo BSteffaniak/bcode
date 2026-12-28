@@ -159,7 +159,7 @@ pub async fn run_prepared_chat<W: Write + Send>(
     if let Some(warning) = warning {
         initialized.chat.app.set_status(warning);
     }
-    Box::pin(run_root(terminal, initialized, publisher, None)).await
+    Box::pin(run_root(terminal, initialized, publisher, None, None)).await
 }
 
 /// Configuration and plugin resources prepared without constructing terminal or session state.
@@ -409,6 +409,7 @@ pub async fn run_prepared_chat_with_presentation<W: Write + Send>(
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
     launch_options: super::TuiLaunchOptions,
     draft: Option<String>,
+    change: Option<ModelChange>,
 ) -> Result<ChatEnd, TuiError> {
     let mut initialized = initialize_tui_with_presentation(
         terminal.area(),
@@ -424,7 +425,14 @@ pub async fn run_prepared_chat_with_presentation<W: Write + Send>(
     if let Some(warning) = connection.warning {
         initialized.chat.app.set_status(warning);
     }
-    Box::pin(run_root(terminal, initialized, connection.publisher, None)).await
+    Box::pin(run_root(
+        terminal,
+        initialized,
+        connection.publisher,
+        None,
+        change,
+    ))
+    .await
 }
 
 /// How a conversation without a session belongs to an external agent.
@@ -461,7 +469,7 @@ pub async fn run_agent_entry_chat<W: Write + Send>(
         AgentEntry::Starting(start) => Some(start),
         AgentEntry::Unstarted(_) => None,
     };
-    Box::pin(run_root(terminal, initialized, None, start)).await
+    Box::pin(run_root(terminal, initialized, None, start, None)).await
 }
 
 struct InitializedTui {
@@ -937,6 +945,73 @@ pub struct ManagedEntryNotes {
     pub resume_unavailable: Option<String>,
     /// What was written while the agent started; sent by the first entry.
     pub handover: Handover,
+    /// The agent was resumed for this entry.
+    pub resumed: bool,
+    /// Another model for the agent, asked for by the first entry in which it runs.
+    pub change: Option<ModelChange>,
+}
+
+/// Another model that the agent of a conversation gets as soon as it runs there again.
+#[derive(Debug, Clone)]
+pub struct ModelChange {
+    session_id: SessionId,
+    model_id: String,
+    requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ModelChange {
+    /// Give the agent of `session_id` the model `model_id`.
+    #[must_use]
+    pub fn new(session_id: SessionId, model_id: String) -> Self {
+        Self {
+            session_id,
+            model_id,
+            requested: std::sync::Arc::default(),
+        }
+    }
+
+    /// The change that the agent of `chat` accepted and never answered with. Agents keep the model of
+    /// their last answer, so that one that was resumed since needs to be told again.
+    pub fn unanswered(chat: &session_flow::ActiveChat) -> Option<Self> {
+        let session_id = chat.app.managed_execution_session()?;
+        let model = chat
+            .app
+            .session_view_snapshot()
+            .runtime
+            .managed_model
+            .as_ref()?;
+        (model.source == bcode_session_view_models::external::ManagedModelSource::Switched)
+            .then(|| Self::new(session_id, model.model_id.clone()))
+    }
+
+    fn is_requested(&self) -> bool {
+        self.requested.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Ask for the model in the attached conversation, once. An agent that was released is resumed
+    /// first, which is another entry; one that cannot be resumed keeps its model.
+    pub fn request(
+        &self,
+        chat: &mut session_flow::ActiveChat,
+        loop_state: &mut chat_loop::ChatLoopState,
+    ) {
+        let ended = chat.app.session_view_snapshot().native_connection_ended;
+        if ended.is_some() && ended == loop_state.managed_generation()
+            || chat.app.managed_resume_unavailable()
+            || self
+                .requested
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        super::managed_flow::start_configure(
+            chat,
+            loop_state,
+            bcode_harness_models::HarnessSessionSetting::Model {
+                model_id: self.model_id.clone(),
+            },
+        );
+    }
 }
 
 /// Messages written while an agent started, oldest first, on their way to its conversation.
@@ -976,6 +1051,8 @@ impl ManagedEntryNotes {
             status: self.status.take(),
             resume_unavailable: self.resume_unavailable.clone(),
             handover: std::mem::take(&mut self.handover),
+            resumed: std::mem::take(&mut self.resumed),
+            change: self.change.clone().filter(|change| !change.is_requested()),
         }
     }
 
@@ -1072,10 +1149,16 @@ async fn run_managed_reopen<W: Write + Send>(
     request: chat_loop::ManagedOpenRequest,
     plugins: &[bcode_plugin::StaticBundledPlugin],
     options: super::TuiLaunchOptions,
+    change: Option<&ModelChange>,
 ) -> Result<ManagedJourneyEnd, TuiError> {
     let mut generation = request.generation;
     let mut budget = ManagedReentryBudget::default();
-    let mut notes = ManagedEntryNotes::default();
+    let mut notes = ManagedEntryNotes {
+        change: change
+            .filter(|change| change.session_id == request.session_id)
+            .cloned(),
+        ..ManagedEntryNotes::default()
+    };
     loop {
         let window = history_flow::initial_transcript_window_request(terminal.area());
         let (connection, mut attached, binding) = match prepare_managed_reattachment(
@@ -1122,6 +1205,7 @@ async fn run_managed_reopen<W: Write + Send>(
                 generation: next,
                 status: next_status,
             } => {
+                notes.resumed = next != generation;
                 generation = next;
                 notes.status = Some(next_status);
             }
@@ -1232,6 +1316,8 @@ async fn run_managed_chat_bound<W: Write + Send>(
         status,
         resume_unavailable,
         handover,
+        resumed,
+        change,
     } = notes;
     let session_id = connection.session_id();
     if attached.session.id != session_id {
@@ -1349,6 +1435,10 @@ async fn run_managed_chat_bound<W: Write + Send>(
         let mut loop_state = chat_loop::ChatLoopState::new_managed(commands.clone(), generation);
         loop_state.declarative_streaming_policy = declarative;
         loop_state.streaming_presentation_override = streaming;
+        let change = change.or_else(|| resumed.then(|| ModelChange::unanswered(&chat)).flatten());
+        if let Some(change) = change {
+            change.request(&mut chat, &mut loop_state);
+        }
         run_managed_root_runtime(terminal, chat, settings, loop_state)
     };
     let outcome = finish_managed_attachment(run.await, commands.detach_commands()).await?;
@@ -1482,6 +1572,7 @@ async fn run_root<W: Write + Send>(
     initialized: InitializedTui,
     publisher: Option<super::resurrection::Publisher>,
     start: Option<crate::AgentStart>,
+    change: Option<ModelChange>,
 ) -> Result<ChatEnd, TuiError> {
     let mut start = start;
     let static_plugins = initialized.settings.static_plugins().to_vec();
@@ -1526,6 +1617,7 @@ async fn run_root<W: Write + Send>(
             request,
             &static_plugins,
             launch_options,
+            change.as_ref(),
         ))
         .await?;
         let next_session = match end {

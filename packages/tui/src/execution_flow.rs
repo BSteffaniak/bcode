@@ -41,6 +41,15 @@ impl ExecutionPickerRequest {
             _ => Opening::Session(self.session_id),
         }
     }
+
+    /// Whether `route` belongs to the agent of the conversation.
+    fn same_agent(&self, route: &ExecutionRoute) -> bool {
+        self.session_id.is_some()
+            && matches!((&self.current.route, route), (
+                Some(ExecutionRoute::ManagedHarness { instance_id, .. }),
+                ExecutionRoute::ManagedHarness { instance_id: chosen, .. },
+            ) if instance_id == chosen)
+    }
 }
 
 /// A decision made in the conversation's switcher that needs the terminal to carry out.
@@ -184,6 +193,16 @@ impl TerminalShell {
                     run_native_setup_in_shell(self, false, None).await?;
                 }
                 crate::SwitcherExit::Chose(choice) => {
+                    if let Some(session_id) = request.session_id
+                        && request.same_agent(&choice.entry.model.route)
+                    {
+                        // Leaving the conversation released its agent. It changes the model
+                        // itself when it is open again.
+                        return Ok(Opening::Model {
+                            session_id,
+                            model_id: choice.entry.model.native_model_id,
+                        });
+                    }
                     if let ExecutionRoute::ManagedHarness { plugin_id, .. } =
                         &choice.entry.model.route
                     {
@@ -191,8 +210,7 @@ impl TerminalShell {
                             plugin_id,
                         );
                         let model = choice.entry.title().to_owned();
-                        let area = self.terminal()?.area();
-                        let start = start_agent(request.clone(), *choice, area);
+                        let start = start_agent(request.clone(), *choice);
                         return Ok(Opening::Agent(crate::AgentStart::begin(
                             label, model, start,
                         )));
@@ -274,13 +292,12 @@ async fn apply_provider(
     Ok(session_id)
 }
 
-/// Start the agent of `choice`, or give the conversation's own agent the chosen model.
+/// Start the agent of `choice`.
 async fn start_agent(
     request: ExecutionPickerRequest,
     choice: crate::model_switcher::Choice,
-    area: bmux_tui::geometry::Rect,
 ) -> Result<StartedAgent, String> {
-    match Box::pin(open_agent(&request, &choice, area)).await {
+    match Box::pin(open_agent(&request, &choice)).await {
         Ok(started) => Ok(started),
         Err(error) => {
             let mut reason = start_failure(&error);
@@ -323,7 +340,6 @@ const UNKNOWN_START: &str =
 async fn open_agent(
     request: &ExecutionPickerRequest,
     choice: &crate::model_switcher::Choice,
-    area: bmux_tui::geometry::Rect,
 ) -> Result<StartedAgent, TuiError> {
     let model = &choice.entry.model;
     let ExecutionRoute::ManagedHarness { instance_id, .. } = &model.route else {
@@ -334,43 +350,6 @@ async fn open_agent(
         .remove(instance_id)
         .ok_or_else(|| unavailable("Selected instance is no longer configured"))?;
     let client = bcode_client::ManagedSessionClient::default_endpoint().waiting_for_start();
-    if let Some(id) = request.session_id {
-        // Reuse canonical attachment and configuration for same-instance model changes.
-        if let Some(binding) = client.session_binding(id).await?
-            && binding.instance == instance
-        {
-            let (connection, _) = client
-                .attach_session_projection_window(
-                    id,
-                    crate::history_flow::initial_transcript_window_request(area),
-                )
-                .await?;
-            let commands = connection.command_handle();
-            let result = commands
-                .managed_session_configure(
-                    binding.target.generation(),
-                    uuid::Uuid::new_v4().to_string(),
-                    bcode_harness_models::HarnessSessionSetting::Model {
-                        model_id: model.native_model_id.clone(),
-                    },
-                )
-                .await;
-            commands.detach_commands().await;
-            let response = result?;
-            if !matches!(
-                response.kind,
-                bcode_harness_models::HarnessServiceResponseKind::Acknowledged { .. }
-            ) {
-                return Err(unavailable(
-                    "Native model change was not acknowledged; no fallback",
-                ));
-            }
-            return Ok(StartedAgent {
-                session_id: id,
-                target: None,
-            });
-        }
-    }
     let selection = ExecutionModelSelection {
         model_id: model.model.model_id.clone(),
         route: Some(model.route.clone()),

@@ -405,6 +405,43 @@ fn managed_header_names_the_native_model_and_never_the_bcode_selection() {
 }
 
 impl Session {
+    /// An acknowledged change of a setting.
+    fn configured(&mut self, setting: bcode_harness_models::HarnessSessionSetting) -> SessionEvent {
+        use bcode_session_models::external_harness::{
+            ExternalHarnessResponse, ExternalHarnessResponseKind,
+        };
+        let binding = HarnessSessionBinding {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            session_id: self.id.to_string(),
+            instance_id: "work".into(),
+            native_session_id: "native".into(),
+            native_version: "1.0".into(),
+            generation: GENERATION,
+        };
+        self.event(ExternalHarnessOperationRecord::DeliveryCompleted {
+            request: ExternalHarnessRequest {
+                schema_version: HARNESS_SCHEMA_VERSION,
+                request_id: "change-1".into(),
+                instance: instance(),
+                kind: ExternalHarnessRequestKind::Configure(
+                    bcode_harness_models::HarnessConfigureRequest {
+                        target: HarnessSessionTarget::Confirmed { session: binding },
+                        mutation_id: "change-1".into(),
+                        setting,
+                    },
+                ),
+            },
+            response: ExternalHarnessResponse {
+                schema_version: HARNESS_SCHEMA_VERSION,
+                request_id: "change-1".into(),
+                operation: bcode_harness_models::HarnessOperation::Configure,
+                kind: ExternalHarnessResponseKind::Acknowledged {
+                    mutation_id: "change-1".into(),
+                },
+            },
+        })
+    }
+
     fn released(&mut self) -> SessionEvent {
         let binding = HarnessSessionBinding {
             schema_version: HARNESS_SCHEMA_VERSION,
@@ -585,6 +622,76 @@ fn a_released_native_process_is_resumed_when_the_conversation_is_reopened() {
         chat.app.managed_exit_request(),
         Some(crate::app::ManagedExitRequest::Recover)
     );
+    drop(chat);
+}
+
+#[test]
+fn another_model_is_asked_for_once_when_the_released_agent_runs_again() {
+    let mut session = Session {
+        id: SessionId::new(),
+        sequence: 0,
+    };
+    let change = crate::runtime::ModelChange::new(session.id, "other".into());
+    let requested = |chat: &mut crate::session_flow::ActiveChat| {
+        let effects = chat.pending_effects.drain_runtime().0;
+        effects
+            .into_iter()
+            .filter(|scheduled| {
+                matches!(
+                    &scheduled.effect,
+                    crate::effects::TuiEffect::ConfigureManagedSession {
+                        setting: bcode_harness_models::HarnessSessionSetting::Model { model_id },
+                        ..
+                    } if model_id == "other"
+                )
+            })
+            .count()
+    };
+    // Leaving released the agent: this entry only resumes it, and a request would be refused.
+    let mut chat = managed_chat(&mut session);
+    let mut loop_state = crate::chat_loop::ChatLoopState::new_access(None, None, None, false);
+    loop_state.set_managed_generation_for_test(GENERATION);
+    let released = session.released();
+    chat.app.absorb_session_event(&released);
+    change.request(&mut chat, &mut loop_state);
+    assert_eq!(requested(&mut chat), 0);
+    // It runs again under the next generation. A later entry does not ask again.
+    loop_state.set_managed_generation_for_test(GENERATION + 1);
+    change.clone().request(&mut chat, &mut loop_state);
+    assert_eq!(requested(&mut chat), 1);
+    let mut loop_state = crate::chat_loop::ChatLoopState::new_access(None, None, None, false);
+    loop_state.set_managed_generation_for_test(GENERATION + 1);
+    change.request(&mut chat, &mut loop_state);
+    assert_eq!(requested(&mut chat), 0);
+    drop(chat);
+}
+
+#[test]
+fn a_resumed_agent_is_told_again_of_a_model_that_it_never_answered_with() {
+    use bcode_harness_models::HarnessSessionSetting;
+    let mut session = Session {
+        id: SessionId::new(),
+        sequence: 0,
+    };
+    let mut chat = managed_chat(&mut session);
+    assert!(crate::runtime::ModelChange::unanswered(&chat).is_none());
+    let switched = session.configured(HarnessSessionSetting::Model {
+        model_id: "other".into(),
+    });
+    chat.app.absorb_session_event(&switched);
+    assert!(crate::runtime::ModelChange::unanswered(&chat).is_some());
+    // The agent answered with it, so it keeps it by itself.
+    let answered = session.page(vec![HarnessObservationKind::Usage {
+        input_tokens: 12,
+        output_tokens: 1776,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+        total_cost_micros: None,
+        duration_ms: None,
+        model: Some("other-1".into()),
+    }]);
+    chat.app.absorb_session_event(&answered);
+    assert!(crate::runtime::ModelChange::unanswered(&chat).is_none());
     drop(chat);
 }
 

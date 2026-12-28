@@ -79,6 +79,11 @@ impl Drop for YieldedTerminal<'_> {
 pub enum Opening {
     /// An existing session, or a new one of Bcode's own agent for `None`.
     Session(Option<bcode_session_models::SessionId>),
+    /// An agent's conversation, which goes on with another model of that agent.
+    Model {
+        session_id: bcode_session_models::SessionId,
+        model_id: String,
+    },
     /// An external agent that is starting.
     Agent(crate::AgentStart),
     /// A conversation whose agent could not be used: another choice comes before any message.
@@ -89,6 +94,7 @@ impl Opening {
     const fn session(&self) -> Option<bcode_session_models::SessionId> {
         match self {
             Self::Session(session_id) => *session_id,
+            Self::Model { session_id, .. } => Some(*session_id),
             Self::Agent(_) | Self::Unstarted(_) => None,
         }
     }
@@ -479,11 +485,18 @@ impl TerminalShell {
             }
         };
         let entry = match opening {
-            Opening::Session(session_id) => Ok(session_id),
+            Opening::Session(session_id) => Ok((session_id, None)),
+            Opening::Model {
+                session_id,
+                model_id,
+            } => Ok((
+                Some(session_id),
+                Some(crate::runtime::ModelChange::new(session_id, model_id)),
+            )),
             Opening::Agent(start) => Err(crate::runtime::AgentEntry::Starting(start)),
             Opening::Unstarted(chosen) => Err(crate::runtime::AgentEntry::Unstarted(chosen)),
         };
-        let session_id = match entry {
+        let (session_id, change) = match entry {
             Ok(session) => session,
             Err(entry) => {
                 // No progress screen here: it would take the keys that are meant for the composer.
@@ -522,6 +535,7 @@ impl TerminalShell {
             plugins,
             options,
             draft,
+            change,
         ))
         .await
     }
@@ -621,11 +635,13 @@ impl TerminalShell {
         options: TuiLaunchOptions,
         mut started: Option<ManagedEntry>,
     ) -> Result<(), TuiError> {
+        use crate::runtime::{ManagedJourneyEnd as End, ManagedJourneyStep as Step};
         self.chat_opened = true;
         let expected_config = bcode_config::encode_effective_config(&bcode_config::load_config()?)?;
         let mut expected_binding = None;
         let mut budget = crate::runtime::ManagedReentryBudget::default();
         let mut status = None;
+        let mut resumed = false;
         loop {
             require_unchanged_config(&expected_config)?;
             let entry = if let Some(entry) = started.take() {
@@ -666,6 +682,7 @@ impl TerminalShell {
                 crate::runtime::ManagedEntryNotes {
                     status: status.take(),
                     handover,
+                    resumed: std::mem::take(&mut resumed),
                     ..crate::runtime::ManagedEntryNotes::default()
                 },
             ))
@@ -682,42 +699,33 @@ impl TerminalShell {
             ))
             .await
             {
-                crate::runtime::ManagedJourneyStep::Continue {
+                Step::Continue {
                     generation: next,
                     status: next_status,
                 } => {
                     // Recovery advances ownership: the selected-creation target no longer
                     // applies, and the next attachment must present exactly the new claim.
                     if next != generation {
+                        resumed = true;
                         selected_target = None;
                         expected_binding = expected_binding.map(|(instance, _)| (instance, next));
                     }
                     status = Some(next_status);
                 }
-                crate::runtime::ManagedJourneyStep::End(
-                    crate::runtime::ManagedJourneyEnd::ExecutionPicker(request),
-                ) => {
+                Step::End(End::ExecutionPicker(request)) => {
                     return Box::pin(self.run_execution_selection(request, plugins, options)).await;
                 }
-                crate::runtime::ManagedJourneyStep::End(
-                    crate::runtime::ManagedJourneyEnd::Closed,
-                ) => {
+                Step::End(End::Closed) => {
                     return Ok(());
                 }
-                crate::runtime::ManagedJourneyStep::End(
-                    crate::runtime::ManagedJourneyEnd::Failed(message),
-                ) => {
+                Step::End(End::Failed(message)) => {
                     self.show_error_without_retry(&message).await?;
                     return Ok(());
                 }
-                crate::runtime::ManagedJourneyStep::End(
-                    crate::runtime::ManagedJourneyEnd::Navigate(target),
-                ) => {
+                Step::End(End::Navigate(target)) => {
                     return Box::pin(self.run_chat(target, plugins, options)).await;
                 }
-                crate::runtime::ManagedJourneyStep::End(
-                    crate::runtime::ManagedJourneyEnd::Auth(commands),
-                ) => {
+                Step::End(End::Auth(commands)) => {
                     self.recover_managed_auth(&commands).await?;
                     commands.detach_commands().await;
                 }
