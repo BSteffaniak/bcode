@@ -127,15 +127,14 @@ fn take_choices(new: &mut Record, old: &Record) {
 }
 
 /// Why nobody may delete a machine that was made for work to move on to: something is there that would
-/// be lost. Fails when that cannot be found out.
+/// be lost. Fails when that cannot be found out. The caller holds [`rest::unused`].
 async fn in_the_way(
     owner: &Provider<'_>,
     machine: &Machine,
     made_at: u64,
 ) -> Result<Option<&'static str>, String> {
     let look = async {
-        // It may be off since nobody used it for a while.
-        let (_used, machine) = rest::keep_running(owner, machine, For::Moment).await?;
+        let (_moment, machine) = rest::reach_unused(owner, machine).await?;
         let looked = work::look_over(owner, &machine, None).await?;
         // A copy of another machine has the sessions of that one, which are older.
         let has_sessions = looked.changed >= made_at || !looked.in_use.is_empty();
@@ -182,6 +181,13 @@ pub async fn give_up(
     done
 }
 
+/// A machine that was made for work to move on to is one like any other from now on.
+fn stays(ready: &Start, name: &str, why: &str) -> Result<(), String> {
+    eprintln!("{name}: nothing moves on to it, but it is not deleted: {why}");
+    let note = format!("it was made for other work, and stays, since {why}");
+    Starts::here().is_kept(ready, &note, false)
+}
+
 /// Delete the machine that was made for work to move on to, unless somebody used it already.
 async fn delete_unless_used(
     client: &BcodeClient,
@@ -192,17 +198,28 @@ async fn delete_unless_used(
     let starts = Starts::here();
     let owner = providers.named(&ready.commitment.provider).await?;
     let id = ready.machine.clone().unwrap_or_default();
+    let own = &*owner.info.provider_id;
     if let Some(machine) = owner.look_up(&id).await? {
         let name = &machine.name;
+        // Held until it is deleted, so that no task begins there after the look.
+        let _unused = rest::unused(own, &id).ok_or_else(|| {
+            format!("{name} is not deleted, as a command of this computer uses it")
+        })?;
+        // Whoever used it until now may have put something there.
+        let now = starts.of_machine(own, &id);
+        let Some(ready) = now.as_ref().filter(|now| now.moves == ready.moves) else {
+            return Ok(());
+        };
+        if ready.tasks > 0 {
+            return stays(ready, name, "an agent got a task there");
+        }
         let why = in_the_way(owner, &machine, ready.at)
             .await
             .map_err(|error| {
                 format!("{name} is not deleted, as nobody can tell whether it is used: {error}")
             })?;
         if let Some(why) = why {
-            eprintln!("{name}: nothing moves on to it, but it is not deleted: {why}");
-            let note = format!("it was made for other work, and stays, since {why}");
-            return starts.is_kept(ready, &note, false);
+            return stays(ready, name, why);
         }
         let (record, config) = settings_of(settings, owner, &machine)?;
         if let Some(note) = setup::disconnect_for_good(owner, &machine, &config).await {
@@ -476,8 +493,11 @@ impl Moving<'_, '_> {
                 return Ok(());
             }
             let (provider, machine) = self.new_machine(next).await?;
-            let (_used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
-            self.bring_up_to_date(record, provider, &machine).await
+            let (used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
+            (self
+                .bring_up_to_date(record, provider, &machine, used)
+                .await)
+                .map(drop)
         };
         let left = Duration::from_secs(self.work.ends.saturating_sub(now + EARLY));
         let checked = tokio::time::timeout(left, Box::pin(checked)).await;
@@ -625,6 +645,8 @@ impl Moving<'_, '_> {
         record::save_for(self.work, &record)
     }
 
+    /// `used` is held for as long as the new machine is right for the work.
+    ///
     /// The new machine was made while the old one was in use. Since then the user may have chosen other
     /// sign-ins or another profile for that one, changed the settings, or used another agent there.
     async fn bring_up_to_date(
@@ -632,7 +654,8 @@ impl Moving<'_, '_> {
         old: &Record,
         provider: &Provider<'_>,
         machine: &Machine,
-    ) -> Result<(), String> {
+        used: rest::Used,
+    ) -> Result<rest::Used, String> {
         let own = &provider.info.provider_id;
         if let Some(mut new) = record::load(own, machine) {
             take_choices(&mut new, old);
@@ -647,13 +670,15 @@ impl Moving<'_, '_> {
             Err(format!("{name} was not brought up to date within {limit}"))
         });
         if let Err(error) = done {
+            // It may be given up now, which nobody does while it is used.
+            drop(used);
             return Err(self.refused(error).await?);
         }
         if let Some(mut record) = self.recorded().filter(|it| it.refused.is_some()) {
             record.refused = None;
             record::save_for(self.work, &record)?;
         }
-        Ok(())
+        Ok(used)
     }
 
     async fn new_machine(&self, next: &Start) -> Result<(&Provider<'_>, Machine), String> {
@@ -680,8 +705,8 @@ impl Moving<'_, '_> {
         let store = stores::choose(self.client, self.settings.store.as_deref())
             .await?
             .ok_or("saved work is in a store, and none is ready")?;
-        let (_used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
-        self.bring_up_to_date(&record, provider, &machine).await?;
+        let (used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
+        let _used = (self.bring_up_to_date(&record, provider, &machine, used)).await?;
         let failed = put_back(&store, work, (provider, &machine), &work.name).await?;
         let in_use = record.moving.clone().unwrap_or_default();
         let mut new = record::load(own, &machine).unwrap_or_default();

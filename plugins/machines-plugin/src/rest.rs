@@ -280,13 +280,37 @@ pub async fn keep_running(
     } else {
         awaited(provider, machine).await?
     };
-    let machine = provider.usable(machine)?;
+    let (moment, machine) = reach(provider, machine, reached_for).await?;
     let mut used = used.unwrap_or(Used {
         _file: None,
         moment: None,
     });
-    used.moment = Box::pin(going::go_on(provider, &machine, reached_for)).await?;
+    used.moment = moment;
     Ok((used, machine))
+}
+
+/// Reach a machine that runs or wakes for that, and reserve that where it is past its end.
+async fn reach(
+    provider: &Provider<'_>,
+    machine: Machine,
+    reached_for: For,
+) -> Result<(Option<Moment>, Machine), String> {
+    let machine = provider.usable(machine)?;
+    let moment = Box::pin(going::go_on(provider, &machine, reached_for)).await?;
+    Ok((moment, machine))
+}
+
+/// Reach a machine that nothing on this computer uses, which the caller made sure of with
+/// [`unused`]. This is no use of it, so that it stops as if nobody had looked.
+pub async fn reach_unused(
+    provider: &Provider<'_>,
+    machine: &Machine,
+) -> Result<(Option<Moment>, Machine), String> {
+    let name = &machine.name;
+    let machine =
+        (provider.look_up(&machine.id).await?).ok_or_else(|| format!("{name} is gone"))?;
+    let machine = awaited(provider, machine).await?;
+    reach(provider, machine, For::Moment).await
 }
 
 /// Wait for a machine that is starting. It may answer before its provider calls it ready, but what is

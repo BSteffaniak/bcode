@@ -680,3 +680,59 @@ async fn a_new_machine_on_which_the_user_goes_on_is_not_given_up_any_more() {
     assert_eq!(there.fakes.changes(), NOTHING);
     assert_eq!(there.means("web-m2").await.as_deref(), Some("web-m2"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_machine_is_not_given_up_while_a_task_begins_there() {
+    // The task fails to begin, or an agent has it.
+    for begins in [false, true] {
+        let _ = std::fs::remove_dir_all(record::directory());
+        let there = There::new("", Typed::default());
+        there.hands_over(now()).await.expect("asked for");
+        there.settles().await;
+        there.fakes.changes();
+        // Nobody needs it any more, but a command just gives an agent there its task.
+        there.fleet.write("a", "states", "");
+        let used = rest::using("two", "web-m2").expect("used");
+        let error = there.hands_over(there.ends - 200).await;
+        let error = error.expect_err("it is used");
+        assert!(error.contains("a command of this computer uses it"));
+        assert_eq!(there.fakes.changes(), NOTHING);
+        if begins {
+            Starts::here().has_task("two", "web-m2").expect("noted");
+        }
+        drop(used);
+        there.hands_over(there.ends - 200).await.expect("decided");
+        let deleted = there.fakes.changes();
+        if begins {
+            assert_eq!(deleted, NOTHING);
+            assert!(start("web-m2").moves.is_none());
+        } else {
+            assert_eq!(deleted, ["delete web-m2"]);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_begins_to_use_a_new_machine_between_the_look_and_its_end() {
+    let there = There::new("", Typed::default());
+    there.hands_over(now()).await.expect("asked for");
+    there.settles().await;
+    there.fakes.changes();
+    there.fleet.write("a", "states", "");
+    // The look takes a while.
+    let slow = "#!/bin/sh\n: >\"$HOME/looked\"\nsleep 1\necho '?'\n";
+    there.fleet.program("web-m2", "ps", slow);
+    let looked = there.fleet.home("web-m2").join("looked");
+    let comes = async {
+        while !looked.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        while rest::unused("two", "web-m2").is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        there.fakes.changes()
+    };
+    let (given_up, changes) = tokio::join!(there.hands_over(there.ends - 200), comes);
+    assert_eq!(given_up, Ok(()));
+    assert_eq!(changes, ["delete web-m2"], "it is gone by then");
+}
