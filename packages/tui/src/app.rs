@@ -723,6 +723,8 @@ impl BmuxApp {
             return;
         }
         self.notices.copy_from(&source.notices);
+        self.pending_submissions
+            .take_released_from(&source.pending_submissions);
     }
 
     /// Preserve pending reasoning presentation across a reconnect to the same session.

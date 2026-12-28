@@ -663,17 +663,23 @@ async fn a_request_for_another_text_is_not_sent() {
     drop(model);
 }
 
-#[tokio::test]
-async fn messages_to_bcodes_own_agent_go_out_one_after_the_other_too() {
-    let session_id = SessionId::new();
+/// A conversation with Bcode's own agent, which has no session before the first message if `None`.
+fn own_agent(session_id: Option<SessionId>) -> BcodeRuntimeModel {
     let settings = TuiRuntimeSettings::bootstrap(std::path::PathBuf::from("."), &[]);
     let state = ChatLoopState::new_access(None, None, None, false);
-    let mut model = BcodeRuntimeModel::new(chat(Some(session_id)), settings, state);
+    let mut model = BcodeRuntimeModel::new(chat(session_id), settings, state);
     model
         .chat
         .app
         .set_effective_keymap(model.settings.keymap().shared_registry());
     model.chat.event_task = Some(tokio::spawn(std::future::pending()));
+    model
+}
+
+#[tokio::test]
+async fn messages_to_bcodes_own_agent_go_out_one_after_the_other_too() {
+    let session_id = SessionId::new();
+    let mut model = own_agent(Some(session_id));
     send(&mut model, "one");
     send(&mut model, "two");
     assert_eq!(submissions(&mut model.chat), ["one"]);
@@ -757,6 +763,143 @@ async fn waiting_messages_come_back_when_the_conversation_is_paused() {
     // The one on its way comes before them if it was refused.
     answer(&mut model, &first, "one", REFUSED);
     assert_eq!(model.chat.app.composer().text(), "one\n\ntwo\n\nthree");
+    drop(model);
+}
+
+#[tokio::test]
+async fn trying_a_message_again_waits_its_turn_and_holds_back_later_ones() {
+    use crate::slash_commands::SlashCommandOutcome::ManagedComposer;
+    use bcode_harness_models::HarnessDeliveryState::NativeAccepted;
+    let mut model = started(&["one"]);
+    let mut old = prepared(&mut model, "");
+    let first = old.submission_id.clone();
+    let mut managed = old.managed.take().unwrap();
+    if let bcode_session_models::ExternalHarnessRequestKind::Submit { submission, .. } =
+        &mut managed.kind
+    {
+        submission.submission_id = "old".into();
+        submission.text = "old".into();
+    }
+    model
+        .chat
+        .app
+        .managed_composer
+        .requests
+        .insert("old".into(), managed);
+    let retry = || ManagedComposer {
+        expected_native_turn_id: None,
+        retry_submission_id: Some("old".into()),
+    };
+    command(&mut model, "/native retry old", retry());
+    assert_eq!(submissions(&mut model.chat), NOTHING, "one is on its way");
+    assert_eq!(model.chat.app.composer().text(), "/native retry old");
+    answer(&mut model, &first, "one", receipt(&first, NativeAccepted));
+
+    model.update(RuntimeEvent::Terminal(enter())).unwrap();
+    carried_out(&mut model, "/native retry old", retry());
+    send(&mut model, "two");
+    assert_eq!(submissions(&mut model.chat), ["old"]);
+    let old = bcode_session_models::SubmissionId("old".into());
+    answer(&mut model, &old, "old", receipt(&old, NativeAccepted));
+    assert_eq!(submissions(&mut model.chat), ["two"]);
+    drop(model);
+}
+
+#[tokio::test]
+async fn a_placement_is_not_chosen_for_a_message_that_was_written_before() {
+    let mut model = started(&["one", "two"]);
+    let steer = crate::slash_commands::SlashCommandOutcome::ManagedComposer {
+        expected_native_turn_id: Some("turn".into()),
+        retry_submission_id: None,
+    };
+    command(&mut model, "/native composer steer turn", steer);
+    assert_eq!(model.chat.app.managed_composer.placement, None);
+    assert_eq!(
+        model.chat.app.composer().text(),
+        "/native composer steer turn"
+    );
+    drop(model);
+}
+
+/// Actions with skills that the conversation asks for, each with its session.
+fn skill_actions(chat: &mut ActiveChat) -> Vec<Option<SessionId>> {
+    chat.pending_effects
+        .drain_runtime()
+        .0
+        .into_iter()
+        .filter_map(|entry| match entry.effect {
+            TuiEffect::SkillAction { request } => Some(request.session_id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_skill_and_messages_go_out_one_after_the_other_in_one_session() {
+    let skill = bcode_skill_models::SkillId::new("example");
+    let invoke = || crate::slash_commands::SlashCommandOutcome::InvokeSkill {
+        skill_id: bcode_skill_models::SkillId::new("example"),
+        arguments: "now".into(),
+    };
+    let from_picker = |model: &mut BcodeRuntimeModel| {
+        model.start_root_skill_action(
+            crate::effects::SkillActionKind::Invoke,
+            skill.clone(),
+            "now".into(),
+        );
+    };
+    let mut model = own_agent(None);
+    send(&mut model, "one");
+    assert_eq!(submissions(&mut model.chat), ["one"]);
+    // The first message still creates the session; the skill must not create a second one.
+    command(&mut model, "/skill example now", invoke());
+    assert_eq!(skill_actions(&mut model.chat), []);
+    assert_eq!(model.chat.app.composer().text(), "/skill example now");
+    model.chat.app.replace_composer_with("");
+    from_picker(&mut model);
+    assert_eq!(skill_actions(&mut model.chat), []);
+    assert_eq!(model.chat.app.composer().text(), "/skill example now");
+
+    let first = on_its_way(&model);
+    let session_id = SessionId::new();
+    let sent = SubmitMessageResult::empty(session_id);
+    settle(&mut model, &first, "one", Ok(sent));
+    model.update(RuntimeEvent::Terminal(enter())).unwrap();
+    carried_out(&mut model, "/skill example now", invoke());
+    assert_eq!(skill_actions(&mut model.chat), [Some(session_id)]);
+    send(&mut model, "two");
+    assert_eq!(
+        submissions(&mut model.chat),
+        NOTHING,
+        "the skill comes first"
+    );
+    model
+        .update(RuntimeEvent::Message(BcodeRuntimeMessage::EffectCompleted(
+            Box::new(TuiEffectResult::SkillAction {
+                action: crate::effects::SkillActionKind::Invoke,
+                skill_id: skill.clone(),
+                result: Box::new(Err(bcode_client::ClientError::Protocol("no".into()))),
+            }),
+        )))
+        .unwrap();
+    assert_eq!(submissions(&mut model.chat), ["two"]);
+    drop(model);
+}
+
+#[tokio::test]
+async fn a_conversation_that_is_opened_again_still_waits_for_the_message_on_its_way() {
+    let session_id = SessionId::new();
+    let mut model = own_agent(Some(session_id));
+    send(&mut model, "one");
+    let first = on_its_way(&model);
+    open_session(&mut model, session_id);
+    assert!(model.chat.app.awaits_receipt());
+    // The answer comes while it opens, which then fails: the view from before knows it too.
+    let sent = SubmitMessageResult::empty(session_id);
+    settle(&mut model, &first, "one", Ok(sent));
+    assert!(!model.chat.app.awaits_receipt());
+    let _ = model.chat.app.rollback_open().unwrap();
+    assert!(!model.chat.app.awaits_receipt());
     drop(model);
 }
 

@@ -51,6 +51,16 @@ impl PendingSubmissions {
         self.released = Some(id.clone());
     }
 
+    /// Nothing goes out until `id` is settled, which has no row of its own.
+    pub fn reserve(&mut self, id: bcode_session_models::SubmissionId) {
+        self.released = Some(id);
+    }
+
+    /// The same conversation was opened again as `self`: its message still is on its way.
+    pub fn take_released_from(&mut self, source: &Self) {
+        self.released.clone_from(&source.released);
+    }
+
     /// Texts that wait for the agent, oldest first.
     pub fn waiting(&self) -> impl Iterator<Item = &str> {
         self.items

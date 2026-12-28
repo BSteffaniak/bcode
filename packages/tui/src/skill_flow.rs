@@ -196,6 +196,15 @@ pub fn start_skill_action(
     skill_id: SkillId,
     arguments: String,
 ) {
+    let command = (action == SkillActionKind::Invoke).then(|| {
+        format!("/skill {skill_id} {arguments}")
+            .trim_end()
+            .to_owned()
+    });
+    if chat.app.defers_command(command.as_deref()) {
+        return;
+    }
+    chat.app.begin_skill_action(&skill_id);
     let session_id = chat.app.session_id();
     let agent_id =
         (action == SkillActionKind::Invoke).then(|| chat.app.display_agent_id().to_owned());
