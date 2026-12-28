@@ -101,12 +101,13 @@ impl Sized {
         looked.map(|()| self.fakes.changes())
     }
 
-    /// Two looks between which a program is killed, and one after it was again. Nothing else happens
-    /// there.
+    /// A program is killed, and later once more. Nothing else happens there.
     async fn is_short(&self, settings: &str) -> Vec<String> {
-        assert_eq!(self.looks(settings, NOW - LOOK).await, Ok(vec![]));
+        assert_eq!(self.looks(settings, NOW - 2 * LOOK).await, Ok(vec![]));
         proc(&self.there, 1);
-        assert_eq!(self.looks(settings, NOW).await, Ok(vec![]));
+        for now in [NOW - LOOK, NOW] {
+            assert_eq!(self.looks(settings, now).await, Ok(vec![]));
+        }
         assert_eq!(
             *record().sizing,
             sizing::Sizing::default(),
@@ -222,7 +223,7 @@ async fn a_refusal_holds_for_a_day() {
     assert_eq!(sized.looks(NOBODY_IDLE, NOW + HOUR).await, Ok(vec![]));
     assert_eq!(record().sizing.asks, None);
     assert!(Sized::noted().is_some_and(|noted| noted.ends_with("; you kept its size")));
-    for (killed, hours) in [(4, 26), (5, 27)] {
+    for (killed, hours) in [(4, 26), (4, 27), (5, 28)] {
         proc(&sized.there, killed);
         let looked = sized.looks(NOBODY_IDLE, NOW + hours * HOUR).await;
         assert_eq!(looked, Ok(vec![]));

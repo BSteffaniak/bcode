@@ -1301,8 +1301,8 @@ web	boat	running, working, seen 1m ago, 3 programs were killed for lack of memor
 `list`, `status` and the control panel tell it, with the memory that the machine really has, which may be more than its
 provider says. It counts as too little when
 
-* programs were killed for lack of memory in two of these looks within the last day; one kill alone, which may be a test
-  that takes all there is, is only told
+* programs were killed for lack of memory twice within the last day, some minutes apart; what was killed at one time,
+  which may be one test that takes all there is, is only told
 * over nine tenths of the memory were in use while everything there waited for memory for a tenth of the last five minutes
 * less than 3 GB of the disk are free, and less than a tenth of it.
 

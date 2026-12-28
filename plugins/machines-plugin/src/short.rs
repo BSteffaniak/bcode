@@ -2,8 +2,8 @@
 //!
 //! Each look at a machine tells what is in use there (see `used.sh`), whoever looks and why, so that
 //! this asks for nothing more. A machine is short of memory when programs were killed for lack of it
-//! again and again, or when everything there waited for it for minutes. One that was killed once may
-//! have been a test that takes all there is, so that is only told. Memory that is only in use, or that
+//! again and again, or when everything there waited for it for minutes. What was killed at one time may
+//! have been one test that takes all there is, so that is only told. Memory that is only in use, or that
 //! holds files, is no reason: Linux uses all there is.
 use crate::{placement::used::Reading, record};
 use serde::{Deserialize, Serialize};
@@ -15,8 +15,11 @@ const WAITED: u64 = 60 * 60;
 /// One that was killed before the first look counts when the machine has run for no longer than this,
 /// in seconds. Otherwise nobody knows when that was.
 const NEW: f64 = 60.0 * 60.0;
-/// So many looks have to see that programs were killed. One kill may take several of them.
+/// So many times programs have to be killed.
 const OFTEN: u32 = 2;
+/// What was killed within so many seconds counts once, however many looks saw it. The looks of the
+/// background are a little further apart.
+const APART: u64 = 4 * 60;
 /// Everything there waited for memory for so much of five minutes, in percent.
 const LONG: f64 = 10.0;
 /// And so much of it was in use, without what only holds files.
@@ -36,8 +39,12 @@ pub struct Short {
     /// How many were killed since this counts, and when the last one was seen.
     killed: f64,
     killed_at: Option<u64>,
-    /// How many looks in this time saw that more were killed.
+    /// How many times that was, each some minutes after the one before.
     times: u32,
+    /// When the last of these was seen, and whether a look since then was so late that whatever is killed
+    /// after it is another time.
+    counted_at: Option<u64>,
+    is_over: bool,
     /// When everything there was last seen to wait for memory.
     waited_at: Option<u64>,
     is_full: bool,
@@ -80,10 +87,15 @@ impl Short {
                     self.killed = 0.0;
                     self.times = 0;
                 }
+                if self.times == 0 || self.is_over {
+                    self.times += 1;
+                    self.counted_at = Some(now);
+                    self.is_over = false;
+                }
                 self.killed += new;
-                self.times += 1;
                 self.killed_at = Some(now);
             }
+            self.is_over |= self.counted_at.is_some_and(|at| now >= at + APART);
             self.counted = Some(killed);
         }
         if let Some((all, used)) = reading.memory {
@@ -232,6 +244,25 @@ mod tests {
         );
         assert!(!again.lacks(later).any(), "what was before does not count");
         assert!(!more.after(&killed(0, 100), later).lacks(later).any());
+    }
+
+    #[test]
+    fn one_run_is_one_time_however_often_anybody_looks() {
+        // The panel looks every few seconds while a test has its programs killed.
+        let mut short = Short::default().after(&killed(0, 50_000), NOW);
+        for look in 1..=20 {
+            short = short.after(&killed(look, 50_000 + look * 5), NOW + look * 5);
+        }
+        assert!(!short.lacks(NOW + 100).any());
+        // It ends right after a look, and nobody knows how long after that the last one was killed.
+        short = short.after(&killed(21, 50_400), NOW + 400);
+        assert!(!short.lacks(NOW + 400).any());
+        // The same comes again later.
+        short = short.after(&killed(21, 50_700), NOW + 700);
+        short = short.after(&killed(22, 50_705), NOW + 705);
+        assert!(short.lacks(NOW + 705).memory);
+        let told = short.told(NOW + 705).expect("told");
+        assert!(told.starts_with("22 programs were killed"), "{told}");
     }
 
     #[test]
