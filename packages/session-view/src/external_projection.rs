@@ -227,6 +227,8 @@ pub struct ExternalProjectionContext<'a> {
     pub capabilities: Option<&'a HarnessCapabilities>,
     /// Highest ownership generation already observed.
     pub generation: Option<u64>,
+    /// Last known model of the conversation.
+    pub model: Option<&'a str>,
 }
 
 struct Builder<'a> {
@@ -672,7 +674,12 @@ fn project_completion(
     let label = builder.label().to_owned();
     match response {
         Response::Failure(failure) => {
-            builder.notice(failure_text(&label, &request.kind, *failure));
+            builder.notice(failure_text(
+                &label,
+                &request.kind,
+                *failure,
+                builder.context.model,
+            ));
             return;
         }
         Response::Prepared(prepared)
@@ -724,7 +731,15 @@ fn failure_text(
     label: &str,
     request: &ExternalHarnessRequestKind,
     failure: HarnessFailure,
+    model: Option<&str>,
 ) -> String {
+    let switch = match request {
+        ExternalHarnessRequestKind::Configure(configure) => match &configure.setting {
+            bcode_harness_models::HarnessSessionSetting::Model { model_id } => Some(model_id),
+            bcode_harness_models::HarnessSessionSetting::PermissionMode { .. } => None,
+        },
+        _ => None,
+    };
     let action = match request {
         ExternalHarnessRequestKind::Open(_) | ExternalHarnessRequestKind::OpenSelected(_) => {
             "start the session"
@@ -746,7 +761,20 @@ fn failure_text(
         HarnessFailure::Policy => "policy does not allow it",
         HarnessFailure::Uncertain => "the outcome is unknown, so nothing was resent",
     };
-    format!("{label} could not {action}: {reason}.")
+    let Some(wanted) = switch else {
+        return format!("{label} could not {action}: {reason}.");
+    };
+    // Say which model answers from now on; after an unknown outcome nobody can.
+    let reason = match failure {
+        HarnessFailure::InvalidRequest => "it does not take this model",
+        _ => reason,
+    };
+    let stays = match model {
+        _ if failure == HarnessFailure::Uncertain => String::new(),
+        Some(model) => format!(" It still uses {model}."),
+        None => " The model stays the same.".to_owned(),
+    };
+    format!("{label} could not switch to {wanted}: {reason}.{stays}")
 }
 
 fn project_observation(

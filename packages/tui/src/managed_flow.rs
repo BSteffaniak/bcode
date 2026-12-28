@@ -428,7 +428,7 @@ fn response_kind_label(response: &HarnessServiceResponse) -> String {
 
 fn setting_label(setting: &HarnessSessionSetting) -> String {
     match setting {
-        HarnessSessionSetting::Model { model_id } => format!("native model {model_id}"),
+        HarnessSessionSetting::Model { model_id } => model_id.clone(),
         HarnessSessionSetting::PermissionMode { mode } => {
             managed_controls::permission_mode_label(*mode).to_owned()
         }
@@ -521,10 +521,18 @@ pub fn apply_configure_result(
             } => {
                 format!("Switching to {label} has an uncertain outcome; it was not retried")
             }
-            _ => format!(
-                "Switching to {label} was refused ({})",
-                response_kind_label(response)
-            ),
+            // The conversation says why.
+            _ => {
+                let stays = chat
+                    .app
+                    .managed_model_id()
+                    .filter(|_| matches!(setting, HarnessSessionSetting::Model { .. }))
+                    .map_or_else(String::new, |model| format!("; {model} stays in use"));
+                format!(
+                    "Not switched to {label} ({}){stays}",
+                    response_kind_label(response)
+                )
+            }
         },
         Err(bcode_client::ClientError::Server { code, .. })
             if code == "managed_session_unsupported" =>

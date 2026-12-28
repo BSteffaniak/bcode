@@ -2510,7 +2510,7 @@ fn only_an_acknowledged_switch_changes_the_managed_model() {
     let [claimed, failed] = model_switch(
         &mut fixture,
         "haiku",
-        ExternalHarnessResponseKind::Failure(HarnessFailure::Unsupported),
+        ExternalHarnessResponseKind::Failure(HarnessFailure::InvalidRequest),
     );
     pair.durable(&claimed);
     assert_eq!(
@@ -2518,6 +2518,13 @@ fn only_an_acknowledged_switch_changes_the_managed_model() {
         Some("claude-opus-5-5")
     );
     pair.durable(&failed);
+    let notice = pair.ordinary.snapshot().transcript.items.last().unwrap();
+    assert_eq!(
+        system_text(notice),
+        Some(
+            "Claude Code could not switch to haiku: it does not take this model. It still uses claude-opus-5-5."
+        )
+    );
     assert_eq!(
         managed_model(&pair).map(|model| model.0),
         Some("claude-opus-5-5")
