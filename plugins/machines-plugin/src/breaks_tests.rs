@@ -174,11 +174,12 @@ impl Run {
              }}\n",
             count = count.display()
         );
+        // Not with `command`: when that fails, Bash 3.2 ends, also where a failure is allowed.
         for step in STEPS {
             use std::fmt::Write as _;
             let _ = writeln!(
                 text,
-                "{step}() {{ if is_off; then {ends} 1; fi; command {step} \"$@\"; }}"
+                "{step}() {{ if is_off; then {ends} 1; fi; env {step} \"$@\"; }}"
             );
         }
         std::fs::write(&self.steps, text).expect("steps");

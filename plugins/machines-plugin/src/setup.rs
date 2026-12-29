@@ -52,14 +52,19 @@ pub fn login_shell_after(before: &str, command: &str) -> String {
 
 /// Where programs are usually installed. A login shell may leave these out for a command over SSH,
 /// as fish does with nix-darwin.
-const PROGRAMS: &str = "$HOME/.local/bin:$HOME/.nix-profile/bin:/etc/profiles/per-user/$(id -un)/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin";
+const PROGRAMS: &str = "$HOME/.local/bin:$HOME/.nix-profile/bin";
+#[cfg(not(test))]
+const PROGRAMS_FOR_ALL: &str = ":/etc/profiles/per-user/$(id -un)/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin";
+/// Tests must not find what the computer that runs them has, such as its Bcode.
+#[cfg(test)]
+const PROGRAMS_FOR_ALL: &str = "";
 
 /// A POSIX command line that sees the environment of the machine's login shell, whichever shell
 /// that is, and finds a Bcode installed by this plugin or in a usual place.
 #[must_use]
 pub fn login(command: &str) -> String {
     use base64::Engine as _;
-    let command = format!("PATH=\"$PATH:{PROGRAMS}\"; export PATH; {command}");
+    let command = format!("PATH=\"$PATH:{PROGRAMS}{PROGRAMS_FOR_ALL}\"; export PATH; {command}");
     // Shells disagree on quoting, but not about letters and digits.
     let command = base64::engine::general_purpose::STANDARD.encode(command);
     // Where it cannot be decoded, nothing runs and that is a failure.

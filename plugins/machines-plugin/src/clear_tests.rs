@@ -662,9 +662,32 @@ async fn a_bcode_that_came_from_here_goes_with_the_last_one_that_uses_it() {
     }
 }
 
+/// The owner has one in another place, which is used.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bcode_of_the_owner_is_left_alone() {
+    let desk = Desk::new();
+    let own = desk.home().join(".nix-profile/bin");
+    std::fs::create_dir_all(&own).expect("directory");
+    std::fs::rename(desk.home().join("bin/bcode"), own.join("bcode")).expect("moved");
+    let build = desk.here.path().join("build");
+    std::fs::write(&build, BCODE).expect("build");
+    let settings = format!(
+        "providers.one.bcode = \"{}\"\nproviders.one.git = {{ name = \"Ada\" }}",
+        build.display()
+    );
+    desk.write(".local/state/bcode/logs/one", "");
+    let before = desk.all();
+    desk.set_up(&settings).await;
+    assert!(!desk.has(".local/lib") && !desk.has(".local/bin"));
+    desk.is_cleared(&settings).await;
+    assert_eq!(desk.all(), before);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_came_before_the_record_only_goes_with_a_yes_for_each() {
     let desk = Desk::new();
+    // It gets a file of its own, in directories that are not there yet.
+    desk.fleet.program("desk", "fish", "#!/bin/sh\n");
     let settings = settings(&desk);
     let before = desk.all();
     // As an earlier version left it.
