@@ -24,12 +24,14 @@
 #                         owner had there anyway; `new-to-owner` says that there was no file at first, and
 #                         `settled` that all is undone but for a secret in what the owner made of it
 #   things/KEY/text-TAG/  lines added to a file of the owner's, with `who` needs them. `0001` and so on have
-#                         the file without them and with them, as `pre` and `post`
+#                         the file without them and with them, as `pre` and `post`. While all of the file
+#                         is replaced, they are taken out of it, and `out` says so
 #   program/              Bcode itself, with `who` needs it
 #   directories           those that were made, with who made them
 #   sessions/ID           the sessions that were started from there
 #   notes/ID              what its own scripts did, which nobody can undo
 #   claude.json           the layers of Claude Code's settings, which `claude.rs` keeps
+#   claude-out            the settings out of which these layers are taken for now
 #   device-ID             an identity at the auth broker that is not in use yet
 #   older                 what probably came from Bcode before there was this record
 #   tmp                   what is being made. It goes with the script that makes it
@@ -192,18 +194,22 @@ older_things() {
 }
 
 # Nobody else changes what Bcode has here from now on, for as long as this script runs. The lock is a
-# link to its number, as that is made with all that it says at once. It is not in the record, which may
+# link to its number and when it began, as that is made with all that it says at once. It is not in the record, which may
 # not be there yet.
 alone() {
     umask 077
-    tries=0
-    until ln -s "$$" "$lock" 2>/dev/null; do
-        holder=$(readlink "$lock" 2>/dev/null || :)
-        if [ -n "$holder" ] && ! is_shell "$holder"; then
-            mv -f "$lock" "$lock.$$" 2>/dev/null || continue
-            # Somebody else may have taken it over just now.
-            if [ "$(readlink "$lock.$$")" = "$holder" ]; then rm -f "$lock.$$"; else mv -f "$lock.$$" "$lock"; fi
-            continue
+    tries=0 free=0
+    until ln -s "$$ $(began "$$")" "$lock" 2>/dev/null; do
+        if there "$lock"; then
+            free=0
+            if end_dead_lock; then continue; fi
+        else
+            # Somebody may have ended just now, but not each time.
+            free=$((free + 1))
+            if [ $free -gt 3 ]; then
+                echo "cannot write to $HOME" >&2
+                exit 1
+            fi
         fi
         tries=$((tries + 1))
         if [ $tries -gt 60 ]; then
@@ -218,10 +224,28 @@ alone() {
     if [ -d "$P" ]; then mkdir "$T"; fi
 }
 
-# Whether the process $1 can be such a script. Another program may have got the number of one that ended.
-is_shell() {
-    kill -0 "$1" 2>/dev/null || return 1
-    args=$(ps -o args= -p "$1" 2>/dev/null || :)
+# When the process $1 began, in some words that stay the same.
+began() {
+    if [ -r "/proc/$1/stat" ]; then sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d ' ' -f 20
+    else LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null || :; fi
+}
+
+# Take the lock away when the one that made it has ended. Fails when it may still run.
+end_dead_lock() {
+    holder=$(readlink "$lock" 2>/dev/null || :)
+    if [ -z "$holder" ] || is_running_still "$holder"; then return 1; fi
+    mv -f "$lock" "$lock.$$" 2>/dev/null || return 0
+    # Somebody else may have taken it over just now.
+    if [ "$(readlink "$lock.$$")" = "$holder" ]; then rm -f "$lock.$$"; else mv -f "$lock.$$" "$lock"; fi
+}
+
+# Whether the script that made the lock $1 still runs. Another program may have got the number of one that
+# ended, and it tells when that began. Where nobody can say that, it can be any shell.
+is_running_still() {
+    pid=${1%% *}
+    kill -0 "$pid" 2>/dev/null || return 1
+    case $1 in *' '?*) if [ "${1#* }" = "$(began "$pid")" ]; then return 0; else return 1; fi ;; esac
+    args=$(ps -o args= -p "$pid" 2>/dev/null || :)
     case ${args%% *} in *sh | busybox | */busybox | '') return 0 ;; esac
     return 1
 }
@@ -324,6 +348,50 @@ other_than() { if [ -s "$1" ]; then grep -vxF -f "$1" || :; else cat; fi; }
 # Whether the file $1 has one of the secrets in $2.
 has_secret() { [ -s "$2" ] && [ -f "$1" ] && LC_ALL=C grep -qF -f "$2" "$1"; }
 
+# Lines and settings that Bcode adds to a file of the owner's have a record of their own. When all of the
+# file is replaced, or comes back, they are none of what is compared and kept. So they are taken out of the
+# file $1 first, which was looked up, and `add_back` adds them again.
+take_out() {
+    for step in "$K"/text-*; do
+        [ -d "$step" ] && [ -e "$1" ] || continue
+        take_lines "$1" "$step"
+        if cmp -s "$T/text" "$1"; then continue; fi
+        : >"$step/out"
+        have_text "$1"
+    done
+    is_claude=
+    [ ! -e "$1" ] || without_claude "$1"
+    if [ -z "$is_claude" ] || cmp -s "$T/text" "$1"; then return 0; fi
+    has_line "$1" "$P/claude-out" || printf '%s\n' "$1" >>"$P/claude-out"
+    have_text "$1"
+}
+
+# Have the file $1 be `$T/text`, or be gone when that is empty and there was none.
+have_text() {
+    if [ ! -s "$T/text" ] && [ -n "$was_none" ]; then rm -f "$(real "$1")"; else replace "$1" "$T/text"; fi
+}
+
+# `claude.rs` defines this when there are such settings: when they are the file $1, it sets `is_claude`, and
+# has `$T/text` be the file without them. It adds them again too.
+without_claude() { :; }
+
+add_back() {
+    for step in "$K"/text-*; do
+        [ -e "$step/out" ] || continue
+        for version in "$step"/0*; do :; done
+        size=0
+        [ ! -e "$version/pre" ] || size=$(wc -c <"$version/pre" | tr -d ' ')
+        if [ "$size" = 0 ] || head -c "$size" "$version/post" | cmp -s - "$version/pre"; then
+            # Its last line may have got an end then.
+            if [ "$size" != 0 ] && [ -n "$(tail -c 1 "$version/pre")" ]; then size=$((size + 1)); fi
+            tail -c "+$((size + 1))" "$version/post" >"$T/lines"
+            longer "$1"
+            put_version "$T/longer" "$1" "$step"
+        fi
+        rm -f "$step/out"
+    done
+}
+
 # Have the file $2 be a copy of $1, or be gone when that is empty, as one of the group $3. `$4` says that
 # it is a `secret`.
 put_file() {
@@ -332,6 +400,12 @@ put_file() {
         exit 1
     fi
     look_up "$2"
+    take_out "$2"
+    put_whole "$@"
+    look_up "$2"
+    add_back "$2"
+}
+put_whole() {
     now=$(sum_of "$2") new=none passed=
     [ -z "$1" ] || new=$(sum_of "$1")
     # The owner has the same. It stays theirs.
@@ -413,6 +487,13 @@ is_as_put() {
 undo() {
     look_up "$1"
     [ -n "$mine" ] || return 0
+    # What is left of these is from other computers.
+    take_out "$1"
+    undo_whole "$1"
+    look_up "$1"
+    add_back "$1"
+}
+undo_whole() {
     if [ "$mine" != "$top" ]; then
         pass_on
         # What the owner made of it comes back with the one above.
@@ -488,6 +569,7 @@ aloud() {
         beside) echo "what was there before Bcode came is in $one" ;;
         holds) echo "$one was changed there and still holds a credential from here" ;;
         failed) echo "$one could not be put back as it was" ;;
+        renewed) echo "$one had a newer sign-in of the same account, which is taken away too" ;;
         esac
     done <"$T/said" >&2
     if grep -q '^failed' "$T/said"; then return 1; fi
@@ -562,22 +644,27 @@ put_text() {
         [ ! -d "$step" ] || : >"$step/who/$me"
         return 0
     fi
-    rm -rf "$T/version"
-    mkdir "$T/version"
-    cat "$1" >"$T/version/post"
-    if [ -e "$2" ]; then
-        if [ -d "$step" ]; then take_lines "$2" "$step"; else was_none=; cat "$2" >"$T/text"; fi
-        if [ -s "$T/text" ] || [ -z "$was_none" ]; then cat "$T/text" >"$T/version/pre"; fi
-    fi
     mkdir -p "$K"
     has_line "$2" "$K/path" || printf %s "$2" | keep "$K/path"
     mkdir -p "$step/who"
     : >"$step/who/$me"
-    number=$(ls "$step" | sed -n 's/^0*\([1-9][0-9]*\)$/\1/p' | tail -n 1)
+    put_version "$1" "$2" "$step"
+}
+
+# The same with the step $3, whoever needs it.
+put_version() {
+    rm -rf "$T/version"
+    mkdir "$T/version"
+    cat "$1" >"$T/version/post"
+    if [ -e "$2" ]; then
+        take_lines "$2" "$3"
+        if [ -s "$T/text" ] || [ -z "$was_none" ]; then cat "$T/text" >"$T/version/pre"; fi
+    fi
+    number=$(ls "$3" | sed -n 's/^0*\([1-9][0-9]*\)$/\1/p' | tail -n 1)
     number=$(printf %04d $((${number:-0} + 1)))
-    mv "$T/version" "$step/$number"
-    replace "$2" "$step/$number/post"
-    for version in "$step"/0*; do [ "$version" = "$step/$number" ] || discard "$version"; done
+    mv "$T/version" "$3/$number"
+    replace "$2" "$3/$number/post"
+    for version in "$3"/0*; do [ "$version" = "$3/$number" ] || discard "$version"; done
 }
 
 # Add the lines on standard input to the end of the file $1, which the tag $2 names, unless $3 is in it.
@@ -588,6 +675,12 @@ add_lines() {
         [ ! -d "$K/text-$2" ] || : >"$K/text-$2/who/$me"
         return 0
     fi
+    longer "$1"
+    put_text "$T/longer" "$1" "$2"
+}
+
+# Have `$T/longer` be the file $1 with `$T/lines` at its end.
+longer() {
     {
         if [ -s "$1" ]; then
             cat "$1"
@@ -596,7 +689,6 @@ add_lines() {
         fi
         cat "$T/lines"
     } >"$T/longer"
-    put_text "$T/longer" "$1" "$2"
 }
 
 # Take the lines of the step $2 out of the file $1, unless another computer needs them.
@@ -988,7 +1080,7 @@ leave() {
     if [ -s "$P/older" ]; then
         # Whoever puts something here later begins with the same doubt.
         : | keep "$P/directories"
-        rm -rf "$P/sessions" "$P/notes" "$P/claude.json"
+        rm -rf "$P/sessions" "$P/notes" "$P/claude.json" "$P/claude-out"
         rm -f "$P/owners/$me"
         return 0
     fi
@@ -1004,8 +1096,7 @@ empty_ones() {
 # Tell what the record has of this computer, and who else put something here.
 tell_record() {
     # One that was killed may be the last one that was here.
-    holder=$(readlink "$lock" 2>/dev/null || :)
-    if [ -n "$holder" ] && ! is_shell "$holder"; then rm -f "$lock"; fi
+    end_dead_lock || :
     for f in "$P"/owners/*; do
         [ -e "$f" ] || continue
         if [ "${f##*/}" = "$me" ]; then say mine "$my_name"; else say other "$(cat "$f")"; fi
@@ -1091,11 +1182,15 @@ run_of() {
 }
 
 # Take back the sign-in in the directory $1 with its own script, which lists files that were changed since
-# in `files/kept`. While one of them has a secret of it, or of an earlier one that was in its place, it is
+# in `files/kept`, and those with a newer sign-in of the same account, which are gone, in `files/gone`. While one of them has a secret of it, or of an earlier one that was in its place, it is
 # `held` and stays noted.
 take_back() {
     rm -f "$1/files/kept"
     if [ -e "$1/remove" ]; then run_of "$1" remove; fi
+    if [ -e "$1/files/gone" ]; then
+        sort -u "$1/files/gone" >"$T/gone-too"
+        while IFS= read -r one; do say renewed "$one"; done <"$T/gone-too"
+    fi
     rm -rf "$T/held"
     mkdir "$T/held"
     cat "$1/files/kept" "$1/held/paths" 2>/dev/null | sort -u >"$T/changed" || :
@@ -1103,7 +1198,11 @@ take_back() {
         {
             cat "$1/held/secrets" 2>/dev/null || :
             for one in "$1"/files/*; do
-                case ${one##*/} in kept) ;; *) secrets_in "$one" "$one" ;; esac
+                # These only tell of paths.
+                case ${one##*/} in
+                kept | gone | placed | made | data | *.placed | *.made) ;;
+                *) secrets_in "$one" "$one" ;;
+                esac
             done
         } | sort -u >"$T/held/secrets"
         while IFS= read -r one; do

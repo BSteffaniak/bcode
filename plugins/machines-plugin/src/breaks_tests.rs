@@ -19,6 +19,9 @@ use bcode_machine_models::{Machine, PlacedFile, agent::PackedSignIn};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kind {
     Text,
+    /// The user sends the file, and Bcode adds lines or a sign-in to it.
+    SentText,
+    SentClaude,
     File,
     Configuration,
     Credential,
@@ -96,12 +99,12 @@ impl Run {
     /// The file that is replaced or changed.
     const fn file(&self) -> &'static str {
         match self.kind {
-            Kind::Text => ".gitconfig",
+            Kind::Text | Kind::SentText => ".gitconfig",
             Kind::File => "notes/one",
             Kind::Configuration => ".config/bcode/bcode.toml",
             Kind::Credential => ".npm/token",
             Kind::SignIn => ".agent/key",
-            Kind::Claude => ".claude/settings.json",
+            Kind::Claude | Kind::SentClaude => ".claude/settings.json",
             Kind::Program => ".local/lib/bcode/bcode",
         }
     }
@@ -111,7 +114,7 @@ impl Run {
         match self.kind {
             // Its last line has no end.
             Kind::Text => Some("[user]\n\tname = Bo".to_owned()),
-            Kind::Claude => Some(TOKEN_THERE.to_owned()),
+            Kind::Claude | Kind::SentClaude => Some(TOKEN_THERE.to_owned()),
             // One that its owner has stays, and nothing is placed.
             Kind::SignIn => None,
             // One that works stays in use.
@@ -125,12 +128,15 @@ impl Run {
         let now = self.desk.read(self.file());
         let is_own = now.is_some() && now == self.own();
         let new = match self.kind {
-            Kind::Claude => {
+            Kind::Claude | Kind::SentClaude => {
                 let now = now.unwrap_or_else(|| "{}".to_owned());
                 let mut now: serde_json::Value = serde_json::from_str(&now).expect("settings");
                 now["model"] = "haiku".into();
                 if breaks == Breaks::Once {
                     now["env"]["CLAUDE_CODE_OAUTH_TOKEN"] = "another one".into();
+                } else if let Some(token) = now.pointer("/env/CLAUDE_CODE_OAUTH_TOKEN") {
+                    // They took it for something else too.
+                    now["note"] = token.clone();
                 }
                 serde_json::to_string_pretty(&now).expect("settings")
             }
@@ -218,15 +224,18 @@ impl Run {
                 ))
                 .await
             }
-            Kind::File => {
-                let sent = tempfile::tempdir().expect("directory");
-                std::fs::create_dir(sent.path().join("notes")).expect("directory");
-                std::fs::write(sent.path().join(self.file()), secret).expect("file");
-                let archive = setup::archive(sent.path(), &["notes"]).await?;
-                let put = Put::on(provider, &machine)?.expect("record");
-                let script = setup::login(&format!("{}put_home_files", put.begins()));
-                let done = setup::remote(provider, &machine, &script, &archive).await;
-                done.map(drop)
+            Kind::File => self.sends(secret, provider, &machine).await,
+            // All of it, and then what Bcode adds.
+            Kind::SentText => {
+                let sent = format!("[sent]\n\tby = {computer}\n");
+                self.sends(sent, provider, &machine).await?;
+                shares("git = { name = \"Ada\" }".to_owned()).await
+            }
+            Kind::SentClaude => {
+                let sent = format!("{{\"model\":\"sent\",\"by\":\"{computer}\"}}");
+                self.sends(sent, provider, &machine).await?;
+                let sign_in = claude::SignIn::Subscription(secret);
+                claude::apply_over(provider, &machine, &sign_in, true).await
             }
             Kind::SignIn => {
                 let file = PlacedFile {
@@ -255,6 +264,20 @@ impl Run {
         }
     }
 
+    async fn sends(
+        &self,
+        text: String,
+        provider: &Provider<'_>,
+        machine: &Machine,
+    ) -> Result<(), String> {
+        let sent = tempfile::tempdir().expect("directory");
+        let file = sent.path().join(self.file());
+        std::fs::create_dir_all(file.parent().expect("directory")).expect("directory");
+        std::fs::write(file, text).expect("file");
+        let archive = setup::archive(sent.path(), &[self.file()]).await?;
+        setup::put_files(provider, machine, &[self.file()], &archive).await
+    }
+
     async fn shares(
         &self,
         settings: String,
@@ -263,7 +286,7 @@ impl Run {
     ) -> Result<(), String> {
         let settings = Settings::of(&format!(
             "[providers.one]\ninherit = false\ngit_author = {}\n{settings}",
-            self.kind == Kind::Text
+            matches!(self.kind, Kind::Text | Kind::SentText)
         ));
         let (_, config) = settings_of(&settings, provider, machine)?;
         let mut share = Share::read(&config, &[], &[], Copies::default()).await?;
@@ -345,7 +368,30 @@ impl Run {
                 };
                 assert_eq!(token, expected, "{context}");
             }
+            (Kind::SentClaude, own, Some(edited)) => {
+                let read = |text: &str| -> serde_json::Value {
+                    let mut all: serde_json::Value = serde_json::from_str(text).expect("settings");
+                    // It is gone with the token, or has none.
+                    let env = all["env"].as_object_mut();
+                    if env.is_none_or(|env| {
+                        env.retain(|_, value| value != "" && !value.is_null());
+                        env.is_empty()
+                    }) {
+                        all["env"] = serde_json::Value::Null;
+                    }
+                    all
+                };
+                let is_there = versions.iter().any(|text| read(text) == read(edited));
+                assert!(is_there, "{context}: {edited:?} is lost: {versions:?}");
+                assert!(
+                    is_own || own.is_none_or(has),
+                    "{context}: {own:?} is lost: {versions:?}"
+                );
+            }
             (_, own, edited) => {
+                // Only what was added goes from it.
+                let added = "[include]\n\tpath = ~/.config/bcode/machine/gitconfig\n";
+                let edited = &edited.as_ref().map(|edited| edited.replace(added, ""));
                 if let Some(edited) = edited {
                     assert!(has(edited), "{context}: {edited:?} is lost: {versions:?}");
                 }
@@ -438,7 +484,10 @@ impl Run {
 impl Kind {
     /// Whether what is put there is looked for in what its owner made of it.
     const fn is_secret(self) -> bool {
-        matches!(self, Self::Credential | Self::SignIn)
+        matches!(
+            self,
+            Self::Credential | Self::SignIn | Self::Claude | Self::SentClaude
+        )
     }
 }
 
@@ -593,6 +642,8 @@ macro_rules! kinds {
 
 kinds! {
     lines_in_a_file_of_the_owner: Text,
+    lines_in_a_file_that_was_sent: SentText,
+    a_sign_in_of_claude_code_in_settings_that_were_sent: SentClaude,
     a_file: File,
     the_configuration: Configuration,
     a_credential: Credential,

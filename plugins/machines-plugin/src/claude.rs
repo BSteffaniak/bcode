@@ -266,7 +266,9 @@ async fn undo_where(
     let me = &put.here.id;
     let first = Noted::read(provider, machine, None).await?;
     let of_mine = first.all.iter().filter(|(path, layers)| {
-        these(path.as_str()) && layers.iter().any(|layer| layer.who == *me)
+        !path.starts_with(HELD)
+            && these(path.as_str())
+            && layers.iter().any(|layer| layer.who == *me)
     });
     let paths: Vec<_> = of_mine.map(|(path, _)| path.clone()).collect();
     let mut told = Vec::new();
@@ -282,13 +284,60 @@ async fn undo_where(
             noted.take_out(me)?;
             // The owner may have written it to where nobody looks for it.
             if noted.is_top_gone && mine.is_held_in(noted.settings.as_deref())? {
+                noted.hold(mine);
                 told.push(("holds".to_owned(), path.clone()));
-                is_done = true;
-                break;
             }
             is_done = noted.write(put, provider, machine, First::Settings).await?;
             if is_done {
                 told.push(("lines".to_owned(), path.clone()));
+                break;
+            }
+        }
+        if !is_done {
+            return Err(BUSY.to_owned());
+        }
+    }
+    Ok(told)
+}
+
+/// Tell where the owner has written a token that this computer put there, after all else is undone, and
+/// forget those that are nowhere any more.
+///
+/// # Errors
+/// When the machine or what is noted there cannot be read.
+pub async fn held(
+    put: &Put,
+    provider: &Provider<'_>,
+    machine: &Machine,
+) -> Result<Vec<String>, String> {
+    let me = &put.here.id;
+    let mut told = Vec::new();
+    let now = Noted::read(provider, machine, None).await?;
+    for (key, layers) in &now.all {
+        let Some(path) = key.strip_prefix(HELD) else {
+            continue;
+        };
+        if !layers.iter().any(|layer| layer.who == *me) {
+            continue;
+        }
+        let mut is_done = false;
+        for _ in 0..TRIES {
+            let mut noted = Noted::read(provider, machine, Some(path)).await?;
+            let settings = noted.settings.clone();
+            let mut is_held = false;
+            for layer in layers.iter().filter(|layer| layer.who == *me) {
+                is_held |= layer.is_held_in(settings.as_deref())?;
+            }
+            if is_held {
+                told.push(path.to_owned());
+                is_done = true;
+                break;
+            }
+            if let Some(held) = noted.all.get_mut(key) {
+                held.retain(|layer| layer.who != *me);
+            }
+            is_done = noted.write(put, provider, machine, First::Settings).await?;
+            if is_done {
                 break;
             }
         }
@@ -352,6 +401,82 @@ pub async fn connect(
     Err(BUSY.to_owned())
 }
 
+/// Defines `without_claude` of the library there, when there are layers in Claude Code's settings: they are
+/// not part of a file that is compared, kept or replaced as a whole. [`add_back`] has to follow.
+///
+/// # Errors
+/// When the machine or what is noted there cannot be read.
+pub async fn kept_apart(
+    put: &Put,
+    provider: &Provider<'_>,
+    machine: &Machine,
+) -> Result<Option<String>, String> {
+    let first = Noted::read(provider, machine, None).await?;
+    let mut cases = String::new();
+    for path in first.all.keys().filter(|path| !path.starts_with(HELD)) {
+        let mut noted = Noted::read(provider, machine, Some(path)).await?;
+        // Of settings that cannot be read, nothing can be taken out.
+        let Ok(bare) = noted.bare() else {
+            continue;
+        };
+        // What the owner made of them may come back much later.
+        let mut is_held = false;
+        for layer in noted.layers().to_vec() {
+            is_held |= layer.is_held_in(bare.as_deref())? && noted.hold(layer);
+        }
+        noted.is_as_read = true;
+        if is_held && !noted.write(put, provider, machine, First::Record).await? {
+            return Err(BUSY.to_owned());
+        }
+        let was_none = if bare.is_none() { "1" } else { "" };
+        let _ = write!(
+            cases,
+            "{}) if [ \"$(cksum <\"$1\")\" = {} ]; then\n\
+             printf %s '{}' | base64 -d >\"$T/text\"\nis_claude=1 was_none={was_none}\n\
+             elif ! has_line \"$1\" \"$P/claude-out\"; then\n\
+             echo \"$1 was changed just now, so try again\" >&2\nexit 1\nfi ;;\n",
+            quote(path),
+            quote(&noted.sums[0]),
+            STANDARD.encode(bare.unwrap_or_default())
+        );
+    }
+    Ok((!cases.is_empty())
+        .then(|| format!("without_claude() {{\ncase $1 in\n{cases}*) ;;\nesac\n}}\n")))
+}
+
+/// Add the layers again that were taken out.
+///
+/// # Errors
+/// When settings there cannot be read any more, or change all the time.
+pub async fn add_back(put: &Put, provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+    let out = "\"$HOME/.config/bcode/machine/put/claude-out\"";
+    let list = login(&format!("echo '{MARK}'; cat {out} 2>/dev/null || :"));
+    let output = remote(provider, machine, &list, &[]).await?;
+    let (_, paths) = (output.rsplit_once(MARK)).ok_or("unexpected output from the machine")?;
+    if paths.trim().is_empty() {
+        return Ok(());
+    }
+    for path in paths.trim().lines() {
+        let mut is_done = false;
+        for _ in 0..TRIES {
+            let mut noted = Noted::read(provider, machine, Some(path)).await?;
+            noted.add_layers()?;
+            is_done = noted.write(put, provider, machine, First::Record).await?;
+            if is_done {
+                break;
+            }
+        }
+        if !is_done {
+            return Err(BUSY.to_owned());
+        }
+    }
+    let forget = login(&format!("rm -f {out}"));
+    remote(provider, machine, &forget, &[]).await.map(drop)
+}
+
+/// Stands before a path in the record when the settings there are without what was put into them, but have
+/// the token in another place, where their owner wrote it.
+const HELD: &str = "held:";
 /// How often settings are read again that somebody changed since.
 const TRIES: usize = 5;
 const BUSY: &str = "Claude Code's settings on the machine change all the time";
@@ -398,6 +523,8 @@ struct Noted {
     sums: [String; 2],
     /// Whether what was in use was taken out.
     is_top_gone: bool,
+    /// Whether only the record changes.
+    is_as_read: bool,
 }
 
 impl Noted {
@@ -444,6 +571,7 @@ impl Noted {
             all: all.map_err(|_| "the record of Claude Code's settings is damaged".to_owned())?,
             sums: [sum, sum_of_all],
             is_top_gone: false,
+            is_as_read: false,
         })
     }
 
@@ -494,7 +622,7 @@ impl Noted {
         }
         // Only what was put last is there now.
         for layer in self.all.get_mut(&self.path).into_iter().flatten() {
-            if layer.who == put.here.id && layer.puts.len() > 1 {
+            if layer.who == put.here.id && layer.puts.len() > 1 && !self.is_as_read {
                 layer.puts = layer.puts.split_off(layer.puts.len() - 1);
             }
         }
@@ -502,6 +630,41 @@ impl Noted {
         // On standard input, where no other user of that computer can see it.
         let output = remote(provider, machine, &login("sh -s"), script.as_bytes()).await?;
         Ok(!output.lines().any(|line| line == CHANGED))
+    }
+
+    /// Keep in mind what this layer put there, as its token is in what the owner has. Returns whether that
+    /// was not known.
+    fn hold(&mut self, layer: Layer) -> bool {
+        let held = self.all.entry(format!("{HELD}{}", self.path)).or_default();
+        let mut others = held.iter();
+        if others.any(|one| one.who == layer.who && one.puts == layer.puts) {
+            return false;
+        }
+        held.push(layer);
+        true
+    }
+
+    /// The settings without any of the layers.
+    fn bare(&self) -> Result<Option<String>, String> {
+        let mut bare = self.settings.clone();
+        for layer in self.layers().iter().rev() {
+            if let Some(now) = &bare {
+                bare = layer.undone(now)?;
+            }
+        }
+        Ok(bare)
+    }
+
+    /// Have the settings be what they are without the layers, and all of these on it.
+    fn add_layers(&mut self) -> Result<(), String> {
+        let mut now = self.bare()?;
+        for layer in self.all.get_mut(&self.path).into_iter().flatten() {
+            let with = layer.added_to(now.as_deref())?;
+            layer.before = now.replace(with.clone());
+            layer.puts = vec![with];
+        }
+        self.settings = now;
+        Ok(())
     }
 
     fn has(&self, who: &str) -> bool {
@@ -570,7 +733,59 @@ impl Noted {
     }
 }
 
+/// What signs Claude Code in, each with the table that it is in.
+const SIGNS_IN: [(Option<&str>, &str); 3] = [
+    (None, "apiKeyHelper"),
+    (Some("env"), "ANTHROPIC_BASE_URL"),
+    (Some("env"), TOKEN),
+];
+
+fn value_of(all: &Map<String, Value>, table: Option<&str>, name: &str) -> Option<Value> {
+    let from = table.map_or_else(|| all.get(name), |table| all.get(table)?.get(name));
+    from.cloned()
+}
+
+fn set_value(
+    all: &mut Map<String, Value>,
+    table: Option<&str>,
+    name: &str,
+    value: Option<Value>,
+) -> Result<(), String> {
+    let inner = match table {
+        Some(table) => {
+            let inner = all.entry(table).or_insert_with(|| Map::new().into());
+            inner.as_object_mut().ok_or(INVALID)?
+        }
+        None => all,
+    };
+    match value {
+        Some(value) => drop(inner.insert(name.to_owned(), value)),
+        None => drop(inner.remove(name)),
+    }
+    Ok(())
+}
+
 impl Layer {
+    /// Other settings with what this layer changed.
+    fn added_to(&self, settings: Option<&str>) -> Result<String, String> {
+        let settings = settings.unwrap_or_default();
+        let mut now = parsed(settings)?;
+        let before = parsed(self.before.as_deref().unwrap_or_default())?;
+        let put = parsed(self.puts.last().map_or("", String::as_str))?;
+        let mut is_changed = false;
+        for (table, name) in SIGNS_IN {
+            let value = value_of(&put, table, name);
+            if value != value_of(&before, table, name) && value != value_of(&now, table, name) {
+                set_value(&mut now, table, name, value)?;
+                is_changed = true;
+            }
+        }
+        if !is_changed {
+            return Ok(settings.to_owned());
+        }
+        serde_json::to_string_pretty(&now).map_err(|error| error.to_string())
+    }
+
     /// Whether a token that this layer put there, and nobody had there before, is in these settings.
     fn is_held_in(&self, settings: Option<&str>) -> Result<bool, String> {
         let Some(settings) = settings else {
@@ -598,32 +813,15 @@ impl Layer {
         let puts = self.puts.iter().map(|put| parsed(put));
         let puts = puts.collect::<Result<Vec<_>, _>>()?;
         let mut is_changed = false;
-        for (table, name) in [
-            (None, "apiKeyHelper"),
-            (Some("env"), "ANTHROPIC_BASE_URL"),
-            (Some("env"), TOKEN),
-        ] {
-            let of = |all: &Map<String, Value>| {
-                let from = table.map_or_else(|| all.get(name), |table| all.get(table)?.get(name));
-                from.cloned()
-            };
+        for (table, name) in SIGNS_IN {
+            let of = |all: &Map<String, Value>| value_of(all, table, name);
             let there = of(&now);
             let is_put = there.is_some() && puts.iter().any(|put| of(put) == there);
             if !is_put || there == of(&before) {
                 continue;
             }
             is_changed = true;
-            let inner = match table {
-                Some(table) => {
-                    let inner = now.entry(table).or_insert_with(|| Map::new().into());
-                    inner.as_object_mut().ok_or(INVALID)?
-                }
-                None => &mut now,
-            };
-            match of(&before) {
-                Some(value) => drop(inner.insert(name.to_owned(), value)),
-                None => drop(inner.remove(name)),
-            }
+            set_value(&mut now, table, name, of(&before))?;
         }
         if !is_changed {
             // Not even its form is anybody else's to change.

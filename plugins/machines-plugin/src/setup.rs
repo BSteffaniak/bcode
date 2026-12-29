@@ -443,11 +443,7 @@ pub async fn send(
         let files = home_paths("files", &config.files)?;
         let home = std::env::home_dir().ok_or("the home directory is unknown")?;
         let archive = archive(&home, &files).await?;
-        let unpack = Put::on(provider, machine)?.map_or_else(
-            || unpack_command(&files),
-            |put| format!("{}put_home_files", put.begins()),
-        );
-        remote(provider, machine, &login(&unpack), &archive).await?;
+        put_files(provider, machine, &files, &archive).await?;
     }
     // A copied machine loses what the original had, also when it gets nothing itself.
     if !own || !share.is_empty() {
@@ -455,6 +451,28 @@ pub async fn send(
     }
     if let Some((sign_in, any)) = sign_in {
         claude::apply_over(provider, machine, sign_in, any).await?;
+    }
+    Ok(())
+}
+
+/// Put an archive with these files into the home directory there.
+pub async fn put_files(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    files: &[&str],
+    archive: &[u8],
+) -> Result<(), String> {
+    let Some(put) = Put::on(provider, machine)? else {
+        let unpack = login(&unpack_command(files));
+        return remote(provider, machine, &unpack, archive).await.map(drop);
+    };
+    // What was added to them the last time is not theirs.
+    let apart = claude::kept_apart(&put, provider, machine).await?;
+    let script = apart.as_deref().unwrap_or_default();
+    let script = format!("{}{script}put_home_files", put.begins());
+    remote(provider, machine, &login(&script), archive).await?;
+    if apart.is_some() {
+        claude::add_back(&put, provider, machine).await?;
     }
     Ok(())
 }

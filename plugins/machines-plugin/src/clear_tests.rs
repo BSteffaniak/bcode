@@ -384,6 +384,21 @@ async fn what_was_put_there_goes_though_setting_it_up_failed() {
     desk.is_cleared(&settings).await;
     assert_eq!(desk.all(), before);
 
+    // One that does not run there leaves nothing of itself, also before it is cleared.
+    let desk = Desk::new();
+    std::fs::remove_file(desk.home().join("bin/bcode")).expect("no Bcode");
+    let build = desk.here.path().join("build");
+    std::fs::write(&build, "#!/bin/sh\nexit 1\n").expect("build");
+    let settings = format!("providers.one.bcode = \"{}\"", build.display());
+    let failed = desk.does(&settings, &["setup", "desk", "--yes"]).await;
+    assert!(
+        failed
+            .expect_err("failed")
+            .contains("could not be installed")
+    );
+    let left = std::fs::read_dir(desk.home().join(".local/lib")).expect("directory");
+    assert_eq!(left.count(), 0);
+
     // The same when Bcode does not work there once it is installed.
     let desk = Desk::new();
     std::fs::remove_file(desk.home().join("bin/bcode")).expect("no Bcode");
@@ -779,6 +794,79 @@ async fn a_file_that_a_link_leads_to_is_changed_where_it_is() {
     assert_eq!(after, before);
 }
 
+/// The user sends these too, and Bcode adds to them.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_are_sent_and_added_to_come_back_as_they_were() {
+    let desk = Desk::new();
+    let token = |computer: &str| format!("sk-ant-oat01-{}", computer[..1].repeat(95));
+    let settings = "[providers.one]\nclaude = \"subscription\"\ngit = { name = \"Ada\" }\n";
+    desk.write(".gitconfig", "[user]\n\tname = Bo");
+    desk.write(".claude/settings.json", TOKEN_THERE);
+    let before = desk.all();
+    let files = [".gitconfig", ".claude/settings.json"];
+    let sets_up = async |computer: &str, version: &str| {
+        desk.from(computer);
+        claude::write_private(&Slot::Claude.file(), &token(computer)).expect("saved");
+        let sent = tempfile::tempdir().expect("directory");
+        std::fs::create_dir(sent.path().join(".claude")).expect("directory");
+        let git = format!("[sent]\n\tversion = {version}\n");
+        std::fs::write(sent.path().join(files[0]), git).expect("file");
+        let claude = format!("{{\"model\":\"{version}\"}}");
+        std::fs::write(sent.path().join(files[1]), claude).expect("file");
+        let archive = setup::archive(sent.path(), &files).await.expect("archive");
+        let fakes = desk.fleet.fakes();
+        let providers = fakes.providers();
+        let provider = providers.named("one").await.expect("provider");
+        let machine = crate::find::tests::machine("desk", "desk");
+        let put = setup::put_files(provider, &machine, &files, &archive).await;
+        assert_eq!(put, Ok(()));
+        // What was added is in the new ones at once.
+        let has = |file: &str, what: &str| desk.read(file).is_some_and(|it| it.contains(what));
+        assert!(has(files[0], version) && has(files[1], version));
+        desk.set_up(settings).await;
+        assert!(has(files[0], version) && has(files[0], "machine/gitconfig"));
+        let claude = desk.read(files[1]).expect("settings");
+        assert!(
+            claude.contains(version) && claude.contains(&token(computer)),
+            "{computer} {version}: {claude}"
+        );
+    };
+    // Once more the same, and another version.
+    for version in ["one", "one", "two"] {
+        sets_up("mine", version).await;
+    }
+    let (done, _, told) = desk.clears_telling(settings, false, |_| false).await;
+    assert!(done.is_ok_and(|last| last.is_some()));
+    assert!(!told.contains("before-bcode"), "{told}");
+    assert_eq!(desk.all(), before);
+
+    // With another computer, whose additions stay for as long as it uses this one.
+    for first in ["mine", "theirs"] {
+        for computer in ["mine", "theirs", "mine", "theirs"] {
+            sets_up(computer, computer).await;
+        }
+        desk.from(first);
+        let (done, _, told) = desk.clears_telling(settings, false, |_| false).await;
+        assert!(done.is_ok_and(|last| last.is_some()));
+        assert!(!told.contains("before-bcode"), "{told}");
+        let second = if first == "mine" { "theirs" } else { "mine" };
+        let git = desk.read(files[0]).expect("settings");
+        assert!(
+            git.contains(second) && git.contains("machine/gitconfig"),
+            "{git}"
+        );
+        let claude = desk.read(files[1]).expect("settings");
+        assert!(
+            claude.contains(second) && claude.contains(&token(second)),
+            "{claude}"
+        );
+        desk.from(second);
+        let (_, _, told) = desk.clears_telling(settings, false, |_| false).await;
+        assert!(!told.contains("before-bcode"), "{told}");
+        assert_eq!(desk.all(), before);
+    }
+}
+
 /// Claude Code there may have its settings elsewhere since.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_token_is_taken_out_of_the_settings_that_got_it() {
@@ -1001,8 +1089,42 @@ async fn a_lock_that_nobody_holds_is_taken_over() {
         desk.set_up(&settings).await;
         assert!(began.elapsed() < std::time::Duration::from_secs(20));
     }
+    // After a restart any other shell may have the number of that one, which began at another time.
+    let mut other = std::process::Command::new("sh")
+        .args(["-c", "sleep 60; :"])
+        .spawn()
+        .expect("shell");
+    std::os::unix::fs::symlink(format!("{} 1", other.id()), &lock).expect("lock");
+    let began = std::time::Instant::now();
     desk.is_cleared(&settings).await;
+    assert!(began.elapsed() < std::time::Duration::from_secs(20));
+    other.kill().expect("ended");
+    other.wait().expect("ended");
     assert_eq!(desk.all(), before);
+}
+
+/// Neither is it said that another computer is there, when nothing can be written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_that_cannot_be_written_to_is_told() {
+    let desk = Desk::new();
+    let fakes = desk.fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    let machine = crate::find::tests::machine("desk", "desk");
+    let put = Put::on(provider, &machine).expect("here").expect("put");
+    let mode = |mode| std::fs::set_permissions(desk.home(), std::fs::Permissions::from_mode(mode));
+    mode(0o555).expect("mode");
+    let output = std::process::Command::new("sh")
+        .args(["-c", &put.begins()])
+        .env("HOME", desk.home())
+        .output()
+        .expect("shell");
+    mode(0o755).expect("mode");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && said.contains("cannot write to"),
+        "{said}"
+    );
 }
 
 /// The owner has a directory now where a file was put.

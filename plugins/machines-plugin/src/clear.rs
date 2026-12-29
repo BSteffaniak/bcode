@@ -233,6 +233,10 @@ impl Done {
                 "changed there, and still with a credential from here; take that out, and the same \
                  command looks again",
             ),
+            (
+                "renewed",
+                "had a newer sign-in of the same account, which is gone too",
+            ),
             ("shared", "still used by another computer, so they stay"),
         ] {
             let paths: BTreeSet<_> = of(&self.told, kind).map(printable).collect();
@@ -299,15 +303,32 @@ impl There<'_> {
         // What signs in goes first, so that nothing that fails later leaves the computer signed in.
         done.of(self.script("undo_sign_ins").await);
         match claude::undo(&self.put, self.provider, self.machine).await {
-            Ok(told) => {
-                if of(&told, "holds").next().is_some() {
+            // Whether one is held is looked at when the files are back.
+            Ok(told) => (done.told).extend(told.into_iter().filter(|(kind, _)| kind != "holds")),
+            Err(error) => done.failed.push(error),
+        }
+        // Those of other computers may be in files that come back.
+        done.of(
+            match claude::kept_apart(&self.put, self.provider, self.machine).await {
+                Ok(None) => self.script("undo_files").await,
+                Ok(Some(apart)) => {
+                    let undone = self.script(&format!("{apart}undo_files")).await;
+                    let added = claude::add_back(&self.put, self.provider, self.machine).await;
+                    undone.and_then(|told| added.map(|()| told))
+                }
+                Err(error) => Err(error),
+            },
+        );
+        match claude::held(&self.put, self.provider, self.machine).await {
+            Ok(paths) => {
+                if !paths.is_empty() {
                     done.told.push(("held".to_owned(), CLAUDE.to_owned()));
                 }
-                done.told.extend(told);
+                let holds = paths.into_iter().map(|path| ("holds".to_owned(), path));
+                done.told.extend(holds);
             }
             Err(error) => done.failed.push(error),
         }
-        done.of(self.script("undo_files").await);
         let record = record::load(&self.provider.info.provider_id, self.machine);
         if record.is_some_and(|record| record.broker.is_some()) {
             // The copies are gone by now, whether or not the broker answers.

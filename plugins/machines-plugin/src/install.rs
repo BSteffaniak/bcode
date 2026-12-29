@@ -121,7 +121,7 @@ pub async fn ensure(
         || install_script(&source, PLACE),
         |put| {
             let into = format!(
-                "{}new=$(mktemp -d \"$lib.$me.XXXXXX\")\nscrap=$new\n",
+                "{}new=$(mktemp -d \"$lib.$me.XXXXXX\")\nscrap=$new\ntrap 'rm -rf \"$scrap\"' EXIT\n",
                 put.library()
             );
             install_script(&source, PLACE_WITH_RECORD).replace(TEMPORARY, &into)
