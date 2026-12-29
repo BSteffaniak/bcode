@@ -4,6 +4,9 @@
 //! the providers and how each signs in are what the plugin contributes anyway. On the machine
 //! `bcode auth import --stdin` puts a key into the vault there. When new sessions here use the key with
 //! the model that Bcode remembers, that choice goes along, as nothing else would select a model there.
+//!
+//! A machine has one such choice, whichever key it came with. What was sent last is noted beside it, so
+//! that the choice of another key takes its place in any order, and one that was made there stays.
 use crate::{
     ResolvedAuthProfile, enrollment, lifecycle::AuthVaultLifecycle, resolve_auth_provider_profile,
 };
@@ -13,7 +16,7 @@ use bcode_config::{
     startup::{self, StartupSelection},
 };
 use bcode_machine_models::{
-    PlacedFile,
+    NOTED_AT,
     agent::{
         FoundSignIn, FoundSignIns, PackRequest, PackedSignIn, SignInOffer, SignInState, SignInWay,
     },
@@ -29,12 +32,46 @@ use zeroize::Zeroizing;
 const PREFIX: &str = "bcode-";
 /// The file with the key.
 const KEY: &str = "key";
-/// The remembered choice of a model, and where Bcode on a machine has its own.
-const CHOICE: PlacedFile<'_> = PlacedFile {
-    name: "startup.toml",
-    target: "${BCODE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/bcode}/startup.toml",
-    identity: None,
-};
+/// The file with the remembered choice of a model.
+const CHOICE: &str = "startup.toml";
+
+/// Sets `f` to the choice of the pack and `t` to where Bcode on the machine has its own. `$t.sent` is what
+/// was sent there last.
+fn choice_there() -> String {
+    format!(
+        r#"{NOTED_AT}f="$SIGN_IN_DIRECTORY/{CHOICE}"
+t="${{BCODE_STATE_DIR:-${{XDG_STATE_HOME:-$HOME/.local/state}}/bcode}}/{CHOICE}"
+noted_at "$f.placed"
+"#
+    )
+}
+
+/// Places the choice, unless one was made there. Wherever this breaks off, the next time goes on. The key is
+/// of use without it.
+fn choose() -> String {
+    format!(
+        r#"{}if {{ [ ! -e "$t" ] && [ ! -L "$t" ]; }} || cmp -s "$t" "$t.sent"; then
+    {{ umask 077 && mkdir -p "${{t%/*}}" && printf '%s\n' "$t" >"$f.placed" && rm -f "$t" &&
+        cp "$f" "$t.sent" && cp "$f" "$t.bcode-new" && mv -f "$t.bcode-new" "$t"; }} ||
+        echo 'the choice of a model could not be placed' >&2
+fi
+"#,
+        choice_there()
+    )
+}
+
+/// Takes the choice back, unless that of another key or one that was made there took its place. Sets
+/// `failed` when it cannot.
+fn unchoose() -> String {
+    format!(
+        r#"{}if cmp -s "$f" "$t.sent"; then
+    if cmp -s "$f" "$t"; then rm -f "$t" || failed=1; fi
+    [ $failed = 1 ] || rm -f "$t.sent" "$t.bcode-new" || failed=1
+fi
+"#,
+        choice_there()
+    )
+}
 
 /// The sign-ins of the providers that one plugin registers.
 #[derive(Clone, Copy, Debug)]
@@ -313,17 +350,9 @@ impl ProviderSignIns<'_> {
         let file = format!("\"$SIGN_IN_DIRECTORY/{KEY}\"");
         let (mut chosen, mut unchosen) = (String::new(), String::new());
         if let Some(choice) = profiles.choice(self.plugin_id, profile) {
-            startup::save_to(&Path::new(&request.directory).join(CHOICE.name), choice)
+            startup::save_to(&Path::new(&request.directory).join(CHOICE), choice)
                 .map_err(|_| "the choice of a model could not be written".to_owned())?;
-            // A choice that was made there stays, and is none of this sign-in. The key is of use without.
-            let apart = |script: &str| {
-                format!("(\n{script}\n)\nchosen=$?\nrm -f \"$SIGN_IN_DIRECTORY/kept\"\n")
-            };
-            chosen = format!(
-                "{}[ $chosen = 0 ] || echo 'the choice of a model could not be placed' >&2\n",
-                apart(&CHOICE.place())
-            );
-            unchosen = format!("{}[ $chosen = 0 ] || exit 1\n", apart(&CHOICE.remove()));
+            (chosen, unchosen) = (choose(), unchoose());
         }
         Ok(PackedSignIn {
             place: format!(
@@ -331,7 +360,10 @@ impl ProviderSignIns<'_> {
                  echo 'Bcode there is too old to take a key; update it with bcode machine setup' >&2; \
                  exit 1; }}\n{import} <{file} || exit 1\n{chosen}"
             ),
-            remove: format!("{unchosen}[ -e {file} ] || exit 0\n{import} --undo <{file}\n"),
+            remove: format!(
+                "failed=0\nif [ -e {file} ]; then {import} --undo <{file} || failed=1; fi\n\
+                 key=$failed\nfailed=0\n{unchosen}[ $key$failed = 00 ]\n"
+            ),
             check: None,
             renew_by: None,
         })
@@ -549,7 +581,7 @@ mod tests {
         let key = std::fs::read_to_string(pack.path().join(KEY));
         assert_eq!(key.expect("key"), SECRET);
         assert!(!format!("{packed:?}").contains(SECRET));
-        assert!(!pack.path().join(CHOICE.name).exists());
+        assert!(!pack.path().join(CHOICE).exists());
         for (name, way) in [
             ("bcode-own", SignInWay::Copy),
             ("bcode-theirs", SignInWay::Copy),
@@ -560,10 +592,12 @@ mod tests {
         }
     }
 
-    /// Run one of the scripts as a machine does, whose Bcode takes every key.
+    /// Whose Bcode takes every key, but fails to give one back when this is set.
     #[cfg(unix)]
-    fn run(home: &Path, pack: &Path, script: &str) {
-        let script = format!("bcode() {{ echo --stdin; cat >/dev/null; }}\n{script}");
+    fn runs(home: &Path, pack: &Path, script: &str, keeps: bool) -> bool {
+        let script = format!(
+            "bcode() {{ echo --stdin; cat >/dev/null; case \"$*\" in *--undo) ! {keeps} ;; esac; }}\n{script}"
+        );
         let status = std::process::Command::new("sh")
             .args(["-c", &script])
             .env_remove("BCODE_STATE_DIR")
@@ -573,97 +607,207 @@ mod tests {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .status();
-        assert!(status.expect("shell").success(), "{script}");
+        status.expect("shell").success()
+    }
+
+    /// Run one of the scripts as a machine does.
+    #[cfg(unix)]
+    fn run(home: &Path, pack: &Path, script: &str) {
+        assert!(runs(home, pack, script, false), "{script}");
+    }
+
+    /// Two keys here, and a machine.
+    #[cfg(unix)]
+    struct Two {
+        directory: tempfile::TempDir,
+        providers: [AuthProviderContribution; 1],
+        profiles: Profiles,
+        packs: usize,
+    }
+
+    #[cfg(unix)]
+    impl Two {
+        fn new() -> Self {
+            let mut two = Self {
+                directory: tempfile::tempdir().expect("directory"),
+                providers: [provider()],
+                profiles: Profiles {
+                    config: BcodeConfig::default(),
+                    runtime: RuntimeAuthSubscriptions::default(),
+                },
+                packs: 0,
+            };
+            for name in ["home", "work"] {
+                let vault = two.directory.path().join(format!("vault-{name}"));
+                let key = profile(&vault, "api_key", "api_key", "SOME_KEY");
+                two.profiles.runtime.profiles.insert(name.to_owned(), key);
+                let resolved = two
+                    .sign_ins()
+                    .resolve(&two.profiles, &two.providers[0], name);
+                let resolved = resolved.expect("profile");
+                let method = &two.providers[0].methods[0];
+                let vault = AuthVaultLifecycle::new(&resolved, "some", PLUGIN, method);
+                let value = [("api_key".to_owned(), SECRET.to_owned())].into();
+                vault.expect("vault").upsert(value).expect("saved");
+            }
+            two
+        }
+
+        const fn sign_ins(&self) -> ProviderSignIns<'_> {
+            ProviderSignIns {
+                plugin_id: PLUGIN,
+                providers: &self.providers,
+            }
+        }
+
+        fn choose(&mut self, model: &str, account: &str) {
+            let choice = StartupSelection {
+                auth_profile: Some(account.to_owned()),
+                ..StartupSelection::new(PLUGIN, model)
+            };
+            self.profiles.config.startup_source = StartupSource::Legacy;
+            self.profiles.config.startup_snapshot = Some(Box::new(choice));
+        }
+
+        /// What tells that a machine has to get the key of a profile again.
+        fn mark(&self, account: &str) -> Option<String> {
+            let found = self.sign_ins().find_in(&self.profiles).sign_ins;
+            let name = format!("{PREFIX}{account}");
+            let mut found = found.into_iter().filter(|one| one.name == name);
+            found.next().and_then(|one| one.fingerprint)
+        }
+
+        fn pack(&mut self, account: &str) -> (std::path::PathBuf, PackedSignIn) {
+            self.packs += 1;
+            let to = self.directory.path().join(format!("pack-{}", self.packs));
+            std::fs::create_dir_all(&to).expect("directory");
+            let request = PackRequest {
+                name: format!("{PREFIX}{account}"),
+                way: SignInWay::Copy,
+                directory: to.display().to_string(),
+                broker: None,
+            };
+            let packed = self.sign_ins().pack_from(&self.profiles, &request);
+            (to, packed.expect("packed"))
+        }
+
+        fn home(&self) -> std::path::PathBuf {
+            self.directory.path().join("home")
+        }
+
+        fn there(&self) -> std::path::PathBuf {
+            self.home().join(".local/state/bcode/startup.toml")
+        }
+
+        /// The model that the machine uses.
+        fn chosen(&self) -> Option<String> {
+            let choice = startup::load_from(&self.there()).expect("read");
+            choice.map(|it| it.model_id)
+        }
     }
 
     #[cfg(unix)]
     #[test]
     fn the_model_that_is_chosen_with_a_key_goes_along_unless_the_machine_has_a_choice() {
-        let directory = tempfile::tempdir().expect("directory");
-        let providers = [provider()];
-        let sign_ins = ProviderSignIns {
-            plugin_id: PLUGIN,
-            providers: &providers,
-        };
-        let key = profile(
-            &directory.path().join("vault"),
-            "api_key",
-            "api_key",
-            "SOME_KEY",
-        );
-        let mut profiles = Profiles {
-            config: BcodeConfig::default(),
-            runtime: RuntimeAuthSubscriptions::default(),
-        };
-        profiles.runtime.profiles.insert("work".to_owned(), key);
-        let resolved = sign_ins.resolve(&profiles, &providers[0], "work");
-        let resolved = resolved.expect("profile");
-        let vault = AuthVaultLifecycle::new(&resolved, "some", PLUGIN, &providers[0].methods[0]);
-        let value = [("api_key".to_owned(), SECRET.to_owned())].into();
-        vault.expect("vault").upsert(value).expect("saved");
+        let mut two = Two::new();
+        let home = two.home();
+        let without = two.mark("work");
+        two.choose("large", "another");
+        assert_eq!(two.mark("work"), without, "it is used with another account");
+        assert!(!two.pack("work").0.join(CHOICE).exists());
 
-        let choose = |profiles: &mut Profiles, model: &str, account: &str| {
-            let choice = StartupSelection {
-                auth_profile: Some(account.to_owned()),
-                ..StartupSelection::new(PLUGIN, model)
-            };
-            profiles.config.startup_source = StartupSource::Legacy;
-            profiles.config.startup_snapshot = Some(Box::new(choice));
-        };
-        let mark = |profiles: &Profiles| sign_ins.find_in(profiles).sign_ins[0].fingerprint.clone();
-        let pack = |profiles: &Profiles, name: &str| {
-            let to = directory.path().join(name);
-            std::fs::create_dir_all(&to).expect("directory");
-            let request = PackRequest {
-                name: "bcode-work".to_owned(),
-                way: SignInWay::Copy,
-                directory: to.display().to_string(),
-                broker: None,
-            };
-            let packed = sign_ins.pack_from(profiles, &request).expect("packed");
-            (to, packed)
-        };
-        let without = mark(&profiles);
-        choose(&mut profiles, "large", "another");
-        assert_eq!(mark(&profiles), without, "it is used with another account");
-        assert!(!pack(&profiles, "none").0.join(CHOICE.name).exists());
-
-        choose(&mut profiles, "large", "work");
-        let first = mark(&profiles);
+        two.choose("large", "work");
+        let first = two.mark("work");
         assert_ne!(first, without);
-        let home = directory.path().join("home");
-        let there = home.join(".local/state/bcode/startup.toml");
-        let chosen = || {
-            startup::load_from(&there)
-                .expect("read")
-                .map(|it| it.model_id)
-        };
-        let (large, packed) = pack(&profiles, "large");
+        let (large, packed) = two.pack("work");
         run(&home, &large, &packed.place);
-        assert_eq!(chosen().as_deref(), Some("large"));
+        assert_eq!(two.chosen().as_deref(), Some("large"));
 
         // One that changed here takes the place of the one from here.
-        choose(&mut profiles, "small", "work");
-        assert_ne!(mark(&profiles), first);
+        two.choose("small", "work");
+        assert_ne!(two.mark("work"), first);
         run(&home, &large, &packed.remove);
-        let (small, packed) = pack(&profiles, "small");
+        let (small, packed) = two.pack("work");
         run(&home, &small, &packed.place);
-        assert_eq!(chosen().as_deref(), Some("small"));
+        assert_eq!(two.chosen().as_deref(), Some("small"));
 
         // One that was made there stays, and is told as nobody's sign-in.
-        startup::save_to(&there, &StartupSelection::new("other.plugin", "own")).expect("saved");
+        let own = StartupSelection::new("other.plugin", "own");
+        startup::save_to(&two.there(), &own).expect("saved");
         for (pack, script) in [
             (&small, &packed.remove),
             (&large, &packed.place),
             (&large, &packed.remove),
         ] {
             run(&home, pack, script);
-            assert_eq!(chosen().as_deref(), Some("own"));
+            assert_eq!(two.chosen().as_deref(), Some("own"));
             assert!(!pack.join("kept").exists());
         }
 
         // What the configuration selects goes with the configuration.
-        profiles.config.startup_source = StartupSource::Configured;
-        assert_eq!(mark(&profiles), without);
+        two.profiles.config.startup_source = StartupSource::Configured;
+        assert_eq!(two.mark("work"), without);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_choice_of_another_key_takes_its_place_in_any_order() {
+        for (from, to) in [("home", "work"), ("work", "home")] {
+            for is_removed_first in [true, false] {
+                for stays_signed_in in [true, false] {
+                    let mut two = Two::new();
+                    let home = two.home();
+                    two.choose("old", from);
+                    let (old, before) = two.pack(from);
+                    let (plain, other) = two.pack(to);
+                    run(&home, &old, &before.place);
+                    run(&home, &plain, &other.place);
+                    assert_eq!(two.chosen().as_deref(), Some("old"));
+                    let marks = (two.mark(from), two.mark(to));
+
+                    two.choose("new", to);
+                    assert_ne!(two.mark(to), marks.1);
+                    assert_ne!(two.mark(from), marks.0);
+                    // The key whose choice it was goes, or comes again without one.
+                    let again = stays_signed_in.then(|| two.pack(from));
+                    let leave = || {
+                        run(&home, &old, &before.remove);
+                        if let Some((pack, packed)) = &again {
+                            run(&home, pack, &packed.place);
+                        }
+                    };
+                    let (new, after) = two.pack(to);
+                    if is_removed_first {
+                        leave();
+                    }
+                    run(&home, &plain, &other.remove);
+                    run(&home, &new, &after.place);
+                    if !is_removed_first {
+                        leave();
+                    }
+                    assert_eq!(two.chosen().as_deref(), Some("new"));
+
+                    // Nothing of it stays.
+                    run(&home, &new, &after.remove);
+                    let directory = two.there();
+                    let directory = directory.parent().expect("directory");
+                    let left = std::fs::read_dir(directory).expect("state").count();
+                    assert_eq!(left, 0);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_choice_is_taken_back_also_when_the_key_cannot_be() {
+        let mut two = Two::new();
+        let home = two.home();
+        two.choose("large", "work");
+        let (pack, packed) = two.pack("work");
+        run(&home, &pack, &packed.place);
+        assert!(!runs(&home, &pack, &packed.remove, true));
+        assert_eq!(two.chosen(), None);
+        run(&home, &pack, &packed.remove);
     }
 }
