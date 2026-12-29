@@ -873,14 +873,13 @@ fn configuration(
     }))
 }
 
-/// Leave out what is about this computer: its machines, its plugin builds and where it keeps state.
+/// Leave out what is about this computer: its machines and where it keeps state.
 fn only_portable(settings: &mut Table) {
     settings.remove("state");
-    if let Some(Value::Table(plugins)) = settings.get_mut("plugins") {
-        plugins.remove("sources");
-        if let Some(Value::Table(config)) = plugins.get_mut("config") {
-            config.remove("bcode.machines");
-        }
+    if let Some(Value::Table(plugins)) = settings.get_mut("plugins")
+        && let Some(Value::Table(config)) = plugins.get_mut("config")
+    {
+        config.remove("bcode.machines");
     }
 }
 

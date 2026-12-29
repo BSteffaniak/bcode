@@ -456,8 +456,6 @@ fn what_is_about_this_computer_stays_here() {
         root = "/here"
         [agent.build]
         accent = "x"
-        [plugins.sources.a]
-        path = "/here"
         [plugins.config."bcode.machines"]
         copy_of = "base"
         [plugins.config.other]
