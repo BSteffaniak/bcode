@@ -362,6 +362,9 @@ goes once it is a week old and another command begins there. To remove it at onc
 bcode machine shell work    # and there: rm -r ~/.local/state/bcode/runs
 ```
 
+What a command leaves running in the background gets one more second to print. A program that puts itself in a session of
+its own and keeps the output open holds up the end for about ten seconds.
+
 The machine needs `setsid` or `perl`. With neither `perl` nor an `env` that knows `--default-signal`, as on a plain Alpine,
 commands ignore the signals INT and QUIT, so that `timeout -s INT` has no effect there. Ctrl-C here ends them all the same.
 

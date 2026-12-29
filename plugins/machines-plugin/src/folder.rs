@@ -18,7 +18,7 @@ use std::{
 
 /// Defines `put_state`, `note_state` and `pack_state`.
 pub const SCRIPT: &str = include_str!("folder.sh");
-/// So many bytes of files that Git does not know are more than anybody meant.
+/// So many bytes of files that Git does not know, or that a command changed, are more than anybody meant.
 const MOST_NEW: u64 = 200 << 20;
 /// So many of them are named then.
 const NAMED: usize = 5;
@@ -39,6 +39,8 @@ const SECRETS: [&str; 13] = [
     "id_ecdsa",
     "id_ed25519",
 ];
+/// How a directory begins that has what a machine sent, for as long as it is looked at.
+const RECEIVED: &str = "received-";
 /// What Git calls a file with a mode that nobody can use, for one that is not there.
 const NOTHING: &str = "000000";
 
@@ -270,20 +272,27 @@ impl Files {
     }
 
     fn check_size(&mut self) -> Result<(), String> {
-        let all: u64 = self.new.iter().map(|(size, _)| size).sum();
-        if all <= MOST_NEW {
+        let Some(largest) = largest(&mut self.new) else {
             return Ok(());
-        }
-        self.new.sort_by(|one, other| other.cmp(one));
-        let largest = self.new.iter().take(NAMED);
-        let largest = largest.map(|(size, path)| format!("  {} MB  {path}", size >> 20));
+        };
         Err(format!(
-            "files that Git does not know have {} MB, the largest of which are\n{}\nHave Git ignore what is \
-             not needed there, or send it with --large.",
-            all >> 20,
-            largest.collect::<Vec<_>>().join("\n")
+            "files that Git does not know have {largest}\nHave Git ignore what is not needed there, or send \
+             it with --large."
         ))
     }
+}
+
+/// How much files have, by size and name, with the largest of them. None when that is not too much.
+fn largest(files: &mut [(u64, String)]) -> Option<String> {
+    let all = files.iter().fold(0_u64, |all, (size, _)| all.saturating_add(*size));
+    if all <= MOST_NEW {
+        return None;
+    }
+    files.sort_by(|one, other| other.cmp(one));
+    let named = files.iter().take(NAMED);
+    let named = named.map(|(size, path)| format!("  {} MB  {}", size >> 20, path.escape_debug()));
+    let named = named.collect::<Vec<_>>().join("\n");
+    Some(format!("{} MB, the largest of which are\n{named}", all >> 20))
 }
 
 /// Whether no directory above a path is a link. `known` has those that were looked at.
@@ -356,6 +365,12 @@ impl Folder {
             store,
             _alone: record::Locked::new(lock),
         };
+        // Nobody else has it open, so these are of a process that was killed.
+        for left in fs::read_dir(&folder.store).into_iter().flatten().flatten() {
+            if left.file_name().to_string_lossy().starts_with(RECEIVED) {
+                let _ = fs::remove_dir_all(left.path());
+            }
+        }
         folder.begin()?;
         Ok(folder)
     }
@@ -580,18 +595,33 @@ impl Folder {
     /// is used that is neither in the pack nor in the state.
     ///
     /// # Errors
-    /// When what it sent is not in order. Nothing was changed then.
-    pub fn bring(&self, state: &str, after: &str, pack: &[u8]) -> Result<Brought, String> {
+    /// When what it sent is not in order, or is more than anybody meant and not `large`. Nothing was changed
+    /// then.
+    pub fn bring(
+        &self,
+        state: &str,
+        after: &str,
+        pack: &[u8],
+        large: bool,
+    ) -> Result<Brought, String> {
         if state == after {
             return Ok(Brought::default());
         }
         let received = tempfile::Builder::new()
-            .prefix("received-")
+            .prefix(RECEIVED)
             .tempdir_in(&self.store)
             .map_err(|error| format!("{}: {error}", self.store.display()))?;
-        let received = Received::of(received, pack)?;
-        let changed = received.changed(&self.store, state, after)?;
+        let received = Received::of(received, &self.store, pack)?;
+        let mut changed = received.changed(state, after)?;
+        if !large {
+            received.check_size(&changed)?;
+        }
         let mut brought = Brought::default();
+        // It means a directory to some programs, and to others not.
+        for one in changed.extract_if(.., |one| one.path.contains('\\')) {
+            let reason = "files with a backslash in their names are not brought".to_owned();
+            brought.failed.insert(one.path, reason);
+        }
         let mut beside = None;
         // What makes place for others goes first.
         let (gone, new): (Vec<_>, Vec<_>) = changed.iter().partition(|one| !one.after.is_there());
@@ -684,15 +714,21 @@ impl Folder {
         let Some(content) = content else {
             // Whoever wrote it just now has it aside, and gets it back.
             fs::rename(&to, &aside).map_err(failed)?;
-            if self.is_as(&aside, &one.before)? {
-                fs::remove_file(&aside).map_err(failed)?;
+            let removed = self.is_as(&aside, &one.before).and_then(|is_so| {
+                if is_so {
+                    fs::remove_file(&aside).map_err(failed)?;
+                    return Ok(Replaced::Done);
+                }
+                Ok(Replaced::Differs)
+            });
+            if matches!(removed, Ok(Replaced::Done)) {
                 self.remove_empty(above);
-                return Ok(Replaced::Done);
+            } else {
+                place_new(&aside, &to).map_err(|error| {
+                    format!("{}: {error}; it is in {}", to.display(), aside.display())
+                })?;
             }
-            place_new(&aside, &to).map_err(|error| {
-                format!("{}: {error}; it is in {}", to.display(), aside.display())
-            })?;
-            return Ok(Replaced::Differs);
+            return removed;
         };
         match fs::create_dir_all(above) {
             Ok(()) => {}
@@ -708,8 +744,12 @@ impl Folder {
                 .and_then(|()| permit(&aside, before.as_ref(), one.after.mode == "100755"))
         };
         let placed = prepared.map_err(failed).and_then(|()| {
-            // As late as this can be.
+            let seen = fs::symlink_metadata(&to).ok();
             if !self.is_as(&to, &one.before)? {
+                return Ok(Replaced::Differs);
+            }
+            // Reading a large one takes a while, so this looks once more, as late as it can be.
+            if fs::symlink_metadata(&to).ok().as_ref().map(facts) != seen.as_ref().map(facts) {
                 return Ok(Replaced::Differs);
             }
             let placed = if one.before.is_there() {
@@ -779,18 +819,30 @@ fn place_new(from: &Path, to: &Path) -> std::io::Result<()> {
 /// What a machine sent, in a repository of its own, where nothing of the user's is found.
 struct Received {
     directory: tempfile::TempDir,
+    /// What the machine sent.
     objects: BTreeSet<String>,
 }
 
 impl Received {
-    fn of(directory: tempfile::TempDir, pack: &[u8]) -> Result<Self, String> {
+    fn of(directory: tempfile::TempDir, store: &Path, pack: &[u8]) -> Result<Self, String> {
         let mut received = Self {
             directory,
             objects: BTreeSet::new(),
         };
         received.git(&["init", "-q", "--bare"], b"")?;
-        // One that builds on what it does not have is refused: it could tell the machine what that is.
+        let mut objects = store
+            .join("git/objects")
+            .into_os_string()
+            .into_encoded_bytes();
+        objects.push(b'\n');
+        let alternates = received.directory.path().join("objects/info/alternates");
+        let failed = |error: std::io::Error| format!("{}: {error}", alternates.display());
+        fs::write(&alternates, &objects).map_err(failed)?;
+        // Git reads some files of the folder to check them, which are only sent when they changed. A pack that
+        // builds on what it does not have is refused all the same: it could tell the machine what that is.
         received.git(&["index-pack", "--stdin", "--fsck-objects"], pack)?;
+        // Only of what was sent.
+        fs::remove_file(&alternates).map_err(failed)?;
         let all = [
             "cat-file",
             "--batch-all-objects",
@@ -798,6 +850,7 @@ impl Received {
         ];
         let all = String::from_utf8(received.git(&all, b"")?).unwrap_or_default();
         received.objects = all.lines().map(str::to_owned).collect();
+        fs::write(&alternates, &objects).map_err(failed)?;
         Ok(received)
     }
 
@@ -814,19 +867,11 @@ impl Received {
     }
 
     /// What differs between a state of the store and one that was sent, when all of it is in order.
-    fn changed(&self, store: &Path, state: &str, after: &str) -> Result<Vec<Changed>, String> {
+    fn changed(&self, state: &str, after: &str) -> Result<Vec<Changed>, String> {
         let not_in_order = |what: &str| format!("what the machine sent is not in order: {what}");
         if !is_object(after) || !self.objects.contains(after) {
             return Err(not_in_order("the state is missing"));
         }
-        let mut objects = store
-            .join("git/objects")
-            .into_os_string()
-            .into_encoded_bytes();
-        objects.push(b'\n');
-        let alternates = self.directory.path().join("objects/info/alternates");
-        fs::write(&alternates, objects)
-            .map_err(|error| format!("{}: {error}", alternates.display()))?;
         let known = self.git(&["ls-tree", "-r", "-z", state], b"")?;
         let known: BTreeSet<_> = (paths(&known)?.iter())
             .filter_map(|entry| Some(entry.split_once('\t')?.0.rsplit(' ').next()?.to_owned()))
@@ -848,7 +893,8 @@ impl Received {
             if one.after.is_there() && !self.objects.contains(object) && !known.contains(object) {
                 return Err(not_in_order(&format!("{path} was not sent")));
             }
-            if one.after.is_there() {
+            // One that is not brought needs no name that Git takes.
+            if one.after.is_there() && !one.path.contains('\\') {
                 entries.extend(format!("{} {object}\t{}\0", one.after.mode, one.path).into_bytes());
             }
         }
@@ -860,16 +906,32 @@ impl Received {
             .map_err(|error| not_in_order(&error))?;
         Ok(changed)
     }
+
+    /// A small pack can hold very large files, or one of them many times.
+    fn check_size(&self, changed: &[Changed]) -> Result<(), String> {
+        let new: Vec<_> = changed.iter().filter(|one| one.after.is_there()).collect();
+        let objects: String = new.iter().flat_map(|one| [&one.after.object, "\n"]).collect();
+        let sizes = self.git(&["cat-file", "--batch-check=%(objectsize)"], objects.as_bytes())?;
+        let sizes = String::from_utf8(sizes).unwrap_or_default();
+        let sizes: Vec<u64> = sizes.lines().filter_map(|size| size.parse().ok()).collect();
+        if sizes.len() != new.len() {
+            return Err("git did not tell how large the files are".to_owned());
+        }
+        let paths = new.iter().map(|one| one.path.clone());
+        largest(&mut sizes.into_iter().zip(paths).collect::<Vec<_>>()).map_or(Ok(()), |largest| {
+            Err(format!(
+                "the files that the command changed have {largest}\nNone was brought. Bring them with --large."
+            ))
+        })
+    }
 }
 
 /// A path must not lead out of the folder, or into its repository.
 fn check_path(path: &str) -> Result<(), String> {
     let is_plain = |part: &str| {
-        !matches!(part, "" | "." | "..")
-            && !part.eq_ignore_ascii_case(".git")
-            && !part.contains('\\')
+        !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git")
     };
-    if path.split('/').all(is_plain) && !path.contains('\0') {
+    if path.split(['/', '\\']).all(is_plain) && !path.contains('\0') {
         Ok(())
     } else {
         Err(format!(
@@ -877,6 +939,18 @@ fn check_path(path: &str) -> Result<(), String> {
             path.escape_debug()
         ))
     }
+}
+
+/// What changes when somebody writes a file or puts another one in its place.
+#[cfg(unix)]
+fn facts(file: &fs::Metadata) -> impl PartialEq + use<> {
+    use std::os::unix::fs::MetadataExt as _;
+    (file.len(), file.ino(), file.mtime(), file.mtime_nsec(), file.ctime(), file.ctime_nsec())
+}
+
+#[cfg(not(unix))]
+fn facts(file: &fs::Metadata) -> impl PartialEq + use<> {
+    (file.len(), file.modified().ok())
 }
 
 #[cfg(unix)]
