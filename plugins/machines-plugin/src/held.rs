@@ -142,6 +142,11 @@ impl Limits {
         &self.kind
     }
 
+    /// Whether it is known that nobody but the user can get at them.
+    pub fn is_private(&self) -> bool {
+        self.kind.private && !self.is_unsure()
+    }
+
     pub fn is_unsure(&self) -> bool {
         self.concern.as_ref().is_some_and(|it| it.is_unsure)
     }
@@ -388,6 +393,22 @@ pub fn may_stay_as_copied(provider: &Provider<'_>) -> Result<(), String> {
          `--no-setup` at {}. {}",
         provider.info.display_name, concern.why
     ))
+}
+
+/// The limits of one machine as they are known, without a question to the user.
+///
+/// # Errors
+/// When the settings cannot be used, or the machine cannot be told from another one of its name.
+pub async fn limits_of(
+    settings: &Settings,
+    provider: &Provider<'_>,
+    machine: &Machine,
+) -> Result<Limits, String> {
+    let limits = Limits::of(settings, provider)?;
+    let identity = limits.identity(provider, machine).await?;
+    let nobody = |_: &str| private::Word::Nobody;
+    let (limits, _, _) = limits.on(&machine.name, &identity, nobody)?;
+    Ok(limits)
 }
 
 /// Whether a renewed credential stays here too, although the machine has an older one.

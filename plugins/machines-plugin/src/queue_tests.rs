@@ -142,7 +142,14 @@ async fn a_command_that_ends_while_somebody_signs_in_leaves_no_task_to_the_backg
     let (host, plugins) = providers.sign_ins();
     let found = found::ask(host, plugins).await.sign_ins.remove(0);
     let lacks = String::new();
-    provider.offer_later("web", there::ToOffer { found, lacks });
+    provider.offer_later(
+        "web",
+        there::ToOffer {
+            found,
+            lacks,
+            is_private: false,
+        },
+    );
     let mut made = Made {
         provider,
         machine,

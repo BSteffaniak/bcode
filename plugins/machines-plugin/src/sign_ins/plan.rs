@@ -102,7 +102,7 @@ pub fn plan(
         let is_for_agent = told.harnesses.iter().any(|one| harnesses.contains(one));
         let is_used = is_for_agent || told.harnesses.is_empty() || rule.is_named();
         let broker = (config.broker.as_ref()).and_then(|broker| broker.credential(&told.name));
-        let signed_in = told.state == SignInState::SignedIn;
+        let signed_in = found.can_be_copied();
         let mut offers = told.ways.clone();
         // Without somebody signed in here there is nothing to copy. The broker needs nobody.
         offers.retain(|offer| match Way::from(offer.way) {

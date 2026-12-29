@@ -609,17 +609,17 @@ none, but for those that the same command names. It is for sign-ins: what `crede
 | Codex with an API key | a copy |
 | OpenCode | a copy of its keys, also of OpenCode Go. Other accounts are renewed where they are used and are copied only when you name `opencode-accounts` |
 | Keys of Bcode's own providers | a copy in the vault there |
-| Antigravity | [sign in once on each machine](#signing-in-on-a-machine-itself). Google has no way to move a sign-in, and its [terms](https://antigravity.google/terms) forbid using it outside its own program |
+| Antigravity | [sign in on a machine](#signing-in-on-a-machine-itself), once on each, or once [for all of your private ones](#one-sign-in-for-all-private-machines) if you want that. The sign-in of this computer goes nowhere, and only Antigravity's own program uses any |
 | Claude Code and GitHub | see below |
 
 #### Signing in on a machine itself
 
-A sign-in that cannot be brought to a machine is made there, once for each machine. `create`, `task`, `open`
+A sign-in that this computer cannot bring to a machine is made there, once for each machine. `create`, `task`, `open`
 and `setup` ask the machine whether somebody is signed in, and offer it where nobody is:
 
 ```text
 $ bcode machine task web "Fix the tests" --harness antigravity
-web: Google sign-in of Antigravity: Antigravity has no way to move it to a machine, and …
+web: Google sign-in of Antigravity: it is made on a machine itself, as …
 web: sign in there now? That is needed once for this machine, and runs `agy login --no-browser` there, in this terminal [Y/n]
 ```
 
@@ -635,10 +635,37 @@ there and give it again:
 bcode machine sign-in web antigravity   # an agent, or a sign-in as `bcode accounts` shows it
 ```
 
-Such a sign-in is yours: Bcode neither replaces it nor takes it back, and `bcode accounts` does not list it. It is on
+Such a sign-in is yours: Bcode neither replaces it nor takes it back, and `bcode accounts` does not list that machine. It is on
 the machine's disk, so it is also in snapshots and copies of that machine. `prepare` neither packs nor finishes a
 machine on which somebody is signed in, or whose plugin does not answer. Of sign-ins that cannot be looked for
 there it tells you.
+
+#### One sign-in for all private machines
+
+Some of these sign-ins also work on several machines at once, such as that of Antigravity. After you made one on a
+private machine, you are asked once whether your other private machines may use it too:
+
+```text
+web: may your other private machines use this sign-in too? Whoever gets at one of them can then use it until it is ended. Google does not say whether it allows that. [y/N]
+```
+
+This is off until you say yes, and without a terminal nothing is asked or taken. After a yes, this computer keeps the
+file of the agent, which only you can read, and copies it to private machines when they are used. All rules for
+[copies](#sign-ins) hold for it, such as `copy_to`, `--sign-in antigravity=none` and `bcode accounts forbid antigravity`.
+A machine on which somebody signed in keeps its own.
+
+```sh
+bcode machine sign-in web antigravity --share   # ask again, as after a no
+bcode accounts                                  # which machines have it
+bcode accounts forget antigravity               # keep it no longer, and take the copies back
+```
+
+`forget` takes the copies off the machines that run. The others lose theirs when they are used next. The sign-in stays
+valid until you end it at its service, and also where you made it. When it no longer works on a machine, you are told, and
+offered to sign in there again. If you want, the new one then takes the place of the old one everywhere.
+
+If a password store is open on the machine, as on a desktop, the agent may keep the sign-in there and not in a file.
+Then it cannot be used on other machines, and you are told so.
 
 Of an agent's settings, machines only get what is known to hold no secret, such as its model. What is set on
 the machine stays.

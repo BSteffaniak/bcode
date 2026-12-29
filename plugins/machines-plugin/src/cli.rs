@@ -276,11 +276,7 @@ enum Operation {
     ///
     /// For the few sign-ins that cannot be brought there, once for each machine. `create`, `task`,
     /// `open` and `setup` offer it by themselves.
-    SignIn {
-        name: String,
-        /// The agent, such as `codex`, or the sign-in as `bcode accounts` shows it.
-        agent: String,
-    },
+    SignIn(there::SigningIn),
     /// Let a provider's service stop by itself what would cost money, where it can.
     ///
     /// Leads through it, and looks afterwards whether it is set. Without a terminal, it only tells
@@ -1006,7 +1002,7 @@ const fn uses_settings(command: &Operation) -> bool {
         | Operation::Copy(_)
         | Operation::Providers(_)
         | Operation::Login { .. }
-        | Operation::SignIn { .. }
+        | Operation::SignIn(_)
         | Operation::Limit(_)
         | Operation::Logout { .. }
         | Operation::Credentials(_)
@@ -1130,7 +1126,7 @@ async fn do_with(
         Operation::Copy(options) => copy::copy(providers, &options).await,
         Operation::Providers(options) => service::show(providers, options).await,
         Operation::Login { provider, yes } => service::sign_in(providers, &provider, yes).await,
-        Operation::SignIn { name, agent } => Box::pin(there::run(providers, &name, &agent)).await,
+        Operation::SignIn(options) => Box::pin(there::run(providers, settings, options)).await,
         Operation::Limit(options) => crate::limit::set(providers, options).await,
         Operation::Logout { provider, yes } => service::sign_out(providers, &provider, yes).await,
         Operation::Action(options) => service::act(client, providers, settings, options).await,

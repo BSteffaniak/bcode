@@ -154,20 +154,29 @@ async fn who_ends_the_question_gives_no_task_and_is_asked_again() {
     assert_eq!((signed_in(&fleet), begun(&fleet)), (0, 0));
 }
 
+async fn signs_in(providers: &Providers<'_>) -> Result<(), String> {
+    let options = SigningIn {
+        name: "web".to_owned(),
+        agent: "agent".to_owned(),
+        share: false,
+    };
+    run(providers, &Settings::default(), options).await
+}
+
 #[tokio::test]
 async fn only_the_user_signs_in() {
     let agent = Agent::made_there(SIGNS_IN, Some(CHECK));
     let fleet = Fleet::new(["web"]);
     let both = Both::new(&agent, &fleet);
     let mut providers = both.providers();
-    let error = run(&providers, "web", "agent").await.expect_err("an agent");
+    let error = signs_in(&providers).await.expect_err("an agent");
     assert!(error.contains("terminal of your own"), "{error}");
     assert_eq!(signed_in(&fleet), 0);
     providers.lets_sign_in = true;
-    assert_eq!(run(&providers, "web", "agent").await, Ok(()));
+    assert_eq!(signs_in(&providers).await, Ok(()));
     assert_eq!(signed_in(&fleet), 1);
     // Once is enough.
-    assert_eq!(run(&providers, "web", "agent").await, Ok(()));
+    assert_eq!(signs_in(&providers).await, Ok(()));
     assert_eq!(signed_in(&fleet), 1);
 }
 

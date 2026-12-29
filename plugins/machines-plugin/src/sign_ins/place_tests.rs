@@ -8,12 +8,13 @@ use crate::{
     sign_ins::{bring::Bringing, consent::Word, found, plan::plan},
 };
 use bcode_machine_models::{
-    CredentialsConcern, KindOfMachines,
+    CredentialsConcern, KindOfMachines, PlacedFile,
     agent::{
         self, AgentDescription, AgentProgram, FoundSignIn, FoundSignIns, PackedSettings,
         PackedSignIn, SignInOffer, SignInState, client as agent_api,
     },
     agent_check::{self, SignInCheck, SignInChecks},
+    agent_share::{self, SignInShare, SignInShares},
     identity, kind,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
@@ -44,6 +45,8 @@ pub struct Agent {
     has_none: bool,
     /// It has to be made on a machine, by this command, with what tells there whether it is.
     there: Option<(&'static str, Option<&'static str>)>,
+    /// Others can use what was made there, which is in this file.
+    shares: Option<&'static str>,
     directories: Mutex<Vec<String>>,
 }
 
@@ -55,6 +58,33 @@ impl Agent {
             ..Self::default()
         }
     }
+
+    /// The same, where others can use the file that has it then.
+    pub fn shared(command: &'static str, check: &'static str, file: &'static str) -> Self {
+        Self {
+            shares: Some(file),
+            ..Self::made_there(command, Some(check))
+        }
+    }
+}
+
+/// What packs a key that was made on a machine.
+fn shared_key(directory: &Path, target: &str, check: &str) -> ServiceResponse {
+    let key = std::fs::read_to_string(directory.join("shared")).unwrap_or_default();
+    if !key.starts_with(SECRET) {
+        return ServiceResponse::error("failed", "that is no key".to_owned());
+    }
+    let file = PlacedFile {
+        name: "shared",
+        target,
+        identity: None,
+    };
+    said(&PackedSignIn {
+        place: file.place(),
+        remove: file.remove(),
+        check: Some(check.to_owned()),
+        renew_by: None,
+    })
 }
 
 fn told(name: &str, fingerprint: &str) -> FoundSignIn {
@@ -101,6 +131,15 @@ impl Host for Agent {
                 check: check.to_owned(),
             };
             return Box::pin(ready(said(&SignInChecks { checks: vec![one] })));
+        }
+        if request.interface_id == agent_share::INTERFACE_ID_STR {
+            let one = SignInShare {
+                name: "agent-key".to_owned(),
+                file: self.shares.expect("a file").to_owned(),
+                most: 1000,
+                risk: "Nobody knows whether that is allowed".to_owned(),
+            };
+            return Box::pin(ready(said(&SignInShares { shares: vec![one] })));
         }
         let body = service_contract::decode_for(
             agent::INTERFACE_ID_STR,
@@ -151,6 +190,9 @@ impl Host for Agent {
             "pack" => {
                 let wanted: agent_api::PackRequest = decode_service_message(body).expect("pack");
                 let directory = wanted.request.directory;
+                if let (Some(file), Some((_, Some(check)))) = (self.shares, self.there) {
+                    return Box::pin(ready(shared_key(Path::new(&directory), file, check)));
+                }
                 let whose = self.here.map_or("", |(_, whose)| whose);
                 let secret = format!("{SECRET}{whose}");
                 std::fs::write(Path::new(&directory).join("key"), secret).expect("packed");
@@ -197,6 +239,9 @@ impl<'a> Both<'a> {
         let mut agent = serves(agent::INTERFACE_ID_STR);
         if self.0.there.is_some_and(|(_, check)| check.is_some()) {
             agent.insert(agent_check::INTERFACE_ID_STR.to_owned());
+        }
+        if self.0.shares.is_some() {
+            agent.insert(agent_share::INTERFACE_ID_STR.to_owned());
         }
         Providers::new(
             self,

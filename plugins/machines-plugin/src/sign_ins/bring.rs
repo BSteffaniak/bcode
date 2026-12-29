@@ -5,6 +5,7 @@ use super::{
     place::{self, Works},
     plan::{Fix, Left, Plan, plan, rules_for},
     rules::{Rule, Way, settle},
+    shared::Shared,
     there::{Signed, ToOffer, signed},
 };
 use crate::{
@@ -246,6 +247,13 @@ impl Bringing {
                 continue;
             }
             record.told_to_set_up.remove(&told.name);
+            // Where somebody signed in, that is what its agent uses.
+            if before.is_none()
+                && planned.found.shared == Shared::Kept
+                && signed(provider, machine, &planned.found).await == Ok(Signed::In)
+            {
+                continue;
+            }
             if let Err(error) = give(provider, machine, record, planned).await {
                 tell(&error);
             }
@@ -327,10 +335,11 @@ impl Bringing {
         for (name, placed) in &record.sign_ins {
             let planned = (self.plan.gets.iter()).any(|planned| planned.found.told.name == *name);
             let known = self.all.sign_in(name).is_some_and(|found| {
-                matches!(
-                    found.told.state,
-                    SignInState::SignedIn | SignInState::SignedOut
-                )
+                found.shared != Shared::Never
+                    || matches!(
+                        found.told.state,
+                        SignInState::SignedIn | SignInState::SignedOut
+                    )
             });
             let limits = self.limits.as_ref();
             // Also of one that nobody can tell anything about here.
@@ -379,10 +388,7 @@ impl Bringing {
         for (left, text) in self.plan.left.iter().zip(self.lacks(&machine.name)) {
             let there = matches!(left.fix, Some(Fix::There(_)));
             let found = self.all.sign_in(&left.name).filter(|_| there);
-            let is_wanted = found.is_some_and(|found| {
-                let mut harnesses = found.told.harnesses.iter();
-                harnesses.any(|one| self.wanted.contains(one))
-            });
+            let is_wanted = found.is_some_and(|found| self.wants(found));
             if !(all || is_wanted) {
                 continue;
             }
@@ -391,10 +397,8 @@ impl Bringing {
                 match signed(provider, machine, found).await {
                     Ok(Signed::In) => continue,
                     Ok(Signed::Out) => {
-                        to_offer = Some(ToOffer {
-                            found: found.clone(),
-                            lacks: format!("{}: {}", left.title, left.why),
-                        });
+                        let lacks = format!("{}: {}", left.title, left.why);
+                        to_offer = Some(self.to_offer(found, lacks));
                     }
                     Ok(Signed::Unknown) | Err(_) => {}
                 }
@@ -405,7 +409,41 @@ impl Bringing {
                 is_wanted,
             });
         }
+        let shared = self.plan.gets.iter().map(|planned| &planned.found);
+        for found in shared.filter(|found| found.shared == Shared::Kept) {
+            let is_wanted = self.wants(found);
+            if !(all || is_wanted) || signed(provider, machine, found).await != Ok(Signed::Out) {
+                continue;
+            }
+            let told = &found.told;
+            let lacks = format!(
+                "{}: the one that your private machines share does not work there any more",
+                told.title
+            );
+            lacking.push(Lacking {
+                text: format!(
+                    "{lacks}. Run `{}`",
+                    super::there::command(&machine.name, &told.name)
+                ),
+                there: Some(self.to_offer(found, lacks)),
+                is_wanted,
+            });
+        }
         lacking
+    }
+
+    /// Whether an agent that is about to be used there needs it.
+    fn wants(&self, found: &found::Found) -> bool {
+        let mut harnesses = found.told.harnesses.iter();
+        harnesses.any(|one| self.wanted.contains(one))
+    }
+
+    fn to_offer(&self, found: &found::Found, lacks: String) -> ToOffer {
+        ToOffer {
+            found: found.clone(),
+            lacks,
+            is_private: self.limits.as_ref().is_some_and(Limits::is_private),
+        }
     }
 
     /// What the machine lacks, with the one command that changes it.

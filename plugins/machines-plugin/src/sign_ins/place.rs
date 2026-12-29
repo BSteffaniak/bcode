@@ -6,6 +6,7 @@ use super::{
     found::{Program, is_name},
     plan::Planned,
     rules::Way,
+    shared::{self, Shared},
 };
 use crate::{
     providers::Provider,
@@ -219,6 +220,9 @@ pub async fn place(
         directory: packing.files().display().to_string(),
         broker: broker.map(|credential| BrokerAccess { credential }),
     };
+    if planned.way == Way::Copy && planned.found.shared == Shared::Kept {
+        shared::put(&told.name, &packing.files())?;
+    }
     let packed = planned.found.pack(provider.sign_ins().0, request).await?;
     let mark = mark(planned);
     note()?;

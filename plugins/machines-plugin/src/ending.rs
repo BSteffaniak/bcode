@@ -185,20 +185,21 @@ pub fn confirm(question: &str) -> Result<bool, String> {
     says_yes(question, &mut stdin.lock(), &mut std::io::stderr())
 }
 
-/// The same for a question whose usual answer is yes. Without a terminal, the answer is still no.
+/// Ask a question whose answer is kept, so that only yes and no count as one, and pressing nothing but
+/// the key for a new line as the `usual` one.
 ///
 /// # Errors
-/// When it cannot be asked.
-pub fn confirm_usual(question: &str) -> Result<bool, String> {
+/// When it cannot be asked, or the user ends the input instead.
+pub fn decide(question: &str, usual: bool) -> Result<bool, String> {
     #[cfg(test)]
     if let Some(typed) = tests::ANSWER.get() {
-        return says_yes_or_no(question, &mut typed.as_bytes(), &mut std::io::sink());
+        return says_yes_or_no(question, usual, &mut typed.as_bytes(), &mut std::io::sink());
     }
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
         return Err("there is no terminal to ask in".to_owned());
     }
-    says_yes_or_no(question, &mut stdin.lock(), &mut std::io::stderr())
+    says_yes_or_no(question, usual, &mut stdin.lock(), &mut std::io::stderr())
 }
 
 fn says_yes(
@@ -210,18 +211,21 @@ fn says_yes(
     Ok(matches!(&*line.trim().to_lowercase(), "y" | "yes"))
 }
 
-/// Whether the answer is yes, as it also is when only the key for a new line is pressed. Anything but
-/// yes and no is asked again, and the end of the input is neither.
+/// Whether the answer is yes. Anything but yes and no is asked again, and the end of the input is
+/// neither.
 fn says_yes_or_no(
     question: &str,
+    usual: bool,
     input: &mut impl BufRead,
     output: &mut impl Write,
 ) -> Result<bool, String> {
+    let keys = if usual { "[Y/n]" } else { "[y/N]" };
     loop {
-        let line = answer(&format!("{question} [Y/n] "), input, output)?;
+        let line = answer(&format!("{question} {keys} "), input, output)?;
         match &*line.trim().to_lowercase() {
             "" if line.is_empty() => return Err("cancelled".to_owned()),
-            "" | "y" | "yes" => return Ok(true),
+            "" => return Ok(usual),
+            "y" | "yes" => return Ok(true),
             "n" | "no" => return Ok(false),
             _ => {}
         }
@@ -290,7 +294,7 @@ pub mod tests {
     use super::*;
 
     thread_local! {
-        /// What the user of a test types at [`confirm_usual`].
+        /// What the user of a test types at [`decide`].
         pub static ANSWER: std::cell::Cell<Option<&'static str>> =
             const { std::cell::Cell::new(None) };
     }
@@ -340,7 +344,7 @@ pub mod tests {
     }
 
     #[test]
-    fn a_question_whose_usual_answer_is_yes_needs_an_answer() {
+    fn a_question_whose_answer_is_kept_needs_one() {
         let cancelled = || Err("cancelled".to_owned());
         for (typed, expected, asked) in [
             ("\n", Ok(true), 1),
@@ -355,9 +359,15 @@ pub mod tests {
             ("yep\n", cancelled(), 2),
         ] {
             let mut output = Vec::new();
-            let answer = says_yes_or_no("Now?", &mut typed.as_bytes(), &mut output);
+            let answer = says_yes_or_no("Now?", true, &mut typed.as_bytes(), &mut output);
             assert_eq!(answer, expected, "{typed:?}");
             assert_eq!(output, b"Now? [Y/n] ".repeat(asked));
+        }
+        for (typed, expected) in [("\n", false), ("y\n", true), ("n\n", false)] {
+            let mut output = Vec::new();
+            let answer = says_yes_or_no("Now?", false, &mut typed.as_bytes(), &mut output);
+            assert_eq!(answer, Ok(expected), "{typed:?}");
+            assert_eq!(output, b"Now? [y/N] ");
         }
     }
 

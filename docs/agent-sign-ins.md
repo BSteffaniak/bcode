@@ -38,11 +38,24 @@ that exits with 0, or with 1 when nobody is. It is apart because a new field wou
   task. The program there has the terminal, and nothing reads what it shows. That is why Bcode does not open the
   printed address in a browser either: it would have to stand between the two.
 
+A third interface, `agent-sign-in-share/v1`, is for those of these sign-ins that work in several places at once. It tells
+the file that the agent has on a machine, how large that may be, and the risk, which the user reads.
+
+* It is off until the user says yes, for a sign-in on a machine that nobody else can get at. That is asked once, after
+  it was made. `bcode machine sign-in NAME AGENT --share` asks again.
+* This computer then keeps the text beside the credentials of machines (`credentials/shared-NAME.json`, only for its
+  user). From then on the sign-in has the way `copy`, and everything below holds for it as for any other.
+* What a machine sends is not trusted. Only an ordinary file of the user is read, no link, and not more than the plugin
+  says. `pack` has to know it as what the agent writes before it is kept, and again before it is placed. It is only
+  ever copied, and nothing in it is run.
+* Where somebody signed in, the machine keeps that, and gets no copy.
+* A plugin must not serve it for a sign-in whose copies end each other, such as that of ChatGPT.
+
 | Way | What the machine has | Ended by |
 | --- | --- | --- |
 | `relay` | its own access to the user's broker, and no secret of the service | removing the machine at the broker, which also happens when it uses nothing of it any more |
 | `token` | a credential made for machines | its service, through `machine-credential/v1` |
-| `copy` | the same secret as this computer | signing out here |
+| `copy` | the same secret as this computer, or as the machine where it was made | signing out here, or `bcode accounts forget` |
 
 ## Kinds of machines: `machine-kind/v1`
 
@@ -88,7 +101,7 @@ command that allows it is told.
 | Codex, ChatGPT | `relay`, exclusive `copy` | OpenAI: "[Do not share the same file across concurrent jobs or multiple machines](https://learn.chatgpt.com/docs/auth/ci-cd-auth.md)". Access tokens exist for [Enterprise workspaces](https://learn.chatgpt.com/docs/auth.md) that allow them |
 | Codex, API key | `relay`, `copy` | a key does not rotate |
 | OpenCode | `copy` of keys, also of OpenCode Go; exclusive `copy` of OAuth | OpenCode [refreshes OAuth tokens](https://opencode.ai/v2/docs/cli/providers) where they are |
-| Antigravity | none; one login on each machine | Google [documents](https://antigravity.google/docs/cli/install) the keyring, a key and ADC, and no way to move a sign-in. Its [terms](https://antigravity.google/terms) forbid using the token outside its own program |
+| Antigravity | none of this computer; one login on each machine, or `copy` of one that was made on a private machine | Google [documents](https://antigravity.google/docs/cli/install) the keyring, a key and ADC, and does not say whether a sign-in may be moved, so the user decides. Without an open keyring it is in a file, which works on several machines at once, and each renews it by itself. Its [terms](https://antigravity.google/terms) forbid using the token outside its own program, which nothing here does |
 | Providers of Bcode | `copy` of keys | a key does not rotate. Their ChatGPT sign-in does, and stays where it is |
 
 ## `bcode accounts`

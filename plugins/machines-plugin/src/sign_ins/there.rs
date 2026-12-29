@@ -6,11 +6,14 @@
 use super::{
     bring::install,
     found::{self, Found},
+    shared,
 };
 use crate::{
     cli::{connect_with, printable_lines},
+    config::Settings,
     ending,
     find::find,
+    held::limits_of,
     placement::going::For,
     providers::{Provider, Providers},
     record,
@@ -40,6 +43,20 @@ pub struct ToOffer {
     pub found: Found,
     /// What it is and why it is not brought there.
     pub lacks: String,
+    /// Whether nobody but the user can get at the machine.
+    pub is_private: bool,
+}
+
+/// What `bcode machine sign-in` is told.
+#[derive(Debug, clap::Args)]
+pub struct SigningIn {
+    pub name: String,
+    /// The agent, such as `codex`, or the sign-in as `bcode accounts` shows it.
+    pub agent: String,
+    /// Also ask whether your other private machines may use that sign-in, whatever you said before.
+    /// Whoever gets at one of them can then use it until it is ended.
+    #[arg(long)]
+    pub share: bool,
 }
 
 /// The command of this computer that signs in on a machine.
@@ -115,16 +132,22 @@ async fn sign_in(provider: &Provider<'_>, machine: &Machine, found: &Found) -> R
 /// When the user wanted to sign in and nobody is signed in now, or when they did not say.
 pub async fn offer(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
     let name = &machine.name;
-    for ToOffer { found, lacks } in provider.take_to_offer(&machine.id).into_values() {
+    for one in provider.take_to_offer(&machine.id).into_values() {
+        let ToOffer { found, lacks, .. } = &one;
         let told = &found.told;
-        eprintln!("{name}: {}", printable_lines(&lacks));
+        eprintln!("{name}: {}", printable_lines(lacks));
         let there = told.sign_in_there.as_deref().unwrap_or_default();
         let question = format!(
             "{name}: sign in there now? That is needed once for this machine, and runs `{there}` \
              there, in this terminal"
         );
-        if ending::confirm_usual(&question)? {
-            sign_in(provider, machine, &found).await?;
+        if ending::decide(&question, true)? {
+            sign_in(provider, machine, found).await?;
+            // The machine is of use without that.
+            let shared = shared::offer(provider, machine, found, one.is_private, false);
+            if let Err(error) = shared.await {
+                eprintln!("{name}: {error}");
+            }
             continue;
         }
         if let Some(mut record) = record::load(&provider.info.provider_id, machine) {
@@ -149,22 +172,28 @@ pub async fn offer_beside(provider: &Provider<'_>, machine: &Machine) {
     }
 }
 
-/// `bcode machine sign-in`: sign in on one machine, for an agent or by the name of the sign-in.
+/// `bcode machine sign-in`: sign in on one machine, for an agent or by the name of the sign-in. With
+/// `share`, ask whether the user's other private machines may use it, whatever they said before.
 ///
 /// # Errors
 /// When there is no such sign-in or no user, or when nobody is signed in afterwards.
-pub async fn run(providers: &Providers<'_>, name: &str, which: &str) -> Result<(), String> {
+pub async fn run(
+    providers: &Providers<'_>,
+    settings: &Settings,
+    options: SigningIn,
+) -> Result<(), String> {
+    let SigningIn { name, agent, share } = options;
     // An agent's commands have a terminal too, and it would read the code.
     if !providers.lets_sign_in {
         return Err(format!(
             "only you can sign in there, so run `{}` in a terminal of your own",
-            command(name, which)
+            command(&name, &agent)
         ));
     }
-    let (provider, machine) = find(providers, name).await?;
+    let (provider, machine) = find(providers, &name).await?;
     let (host, plugins) = providers.sign_ins();
     let all = found::ask(host, plugins).await;
-    let found = all.made_there(which)?;
+    let found = all.made_there(&agent)?;
     provider.gives_terminals()?;
     rest::start_if_stopping(provider, &machine).await?;
     let (_used, machine) = keep_running(provider, &machine, For::Moment).await?;
@@ -172,8 +201,17 @@ pub async fn run(providers: &Providers<'_>, name: &str, which: &str) -> Result<(
     for program in harnesses.filter_map(|harness| all.program(harness)) {
         install(provider, &machine, program).await?;
     }
+    let is_private = match limits_of(settings, provider, &machine).await {
+        Ok(limits) => limits.is_private(),
+        Err(error) if share => return Err(error),
+        Err(_) => false,
+    };
+    let elsewhere = shared::offer(provider, &machine, found, is_private, share);
     // A machine that does not say so is no reason not to sign in.
     if signed(provider, &machine, found).await == Ok(Signed::In) {
+        if share {
+            return elsewhere.await;
+        }
         let there = found.told.sign_in_there.as_deref().unwrap_or_default();
         println!(
             "{0}: somebody is signed in there already ({1}). For another account, run `{there}` in \
@@ -182,7 +220,13 @@ pub async fn run(providers: &Providers<'_>, name: &str, which: &str) -> Result<(
         );
         return Ok(());
     }
-    sign_in(provider, &machine, found).await
+    sign_in(provider, &machine, found).await?;
+    match elsewhere.await {
+        // The machine is of use without that.
+        Err(error) if !share => eprintln!("{}: {error}", machine.name),
+        done => return done,
+    }
+    Ok(())
 }
 
 /// Make sure that nobody is signed in on a machine that others are copied from.

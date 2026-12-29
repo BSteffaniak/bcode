@@ -45,8 +45,10 @@ async fn each_account_tells_where_it_is_and_the_one_command_that_is_missing() {
     assert_eq!(account.machines[0].works, None);
     let fix = Some("bcode accounts allow agent-key");
     assert_eq!(account.fix.as_deref(), fix);
-    let text = text_of(account);
+    let text = text_of(account, false);
     assert!(text.contains("web (copy)") && text.contains("allow agent-key"));
+    // One that was made on a machine and is kept for the others.
+    assert!(text_of(account, true).contains("`bcode accounts forget agent-key` takes it back"));
     let json = serde_json::to_string(&list).expect("json");
     assert!(!json.contains(SECRET));
 

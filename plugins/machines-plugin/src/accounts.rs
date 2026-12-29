@@ -15,6 +15,7 @@ use crate::{
         older, place,
         plan::plan,
         rules::Way,
+        shared,
     },
 };
 use bcode_client::BcodeClient;
@@ -69,6 +70,14 @@ enum Operation {
         /// The sign-in, as `bcode accounts` shows it.
         name: String,
     },
+    /// Keep a sign-in no longer that you made on a machine and that your private machines share.
+    ///
+    /// It is taken off those that run now, and off the others when they are used next. It stays valid
+    /// until you end it at its service, and where you signed in yourself.
+    Forget {
+        /// The sign-in, as `bcode accounts` shows it.
+        name: String,
+    },
     /// Ask again before a sign-in is copied to a machine. Copies that are there stay.
     Forbid {
         /// The sign-in, as `bcode accounts` shows it.
@@ -79,7 +88,7 @@ enum Operation {
 /// The command contribution for statically linked hosts.
 pub fn registration() -> StaticCliRegistration {
     StaticCliRegistration {
-        requires_daemon: |matches| matches.subcommand().is_none(),
+        requires_daemon: |matches| matches!(matches.subcommand_name(), None | Some("forget")),
         command: Cli::command,
         invoke,
         invoke_with_execution: None,
@@ -97,6 +106,11 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
                 }
                 consent::allow([name.clone()])?;
                 println!("Machines may get copies of {name}, as your settings say which");
+            }
+            Some(Operation::Forget { name }) => {
+                let client = client();
+                let providers = providers::enabled(&client).await?;
+                Box::pin(shared::forget(&providers, &name)).await?;
             }
             Some(Operation::Forbid { name }) => {
                 if consent::forbid(&name)? {
@@ -123,9 +137,10 @@ async fn show(shown: &Shown) -> Result<(), String> {
     if list.accounts.is_empty() {
         println!("No enabled plugin has sign-ins of agents.");
     }
-    let (none, some): (Vec<_>, Vec<_>) = list.accounts.iter().partition(|one| is_nowhere(one));
+    let (none, some): (Vec<_>, Vec<_>) =
+        (list.accounts.iter()).partition(|one| is_nowhere(one) && !shared::is_kept(&one.name));
     for account in some {
-        println!("{}", text_of(account));
+        println!("{}", text_of(account, shared::is_kept(&account.name)));
     }
     if !none.is_empty() {
         println!("Not signed in");
@@ -138,11 +153,16 @@ async fn show(shown: &Shown) -> Result<(), String> {
     Ok(())
 }
 
-/// Everything, with a connection of its own to Bcode.
-async fn list(check: bool) -> Result<AccountList, String> {
+/// A connection to Bcode that waits for slow providers.
+fn client() -> BcodeClient {
     let client = BcodeClient::default_endpoint_without_runtime_context();
     let patience = client.request_timeout().max(crate::cli::PROVIDER_LIMIT);
-    let client = client.with_request_timeout(patience);
+    client.with_request_timeout(patience)
+}
+
+/// Everything, with a connection of its own to Bcode.
+async fn list(check: bool) -> Result<AccountList, String> {
+    let client = client();
     let providers = providers::enabled(&client).await?;
     let config = Settings::load()?.unplaced(None)?;
     Box::pin(collect(&providers, config, check)).await
@@ -380,8 +400,8 @@ const fn is_nowhere(account: &Account) -> bool {
         && account.machines.is_empty()
 }
 
-/// An account for people.
-fn text_of(account: &Account) -> String {
+/// An account for people. `is_shared` tells that it was made on a machine and is kept for the others.
+fn text_of(account: &Account, is_shared: bool) -> String {
     let mut lines = vec![format!("{}  {}", account.name, account.title)];
     let mut here = match account.state {
         AccountState::SignedIn => "signed in",
@@ -414,6 +434,13 @@ fn text_of(account: &Account) -> String {
             text.push_str(&credentials::minute(at));
         }
         lines.push(format!("  machines  {text}"));
+    }
+    if is_shared {
+        lines.push(format!(
+            "  machines  one that you made on a machine is kept here for your private ones. `bcode \
+             accounts forget {}` takes it back",
+            account.name
+        ));
     }
     if !account.machines.is_empty() {
         let machines = account.machines.iter().map(|machine| {

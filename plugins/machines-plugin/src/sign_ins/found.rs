@@ -1,4 +1,5 @@
 //! What the enabled plugins have sign-ins for, and which of them this computer has.
+use super::shared::{self, Shared};
 use crate::{
     cli::{printable, printable_lines},
     providers::{DESCRIBE_LIMIT, Host, Provider, call},
@@ -6,9 +7,10 @@ use crate::{
 use bcode_machine_models::{
     agent::{
         AgentProgram, FoundSignIn, PackRequest, PackedSettings, PackedSignIn, SettingsRequest,
-        client as api,
+        SignInState, client as api,
     },
     agent_check::client as check_api,
+    agent_share::{SignInShare, client as share_api},
 };
 use futures_util::future::{join, join_all};
 use std::collections::BTreeSet;
@@ -21,6 +23,8 @@ const LONGEST: usize = 64;
 pub struct Found {
     plugin: String,
     pub told: FoundSignIn,
+    /// Whether this computer keeps it for machines, though it was made on one.
+    pub shared: Shared,
 }
 
 /// The same of an agent's program.
@@ -100,9 +104,17 @@ pub async fn ask(host: &dyn Host, plugins: &[String]) -> All {
                     if !is_name(&told.name) {
                         problem("it has a sign-in whose name cannot be used");
                     } else if names.insert(told.name.clone()) {
+                        let mut told = shown(told);
+                        let shared = shared::apply(plugin, &mut told).unwrap_or_else(|error| {
+                            problem(&error);
+                            // Nothing is taken off machines for that.
+                            told.state = SignInState::Unknown;
+                            Shared::Never
+                        });
                         all.sign_ins.push(Found {
                             plugin: plugin.clone(),
-                            told: shown(told),
+                            told,
+                            shared,
                         });
                     } else {
                         problem(&format!("another plugin has the sign-in {}", told.name));
@@ -188,6 +200,39 @@ impl Found {
         let mut each = told.checks.into_iter();
         let own = each.find(|one| one.name == self.told.name);
         Ok(own.map(|one| one.check))
+    }
+
+    /// The plugin that owns it.
+    pub fn plugin(&self) -> &str {
+        &self.plugin
+    }
+
+    /// Whether this computer has one that it can copy.
+    pub fn can_be_copied(&self) -> bool {
+        self.shared == Shared::Kept || self.told.state == SignInState::SignedIn
+    }
+
+    /// Where a machine has it, if the user's other machines can use it too.
+    ///
+    /// # Errors
+    /// When the plugin does not say.
+    pub async fn share(&self, provider: &Provider<'_>) -> Result<Option<SignInShare>, String> {
+        let plugin = &self.plugin;
+        if !provider.has_shares(plugin) {
+            return Ok(None);
+        }
+        let host = provider.sign_ins().0;
+        let told = call::<share_api::SharesEndpoint>(host, plugin, &());
+        let told = tokio::time::timeout(DESCRIBE_LIMIT, told).await;
+        let told = told
+            .map_err(|_| format!("{plugin} did not answer"))?
+            .map_err(|error| format!("{plugin}: {}", printable_lines(&error.message)))?;
+        let mut each = told.shares.into_iter();
+        let own = each.find(|one| one.name == self.told.name);
+        Ok(own.map(|one| SignInShare {
+            risk: printable(&one.risk),
+            ..one
+        }))
     }
 
     /// Have the plugin write what a machine needs.
