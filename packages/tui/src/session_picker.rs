@@ -1,29 +1,38 @@
 //! TUI session picker state.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // Presentation state only: never persisted to configuration or user state.
-static ALL_DIRECTORIES: AtomicBool = AtomicBool::new(false);
+static ALL_DIRECTORIES: AtomicBool = AtomicBool::new(true);
 
 #[cfg(test)]
 pub static SCOPE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use bcode_plugin_sdk::path::display_from_current_dir;
+use bcode_session_elsewhere::{ElsewhereSession, ElsewhereSessionState};
 use bcode_session_models::{SessionId, SessionSummary};
 use bcode_session_search::continuation::SearchRun;
 use bcode_session_search::{
     HydratedSessionSearchHit, SessionSearchPlanPolicy, SessionSearchRequest,
 };
-use bcode_session_view::catalog::{session_label, session_location_label, split_origin_filter};
+use bcode_session_view::catalog::{
+    SessionListDetails, SessionListState, has_every_word, session_agent_label, session_import_note,
+    session_location_label, session_state_words, split_origin_filter, time_ago,
+};
 use bcode_session_view::navigation::{SessionNavigationKey, SessionTreeRow, project_session_tree};
-use bmux_tui::prelude::Line as ListItem;
+use bcode_session_view::project::Project;
 use bmux_tui::prelude::{Line, Span, Style};
 use bmux_tui::style::Modifier;
-use bmux_tui_components::selectable_list::SelectableListState as ListState;
+use bmux_tui::text::{TrailingAlign, TrailingPlacement};
+use bmux_tui_components::selectable_list::{
+    SelectableListItem as ListItem, SelectableListState as ListState,
+};
 use bmux_tui_components::text_input::TextInputState;
 
 use super::filtered_list::FilteredListState;
+use super::session_list_loader::{PAGES, SessionListAddition, sort_sessions};
 
 /// Session picker mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,13 +59,40 @@ enum CatalogSelection {
     PreserveIdentity,
 }
 
+/// A session in another place, and the plugin that told of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Elsewhere {
+    plugin_id: String,
+    session: ElsewhereSession,
+}
+
+/// How the rows of the list are drawn.
+#[derive(Debug, Clone, Copy)]
+pub struct RowLook {
+    /// Style of what matters less.
+    pub muted: Style,
+    /// Style of what needs the user.
+    pub attention: Style,
+    /// Cells of the list, of which what is told beside a long title takes a part.
+    pub width: usize,
+    /// The time that ages are told from, in milliseconds since the Unix epoch.
+    pub now_ms: u64,
+}
+
 /// Session picker state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPickerApp {
+    /// Every session, in the order of the list. Those in other places are also in `elsewhere`.
     sessions: Vec<SessionSummary>,
+    elsewhere: BTreeMap<SessionNavigationKey, Elsewhere>,
+    /// What was read of the sessions of this computer beyond their summaries.
+    details: BTreeMap<SessionId, SessionListDetails>,
+    /// The project the user is in.
+    project: Project,
     catalog_scope: CatalogScope,
-    catalog_cursor: Option<bcode_session_models::SessionCatalogCursor>,
-    catalog_next_cursor: Option<bcode_session_models::SessionCatalogCursor>,
+    /// How many pages of sessions the list has at most.
+    pages: usize,
+    has_older: bool,
     child_loaded: Vec<SessionNavigationKey>,
     child_watch_windows: Vec<bcode_session_models::SessionChildQuery>,
     child_watch_relationships:
@@ -71,7 +107,11 @@ pub struct SessionPickerApp {
     catalog_selection: CatalogSelection,
     list_area: Option<bmux_tui::geometry::Rect>,
     status: String,
+    /// Why the list is open, when the user asked for something else.
+    reason: Option<String>,
     empty_message: String,
+    /// How far the sessions of this computer have been read, when that is known.
+    catalog_status: Option<bcode_session_models::SessionCatalogStatus>,
     /// The search whose results are shown, with everything needed to go on.
     search_run: Option<SearchRun>,
     /// One step of the search is on its way to the daemon.
@@ -91,18 +131,23 @@ impl SessionPickerApp {
     #[must_use]
     pub fn new(sessions: Vec<SessionSummary>) -> Self {
         let list = FilteredListState::new(sessions.len());
-        Self {
+        let mut app = Self {
             sessions,
             filter: super::text_input_flow::empty_state(),
             rename: super::text_input_flow::empty_state(),
             list,
             catalog_selection: CatalogSelection::FollowTop,
             status: "Select a session or press Ctrl-N to create one".to_owned(),
+            reason: None,
+            catalog_status: None,
             empty_message: "No matching sessions. Press Ctrl-N to create a new session.".to_owned(),
             list_area: None,
-            catalog_cursor: None,
-            catalog_next_cursor: None,
-            catalog_scope: CatalogScope::Directory,
+            elsewhere: BTreeMap::new(),
+            details: BTreeMap::new(),
+            project: Project::default(),
+            catalog_scope: CatalogScope::AllDirectories,
+            pages: PAGES,
+            has_older: false,
             search_run: None,
             search_step_running: false,
             search_controls: super::session_search::SessionSearchControls::default(),
@@ -118,13 +163,17 @@ impl SessionPickerApp {
             tree_rows: Vec::new(),
             child_cursors: std::collections::BTreeMap::new(),
             mode: SessionPickerMode::Filter,
-        }
+        };
+        app.sort();
+        app.refresh_filter();
+        app
     }
 
-    /// Open a picker with this process's remembered discovery scope.
+    /// Open a picker for a user who is in `project`, with this process's remembered scope.
     #[must_use]
-    pub fn remembered(sessions: Vec<SessionSummary>) -> Self {
-        let mut app = Self::new(sessions);
+    pub fn remembered(project: Project) -> Self {
+        let mut app = Self::new(Vec::new());
+        app.project = project;
         app.catalog_scope = if ALL_DIRECTORIES.load(Ordering::Relaxed) {
             CatalogScope::AllDirectories
         } else {
@@ -134,13 +183,13 @@ impl SessionPickerApp {
         app
     }
 
-    /// Whether discovery includes all working directories.
+    /// Whether the sessions of all projects are shown.
     #[must_use]
     pub const fn all_directories(&self) -> bool {
         matches!(self.catalog_scope, CatalogScope::AllDirectories)
     }
 
-    /// Change discovery scope without losing the query or retaining stale rows.
+    /// Show the sessions of all projects, or only those of the project the user is in.
     pub fn set_all_directories(&mut self, all: bool) -> bool {
         if self.all_directories() == all || self.mode != SessionPickerMode::Filter {
             return false;
@@ -151,54 +200,35 @@ impl SessionPickerApp {
             CatalogScope::Directory
         };
         ALL_DIRECTORIES.store(all, Ordering::Relaxed);
-        self.restart_catalog();
-        self.sessions.clear();
-        self.child_loaded.clear();
-        self.child_watch_windows.clear();
-        self.child_watch_relationships.clear();
-        self.expanded.clear();
-        self.tree_rows.clear();
-        self.child_cursors.clear();
-        self.refresh_filter();
-        self.set_loading_status("Loading sessions…".to_owned());
+        self.refresh_keeping_selection();
         true
     }
 
-    /// Whether the current candidate window has a continuation, even when empty.
+    /// How many pages of sessions to read at most.
     #[must_use]
-    pub const fn has_catalog_continuation(&self) -> bool {
-        self.catalog_next_cursor.is_some()
+    pub const fn pages(&self) -> usize {
+        self.pages
     }
 
-    /// Current bounded catalog page cursor.
+    /// Whether there are older sessions than the list has.
     #[must_use]
-    pub const fn catalog_cursor(&self) -> Option<&bcode_session_models::SessionCatalogCursor> {
-        self.catalog_cursor.as_ref()
+    pub const fn has_older(&self) -> bool {
+        self.has_older
     }
 
-    /// Apply continuation, including for an empty filtered page.
-    pub fn set_catalog_next_cursor(
-        &mut self,
-        cursor: Option<bcode_session_models::SessionCatalogCursor>,
-    ) {
-        self.catalog_next_cursor = cursor;
+    /// Record whether there are older sessions than the list has.
+    pub const fn set_has_older(&mut self, has_older: bool) {
+        self.has_older = has_older;
     }
 
-    /// Advance to the next bounded page, discarding resident rows.
-    pub fn next_catalog_page(&mut self) -> bool {
-        let Some(cursor) = self.catalog_next_cursor.take() else {
+    /// Ask for older sessions too. Returns whether there are any.
+    pub fn show_older(&mut self) -> bool {
+        if !std::mem::take(&mut self.has_older) {
             return false;
-        };
-        self.catalog_cursor = Some(cursor);
-        self.replace_sessions(Vec::new());
-        self.set_loading_status("Loading next page…".to_owned());
+        }
+        self.pages = self.pages.saturating_add(PAGES);
+        self.set_loading_status("Loading older sessions…".to_owned());
         true
-    }
-
-    /// Restart discovery after a query or catalog revision change.
-    pub fn restart_catalog(&mut self) {
-        self.catalog_cursor = None;
-        self.catalog_next_cursor = None;
     }
 
     /// Return picker mode.
@@ -264,6 +294,20 @@ impl SessionPickerApp {
         &self.status
     }
 
+    /// Return picker status after the reason why the list is open.
+    #[must_use]
+    pub fn status_with_reason(&self) -> String {
+        self.reason.as_ref().map_or_else(
+            || self.status.clone(),
+            |reason| format!("{reason} {}", self.status),
+        )
+    }
+
+    /// Say why the list is open, when the user asked for something else.
+    pub fn set_reason(&mut self, reason: Option<String>) {
+        self.reason = reason;
+    }
+
     /// Set picker status.
     pub fn set_status(&mut self, status: String) {
         self.status = status;
@@ -281,7 +325,8 @@ impl SessionPickerApp {
             .clone_into(&mut self.empty_message);
     }
 
-    /// Replace metadata, following the first row until the user navigates or starts an action.
+    /// Replace the sessions of this computer, following the first row until the user navigates or
+    /// starts an action.
     pub fn replace_sessions(&mut self, sessions: Vec<SessionSummary>) {
         let preserve_selection = self.catalog_selection == CatalogSelection::PreserveIdentity
             || matches!(
@@ -302,6 +347,11 @@ impl SessionPickerApp {
                 )
             });
         self.sessions = sessions;
+        self.sessions.extend(
+            (self.elsewhere.values())
+                .filter_map(|known| elsewhere_summary(&known.plugin_id, &known.session)),
+        );
+        self.sort();
         // Transcript results have their own ordering, selection and preview. Catalog
         // updates only supply their canonical titles, not a replacement result list.
         if self.mode == SessionPickerMode::TranscriptSearch {
@@ -337,25 +387,106 @@ impl SessionPickerApp {
         }
     }
 
+    fn is_elsewhere(&self, session: &SessionSummary) -> bool {
+        // Most lists have none.
+        !self.elsewhere.is_empty()
+            && (self.elsewhere).contains_key(&SessionNavigationKey::from_summary(session))
+    }
+
+    /// Whether `session` belongs to the project the user is in.
+    fn is_here(&self, session: &SessionSummary) -> bool {
+        (self.elsewhere)
+            .get(&SessionNavigationKey::from_summary(session))
+            .map_or_else(
+                || self.project.contains(&session.working_directory),
+                |known| known.session.here,
+            )
+    }
+
+    fn sort(&mut self) {
+        let mut sessions = std::mem::take(&mut self.sessions);
+        sort_sessions(&mut sessions, |session| self.is_here(session));
+        self.sessions = sessions;
+    }
+
+    /// Add what took longer to find out than the list itself.
+    pub fn add(&mut self, addition: SessionListAddition) {
+        match addition {
+            SessionListAddition::Details(details) => {
+                self.details.extend(details);
+                // The words that a search finds have changed.
+                if self.mode == SessionPickerMode::Filter && !self.query().is_empty() {
+                    self.refresh_keeping_selection();
+                }
+            }
+            SessionListAddition::Elsewhere {
+                plugin_id,
+                sessions,
+            } => {
+                let own = (self.sessions.iter())
+                    .filter(|session| !self.is_elsewhere(session))
+                    .cloned()
+                    .collect();
+                self.elsewhere
+                    .retain(|_, known| known.plugin_id != plugin_id);
+                for session in sessions {
+                    if let Some(summary) = elsewhere_summary(&plugin_id, &session) {
+                        let known = Elsewhere {
+                            plugin_id: plugin_id.clone(),
+                            session,
+                        };
+                        let key = SessionNavigationKey::from_summary(&summary);
+                        self.elsewhere.insert(key, known);
+                    }
+                }
+                self.replace_sessions(own);
+                if let Some(status) = self.catalog_status.clone() {
+                    self.set_catalog_status(&status);
+                }
+            }
+        }
+    }
+
+    /// The arguments with which Bcode's program goes on with the selected session, when that is in
+    /// another place, and the name of that place.
+    #[must_use]
+    pub fn selected_elsewhere(&self) -> Option<(&str, &[String])> {
+        let index = self.list.selected_source_index()?;
+        let known =
+            (self.elsewhere).get(&SessionNavigationKey::from_summary(&self.sessions[index]))?;
+        Some((&known.session.place, &known.session.open))
+    }
+
+    /// Say that something cannot be done with the selected session, because it is not here.
+    fn refuse_elsewhere(&mut self, action: &str) -> bool {
+        let Some((place, _)) = self.selected_elsewhere() else {
+            return false;
+        };
+        self.status = format!("This session is on {place}. Open it to {action} it there.");
+        true
+    }
+
     /// Apply discovery status without overwriting an active search or mutation prompt.
     pub fn set_catalog_status(&mut self, status: &bcode_session_models::SessionCatalogStatus) {
         use bcode_session_models::SessionCatalogStatus;
+        self.catalog_status = Some(status.clone());
         if self.mode != SessionPickerMode::Filter {
             return;
         }
-        let count = self.sessions.len();
+        let count = match self.sessions.len() {
+            1 => "1 session".to_owned(),
+            count => format!("{count} sessions"),
+        };
         match status {
             SessionCatalogStatus::NotStarted | SessionCatalogStatus::Loading => {
-                self.set_loading_status(format!("{count} sessions; discovering more…"));
+                self.set_loading_status(format!("{count}, looking for more…"));
             }
             SessionCatalogStatus::Loaded => {
-                self.set_status(format!("{count} sessions"));
+                self.set_status(count);
                 self.set_idle_empty_message();
             }
             SessionCatalogStatus::Degraded(message) | SessionCatalogStatus::Failed(message) => {
-                self.set_loading_status(format!(
-                    "{count} sessions; catalog unavailable: {message}"
-                ));
+                self.set_loading_status(format!("{count}. Some may be missing: {message}"));
             }
         }
     }
@@ -612,58 +743,206 @@ impl SessionPickerApp {
         "Transcript search closed".clone_into(&mut self.status);
     }
 
-    /// Return visible list items.
+    /// The text of every row.
+    #[cfg(test)]
+    pub fn row_texts(&self) -> Vec<String> {
+        let look = RowLook {
+            muted: Style::new(),
+            attention: Style::new(),
+            width: 200,
+            now_ms: 1,
+        };
+        (self.visible_items(&look, 0..usize::MAX).iter())
+            .map(|item| {
+                let mut text = item.lines[0].plain_text();
+                if let Some((facts, _)) = &item.trailing {
+                    text = format!("{text}  {}", facts.plain_text());
+                }
+                text
+            })
+            .collect()
+    }
+
+    /// The rows of the list. Those outside of `visible` are empty, as nobody sees them.
     #[must_use]
-    pub fn list_items(&self, muted: Style, attention: Style) -> Vec<ListItem> {
+    pub fn visible_items(&self, look: &RowLook, visible: Range<usize>) -> Vec<ListItem> {
         if self.mode == SessionPickerMode::TranscriptSearch {
             return self
                 .search_results()
                 .iter()
-                .map(|result| {
+                .enumerate()
+                .map(|(position, result)| {
                     let title = self
                         .sessions
                         .iter()
                         .find(|session| session.id == result.hit.locator.session_id)
                         .map(SessionSummary::display_title);
-                    search_result_item(result, title, muted)
+                    let line = search_result_line(result, title, look.muted);
+                    ListItem::rich(position.to_string(), line)
                 })
                 .collect();
         }
         if self.list.indices().is_empty() {
-            return vec![empty_item(&self.empty_message, muted)];
+            let message = Span::styled(self.empty_message.clone(), look.muted);
+            return vec![ListItem::rich("empty", Line::from_spans([message]))];
         }
-        self.list
-            .indices()
-            .iter()
-            .map(|index| {
-                let mut item = session_item(&self.sessions[*index], muted);
-                if let Some(count) = self.waiting.get(&self.sessions[*index].id) {
-                    item.spans
-                        .insert(0, Span::styled(waiting_badge(*count), attention));
+        (self.tree_rows.iter().enumerate())
+            .map(|(position, row)| {
+                if visible.contains(&position) {
+                    self.session_item(position, row, look)
+                } else {
+                    ListItem::new(position.to_string(), "")
                 }
-                if let Some(row) = self.tree_rows.iter().find(|row| row.source_index == *index) {
-                    // Fixed presentation cap, not a semantic tree-depth limit. BMUX clips the
-                    // combined prefix/content line together for narrow viewports.
-                    let marker = if self
-                        .expanded
-                        .contains(&SessionNavigationKey::from_summary(&self.sessions[*index]))
-                    {
-                        "▾"
-                    } else {
-                        "▸"
-                    };
-                    let context = if row.detached { "? " } else { "" };
-                    let depth = if row.depth > 4 {
-                        format!("[{}] ", row.depth)
-                    } else {
-                        "  ".repeat(row.depth)
-                    };
-                    item.spans
-                        .insert(0, Span::styled(format!("{depth}{marker} {context}"), muted));
-                }
-                item
             })
             .collect()
+    }
+
+    fn session_item(&self, position: usize, row: &SessionTreeRow, look: &RowLook) -> ListItem {
+        let session = &self.sessions[row.source_index];
+        let key = SessionNavigationKey::from_summary(session);
+        let marker = if self.expanded.contains(&key) {
+            "▾"
+        } else {
+            "▸"
+        };
+        let context = if row.detached { "? " } else { "" };
+        // Fixed presentation cap, not a semantic tree-depth limit.
+        let depth = if row.depth > 4 {
+            format!("[{}] ", row.depth)
+        } else {
+            "  ".repeat(row.depth)
+        };
+        let mut title = vec![Span::styled(
+            format!("{depth}{marker} {context}"),
+            look.muted,
+        )];
+        if let Some(count) = self.waiting.get(&session.id) {
+            title.push(Span::styled(waiting_badge(*count), look.attention));
+        }
+        if let Some(origin) = &session.origin {
+            title.push(Span::styled(format!("[{}] ", origin.label()), look.muted));
+        }
+        title.push(Span::styled(
+            session.display_title().to_owned(),
+            Style::new().add_modifier(Modifier::BOLD),
+        ));
+
+        let facts = self.facts(session, &key);
+        // What matters most comes first, as the end gives way in a narrow terminal.
+        let mut spans: Vec<Span> = Vec::new();
+        let waits = session_state_words(Some(SessionListState::Waiting));
+        for (text, style) in [
+            (
+                facts.state.to_owned(),
+                if facts.state == waits {
+                    look.attention
+                } else {
+                    look.muted
+                },
+            ),
+            (time_ago(look.now_ms, session.updated_at_ms), look.muted),
+            (facts.place(look.now_ms), look.muted),
+            (facts.agent, look.muted),
+            (facts.model, look.muted),
+            (facts.project, look.muted),
+        ] {
+            if text.is_empty() {
+                continue;
+            }
+            if !spans.is_empty() {
+                spans.push(Span::styled(" · ", look.muted));
+            }
+            spans.push(Span::styled(text, style));
+        }
+        let facts = Line::from_spans(spans);
+        // A long title leaves them more than half of the row, and a short one all that it can.
+        let title = Line::from_spans(title);
+        let free = look.width.saturating_sub(title.width().saturating_add(2));
+        let facts = facts.truncate(free.max(look.width * 3 / 5));
+        ListItem::rich(position.to_string(), title).trailing(
+            facts,
+            TrailingPlacement::new(TrailingAlign::Right)
+                .keep_visible(true)
+                .gap(2),
+        )
+    }
+
+    /// What a row says of a session beside its title. What is not known is empty.
+    fn facts(&self, session: &SessionSummary, key: &SessionNavigationKey) -> Facts {
+        if let Some(known) = self.elsewhere.get(key).map(|known| &known.session) {
+            let state = match known.state {
+                ElsewhereSessionState::Waits => Some(Some(SessionListState::Waiting)),
+                ElsewhereSessionState::Works => Some(Some(SessionListState::Running)),
+                ElsewhereSessionState::Idle => Some(None),
+                ElsewhereSessionState::Unknown => None,
+            };
+            return Facts {
+                state: state.map_or("", session_state_words),
+                agent: session_agent_label(known.agent.as_deref()),
+                model: known.model.clone().unwrap_or_default(),
+                project: (known.project.clone())
+                    .unwrap_or_else(|| directory_name(&session.working_directory)),
+                places: vec![format!("on {}", known.place)],
+                seen_at_ms: Some(known.seen_at_ms),
+            };
+        }
+        let details = self.details.get(&session.id);
+        let places = [
+            session_import_note(session),
+            session_location_label(session),
+        ];
+        Facts {
+            state: details
+                .and_then(|details| details.state)
+                .unwrap_or_default(),
+            agent: details.map_or_else(String::new, |details| details.agent.clone()),
+            model: (details.and_then(|details| details.model.clone())).unwrap_or_default(),
+            project: directory_name(&session.working_directory),
+            places: places.into_iter().flatten().collect(),
+            seen_at_ms: None,
+        }
+    }
+
+    /// The text that sessions are searched for.
+    fn query(&self) -> &str {
+        self.filter.buffer().text().trim()
+    }
+
+    fn matches(&self, session: &SessionSummary, origin: Option<&str>, words: &str) -> bool {
+        if let Some(app_id) = origin
+            && !bcode_session_models::SessionOriginFilter::app(app_id)
+                .matches(session.origin.as_ref())
+        {
+            return false;
+        }
+        if words.is_empty() {
+            return true;
+        }
+        let facts = self.facts(session, &SessionNavigationKey::from_summary(session));
+        let id = session.id.to_string();
+        let directory = session.working_directory.to_string_lossy();
+        let shown_directory = display_from_current_dir(&session.working_directory).to_string();
+        let mut texts = vec![
+            session.display_title(),
+            &id,
+            &directory,
+            &shown_directory,
+            facts.state,
+            &facts.agent,
+            &facts.model,
+            &facts.project,
+        ];
+        texts.extend(facts.places.iter().map(String::as_str));
+        if let Some(origin) = &session.origin {
+            texts.extend([origin.app_id.as_str(), origin.label()]);
+        }
+        if let Some(import) = &session.import {
+            texts.push(&import.source_id);
+        }
+        if let Some(location) = &session.location {
+            texts.push(&location.location_id);
+        }
+        has_every_word(words, texts)
     }
 
     /// Replace the pending inbox items by session; returns whether they changed.
@@ -710,6 +989,9 @@ impl SessionPickerApp {
 
     /// Enter rename mode for the selected session.
     pub fn start_rename(&mut self) -> bool {
+        if self.refuse_elsewhere("rename") {
+            return false;
+        }
         let Some(name) = self.selected_session_name() else {
             "No session selected to rename".clone_into(&mut self.status);
             return false;
@@ -727,8 +1009,30 @@ impl SessionPickerApp {
         "Rename canceled".clone_into(&mut self.status);
     }
 
+    /// The selected session, when a copy of it can be made here. Otherwise the status tells why not.
+    pub fn start_copy(&mut self) -> Option<SessionId> {
+        if self.refuse_elsewhere("copy") {
+            return None;
+        }
+        if (self.selected_import()).is_some_and(|import| import.imported_at_ms == 0) {
+            "Press Enter: this session opens as a copy anyway".clone_into(&mut self.status);
+            return None;
+        }
+        let selected = self.selected_session_id();
+        if selected.is_some() {
+            "Making a copy…"
+        } else {
+            "No session selected to copy"
+        }
+        .clone_into(&mut self.status);
+        selected
+    }
+
     /// Enter delete confirmation mode for the selected session.
     pub fn start_delete_confirmation(&mut self) -> bool {
+        if self.refuse_elsewhere("delete") {
+            return false;
+        }
         if self.selected_session_id().is_none() {
             "No session selected to delete".clone_into(&mut self.status);
             return false;
@@ -760,9 +1064,11 @@ impl SessionPickerApp {
             self.expanded.insert(key);
             true
         };
+        // Those that a session in another place began are all known already.
+        let is_here = !self.is_elsewhere(&self.sessions[index]);
         let id = self.sessions[index].id;
         self.refresh_filter();
-        opening.then_some(id)
+        (opening && is_here).then_some(id)
     }
 
     /// Continue the selected branch's bounded candidate window.
@@ -817,14 +1123,10 @@ impl SessionPickerApp {
         }
     }
 
-    /// Bounded local loaded windows; aggregate catalogs do not invent relationship scope.
+    /// The loaded windows of children, of which changes are followed.
     #[must_use]
     pub(crate) fn child_watch_windows(&self) -> Vec<bcode_session_models::SessionChildQuery> {
-        if self.all_directories() {
-            Vec::new()
-        } else {
-            self.child_watch_windows.clone()
-        }
+        self.child_watch_windows.clone()
     }
 
     /// Full replacement of one loaded query, not a new page request.
@@ -919,33 +1221,55 @@ impl SessionPickerApp {
         ));
     }
 
+    /// Show what matches now, and stay at the selected session while it is among it.
+    fn refresh_keeping_selection(&mut self) {
+        let selected = (self.list.selected_source_index())
+            .filter(|_| self.catalog_selection == CatalogSelection::PreserveIdentity);
+        self.refresh_filter();
+        let row = selected
+            .and_then(|selected| (self.list.indices().iter()).position(|index| *index == selected));
+        self.list.select_visible(row.unwrap_or(0));
+    }
+
     /// Recompute filtered sessions after filter edits.
     pub fn refresh_filter(&mut self) {
-        if self.all_directories() {
-            // Catalog candidate windows are flat: child rows must remain reachable
-            // even when their parent is outside this page.
-            self.tree_rows.clear();
-            self.list
-                .replace_indices((0..self.sessions.len()).collect());
-            return;
-        }
-        let query = self.filter.buffer().text().trim().to_ascii_lowercase();
-        let matches = (!self.all_directories() && !query.is_empty()).then(|| {
+        let (origin, words) = split_origin_filter(self.query());
+        let all = self.all_directories();
+        let matches = (!all || origin.is_some() || !words.is_empty()).then(|| {
             self.sessions
                 .iter()
                 .enumerate()
-                .filter_map(|(index, session)| session_matches(session, &query).then_some(index))
+                .filter(|(_, session)| all || self.is_here(session))
+                .filter(|(_, session)| self.matches(session, origin.as_deref(), &words))
+                .map(|(index, _)| index)
                 .collect::<BTreeSet<_>>()
         });
-        let tree = project_session_tree(
-            &self.sessions,
-            &self.expanded,
-            matches.as_ref(),
-            self.sessions.len(),
-        );
-        let filtered_indices = tree.rows.iter().map(|row| row.source_index).collect();
-        self.tree_rows = tree.rows;
-        self.list.replace_indices(filtered_indices);
+        let is_search = origin.is_some() || !words.is_empty();
+        self.tree_rows = if is_search || all {
+            project_session_tree(
+                &self.sessions,
+                &self.expanded,
+                matches.as_ref(),
+                self.sessions.len(),
+            )
+            .rows
+        } else {
+            // One project without a search is an ordinary tree of fewer sessions.
+            let here: Vec<_> = matches.into_iter().flatten().collect();
+            let sessions: Vec<_> = (here.iter())
+                .map(|index| self.sessions[*index].clone())
+                .collect();
+            project_session_tree(&sessions, &self.expanded, None, sessions.len())
+                .rows
+                .into_iter()
+                .map(|row| SessionTreeRow {
+                    source_index: here[row.source_index],
+                    ..row
+                })
+                .collect()
+        };
+        self.list
+            .replace_indices(self.tree_rows.iter().map(|row| row.source_index).collect());
     }
 
     /// Move selection down.
@@ -971,11 +1295,11 @@ impl SessionPickerApp {
     }
 }
 
-fn search_result_item(
+fn search_result_line(
     result: &bcode_session_search::HydratedSessionSearchHit,
     canonical_title: Option<&str>,
     muted: Style,
-) -> ListItem {
+) -> Line {
     let preview = result.hit.preview.as_deref().unwrap_or("<no preview>");
     let timestamp = result
         .event
@@ -1020,71 +1344,67 @@ fn waiting_badge(count: u32) -> String {
     }
 }
 
-fn session_item(session: &SessionSummary, muted: Style) -> ListItem {
-    let display_name = session_label(session);
-    let id = session.id.to_string();
-    let cwd = display_from_current_dir(&session.working_directory).to_string();
-    let mut spans = vec![
-        Span::styled(display_name, Style::new().add_modifier(Modifier::BOLD)),
-        Span::raw("  ·  "),
-        Span::styled(cwd, muted),
-    ];
-    if let Some(label) = session_location_label(session) {
-        spans.push(Span::raw("  ·  "));
-        spans.push(Span::styled(label, muted));
-    }
-    spans.push(Span::raw("  ·  "));
-    spans.push(Span::styled(format!("#{}", &id[..8]), muted));
-    Line::from_spans(spans)
+/// What a row says of a session beside its title.
+struct Facts {
+    state: &'static str,
+    agent: String,
+    model: String,
+    project: String,
+    /// Where it is or comes from, when that is not simply here.
+    places: Vec<String>,
+    /// When it was last seen, for one that is not looked at now.
+    seen_at_ms: Option<u64>,
 }
 
-fn session_matches(session: &SessionSummary, query: &str) -> bool {
-    let (origin, text) = split_origin_filter(query);
-    if let Some(app_id) = origin
-        && !bcode_session_models::SessionOriginFilter::app(app_id).matches(session.origin.as_ref())
-    {
-        return false;
+impl Facts {
+    fn place(&self, now_ms: u64) -> String {
+        let place = self.places.join(" ");
+        match self.seen_at_ms {
+            Some(seen) => format!("{place}, seen {}", time_ago(now_ms, seen)),
+            None => place,
+        }
     }
-    session_text_matches(session, &text)
 }
 
-fn session_text_matches(session: &SessionSummary, query: &str) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    session.display_title().to_ascii_lowercase().contains(query)
-        || session.origin.as_ref().is_some_and(|origin| {
-            origin.app_id.contains(query) || origin.label().to_ascii_lowercase().contains(query)
-        })
-        || session.id.to_string().contains(query)
-        || session.import.as_ref().is_some_and(|import| {
-            import.source_id.to_ascii_lowercase().contains(query)
-                || import
-                    .source_display_name
-                    .to_ascii_lowercase()
-                    .contains(query)
-        })
-        || display_from_current_dir(&session.working_directory)
-            .to_string()
-            .to_ascii_lowercase()
-            .contains(query)
-        || session.location.as_ref().is_some_and(|location| {
-            location
-                .profile
-                .as_ref()
-                .is_some_and(|profile| profile.to_ascii_lowercase().contains(query))
-                || location.location_id.to_ascii_lowercase().contains(query)
-        })
+fn directory_name(directory: &std::path::Path) -> String {
+    directory.file_name().map_or_else(
+        || directory.to_string_lossy().into_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
-fn empty_item(message: &str, muted: Style) -> ListItem {
-    Line::from_spans(vec![Span::styled(message.to_owned(), muted)])
+/// The row of a session in another place. That place is its location, so that it is told apart from
+/// a session with the same identity here.
+fn elsewhere_summary(plugin_id: &str, session: &ElsewhereSession) -> Option<SessionSummary> {
+    Some(SessionSummary {
+        parent_id: (session.parent_id.as_ref()).and_then(|parent| parent.parse().ok()),
+        id: session.session_id.parse().ok()?,
+        name: session.title.clone(),
+        explicit_name: None,
+        derived_title: None,
+        automatic_title: None,
+        automatic_title_source_sequence: None,
+        title_source: bcode_session_models::SessionTitleSource::default(),
+        client_count: 0,
+        created_at_ms: session.last_activity_ms,
+        updated_at_ms: session.last_activity_ms,
+        working_directory: session.directory.clone().unwrap_or_default().into(),
+        import: None,
+        execution: None,
+        location: Some(bcode_session_models::SessionLocationSummary {
+            location_id: format!("{plugin_id}/{}", session.place_id),
+            profile: Some(session.place.clone()),
+            primary: false,
+            ambiguous: false,
+        }),
+        origin: None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn pushed_picker_window_replaces_loaded_children_and_scope_toggle_discards_watch() {
+    fn pushed_picker_window_replaces_loaded_children_and_outlives_a_narrower_list() {
         let mut parent = summary("parent", "/tmp");
         parent.parent_id = None;
         let mut child = summary("child", "/tmp");
@@ -1117,11 +1437,10 @@ mod tests {
         );
         assert!(!picker.sessions.iter().any(|summary| summary.id == child.id));
         assert_eq!(picker.child_watch_windows(), [query]);
+        let _scope_guard = super::SCOPE_TEST_LOCK.lock().unwrap();
+        picker.catalog_scope = super::CatalogScope::Directory;
         assert!(picker.set_all_directories(true));
-        assert_eq!(
-            picker.child_watch_windows(),
-            [] as [bcode_session_models::SessionChildQuery; 0]
-        );
+        assert_eq!(picker.child_watch_windows().len(), 1);
     }
     use super::*;
 
@@ -1148,23 +1467,12 @@ mod tests {
 
     #[test]
     fn sessions_with_pending_inbox_items_carry_a_needs_you_badge() {
-        use super::{SessionPickerApp, Style};
+        use super::SessionPickerApp;
         use std::collections::BTreeMap;
         let waiting = summary("blocked", "/tmp");
         let other = summary("quiet", "/tmp");
         let mut picker = SessionPickerApp::new(vec![waiting.clone(), other]);
-        let text = |picker: &SessionPickerApp| {
-            picker
-                .list_items(Style::new(), Style::new())
-                .iter()
-                .map(|line| {
-                    line.spans
-                        .iter()
-                        .map(|span| span.content.as_str())
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-        };
+        let text = SessionPickerApp::row_texts;
         assert!(text(&picker).iter().all(|row| !row.contains("need")));
         assert!(picker.set_waiting(BTreeMap::from([(waiting.id, 1)])));
         assert!(
@@ -1173,15 +1481,21 @@ mod tests {
         );
         let rows = text(&picker);
         let blocked = rows.iter().find(|row| row.contains("blocked")).unwrap();
-        assert!(blocked.starts_with("! needs you"), "{blocked}");
+        assert!(blocked.contains("! needs you  blocked"), "{blocked}");
         let quiet = rows.iter().find(|row| row.contains("quiet")).unwrap();
         assert!(!quiet.contains("need"), "{quiet}");
         assert!(picker.set_waiting(BTreeMap::from([(waiting.id, 3)])));
         assert!(
             text(&picker)
                 .iter()
-                .any(|row| row.starts_with("! 3 need you"))
+                .any(|row| row.contains("! 3 need you  blocked"))
         );
+    }
+
+    fn session_matches(session: &SessionSummary, query: &str) -> bool {
+        let app = SessionPickerApp::new(vec![session.clone()]);
+        let (origin, words) = split_origin_filter(query);
+        app.matches(session, origin.as_deref(), &words)
     }
 
     fn located_summary(
@@ -1200,56 +1514,264 @@ mod tests {
         session
     }
 
-    #[test]
-    fn scope_toggle_retains_query_clears_rows_and_is_remembered_on_reopen() {
-        let _scope_guard = SCOPE_TEST_LOCK.lock().unwrap();
-        let mut app = SessionPickerApp::new(vec![summary("東京 👩‍💻", "/tmp/B")]);
-        app.filter = super::super::text_input_flow::state_with_text("東京 query".to_owned(), false);
-        let initial = app.all_directories();
-        assert!(app.set_all_directories(!initial));
-        assert_eq!(app.filter().buffer().text(), "東京 query");
-        assert_eq!(
-            app.sessions,
-            [] as [bcode_session_models::SessionSummary; 0]
-        );
-        assert_eq!(
-            SessionPickerApp::remembered(Vec::new()).all_directories(),
-            !initial
-        );
-        assert!(!app.set_all_directories(!initial));
-        app.set_all_directories(initial);
+    /// A list for a user who is in the project at `/work/web`.
+    fn list_in_web(sessions: Vec<SessionSummary>) -> SessionPickerApp {
+        let mut app = SessionPickerApp::new(Vec::new());
+        app.project = Project::of(std::path::Path::new("/work/web"));
+        app.replace_sessions(sessions);
+        app
+    }
+
+    fn at(title: &str, directory: &str, updated_at_ms: u64) -> SessionSummary {
+        SessionSummary {
+            updated_at_ms,
+            ..summary(title, directory)
+        }
+    }
+
+    fn search(app: &mut SessionPickerApp, words: &str) -> Vec<String> {
+        *app.filter_mut() = super::super::text_input_flow::state_with_text(words, false);
+        app.refresh_filter();
+        app.list
+            .indices()
+            .iter()
+            .map(|index| app.sessions[*index].display_title().to_owned())
+            .collect()
+    }
+
+    fn details_of(
+        session: &SessionSummary,
+        agent: &str,
+        model: &str,
+        state: Option<SessionListState>,
+    ) -> SessionListAddition {
+        SessionListAddition::Details(BTreeMap::from([(
+            session.id,
+            SessionListDetails {
+                agent: agent.to_owned(),
+                model: Some(model.to_owned()),
+                state: Some(session_state_words(state)),
+            },
+        )]))
+    }
+
+    fn on_machine(
+        id: SessionId,
+        title: &str,
+        here: bool,
+        last_activity_ms: u64,
+    ) -> ElsewhereSession {
+        ElsewhereSession {
+            place_id: "cloud/big".to_owned(),
+            place: "big".to_owned(),
+            session_id: id.to_string(),
+            parent_id: None,
+            title: Some(title.to_owned()),
+            agent: None,
+            model: Some("Large 5".to_owned()),
+            directory: Some("/srv/web".to_owned()),
+            project: Some("web".to_owned()),
+            here,
+            state: ElsewhereSessionState::Waits,
+            last_activity_ms,
+            seen_at_ms: 1,
+            open: vec!["open".to_owned(), id.to_string()],
+        }
+    }
+
+    fn told(sessions: Vec<ElsewhereSession>) -> SessionListAddition {
+        SessionListAddition::Elsewhere {
+            plugin_id: "example.places".to_owned(),
+            sessions,
+        }
     }
 
     #[test]
-    fn global_page_retains_backend_matches_and_children_without_resident_parents() {
+    fn the_project_the_user_is_in_comes_first_and_then_the_newest() {
+        let mut app = list_in_web(vec![
+            at("other new", "/work/api", 9),
+            at("here old", "/work/web", 1),
+            at("other old", "/work/api", 2),
+            at("here new", "/work/web", 3),
+        ]);
+        app.add(told(vec![
+            on_machine(SessionId::new(), "machine here", true, 2),
+            on_machine(SessionId::new(), "machine other", false, 5),
+        ]));
+        assert_eq!(
+            search(&mut app, ""),
+            [
+                "here new",
+                "machine here",
+                "here old",
+                "other new",
+                "machine other",
+                "other old"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_search_finds_every_word_that_a_row_shows() {
+        let login = at("Fix login", "/work/web", 2);
+        let mut app = list_in_web(vec![login.clone(), at("Write docs", "/work/api", 1)]);
+        assert_eq!(search(&mut app, "claude"), [] as [&str; 0]);
+        // What arrives while the user already searches is found too.
+        app.add(details_of(
+            &login,
+            "Claude Code",
+            "Sonnet 5",
+            Some(SessionListState::Waiting),
+        ));
+        assert_eq!(app.selected_session_id(), Some(login.id));
+        app.add(told(vec![on_machine(SessionId::new(), "Tune", true, 1)]));
+        for (words, found) in [
+            ("claude", vec!["Fix login"]),
+            ("SONNET login", vec!["Fix login"]),
+            ("waits", vec!["Fix login", "Tune"]),
+            ("api", vec!["Write docs"]),
+            ("big large", vec!["Tune"]),
+            ("sonnet docs", vec![]),
+        ] {
+            assert_eq!(search(&mut app, words), found, "{words}");
+        }
+    }
+
+    #[test]
+    fn a_row_tells_agent_model_project_state_and_age() {
+        let session = at("Fix login", "/work/web", 1);
+        let mut app = list_in_web(vec![session.clone()]);
+        let row = app.row_texts().remove(0);
+        assert!(row.contains("now · web"), "nothing is guessed: {row}");
+        app.add(details_of(
+            &session,
+            "Codex",
+            "Example 5",
+            Some(SessionListState::Running),
+        ));
+        assert_eq!(
+            app.row_texts(),
+            ["▸ Fix login  works · now · Codex · Example 5 · web"]
+        );
+    }
+
+    #[test]
+    fn a_session_of_another_program_says_where_it_is_from() {
+        let mut session = at("Fix login", "/work/web", 1);
+        let mut import = bcode_session_models::SessionImportSummary {
+            content_digest: None,
+            source_id: "example".to_owned(),
+            source_display_name: "Example Agent".to_owned(),
+            external_session_id: "external".to_owned(),
+            imported_at_ms: 0,
+        };
+        session.import = Some(import.clone());
+        let mut app = list_in_web(vec![session.clone()]);
+        assert!(app.row_texts()[0].contains("from Example Agent, opens as a copy"));
+        assert_eq!(app.start_copy(), None, "{}", app.status());
+        import.imported_at_ms = 5;
+        session.import = Some(import);
+        app.replace_sessions(vec![session.clone()]);
+        assert!(!app.row_texts()[0].contains("opens as a copy"));
+        assert_eq!(app.start_copy(), Some(session.id));
+    }
+
+    #[test]
+    fn a_session_on_a_machine_is_opened_there_and_only_there() {
+        let id = SessionId::new();
+        // The same session may be here as well, such as after it was moved.
+        let mut app = list_in_web(vec![SessionSummary {
+            id,
+            ..at("here", "/work/web", 1)
+        }]);
+        assert!(app.selected_elsewhere().is_none());
+        app.set_catalog_status(&bcode_session_models::SessionCatalogStatus::Loaded);
+        app.add(told(vec![on_machine(id, "there", true, 9)]));
+        assert_eq!(app.list.indices().len(), 2);
+        assert_eq!(app.status(), "2 sessions");
+        let row = app.row_texts().remove(0);
+        assert!(
+            row.contains("there  waits for you · now · on big, seen now"),
+            "{row}"
+        );
+        app.select_visible(0);
+        let (place, open) = app.selected_elsewhere().expect("on a machine");
+        assert_eq!(
+            (place, open),
+            ("big", &["open".to_owned(), id.to_string()][..])
+        );
+        assert!(!app.start_rename());
+        assert!(!app.start_delete_confirmation());
+        assert!(app.start_copy().is_none());
+        assert_eq!(app.mode(), SessionPickerMode::Filter);
+        assert!(app.status().contains("on big"), "{}", app.status());
+        // The list of this computer changes without losing it, and the plugin may take it back.
+        app.replace_sessions(Vec::new());
+        assert_eq!(app.list.indices().len(), 1);
+        app.add(told(Vec::new()));
+        assert_eq!(app.list.indices().len(), 0);
+    }
+
+    #[test]
+    fn a_session_elsewhere_without_a_usable_identity_is_left_out() {
+        let mut app = list_in_web(Vec::new());
+        app.add(told(vec![ElsewhereSession {
+            session_id: "not an identity".to_owned(),
+            ..on_machine(SessionId::new(), "odd", true, 1)
+        }]));
+        assert_eq!(app.list.indices().len(), 0);
+    }
+
+    #[test]
+    fn details_leave_the_selection_and_a_rename_alone() {
+        let (first, second) = (at("first", "/work/web", 2), at("second", "/work/web", 1));
+        let mut app = list_in_web(vec![first.clone(), second.clone()]);
+        app.select_next();
+        assert!(app.start_rename());
+        app.add(details_of(&first, "Codex", "Example", None));
+        app.add(told(vec![on_machine(SessionId::new(), "there", true, 9)]));
+        assert_eq!(app.mode(), SessionPickerMode::Rename);
+        assert_eq!(app.selected_session_id(), Some(second.id));
+    }
+
+    #[test]
+    fn older_sessions_are_asked_for_once_at_a_time() {
+        let mut app = list_in_web(Vec::new());
+        let pages = app.pages();
+        assert!(!app.show_older(), "there are none");
+        app.set_has_older(true);
+        assert!(app.show_older());
+        assert!(app.pages() > pages);
+        assert!(!app.show_older(), "they are on their way");
+    }
+
+    #[test]
+    fn a_narrower_list_keeps_the_search_and_is_remembered_on_reopen() {
+        let _scope_guard = SCOPE_TEST_LOCK.lock().unwrap();
+        let mut app = list_in_web(vec![
+            at("東京 👩‍💻", "/work/web", 1),
+            at("東京 other", "/work/api", 2),
+        ]);
+        assert_eq!(search(&mut app, "東京").len(), 2);
+        assert!(app.set_all_directories(false));
+        assert_eq!(app.filter().buffer().text(), "東京");
+        assert_eq!(app.list.indices().len(), 1);
+        assert_eq!(search(&mut app, ""), ["東京 👩‍💻"]);
+        assert!(!SessionPickerApp::remembered(Project::default()).all_directories());
+        assert!(!app.set_all_directories(false));
+        assert!(app.set_all_directories(true));
+        assert_eq!(app.list.indices().len(), 2);
+    }
+
+    #[test]
+    fn a_child_without_its_parent_in_the_list_is_shown() {
         let mut child = summary("child", "/tmp/B");
         child.parent_id = Some(SessionId::new());
         let mut app = SessionPickerApp::new(Vec::new());
-        app.catalog_scope = CatalogScope::AllDirectories;
-        app.filter = super::super::text_input_flow::state_with_text("backend-only match", false);
         app.replace_sessions(vec![child.clone()]);
+        app.refresh_filter();
         assert_eq!(app.selected_session_id(), Some(child.id));
         assert_eq!(app.list.indices().len(), 1);
-    }
-
-    #[test]
-    fn empty_page_continuation_is_navigable_and_restart_discards_cursor() {
-        let mut app = SessionPickerApp::new(Vec::new());
-        let cursor = bcode_session_models::SessionCatalogCursor {
-            scope: bcode_session_models::SessionDiscoveryScope::AllWorkingDirectories,
-            query: bcode_session_models::SessionCatalogQuery::default(),
-            revision: 7,
-            location_index: 0,
-            after: None,
-        };
-        app.set_catalog_next_cursor(Some(cursor.clone()));
-        assert!(app.has_catalog_continuation());
-        assert!(app.next_catalog_page());
-        assert_eq!(app.catalog_cursor(), Some(&cursor));
-        assert!(!app.next_catalog_page());
-        app.restart_catalog();
-        assert!(app.catalog_cursor().is_none());
-        assert!(!app.has_catalog_continuation());
     }
 
     #[test]
@@ -1260,6 +1782,7 @@ mod tests {
             let newest = summary("newest", "/tmp/workspace");
             let mut app = SessionPickerApp::new(Vec::new());
             app.catalog_scope = scope;
+            app.project = Project::of(std::path::Path::new("/tmp/workspace"));
             app.replace_sessions(vec![oldest.clone()]);
             app.replace_sessions(vec![newer.clone(), oldest.clone()]);
             assert_eq!(app.selected_session_id(), Some(newer.id));
@@ -1346,12 +1869,16 @@ mod tests {
         use bcode_session_models::SessionCatalogStatus;
         let mut app = SessionPickerApp::new(vec![summary("selected", "/tmp/workspace")]);
         app.set_catalog_status(&SessionCatalogStatus::Loading);
-        assert!(app.status().contains("discovering"));
+        assert!(
+            app.status().contains("looking for more"),
+            "{}",
+            app.status()
+        );
         app.set_catalog_status(&SessionCatalogStatus::Degraded("offline source".to_owned()));
         assert!(app.status().contains("offline source"));
         assert!(app.empty_message.contains("offline source"));
         app.set_catalog_status(&SessionCatalogStatus::Loaded);
-        assert_eq!(app.status(), "1 sessions");
+        assert_eq!(app.status(), "1 session");
         app.start_rename();
         let status = app.status().to_owned();
         app.set_catalog_status(&SessionCatalogStatus::Loading);
@@ -1395,18 +1922,16 @@ mod tests {
             Some(bcode_session_models::SessionOrigin::new("bdata").with_display_name("bdata app"));
         let native = summary("query plan", "/tmp/workspace");
 
-        let text = super::session_item(&app_session, Style::new())
-            .spans
-            .iter()
-            .map(|span| span.content.as_str())
-            .collect::<String>();
-        assert!(text.starts_with("[bdata app] query plan"), "{text}");
+        let text = SessionPickerApp::new(vec![app_session.clone()])
+            .row_texts()
+            .remove(0);
+        assert!(text.contains("[bdata app] query plan"), "{text}");
 
-        assert!(super::session_matches(&app_session, "origin:bdata"));
-        assert!(super::session_matches(&app_session, "origin:bdata query"));
-        assert!(!super::session_matches(&app_session, "origin:bdata other"));
-        assert!(!super::session_matches(&native, "origin:bdata"));
-        assert!(super::session_matches(&app_session, "bdata app"));
+        assert!(session_matches(&app_session, "origin:bdata"));
+        assert!(session_matches(&app_session, "origin:bdata query"));
+        assert!(!session_matches(&app_session, "origin:bdata other"));
+        assert!(!session_matches(&native, "origin:bdata"));
+        assert!(session_matches(&app_session, "bdata app"));
 
         let query =
             bcode_session_view::catalog::catalog_query_from_filter("origin:BData  query plan");
@@ -1425,9 +1950,9 @@ mod tests {
     fn session_filter_matches_location_profile_and_identity() {
         let session = located_summary("unrelated title", Some("bigdrive"), false, false);
 
-        assert!(super::session_matches(&session, "bigdrive"));
-        assert!(super::session_matches(&session, "abcd1234"));
-        assert!(!super::session_matches(&session, "nomatch"));
+        assert!(session_matches(&session, "bigdrive"));
+        assert!(session_matches(&session, "abcd1234"));
+        assert!(!session_matches(&session, "nomatch"));
     }
 
     fn sample_search_result(
@@ -1559,13 +2084,9 @@ mod tests {
         app.record_search_step(step, vec![first.clone(), second], "alt+n");
 
         assert_eq!(app.mode(), SessionPickerMode::TranscriptSearch);
-        let items = app.list_items(Style::new(), Style::new());
+        let items = app.row_texts();
         assert_eq!(items.len(), 2);
-        let first_text = items[0]
-            .spans
-            .iter()
-            .map(|span| span.content.as_str())
-            .collect::<String>();
+        let first_text = &items[0];
         assert!(first_text.contains("Canonical title"));
         assert!(first_text.contains("@99"));
         assert!(app.status().contains("Not everything was searched"));

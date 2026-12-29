@@ -773,6 +773,10 @@ Catalog discovery is best-effort, bounded, and non-mutating:
 * A damaged session should remain visible with degraded or repair-required state rather than
   disappearing from the catalog.
 
+The session list of the TUI shows the first catalog page at once. Older pages, activity, sessions of
+other programs and those that `elsewhere-sessions/v1` plugins know are added as they arrive. It reads
+at most eight pages of 256 until the user asks for older ones, and opens no session store of its own.
+
 Build-namespaced catalogs may coexist because their summary rows are rebuildable caches. They do not
 create build-specific session storage and cannot choose which session history is opened. Any
 retired catalog database must still be treated as potentially containing authoritative

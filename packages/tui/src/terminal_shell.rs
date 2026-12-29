@@ -52,17 +52,79 @@ pub struct TerminalShell {
     chat_opened: bool,
     selected_frontend: Option<Box<crate::plugin_tui::SelectedFrontendStartup>>,
     explicit_frontend_selected: bool,
+    starts_with: Option<SessionListStart>,
 }
 
-// Own the yielded writer across the native future. Cancellation discards that
-// auth channel but must not leave a surviving shell without terminal ownership.
-#[cfg(unix)]
+/// The session list, as the first thing that a chat screen shows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionListStart {
+    /// Why it is shown, when the user asked for something else.
+    pub reason: Option<String>,
+}
+
+/// The last line of a text that arrives in pieces.
+#[derive(Default)]
+struct LastLine {
+    full: Vec<u8>,
+    open: Vec<u8>,
+}
+
+impl LastLine {
+    /// The most of a line that is kept.
+    const MAX: usize = 1024;
+
+    fn add(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            if *byte != b'\n' {
+                if self.open.len() < Self::MAX {
+                    self.open.push(*byte);
+                }
+            } else if self.open.iter().all(u8::is_ascii_whitespace) {
+                self.open.clear();
+            } else {
+                self.full = std::mem::take(&mut self.open);
+            }
+        }
+    }
+
+    /// The line without control characters and without the word that it is an error.
+    fn text(&self) -> Option<String> {
+        let is_empty = self.open.iter().all(u8::is_ascii_whitespace);
+        let line = if is_empty { &self.full } else { &self.open };
+        let line: String = (String::from_utf8_lossy(line).chars())
+            .filter(|character| !character.is_control())
+            .collect();
+        let line = line.trim();
+        let line = line.strip_prefix("error: ").unwrap_or(line);
+        (!line.is_empty()).then(|| line.to_owned())
+    }
+}
+
+/// Pass on what `from` says to `to`, and remember the last line of it.
+async fn pass_on(
+    from: Option<impl tokio::io::AsyncRead + Unpin>,
+    mut to: impl tokio::io::AsyncWrite + Unpin,
+    last: &mut LastLine,
+) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let Some(mut from) = from else {
+        return;
+    };
+    let mut buffer = [0; 1024];
+    while let Ok(count @ 1..) = from.read(&mut buffer).await {
+        last.add(&buffer[..count]);
+        let _ = to.write_all(&buffer[..count]).await;
+        let _ = to.flush().await;
+    }
+}
+
+// Own the yielded writer while another program has the terminal. Cancellation must not leave a
+// surviving shell without terminal ownership.
 struct YieldedTerminal<'a> {
     slot: &'a mut Option<TerminalGuard<Stdout>>,
     writer: Option<Stdout>,
 }
 
-#[cfg(unix)]
 impl YieldedTerminal<'_> {
     fn restore(&mut self) -> io::Result<()> {
         if let Some(writer) = self.writer.take() {
@@ -72,7 +134,6 @@ impl YieldedTerminal<'_> {
     }
 }
 
-#[cfg(unix)]
 impl Drop for YieldedTerminal<'_> {
     fn drop(&mut self) {
         let _ = self.restore();
@@ -204,7 +265,13 @@ impl TerminalShell {
             chat_opened: false,
             selected_frontend: None,
             explicit_frontend_selected: false,
+            starts_with: None,
         })
+    }
+
+    /// Have the next chat screen start with the session list.
+    pub fn start_with_session_list(&mut self, start: SessionListStart) {
+        self.starts_with = Some(start);
     }
 
     /// Select compatible executable frontend artifacts for the next chat startup.
@@ -550,13 +617,17 @@ impl TerminalShell {
         if self.stop_requested() {
             return Ok(ChatEnd::Closed);
         }
+        let start = crate::runtime::ChatStart {
+            change,
+            session_list: self.starts_with.take(),
+        };
         Box::pin(crate::runtime::run_prepared_chat_with_presentation(
             &mut self.terminal()?,
             connection,
             presentation,
             plugins,
             options,
-            change,
+            start,
             between.clone(),
         ))
         .await
@@ -765,7 +836,6 @@ impl TerminalShell {
                 )
                 .into());
             }
-            let instance_id = claim.0.instance_id.clone();
             let generation = claim.1;
             expected_binding = Some(claim);
             let exit = Box::pin(crate::runtime::run_managed_chat(
@@ -782,14 +852,9 @@ impl TerminalShell {
                 },
             ))
             .await?;
-            let target = crate::runtime::ManagedJourneyTarget {
-                session_id,
-                instance_id: &instance_id,
-                generation,
-            };
             match Box::pin(crate::runtime::next_managed_step(
                 exit,
-                &target,
+                generation,
                 &mut budget,
             ))
             .await
@@ -809,7 +874,8 @@ impl TerminalShell {
                 }
                 Step::End(End::ExecutionPicker(request)) => {
                     self.tell_untold(between.carried.take_untold()).await?;
-                    return Box::pin(self.run_execution_selection(request, plugins, options)).await;
+                    return Box::pin(self.run_execution_selection(*request, plugins, options))
+                        .await;
                 }
                 Step::End(End::Closed) => {
                     return Ok(());
@@ -841,11 +907,11 @@ impl TerminalShell {
         let interface = match interface {
             Ok(Some(interface)) => interface,
             Ok(None) => {
-                self.show_error_without_retry("The selected instance declares no native terminal login service. No fallback was selected.").await?;
+                self.show_error_without_retry("Bcode cannot open the sign-in of this agent. Sign in with the agent's own program, then open the session again.").await?;
                 return Ok(());
             }
             Err(_) => {
-                self.show_error_without_retry("Native login metadata is unavailable or ambiguous. No login was launched and no fallback was selected.").await?;
+                self.show_error_without_retry("Bcode could not find out how to sign in to this agent. Sign in with the agent's own program, then open the session again.").await?;
                 return Ok(());
             }
         };
@@ -867,6 +933,79 @@ impl TerminalShell {
             self.show_error_without_retry("Native terminal authentication is unsupported on this platform; no fallback was selected.").await?;
         }
         Ok(())
+    }
+
+    /// Have Bcode's own program go on with a session in another place in this terminal.
+    /// Call only after the root runtime and its input reader have stopped.
+    /// # Errors
+    /// Returns terminal ownership failures. What goes wrong in the other place is shown.
+    pub(crate) async fn run_elsewhere(
+        &mut self,
+        open: &crate::execution_flow::OpenElsewhere,
+    ) -> Result<(), TuiError> {
+        let program = std::env::current_exe()?;
+        let (ended, last_error) = self.run_program(program, &open.arguments).await?;
+        let why = match ended {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(_) => last_error,
+            Err(error) => Some(error.to_string()),
+        };
+        let place = &open.place;
+        let message = why.map_or_else(
+            || format!("The session on {place} did not open, or the connection ended."),
+            |why| format!("The session on {place} did not open, or the connection ended: {why}"),
+        );
+        let command = open.arguments.join(" ");
+        self.show_error_without_retry(&format!("{message}\nTo try it in a shell: bcode {command}"))
+            .await?;
+        Ok(())
+    }
+
+    /// Yield this terminal to a program until it ends. Returns how it ended and the last line that
+    /// it wrote as an error, which is gone from the screen by then.
+    async fn run_program(
+        &mut self,
+        program: std::path::PathBuf,
+        arguments: &[String],
+    ) -> Result<(io::Result<std::process::ExitStatus>, Option<String>), TuiError> {
+        let guard = self
+            .guard
+            .take()
+            .ok_or_else(|| io::Error::other("terminal shell is already yielded"))?;
+        let writer = guard.leave()?;
+        let mut yielded = YieldedTerminal {
+            slot: &mut self.guard,
+            writer: Some(writer),
+        };
+        let child = tokio::process::Command::new(program)
+            .args(arguments)
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn();
+        let ended = match child {
+            Ok(mut child) => {
+                let mut last = LastLine::default();
+                let errors = child.stderr.take();
+                let ended = {
+                    let pass_on = pass_on(errors, tokio::io::stderr(), &mut last);
+                    let ended = child.wait();
+                    tokio::pin!(pass_on, ended);
+                    // Something that the program left running may keep its errors open.
+                    tokio::select! {
+                        ended = &mut ended => {
+                            let rest = std::time::Duration::from_millis(100);
+                            let _ = tokio::time::timeout(rest, pass_on).await;
+                            ended
+                        }
+                        () = &mut pass_on => ended.await,
+                    }
+                };
+                (ended, last.text())
+            }
+            Err(error) => (Err(error), None),
+        };
+        yielded.restore()?;
+        Ok(ended)
     }
 
     /// Explicitly yield this terminal to the existing native-managed login flow.
@@ -1372,7 +1511,7 @@ fn validate_selected_target(
     Ok(())
 }
 
-fn require_unchanged_config(expected: &str) -> Result<(), TuiError> {
+pub fn require_unchanged_config(expected: &str) -> Result<(), TuiError> {
     if bcode_config::encode_effective_config(&bcode_config::load_config()?)? != expected {
         return Err(io::Error::other(
             "Managed configuration changed during auth recovery; reattach explicitly",
@@ -1881,5 +2020,20 @@ mod tests {
             Some(TerminalRecoveryAction::Close)
         );
         assert_eq!(recovery_action(KeyCode::Char('c'), false), None);
+    }
+
+    #[tokio::test]
+    async fn the_last_error_of_a_program_is_passed_on_and_kept() {
+        for (said, kept) in [
+            ("", None),
+            ("one\nerror: no machine\n\n", Some("no machine")),
+            ("one\ncut off", Some("cut off")),
+            ("\u{1b}Ünïcode 東京\r\n", Some("Ünïcode 東京")),
+        ] {
+            let (mut last, mut shown) = (super::LastLine::default(), Vec::new());
+            super::pass_on(Some(said.as_bytes()), &mut shown, &mut last).await;
+            assert_eq!(shown, said.as_bytes());
+            assert_eq!(last.text().as_deref(), kept, "{said:?}");
+        }
     }
 }

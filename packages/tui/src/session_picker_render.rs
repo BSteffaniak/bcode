@@ -1,5 +1,7 @@
 //! TUI session picker rendering.
 
+use std::fmt::Write as _;
+
 use bmux_tui::component::{Component, Constraints, LayoutCx};
 use bmux_tui::geometry::Rect;
 use bmux_tui::paint::{LocalRect, PaintCx};
@@ -10,7 +12,7 @@ use bmux_tui_components::action_row::{
 };
 
 use super::picker_render::{
-    picker_list_area, render_picker_chrome, render_picker_list_with_selection, render_picker_status,
+    picker_list_area, render_picker_chrome, render_picker_rows_with_selection, render_picker_status,
 };
 use super::render::TuiTheme;
 use super::session_picker::{SessionPickerApp, SessionPickerMode};
@@ -37,9 +39,9 @@ pub fn render_picker_with_keymap(
     let mode = app.mode();
     let Some((inner, list_y)) = render_picker_chrome(
         if app.all_directories() {
-            " Sessions · All directories (native) "
+            " Sessions · All projects "
         } else {
-            " Sessions · This directory "
+            " Sessions · This project "
         },
         &header_line_with_keymap(mode, keymap),
         app.active_input_mut(),
@@ -51,9 +53,10 @@ pub fn render_picker_with_keymap(
     };
 
     if mode == SessionPickerMode::Filter && inner.height > 1 {
-        render_scope_controls(app.all_directories(), inner, frame, theme, keymap);
+        render_scope_controls(app, inner, frame, theme, keymap);
     }
-    let bottom_y = render_picker_status(inner, app.status(), theme.muted, frame, theme);
+    let bottom_y =
+        render_picker_status(inner, &app.status_with_reason(), theme.muted, frame, theme);
     let preview_reserved = if mode == SessionPickerMode::TranscriptSearch {
         let preview_y = bottom_y.saturating_sub(1);
         if preview_y > list_y {
@@ -87,10 +90,20 @@ pub fn render_picker_with_keymap(
         return;
     };
     app.set_list_area(Some(list_area));
-    let items = app.list_items(theme.muted, theme.warning);
-    render_picker_list_with_selection(
+    let state = *app.list_render_state(list_area.height);
+    let first = usize::try_from(state.vertical_scroll()).unwrap_or(usize::MAX);
+    let items = app.visible_items(
+        &super::session_picker::RowLook {
+            muted: theme.muted,
+            attention: theme.warning,
+            width: usize::from(list_area.width),
+            now_ms: bcode_session_models::current_unix_timestamp_ms(),
+        },
+        first..first.saturating_add(usize::from(list_area.height)),
+    );
+    render_picker_rows_with_selection(
         &items,
-        app.list_render_state(list_area.height),
+        &state,
         list_area,
         frame,
         theme,
@@ -151,40 +164,33 @@ fn render_search_details(
 }
 
 fn render_scope_controls(
-    all: bool,
+    app: &SessionPickerApp,
     inner: Rect,
     frame: &mut PaintCx<'_, '_>,
     theme: &TuiTheme,
     keymap: &super::keymap::BmuxKeyMap,
 ) {
-    let next = format!(
-        "Next page {}",
+    let all = app.all_directories();
+    let mark = |chosen: bool, text: &str| {
+        if chosen {
+            format!("● {text}")
+        } else {
+            text.to_owned()
+        }
+    };
+    let everything = mark(all, "All projects");
+    let project = mark(!all, "This project");
+    let older = format!(
+        "Show older {}",
         keymap.hint("session_picker", "tui.session.catalogNextPage")
     );
-    let restart = format!(
-        "Restart {}",
-        keymap.hint("session_picker", "tui.session.catalogRestart")
-    );
-    let buttons = [
-        ActionButton::new(
-            "local",
-            if all {
-                "This directory"
-            } else {
-                "● This directory"
-            },
-        ),
-        ActionButton::new(
-            "all",
-            if all {
-                "● All directories"
-            } else {
-                "All directories"
-            },
-        ),
-        ActionButton::new("next", &next),
-        ActionButton::new("restart", &restart),
+    let mut buttons = vec![
+        ActionButton::new("all", &everything),
+        ActionButton::new("local", &project),
     ];
+    if app.has_older() {
+        buttons.push(ActionButton::new("next", &older));
+    }
     let state = std::cell::Cell::new(ActionRowState::new());
     let component =
         ActionRowComponent::new("session.scope", &buttons, &state).styles(ActionRowStyles {
@@ -237,20 +243,45 @@ fn header_line_with_keymap(mode: SessionPickerMode, keymap: &super::keymap::Bmux
     } else {
         "tui.control.cancel"
     };
-    let help = format!(
-        "  {} open/save  ·  {} cancel  ·  {} search  ·  {} go on  ·  {} new  ·  {} rename  ·  {} delete  ·  {} inventory  ·  {} migrate  ·  {} backfill  ·  {} cancel maintenance",
+    let keys: &[(&str, &str, &str)] = match mode {
+        SessionPickerMode::Filter => &[
+            (
+                "session_picker",
+                "tui.session.scopeToggle",
+                "all or this project",
+            ),
+            ("session_picker", "tui.session.new", "new"),
+            ("session_picker", "tui.session.rename", "rename"),
+            ("session_picker", "tui.session.copy", "copy"),
+            ("session_picker", "tui.session.delete", "delete"),
+            ("session_picker", "tui.session.search", "search in texts"),
+        ],
+        SessionPickerMode::Rename | SessionPickerMode::DeleteConfirm => &[],
+        SessionPickerMode::TranscriptSearch => &[
+            ("session_search", "tui.search.nextMatch", "go on"),
+            ("session_search", "tui.search.index", "inventory"),
+            ("session_search", "tui.search.migrate", "migrate"),
+            ("session_search", "tui.search.backfill", "backfill"),
+            (
+                "session_search",
+                "tui.search.cancelMaintenance",
+                "cancel maintenance",
+            ),
+        ],
+    };
+    let confirm = match mode {
+        SessionPickerMode::Filter | SessionPickerMode::TranscriptSearch => "open",
+        SessionPickerMode::Rename => "save",
+        SessionPickerMode::DeleteConfirm => "delete",
+    };
+    let mut help = format!(
+        "  {} {confirm}  ·  {} cancel",
         keymap.hint(scope, control),
-        keymap.hint(scope, cancel),
-        keymap.hint("session_picker", "tui.session.search"),
-        keymap.hint("session_search", "tui.search.nextMatch"),
-        keymap.hint("session_picker", "tui.session.new"),
-        keymap.hint("session_picker", "tui.session.rename"),
-        keymap.hint("session_picker", "tui.session.delete"),
-        keymap.hint("session_search", "tui.search.index"),
-        keymap.hint("session_search", "tui.search.migrate"),
-        keymap.hint("session_search", "tui.search.backfill"),
-        keymap.hint("session_search", "tui.search.cancelMaintenance")
+        keymap.hint(scope, cancel)
     );
+    for (scope, action, does) in keys {
+        let _ = write!(help, "  ·  {} {does}", keymap.hint(scope, action));
+    }
     Line::from_spans(vec![
         Span::styled("SESSIONS", Style::new().add_modifier(Modifier::BOLD)),
         Span::raw(help),
@@ -332,7 +363,7 @@ mod tests {
             );
             let text = buffer_text(frame.buffer(), area);
             assert!(text.contains("Design review"), "{theme_id}");
-            assert!(text.contains("/tmp/project"), "{theme_id}");
+            assert!(text.contains("project"), "{theme_id}");
             let marker = frame
                 .buffer()
                 .get(Point::new(2, 6))
@@ -360,8 +391,8 @@ mod tests {
             }
             if width == 90 {
                 let text = buffer_text(frame.buffer(), area);
-                assert!(text.contains("This directory"));
-                assert!(text.contains("All directories"));
+                assert!(text.contains("This project"));
+                assert!(text.contains("All projects"));
                 assert!(
                     frame
                         .hits()

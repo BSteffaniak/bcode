@@ -129,8 +129,11 @@ const BUILTIN_COMMANDS: &[BuiltinCommandSpec] = &[
     },
     BuiltinCommandSpec {
         id: BuiltinCommandId::Sessions,
-        names: &["sessions"],
-        completions: &[completion!("/sessions", "Open session picker")],
+        names: &["sessions", "resume"],
+        completions: &[
+            completion!("/sessions", "Go on with another session"),
+            completion!("/resume", "Go on with another session"),
+        ],
     },
     BuiltinCommandSpec {
         id: BuiltinCommandId::Monitor,

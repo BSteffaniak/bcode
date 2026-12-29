@@ -730,3 +730,47 @@ pub fn switch_to_draft_session(chat: &mut ActiveChat) {
         .apply_agent_to_app(&mut chat.app, current_agent_id);
     chat.app.set_status("New draft".to_owned());
 }
+
+/// Copy the conversation of a session, whichever agent worked in it, into a new session.
+///
+/// # Errors
+/// Returns why the copy was not made.
+pub async fn copy_session(
+    client: &BcodeClient,
+    session_id: SessionId,
+) -> Result<bcode_session_models::SessionSummary, bcode_client::ClientError> {
+    use bcode_session_models::{
+        SESSION_DERIVATION_CONTRACT_VERSION, SessionDerivationLineage,
+        SessionDerivationOperationId, SessionDerivationRequest, SessionDerivationSourcePolicy,
+        SessionDerivationTerminalOutcome as Outcome,
+    };
+    const PRODUCER: &str = "bcode.session-list";
+    let source = client.session_derivation_snapshot(session_id).await?;
+    let operation_id = SessionDerivationOperationId::new();
+    let outcome = client
+        .derive_session(SessionDerivationRequest {
+            version: SESSION_DERIVATION_CONTRACT_VERSION,
+            operation_id,
+            idempotency_key: operation_id.to_string(),
+            // What an agent that still works adds meanwhile is not copied.
+            source_policy: SessionDerivationSourcePolicy::StablePrefix,
+            cutoff_sequence: source.latest_sequence,
+            destination_working_directory: None,
+            destination_name: (source.title.as_ref()).map(|title| format!("[copy] {title}")),
+            initial_draft: None,
+            lineage: SessionDerivationLineage {
+                producer: PRODUCER.to_owned(),
+                operation_kind: format!("{PRODUCER}/copy"),
+                selected_source_sequence: None,
+            },
+            source,
+        })
+        .await?;
+    match outcome {
+        Outcome::Succeeded { session } => Ok(*session),
+        Outcome::Cancelled => Err(bcode_client::ClientError::Protocol(
+            "the copy was cancelled".to_owned(),
+        )),
+        Outcome::Failed { message, .. } => Err(bcode_client::ClientError::Protocol(message)),
+    }
+}

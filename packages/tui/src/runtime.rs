@@ -406,6 +406,15 @@ pub fn load_presentation(
     }
 }
 
+/// What a chat screen shows at first beside its conversation.
+#[derive(Debug)]
+pub struct ChatStart {
+    /// Another model that the agent of the conversation gets.
+    pub change: Option<ModelChange>,
+    /// Open the session list over the conversation.
+    pub session_list: Option<crate::SessionListStart>,
+}
+
 /// Mount prepared resources, keeping all application/terminal construction on the foreground.
 ///
 /// # Errors
@@ -417,7 +426,7 @@ pub async fn run_prepared_chat_with_presentation<W: Write + Send>(
     presentation: PreparedPresentation,
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
     launch_options: super::TuiLaunchOptions,
-    change: Option<ModelChange>,
+    start: ChatStart,
     between: BetweenViews,
 ) -> Result<ChatEnd, TuiError> {
     let mut initialized = initialize_tui_with_presentation(
@@ -431,6 +440,7 @@ pub async fn run_prepared_chat_with_presentation<W: Write + Send>(
     if let Some(draft) = between.carried.take().draft {
         initialized.chat.app.replace_composer_with(&draft);
     }
+    initialized.session_list = start.session_list;
     if let Some(warning) = connection.warning {
         initialized.chat.app.set_status(warning);
     }
@@ -439,7 +449,7 @@ pub async fn run_prepared_chat_with_presentation<W: Write + Send>(
         initialized,
         connection.publisher,
         None,
-        change,
+        start.change,
         between,
     ))
     .await
@@ -484,6 +494,8 @@ pub async fn run_agent_entry_chat<W: Write + Send>(
 }
 
 struct InitializedTui {
+    /// Open the session list over the conversation.
+    session_list: Option<crate::SessionListStart>,
     client: BcodeClient,
     settings: chat_loop::TuiRuntimeSettings,
     chat: session_flow::ActiveChat,
@@ -616,6 +628,7 @@ fn initialize_tui_with_presentation(
     // the root model shows it again.
     settings.announce_configuration_notices(&mut chat);
     InitializedTui {
+        session_list: None,
         client,
         settings,
         chat,
@@ -725,6 +738,39 @@ fn apply_initial_config(
     (declarative, effective_override)
 }
 
+/// Which ownership of a managed session a window may attach to. Each time the agent is resumed,
+/// also by another window, the ownership gets the next generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedGeneration {
+    /// Only this one, for a caller that named it.
+    Exactly(u64),
+    /// This one or whichever took over since, for a user who only wants to open the session.
+    AtLeast(u64),
+}
+
+impl ManagedGeneration {
+    const fn number(self) -> u64 {
+        match self {
+            Self::Exactly(number) | Self::AtLeast(number) => number,
+        }
+    }
+
+    /// The same permission from `number` on.
+    const fn moved_to(self, number: u64) -> Self {
+        match self {
+            Self::Exactly(_) => Self::Exactly(number),
+            Self::AtLeast(_) => Self::AtLeast(number),
+        }
+    }
+
+    const fn allows(self, current: u64) -> bool {
+        match self {
+            Self::Exactly(number) => current == number,
+            Self::AtLeast(number) => current >= number,
+        }
+    }
+}
+
 impl super::TerminalShell {
     /// Explicitly reattach bounded canonical state for one retained managed owner.
     ///
@@ -739,7 +785,7 @@ impl super::TerminalShell {
         &mut self,
         session_id: SessionId,
         instance_id: &str,
-        generation: u64,
+        generation: ManagedGeneration,
         plugins: &[bcode_plugin::StaticBundledPlugin],
         options: super::TuiLaunchOptions,
     ) -> Result<(), TuiError> {
@@ -761,7 +807,7 @@ impl super::TerminalShell {
         &mut self,
         session_id: SessionId,
         instance_id: &str,
-        generation: u64,
+        generation: ManagedGeneration,
         plugins: &[bcode_plugin::StaticBundledPlugin],
         options: super::TuiLaunchOptions,
         between: &BetweenViews,
@@ -775,15 +821,10 @@ impl super::TerminalShell {
             ..ManagedEntryNotes::default()
         };
         loop {
-            if bcode_config::encode_effective_config(&bcode_config::load_config()?)? != config {
-                return Err(std::io::Error::other(
-                    "Managed reattachment configuration changed; no fallback selected",
-                )
-                .into());
-            }
+            super::terminal_shell::require_unchanged_config(&config)?;
             let request = history_flow::initial_transcript_window_request(self.terminal()?.area());
             let Some((connection, attached, binding)) = Box::pin(self.wait_for_view(
-                "Reattaching the existing managed session…",
+                "Opening the conversation…",
                 prepare_managed_reattachment(
                     bcode_client::ManagedSessionClient::default_endpoint(),
                     session_id,
@@ -809,6 +850,7 @@ impl super::TerminalShell {
                 .into());
             }
             retained_instance = Some(binding.instance.clone());
+            generation = generation.moved_to(binding.target.generation());
             let exit = Box::pin(run_managed_chat_bound(
                 &mut self.terminal()?,
                 connection,
@@ -819,22 +861,18 @@ impl super::TerminalShell {
                 notes.for_entry(),
             ))
             .await?;
-            let target = ManagedJourneyTarget {
-                session_id,
-                instance_id,
-                generation,
-            };
-            match Box::pin(next_managed_step(exit, &target, &mut budget)).await {
+            match Box::pin(next_managed_step(exit, generation.number(), &mut budget)).await {
                 ManagedJourneyStep::Continue {
                     generation: next,
                     status: next_status,
                 } => {
-                    generation = next;
+                    generation = generation.moved_to(next);
                     notes.status = Some(next_status);
                 }
                 ManagedJourneyStep::End(ManagedJourneyEnd::ExecutionPicker(request)) => {
                     self.tell_untold(between.carried.take_untold()).await?;
-                    return Box::pin(self.run_execution_selection(request, plugins, options)).await;
+                    return Box::pin(self.run_execution_selection(*request, plugins, options))
+                        .await;
                 }
                 ManagedJourneyStep::End(ManagedJourneyEnd::Closed) => return Ok(()),
                 ManagedJourneyStep::End(ManagedJourneyEnd::Failed(message)) => {
@@ -879,7 +917,7 @@ impl super::TerminalShell {
 /// Why a managed root returned control to its journey.
 pub enum ManagedChatExit {
     /// Open the shared execution picker after attachment teardown.
-    ExecutionPicker(crate::ExecutionPickerRequest),
+    ExecutionPicker(Box<crate::ExecutionPickerRequest>),
     /// The user closed the conversation.
     Closed,
     /// Explicit `/auth login`: the journey hands the terminal to the native login flow.
@@ -897,16 +935,6 @@ pub enum ManagedChatExit {
     Navigate(Option<SessionId>),
 }
 
-/// Identity of the managed owner a journey is attached to.
-pub struct ManagedJourneyTarget<'a> {
-    /// Canonical managed session.
-    pub session_id: SessionId,
-    /// Configured harness instance.
-    pub instance_id: &'a str,
-    /// Generation of the attachment that just ended.
-    pub generation: u64,
-}
-
 /// Next action of a managed journey after its root stopped.
 pub enum ManagedJourneyStep {
     /// Reattach at `generation`, showing `status` in the new root.
@@ -918,7 +946,7 @@ pub enum ManagedJourneyStep {
 /// How a managed journey ends.
 pub enum ManagedJourneyEnd {
     /// Open the shared execution picker after attachment teardown.
-    ExecutionPicker(crate::ExecutionPickerRequest),
+    ExecutionPicker(Box<crate::ExecutionPickerRequest>),
     /// The user closed the conversation.
     Closed,
     /// Explicit native login handoff requested.
@@ -963,18 +991,29 @@ impl ManagedReentryBudget {
     }
 }
 
-/// Why resuming a released or ended native process failed, in plain terms where the cause is
-/// known. History stays readable either way.
+/// Why the agent of a conversation could not be started again, and what the user can do. The
+/// conversation stays readable either way.
 fn resume_failure(error: &bcode_client::ClientError) -> String {
-    match error {
-        bcode_client::ClientError::Server { code, .. } if code == "managed_session_conflict" => {
-            "The native agent could not be resumed: the Bcode daemon that last ran it has not \
-             released it and may still be running (for example one from an earlier build). It \
-             resumes here once that daemon stops."
+    let code = match error {
+        bcode_client::ClientError::Server { code, .. } => code.as_str(),
+        _ => "",
+    };
+    let reason = match code {
+        "managed_session_conflict" => {
+            "another Bcode, such as an older version that still runs, has this conversation open. \
+             It goes on here once that one has ended"
                 .to_owned()
         }
-        error => format!("The managed conversation could not be resumed ({error})."),
-    }
+        "managed_session_unauthorized" => {
+            "it is not signed in. Type /auth login to sign in".to_owned()
+        }
+        "managed_session_unsupported" => {
+            "it cannot go on with a conversation that it ended".to_owned()
+        }
+        "managed_session_deadline" => "it did not answer in time".to_owned(),
+        _ => error.to_string(),
+    };
+    format!("The agent could not be started again: {reason}.")
 }
 
 /// What a managed conversation shows as it is (re)entered.
@@ -1092,19 +1131,16 @@ impl ManagedEntryNotes {
 /// What comes before text that is told because it is lost otherwise.
 pub const NOT_STORED: &str = "This text is not stored. Copy it if you still need it.";
 
-fn reopen_hint(target: &ManagedJourneyTarget<'_>) -> String {
-    format!(
-        "Reopen it from Sessions or run `bcode tui {} --managed-instance {} --managed-generation {}`. No prior input was replayed.",
-        target.session_id, target.instance_id, target.generation
-    )
-}
+/// What the user can do when a conversation does not go on by itself.
+const REOPEN_HINT: &str = "Open it again from /sessions, or press alt+c there to go on in a copy \
+     without this agent. Nothing was sent twice.";
 
 /// Decide what follows a managed root exit, recovering a stale owner when required.
 ///
 /// Recovery uses a fresh retained recovery identity and never replays submissions.
 pub async fn next_managed_step(
     exit: ManagedChatExit,
-    target: &ManagedJourneyTarget<'_>,
+    generation: u64,
     budget: &mut ManagedReentryBudget,
 ) -> ManagedJourneyStep {
     match exit {
@@ -1121,14 +1157,12 @@ pub async fn next_managed_step(
         ManagedChatExit::Reattach => {
             if budget.allow(std::time::Instant::now()) {
                 ManagedJourneyStep::Continue {
-                    generation: target.generation,
-                    status: "Reconnected to the managed conversation; no input was replayed"
-                        .to_owned(),
+                    generation,
+                    status: "Connected again".to_owned(),
                 }
             } else {
                 ManagedJourneyStep::End(ManagedJourneyEnd::Failed(format!(
-                    "The managed conversation keeps losing its connection to the daemon. {}",
-                    reopen_hint(target)
+                    "The connection to this conversation was lost again and again. {REOPEN_HINT}"
                 )))
             }
         }
@@ -1139,25 +1173,31 @@ pub async fn next_managed_step(
             if !budget.allow(std::time::Instant::now()) {
                 commands.detach_commands().await;
                 return ManagedJourneyStep::End(ManagedJourneyEnd::Failed(format!(
-                    "The managed conversation could not be recovered after repeated interruptions. {}",
-                    reopen_hint(target)
+                    "The agent stopped again and again. {REOPEN_HINT}"
                 )));
             }
             let recovered = commands
                 .recover(generation, uuid::Uuid::new_v4().to_string())
                 .await;
+            let recovered = match recovered {
+                Ok(next) => Ok(next),
+                // Another window may have resumed it at the same time, which is just as good.
+                Err(error) => match commands.binding().await {
+                    Ok(binding) if binding.target.generation() > generation => {
+                        Ok(binding.target.generation())
+                    }
+                    _ => Err(error),
+                },
+            };
             commands.detach_commands().await;
             match recovered {
                 Ok(next) => ManagedJourneyStep::Continue {
                     generation: next,
-                    status: format!(
-                        "Resumed the managed conversation (generation {next}); no input was replayed"
-                    ),
+                    status: "The agent goes on with this conversation".to_owned(),
                 },
                 Err(error) => ManagedJourneyStep::End(ManagedJourneyEnd::Failed(format!(
-                    "{} {}",
+                    "{} {REOPEN_HINT}",
                     resume_failure(&error),
-                    reopen_hint(target)
                 ))),
             }
         }
@@ -1181,7 +1221,7 @@ async fn run_managed_reopen<W: Write + Send>(
             .carried
             .put(LeftBehind::written(Vec::new(), Some(draft)));
     }
-    let mut generation = request.generation;
+    let mut generation = ManagedGeneration::AtLeast(request.generation);
     let mut budget = ManagedReentryBudget::default();
     let mut notes = ManagedEntryNotes {
         change: change
@@ -1202,20 +1242,21 @@ async fn run_managed_reopen<W: Write + Send>(
         .await
         {
             Ok(prepared) => prepared,
+            // Why the agent did not come back says more than that nothing is left to attach to.
+            Err(_) if notes.resume_unavailable.is_some() => {
+                let reason = notes.resume_unavailable.unwrap_or_default();
+                return Ok(ManagedJourneyEnd::Failed(between.told_in(reason)));
+            }
             Err(error) => {
                 if let Some(change) = &notes.change {
                     change.withdraw();
                 }
                 return Ok(ManagedJourneyEnd::Failed(between.told_in(format!(
-                    "The managed conversation could not be attached ({error}). {}",
-                    reopen_hint(&ManagedJourneyTarget {
-                        session_id: request.session_id,
-                        instance_id: &request.instance_id,
-                        generation,
-                    })
+                    "This conversation could not be opened: {error}. {REOPEN_HINT}"
                 ))));
             }
         };
+        generation = generation.moved_to(binding.target.generation());
         let exit = Box::pin(run_managed_chat_bound(
             terminal,
             connection,
@@ -1231,30 +1272,25 @@ async fn run_managed_reopen<W: Write + Send>(
             // It failed before the conversation opened, so the terminal is as it was.
             Err(error) if between.carried.is_held() => {
                 return Ok(ManagedJourneyEnd::Failed(between.told_in(format!(
-                    "The managed conversation could not be opened ({error})."
+                    "This conversation could not be opened: {error}. {REOPEN_HINT}"
                 ))));
             }
             Err(error) => return Err(error),
         };
-        let target = ManagedJourneyTarget {
-            session_id: request.session_id,
-            instance_id: &request.instance_id,
-            generation,
-        };
-        match Box::pin(next_managed_step(exit, &target, &mut budget)).await {
+        match Box::pin(next_managed_step(exit, generation.number(), &mut budget)).await {
             ManagedJourneyStep::Continue {
                 generation: next,
                 status: next_status,
             } => {
-                notes.resumed = next != generation;
-                generation = next;
+                notes.resumed = next != generation.number();
+                generation = generation.moved_to(next);
                 notes.status = Some(next_status);
             }
             ManagedJourneyStep::End(ManagedJourneyEnd::Auth(commands)) => {
                 commands.detach_commands().await;
                 notes.status = Some(format!(
-                    "Native login needs the terminal; exit and run `bcode tui {} --managed-instance {} --managed-generation {generation}`, then /auth login",
-                    request.session_id, request.instance_id
+                    "Signing in needs the whole terminal: close Bcode, run bcode tui {}, and type /auth login there",
+                    request.session_id
                 ));
             }
             ManagedJourneyStep::End(ManagedJourneyEnd::Failed(message)) => {
@@ -1282,7 +1318,7 @@ async fn prepare_managed_reattachment(
     client: bcode_client::ManagedSessionClient,
     session_id: SessionId,
     instance_id: &str,
-    generation: u64,
+    generation: ManagedGeneration,
     request: bcode_session_models::ProjectionWindowRequest,
 ) -> Result<
     (
@@ -1309,7 +1345,7 @@ async fn prepare_managed_reattachment(
 fn validate_reattach_binding(
     session_id: SessionId,
     instance_id: &str,
-    generation: u64,
+    generation: ManagedGeneration,
     attached_session: SessionId,
     binding: &bcode_plugin_sdk::managed_session::ManagedSessionTargetSnapshot,
 ) -> Result<(), TuiError> {
@@ -1317,8 +1353,8 @@ fn validate_reattach_binding(
         || binding.session_id != session_id.into()
         || attached_session != session_id
         || binding.instance.instance_id != instance_id
-        || generation == 0
-        || binding.target.generation() != generation
+        || generation.number() == 0
+        || !generation.allows(binding.target.generation())
     {
         return Err(std::io::Error::other(
             "Managed reattachment owner/instance/generation mismatch; no fallback selected",
@@ -1383,7 +1419,7 @@ async fn run_managed_chat_bound<W: Write + Send>(
         validate_reattach_binding(
             session_id,
             &expected.instance.instance_id,
-            expected.target.generation(),
+            ManagedGeneration::Exactly(expected.target.generation()),
             attached.session.id,
             &binding,
         )?;
@@ -1541,21 +1577,19 @@ async fn sign_in_status(commands: &bcode_client::ManagedSessionCommandHandle) ->
     use bcode_provider_auth_models::managed::AuthReadiness::{Ready, Verified};
     let state = match commands.auth_flow().await {
         Ok(mut auth) => match auth.readiness().await {
-            Ok(status) if matches!(status.readiness, Ready | Verified) => {
-                "native authentication is ready"
-            }
-            Ok(_) => "native authentication requires attention before input",
-            Err(_) => "native authentication readiness is unavailable",
+            Ok(status) if matches!(status.readiness, Ready | Verified) => "Ready",
+            Ok(_) => "The agent is not signed in. Type /auth login to sign in",
+            Err(_) => "Ready; whether the agent is signed in is not known",
         },
-        Err(_) => "native authentication channel is unavailable",
+        Err(_) => "Ready; whether the agent is signed in is not known",
     };
-    Some(format!("Managed conversation attached; {state}"))
+    Some(state.to_owned())
 }
 
 /// How a managed root runtime stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ManagedRootOutcome {
-    ExecutionPicker(crate::ExecutionPickerRequest),
+    ExecutionPicker(Box<crate::ExecutionPickerRequest>),
     Closed,
     Auth,
     Exit(ManagedExitRequest),
@@ -1704,7 +1738,7 @@ fn managed_root_outcome(model: &mut root_program::BcodeRuntimeModel) -> ManagedR
     if model.chat.app.should_exit() {
         ManagedRootOutcome::Closed
     } else if let Some(request) = model.loop_state.execution_picker.take() {
-        ManagedRootOutcome::ExecutionPicker(request)
+        ManagedRootOutcome::ExecutionPicker(Box::new(request))
     } else if model.chat.app.managed_auth_requested() {
         ManagedRootOutcome::Auth
     } else {
@@ -1816,12 +1850,13 @@ async fn run_root<W: Write + Send>(
         };
         let request = match navigation {
             RootNavigation::ExecutionPicker(request) => {
-                return Ok(ChatEnd::ExecutionPicker(request));
+                return Ok(ChatEnd::ExecutionPicker(*request));
             }
             RootNavigation::Started(opened) => return Ok(ChatEnd::Started(opened)),
             RootNavigation::Managed(Some(request)) => request,
             RootNavigation::Managed(None) => return Ok(ChatEnd::Closed),
         };
+        let session_id = request.session_id;
         // The ordinary root found a managed binding: continue in the sealed managed route.
         let end = Box::pin(run_managed_reopen(
             terminal,
@@ -1837,12 +1872,23 @@ async fn run_root<W: Write + Send>(
                 return Ok(ChatEnd::Closed);
             }
             ManagedJourneyEnd::ExecutionPicker(request) => {
-                return Ok(ChatEnd::ExecutionPicker(request));
+                return Ok(ChatEnd::ExecutionPicker(*request));
             }
             ManagedJourneyEnd::Navigate(target) => target,
             ManagedJourneyEnd::Failed(message) => {
-                initialized =
-                    initialize_tui(terminal.area(), None, &static_plugins, launch_options);
+                // Without an agent the session opens as an ordinary one, with its history.
+                let is_free = matches!(
+                    BcodeClient::default_endpoint()
+                        .managed_session_binding(session_id)
+                        .await,
+                    Ok(None)
+                );
+                initialized = initialize_tui(
+                    terminal.area(),
+                    is_free.then_some(session_id),
+                    &static_plugins,
+                    launch_options,
+                );
                 initialized.chat.app.set_status(message.clone());
                 initialized.chat.app.push_ephemeral_system_plain(message);
                 continue;
@@ -1987,13 +2033,18 @@ fn build_root_model(
     let mut model =
         root_program::BcodeRuntimeModel::new(initialized.chat, initialized.settings, loop_state);
     model.resurrection = publisher;
+    if let Some(start) = initialized.session_list {
+        model
+            .loop_state
+            .open_session_picker_because(&mut model.chat, start.reason);
+    }
     model
 }
 
 enum RootNavigation {
     Started(crate::agent_start::OpenedAgent),
     Managed(Option<chat_loop::ManagedOpenRequest>),
-    ExecutionPicker(crate::ExecutionPickerRequest),
+    ExecutionPicker(Box<crate::ExecutionPickerRequest>),
 }
 
 // Construct the runtime and its run future outside the startup coroutine. Merely
@@ -2013,7 +2064,7 @@ fn run_root_runtime<W: Write>(
             draft_read: !model.chat.app.reads_stored_draft(),
         });
         let navigation = if let Some(request) = model.loop_state.execution_picker.take() {
-            RootNavigation::ExecutionPicker(request)
+            RootNavigation::ExecutionPicker(Box::new(request))
         } else if let Some((started, chosen)) = model.loop_state.handed_over.take().zip(
             model
                 .chat
@@ -2071,7 +2122,7 @@ mod managed_reattach_tests {
             code: "managed_session_conflict".into(),
             message: "conflicting managed harness mutation".into(),
         });
-        assert!(blocked.contains("has not released it"), "{blocked}");
+        assert!(blocked.contains("once that one has ended"), "{blocked}");
         assert!(!blocked.contains("managed_session_conflict"), "{blocked}");
         let other = resume_failure(&bcode_client::ClientError::Server {
             code: "managed_session_storage_unavailable".into(),
@@ -2111,7 +2162,7 @@ mod managed_reattach_tests {
             ),
             (
                 false,
-                ManagedRootOutcome::ExecutionPicker(crate::ExecutionPickerRequest {
+                ManagedRootOutcome::ExecutionPicker(Box::new(crate::ExecutionPickerRequest {
                     session_id: Some(SessionId::new()),
                     unstarted: None,
                     draft: "retained".into(),
@@ -2119,7 +2170,7 @@ mod managed_reattach_tests {
                     current: crate::model_switcher::inventory::CurrentChoice::default(),
                     current_effort: None,
                     pending: None,
-                }),
+                })),
             ),
             (true, ManagedRootOutcome::Closed),
         ] {
@@ -2303,7 +2354,7 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
                 bcode_client::ManagedSessionClient::default_endpoint(),
                 owner,
                 "primary",
-                1,
+                ManagedGeneration::Exactly(1),
                 request.clone(),
             ),
         )
@@ -2333,11 +2384,7 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
                 commands,
                 generation: 1,
             },
-            &ManagedJourneyTarget {
-                session_id: owner,
-                instance_id: "primary",
-                generation: 1,
-            },
+            1,
             &mut budget,
         )
         .await;
@@ -2345,14 +2392,14 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
             panic!("stale ownership must recover to a new generation");
         };
         assert_eq!(generation, 2);
-        assert!(status.contains("no input was replayed"));
+        assert!(status.contains("goes on"), "{status}");
         let (_connection, _attached, rebound) = tokio::time::timeout(
             Duration::from_secs(5),
             prepare_managed_reattachment(
                 bcode_client::ManagedSessionClient::default_endpoint(),
                 owner,
                 "primary",
-                generation,
+                ManagedGeneration::Exactly(generation),
                 request,
             ),
         )
@@ -2473,37 +2520,30 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
 
     #[tokio::test]
     async fn managed_exits_map_to_journey_steps_without_recovery_for_plain_reattach() {
-        let owner = SessionId::new();
-        let target = ManagedJourneyTarget {
-            session_id: owner,
-            instance_id: "primary",
-            generation: 4,
-        };
         let mut budget = ManagedReentryBudget::default();
         assert!(matches!(
-            next_managed_step(ManagedChatExit::Closed, &target, &mut budget).await,
+            next_managed_step(ManagedChatExit::Closed, 4, &mut budget).await,
             ManagedJourneyStep::End(ManagedJourneyEnd::Closed)
         ));
         let navigate = SessionId::new();
         assert!(matches!(
-            next_managed_step(ManagedChatExit::Navigate(Some(navigate)), &target, &mut budget).await,
+            next_managed_step(ManagedChatExit::Navigate(Some(navigate)), 4, &mut budget).await,
             ManagedJourneyStep::End(ManagedJourneyEnd::Navigate(Some(id))) if id == navigate
         ));
         for _ in 0..MANAGED_REENTRY_LIMIT {
             assert!(matches!(
-                next_managed_step(ManagedChatExit::Reattach, &target, &mut budget).await,
+                next_managed_step(ManagedChatExit::Reattach, 4, &mut budget).await,
                 ManagedJourneyStep::Continue { generation: 4, .. }
             ));
         }
         let ManagedJourneyStep::End(ManagedJourneyEnd::Failed(message)) =
-            next_managed_step(ManagedChatExit::Reattach, &target, &mut budget).await
+            next_managed_step(ManagedChatExit::Reattach, 4, &mut budget).await
         else {
             panic!("repeated loss must stop with an actionable message");
         };
-        assert!(message.contains(&format!(
-            "bcode tui {owner} --managed-instance primary --managed-generation 4"
-        )));
+        assert!(message.contains(REOPEN_HINT), "{message}");
     }
+
     #[cfg(unix)]
     #[derive(Default)]
     struct PollProbe {
@@ -2546,14 +2586,21 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
                 bcode_client::ManagedSessionClient::default_endpoint(),
                 owner,
                 "primary",
-                1,
+                ManagedGeneration::Exactly(1),
                 request,
             ),
         )
         .await
         .unwrap()
         .unwrap();
-        validate_reattach_binding(owner, "primary", 1, attached.session.id, &canonical).unwrap();
+        validate_reattach_binding(
+            owner,
+            "primary",
+            ManagedGeneration::Exactly(1),
+            attached.session.id,
+            &canonical,
+        )
+        .unwrap();
         assert_eq!(attached.draft.as_deref(), Some("retained draft"));
         let commands = connection.command_handle();
         let (sender, mut receiver) = history_flow::session_stream_channel();
@@ -2810,19 +2857,84 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
     fn reattachment_rejects_foreign_session_instance_generation_and_invalid_canonical_binding() {
         let owner = SessionId::new();
         let snapshot = binding(owner);
-        validate_reattach_binding(owner, "primary", 1, owner, &snapshot).unwrap();
+        validate_reattach_binding(
+            owner,
+            "primary",
+            ManagedGeneration::Exactly(1),
+            owner,
+            &snapshot,
+        )
+        .unwrap();
         assert!(
-            validate_reattach_binding(SessionId::new(), "primary", 1, owner, &snapshot).is_err()
+            validate_reattach_binding(
+                SessionId::new(),
+                "primary",
+                ManagedGeneration::Exactly(1),
+                owner,
+                &snapshot
+            )
+            .is_err()
         );
         assert!(
-            validate_reattach_binding(owner, "primary", 1, SessionId::new(), &snapshot).is_err()
+            validate_reattach_binding(
+                owner,
+                "primary",
+                ManagedGeneration::Exactly(1),
+                SessionId::new(),
+                &snapshot
+            )
+            .is_err()
         );
-        assert!(validate_reattach_binding(owner, "foreign", 1, owner, &snapshot).is_err());
-        assert!(validate_reattach_binding(owner, "primary", 2, owner, &snapshot).is_err());
-        assert!(validate_reattach_binding(owner, "primary", 0, owner, &snapshot).is_err());
+        assert!(
+            validate_reattach_binding(
+                owner,
+                "foreign",
+                ManagedGeneration::Exactly(1),
+                owner,
+                &snapshot
+            )
+            .is_err()
+        );
+        assert!(
+            validate_reattach_binding(
+                owner,
+                "primary",
+                ManagedGeneration::Exactly(2),
+                owner,
+                &snapshot
+            )
+            .is_err()
+        );
+        for (allowed, generation) in [
+            (true, ManagedGeneration::AtLeast(1)),
+            (false, ManagedGeneration::AtLeast(2)),
+            (false, ManagedGeneration::AtLeast(0)),
+        ] {
+            let bound = validate_reattach_binding(owner, "primary", generation, owner, &snapshot);
+            assert_eq!(bound.is_ok(), allowed, "{generation:?}");
+        }
+        assert!(
+            validate_reattach_binding(
+                owner,
+                "primary",
+                ManagedGeneration::Exactly(0),
+                owner,
+                &snapshot
+            )
+            .is_err()
+        );
         let mut inconsistent = snapshot;
         inconsistent.instance.instance_id = "foreign".into();
-        assert!(validate_reattach_binding(owner, "foreign", 1, owner, &inconsistent).is_err());
+        assert!(
+            validate_reattach_binding(
+                owner,
+                "foreign",
+                ManagedGeneration::Exactly(1),
+                owner,
+                &inconsistent
+            )
+            .is_err()
+        );
     }
 }
 

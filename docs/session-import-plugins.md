@@ -6,7 +6,8 @@ Import is a one-time copy, not synchronization. After import, continuation uses 
 
 ## Use the TUI
 
-Open the session picker or run:
+Open the [session list](sessions.md). It has the sessions that other agents' programs began in this
+directory. To search for them again, run:
 
 ```text
 /rescan-imports
@@ -14,7 +15,7 @@ Open the session picker or run:
 
 The command searches again, waits for the result, and shows how many sessions each source offers or why a source failed.
 
-Import candidates are labeled with their source. Selecting one loads it through the source plugin, creates a normal Bcode session, records import provenance, and switches to the new session. A notice in the session lists what could not be represented exactly and what happened to an earlier import.
+Their rows say which program they are from and that they open as a copy. `Enter` loads the session through the source plugin, creates a normal Bcode session, records import provenance, and switches to the new session. A notice in the session lists what could not be represented exactly and what happened to an earlier import.
 
 ## Use the CLI
 
