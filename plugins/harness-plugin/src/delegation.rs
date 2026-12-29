@@ -777,6 +777,9 @@ fn failure_output(session_id: Option<&str>, stage: &str, failure: &CallFailure) 
         CallFailure::Host(code) if code.ends_with("stale_owner") => {
             "This session is not a delegated child of the current session, or its native transport is no longer owned by this daemon."
         }
+        CallFailure::Host(code) if code.ends_with("user_answers") => {
+            "Nothing was approved: you may approve only what you could do yourself without asking the user. The request stays with the user; you may still decline it with a reason."
+        }
         _ if failure.uncertain() => {
             "The outcome is unknown. Do not repeat this request with different input; call harness.result to check whether it took effect."
         }
