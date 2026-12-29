@@ -167,6 +167,40 @@ pub fn delivery_claimed(session_id: SessionId, submission_id: &str, text: &str) 
     .claimed(submission_id, text)
 }
 
+/// A conversation in which the agent asks something that nobody answered yet.
+pub fn asked(
+    session_id: SessionId,
+    kind: bcode_harness_models::HarnessInteractionKind,
+) -> Vec<SessionEvent> {
+    let mut session = Session {
+        id: session_id,
+        sequence: 0,
+    };
+    let configured = session.event(ExternalHarnessOperationRecord::Configured {
+        instance: instance(),
+        capabilities: Box::new(capabilities()),
+        open_request: None,
+    });
+    let asks = session.page(vec![HarnessObservationKind::Interaction {
+        interaction: bcode_harness_models::HarnessInteraction {
+            request_id: "asked".into(),
+            session_id: session_id.to_string(),
+            generation: GENERATION,
+            kind,
+            prompt: "Which one?".into(),
+            scope: String::new(),
+            choices: vec![bcode_harness_models::HarnessChoice {
+                choice_id: "a".into(),
+                label: "A".into(),
+                description: None,
+            }],
+            tool_name: None,
+            input_preview: None,
+        },
+    }]);
+    vec![configured, asks]
+}
+
 #[test]
 fn a_managed_turn_replaces_its_sending_row_and_shows_native_progress() {
     let mut session = Session {

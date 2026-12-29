@@ -3653,10 +3653,12 @@ impl BcodeRuntimeModel {
     }
 
     /// The next of the keys that were typed ahead, once this view can handle it. They were meant for
-    /// the composer, so not while something asks the user, and not before a stored draft is there.
+    /// the composer, so not while something asks the user or is about to, and not before a stored
+    /// draft is there.
     fn next_typed_ahead(&self) -> Option<Event> {
         let asks = self.loop_state.foreground() == Some(super::foreground::Foreground::Permission)
-            || self.loop_state.interactive_surface_holds_keys();
+            || self.loop_state.interactive_surface_holds_keys()
+            || self.loop_state.managed_question_opens();
         if asks
             || self.chat.opening_session_id().is_some()
             || self.leaving()

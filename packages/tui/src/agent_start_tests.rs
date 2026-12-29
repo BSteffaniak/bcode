@@ -1997,3 +1997,28 @@ async fn bcode_can_be_closed_while_a_view_ends_for_the_next_one() {
     }
 }
 
+#[tokio::test]
+async fn what_the_agent_asks_comes_before_what_was_typed_ahead() {
+    use bcode_harness_models::HarnessInteractionKind::{Approval, Question};
+    for kind in [Approval, Question] {
+        let session_id = SessionId::new();
+        let between = BetweenViews::default();
+        for event in [paste("yes"), enter()] {
+            between.typed.push(event);
+        }
+        let history = crate::managed_progress_tests::asked(session_id, kind);
+        let mut model = next_view(session_id, &between, history, GENERATION);
+        assert!(!between.typed.is_empty(), "{kind:?}");
+        assert_eq!(submissions(&mut model.chat), NOTHING);
+        assert_eq!(waiting(&model), NOTHING);
+
+        // The connection breaks before it is answered: the text may have been a part of the answer.
+        lose_the_daemon(&mut model, session_id, false);
+        end(&mut model, &between);
+        drop(model);
+        let mut model = next_view(session_id, &between, Vec::new(), GENERATION);
+        assert_eq!(model.chat.app.composer().text(), "stored long agoyes\n");
+        assert_eq!(submissions(&mut model.chat), NOTHING);
+        drop(model);
+    }
+}

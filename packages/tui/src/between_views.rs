@@ -110,6 +110,8 @@ pub struct LeftBehind {
     pub stored: bool,
     /// Answers to the agent's questions that were on their way.
     pub answers: Vec<ManagedAnswer>,
+    /// The agent asked something, so what was typed since may be a part of the answer.
+    pub asked: bool,
 }
 
 impl LeftBehind {

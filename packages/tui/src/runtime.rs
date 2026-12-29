@@ -1648,6 +1648,11 @@ pub fn managed_root_model(
             for answer in left.answers {
                 super::managed_flow::resume_answer(&mut chat, &mut loop_state, answer);
             }
+            if left.asked {
+                loop_state.typed_ahead.do_not_send();
+            }
+            // An open question comes before what was typed ahead.
+            let _changed = super::managed_flow::reconcile_interactions(&mut chat, &mut loop_state);
         }
         let change = change.or_else(|| resumed.then(|| ModelChange::unanswered(&chat)).flatten());
         if let Some(change) = change {
@@ -1683,6 +1688,7 @@ pub fn leave_behind(model: &mut root_program::BcodeRuntimeModel) -> (LeftBehind,
         draft,
         stored: !changed,
         answers: model.loop_state.managed_interactions.take_unsettled(),
+        asked: model.loop_state.managed_interactions.presented().is_some(),
     };
     (left, unsaved)
 }

@@ -297,6 +297,14 @@ impl InteractiveSurfaceQueue {
             .any(|request| request.interaction_id() == interaction_id)
     }
 
+    /// Whether a request for `interaction_id` is queued that can still be shown.
+    #[must_use]
+    pub fn will_open(&self, interaction_id: &str) -> bool {
+        self.pending
+            .iter()
+            .any(|request| request.interaction_id() == interaction_id && request.failure.is_none())
+    }
+
     /// Remove a resolved request from the queue.
     pub fn remove(&mut self, interaction_id: &str) -> bool {
         let original_len = self.pending.len();

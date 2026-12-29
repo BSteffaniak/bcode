@@ -2683,6 +2683,14 @@ impl ChatLoopState {
             .is_some_and(InteractiveSurfaceState::is_session_owned)
     }
 
+    /// Whether a question of the agent is to be shown and is not open yet.
+    pub fn managed_question_opens(&self) -> bool {
+        self.managed_interactions.presented().is_some_and(|key| {
+            self.interactive_surface_queue
+                .will_open(&super::managed_controls::surface_interaction_id(key))
+        })
+    }
+
     /// Whether ordinary keys are for the visible surface, once it was read.
     pub fn interactive_surface_holds_keys(&self) -> bool {
         self.interactive_surface
