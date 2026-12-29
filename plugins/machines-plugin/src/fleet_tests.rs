@@ -52,7 +52,10 @@ struct Homes(tempfile::TempDir);
 
 impl Drop for Homes {
     fn drop(&mut self) {
-        let ends = "for its in $(pgrep -f \"$0/\"); do pkill -P \"$its\"; kill \"$its\"; done";
+        // What repeats something is held first, as it could begin that once more meanwhile.
+        let ends = "while all=$(pgrep -f \"$0/\"); do kill -STOP $all\n\
+                    below=$(for its in $all; do pgrep -P \"$its\"; done)\n\
+                    kill -KILL $all $below; done";
         let _ = std::process::Command::new("sh")
             .args(["-c", ends])
             .arg(self.0.path())
