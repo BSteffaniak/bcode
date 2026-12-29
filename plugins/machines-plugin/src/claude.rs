@@ -227,6 +227,36 @@ fi
     shell(&format!("{{ {look}}} 2>/dev/null; {}", read_noted()))
 }
 
+/// Take what this computer put into Claude Code's settings out again, on a computer that keeps a
+/// record. What was there before comes back. Returns whether there was anything.
+///
+/// # Errors
+/// When the settings there cannot be read any more, so that they stay as they are.
+pub async fn undo(put: &Put, provider: &Provider<'_>, machine: &Machine) -> Result<bool, String> {
+    let mut noted = Noted::read(provider, machine).await?;
+    if !noted.has(&put.here.id) {
+        return Ok(false);
+    }
+    noted.take_out(&put.here.id)?;
+    noted.write(put, provider, machine).await?;
+    Ok(true)
+}
+
+/// Take a sign-in away that nobody noted, once the user said that it came from here.
+pub async fn forget_older(
+    put: &Put,
+    provider: &Provider<'_>,
+    machine: &Machine,
+) -> Result<(), String> {
+    let mut noted = Noted::read(provider, machine).await?;
+    let settings = noted.settings.clone().unwrap_or_default();
+    if let Some(new) = updated(&settings, &SignIn::None)? {
+        noted.settings = Some(new).filter(|new| new.trim() != "{}");
+        noted.write(put, provider, machine).await?;
+    }
+    Ok(())
+}
+
 /// Note that Bcode there is about to have Claude Code ask the broker.
 pub async fn before_connecting(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
     let Some(put) = Put::on(provider, machine)? else {

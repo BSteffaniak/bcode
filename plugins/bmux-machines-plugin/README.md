@@ -44,7 +44,7 @@ when it is missing, too old, or connected to nothing. No other command mentions 
   such as over SSH, has no key in BMUX and is known by its name alone.
 * **They are not Bcode's.** Nothing here stops, resizes or deletes one, sets a time limit, or chooses one by itself.
   See [Computers you already have](../machines-plugin/README.md#computers-you-already-have), also for what is
-  put there, for sign-ins, and for a computer that you reach over SSH as well.
+  put there, how `bcode machine clear` takes it away again, for sign-ins, and for a computer that you reach over SSH as well.
 * **Names** are those of BMUX. `rename` changes the name there. Bcode knows a paired computer by its host key, so that
   another name or another way to it changes nothing. After `bmux remote reset` there it is a new one.
 

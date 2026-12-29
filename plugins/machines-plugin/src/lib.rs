@@ -15,6 +15,7 @@ mod carry;
 mod channel;
 mod choose;
 mod claude;
+mod clear;
 pub mod cli;
 mod config;
 mod copy;

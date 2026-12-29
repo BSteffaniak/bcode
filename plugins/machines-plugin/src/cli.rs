@@ -6,6 +6,7 @@ use crate::{
     carry::{self, ended, forget_work, keep_work},
     choose::{AT_ONCE, Chosen, LOOKS_AT_ONCE, One, Which, at_once, choose, is_pattern},
     claude::{self, ClaudeSignIn, SignIn},
+    clear,
     config::{self, AgentConfig, MachinesConfig, Settings},
     copy,
     credentials::{self, Secret, Slot},
@@ -374,6 +375,12 @@ enum Operation {
         #[arg(long, short, visible_alias = "discard")]
         yes: bool,
     },
+    /// Take what Bcode put on a computer that you already had off it again.
+    ///
+    /// The computer keeps a record of that, and nothing else there is touched: files that were
+    /// replaced come back, and those that were changed since stay. What another computer put there
+    /// stays as well, and so does the computer in the list.
+    Clear(clear::Clear),
     /// End machines' access and delete them with their disks.
     ///
     /// Shows what is lost and asks first. Work that a machine saved is deleted too. A computer added
@@ -995,6 +1002,7 @@ const fn uses_settings(command: &Operation) -> bool {
         | Operation::Rename { .. }
         | Operation::Action(_)
         | Operation::Setup(_)
+        | Operation::Clear(_)
         | Operation::Sync { .. }
         | Operation::Apply(_)
         | Operation::Prepare(_)
@@ -1105,6 +1113,9 @@ async fn do_with(
         Operation::Logout { provider, yes } => service::sign_out(providers, &provider, yes).await,
         Operation::Action(options) => service::act(client, providers, settings, options).await,
         Operation::Setup(options) => Box::pin(set_up_again(providers, settings, options)).await,
+        Operation::Clear(options) => {
+            Box::pin(clear::clear(client, providers, settings, options)).await
+        }
         Operation::Sync {
             which,
             as_given,
@@ -1612,7 +1623,11 @@ async fn delete(
         // A pattern means those that can be deleted.
         if one.named {
             let name = &one.machine.name;
-            missing.push(format!("{name} stays: {reason}"));
+            missing.push(format!(
+                "{name} stays: {reason}. `bcode machine clear {}/{name}` takes away what Bcode put \
+                 there",
+                one.provider.info.provider_id
+            ));
         }
         false
     });
@@ -2343,7 +2358,8 @@ async fn first_use(
     }
     eprintln!(
         "{name}: setting up Bcode there, as this is its first use from here. It goes to \
-         ~/.local/lib/bcode and ~/.config/bcode, and what agents do to ~/.local/state/bcode"
+         ~/.local/lib/bcode and ~/.config/bcode, and what agents do to ~/.local/state/bcode. \
+         `bcode machine clear {id}/{name}` takes that away again"
     );
     let set_up = async {
         let record = record::load_or_new(id, machine);
@@ -5713,6 +5729,10 @@ mod next_tests;
 #[cfg(all(test, unix))]
 #[path = "existing_tests.rs"]
 mod existing_tests;
+
+#[cfg(all(test, unix))]
+#[path = "clear_tests.rs"]
+mod clear_tests;
 
 #[cfg(all(test, unix))]
 #[path = "timing_tests.rs"]

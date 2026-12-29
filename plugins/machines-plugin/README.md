@@ -485,7 +485,8 @@ which files it is about, each time until you `sync`.
 
 `sync` always sends everything and runs the commands of your credentials again. It asks before it replaces
 what was changed there, and names those files; `--yes` skips the question. An edited `bcode.toml` is also
-kept beside the new one, as `bcode.toml.replaced`. `sync --all` does it for every running machine you set up
+kept beside the new one, as `bcode.toml.replaced`; on a [computer you already had](#take-it-away-again), in its record.
+`sync --all` does it for every running machine you set up
 from this computer. Only `bcode machine setup NAME` copies the [`files`](#configuration) you list again and
 repeats your `setup` script. It asks in the same way, as do `add` and `prepare`. A machine that got its files
 from an older Bcode cannot tell which were changed, so that you may be asked once about files that only
@@ -987,7 +988,7 @@ same holds for them. The first `task` sets one up, and says so. Their list is th
 Bcode never stops, resizes or deletes a computer that you already had, sets no time limit there, and uses it only
 where you name it, also for tasks. It never counts as [idle](#machines-that-nobody-uses).
 
-**What is put there** you find in these places. Nothing takes it away for you yet:
+**What is put there** you find in these places, and `bcode machine clear` [takes it away](#take-it-away-again):
 
 | Place | What |
 | --- | --- |
@@ -1033,6 +1034,40 @@ To share all of your setup with them after all, say so where it counts for them:
 [plugins.config."bcode.machines".providers.ssh]
 inherit = true
 ```
+
+### Take it away again
+
+```sh
+bcode machine clear desk              # all that this computer put there, except sessions
+bcode machine clear desk --sessions   # and the sessions that were started from here
+```
+
+The computer keeps a record in `~/.config/bcode/machine/put` of each thing that Bcode puts there: what, from which
+computer, and what was there before. It is written before the thing itself, so a setup that breaks off can be cleared too.
+`clear` undoes that record and nothing else:
+
+* **A file that was there before comes back**, also when you agreed to replace it. For that the record keeps a copy, which
+  only you can read. A file that was the same as the one sent stays as it was. When you edited what Bcode put there
+  and agreed to replace that with `sync`, your edited version comes back.
+* **What you changed there since stays.** The file from before is then put beside it, as `NAME.before-bcode`. From files
+  such as `~/.gitconfig` and `~/.profile` only the lines of Bcode are taken.
+* **Several computers** may use one. Each takes away only its own, and the last one Bcode itself. An agent has room for
+  only one sign-in of a kind there, that of the computer that came last. When that one goes, the other puts its own there
+  with its next `sync` or task.
+* **It waits for nobody's work.** While any Bcode there is at work, or nobody can say whether it is, nothing is taken away.
+* **When something fails**, such as an auth broker that does not answer, all else goes, and the credentials do so first. The
+  record stays, and the same command goes on with the rest.
+* **Sessions stay** unless you pass `--sessions`, which asks first. It deletes those that a `task` from this computer started
+  and those that their agents started. Do it before Bcode is gone from there: a later `clear` no longer knows them.
+* **What stays in any case:** agents that were installed there, checkouts, sessions that you began in a terminal there,
+  what else Bcode noted in `~/.local/state/bcode`, about 2 MB, and what your own `setup` scripts did. `clear`
+  names the scripts and agents that it knows of.
+
+**Set up by an earlier version?** There is no record of what it put there. `clear` says so, lists what probably came from
+it, and asks for each whether to delete it. Without a terminal it deletes none of that, nor with `--yes`.
+
+`clear` refuses machines that Bcode made: `delete` ends those as a whole. For a computer that you added over SSH, `delete`
+only takes it off the list, so `clear` it first.
 
 ## Profiles and layers
 
