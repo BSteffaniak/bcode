@@ -211,7 +211,12 @@ bytes it takes (`PluginTuiVisualAdapter::artifact_references`), so a host knows 
 asking. `render-visual` answers everything an adapter shows for one payload at once: rows,
 anchors, source selection, header, mode, summary, target, sections and page, under one
 revision of the adapters' state. It neither needs nor waits for a surface. A visual is at most
-one service response in size and `MAX_PLUGIN_TUI_VISUAL_ROWS` rows long.
+one service response in size and `MAX_PLUGIN_TUI_VISUAL_ROWS` rows long. The other calls of an
+adapter have operations as well: `visual-artifact` hands it bytes of an artifact in order and
+says whether it took them, `visual-event` says what it makes of input for its content, which may
+be input for the running invocation, and `visual-viewport` returns the input that tells an
+invocation of its space. `render-visual` names where the reader is. A host calls these one after
+the other, so an adapter sees them in the order in which a bundled one is called.
 
 Version 4 carries each projection as a BMUX embedded plugin surface
 (`bmux_plugin::surface::embedded::EmbeddedSurface`): a `PluginSurface` targeting the

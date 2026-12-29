@@ -12,6 +12,10 @@
 //! A payload that a newer one of its card replaced before its turn is not rendered. Answers to
 //! payloads that were replaced meanwhile are shown, so that fast output is seen to move.
 //!
+//! The same thread takes artifact bytes, input for content and viewports, so that these and the
+//! cards stay in order. Input goes first, behind only what its own card is still to be told, so
+//! that an adapter knows whether a command ended before a key came. Bytes take turns with cards.
+//!
 //! A card that the frontend fails to render keeps the host's own presentation. A frontend that
 //! takes too long, or fails [`MAX_FAILURES`] times in a row, renders no more.
 
@@ -21,11 +25,16 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use bcode_plugin_sdk::definition::ProductExtensions;
-use bcode_plugin_sdk::tui::portable::{self as wire, RenderedVisual, VisualRequest};
-use bcode_plugin_sdk::tui::{
-    PluginTuiArtifactReferences, PluginTuiHost, PluginTuiVisual, PluginTuiVisualRenderContext,
-    keymap::KeymapAction,
+use bcode_plugin_sdk::tui::portable::{
+    self as wire, ContentPositions, RenderedVisual, VisualEvent, VisualEventOutcome, VisualRequest,
+    VisualViewport,
 };
+use bcode_plugin_sdk::tui::{
+    PluginTuiArtifactChunk, PluginTuiArtifactReferences, PluginTuiHost, PluginTuiVisual,
+    PluginTuiVisualRenderContext, keymap::KeymapAction,
+};
+use bcode_tool::ToolInvocationInput;
+use bmux_tui::event::Event;
 use bmux_tui::text::Line;
 use tokio::sync::{Notify, oneshot};
 
@@ -39,6 +48,14 @@ const MAX_WAITING: usize = 64;
 const MAX_CARDS: usize = 1024;
 /// Most memory that kept answers take, about.
 const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Most changes of the reader's position that wait for the next card.
+const MAX_POSITIONS: usize = 64;
+/// Most invocations whose viewport answers are kept.
+const MAX_VIEWPORTS: usize = 256;
+
+/// What an adapter did with artifact bytes: whether it took them, or why they were wrong.
+pub type ArtifactAnswer = (Arc<PluginTuiArtifactChunk>, Result<bool, String>);
 
 /// What a loaded frontend shows for a card.
 #[derive(Debug)]
@@ -73,20 +90,11 @@ impl RemoteVisuals {
         runtime: &tokio::runtime::Handle,
     ) -> std::io::Result<Self> {
         let invoking = runtime.clone();
-        let render = move |request: Arc<VisualRequest>| {
-            let answer = invoking.block_on(super::dynamic::invoke(
-                &owner,
-                wire::Request::RenderVisual(request),
-            ))?;
-            match answer {
-                wire::Response::Visual(shown) => Ok(shown),
-                _ => Err("frontend visual response mismatch".to_owned()),
-            }
-        };
+        let call = move |request| invoking.block_on(super::dynamic::invoke(&owner, request));
         Ok(Self {
             adapters,
             actions,
-            cards: Cards::start(plugin_id, RENDER_LIMIT, render, ready, runtime)?,
+            cards: Cards::start(plugin_id, RENDER_LIMIT, call, ready, runtime)?,
         })
     }
 
@@ -117,8 +125,105 @@ impl RemoteVisuals {
                 bindings: host.map_or_else(wire::Bindings::default, |host| {
                     super::dynamic::capture_bindings(host, &self.actions, None)
                 }),
+                positions: ContentPositions::default(),
             },
         )
+    }
+
+    /// Whether the adapter takes the bytes of an artifact reference.
+    pub(super) fn accepts(
+        &self,
+        adapter: &str,
+        schema: &str,
+        reference_key: &str,
+        content_type: Option<&str>,
+    ) -> bool {
+        self.has(adapter)
+            && self.adapters.get(adapter).is_some_and(|artifacts| {
+                artifacts
+                    .iter()
+                    .any(|artifacts| artifacts.include(schema, reference_key, content_type))
+            })
+    }
+
+    /// Hand bytes to an adapter. [`Self::take_artifact_answers`] says what it did with them.
+    /// Returns whether the frontend still runs.
+    pub(super) fn deliver(&self, adapter: &str, chunk: &PluginTuiArtifactChunk) -> bool {
+        self.cards.ask(|state| {
+            state.questions.push_back(wire::Request::VisualArtifact {
+                adapter: adapter.to_owned(),
+                chunk: Arc::new(chunk.clone()),
+            });
+        })
+    }
+
+    /// What became of delivered bytes, since the last call.
+    pub(super) fn take_artifact_answers(&self) -> Vec<ArtifactAnswer> {
+        self.cards.state.lock().map_or_else(
+            |_| Vec::new(),
+            |mut state| std::mem::take(&mut state.delivered),
+        )
+    }
+
+    /// Ask the frontend about input for its content `identity`, one event at a time.
+    /// [`Self::take_event_answer`] says what it made of it. Returns whether the frontend still
+    /// runs.
+    pub(super) fn offer(
+        &self,
+        identity: &str,
+        event: &Event,
+        host: &dyn PluginTuiHost,
+        input_only: bool,
+    ) -> bool {
+        let event = VisualEvent {
+            identity: identity.to_owned(),
+            event: event.clone(),
+            bindings: super::dynamic::capture_bindings(host, &self.actions, Some(event)),
+            input_only,
+        };
+        self.cards.ask(|state| state.offer(Arc::new(event)))
+    }
+
+    /// What the frontend made of the offered event, once it answered.
+    pub(super) fn take_event_answer(&self) -> Option<Result<VisualEventOutcome, String>> {
+        self.cards.state.lock().ok()?.event_answer.take()
+    }
+
+    /// The input that tells an invocation of its viewport, as far as the frontend said yet.
+    pub(super) fn viewport_input(&self, viewport: VisualViewport) -> Option<ToolInvocationInput> {
+        let mut input = None;
+        self.cards.ask(|state| input = state.viewport(viewport));
+        input
+    }
+
+    /// Whether the frontend answered for a viewport since the last call.
+    pub(super) fn take_viewport_answers(&self) -> bool {
+        self.cards
+            .state
+            .lock()
+            .is_ok_and(|mut state| std::mem::take(&mut state.viewports_answered) > 0)
+    }
+
+    /// Tell the adapters with the next card where the reader is.
+    pub(super) fn retain_position(&self, identity: &str, offset: usize) {
+        if let Ok(mut state) = self.cards.state.lock() {
+            let positions = &mut state.positions.retain;
+            positions.retain(|(retained, _)| retained != identity);
+            positions.push((identity.to_owned(), offset));
+            if positions.len() > MAX_POSITIONS {
+                positions.remove(0);
+            }
+        }
+    }
+
+    /// Tell the adapters with the next card that the reader is nowhere in particular.
+    pub(super) fn clear_positions(&self) {
+        if let Ok(mut state) = self.cards.state.lock() {
+            state.positions = ContentPositions {
+                clear: true,
+                retain: Vec::new(),
+            };
+        }
     }
 
     /// The invocations whose cards changed since the last call.
@@ -177,9 +282,42 @@ struct State {
     bytes: usize,
     failures: u32,
     warned: bool,
-    /// The card whose payload is with the frontend.
-    rendering: Option<String>,
+    /// What is with the frontend.
+    busy: Option<Work>,
+    /// Input for content and what goes before it, ahead of all that waits.
+    first: VecDeque<Work>,
+    event_answer: Option<Result<VisualEventOutcome, String>>,
+    /// Artifact bytes and viewports, which take turns with the cards.
+    questions: VecDeque<wire::Request>,
+    last: Turn,
+    delivered: Vec<ArtifactAnswer>,
+    viewports: BTreeMap<String, Viewport>,
+    viewports_answered: u32,
+    /// Where the reader moved to since the last card.
+    positions: ContentPositions,
     stopped: bool,
+}
+
+/// One thing that the frontend is given.
+#[derive(Clone)]
+enum Work {
+    Card(String, Arc<VisualRequest>),
+    Question(wire::Request),
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Turn {
+    #[default]
+    Card,
+    Question,
+}
+
+/// What an invocation's adapter says about its viewport.
+#[derive(Default)]
+struct Viewport {
+    /// `None` once what the adapter keeps of the invocation changed.
+    asked: Option<Arc<VisualViewport>>,
+    input: Option<Box<ToolInvocationInput>>,
 }
 
 #[derive(Default)]
@@ -193,6 +331,26 @@ struct Card {
     shown: Option<Shown>,
     /// The adapter that failed on this card.
     failed: Option<String>,
+}
+
+impl Card {
+    /// Whether the card shows content that its adapter named `identity`.
+    fn shows(&self, identity: &str) -> bool {
+        let Some(Shown {
+            visual: Some(visual),
+            ..
+        }) = &self.shown
+        else {
+            return false;
+        };
+        visual.projection.anchors.iter().any(|anchor| {
+            anchor.key == identity
+                || anchor
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| source.identity == identity)
+        })
+    }
 }
 
 /// Tells one request from another without its payload.
@@ -227,25 +385,30 @@ struct Shown {
 }
 
 type Rendered = Result<Option<Box<RenderedVisual>>, String>;
+type Answer = Result<wire::Response, String>;
+
+fn mismatch<T>() -> Result<T, String> {
+    Err("the answer is not that of the question".to_owned())
+}
 
 impl Cards {
-    /// Render waiting payloads with `render`, one at a time, on a thread of their own. Each may
+    /// Give the frontend what waits with `call`, one at a time, on a thread of its own. Each may
     /// take `limit`.
     fn start(
         plugin_id: String,
         limit: Duration,
-        render: impl Fn(Arc<VisualRequest>) -> Rendered + Send + 'static,
+        call: impl Fn(wire::Request) -> Answer + Send + 'static,
         ready: impl Fn() + Send + 'static,
         runtime: &tokio::runtime::Handle,
     ) -> std::io::Result<Arc<Self>> {
-        let (work, jobs) = mpsc::channel::<(Arc<VisualRequest>, oneshot::Sender<Rendered>)>();
+        let (work, jobs) = mpsc::channel::<(wire::Request, oneshot::Sender<Answer>)>();
         // Not one of the runtime's threads: an adapter that never returns would keep the
         // runtime from shutting down.
         std::thread::Builder::new()
             .name("bcode-tui-cards".to_owned())
             .spawn(move || {
                 for (request, answer) in jobs {
-                    let _ = answer.send(render(request));
+                    let _ = answer.send(call(request));
                 }
             })?;
         let cards = Arc::new(Self {
@@ -254,14 +417,13 @@ impl Cards {
         });
         let serving = Arc::clone(&cards);
         runtime.spawn(async move {
-            while let Some((card, request)) = serving.next().await {
-                let asked = (request.adapter.clone(), request.context.width());
-                let (answer, rendered) = oneshot::channel();
+            while let Some(request) = serving.next().await {
+                let (answer, answered) = oneshot::channel();
                 let sent = work.send((request, answer)).is_ok();
-                match tokio::time::timeout(limit, rendered).await {
-                    Ok(Ok(rendered)) if sent => serving.answer(&plugin_id, &card, asked, rendered),
+                match tokio::time::timeout(limit, answered).await {
+                    Ok(Ok(answer)) if sent => serving.answer(&plugin_id, answer),
                     Ok(_) => serving.stop(&plugin_id, "its thread ended"),
-                    Err(_) => serving.stop(&plugin_id, "a card took too long"),
+                    Err(_) => serving.stop(&plugin_id, "it took too long"),
                 }
                 ready();
             }
@@ -318,28 +480,59 @@ impl Cards {
         card_shows
     }
 
-    /// The next payload to render, or `None` once there will be none.
-    async fn next(&self) -> Option<(String, Arc<VisualRequest>)> {
+    /// Let `ask` leave a question, and wake the thread. Returns whether the frontend still runs.
+    fn ask(&self, ask: impl FnOnce(&mut State)) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.stopped {
+            return false;
+        }
+        ask(&mut state);
+        drop(state);
+        self.wake.notify_one();
+        true
+    }
+
+    /// The next request for the frontend, or `None` once there will be none.
+    async fn next(&self) -> Option<wire::Request> {
         loop {
             {
                 let mut state = self.state.lock().ok()?;
                 if state.stopped {
                     return None;
                 }
-                if let Some(next) = state.take_waiting() {
-                    return Some(next);
+                if let Some(work) = state.take_work() {
+                    state.busy = Some(work.clone());
+                    drop(state);
+                    return Some(match work {
+                        Work::Card(_, request) => wire::Request::RenderVisual(request),
+                        Work::Question(request) => request,
+                    });
                 }
             }
             self.wake.notified().await;
         }
     }
 
-    fn answer(&self, plugin_id: &str, card: &str, asked: (String, u16), rendered: Rendered) {
+    /// Take the answer to what is with the frontend.
+    fn answer(&self, plugin_id: &str, answer: Answer) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
         let warned = state.warned;
-        let error = state.answer(card, asked, rendered);
+        let error = match state.busy.take() {
+            Some(Work::Card(card, request)) => {
+                let rendered = answer.and_then(|answer| match answer {
+                    wire::Response::Visual(shown) => Ok(shown),
+                    _ => mismatch(),
+                });
+                let asked = (request.adapter.clone(), request.context.width());
+                state.answer(&card, asked, rendered)
+            }
+            Some(Work::Question(request)) => state.answer_question(request, answer),
+            None => None,
+        };
         let failures = state.failures;
         drop(state);
         if failures >= MAX_FAILURES {
@@ -347,7 +540,7 @@ impl Cards {
         } else if let Some(error) = error
             && !warned
         {
-            tracing::warn!("the frontend of plugin '{plugin_id}' failed to show a card: {error}");
+            tracing::warn!("the frontend of plugin '{plugin_id}' failed on a card: {error}");
         }
     }
 
@@ -360,6 +553,14 @@ impl Cards {
             return;
         }
         let state = &mut *state;
+        let first = std::mem::take(&mut state.first);
+        let questions = std::mem::take(&mut state.questions);
+        let asked = state.busy.take().into_iter().chain(first);
+        for work in asked.chain(questions.into_iter().map(Work::Question)) {
+            if let Work::Question(question) = work {
+                let _ = state.answer_question(question, Err(reason.to_owned()));
+            }
+        }
         state.answered.append(&mut state.left_out);
         let cards = std::mem::take(&mut state.cards);
         state
@@ -381,7 +582,11 @@ impl State {
     #[cfg(test)]
     fn is_settled(&self) -> bool {
         self.stopped
-            || self.rendering.is_none()
+            || self.busy.is_none()
+                && self.first.is_empty()
+                && self.questions.is_empty()
+                && self.delivered.is_empty()
+                && self.event_answer.is_none()
                 && self.waiting.is_empty()
                 && self.answered.is_empty()
                 && self.left_out.is_empty()
@@ -401,7 +606,25 @@ impl State {
         }
     }
 
-    fn take_waiting(&mut self) -> Option<(String, Arc<VisualRequest>)> {
+    /// The next thing for the frontend: input, and after that bytes and cards in turn.
+    fn take_work(&mut self) -> Option<Work> {
+        if let Some(first) = self.first.pop_front() {
+            return Some(first);
+        }
+        if self.last == Turn::Question
+            && let Some(work) = self.take_waiting()
+        {
+            self.last = Turn::Card;
+            return Some(work);
+        }
+        if let Some(question) = self.questions.pop_front() {
+            self.last = Turn::Question;
+            return Some(Work::Question(question));
+        }
+        self.take_waiting()
+    }
+
+    fn take_waiting(&mut self) -> Option<Work> {
         loop {
             let oldest = self.oldest_next;
             self.oldest_next = !oldest;
@@ -410,15 +633,133 @@ impl State {
             } else {
                 self.waiting.pop_back()
             }?;
-            if let Some(request) = self
-                .cards
-                .get_mut(&card)
-                .and_then(|entry| entry.wanted.take())
-            {
-                self.rendering = Some(card.clone());
-                return Some((card, request));
+            if let Some(work) = self.take_card(card) {
+                return Some(work);
             }
         }
+    }
+
+    fn take_card(&mut self, card: String) -> Option<Work> {
+        let mut request = self.cards.get_mut(&card)?.wanted.take()?;
+        Arc::make_mut(&mut request).positions = std::mem::take(&mut self.positions);
+        Some(Work::Card(card, request))
+    }
+
+    /// Let `event` go first, behind the bytes and payloads that its content is still to get.
+    fn offer(&mut self, event: Arc<VisualEvent>) {
+        let showing: Vec<(String, String)> = self
+            .cards
+            .iter()
+            .filter(|(_, card)| card.shows(&event.identity))
+            .map(|(id, card)| (id.clone(), card.invocation.clone()))
+            .collect();
+        for question in std::mem::take(&mut self.questions) {
+            let before = matches!(&question, wire::Request::VisualArtifact { chunk, .. }
+                if showing.iter().any(|(_, invocation)| *invocation == chunk.tool_call_id));
+            if before {
+                self.first.push_back(Work::Question(question));
+            } else {
+                self.questions.push_back(question);
+            }
+        }
+        for (card, _) in showing {
+            let work = self.take_card(card);
+            self.first.extend(work);
+        }
+        let event = wire::Request::VisualEvent(event);
+        self.first.push_back(Work::Question(event));
+    }
+
+    /// Keep what the frontend answered to `question`. Returns the error if it failed. That an
+    /// adapter refuses bytes is no failure of the frontend.
+    fn answer_question(&mut self, question: wire::Request, answer: Answer) -> Option<String> {
+        let failed = answer.as_ref().err().cloned();
+        match question {
+            wire::Request::VisualEvent(event) => {
+                let outcome = answer.and_then(|answer| match answer {
+                    wire::Response::VisualEvent(outcome) => Ok(outcome),
+                    _ => mismatch(),
+                });
+                if outcome == Ok(VisualEventOutcome::Handled) {
+                    self.content_changed(&event.identity);
+                }
+                self.event_answer = Some(outcome);
+            }
+            wire::Request::VisualArtifact { chunk, .. } => {
+                let taken = answer.and_then(|answer| match answer {
+                    wire::Response::VisualArtifact(taken) => taken,
+                    _ => mismatch(),
+                });
+                if taken == Ok(true) {
+                    self.invocation_changed(&chunk.tool_call_id);
+                }
+                self.delivered.push((chunk, taken));
+            }
+            wire::Request::VisualViewport(viewport) => {
+                if let Some(entry) = self.viewports.get_mut(&viewport.invocation_id)
+                    && entry.asked.as_ref() == Some(&viewport)
+                    && let Ok(wire::Response::VisualViewport(input)) = answer
+                {
+                    entry.input = input;
+                    self.viewports_answered += 1;
+                }
+            }
+            _ => {}
+        }
+        if failed.is_some() {
+            self.failures += 1;
+            self.warned = true;
+        } else {
+            self.failures = 0;
+        }
+        failed
+    }
+
+    /// What the adapters keep of `invocation` changed: its cards are out of date.
+    fn invocation_changed(&mut self, invocation: &str) {
+        for card in self.cards.values_mut() {
+            if card.invocation == invocation {
+                card.asked = None;
+            }
+        }
+        if let Some(viewport) = self.viewports.get_mut(invocation) {
+            viewport.asked = None;
+        }
+        self.answered.insert(invocation.to_owned());
+    }
+
+    /// What an adapter keeps of its content `identity` changed.
+    fn content_changed(&mut self, identity: &str) {
+        let showing: BTreeSet<String> = self
+            .cards
+            .values()
+            .filter(|card| card.shows(identity))
+            .map(|card| card.invocation.clone())
+            .collect();
+        for invocation in showing {
+            self.invocation_changed(&invocation);
+        }
+    }
+
+    /// The input for `viewport`, as far as the frontend said yet. Asks it if it was not asked.
+    fn viewport(&mut self, viewport: VisualViewport) -> Option<ToolInvocationInput> {
+        if self.viewports.len() >= MAX_VIEWPORTS
+            && !self.viewports.contains_key(&viewport.invocation_id)
+        {
+            self.viewports.clear();
+        }
+        let entry = self
+            .viewports
+            .entry(viewport.invocation_id.clone())
+            .or_default();
+        if entry.asked.as_deref() != Some(&viewport) {
+            let viewport = Arc::new(viewport);
+            entry.asked = Some(Arc::clone(&viewport));
+            entry.input = None;
+            self.questions
+                .push_back(wire::Request::VisualViewport(viewport));
+        }
+        entry.input.as_deref().cloned()
     }
 
     /// Keep what the frontend's `adapter` answered for `card` at `width`. Returns the error of
@@ -429,7 +770,6 @@ impl State {
         (adapter, width): (String, u16),
         rendered: Rendered,
     ) -> Option<String> {
-        self.rendering = None;
         let mut failed = None;
         if let Some(entry) = self.cards.get_mut(card) {
             self.bytes -= entry.shown.take().map_or(0, |shown| shown.bytes);

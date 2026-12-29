@@ -892,13 +892,16 @@ impl PluginTuiPresentation {
         let Some((plugin, identity)) = identity.split_once(':') else {
             return;
         };
-        if let Some(registry) = self.registry(plugin) {
+        if let Some(cards) = self.remote_frontends.visuals(plugin) {
+            cards.retain_position(identity, offset);
+        } else if let Some(registry) = self.registry(plugin) {
             registry.retain_visual_content_position(identity, offset);
         }
     }
 
     /// Clear native restoration requests when resuming bottom-follow.
     pub fn clear_content_positions(&self) {
+        self.remote_frontends.clear_visual_positions();
         for selected in self.selected_frontends.values() {
             if let Ok(registry) = selected.registry() {
                 registry.clear_visual_content_positions();
@@ -1012,6 +1015,47 @@ impl PluginTuiPresentation {
                     after = Some(page.next?);
                 }
             })
+    }
+
+    /// Whether installed frontends answered for every card, and the host took the answers.
+    #[cfg(test)]
+    pub fn cards_are_settled(&self) -> bool {
+        self.remote_frontends.visuals_are_settled()
+    }
+
+    /// Whether a loaded frontend shows the content `identity`, and so answers for its input
+    /// later ([`Self::offer_content_event`]).
+    pub fn answers_content_later(&self, identity: &str) -> bool {
+        identity
+            .split_once(':')
+            .is_some_and(|(plugin, _)| self.remote_frontends.visuals(plugin).is_some())
+    }
+
+    /// Ask the loaded frontend that shows `identity` about `event`, one at a time.
+    /// [`Self::take_content_answer`] says what it made of it. With `input_only`, the host has a
+    /// use of its own for the event, unless it is input for the running invocation. Returns
+    /// `false` if there will be no answer.
+    #[must_use]
+    pub fn offer_content_event(
+        &self,
+        identity: &str,
+        event: &bmux_tui::event::Event,
+        host: &dyn bcode_plugin_sdk::tui::PluginTuiHost,
+        input_only: bool,
+    ) -> bool {
+        identity.split_once(':').is_some_and(|(plugin, identity)| {
+            self.remote_frontends
+                .visuals(plugin)
+                .is_some_and(|cards| cards.offer(identity, event, host, input_only))
+        })
+    }
+
+    /// What the loaded frontend made of the offered event, once it answered. An error says that
+    /// it is gone and took nothing.
+    pub fn take_content_answer(
+        &self,
+    ) -> Option<Result<bcode_plugin_sdk::tui::portable::VisualEventOutcome, String>> {
+        self.remote_frontends.take_event_answer()
     }
 
     /// Send local input to a targeted visual; never to its running invocation.
@@ -1611,6 +1655,14 @@ impl PluginTuiPresentation {
         let Some(route) = self.visual_route(schema, schema_version, producer) else {
             return false;
         };
+        if let Some(cards) = self.remote_cards(&route) {
+            return cards.accepts(
+                &route.adapter_id,
+                &route.schema,
+                reference_key,
+                content_type,
+            );
+        }
         self.registry(&route.plugin_id).is_some_and(|registry| {
             registry
                 .visual_adapters()
@@ -1688,6 +1740,15 @@ impl PluginTuiPresentation {
         viewport: bmux_tui::geometry::Size,
     ) -> Option<bcode_tool::ToolInvocationInput> {
         let route = self.visual_route(schema, schema_version, Some(producer))?;
+        if let Some(cards) = self.remote_cards(&route) {
+            return cards.viewport_input(bcode_plugin_sdk::tui::portable::VisualViewport {
+                adapter: route.adapter_id,
+                invocation_id: invocation_id.to_owned(),
+                schema: schema.to_owned(),
+                columns: viewport.width,
+                rows: viewport.height,
+            });
+        }
         self.registry(&route.plugin_id)?.visual_viewport_input(
             &route.adapter_id,
             invocation_id,
@@ -1695,6 +1756,12 @@ impl PluginTuiPresentation {
             viewport.width,
             viewport.height,
         )
+    }
+
+    /// Whether a loaded frontend answered for a viewport since the last call. Then
+    /// [`Self::viewport_input`] may have more to say.
+    pub fn take_viewport_answers(&self) -> bool {
+        self.remote_frontends.take_viewport_answers()
     }
 
     /// Surface an artifact lookup failure even when no bytes reached an adapter.
@@ -1731,17 +1798,27 @@ impl PluginTuiPresentation {
 
     /// Deliver opaque artifact bytes to the retained adapter selected by generic routing metadata.
     ///
-    /// Returns `false` when the chunk was not taken: no route accepts it, or the adapter
-    /// declines it.
+    /// The adapter declines it also when no route accepts it. That of a loaded frontend answers
+    /// later ([`Self::take_artifact_answers`]).
     ///
     /// # Errors
     ///
     /// Returns an error when the owning adapter rejects the chunk.
-    pub fn deliver_artifact_chunk(&self, chunk: &PluginTuiArtifactChunk) -> Result<bool, String> {
+    pub fn deliver_artifact_chunk(
+        &self,
+        chunk: &PluginTuiArtifactChunk,
+    ) -> Result<ArtifactDelivery, String> {
         let producer = Some(chunk.producer_plugin_id.as_str());
         let Some(route) = self.visual_route(&chunk.schema, chunk.schema_version, producer) else {
-            return Ok(false);
+            return Ok(ArtifactDelivery::Declined);
         };
+        if let Some(cards) = self.remote_cards(&route) {
+            return Ok(if cards.deliver(&route.adapter_id, chunk) {
+                ArtifactDelivery::Pending
+            } else {
+                ArtifactDelivery::Declined
+            });
+        }
         if let Some(registry) = self.registry(&route.plugin_id)
             && registry.supports_visual_adapter(&route.adapter_id, &route.schema)
         {
@@ -1775,10 +1852,30 @@ impl PluginTuiPresentation {
             if delivered {
                 self.mark_visual_dirty(&chunk.tool_call_id);
             }
-            return Ok(delivered);
+            return Ok(if delivered {
+                ArtifactDelivery::Taken
+            } else {
+                ArtifactDelivery::Declined
+            });
         }
-        Ok(false)
+        Ok(ArtifactDelivery::Declined)
     }
+
+    /// What adapters of loaded frontends did with the bytes that waited for them.
+    pub fn take_artifact_answers(&self) -> Vec<visuals::ArtifactAnswer> {
+        self.remote_frontends.take_artifact_answers()
+    }
+}
+
+/// What an adapter did with artifact bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactDelivery {
+    /// It took them.
+    Taken,
+    /// It takes none of this artifact.
+    Declined,
+    /// It answers later.
+    Pending,
 }
 
 const fn manifest_render_mode(
@@ -1972,6 +2069,8 @@ type = "native"
 abi_version = 5
 library = "libfixture_test.dylib"
 "#;
+
+    const FIXTURE_ID: &str = "test.fixture";
 
     fn fixture_plugin() -> StaticBundledPlugin {
         StaticBundledPlugin::from_definition(FIXTURE_MANIFEST, fixture_definition)
@@ -4624,7 +4723,7 @@ library = "libcomposer_fixture.dylib"
         let mut bytes = std::fs::read(&commit.path).expect("recording prefix");
         bytes.truncate(usize::try_from(commit.committed_bytes).expect("committed length"));
         bytes.drain(..usize::try_from(previous_bytes).expect("offset"));
-        assert!(
+        assert_eq!(
             presentation
                 .deliver_artifact_chunk(&PluginTuiArtifactChunk {
                     tool_call_id: "shell-call".to_owned(),
@@ -4642,8 +4741,8 @@ library = "libcomposer_fixture.dylib"
                     finalized: commit.finalized,
                     bytes,
                 })
-                .expect("deliver growing artifact chunk")
-        );
+                .expect("deliver growing artifact chunk"),
+ ArtifactDelivery::Taken);
         assert_eq!(presentation.visual_revision("shell-call"), revision);
         assert_eq!(
             presentation.drain_dirty_visuals(),
@@ -4821,7 +4920,7 @@ library = "libcomposer_fixture.dylib"
             Some("text/plain"),
         ));
 
-        assert!(
+        assert_eq!(
             presentation
                 .deliver_artifact_chunk(&PluginTuiArtifactChunk {
                     tool_call_id: "call-owner".to_owned(),
@@ -4839,8 +4938,8 @@ library = "libcomposer_fixture.dylib"
                     finalized: false,
                     bytes: b"abc".to_vec(),
                 })
-                .expect("deliver owned artifact chunk")
-        );
+                .expect("deliver owned artifact chunk"),
+ ArtifactDelivery::Taken);
         assert_eq!(presentation.visual_revision("call-owner"), 1);
         assert_eq!(presentation.visual_revision("call-other"), 0);
         assert_eq!(
@@ -4877,7 +4976,7 @@ library = "libcomposer_fixture.dylib"
 
         let first = presentation.registry("bcode.shell").expect("registry");
         assert_eq!(presentation.revision(), 0);
-        assert!(
+        assert_eq!(
             presentation
                 .deliver_artifact_chunk(&PluginTuiArtifactChunk {
                     tool_call_id: "call".to_owned(),
@@ -4893,7 +4992,8 @@ library = "libcomposer_fixture.dylib"
                     finalized: false,
                     bytes: b"abc".to_vec(),
                 })
-                .expect("deliver artifact chunk")
+                .expect("deliver artifact chunk"),
+            ArtifactDelivery::Taken
         );
         assert_eq!(presentation.revision(), 0);
         assert_eq!(presentation.visual_revision("call"), 1);

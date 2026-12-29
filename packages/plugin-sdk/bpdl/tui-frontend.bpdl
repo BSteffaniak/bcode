@@ -18,7 +18,8 @@
 /// Version 8 carries what a frontend registers besides surfaces and commands: the status
 /// report of the shown session, the grammars of its composer contributors, and surfaces that
 /// present a durable interaction. Version 9 carries its visual adapters: what the transcript
-/// shows of a tool, in one answer per card.
+/// shows of a tool, in one answer per card, and what the adapters get for it: artifact bytes,
+/// input and the space of a running invocation.
 plugin bcode.tui_frontend version 1;
 
 import composer = bcode.composer;
@@ -341,6 +342,100 @@ interface tui-frontend {
         streaming_live: streaming-live?,
         /// Key labels of actions: scope, action id and the keys bound to it.
         labels: list<tuple<string, string, list<string>>>,
+        /// Whether what earlier requests said of where the reader is no longer holds.
+        clear_positions: bool,
+        /// Where the reader has moved to since the last request, oldest first. An adapter that
+        /// shows a part of its content shows the part around them.
+        positions: list<content-position>,
+    }
+
+    /// A place in the content of a visual.
+    @strict
+    record content-position {
+        /// Source identity, as the adapter named it.
+        identity: string,
+        /// Offset in that source.
+        offset: u64,
+    }
+
+    /// Bytes of an artifact for a visual adapter.
+    @strict
+    record visual-artifact-request {
+        /// The visual adapter.
+        adapter: string,
+        /// The tool call that the artifact belongs to.
+        tool_call_id: string,
+        /// The artifact.
+        artifact_id: string,
+        /// Key of the artifact reference.
+        reference_key: string,
+        /// The plugin that produced it.
+        producer_plugin_id: string,
+        /// Schema of the payload that has the reference.
+        schema: string,
+        /// Version of that schema.
+        schema_version: u32,
+        /// Media type of the bytes.
+        content_type: string?,
+        /// Position of the bytes in the artifact.
+        offset: u64,
+        /// Size of the artifact.
+        total_bytes: u64,
+        /// Revision of the artifact.
+        revision: u64,
+        /// Whether the artifact is complete.
+        finalized: bool,
+        /// The bytes, which follow those delivered before.
+        bytes: bytes,
+    }
+
+    /// What an adapter did with bytes of an artifact.
+    variant visual-artifact-result {
+        /// It took them; the next ones may follow.
+        taken,
+        /// It takes none of this artifact.
+        declined,
+        /// They were wrong, for this reason. No more of the artifact follow.
+        refused(string),
+    }
+
+    /// Input for the content of a visual that the user works with.
+    @strict
+    record visual-event-request {
+        /// The content, by the source identity or anchor that the adapter gave it.
+        identity: string,
+        /// BMUX terminal input.
+        event: tui_input.event,
+        /// Host intent resolved before delivery.
+        bindings: bindings,
+        /// Whether the host has a use of its own for the event, unless it is input for the
+        /// running invocation.
+        input_only: bool,
+    }
+
+    /// What an adapter made of input.
+    variant visual-event-result {
+        /// Nothing: the event goes on to the host.
+        ignored,
+        /// The content changed.
+        handled,
+        /// Input for the running invocation (a `ToolInvocationInput`), which the host sends.
+        input(json),
+    }
+
+    /// The space that the host has for a running invocation.
+    @strict
+    record visual-viewport-request {
+        /// The visual adapter.
+        adapter: string,
+        /// The invocation.
+        invocation_id: string,
+        /// Schema of the payload shown for it.
+        schema: string,
+        /// Columns.
+        columns: u16,
+        /// Rows.
+        rows: u16,
     }
 
     /// How a visual's rows sit in the host's chrome.
@@ -520,4 +615,17 @@ interface tui-frontend {
     /// What a visual adapter shows of one payload. Absent if it does not show such a payload.
     /// It needs no surface and does not wait for one.
     command render-visual(request: visual-request) -> visual?;
+
+    /// Deliver bytes of an artifact to a visual adapter that takes them. What the adapter shows
+    /// of the tool call is out of date once it took them. Like `visual-event` and
+    /// `visual-viewport`, it needs no surface and does not wait for one; hosts send these and
+    /// `render-visual` one after the other.
+    command visual-artifact(request: visual-artifact-request) -> visual-artifact-result;
+
+    /// Deliver input to the content of a visual.
+    command visual-event(request: visual-event-request) -> visual-event-result;
+
+    /// The input that tells a running invocation of the space it has (a `ToolInvocationInput`),
+    /// if it needs any.
+    command visual-viewport(request: visual-viewport-request) -> json?;
 }

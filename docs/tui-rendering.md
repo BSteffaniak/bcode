@@ -424,6 +424,14 @@ typing, and typing ends with the command. A row under the command says when keys
 adapter makes the input through `PluginTuiVisualAdapter::content_invocation_input`; the host
 sends it in order on one connection.
 
+An installed frontend decides about one key, paste or click at a time (`visual-event`). What comes
+after it waits in the TUI, except for scrolling and pointer motion, and is routed again in its order
+once the answer is there. So no key overtakes another, and keys that follow the end of the command
+go to the composer as they do for a bundled frontend: the adapter gets the last bytes and payload of
+its card before the key. If a dialog, another session or a reloaded configuration takes over the
+input meanwhile, what waits is dropped and never reaches it. If the frontend stops, the TUI says that
+the last input was not sent.
+
 Native shell selection uses BMUX cell geometry and UTF-8 source bytes, not painted-row offsets.
 Soft wraps share one logical-line identity; hard-line transitions insert newlines. Clipped wide
 screen fragments are not selectable. The host retains bounded source text with successful
@@ -489,6 +497,9 @@ thread of its own (`render-visual` of `tui-frontend/v9`), and neither layout nor
 
 * Until the first answer a card is one row, always the same. After that it keeps its last answer,
   cut to a new width at once, until the next one. This spans a tool's draft, request and result.
+* Input for a card goes first, then artifact bytes and cards in turn. The next bytes of an artifact are
+  only fetched once the adapter took the last ones. After a reloaded configuration, adapters start
+  without any bytes and get them all again.
 * A newer payload of a card replaces one that still waits. Answers that are out of date by then are
   shown, so streaming output moves. Waiting cards take turns, newest and oldest first.
 * A card may take 5 s. A frontend that takes longer, or fails four times in a row, renders no more

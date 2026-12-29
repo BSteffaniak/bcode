@@ -131,6 +131,9 @@ impl Request {
             Self::ReportStatus { .. } => contract::OP_REPORT_STATUS,
             Self::ActivateComposer { .. } => contract::OP_ACTIVATE_COMPOSER,
             Self::RenderVisual(_) => contract::OP_RENDER_VISUAL,
+            Self::VisualArtifact { .. } => contract::OP_VISUAL_ARTIFACT,
+            Self::VisualEvent(_) => contract::OP_VISUAL_EVENT,
+            Self::VisualViewport(_) => contract::OP_VISUAL_VIEWPORT,
         }
     }
 
@@ -290,6 +293,34 @@ impl Request {
                     request: visual::request(request)?,
                 },
             ),
+            Self::VisualArtifact { adapter, chunk } => {
+                endpoint_extension_call::<client::VisualArtifactEndpoint>(
+                    &client::VisualArtifactRequest {
+                        request: visual::artifact(adapter, chunk),
+                    },
+                )
+            }
+            Self::VisualEvent(event) => endpoint_extension_call::<client::VisualEventEndpoint>(
+                &client::VisualEventRequest {
+                    request: contract::VisualEventRequest {
+                        identity: event.identity.clone(),
+                        event: event.event.clone().into(),
+                        bindings: self::bindings(&event.bindings),
+                        input_only: event.input_only,
+                    },
+                },
+            ),
+            Self::VisualViewport(viewport) => endpoint_extension_call::<
+                client::VisualViewportEndpoint,
+            >(&client::VisualViewportRequest {
+                request: contract::VisualViewportRequest {
+                    adapter: viewport.adapter.clone(),
+                    invocation_id: viewport.invocation_id.clone(),
+                    schema: viewport.schema.clone(),
+                    columns: viewport.columns,
+                    rows: viewport.rows,
+                },
+            }),
         }
     }
 
@@ -392,13 +423,50 @@ impl Request {
             Some(Self::ActivateComposer {
                 document: std::sync::Arc::new(call.document.into()),
             })
-        } else if is(contract::OP_RENDER_VISUAL) {
+        } else {
+            Self::decode_interaction(operation, frame)
+                .or_else(|| Self::decode_visual(operation, frame))
+        }
+    }
+
+    /// The calls about visuals.
+    fn decode_visual(operation: &str, frame: &[u8]) -> Option<Self> {
+        let is = |endpoint: bmux_plugin_sdk::OperationId| operation == endpoint.as_str();
+        if is(contract::OP_RENDER_VISUAL) {
             let call = decoded::<client::RenderVisualEndpoint>(frame)?;
             Some(Self::RenderVisual(std::sync::Arc::new(
                 visual::from_request(call.request)?,
             )))
+        } else if is(contract::OP_VISUAL_ARTIFACT) {
+            let call = decoded::<client::VisualArtifactEndpoint>(frame)?;
+            let (adapter, chunk) = visual::from_artifact(call.request);
+            Some(Self::VisualArtifact {
+                adapter,
+                chunk: std::sync::Arc::new(chunk),
+            })
+        } else if is(contract::OP_VISUAL_EVENT) {
+            let call = decoded::<client::VisualEventEndpoint>(frame)?.request;
+            Some(Self::VisualEvent(std::sync::Arc::new(
+                visual::VisualEvent {
+                    identity: call.identity,
+                    event: call.event.into(),
+                    bindings: from_bindings(call.bindings),
+                    input_only: call.input_only,
+                },
+            )))
+        } else if is(contract::OP_VISUAL_VIEWPORT) {
+            let call = decoded::<client::VisualViewportEndpoint>(frame)?.request;
+            Some(Self::VisualViewport(std::sync::Arc::new(
+                visual::VisualViewport {
+                    adapter: call.adapter,
+                    invocation_id: call.invocation_id,
+                    schema: call.schema,
+                    columns: call.columns,
+                    rows: call.rows,
+                },
+            )))
         } else {
-            Self::decode_interaction(operation, frame)
+            None
         }
     }
 
@@ -559,8 +627,6 @@ impl Response {
     /// encoded.
     pub fn frame(&self, operation: &str) -> PluginResult<Vec<u8>> {
         let is = |endpoint: bmux_plugin_sdk::OperationId| operation == endpoint.as_str();
-        let mismatch =
-            || PluginCommandError::failed("frontend response does not answer its operation");
         match self {
             Self::Descriptor(descriptor) if is(contract::OP_DESCRIBE) => {
                 endpoint_extension_response::<client::DescribeEndpoint>(&declaration(descriptor)?)
@@ -637,11 +703,6 @@ impl Response {
                         .collect(),
                 )
             }
-            Self::Visual(shown) if is(contract::OP_RENDER_VISUAL) => {
-                endpoint_extension_response::<client::RenderVisualEndpoint>(
-                    &shown.as_deref().map(visual::visual).transpose()?,
-                )
-            }
             Self::Applied
                 if is(contract::OP_UPDATE)
                     || is(contract::OP_SHOW_INTERACTION)
@@ -653,7 +714,37 @@ impl Response {
                 // Each of these operations answers `unit`; its frame is the same.
                 endpoint_extension_response::<client::UpdateEndpoint>(&())
             }
-            _ => Err(mismatch()),
+            _ => self.visual_frame(operation),
+        }
+    }
+
+    /// The answers about visuals, for `operation`.
+    fn visual_frame(&self, operation: &str) -> PluginResult<Vec<u8>> {
+        let is = |endpoint: bmux_plugin_sdk::OperationId| operation == endpoint.as_str();
+        match self {
+            Self::Visual(shown) if is(contract::OP_RENDER_VISUAL) => {
+                endpoint_extension_response::<client::RenderVisualEndpoint>(
+                    &shown.as_deref().map(visual::visual).transpose()?,
+                )
+            }
+            Self::VisualArtifact(taken) if is(contract::OP_VISUAL_ARTIFACT) => {
+                endpoint_extension_response::<client::VisualArtifactEndpoint>(
+                    &visual::artifact_result(taken),
+                )
+            }
+            Self::VisualEvent(outcome) if is(contract::OP_VISUAL_EVENT) => {
+                endpoint_extension_response::<client::VisualEventEndpoint>(&visual::event_result(
+                    outcome,
+                )?)
+            }
+            Self::VisualViewport(input) if is(contract::OP_VISUAL_VIEWPORT) => {
+                endpoint_extension_response::<client::VisualViewportEndpoint>(
+                    &input.as_deref().map(json).transpose()?,
+                )
+            }
+            _ => Err(PluginCommandError::failed(
+                "frontend response does not answer its operation",
+            )),
         }
     }
 
@@ -733,13 +824,6 @@ impl Response {
                     .map(|(kind, activation)| (kind, activation.into()))
                     .collect(),
             ))
-        } else if is(contract::OP_RENDER_VISUAL) {
-            Ok(Self::Visual(
-                match answer::<client::RenderVisualEndpoint>(frame)? {
-                    Some(shown) => Some(Box::new(visual::from_visual(shown).ok_or_else(invalid)?)),
-                    None => None,
-                },
-            ))
         } else if is(contract::OP_UPDATE)
             || is(contract::OP_SHOW_INTERACTION)
             || is(contract::OP_NAVIGATION_FINISHED)
@@ -748,6 +832,37 @@ impl Response {
             || is(contract::OP_RUN_COMMAND)
         {
             answer::<client::UpdateEndpoint>(frame).map(|()| Self::Applied)
+        } else {
+            Self::decode_visual(operation, frame)
+        }
+    }
+
+    /// The answers about visuals.
+    fn decode_visual(operation: &str, frame: &[u8]) -> PluginResult<Self> {
+        let is = |endpoint: bmux_plugin_sdk::OperationId| operation == endpoint.as_str();
+        let invalid = || PluginCommandError::failed("invalid selected frontend response");
+        if is(contract::OP_RENDER_VISUAL) {
+            Ok(Self::Visual(
+                match answer::<client::RenderVisualEndpoint>(frame)? {
+                    Some(shown) => Some(Box::new(visual::from_visual(shown).ok_or_else(invalid)?)),
+                    None => None,
+                },
+            ))
+        } else if is(contract::OP_VISUAL_ARTIFACT) {
+            Ok(Self::VisualArtifact(visual::from_artifact_result(
+                answer::<client::VisualArtifactEndpoint>(frame)?,
+            )))
+        } else if is(contract::OP_VISUAL_EVENT) {
+            let outcome = answer::<client::VisualEventEndpoint>(frame)?;
+            Ok(Self::VisualEvent(
+                visual::from_event_result(outcome).ok_or_else(invalid)?,
+            ))
+        } else if is(contract::OP_VISUAL_VIEWPORT) {
+            Ok(Self::VisualViewport(
+                answer::<client::VisualViewportEndpoint>(frame)?
+                    .map(read)
+                    .transpose()?,
+            ))
         } else {
             Err(invalid())
         }

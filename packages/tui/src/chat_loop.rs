@@ -5246,6 +5246,9 @@ pub fn apply_config_result(
                             .set_status(format!("plugin keymap unavailable: {error}"));
                     }
                     chat.app.set_plugin_presentation(Arc::new(presentation));
+                    if let Some(stream) = &mut loop_state.artifact_stream {
+                        stream.restart();
+                    }
                 }
                 Err(error) => {
                     settings.keymap.integrate_contributors(Err(
@@ -7991,8 +7994,37 @@ fn handle_artifact_completion(
             |presentation| presentation.deliver_artifact_chunk(chunk),
         )
     });
+    settle_artifacts(presentation, stream) || changed
+}
+
+/// Take what adapters of loaded frontends did with artifact bytes, and whether they answered
+/// for viewports. Returns whether what cards show changed.
+pub fn take_frontend_artifact_answers(chat: &ActiveChat, loop_state: &mut ChatLoopState) -> bool {
+    let Some(presentation) = chat.app.plugin_presentation() else {
+        return false;
+    };
+    if presentation.take_viewport_answers() {
+        loop_state.viewport_input_retry_at = Instant::now();
+    }
+    let answers = presentation.take_artifact_answers();
+    let Some(stream) = &mut loop_state.artifact_stream else {
+        return false;
+    };
+    let mut changed = false;
+    for (chunk, taken) in answers {
+        changed |= stream.handle_answer(&chunk, taken);
+        changed |= settle_artifacts(Some(presentation), stream);
+    }
+    changed
+}
+
+/// Bring the notes of failed recordings up to date. Returns whether there are any.
+fn settle_artifacts(
+    presentation: Option<&super::plugin_tui::PluginTuiPresentation>,
+    stream: &ArtifactStreamCoordinator,
+) -> bool {
     let failures = stream.failed_invocations();
-    if let Some(presentation) = presentation.as_ref() {
+    if let Some(presentation) = presentation {
         for invocation_id in stream.recovered_invocations() {
             presentation.clear_artifact_failure(&invocation_id);
         }
@@ -8000,7 +8032,7 @@ fn handle_artifact_completion(
             presentation.mark_artifact_unavailable(invocation_id);
         }
     }
-    changed || !failures.is_empty()
+    !failures.is_empty()
 }
 
 fn absorb_session_stream_update(

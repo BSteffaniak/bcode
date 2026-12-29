@@ -20,19 +20,30 @@ use std::time::Duration;
 
 /// The presentation of a bundled plugin, its frontend from `artifact` if `installed`.
 fn plugin(plugin: StaticBundledPlugin, artifact: &str, installed: bool) -> PluginTuiPresentation {
+    plugin_beside(plugin, artifact, installed, None)
+}
+
+/// [`plugin`], with the bundled plugin `other` in the same presentation.
+fn plugin_beside(
+    plugin: StaticBundledPlugin,
+    artifact: &str,
+    installed: bool,
+    other: Option<StaticBundledPlugin>,
+) -> PluginTuiPresentation {
+    let plugins: Vec<_> = std::iter::once(plugin).chain(other).collect();
     if !installed {
-        return super::fixture::presentation(&[plugin]);
+        return super::fixture::presentation(&plugins);
     }
     let artifact = std::env::var_os(artifact)
         .unwrap_or_else(|| panic!("package the plugin fixtures, which sets {artifact}"))
         .into();
     let selection = bcode_plugin::PluginSelection::all_enabled();
-    let runtime = super::fixture::runtime(&selection, &[plugin]).expect("backend");
+    let runtime = super::fixture::runtime(&selection, &plugins).expect("backend");
     let manifest = runtime
         .registry()
         .manifests()
         .values()
-        .next()
+        .find(|manifest| other.is_none() || manifest.id != FIXTURE_ID)
         .expect("a manifest")
         .clone();
     let config = super::fixture::config(&manifest.id);
@@ -61,6 +72,39 @@ pub fn git(installed: bool) -> PluginTuiPresentation {
     plugin(bundled, "BCODE_GIT_FRONTEND_ARTIFACT", installed)
 }
 
+fn shell_plugin() -> StaticBundledPlugin {
+    StaticBundledPlugin::from_definition(
+        include_str!("../../../../../plugins/shell-plugin/bcode-plugin.toml"),
+        bcode_shell_plugin::plugin_definition,
+    )
+}
+
+/// The shell plugin's own frontend, from its dynamic library if `installed`.
+pub fn shell(installed: bool) -> PluginTuiPresentation {
+    plugin(shell_plugin(), "BCODE_SHELL_FRONTEND_ARTIFACT", installed)
+}
+
+fn filesystem(installed: bool) -> PluginTuiPresentation {
+    let bundled = StaticBundledPlugin::from_definition(
+        include_str!("../../../../../plugins/filesystem-plugin/bcode-plugin.toml"),
+        bcode_filesystem_plugin::plugin_definition,
+    );
+    plugin(bundled, "BCODE_FILESYSTEM_FRONTEND_ARTIFACT", installed)
+}
+
+/// [`shell`], beside a bundled plugin whose frontend is `other`.
+pub fn shell_beside(installed: bool, other: PluginTuiRegistry) -> PluginTuiPresentation {
+    let artifact = "BCODE_SHELL_FRONTEND_ARTIFACT";
+    let fixture = Some(fixture_plugin());
+    let presentation = plugin_beside(shell_plugin(), artifact, installed, fixture);
+    presentation
+        .registries
+        .lock()
+        .unwrap()
+        .insert(FIXTURE_ID.to_owned(), Arc::new(other));
+    presentation
+}
+
 /// Whether a card of `text` waits for its frontend.
 fn waits(text: &str) -> bool {
     text.lines().any(|line| line.trim() == "\u{2026}")
@@ -74,6 +118,42 @@ struct Transcript {
     region: Rect,
     presentation: Arc<PluginTuiPresentation>,
     now: Instant,
+}
+
+/// Hand `chunk` to its adapter, and what it did with it.
+async fn deliver(
+    presentation: &PluginTuiPresentation,
+    chunk: &PluginTuiArtifactChunk,
+) -> Result<bool, String> {
+    let delivery = presentation.deliver_artifact_chunk(chunk)?;
+    if delivery != ArtifactDelivery::Pending {
+        return Ok(delivery == ArtifactDelivery::Taken);
+    }
+    loop {
+        if let Some((answered, taken)) = presentation.take_artifact_answers().pop() {
+            assert_eq!(*answered, *chunk);
+            return taken;
+        }
+        answered(presentation).await;
+    }
+}
+
+/// The input that tells the shell command `call` of a viewport.
+async fn viewport_input(
+    presentation: &PluginTuiPresentation,
+    call: &str,
+    width: u16,
+) -> Option<serde_json::Value> {
+    let schema = "bcode.tool.request.shell.run";
+    let viewport = bmux_tui::geometry::Size { width, height: 9 };
+    loop {
+        let input = presentation.viewport_input(call, "bcode.shell", schema, 1, viewport);
+        if input.is_some() || presentation.cards_are_settled() {
+            return input.map(|input| input.payload);
+        }
+        answered(presentation).await;
+        let _ = presentation.take_viewport_answers();
+    }
 }
 
 impl Transcript {
@@ -117,7 +197,7 @@ impl Transcript {
     async fn settle(&mut self) {
         loop {
             let _ = self.frame();
-            if self.presentation.remote_frontends.visuals_are_settled() {
+            if self.presentation.cards_are_settled() {
                 return;
             }
             answered(&self.presentation).await;
@@ -289,6 +369,47 @@ async fn git_cards_look_the_same_bundled_and_installed() {
     }
 }
 
+/// The recording of a command that shows `output` and ends, in two parts.
+pub fn recording(call: &str, output: &str) -> [PluginTuiArtifactChunk; 2] {
+    let root = tempfile::tempdir().unwrap();
+    // The bytes of a finished recording, and how many there were at its start.
+    let recorded = |output: &[u8]| {
+        let path = root.path().join("command.bcsr");
+        let mut writer =
+            bcode_shell_plugin::recording::ShellRecordingWriter::create(&path, 80, 24).unwrap();
+        let start = std::fs::metadata(path.with_extension("shell-recording.partial"));
+        if !output.is_empty() {
+            writer.write_replay_output(1, output).unwrap();
+        }
+        writer.finish(2, Some(0), None, false, false).unwrap();
+        (
+            std::fs::read(path).unwrap(),
+            usize::try_from(start.unwrap().len()).unwrap(),
+        )
+    };
+    let (empty, start) = recorded(b"");
+    let (bytes, _) = recorded(output.as_bytes());
+    let split = bytes.len() - (empty.len() - start);
+    let running = u64::try_from(split).unwrap();
+    [(0, &bytes[..split]), (running, &bytes[split..])].map(|(offset, part)| {
+        let total_bytes = offset + u64::try_from(part.len()).unwrap();
+        PluginTuiArtifactChunk {
+            tool_call_id: call.to_owned(),
+            artifact_id: "recording".to_owned(),
+            reference_key: "shell_recording".to_owned(),
+            producer_plugin_id: "bcode.shell".to_owned(),
+            schema: "bcode.tool.request.shell.run".to_owned(),
+            schema_version: 1,
+            content_type: Some("application/x-bcode-shell-recording; version=3".to_owned()),
+            offset,
+            total_bytes,
+            revision: total_bytes,
+            finalized: offset > 0,
+            bytes: part.to_vec(),
+        }
+    })
+}
+
 fn command(text: &str) -> serde_json::Value {
     serde_json::json!({ "arguments": { "command": text } })
 }
@@ -381,4 +502,127 @@ async fn a_failed_card_falls_back_and_leaves_the_others() {
     assert!(!text.contains("hello dynamic"), "{text}");
     assert!(!waits(&text), "{text}");
     drop(transcript);
+}
+
+/// A command's card follows its recording, and its viewport is told to the command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_cards_look_the_same_bundled_and_installed() {
+    let session = SessionId::new();
+    let output = "\x1b[32mgreen\x1b[0m \u{754c}\r\nname? ";
+    let mut looks = Vec::new();
+    for installed in [false, true] {
+        let mut transcript = Transcript::new(shell(installed), running(session));
+        let mut live = command("first");
+        live["_bcode_runtime"] = serde_json::json!({
+            "live_state_key": "call", "columns": 80, "rows": 24, "streaming": true,
+        });
+        transcript.live(1, live);
+        transcript.settle().await;
+        let mut seen = vec![transcript.text()];
+        for part in recording("call", output) {
+            assert_eq!(deliver(&transcript.presentation, &part).await, Ok(true));
+            transcript.settle().await;
+            let text = transcript.text();
+            assert!(text.contains("name?"), "installed {installed}: {text}");
+            seen.push(text);
+            for width in [100, 40, 80] {
+                seen.push(format!(
+                    "{:?}",
+                    viewport_input(&transcript.presentation, "call", width).await
+                ));
+            }
+        }
+        for width in [34, 80] {
+            transcript.region.width = width;
+            transcript.settle().await;
+            for rows in [1, 5] {
+                seen.push(format!("{:?}", transcript.look(rows)));
+            }
+        }
+        // Bytes that do not follow the last ones are refused, bundled or not.
+        let [_, gap] = recording("call", &"more\r\n".repeat(60));
+        seen.push(format!(
+            "{:?}",
+            deliver(&transcript.presentation, &gap).await.unwrap_err()
+        ));
+        looks.push(seen);
+        drop(transcript);
+    }
+    let (installed, bundled) = (looks.pop().unwrap(), looks.pop().unwrap());
+    assert!(bundled.iter().any(|seen| seen.contains("resize")));
+    for (installed, bundled) in installed.iter().zip(&bundled) {
+        assert_eq!(installed, bundled);
+    }
+}
+
+/// A changed file whose contents are artifacts shows them once they are there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn filesystem_cards_look_the_same_bundled_and_installed() {
+    let session = SessionId::new();
+    let schema = "bcode.filesystem.batch";
+    let contents = [
+        ("file-0-old-0", "one\nbefore\nthree\n"),
+        ("file-0-new-0", "one\nafter\nthree\n"),
+    ];
+    let mut looks = Vec::new();
+    for installed in [false, true] {
+        let mut events = conversation(session, 1);
+        let mut batch = result(
+            session,
+            4,
+            ("call", "bcode.filesystem", schema),
+            serde_json::json!({ "version": 1, "files": [{
+                "path": "a.rs", "status": "committed", "change": { "omitted": true },
+            }] }),
+        );
+        if let SessionEventKind::ToolInvocationResultRecorded { record } = &mut batch.kind
+            && let Some(ToolInvocationResult::Artifact { artifact }) = &mut record.result
+        {
+            artifact.refs = contents
+                .map(|(key, content)| bcode_session_models::ToolArtifactRef {
+                    key: key.to_owned(),
+                    content_type: Some("application/octet-stream".to_owned()),
+                    byte_len: Some(u64::try_from(content.len()).unwrap()),
+                    storage_uri: None,
+                    metadata: None,
+                })
+                .into();
+        }
+        events.push(batch);
+        let mut transcript = Transcript::new(filesystem(installed), events);
+        transcript.settle().await;
+        let mut seen = vec![transcript.text()];
+        assert!(!seen[0].contains("after"), "{}", seen[0]);
+        for (key, content) in contents {
+            let chunk = PluginTuiArtifactChunk {
+                tool_call_id: "call".to_owned(),
+                artifact_id: "call".to_owned(),
+                reference_key: key.to_owned(),
+                producer_plugin_id: "bcode.filesystem".to_owned(),
+                schema: schema.to_owned(),
+                schema_version: 1,
+                content_type: Some("application/octet-stream".to_owned()),
+                offset: 0,
+                total_bytes: u64::try_from(content.len()).unwrap(),
+                revision: 1,
+                finalized: true,
+                bytes: content.as_bytes().to_vec(),
+            };
+            assert_eq!(deliver(&transcript.presentation, &chunk).await, Ok(true));
+        }
+        transcript.settle().await;
+        let text = transcript.text();
+        assert!(text.contains("after"), "installed {installed}: {text}");
+        for width in [80, 40] {
+            transcript.region.width = width;
+            transcript.settle().await;
+            seen.push(format!("{:?}", transcript.look(2)));
+        }
+        looks.push(seen);
+        drop(transcript);
+    }
+    let (installed, bundled) = (looks.pop().unwrap(), looks.pop().unwrap());
+    for (installed, bundled) in installed.iter().zip(&bundled) {
+        assert_eq!(installed, bundled);
+    }
 }

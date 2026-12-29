@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use crate::plugin_tui::ArtifactDelivery;
 use bcode_client::{BcodeClient, ClientError};
 use bcode_plugin_sdk::tui::PluginTuiArtifactChunk;
 use bcode_session_models::{SessionEventKind, SessionId};
@@ -50,10 +51,20 @@ struct ActiveArtifactFetchState {
     next_offset: u64,
     target: Option<ActiveArtifactTarget>,
     fetching: bool,
+    /// The bytes whose adapter has not answered yet. No more are fetched until then.
+    delivering: Option<DeliveredRange>,
     retry_at: Option<Instant>,
     consecutive_failures: u32,
     terminal_error: Option<String>,
     delivered_successfully: bool,
+}
+
+/// Bytes that were handed to an adapter.
+#[derive(Debug, Clone, Copy)]
+struct DeliveredRange {
+    offset: u64,
+    end: u64,
+    bytes: u64,
 }
 
 impl ActiveArtifactFetchState {
@@ -69,7 +80,7 @@ impl ActiveArtifactFetchState {
     /// scheduler share this one view: a deadline counted here that the scheduler then
     /// declined would re-arm an already elapsed timer forever.
     const fn pending_retry_at(&self) -> Option<Instant> {
-        if self.fetching || self.terminal_error.is_some() {
+        if self.fetching || self.delivering.is_some() || self.terminal_error.is_some() {
             return None;
         }
         self.retry_at
@@ -220,6 +231,7 @@ impl ArtifactStreamCoordinator {
                 .values()
                 .filter(|state| {
                     state.fetching
+                        || state.delivering.is_some()
                         || state.next_offset
                             < state
                                 .target
@@ -500,6 +512,7 @@ impl ArtifactStreamCoordinator {
             return;
         };
         if state.fetching
+            || state.delivering.is_some()
             || state.terminal_error.is_some()
             || state
                 .retry_at
@@ -548,7 +561,7 @@ impl ArtifactStreamCoordinator {
         &mut self,
         current_session_id: Option<SessionId>,
         completion: ActiveArtifactFetchCompletion,
-        deliver: impl FnOnce(&PluginTuiArtifactChunk) -> Result<bool, String>,
+        deliver: impl FnOnce(&PluginTuiArtifactChunk) -> Result<ArtifactDelivery, String>,
     ) -> bool {
         self.stats.completions = self.stats.completions.saturating_add(1);
         let key = completion.key.clone();
@@ -651,24 +664,81 @@ impl ArtifactStreamCoordinator {
             }
         };
 
+        let redraw = if let Some((chunk, expected_end)) = chunk {
+            let range = DeliveredRange {
+                offset: chunk.offset,
+                end: expected_end,
+                bytes: u64::try_from(chunk.bytes.len()).unwrap_or(u64::MAX),
+            };
+            let taken = match deliver(&chunk) {
+                Ok(ArtifactDelivery::Pending) => {
+                    if let Some(state) = self.artifact_fetches.get_mut(&key) {
+                        state.delivering = Some(range);
+                    }
+                    return false;
+                }
+                delivery => delivery.map(|delivery| delivery == ArtifactDelivery::Taken),
+            };
+            self.finish_delivery(&key, range, taken)
+        } else {
+            false
+        };
+        self.schedule_active_artifact_fetch(completion.session_id, &key);
+        redraw
+    }
+
+    /// Take the answer of an adapter that had said [`ArtifactDelivery::Pending`] to `chunk`, and
+    /// go on with the next bytes. Returns whether the adapter took them.
+    pub(crate) fn handle_answer(
+        &mut self,
+        chunk: &PluginTuiArtifactChunk,
+        taken: Result<bool, String>,
+    ) -> bool {
+        let Some((key, range)) = self.artifact_fetches.iter_mut().find_map(|(key, state)| {
+            let of_chunk = key.1 == chunk.tool_call_id
+                && key.2 == chunk.artifact_id
+                && key.3 == chunk.reference_key;
+            let range = state
+                .delivering
+                .take_if(|range| of_chunk && range.offset == chunk.offset)?;
+            Some((key.clone(), range))
+        }) else {
+            return false;
+        };
+        let redraw = self.finish_delivery(&key, range, taken);
+        self.schedule_active_artifact_fetch(key.0, &key);
+        redraw
+    }
+
+    /// The adapters were replaced, and the new ones have no bytes: fetch everything again.
+    pub(crate) fn restart(&mut self) {
+        for state in self.artifact_fetches.values_mut() {
+            *state = ActiveArtifactFetchState {
+                target: state.target.take(),
+                ..ActiveArtifactFetchState::default()
+            };
+            state.retry_at = state.next_request().map(|_| Instant::now());
+        }
+    }
+
+    /// Note what an adapter did with `range`. Returns whether it took it.
+    fn finish_delivery(
+        &mut self,
+        key: &ActiveArtifactKey,
+        range: DeliveredRange,
+        taken: Result<bool, String>,
+    ) -> bool {
         let mut redraw = false;
-        if let Some((chunk, expected_end)) = chunk {
-            let delivery = deliver(&chunk);
-            let state = self
-                .artifact_fetches
-                .get_mut(&key)
-                .expect("artifact fetch state remains registered during delivery");
-            match delivery {
+        if let Some(state) = self.artifact_fetches.get_mut(key) {
+            match taken {
                 Ok(true) => {
-                    state.next_offset = expected_end;
+                    state.next_offset = range.end;
                     state.delivered_successfully = true;
                     state.consecutive_failures = 0;
                     state.retry_at = None;
                     self.stats.delivered_chunks = self.stats.delivered_chunks.saturating_add(1);
-                    self.stats.delivered_bytes = self
-                        .stats
-                        .delivered_bytes
-                        .saturating_add(u64::try_from(chunk.bytes.len()).unwrap_or(u64::MAX));
+                    self.stats.delivered_bytes =
+                        self.stats.delivered_bytes.saturating_add(range.bytes);
                     redraw = true;
                 }
                 Ok(false) => {
@@ -684,7 +754,6 @@ impl ArtifactStreamCoordinator {
                 }
             }
         }
-        self.schedule_active_artifact_fetch(completion.session_id, &key);
         redraw
     }
 
@@ -1094,7 +1163,7 @@ mod tests {
             |chunk| {
                 assert_eq!(chunk.offset, 4);
                 delivered.extend_from_slice(&chunk.bytes);
-                Ok(true)
+                Ok(ArtifactDelivery::Taken)
             }
         ));
         assert_eq!(delivered, b"tail");
@@ -1249,6 +1318,79 @@ mod tests {
         ));
     }
 
+    /// An adapter that answers later gets the next bytes only after its answer.
+    #[tokio::test]
+    async fn no_bytes_are_fetched_before_the_adapter_answered_for_the_last_ones() {
+        let session_id = SessionId::new();
+        let mut coordinator = ArtifactStreamCoordinator::new(BcodeClient::default_endpoint());
+        let key = (
+            session_id,
+            "tool".to_owned(),
+            "artifact".to_owned(),
+            "reference".to_owned(),
+        );
+        let fetching = ActiveArtifactFetchState {
+            target: Some(target(8, 1, false)),
+            fetching: true,
+            ..ActiveArtifactFetchState::default()
+        };
+        coordinator.artifact_fetches.insert(key.clone(), fetching);
+        let completion = ActiveArtifactFetchCompletion {
+            session_id,
+            key: key.clone(),
+            requested_offset: 0,
+            requested_end: 8,
+            target_revision: ArtifactRevision::Live(1),
+            result: Ok(range(0, 8, 1, b"half")),
+        };
+        let mut handed = None;
+        assert!(
+            !coordinator.handle_completion(Some(session_id), completion, |chunk| {
+                handed = Some(chunk.clone());
+                Ok(ArtifactDelivery::Pending)
+            })
+        );
+        let handed = handed.expect("the first bytes");
+        // Also not when more are announced.
+        coordinator.schedule_active_artifact_fetch(session_id, &key);
+        coordinator.start_due_fetches(Instant::now() + Duration::from_secs(1));
+        let state = &coordinator.artifact_fetches[&key];
+        assert!(!state.fetching);
+        assert_eq!(state.next_offset, 0);
+        assert!(coordinator.next_retry_at().is_none());
+
+        // Only the answer to these bytes counts.
+        let mut other = handed.clone();
+        other.offset = 4;
+        assert!(!coordinator.handle_answer(&other, Ok(true)));
+        assert!(!coordinator.artifact_fetches[&key].fetching);
+        assert!(coordinator.handle_answer(&handed, Ok(true)));
+        let state = &coordinator.artifact_fetches[&key];
+        assert!(state.fetching, "the next bytes");
+        assert_eq!(state.next_offset, 4);
+        assert!(!coordinator.handle_answer(&handed, Ok(true)), "only once");
+
+        // Adapters that were loaded anew have no bytes, and get them all.
+        coordinator.restart();
+        let state = &coordinator.artifact_fetches[&key];
+        assert_eq!((state.next_offset, state.fetching), (0, false));
+        coordinator.start_due_fetches(Instant::now() + Duration::from_secs(1));
+        assert!(coordinator.artifact_fetches[&key].fetching);
+
+        // What the adapter refuses is reported, and not sent again.
+        let state = coordinator.artifact_fetches.get_mut(&key).expect("state");
+        state.fetching = false;
+        state.delivering = Some(DeliveredRange {
+            offset: 0,
+            end: 4,
+            bytes: 4,
+        });
+        assert!(!coordinator.handle_answer(&handed, Err("not that".to_owned())));
+        assert_eq!(coordinator.failed_invocations(), ["tool"]);
+        coordinator.start_due_fetches(Instant::now() + Duration::from_secs(1));
+        assert!(!coordinator.artifact_fetches[&key].fetching);
+    }
+
     #[test]
     fn repeated_invalid_ranges_pause_without_losing_the_committed_prefix() {
         let mut coordinator = ArtifactStreamCoordinator::new(BcodeClient::default_endpoint());
@@ -1331,7 +1473,7 @@ mod tests {
         assert!(
             !coordinator.handle_completion(Some(session_id), completion, |_| {
                 delivered = true;
-                Ok(true)
+                Ok(ArtifactDelivery::Taken)
             })
         );
         assert!(!delivered);
@@ -1374,7 +1516,7 @@ mod tests {
         assert!(
             !coordinator.handle_completion(Some(session_id), completion, |_| {
                 delivered = true;
-                Ok(true)
+                Ok(ArtifactDelivery::Taken)
             })
         );
         assert!(!delivered);
@@ -1418,7 +1560,11 @@ mod tests {
             }),
         };
 
-        assert!(!coordinator.handle_completion(Some(session_id), completion, |_| Ok(true)));
+        assert!(
+            !coordinator.handle_completion(Some(session_id), completion, |_| Ok(
+                ArtifactDelivery::Taken
+            ))
+        );
         let state = coordinator
             .artifact_fetches
             .get(&key)
@@ -1464,7 +1610,7 @@ mod tests {
             assert!(
                 !coordinator.handle_completion(Some(session_id), completion, |_| {
                     delivered = true;
-                    Ok(true)
+                    Ok(ArtifactDelivery::Taken)
                 })
             );
             assert!(!delivered);
@@ -1511,7 +1657,11 @@ mod tests {
                         .to_owned(),
                 }),
             };
-            assert!(!coordinator.handle_completion(Some(session_id), completion, |_| Ok(true)));
+            assert!(
+                !coordinator.handle_completion(Some(session_id), completion, |_| Ok(
+                    ArtifactDelivery::Taken
+                ))
+            );
         }
         assert!(coordinator.next_retry_at().is_none());
 
@@ -1537,7 +1687,11 @@ mod tests {
             target_revision: ArtifactRevision::Live(1),
             result: Ok(range(0, 3, 1, b"abc")),
         };
-        assert!(coordinator.handle_completion(Some(session_id), live_completion, |_| Ok(true)));
+        assert!(
+            coordinator.handle_completion(Some(session_id), live_completion, |_| Ok(
+                ArtifactDelivery::Taken
+            ))
+        );
         assert_eq!(
             coordinator
                 .artifact_fetches
@@ -1583,7 +1737,7 @@ mod tests {
                 coordinator.handle_completion(Some(session_id), completion, |chunk| {
                     assert_eq!(chunk.offset, 4);
                     assert_eq!(chunk.bytes, b"tail");
-                    Ok(true)
+                    Ok(ArtifactDelivery::Taken)
                 })
             );
             assert_eq!(coordinator.artifact_fetches[&key].next_offset, 8);
@@ -1700,7 +1854,7 @@ mod tests {
             assert_eq!(chunk.producer_plugin_id, "test.producer");
             assert_eq!(chunk.schema, "test.artifact");
             assert_eq!(chunk.bytes, b"abc");
-            Ok(true)
+            Ok(ArtifactDelivery::Taken)
         });
         assert!(changed);
         assert_eq!(

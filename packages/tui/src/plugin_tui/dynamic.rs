@@ -137,6 +137,40 @@ impl RemoteFrontends {
         )
     }
 
+    /// What became of artifact bytes since the last call.
+    pub(super) fn take_artifact_answers(&self) -> Vec<super::visuals::ArtifactAnswer> {
+        self.each_visuals(super::visuals::RemoteVisuals::take_artifact_answers)
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// What a frontend made of the input that it was offered, once it answered.
+    pub(super) fn take_event_answer(&self) -> Option<Result<wire::VisualEventOutcome, String>> {
+        self.each_visuals(super::visuals::RemoteVisuals::take_event_answer)
+            .into_iter()
+            .flatten()
+            .next()
+    }
+
+    /// Whether a frontend answered for a viewport since the last call.
+    pub(super) fn take_viewport_answers(&self) -> bool {
+        self.each_visuals(super::visuals::RemoteVisuals::take_viewport_answers)
+            .contains(&true)
+    }
+
+    /// The reader is nowhere in particular in the content of cards.
+    pub(super) fn clear_visual_positions(&self) {
+        self.each_visuals(super::visuals::RemoteVisuals::clear_positions);
+    }
+
+    fn each_visuals<T>(&self, of: impl Fn(&super::visuals::RemoteVisuals) -> T) -> Vec<T> {
+        self.visuals.lock().map_or_else(
+            |_| Vec::new(),
+            |visuals| visuals.values().map(|cards| of(cards)).collect(),
+        )
+    }
+
     /// Whether the frontends answered for every card that they were asked for.
     #[cfg(test)]
     pub(super) fn visuals_are_settled(&self) -> bool {

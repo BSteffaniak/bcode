@@ -29,7 +29,10 @@ use tokio::sync::mpsc;
 mod codec;
 mod visual;
 
-pub use visual::{RenderedVisual, VisualRequest};
+pub use visual::{
+    ContentPositions, RenderedVisual, VisualEvent, VisualEventOutcome, VisualRequest,
+    VisualViewport,
+};
 
 /// Optional correlated response settlement; does not alter `tui-frontend` encoding.
 pub mod settlement;
@@ -101,7 +104,8 @@ pub use bpdl::tui_frontend as contract;
 /// Version 9 adds [`Request::RenderVisual`], the visual adapters of a registry
 /// ([`PluginTuiRegistry::register_visual_adapter`]). Its answer is everything an adapter shows
 /// for one payload, so rows, correspondence, header and sections never come from different
-/// states. Version 8 peers are not accepted.
+/// states. [`Request::VisualArtifact`], [`Request::VisualEvent`] and [`Request::VisualViewport`]
+/// are what an adapter gets besides payloads. Version 8 peers are not accepted.
 pub const TUI_FRONTEND_CONTRACT: &str = contract::INTERFACE_ID_STR;
 /// Registered version of the terminal surface operation contract.
 pub const TUI_FRONTEND_VERSION: u32 = 9;
@@ -277,6 +281,16 @@ pub enum Request {
     /// Everything a visual adapter shows for one payload (version 9). Needs no turn among the
     /// operations of surfaces and commands.
     RenderVisual(Arc<VisualRequest>),
+    /// Bytes of an artifact for a visual adapter, in order (version 9). Like the others about
+    /// visuals, it needs no turn; a host sends all of them one after the other.
+    VisualArtifact {
+        adapter: String,
+        chunk: Arc<super::PluginTuiArtifactChunk>,
+    },
+    /// Input for the content of a visual (version 9).
+    VisualEvent(Arc<VisualEvent>),
+    /// The space of a running invocation (version 9).
+    VisualViewport(Arc<VisualViewport>),
 }
 
 /// Full scene and controller observations produced outside the receiving frame loop.
@@ -327,6 +341,12 @@ pub enum Response {
     ComposerActivations(BTreeMap<String, ComposerActivation>),
     /// What the visual adapter shows, if it shows such a payload.
     Visual(Option<Box<RenderedVisual>>),
+    /// Whether the visual adapter took the bytes, or why they were wrong.
+    VisualArtifact(Result<bool, String>),
+    /// What the visual adapter made of input.
+    VisualEvent(VisualEventOutcome),
+    /// The input that tells the invocation of its space, if it needs any.
+    VisualViewport(Option<Box<bcode_tool::ToolInvocationInput>>),
     EditStatus(Option<PluginTuiFocusedTextFieldEditResult>),
     Applied,
     /// Plain input named a revision the surface has already superseded. Nothing was
@@ -993,10 +1013,11 @@ impl AuthorFrontend {
             Request::ActivateComposer { document } => {
                 return Ok(activate_composer(&registry, document));
             }
-            Request::RenderVisual(request) => {
-                return Ok(Response::Visual(self.render_visual(&registry, request)));
+            _ => {
+                if let Some(response) = self.visual_operation(&registry, &request) {
+                    return Ok(response);
+                }
             }
-            _ => {}
         }
         let mut turn = self.state.lock().await;
         let state = &mut *turn;
@@ -1070,11 +1091,67 @@ impl AuthorFrontend {
         response
     }
 
+    /// The operations about visuals, or `None` if `request` is another one.
+    fn visual_operation(
+        &self,
+        registry: &PluginTuiRegistry,
+        request: &Request,
+    ) -> Option<Response> {
+        Some(match request {
+            Request::RenderVisual(request) => {
+                Response::Visual(self.render_visual(registry, request))
+            }
+            Request::VisualArtifact { adapter, chunk } => {
+                let taken = registry.visual_artifact_chunk(adapter, chunk);
+                self.visual_revision.fetch_add(1, Ordering::AcqRel);
+                Response::VisualArtifact(taken)
+            }
+            Request::VisualEvent(event) => {
+                let host = visual::VisualHost(&event.bindings);
+                let input =
+                    registry.visual_content_invocation_input(&event.identity, &event.event, &host);
+                let outcome = match input {
+                    Some(input) => VisualEventOutcome::Input(Box::new(input)),
+                    None if !event.input_only
+                        && registry.visual_content_event_with_host(
+                            &event.identity,
+                            &event.event,
+                            &host,
+                        ) =>
+                    {
+                        VisualEventOutcome::Handled
+                    }
+                    None => VisualEventOutcome::Ignored,
+                };
+                self.visual_revision.fetch_add(1, Ordering::AcqRel);
+                Response::VisualEvent(outcome)
+            }
+            Request::VisualViewport(viewport) => Response::VisualViewport(
+                registry
+                    .visual_viewport_input(
+                        &viewport.adapter,
+                        &viewport.invocation_id,
+                        &viewport.schema,
+                        viewport.columns,
+                        viewport.rows,
+                    )
+                    .map(Box::new),
+            ),
+            _ => return None,
+        })
+    }
+
     fn render_visual(
         &self,
         registry: &PluginTuiRegistry,
         request: &VisualRequest,
     ) -> Option<Box<RenderedVisual>> {
+        if request.positions.clear {
+            registry.clear_visual_content_positions();
+        }
+        for (identity, offset) in &request.positions.retain {
+            registry.retain_visual_content_position(identity, *offset);
+        }
         // Read first: a change meanwhile makes the visual out of date rather than unnoticed.
         let revision = self.visual_revision.load(Ordering::Acquire);
         let shown = registry.render_visual(

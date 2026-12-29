@@ -2,6 +2,7 @@ use super::visual;
 use super::*;
 use crate::definition::{PluginCallContext, PluginCreateContext};
 use crate::tui::*;
+use bmux_keyboard::KeyStroke;
 use bmux_plugin_sdk::definition::{LoadedInstanceId, RuntimeScopeId};
 use bmux_tui::{
     image::{
@@ -1113,10 +1114,30 @@ fn a_failed_executor_start_is_retried_and_a_started_one_is_kept() {
 /// Two columns for each letter of the payload, and what goes with them.
 struct Letters {
     configured: std::sync::Mutex<bool>,
+    kept: std::sync::Mutex<Kept>,
+}
+
+/// What the adapter was told beside its payloads.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Kept {
+    bytes: Vec<u8>,
+    steps: u32,
+    reading: Option<(String, usize)>,
 }
 
 impl Letters {
     const KIND: &'static str = "test.letters";
+
+    fn input(invocation: &str, payload: serde_json::Value) -> bcode_tool::ToolInvocationInput {
+        bcode_tool::ToolInvocationInput {
+            invocation_id: invocation.to_owned(),
+            input_id: "input".to_owned(),
+            producer_id: "test.letters".to_owned(),
+            schema: "test.input".to_owned(),
+            schema_version: 1,
+            payload,
+        }
+    }
 }
 
 impl PluginTuiVisualAdapter for Letters {
@@ -1129,6 +1150,48 @@ impl PluginTuiVisualAdapter for Letters {
     fn configure(&self, _: &PluginTuiPresentationConfiguration) -> Result<(), String> {
         *self.configured.lock().unwrap() = true;
         Ok(())
+    }
+    fn artifact_chunk(&self, chunk: &PluginTuiArtifactChunk) -> Result<(), String> {
+        let mut kept = self.kept.lock().unwrap();
+        let expected = kept.bytes.len();
+        if chunk.offset != u64::try_from(expected).unwrap() {
+            return Err(format!("expected {expected}"));
+        }
+        kept.bytes.extend_from_slice(&chunk.bytes);
+        drop(kept);
+        Ok(())
+    }
+    fn viewport_input(
+        &self,
+        invocation: &str,
+        _: &str,
+        columns: u16,
+        rows: u16,
+    ) -> Option<bcode_tool::ToolInvocationInput> {
+        (columns > 0).then(|| Self::input(invocation, serde_json::json!([columns, rows])))
+    }
+    fn content_invocation_input(
+        &self,
+        identity: &str,
+        event: &Event,
+        _: &dyn PluginTuiHost,
+    ) -> Option<bcode_tool::ToolInvocationInput> {
+        match event {
+            Event::Paste(text) => Some(Self::input(identity, serde_json::json!(text))),
+            _ => None,
+        }
+    }
+    fn content_event_with_host(&self, _: &str, event: &Event, host: &dyn PluginTuiHost) -> bool {
+        let steps = matches!(event, Event::Key(stroke)
+            if host.keymap_action("letters", *stroke).as_deref() == Some("next"));
+        self.kept.lock().unwrap().steps += u32::from(steps);
+        steps
+    }
+    fn retain_content_position(&self, identity: &str, offset: usize) {
+        self.kept.lock().unwrap().reading = Some((identity.to_owned(), offset));
+    }
+    fn clear_content_positions(&self) {
+        self.kept.lock().unwrap().reading = None;
     }
     fn render_mode(&self, _: &str, _: &serde_json::Value) -> PluginTuiVisualRenderMode {
         PluginTuiVisualRenderMode::TranscriptBlock
@@ -1222,7 +1285,11 @@ impl PluginTuiVisualAdapter for Letters {
         vec![Line::from_spans(vec![
             Span::styled(payload.as_str().unwrap_or_default(), accent),
             Span::styled(
-                format!("{}", *self.configured.lock().unwrap()),
+                format!(
+                    "{} {:?}",
+                    *self.configured.lock().unwrap(),
+                    *self.kept.lock().unwrap()
+                ),
                 Style::new()
                     .fg(Color::Rgb(1, 2, 3))
                     .bg(Color::BrightCyan)
@@ -1247,6 +1314,7 @@ fn letters() -> PluginTuiRegistry {
         ["letters"],
         Box::new(Letters {
             configured: std::sync::Mutex::new(false),
+            kept: std::sync::Mutex::default(),
         }),
     );
     registry
@@ -1276,6 +1344,7 @@ fn letters_request(text: &str) -> VisualRequest {
             )],
             ..Bindings::default()
         },
+        positions: ContentPositions::default(),
     }
 }
 
@@ -1338,6 +1407,144 @@ async fn a_visual_crosses_whole_with_its_revision() {
             .await
             .is_none()
     );
+}
+
+/// The answer to `request` after both crossed.
+async fn crossing(author: &AuthorFrontend, request: Request) -> Response {
+    let operation = request.operation();
+    let request = Request::decode_call(&request.call().unwrap()).unwrap();
+    let answer = author.execute(request).await.unwrap();
+    let frame = answer.frame(operation.as_str()).unwrap();
+    Response::decode(operation.as_str(), &frame).unwrap()
+}
+
+/// What the rendered text says that the adapter keeps.
+async fn kept(author: &AuthorFrontend, positions: ContentPositions) -> (u64, String) {
+    let mut request = letters_request("a");
+    request.positions = positions;
+    match crossing(author, Request::RenderVisual(Arc::new(request))).await {
+        Response::Visual(Some(rendered)) => {
+            let text = &rendered.visual.projection.rows[0].spans[1].content;
+            (rendered.revision, text.clone())
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Artifact bytes and the reader's position reach the adapter as they do in this program.
+#[tokio::test]
+async fn artifact_bytes_and_positions_cross() {
+    let author = author(letters);
+    let deliver = async |schema: &str, offset, bytes: &[u8]| {
+        let chunk = crate::tui::PluginTuiArtifactChunk {
+            tool_call_id: "call".to_owned(),
+            artifact_id: "artifact".to_owned(),
+            reference_key: "recording".to_owned(),
+            producer_plugin_id: "test.letters".to_owned(),
+            schema: schema.to_owned(),
+            schema_version: 1,
+            content_type: Some("application/x-letters".to_owned()),
+            offset,
+            total_bytes: 9,
+            revision: 4,
+            finalized: false,
+            bytes: bytes.to_vec(),
+        };
+        let request = Request::VisualArtifact {
+            adapter: "letters".to_owned(),
+            chunk: Arc::new(chunk),
+        };
+        match crossing(&author, request).await {
+            Response::VisualArtifact(taken) => taken,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(deliver(Letters::KIND, 0, &[0, 255, 7]).await, Ok(true));
+    assert_eq!(
+        deliver(Letters::KIND, 5, &[1]).await,
+        Err("expected 3".to_owned())
+    );
+    assert_eq!(deliver("test.other", 3, &[1]).await, Ok(false));
+
+    let retain = ContentPositions {
+        clear: false,
+        retain: vec![("source".to_owned(), 3)],
+    };
+    let mut expected = Kept {
+        bytes: vec![0, 255, 7],
+        steps: 0,
+        reading: Some(("source".to_owned(), 3)),
+    };
+    let (revision, text) = kept(&author, retain).await;
+    assert!(revision > 1, "what the adapter keeps changed");
+    assert_eq!(text, format!("false {expected:?}"));
+    let clear = ContentPositions {
+        clear: true,
+        retain: Vec::new(),
+    };
+    expected.reading = None;
+    assert_eq!(kept(&author, clear).await.1, format!("false {expected:?}"));
+}
+
+/// Input and viewports reach the adapter as they do in this program.
+#[tokio::test]
+async fn input_and_viewports_cross() {
+    let author = author(letters);
+    let offer = async |event: Event, input_only| {
+        let bindings = match event {
+            Event::Key(stroke) => Bindings {
+                actions: vec![Binding {
+                    scope: "letters".to_owned(),
+                    stroke,
+                    action: Some("next".to_owned()),
+                    overridden: false,
+                }],
+                ..Bindings::default()
+            },
+            _ => Bindings::default(),
+        };
+        let event = VisualEvent {
+            identity: "source".to_owned(),
+            event,
+            bindings,
+            input_only,
+        };
+        match crossing(&author, Request::VisualEvent(Arc::new(event))).await {
+            Response::VisualEvent(outcome) => outcome,
+            other => panic!("{other:?}"),
+        }
+    };
+    let VisualEventOutcome::Input(input) = offer(Event::Paste("typed".to_owned()), true).await
+    else {
+        panic!("input for the invocation");
+    };
+    assert_eq!(input.payload, serde_json::json!("typed"));
+    let key = || Event::Key(KeyStroke::simple(bmux_keyboard::KeyCode::Char('n')));
+    assert_eq!(offer(key(), true).await, VisualEventOutcome::Ignored);
+    assert_eq!(offer(key(), false).await, VisualEventOutcome::Handled);
+
+    let viewport = async |columns| {
+        let viewport = VisualViewport {
+            adapter: "letters".to_owned(),
+            invocation_id: "call".to_owned(),
+            schema: Letters::KIND.to_owned(),
+            columns,
+            rows: 24,
+        };
+        match crossing(&author, Request::VisualViewport(Arc::new(viewport))).await {
+            Response::VisualViewport(input) => input.map(|input| input.payload),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(viewport(80).await, Some(serde_json::json!([80, 24])));
+    assert_eq!(viewport(0).await, None);
+
+    let steps = Kept {
+        steps: 1,
+        ..Kept::default()
+    };
+    let (_, text) = kept(&author, ContentPositions::default()).await;
+    assert_eq!(text, format!("false {steps:?}"));
 }
 
 /// Hosts know the adapters and their artifacts from the declaration.

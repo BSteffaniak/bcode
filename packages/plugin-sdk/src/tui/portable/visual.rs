@@ -5,13 +5,15 @@ use super::codec::{json, value};
 use super::contract;
 use crate::definition::PluginResult;
 use crate::tui::{
-    PluginTuiArtifactReferences, PluginTuiDiffLayout, PluginTuiHost, PluginTuiSelectionCell,
-    PluginTuiSelectionRow, PluginTuiTextInputResolver as _, PluginTuiToolPresentation,
-    PluginTuiToolSection, PluginTuiTranscriptHeader, PluginTuiVisual, PluginTuiVisualProjection,
-    PluginTuiVisualRenderContext, PluginTuiVisualRenderMode,
+    PluginTuiArtifactChunk, PluginTuiArtifactReferences, PluginTuiDiffLayout, PluginTuiHost,
+    PluginTuiSelectionCell, PluginTuiSelectionRow, PluginTuiTextInputResolver as _,
+    PluginTuiToolPresentation, PluginTuiToolSection, PluginTuiTranscriptHeader, PluginTuiVisual,
+    PluginTuiVisualProjection, PluginTuiVisualRenderContext, PluginTuiVisualRenderMode,
 };
 use crate::tui_visual::{TuiVisualAnchor, TuiVisualSourceRange, TuiVisualStreamingLive};
+use bcode_tool::ToolInvocationInput;
 use bmux_keyboard::KeyStroke;
+use bmux_tui::event::Event;
 use bmux_tui::style::Style;
 use bmux_tui::text::{Line, Span};
 use std::collections::HashMap;
@@ -31,6 +33,52 @@ pub struct VisualRequest {
     pub context: PluginTuiVisualRenderContext,
     /// Effective shortcuts; only their labels cross.
     pub bindings: Bindings,
+    /// Where the reader has moved to since the last request.
+    pub positions: ContentPositions,
+}
+
+/// Changes of where the reader is in the content of visuals.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContentPositions {
+    /// Whether earlier positions no longer hold.
+    pub clear: bool,
+    /// Source identities and offsets in them, oldest first.
+    pub retain: Vec<(String, usize)>,
+}
+
+/// Input for the content of a visual.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisualEvent {
+    /// The content, as the adapter named it.
+    pub identity: String,
+    pub event: Event,
+    /// Host intent resolved before delivery.
+    pub bindings: Bindings,
+    /// Whether the host has a use of its own for the event, unless it is input for the running
+    /// invocation.
+    pub input_only: bool,
+}
+
+/// What a visual adapter made of a [`VisualEvent`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VisualEventOutcome {
+    /// Nothing: the event goes on to the host.
+    Ignored,
+    /// The content changed.
+    Handled,
+    /// Input for the running invocation.
+    Input(Box<ToolInvocationInput>),
+}
+
+/// The space that the host has for a running invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisualViewport {
+    pub adapter: String,
+    pub invocation_id: String,
+    /// Schema of the payload shown for the invocation.
+    pub schema: String,
+    pub columns: u16,
+    pub rows: u16,
 }
 
 /// What a visual adapter showed.
@@ -105,6 +153,16 @@ pub(super) fn request(request: &VisualRequest) -> PluginResult<contract::VisualR
             TuiVisualStreamingLive::Hidden => contract::StreamingLive::Hidden,
         }),
         labels: request.bindings.labels.clone(),
+        clear_positions: request.positions.clear,
+        positions: request
+            .positions
+            .retain
+            .iter()
+            .map(|(identity, at)| contract::ContentPosition {
+                identity: identity.clone(),
+                offset: offset(*at),
+            })
+            .collect(),
     })
 }
 
@@ -140,6 +198,90 @@ pub(super) fn from_request(request: contract::VisualRequest) -> Option<VisualReq
             labels: request.labels,
             ..Bindings::default()
         },
+        positions: ContentPositions {
+            clear: request.clear_positions,
+            retain: request
+                .positions
+                .into_iter()
+                .map(|position| Some((position.identity, usize::try_from(position.offset).ok()?)))
+                .collect::<Option<_>>()?,
+        },
+    })
+}
+
+pub(super) fn artifact(
+    adapter: &str,
+    chunk: &PluginTuiArtifactChunk,
+) -> contract::VisualArtifactRequest {
+    contract::VisualArtifactRequest {
+        adapter: adapter.to_owned(),
+        tool_call_id: chunk.tool_call_id.clone(),
+        artifact_id: chunk.artifact_id.clone(),
+        reference_key: chunk.reference_key.clone(),
+        producer_plugin_id: chunk.producer_plugin_id.clone(),
+        schema: chunk.schema.clone(),
+        schema_version: chunk.schema_version,
+        content_type: chunk.content_type.clone(),
+        offset: chunk.offset,
+        total_bytes: chunk.total_bytes,
+        revision: chunk.revision,
+        finalized: chunk.finalized,
+        bytes: chunk.bytes.clone(),
+    }
+}
+
+/// The adapter, and the bytes for it.
+pub(super) fn from_artifact(
+    request: contract::VisualArtifactRequest,
+) -> (String, PluginTuiArtifactChunk) {
+    let chunk = PluginTuiArtifactChunk {
+        tool_call_id: request.tool_call_id,
+        artifact_id: request.artifact_id,
+        reference_key: request.reference_key,
+        producer_plugin_id: request.producer_plugin_id,
+        schema: request.schema,
+        schema_version: request.schema_version,
+        content_type: request.content_type,
+        offset: request.offset,
+        total_bytes: request.total_bytes,
+        revision: request.revision,
+        finalized: request.finalized,
+        bytes: request.bytes,
+    };
+    (request.adapter, chunk)
+}
+
+pub(super) fn artifact_result(taken: &Result<bool, String>) -> contract::VisualArtifactResult {
+    match taken {
+        Ok(true) => contract::VisualArtifactResult::Taken,
+        Ok(false) => contract::VisualArtifactResult::Declined,
+        Err(reason) => contract::VisualArtifactResult::Refused(reason.clone()),
+    }
+}
+
+pub(super) fn from_artifact_result(result: contract::VisualArtifactResult) -> Result<bool, String> {
+    match result {
+        contract::VisualArtifactResult::Taken => Ok(true),
+        contract::VisualArtifactResult::Declined => Ok(false),
+        contract::VisualArtifactResult::Refused(reason) => Err(reason),
+    }
+}
+
+pub(super) fn event_result(
+    outcome: &VisualEventOutcome,
+) -> PluginResult<contract::VisualEventResult> {
+    Ok(match outcome {
+        VisualEventOutcome::Ignored => contract::VisualEventResult::Ignored,
+        VisualEventOutcome::Handled => contract::VisualEventResult::Handled,
+        VisualEventOutcome::Input(input) => contract::VisualEventResult::Input(json(input)?),
+    })
+}
+
+pub(super) fn from_event_result(result: contract::VisualEventResult) -> Option<VisualEventOutcome> {
+    Some(match result {
+        contract::VisualEventResult::Ignored => VisualEventOutcome::Ignored,
+        contract::VisualEventResult::Handled => VisualEventOutcome::Handled,
+        contract::VisualEventResult::Input(input) => VisualEventOutcome::Input(value(input)?),
     })
 }
 

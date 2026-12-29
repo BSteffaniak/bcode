@@ -76,7 +76,8 @@ transcript geometry rather than output length. The shell adapter subtracts its
 four-column inset and proposes a typed PTY resize. Recorded dimensions acknowledge
 the change; unchanged dimensions and terminal invocations produce no proposal.
 The host bounds batches to 64 inputs and retries at most every 250 ms during runtime
-updates. Adapters without this optional native capability retain presentation-only reflow.
+updates. An installed frontend is asked for a viewport once, and again after the
+invocation showed more (`visual-viewport`). Adapters without this optional native capability retain presentation-only reflow.
 
 Viewport control uses a persistent application client connection. The first
 successfully queued input claims an invocation for that connection; competing

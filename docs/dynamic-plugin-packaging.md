@@ -69,6 +69,9 @@ variable:
 - `BCODE_HELLO_BACKEND_ARTIFACT`: `examples/hello-plugin` backend (with `tui`)
 - `BCODE_HELLO_FRONTEND_ARTIFACT`: `examples/hello-plugin` frontend
 - `BCODE_GIT_FRONTEND_ARTIFACT`: `plugins/git-plugin` frontend, for its tool cards
+- `BCODE_SHELL_FRONTEND_ARTIFACT`: `plugins/shell-plugin` frontend, for its tool cards and
+  typing into commands
+- `BCODE_FILESYSTEM_FRONTEND_ARTIFACT`: `plugins/filesystem-plugin` frontend, for its tool cards
 - `BCODE_QUESTION_BACKEND_ARTIFACT`: `plugins/question-plugin` backend
 - `BCODE_FILESYSTEM_BACKEND_ARTIFACT`: `plugins/filesystem-plugin` backend
 - `BCODE_SHELL_BACKEND_ARTIFACT`: `plugins/shell-plugin` backend

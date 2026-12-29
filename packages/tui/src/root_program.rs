@@ -16,6 +16,7 @@ use super::history_flow;
 use super::invalidation::{InvalidationKey, TemporalRegistry};
 use super::session_flow::ActiveChat;
 use bcode_page_models::contract::client::ServeEndpoint as PageServeEndpoint;
+use bcode_plugin_sdk::tui::portable::VisualEventOutcome;
 
 /// Told when an agent has started that the user no longer waits for.
 const LEFT_AGENT_READY: &str = "The agent that you chose is ready. Open it from Sessions.";
@@ -336,6 +337,7 @@ pub struct BcodeRuntimeModel {
     focused_input_command: Option<bmux_tui_runtime::Command<BcodeRuntimeMessage>>,
     canonical_interaction: Option<(bcode_session_models::SessionId, String)>,
     focused_visual: Option<String>,
+    visual_input: VisualInput,
     /// Last successfully committed frame layout used for regional damage projection.
     committed_layout: Option<super::render::FrameLayout>,
     /// Last successfully committed presentation timestamp.
@@ -1268,6 +1270,21 @@ impl BcodeRuntimeModel {
             self.fresh_session_settings(),
             std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         );
+        // The host has uses for some keys, unless they are typed into the invocation.
+        let input_only = match event {
+            Event::Key(stroke) => {
+                let keymap = self.settings.keymap();
+                keymap.contributed_action("visual", *stroke).is_some()
+                    || keymap.action("visual", *stroke) == Some("tui.control.cancel")
+            }
+            _ => true,
+        };
+        match self.ask_visual(session_id, &identity, event, &host, input_only) {
+            VisualAnswer::Here => {}
+            VisualAnswer::Later => return Some(super::invalidation::UiInvalidation::None),
+            VisualAnswer::Given(VisualEventOutcome::Ignored) => return None,
+            VisualAnswer::Given(_) => return Some(super::invalidation::UiInvalidation::Structural),
+        }
         let input = self
             .chat
             .app
@@ -1275,6 +1292,138 @@ impl BcodeRuntimeModel {
             .content_invocation_input(&identity, event, &host)?;
         self.loop_state.send_typed_input(session_id, input);
         Some(super::invalidation::UiInvalidation::Structural)
+    }
+
+    /// Ask the installed frontend that shows the content `identity` about `event`. Once it
+    /// answered, the event is routed again and gets the answer here.
+    fn ask_visual(
+        &mut self,
+        session: bcode_session_models::SessionId,
+        identity: &str,
+        event: &Event,
+        host: &dyn bcode_plugin_sdk::tui::PluginTuiHost,
+        input_only: bool,
+    ) -> VisualAnswer {
+        if let Some(answer) = self.visual_input.answer.take() {
+            return VisualAnswer::Given(answer);
+        }
+        let Some(presentation) = self
+            .chat
+            .app
+            .plugin_presentation()
+            .filter(|presentation| presentation.answers_content_later(identity))
+        else {
+            return VisualAnswer::Here;
+        };
+        if !presentation.offer_content_event(identity, event, host, input_only) {
+            return VisualAnswer::Given(VisualEventOutcome::Ignored);
+        }
+        self.visual_input = VisualInput {
+            asked: Some(AskedVisual {
+                event: event.clone(),
+                identity: identity.to_owned(),
+                session,
+                owner: self.input_owner(),
+            }),
+            ..VisualInput::default()
+        };
+        VisualAnswer::Later
+    }
+
+    /// What takes input now. Input that waited does not go to something that came up meanwhile.
+    fn input_owner(&self) -> InputOwner {
+        InputOwner {
+            foreground: self.loop_state.foreground(),
+            interaction: self.loop_state.has_interactive_surface(),
+            sidebar: self.chat.app.child_panel_focused(),
+            session: self.chat.viewing_session_id(),
+            plugins: std::sync::Weak::clone(&self.awaited_frontends),
+        }
+    }
+
+    /// Whether `event` was put behind the one that an installed frontend decides about.
+    fn waits_for_visual(&mut self, event: &Event) -> bool {
+        use bmux_tui::event::MouseEventKind;
+        let owner = self.input_owner();
+        let in_order = match event {
+            Event::Key(_) | Event::Paste(_) => true,
+            Event::Mouse(mouse) => !matches!(
+                mouse.kind,
+                MouseEventKind::Move | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            ),
+            _ => false,
+        };
+        let waits = in_order
+            && self
+                .visual_input
+                .asked
+                .as_ref()
+                .is_some_and(|asked| asked.owner == owner);
+        if waits {
+            self.visual_input.held.push_back(event.clone());
+        }
+        waits
+    }
+
+    /// Go on with input once the installed frontend answered: send what it made of the event to
+    /// the invocation, or route the event again if it is not for the invocation, and then what
+    /// came after it.
+    fn resume_visual_input(
+        &mut self,
+    ) -> Result<bmux_tui_runtime::Update<BcodeRuntimeMessage>, TuiError> {
+        let mut update = bmux_tui_runtime::Update::none();
+        let Some(answer) = self
+            .chat
+            .app
+            .plugin_presentation()
+            .and_then(super::plugin_tui::PluginTuiPresentation::take_content_answer)
+        else {
+            return Ok(update);
+        };
+        let VisualInput {
+            asked: Some(asked),
+            held,
+            ..
+        } = std::mem::take(&mut self.visual_input)
+        else {
+            return Ok(update);
+        };
+        let Ok(outcome) = answer else {
+            // It was meant for the content, so nothing else gets it.
+            self.focused_visual = None;
+            self.chat
+                .app
+                .set_status("The plugin stopped, and the last input was not sent".to_owned());
+            return Ok(bmux_tui_runtime::Update::redraw());
+        };
+        let taken = outcome != VisualEventOutcome::Ignored;
+        if let VisualEventOutcome::Input(input) = outcome {
+            self.loop_state.send_typed_input(asked.session, *input);
+        } else if asked.owner == self.input_owner() {
+            self.visual_input.answer = Some(outcome);
+            update = update.merge(self.route_again(asked.event.clone())?);
+            self.visual_input.answer = None;
+        }
+        for event in held {
+            if asked.owner != self.input_owner() {
+                break;
+            }
+            // The content had the focus when the input came, also if it left the screen since.
+            if taken && matches!(asked.event, Event::Key(_) | Event::Paste(_)) {
+                self.focused_visual
+                    .get_or_insert_with(|| asked.identity.clone());
+            }
+            update = update.merge(self.route_again(event)?);
+        }
+        Ok(update)
+    }
+
+    fn route_again(
+        &mut self,
+        event: Event,
+    ) -> Result<bmux_tui_runtime::Update<BcodeRuntimeMessage>, TuiError> {
+        let event = bmux_tui_runtime::RuntimeEvent::Terminal(event);
+        bmux_tui_runtime::Program::update(self, event)
     }
 
     fn fresh_session_settings(&self) -> super::plugin_surface_host::FreshSessionSettings {
@@ -1376,6 +1525,7 @@ impl BcodeRuntimeModel {
             canonical_interaction: None,
             composer_field: bcode_plugin_sdk::tui::FocusedTextFieldAdapter::new("chat", "composer"),
             focused_visual: None,
+            visual_input: VisualInput::default(),
             committed_layout: None,
             composer_damage: ComposerDamage::None,
             last_presented_at: None,
@@ -3215,27 +3365,36 @@ impl BcodeRuntimeModel {
                         self.committed_visual_targets
                             .iter()
                             .find_map(|(area, identity)| {
-                                area.contains(mouse.position).then_some(identity)
+                                area.contains(mouse.position).then(|| identity.clone())
                             })
-                    && let Some(presentation) = self.chat.app.plugin_presentation()
-                    && self.loop_state.foreground_client().is_some()
-                    && presentation.content_event_with_host(
-                        identity,
-                        &Event::Mouse(mouse),
-                        &super::plugin_surface_host::root_host(
-                            bmux_tui_runtime::InvalidationSignal::new(),
-                            self.loop_state
-                                .foreground_client()
-                                .expect("ordinary plugin action requires model application access"),
-                            self.fresh_session_settings(),
-                            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                        ),
-                    )
+                    && let Some(session) = self.chat.viewing_session_id()
+                    && let Some(client) = self.loop_state.foreground_client()
                 {
-                    if matches!(mouse.kind, bmux_tui::event::MouseEventKind::Down(_)) {
-                        self.focused_visual = Some(identity.clone());
+                    let event = Event::Mouse(mouse);
+                    let host = super::plugin_surface_host::root_host(
+                        bmux_tui_runtime::InvalidationSignal::new(),
+                        client,
+                        self.fresh_session_settings(),
+                        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    );
+                    let handled = match self.ask_visual(session, &identity, &event, &host, false) {
+                        VisualAnswer::Later => return super::invalidation::UiInvalidation::None,
+                        VisualAnswer::Given(outcome) => outcome != VisualEventOutcome::Ignored,
+                        VisualAnswer::Here => {
+                            self.chat
+                                .app
+                                .plugin_presentation()
+                                .is_some_and(|presentation| {
+                                    presentation.content_event_with_host(&identity, &event, &host)
+                                })
+                        }
+                    };
+                    if handled {
+                        if matches!(mouse.kind, bmux_tui::event::MouseEventKind::Down(_)) {
+                            self.focused_visual = Some(identity);
+                        }
+                        return super::invalidation::UiInvalidation::Structural;
                     }
-                    return super::invalidation::UiInvalidation::Structural;
                 }
                 if self.loop_state.foreground() == Some(super::foreground::Foreground::Permission) {
                     let hit_id = super::mouse_flow::mouse_hit_id(&self.committed_hits, mouse);
@@ -5617,6 +5776,53 @@ impl BcodeRuntimeModel {
     }
 }
 
+/// Input for the content of an installed frontend's card. The frontend decides about one event
+/// at a time. What comes after it waits, so that no input overtakes another.
+#[derive(Default)]
+struct VisualInput {
+    asked: Option<AskedVisual>,
+    held: VecDeque<Event>,
+    /// What the frontend made of the event that is routed again.
+    answer: Option<VisualEventOutcome>,
+}
+
+/// The event that a frontend decides about.
+struct AskedVisual {
+    event: Event,
+    identity: String,
+    session: bcode_session_models::SessionId,
+    owner: InputOwner,
+}
+
+/// What takes the terminal's input.
+struct InputOwner {
+    foreground: Option<super::foreground::Foreground>,
+    interaction: bool,
+    sidebar: bool,
+    session: Option<bcode_session_models::SessionId>,
+    plugins: std::sync::Weak<super::plugin_tui::PluginTuiPresentation>,
+}
+
+impl PartialEq for InputOwner {
+    fn eq(&self, other: &Self) -> bool {
+        self.foreground == other.foreground
+            && self.interaction == other.interaction
+            && self.sidebar == other.sidebar
+            && self.session == other.session
+            && self.plugins.ptr_eq(&other.plugins)
+    }
+}
+
+/// Who decides about an event for content.
+enum VisualAnswer {
+    /// The adapter in this program.
+    Here,
+    /// An installed frontend, which was asked.
+    Later,
+    /// An installed frontend, which answered.
+    Given(VisualEventOutcome),
+}
+
 impl bmux_tui_runtime::Program for BcodeRuntimeModel {
     type Message = BcodeRuntimeMessage;
     type Error = TuiError;
@@ -5698,6 +5904,20 @@ impl BcodeRuntimeModel {
         {
             self.page_proposals.typed(Instant::now());
         }
+        if let bmux_tui_runtime::RuntimeEvent::Terminal(input)
+        | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(input)) = &event
+            && self.waits_for_visual(input)
+        {
+            return Ok(bmux_tui_runtime::Update::none());
+        }
+        let resumed = if matches!(
+            event,
+            bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::FrontendReady)
+        ) {
+            self.resume_visual_input()?
+        } else {
+            bmux_tui_runtime::Update::none()
+        };
         self.guard_answers(&event);
         // Normalize through the existing application path. Keep the token on this stack:
         // any early return/error drops it as recovery-required, never as acknowledgment.
@@ -6207,10 +6427,19 @@ impl BcodeRuntimeModel {
                 }
             }
             bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::FrontendReady) => {
+                if super::chat_loop::take_frontend_artifact_answers(
+                    &self.chat,
+                    &mut self.loop_state,
+                ) {
+                    self.invalidation = self
+                        .invalidation
+                        .merge(super::invalidation::UiInvalidation::Structural);
+                }
                 match self.take_frontend_answers() {
                     (_, Some(event)) => self.route_terminal_event(event),
                     (Some(update), None) => {
                         // A card may have been answered for as well.
+                        let update = resumed.merge(update);
                         return Ok(match self.flush_transcript() {
                             super::invalidation::UiInvalidation::None => update,
                             _ => update.merge(bmux_tui_runtime::Update::redraw()),
@@ -6634,6 +6863,7 @@ impl BcodeRuntimeModel {
             | super::invalidation::UiInvalidation::Items
             | super::invalidation::UiInvalidation::Structural => bmux_tui_runtime::Update::redraw(),
         };
+        update = resumed.merge(update);
         if self.leaving() {
             update = update.merge(bmux_tui_runtime::Update::exit());
             self.status_report.leave();
@@ -8104,40 +8334,61 @@ mod tests {
     }
 
     /// A root model showing one running `shell.run` request whose terminal has shown `output`,
-    /// through the bundled shell plugin.
-    fn shell_terminal_model(output: &str) -> super::BcodeRuntimeModel {
+    /// through the shell plugin's own frontend, which is a dynamic library if `installed`.
+    fn shell_terminal_model(output: &str, installed: bool) -> super::BcodeRuntimeModel {
         shell_terminal_model_with(
             root_test_model_with_history(bcode_session_models::SessionId::new(), &[]),
             output,
-            bcode_shell_plugin::shell_tui_registry(),
+            super::super::plugin_tui::tests::cards::shell(installed),
         )
     }
 
-    /// [`shell_terminal_model`] on `model`, with `registry` as the shell plugin's frontend.
+    const SHELL_CALL: &str = "shell-navigation-v2";
+
+    fn deliver_recording(
+        model: &super::BcodeRuntimeModel,
+        part: &bcode_plugin_sdk::tui::PluginTuiArtifactChunk,
+    ) {
+        let delivery = model
+            .chat
+            .app
+            .plugin_presentation()
+            .expect("plugins")
+            .deliver_artifact_chunk(part)
+            .expect("recording");
+        assert_ne!(
+            delivery,
+            super::super::plugin_tui::ArtifactDelivery::Declined
+        );
+    }
+
+    /// Updates until the installed frontend answered for everything, if there is one.
+    async fn settle_cards(model: &mut super::BcodeRuntimeModel) {
+        loop {
+            let ready = model
+                .chat
+                .app
+                .plugin_presentation()
+                .filter(|presentation| !presentation.cards_are_settled())
+                .and_then(super::super::plugin_tui::PluginTuiPresentation::frontend_ready);
+            let Some(ready) = ready else { return };
+            tokio::time::timeout(std::time::Duration::from_secs(10), ready.wait())
+                .await
+                .expect("the frontend answers");
+            let _ = ready.take();
+            let event =
+                bmux_tui_runtime::RuntimeEvent::Message(super::BcodeRuntimeMessage::FrontendReady);
+            bmux_tui_runtime::Program::update(model, event).expect("update");
+        }
+    }
+
+    /// [`shell_terminal_model`] on `model`, with the frontends of `presentation`.
     fn shell_terminal_model_with(
         mut model: super::BcodeRuntimeModel,
         output: &str,
-        registry: bcode_plugin_sdk::tui::PluginTuiRegistry,
+        presentation: super::super::plugin_tui::PluginTuiPresentation,
     ) -> super::BcodeRuntimeModel {
         let session_id = model.chat.attached_session_id().expect("attached session");
-        let bundled = [bcode_plugin::StaticBundledPlugin::from_definition(
-            include_str!("../../../plugins/shell-plugin/bcode-plugin.toml"),
-            bcode_shell_plugin::plugin_definition,
-        )];
-        let selected = bcode_plugin::filter_selected_static_registrations(
-            &bundled,
-            &bcode_plugin::PluginSelection::all_enabled(),
-        )
-        .unwrap();
-        let presentation =
-            super::super::plugin_tui::PluginTuiPresentation::with_runtime_config_and_registries(
-                crate::plugin_tui::fixture::load_static(&selected)
-                    .unwrap()
-                    .into(),
-                bcode_config::TuiVisualAdapterConfig::default(),
-                BTreeMap::from([("bcode.shell".to_owned(), std::sync::Arc::new(registry))]),
-            )
-            .unwrap();
         model
             .settings
             .integrate_keymap_contributors(presentation.keymap_actions());
@@ -8149,32 +8400,10 @@ mod tests {
             .chat
             .app
             .set_effective_keymap(model.settings.keymap().shared_registry());
+        let recording = super::super::plugin_tui::tests::cards::recording(SHELL_CALL, output);
+        deliver_recording(&model, &recording[0]);
         let payload = serde_json::json!({"arguments":{"command":"fixture"}, "_bcode_runtime": {
-            "live_state_key":"shell-navigation-v2", "columns":80, "rows":24, "streaming":true,
-            "output": output}});
-        let registry = model
-            .chat
-            .app
-            .plugin_presentation()
-            .unwrap()
-            .registry("bcode.shell")
-            .unwrap();
-        assert!(
-            registry
-                .render_visual(
-                    "shell-run-request-card",
-                    "bcode.tool.request.shell.run",
-                    &payload,
-                    &bcode_plugin_sdk::tui::PluginTuiVisualRenderContext::new(
-                        24,
-                        bcode_plugin_sdk::tui::PluginTuiDiffLayout::Unified,
-                        None,
-                    ),
-                    None
-                )
-                .is_some()
-        );
-        drop(registry);
+            "live_state_key":SHELL_CALL, "columns":80, "rows":24, "streaming":true}});
         let event = bcode_session_models::SessionEvent {
             schema_version: bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
             sequence: 1,
@@ -8183,18 +8412,18 @@ mod tests {
             provenance: None,
             kind: bcode_session_models::SessionEventKind::ToolInvocationResultRecorded {
                 record: bcode_session_models::ToolInvocationResultRecord {
-                    invocation_id: "shell-navigation-v2".to_owned(),
+                    invocation_id: SHELL_CALL.to_owned(),
                     model_output: "fallback".to_owned(),
                     is_error: false,
                     presentation: None,
                     result: Some(bcode_session_models::ToolInvocationResult::Artifact {
                         artifact: Box::new(bcode_session_models::ToolArtifact {
-                            artifact_id: "shell-navigation-v2".to_owned(),
+                            artifact_id: SHELL_CALL.to_owned(),
                             producer_plugin_id: "bcode.shell".to_owned(),
                             schema: "bcode.tool.request.shell.run".to_owned(),
                             schema_version: 1,
                             title: None,
-                            tool_call_id: Some("shell-navigation-v2".to_owned()),
+                            tool_call_id: Some(SHELL_CALL.to_owned()),
                             metadata: payload,
                             refs: Vec::new(),
                         }),
@@ -8214,234 +8443,344 @@ mod tests {
 
     #[cfg(unix)]
     #[allow(clippy::too_many_lines)]
-    #[tokio::test]
-    async fn v2_running_shell_command_takes_focus_and_typed_keys() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_running_shell_command_takes_focus_and_typed_keys_bundled_and_installed() {
         use bmux_tui::event::{Event, MouseButton, MouseEvent, MouseEventKind};
         use bmux_tui::geometry::{Point, Rect};
         use bmux_tui_runtime::{Presenter, Program, RuntimeEvent, TimerId};
-        // An ordinary command waiting at a prompt: no full-screen program.
-        let mut model = shell_terminal_model("name? ");
-        let mut daemon = super::super::chat_loop::typed_input_tests::typed_input_daemon(2);
-        model.loop_state = Box::new(super::super::chat_loop::ChatLoopState::new(
-            &daemon.client,
-            &daemon.client,
-            false,
-        ));
-        let mut bytes = Vec::new();
-        let mut terminal = bmux_tui::terminal::Terminal::new(&mut bytes, Rect::new(0, 0, 60, 40));
-        let mut present = |model: &mut super::BcodeRuntimeModel| {
-            model.presentation_damage = bmux_tui::damage::Damage::Full;
-            let report = super::bcode_runtime_presenter(&mut terminal)
-                .present(model)
-                .unwrap();
-            let _ = model.presentation_committed(report);
-            let buffer = terminal.retained_buffer().expect("retained buffer");
-            (0..buffer.area().height)
-                .map(|row| buffer.row_symbols(row).unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let update = |model: &mut super::BcodeRuntimeModel, event| {
-            Program::update(model, event).expect("update");
-        };
-        let key = |model: &mut super::BcodeRuntimeModel, key: &str| {
-            Program::update(
-                model,
-                RuntimeEvent::Terminal(Event::Key(bmux_keyboard::parse_key_stroke(key).unwrap())),
-            )
-            .expect("update");
-        };
-        for _ in 0..2 {
+        for installed in [false, true] {
+            // An ordinary command waiting at a prompt: no full-screen program.
+            let mut model = shell_terminal_model("name? ", installed);
+            let mut daemon = super::super::chat_loop::typed_input_tests::typed_input_daemon(2);
+            model.loop_state = Box::new(super::super::chat_loop::ChatLoopState::new(
+                &daemon.client,
+                &daemon.client,
+                false,
+            ));
+            let mut bytes = Vec::new();
+            let mut terminal =
+                bmux_tui::terminal::Terminal::new(&mut bytes, Rect::new(0, 0, 60, 40));
+            let mut present = |model: &mut super::BcodeRuntimeModel| {
+                model.presentation_damage = bmux_tui::damage::Damage::Full;
+                let report = super::bcode_runtime_presenter(&mut terminal)
+                    .present(model)
+                    .unwrap();
+                let _ = model.presentation_committed(report);
+                let buffer = terminal.retained_buffer().expect("retained buffer");
+                (0..buffer.area().height)
+                    .map(|row| buffer.row_symbols(row).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let update = |model: &mut super::BcodeRuntimeModel, event| {
+                Program::update(model, event).expect("update");
+            };
+            let key = |model: &mut super::BcodeRuntimeModel, key: &str| {
+                Program::update(
+                    model,
+                    RuntimeEvent::Terminal(Event::Key(
+                        bmux_keyboard::parse_key_stroke(key).unwrap(),
+                    )),
+                )
+                .expect("update");
+            };
+            for _ in 0..2 {
+                update(
+                    &mut model,
+                    RuntimeEvent::Timer(TimerId::new("bcode.transcript_v2")),
+                );
+                let _ = present(&mut model);
+                settle_cards(&mut model).await;
+            }
+            let _ = present(&mut model);
+            let (target, identity) = model
+                .committed_visual_targets
+                .iter()
+                .find(|(_, identity)| identity.contains(":terminal:"))
+                .cloned()
+                .expect("visible shell terminal target");
             update(
                 &mut model,
-                RuntimeEvent::Timer(TimerId::new("bcode.transcript_v2")),
+                RuntimeEvent::Terminal(Event::Mouse(MouseEvent::new(
+                    MouseEventKind::Down(MouseButton::Right),
+                    Point::new(target.x, target.y),
+                ))),
             );
-            let _ = present(&mut model);
+            settle_cards(&mut model).await;
+            assert_eq!(model.focused_visual.as_deref(), Some(identity.as_str()));
+            key(&mut model, "i");
+            settle_cards(&mut model).await;
+            assert_eq!(model.focused_visual.as_deref(), Some(identity.as_str()));
+            assert!(present(&mut model).contains("typing into the command"));
+            // Typed keys go to the command, which keeps the focus.
+            key(&mut model, "a");
+            key(&mut model, "enter");
+            settle_cards(&mut model).await;
+            assert_eq!(model.focused_visual.as_deref(), Some(identity.as_str()));
+            let received =
+                tokio::time::timeout(std::time::Duration::from_secs(10), &mut daemon.received)
+                    .await
+                    .expect("typed input arrives")
+                    .expect("daemon task");
+            assert_eq!(received, ["a", "\r"]);
+            key(&mut model, "ctrl+]");
+            settle_cards(&mut model).await;
+            assert_eq!(model.focused_visual.as_deref(), Some(identity.as_str()));
+            assert!(!present(&mut model).contains("typing into the command"));
+            key(&mut model, "escape");
+            settle_cards(&mut model).await;
+            assert_eq!(model.focused_visual, None, "Escape releases the command");
+            drop(model);
         }
-        let (target, identity) = model
-            .committed_visual_targets
-            .iter()
-            .find(|(_, identity)| identity.contains(":terminal:"))
-            .cloned()
-            .expect("visible shell terminal target");
-        update(
-            &mut model,
-            RuntimeEvent::Terminal(Event::Mouse(MouseEvent::new(
+    }
+
+    /// What is typed after a command ended is the user's next message, however fast it follows, and
+    /// no key gets lost or overtakes another.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn keys_around_the_end_of_a_command_bundled_and_installed() {
+        use bmux_tui::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use bmux_tui::geometry::{Point, Rect};
+        use bmux_tui_runtime::{Presenter, Program, RuntimeEvent, TimerId};
+        for installed in [false, true] {
+            let mut model = shell_terminal_model("name? ", installed);
+            let mut daemon = super::super::chat_loop::typed_input_tests::typed_input_daemon(2);
+            model.loop_state = Box::new(super::super::chat_loop::ChatLoopState::new(
+                &daemon.client,
+                &daemon.client,
+                false,
+            ));
+            let mut bytes = Vec::new();
+            let mut terminal =
+                bmux_tui::terminal::Terminal::new(&mut bytes, Rect::new(0, 0, 60, 40));
+            for _ in 0..3 {
+                Program::update(
+                    &mut model,
+                    RuntimeEvent::Timer(TimerId::new("bcode.transcript_v2")),
+                )
+                .unwrap();
+                settle_cards(&mut model).await;
+                model.presentation_damage = bmux_tui::damage::Damage::Full;
+                let report = super::bcode_runtime_presenter(&mut terminal)
+                    .present(&mut model)
+                    .unwrap();
+                let _ = model.presentation_committed(report);
+            }
+            let target = model
+                .committed_visual_targets
+                .iter()
+                .find(|(_, identity)| identity.contains(":terminal:"))
+                .expect("visible shell terminal target")
+                .0;
+            let click = MouseEvent::new(
                 MouseEventKind::Down(MouseButton::Right),
                 Point::new(target.x, target.y),
-            ))),
-        );
-        assert_eq!(model.focused_visual.as_deref(), Some(identity.as_str()));
-        key(&mut model, "i");
-        assert_eq!(model.focused_visual.as_deref(), Some(identity.as_str()));
-        assert!(present(&mut model).contains("typing into the command"));
-        // Typed keys go to the command, which keeps the focus.
-        key(&mut model, "a");
-        key(&mut model, "enter");
-        assert_eq!(model.focused_visual.as_deref(), Some(identity.as_str()));
-        let received =
-            tokio::time::timeout(std::time::Duration::from_secs(10), &mut daemon.received)
-                .await
-                .expect("typed input arrives")
-                .expect("daemon task");
-        assert_eq!(received, ["a", "\r"]);
-        key(&mut model, "ctrl+]");
-        assert_eq!(model.focused_visual.as_deref(), Some(identity.as_str()));
-        assert!(!present(&mut model).contains("typing into the command"));
-        key(&mut model, "escape");
-        assert_eq!(model.focused_visual, None, "Escape releases the command");
-        drop(model);
+            );
+            Program::update(&mut model, RuntimeEvent::Terminal(Event::Mouse(click))).unwrap();
+            for key in ["i", "a"] {
+                press(&mut model, key);
+            }
+            Program::update(
+                &mut model,
+                RuntimeEvent::Terminal(Event::Paste("pasted".to_owned())),
+            )
+            .unwrap();
+            let received = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                settle_cards(&mut model).await;
+                (&mut daemon.received).await.expect("daemon task")
+            })
+            .await
+            .expect("typed input arrives");
+            assert_eq!(received, ["a", "pasted"]);
+
+            let recording = super::super::plugin_tui::tests::cards::recording(SHELL_CALL, "name? ");
+            deliver_recording(&model, &recording[1]);
+            for key in ["n", "e", "x"] {
+                press(&mut model, key);
+            }
+            Program::update(
+                &mut model,
+                RuntimeEvent::Terminal(Event::Paste("t mes".to_owned())),
+            )
+            .unwrap();
+            press(&mut model, "s");
+            settle_cards(&mut model).await;
+            assert_eq!(model.focused_visual, None);
+            assert_eq!(model.chat.app.composer().text(), "next mess");
+            drop(model);
+        }
     }
 
     /// Keys that chat gives to a plugin reach a command that is being typed into, as they do for
     /// the host's own chat keys, and run the plugin's command once nothing focused takes them.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn a_command_that_is_typed_into_keeps_keys_bound_to_a_plugin_action() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_command_that_is_typed_into_keeps_bound_keys_bundled_and_installed() {
         use bmux_tui::event::{Event, MouseButton, MouseEvent, MouseEventKind};
         use bmux_tui::geometry::{Point, Rect};
         use bmux_tui_runtime::{Presenter, Program, RuntimeEvent, TimerId};
-        let mut config = bcode_config::TuiConfig::default();
-        for key in ["ctrl+r", "ctrl+x"] {
-            config
-                .keybindings
-                .chat
-                .insert(key.into(), "talk.toggle".into());
-        }
-        let mut registry = bcode_shell_plugin::shell_tui_registry();
-        let command = register_dictation(&mut registry, &["chat"]);
-        let mut model = {
-            let mut model = root_test_model_with_tui_config(&config);
-            *model.chat = root_test_chat_with_history(bcode_session_models::SessionId::new(), &[]);
-            shell_terminal_model_with(model, "name? ", registry)
-        };
-        let mut daemon = super::super::chat_loop::typed_input_tests::typed_input_daemon(2);
-        model.loop_state = Box::new(super::super::chat_loop::ChatLoopState::new(
-            &daemon.client,
-            &daemon.client,
-            false,
-        ));
-        let mut bytes = Vec::new();
-        let mut terminal = bmux_tui::terminal::Terminal::new(&mut bytes, Rect::new(0, 0, 60, 40));
-        for _ in 0..2 {
+        for installed in [false, true] {
+            let mut config = bcode_config::TuiConfig::default();
+            for key in ["ctrl+r", "ctrl+x"] {
+                config
+                    .keybindings
+                    .chat
+                    .insert(key.into(), "talk.toggle".into());
+            }
+            let mut registry = bcode_plugin_sdk::tui::PluginTuiRegistry::default();
+            let command = register_dictation(&mut registry, &["chat"]);
+            let mut model = {
+                let mut model = root_test_model_with_tui_config(&config);
+                *model.chat =
+                    root_test_chat_with_history(bcode_session_models::SessionId::new(), &[]);
+                let presentation =
+                    super::super::plugin_tui::tests::cards::shell_beside(installed, registry);
+                shell_terminal_model_with(model, "name? ", presentation)
+            };
+            let mut daemon = super::super::chat_loop::typed_input_tests::typed_input_daemon(2);
+            model.loop_state = Box::new(super::super::chat_loop::ChatLoopState::new(
+                &daemon.client,
+                &daemon.client,
+                false,
+            ));
+            let mut bytes = Vec::new();
+            let mut terminal =
+                bmux_tui::terminal::Terminal::new(&mut bytes, Rect::new(0, 0, 60, 40));
+            for _ in 0..2 {
+                Program::update(
+                    &mut model,
+                    RuntimeEvent::Timer(TimerId::new("bcode.transcript_v2")),
+                )
+                .unwrap();
+                model.presentation_damage = bmux_tui::damage::Damage::Full;
+                let report = super::bcode_runtime_presenter(&mut terminal)
+                    .present(&mut model)
+                    .unwrap();
+                let _ = model.presentation_committed(report);
+                settle_cards(&mut model).await;
+            }
+            let target = model
+                .committed_visual_targets
+                .iter()
+                .find(|(_, identity)| identity.contains(":terminal:"))
+                .expect("visible shell terminal target")
+                .0;
             Program::update(
                 &mut model,
-                RuntimeEvent::Timer(TimerId::new("bcode.transcript_v2")),
+                RuntimeEvent::Terminal(Event::Mouse(MouseEvent::new(
+                    MouseEventKind::Down(MouseButton::Right),
+                    Point::new(target.x, target.y),
+                ))),
             )
             .unwrap();
-            model.presentation_damage = bmux_tui::damage::Damage::Full;
-            let report = super::bcode_runtime_presenter(&mut terminal)
-                .present(&mut model)
-                .unwrap();
-            let _ = model.presentation_committed(report);
+            // An installed frontend decides about one key at a time, and the others wait.
+            for key in ["i", "ctrl+r", "ctrl+x"] {
+                press(&mut model, key);
+            }
+            settle_cards(&mut model).await;
+            assert_eq!(command.runs(), 0, "the running command is typed into");
+            let received =
+                tokio::time::timeout(std::time::Duration::from_secs(10), &mut daemon.received)
+                    .await
+                    .expect("typed input arrives")
+                    .expect("daemon task");
+            assert_eq!(received, ["\u{12}", "\u{18}"]);
+            for key in ["ctrl+]", "ctrl+r"] {
+                press(&mut model, key);
+            }
+            settle_cards(&mut model).await;
+            drop(model);
+            assert_eq!(command.runs(), 1);
         }
-        let target = model
-            .committed_visual_targets
-            .iter()
-            .find(|(_, identity)| identity.contains(":terminal:"))
-            .expect("visible shell terminal target")
-            .0;
-        Program::update(
-            &mut model,
-            RuntimeEvent::Terminal(Event::Mouse(MouseEvent::new(
-                MouseEventKind::Down(MouseButton::Right),
-                Point::new(target.x, target.y),
-            ))),
-        )
-        .unwrap();
-        for key in ["i", "ctrl+r", "ctrl+x"] {
-            press(&mut model, key);
-        }
-        assert_eq!(command.runs(), 0, "the running command is typed into");
-        let received =
-            tokio::time::timeout(std::time::Duration::from_secs(10), &mut daemon.received)
-                .await
-                .expect("typed input arrives")
-                .expect("daemon task");
-        assert_eq!(received, ["\u{12}", "\u{18}"]);
-        for key in ["ctrl+]", "ctrl+r"] {
-            press(&mut model, key);
-        }
-        drop(model);
-        assert_eq!(command.runs(), 1);
     }
 
     #[allow(clippy::too_many_lines)]
-    #[tokio::test]
-    async fn v2_shell_alternate_screen_takes_pointer_focus_and_terminal_keys() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_shell_alternate_screen_takes_focus_and_keys_bundled_and_installed() {
         use bmux_tui::event::{Event, MouseButton, MouseEvent, MouseEventKind};
         use bmux_tui::geometry::{Point, Rect};
         use bmux_tui_runtime::{Presenter, Program, RuntimeEvent, TimerId};
-        let mut model = shell_terminal_model("\u{1b}[?1049habcdefghijklmnopqrstuvwxyz0123456789");
-        let mut bytes = Vec::new();
-        let mut terminal = bmux_tui::terminal::Terminal::new(&mut bytes, Rect::new(0, 0, 24, 40));
-        let mut present = |model: &mut super::BcodeRuntimeModel| {
-            model.presentation_damage = bmux_tui::damage::Damage::Full;
-            let report = super::bcode_runtime_presenter(&mut terminal)
-                .present(model)
-                .unwrap();
-            let _ = model.presentation_committed(report);
-            let buffer = terminal.retained_buffer().expect("retained buffer");
-            (0..buffer.area().height)
-                .map(|row| buffer.row_symbols(row).unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let update = |model: &mut super::BcodeRuntimeModel, event| {
-            Program::update(model, event).expect("update");
-        };
-        // The end-of-update sync routes the plugin visual; two frames settle the geometry the
-        // adapter renders at.
-        update(
-            &mut model,
-            RuntimeEvent::Timer(TimerId::new("bcode.transcript_v2")),
-        );
-        let _ = present(&mut model);
-        update(
-            &mut model,
-            RuntimeEvent::Timer(TimerId::new("bcode.transcript_v2")),
-        );
-        let before = present(&mut model);
-        assert!(!before.contains("fallback"), "{before}");
-        let (target, identity) = model
-            .committed_visual_targets
-            .iter()
-            .find(|(_, identity)| identity.contains(":terminal:"))
-            .cloned()
-            .unwrap_or_else(|| {
-                panic!(
-                    "visible shell terminal target: {:?}\n{before}",
-                    model.committed_visual_targets
-                )
-            });
-        assert!(target.height >= 1 && target.right() <= 24);
-        update(
-            &mut model,
-            RuntimeEvent::Terminal(Event::Mouse(MouseEvent::new(
-                MouseEventKind::Down(MouseButton::Right),
-                Point::new(target.x, target.y),
-            ))),
-        );
-        assert_eq!(model.focused_visual.as_deref(), Some(identity.as_str()));
-        update(
-            &mut model,
-            RuntimeEvent::Terminal(Event::Key(bmux_keyboard::KeyStroke {
-                key: bmux_keyboard::KeyCode::Right,
-                modifiers: bmux_keyboard::Modifiers::default(),
-            })),
-        );
-        assert_eq!(model.focused_visual.as_deref(), Some(identity.as_str()));
-        let after = present(&mut model);
-        assert_ne!(before, after, "the adapter scrolled its terminal screen");
-        update(
-            &mut model,
-            RuntimeEvent::Terminal(Event::Key(bmux_keyboard::KeyStroke {
-                key: bmux_keyboard::KeyCode::Escape,
-                modifiers: bmux_keyboard::Modifiers::default(),
-            })),
-        );
-        assert_eq!(model.focused_visual, None, "Escape releases the visual");
-        drop(model);
+        for installed in [false, true] {
+            let mut model = shell_terminal_model(
+                "\u{1b}[?1049habcdefghijklmnopqrstuvwxyz0123456789",
+                installed,
+            );
+            let mut bytes = Vec::new();
+            let mut terminal =
+                bmux_tui::terminal::Terminal::new(&mut bytes, Rect::new(0, 0, 24, 40));
+            let mut present = |model: &mut super::BcodeRuntimeModel| {
+                model.presentation_damage = bmux_tui::damage::Damage::Full;
+                let report = super::bcode_runtime_presenter(&mut terminal)
+                    .present(model)
+                    .unwrap();
+                let _ = model.presentation_committed(report);
+                let buffer = terminal.retained_buffer().expect("retained buffer");
+                (0..buffer.area().height)
+                    .map(|row| buffer.row_symbols(row).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let update = |model: &mut super::BcodeRuntimeModel, event| {
+                Program::update(model, event).expect("update");
+            };
+            // The end-of-update sync routes the plugin visual; two frames settle the geometry the
+            // adapter renders at.
+            update(
+                &mut model,
+                RuntimeEvent::Timer(TimerId::new("bcode.transcript_v2")),
+            );
+            settle_cards(&mut model).await;
+            let _ = present(&mut model);
+            update(
+                &mut model,
+                RuntimeEvent::Timer(TimerId::new("bcode.transcript_v2")),
+            );
+            settle_cards(&mut model).await;
+            let before = present(&mut model);
+            assert!(!before.contains("fallback"), "{before}");
+            let (target, identity) = model
+                .committed_visual_targets
+                .iter()
+                .find(|(_, identity)| identity.contains(":terminal:"))
+                .cloned()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "visible shell terminal target: {:?}\n{before}",
+                        model.committed_visual_targets
+                    )
+                });
+            assert!(target.height >= 1 && target.right() <= 24);
+            update(
+                &mut model,
+                RuntimeEvent::Terminal(Event::Mouse(MouseEvent::new(
+                    MouseEventKind::Down(MouseButton::Right),
+                    Point::new(target.x, target.y),
+                ))),
+            );
+            settle_cards(&mut model).await;
+            assert_eq!(model.focused_visual.as_deref(), Some(identity.as_str()));
+            update(
+                &mut model,
+                RuntimeEvent::Terminal(Event::Key(bmux_keyboard::KeyStroke {
+                    key: bmux_keyboard::KeyCode::Right,
+                    modifiers: bmux_keyboard::Modifiers::default(),
+                })),
+            );
+            settle_cards(&mut model).await;
+            assert_eq!(model.focused_visual.as_deref(), Some(identity.as_str()));
+            let after = present(&mut model);
+            assert_ne!(before, after, "the adapter scrolled its terminal screen");
+            update(
+                &mut model,
+                RuntimeEvent::Terminal(Event::Key(bmux_keyboard::KeyStroke {
+                    key: bmux_keyboard::KeyCode::Escape,
+                    modifiers: bmux_keyboard::Modifiers::default(),
+                })),
+            );
+            settle_cards(&mut model).await;
+            assert_eq!(model.focused_visual, None, "Escape releases the visual");
+            drop(model);
+        }
     }
 
     /// E1 under V2: a running request of a plugin-owned tool renders through the declaring
