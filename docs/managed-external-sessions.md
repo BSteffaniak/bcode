@@ -532,6 +532,11 @@ asking anybody: its rules allow the call for certain, or its turn is in permissi
 else is refused as `managed_session_user_answers` and stays with the user, also a request that no rule
 can judge, such as an approval of Codex. Declining widens nothing and is always possible.
 
+A child's agent ends with the daemon that ran it. `harness.result` then calls a child whose turn was
+not over `stopped`, and `harness.continue` is refused, because only a client may
+bring a native agent back. The parent can start another child, and a person can go on with this one
+with `bcode send`.
+
 Two invocation-only reads of `managed-session/v1` support delegation
 (`bcode_plugin_sdk::managed_session`): `delegated-binding` returns the child's exact retained instance and prepared/confirmed target (or none
 when no session with that identity exists yet), and `delegated-history` drains at most one bounded native
