@@ -766,7 +766,7 @@ mod tests {
     use super::*;
     use crate::{
         contract::RelayStrategy,
-        keys::Rests,
+        keys::{Choice, Rests},
         machines::tests::{AUDIENCE, assertion, machine, owned},
         shared_access::{AccessToken, Renewal, Renewer},
     };
@@ -1315,9 +1315,13 @@ mod tests {
             let origin = listen(Router::new().fallback(service)).await;
             let keys = ["first", "second"].map(|name| (name.to_owned(), key(name)));
             let rests = Rests::open(directory.path().join("keys.json"));
-            let keys = Keys::new("ai".to_owned(), keys.into())
-                .with_strategy(strategy, switching)
-                .with_refusals(refusals(), rests);
+            let choice = Choice {
+                strategy,
+                switching,
+                refusals: refusals(),
+                rests,
+            };
+            let keys = Keys::new("ai".to_owned(), keys.into(), choice);
             let upstream =
                 Upstream::new(&origin, CredentialHeader::ApiKey, keys).expect("upstream");
             let mut machines = owned(directory.path().join("machines.json"));

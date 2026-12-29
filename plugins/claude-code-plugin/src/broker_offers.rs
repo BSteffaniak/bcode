@@ -158,15 +158,21 @@ fn refusals() -> Vec<Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bcode_auth_broker_plugin::keys::{Keys, Rests};
+    use bcode_auth_broker_plugin::keys::{Choice, Keys};
     use serde_json::{Value, json};
 
     fn moves(status: u16, error: &Value) -> bool {
         // As the broker's settings take them.
         let refusals = serde_json::to_value(refusals()).expect("json");
         let refusals = serde_json::from_value(refusals).expect("the broker takes them");
-        let keys =
-            Keys::new("anthropic".to_owned(), Vec::new()).with_refusals(refusals, Rests::default());
+        let keys = Keys::new(
+            "anthropic".to_owned(),
+            Vec::new(),
+            Choice {
+                refusals,
+                ..Choice::default()
+            },
+        );
         let body = json!({ "type": "error", "error": error, "request_id": "req_1" });
         keys.refused(status, body.to_string().as_bytes()).is_some()
     }

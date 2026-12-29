@@ -2,7 +2,7 @@
 use crate::{
     contract::{RelayConfig, RelayHeader, RelayKey, RelayStrategy},
     github::InstallationTokens,
-    keys::{DEFAULT_KEY, Keys, Rests},
+    keys::{Choice, DEFAULT_KEY, Keys, Rests},
     machines::Machines,
     relay::{CredentialHeader, Relay, Route, Upstream},
     shared_access::{AccessToken, RenewError, Renewal, Renewer, SharedAccess},
@@ -124,10 +124,13 @@ pub fn relay(
                 let access = SharedAccess::new(unread(), granted(&key.grant), clock);
                 (key.name, access)
             });
-            let strategy = credential.strategy.unwrap_or(RelayStrategy::Failover);
-            let keys = Keys::new(credential.name.clone(), keys.collect())
-                .with_strategy(strategy, credential.switching)
-                .with_refusals(credential.refusals, rests.clone());
+            let choice = Choice {
+                strategy: credential.strategy.unwrap_or(RelayStrategy::Failover),
+                switching: credential.switching,
+                refusals: credential.refusals,
+                rests: rests.clone(),
+            };
+            let keys = Keys::new(credential.name.clone(), keys.collect(), choice);
             Upstream::new(&credential.base_url, header, keys)
                 .map(|upstream| (credential.name, upstream.with_routes(routes)))
         })

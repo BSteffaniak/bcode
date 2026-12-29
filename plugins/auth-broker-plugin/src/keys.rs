@@ -96,17 +96,41 @@ pub struct Keys {
 struct Inner {
     api: String,
     keys: Vec<(String, SharedAccess)>,
-    strategy: RelayStrategy,
-    switching: bool,
-    refusals: Vec<RelayRefusal>,
-    rests: Rests,
+    choice: Choice,
     turn: AtomicUsize,
+}
+
+/// How to choose among the keys of an API.
+pub struct Choice {
+    /// Which one a request gets first.
+    pub strategy: RelayStrategy,
+    /// Whether others than the first are used at all.
+    pub switching: bool,
+    /// What tells that a refusal is about the key.
+    pub refusals: Vec<RelayRefusal>,
+    /// Where it is noted which ones rest.
+    pub rests: Rests,
+}
+
+impl Default for Choice {
+    fn default() -> Self {
+        Self {
+            strategy: RelayStrategy::Failover,
+            switching: true,
+            refusals: Vec::new(),
+            rests: Rests::default(),
+        }
+    }
 }
 
 /// One key.
 impl From<SharedAccess> for Keys {
     fn from(access: SharedAccess) -> Self {
-        Self::new(String::new(), vec![(DEFAULT_KEY.to_owned(), access)])
+        Self::new(
+            String::new(),
+            vec![(DEFAULT_KEY.to_owned(), access)],
+            Choice::default(),
+        )
     }
 }
 
@@ -186,50 +210,22 @@ fn pause(refusals: u32) -> u64 {
 impl Keys {
     /// The keys of `api` by name, the first one preferred.
     #[must_use]
-    pub fn new(api: String, keys: Vec<(String, SharedAccess)>) -> Self {
+    pub fn new(api: String, keys: Vec<(String, SharedAccess)>, choice: Choice) -> Self {
+        let turn = AtomicUsize::new(0);
         Self {
             inner: Arc::new(Inner {
                 api,
                 keys,
-                strategy: RelayStrategy::Failover,
-                switching: true,
-                refusals: Vec::new(),
-                rests: Rests::default(),
-                turn: AtomicUsize::new(0),
+                choice,
+                turn,
             }),
         }
-    }
-
-    /// Choose among them in this way.
-    #[must_use]
-    pub fn with_strategy(self, strategy: RelayStrategy, switching: bool) -> Self {
-        self.changed(|inner| {
-            inner.strategy = strategy;
-            inner.switching = switching;
-        })
-    }
-
-    /// Tell by `refusals` whether one is about the key, and note in `rests` which ones rest.
-    #[must_use]
-    pub fn with_refusals(self, refusals: Vec<RelayRefusal>, rests: Rests) -> Self {
-        self.changed(|inner| {
-            inner.refusals = refusals;
-            inner.rests = rests;
-        })
-    }
-
-    fn changed(mut self, change: impl FnOnce(&mut Inner)) -> Self {
-        // Nobody else has it while it is built.
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            change(inner);
-        }
-        self
     }
 
     /// The keys that a request may get.
     fn usable(&self) -> &[(String, SharedAccess)] {
         let all = &self.inner.keys;
-        if self.inner.switching {
+        if self.inner.choice.switching {
             all
         } else {
             &all[..all.len().min(1)]
@@ -239,7 +235,7 @@ impl Keys {
     /// The keys for one request, one after the other.
     #[must_use]
     pub fn turns(&self) -> Turns<'_> {
-        let first = match self.inner.strategy {
+        let first = match self.inner.choice.strategy {
             RelayStrategy::Failover => 0,
             RelayStrategy::RoundRobin => self.inner.turn.fetch_add(1, Ordering::Relaxed),
         };
@@ -256,14 +252,16 @@ impl Keys {
     pub fn may_refuse(&self, status: u16) -> bool {
         status == 401
             || status >= 400
-                && (self.inner.refusals.iter()).any(|refusal| refusal.status == u32::from(status))
+                && (self.inner.choice.refusals.iter())
+                    .any(|refusal| refusal.status == u32::from(status))
     }
 
     /// Why another key may help, when it may. `None` is an answer for the machine.
     #[must_use]
     pub fn refused(&self, status: u16, body: &[u8]) -> Option<Refused> {
         let body = serde_json::from_slice(body).unwrap_or_default();
-        let known = (self.inner.refusals.iter()).find(|refusal| matches(refusal, status, &body));
+        let known =
+            (self.inner.choice.refusals.iter()).find(|refusal| matches(refusal, status, &body));
         let Some(known) = known else {
             return (status == 401).then(|| Refused::key_ended("the service refuses it"));
         };
@@ -281,7 +279,7 @@ impl Keys {
 
     /// Have a key rest that was refused.
     pub fn rest(&self, turn: &Turn, refused: Refused, now: u64) {
-        let mut resting = self.inner.rests.lock();
+        let mut resting = self.inner.choice.rests.lock();
         let of_api = resting.entry(self.inner.api.clone()).or_default();
         let before = of_api.get(&turn.name).map_or(0, |rest| rest.refusals);
         // Of many requests that were refused together, one counts. One that tried a key that rests
@@ -299,7 +297,7 @@ impl Keys {
             refusals: before.saturating_add(1),
         };
         of_api.insert(turn.name.clone(), rest);
-        self.inner.rests.save(&resting);
+        self.inner.choice.rests.save(&resting);
         drop(resting);
     }
 
@@ -308,14 +306,14 @@ impl Keys {
         if turn.refusals == 0 {
             return;
         }
-        let mut resting = self.inner.rests.lock();
+        let mut resting = self.inner.choice.rests.lock();
         let Some(of_api) = resting.get_mut(&self.inner.api) else {
             return;
         };
         // One that was refused since then rests all the same.
         if (of_api.get(&turn.name)).is_some_and(|rest| rest.refusals == turn.refusals) {
             of_api.remove(&turn.name);
-            self.inner.rests.save(&resting);
+            self.inner.choice.rests.save(&resting);
         }
         drop(resting);
     }
@@ -323,7 +321,7 @@ impl Keys {
     /// How each key is.
     #[must_use]
     pub fn look(&self, now: u64) -> Vec<KeyLook> {
-        let resting = self.inner.rests.lock();
+        let resting = self.inner.choice.rests.lock();
         let of_api = resting.get(&self.inner.api);
         let usable = self.usable().len();
         let mut is_first = true;
@@ -335,7 +333,7 @@ impl Keys {
             } else if rest.is_some() {
                 KeyState::Rests
             } else if std::mem::take(&mut is_first)
-                || self.inner.strategy == RelayStrategy::RoundRobin
+                || self.inner.choice.strategy == RelayStrategy::RoundRobin
             {
                 KeyState::Used
             } else {
@@ -385,7 +383,7 @@ impl Turns<'_> {
             .map(|step| (self.first % count + step) % count)
             .filter(|index| !self.tried.contains(index))
             .collect();
-        let mut resting = inner.rests.lock();
+        let mut resting = inner.choice.rests.lock();
         let of_api = resting.entry(inner.api.clone()).or_default();
         let rest = |index: usize| of_api.get(&usable[index].0);
         let is_free =
