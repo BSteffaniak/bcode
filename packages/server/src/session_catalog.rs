@@ -801,14 +801,17 @@ impl SessionCatalog {
                     tracing::warn!(%error, "catalog page reader task failed");
                 }
             }
-            let result = state
-                .metrics
-                .time_result_async(
-                    "session.catalog.source_load",
-                    labels.clone(),
-                    Box::pin(load_source(&state, &plan)),
-                )
-                .await;
+            let load = state.metrics.time_result_async(
+                "session.catalog.source_load",
+                labels.clone(),
+                Box::pin(load_source(&state, &plan)),
+            );
+            // Who looks again for the sessions of other programs does not need the earlier answer.
+            // Dropping the call tells the plugin to stop.
+            let result = tokio::select! {
+                result = load => result,
+                () = catalog.superseded(&key, generation), if plan.is_import() => return,
+            };
             if let Ok(source) = &result {
                 state.metrics.record_histogram_with_labels(
                     "session.catalog.source_load.sessions",
@@ -820,6 +823,21 @@ impl SessionCatalog {
                 .publish_source_result(key, metadata, result, Some(generation))
                 .await;
         });
+    }
+
+    /// Wait until nobody needs the load that `generation` of a source stands for.
+    async fn superseded(&self, key: &CatalogSourceKey, generation: u64) {
+        let mut revisions = self.revision_tx.subscribe();
+        loop {
+            let current =
+                (self.inner.lock().await.sources.get(key)).map(|source| source.generation);
+            if current != Some(generation) {
+                return;
+            }
+            if revisions.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
     }
 
     async fn invalidate_sources(&self, working_directory: &Path, sources: Option<&[String]>) {
@@ -982,6 +1000,10 @@ struct SourceLoadResult {
 }
 
 impl CatalogSourcePlan {
+    const fn is_import(&self) -> bool {
+        matches!(self, Self::Import { .. })
+    }
+
     fn key(&self) -> CatalogSourceKey {
         match self {
             Self::InMemory => native_source_key(),
@@ -3256,6 +3278,50 @@ mod tests {
                 .await,
             vec!["new"]
         );
+    }
+
+    /// Every opening of a list looks for the sessions of other programs again.
+    #[tokio::test]
+    async fn looking_again_for_other_programs_sessions_stops_the_earlier_look() {
+        let state = std::sync::Arc::new(crate::tests::test_server_state(
+            bcode_session::SessionManager::default(),
+        ));
+        let catalog = &state.session_catalog;
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        *catalog.discovery_gate.lock().await = Some(gate.clone());
+        let directory = super::normalize_path(&std::env::current_dir().unwrap());
+        let look = || {
+            catalog.ensure_source(
+                &state,
+                super::CatalogSourcePlan::Import {
+                    plugin_id: "other-app-import".into(),
+                    source_id: "other-app".into(),
+                    working_directory: directory.clone(),
+                },
+            )
+        };
+        // The gate is held by the test, the catalog and every look that has not ended.
+        let looks = async |count: usize| {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while std::sync::Arc::strong_count(&gate) != 2 + count {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("only the newest look goes on");
+        };
+        look().await;
+        looks(1).await;
+        // A look that is needed is not begun twice.
+        look().await;
+        looks(1).await;
+        catalog
+            .invalidate_sources(&directory, Some(&["other-app".to_owned()]))
+            .await;
+        looks(0).await;
+        look().await;
+        looks(1).await;
+        drop(state);
     }
 
     #[cfg(unix)]
