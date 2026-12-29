@@ -98,7 +98,7 @@ pub fn plan(
         if Slot::of(&told.name).is_some() {
             continue;
         }
-        let rule = settle(&rules, &told.name, config.inherits());
+        let rule = settle(&rules, &told.name, config.signs_in());
         let is_for_agent = told.harnesses.iter().any(|one| harnesses.contains(one));
         let is_used = is_for_agent || told.harnesses.is_empty() || rule.is_named();
         let broker = (config.broker.as_ref()).and_then(|broker| broker.credential(&told.name));

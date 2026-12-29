@@ -37,7 +37,9 @@ credential, this one finds, places and removes what an agent signs in with.
 
 A machine provider declares `private` (only the user can get at its machines) and `kept` (a disk outlives
 a stop). One that declares nothing counts as neither, so it gets no copy. Where a provider cannot know, it says
-that they are not private, and the user names the private ones with `private = ["desk"]` in `providers.NAME`.
+that they are not private, and the user names the private ones with `private = ["desk"]` in `providers.NAME`. A name
+counts for the identifier that it had when it was first used. A computer that the user already had inherits nothing;
+one that they call private gets the usual sign-ins by the general rules, and nothing else.
 
 It can also tell what speaks against credentials there (`against_credentials`). Copies and tokens then stay
 here, whatever the rules say, unless `providers.NAME` names them. The next allowed way is used, so the broker

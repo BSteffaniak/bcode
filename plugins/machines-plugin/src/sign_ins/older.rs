@@ -41,7 +41,7 @@ fn ruled(
     let rules = rules_for(config, &record.ways);
     let has = |name: &str| rules.get(name).is_some_and(|rule| rule.ways.is_some());
     let holds = has(slot.kind()) || (!has_setting && has(ALL));
-    holds.then(|| settle(&rules, slot.kind(), config.inherits()))
+    holds.then(|| settle(&rules, slot.kind(), config.signs_in()))
 }
 
 /// Whether one is saved here that did not end.

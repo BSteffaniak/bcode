@@ -608,7 +608,7 @@ impl Drop for Locked {
 }
 
 /// Nobody else on this computer changes a record until the file is dropped.
-fn alone() -> Result<std::fs::File, String> {
+pub fn alone() -> Result<std::fs::File, String> {
     let path = directory().join("records.lock");
     let lock = || {
         std::fs::create_dir_all(directory())?;

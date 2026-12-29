@@ -7,14 +7,14 @@ use crate::{
     cli::{claude_sign_in, printable},
     config::{self, CredentialConfig, GithubSignIn, MachinesConfig, Settings},
     credentials::Slot,
-    github,
+    github, private,
     providers::{Provider, UNKNOWN_KIND},
     sign_ins::{
         older::{Copies, Next},
         rules::{self, Way},
     },
 };
-use bcode_machine_models::KindOfMachines;
+use bcode_machine_models::{KindOfMachines, Machine};
 use std::fmt::Write as _;
 
 /// What speaks against credentials on a provider's machines.
@@ -75,10 +75,35 @@ impl Limits {
         })
     }
 
-    /// The same for one machine, by its name here. The user may have said that nobody else gets at it.
-    pub fn on(mut self, machine: Option<&str>) -> Self {
-        self.kind.private |= machine.is_some_and(|name| self.named.private.contains(name));
-        self
+    /// Whether the settings of the provider say themselves what Claude Code signs in with there.
+    pub fn names_claude(&self) -> bool {
+        self.named.claude.is_some_and(|it| it != ClaudeSignIn::None)
+    }
+
+    /// Whether the settings of the provider call this name private, whatever has it.
+    pub fn names_private(&self, name: &str) -> bool {
+        self.named.private.contains(name)
+    }
+
+    /// The same for one of its machines. The user may have said that nobody else gets at it, or be
+    /// asked with `ask` when it is another one than they said that of. Returns whether they said so,
+    /// and what to tell them when they did of another.
+    ///
+    /// # Errors
+    /// When that is not known.
+    pub fn on(
+        mut self,
+        machine: &Machine,
+        ask: impl FnOnce(&str) -> private::Word,
+    ) -> Result<(Self, bool, Option<String>), String> {
+        let is = private::settle(&self.named.private, &self.provider_id, machine, ask)?;
+        let is_named = is == private::Is::Private;
+        self.kind.private |= is_named;
+        let told = match is {
+            private::Is::Another(told) if !self.kind.private => Some(told),
+            _ => None,
+        };
+        Ok((self, is_named, told))
     }
 
     /// Those of machines of this kind, against which nothing speaks.

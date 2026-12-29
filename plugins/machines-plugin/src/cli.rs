@@ -29,6 +29,7 @@ use crate::{
         },
         used::Earlier,
     },
+    private,
     providers::{self, Begun, Provider, Providers},
     record::{self, Access, Claim, Named, Record},
     rest, run, service, setup,
@@ -1224,7 +1225,8 @@ async fn set_up_again(
     // What was refused is asked again, as the user may want it now.
     record.no_copy.clear();
     record.ways.extend(ways);
-    let wares = Wares::read(settings, provider, record, false).await?;
+    private::ask_again(&provider.info.provider_id, &machine)?;
+    let wares = Wares::read(settings, provider, record, Some(&machine), false).await?;
     wares.may_replace()?;
     wares.agree(provider, &machine, SET_UP, options.yes).await?;
     Box::pin(wares.set_up(provider, &machine)).await?;
@@ -1722,12 +1724,13 @@ impl Wares {
         settings: &Settings,
         provider: &Provider<'_>,
         mut record: Record,
+        machine: Option<&Machine>,
         chosen: bool,
     ) -> Result<Self, String> {
         if record.layer.is_none() {
             keep_given(settings, provider, &mut record, chosen)?;
         }
-        let mut wares = Self::read(settings, provider, record, chosen).await?;
+        let mut wares = Self::read(settings, provider, record, machine, chosen).await?;
         if provider.concern.is_some() {
             if !provider.info.existing {
                 // Whether or not anything speaks against it, a new machine has nothing to lose.
@@ -1753,7 +1756,7 @@ impl Wares {
         chosen: bool,
     ) -> Result<Self, String> {
         keep_given(settings, provider, &mut record, chosen)?;
-        let mut wares = Self::read(settings, provider, record, chosen).await?;
+        let mut wares = Self::read(settings, provider, record, None, chosen).await?;
         let programs = Bringing::programs(provider, &wares.config, &wares.record).await;
         wares.sign_ins = Some(programs);
         wares.complete(provider).await?;
@@ -1834,7 +1837,7 @@ impl Wares {
         machine: &Machine,
     ) -> Result<(), String> {
         let (config, sign_in) = (&self.config, self.sign_in.as_ref());
-        setup::send(provider, machine, config, &self.share, sign_in).await?;
+        setup::send(provider, machine, config, &self.share, self.claude()).await?;
         let uses = setup::Uses::of(config, sign_in, None);
         setup::settle_access(provider, machine, config, &uses).await?;
         setup::finish(provider, machine, config).await?;
@@ -1951,33 +1954,51 @@ impl Wares {
         settings: &Settings,
         provider: &Provider<'_>,
         record: Record,
+        machine: Option<&Machine>,
         chosen: bool,
     ) -> Result<Self, String> {
-        let wares = Self::look(settings, provider, record, chosen).await?;
+        let wares = Self::look(settings, provider, record, machine, chosen).await?;
         if let Some(note) = &wares.share.note {
             eprintln!("{}", printable_lines(note));
         }
         Ok(wares)
     }
 
-    /// `chosen` tells that the provider was named for this machine. It prints nothing, because the
+    /// `chosen` tells that the provider was named for this machine, of which `machine` is known unless
+    /// it is still to be made. It prints nothing, because the
     /// control panel may have the screen.
     pub(crate) async fn look(
         settings: &Settings,
         provider: &Provider<'_>,
         mut record: Record,
+        machine: Option<&Machine>,
         chosen: bool,
     ) -> Result<Self, String> {
         let info = &provider.info;
         let profile = record.profile.as_deref();
         // It may have been removed from the settings since.
         settings.profile(profile)?;
-        let mut config = settings.placed(profile, &info.provider_id, info.existing, chosen)?;
+        let mut limits = Limits::of(settings, provider)?;
+        let (mut is_named_private, mut not_private) = (false, None);
+        if let Some(machine) = machine {
+            let ask = |name: &str| {
+                if provider.channels.are_quiet() {
+                    private::Word::Nobody
+                } else {
+                    private::ask(name)
+                }
+            };
+            (limits, is_named_private, not_private) = limits.on(machine, ask)?;
+        }
+        let mut config = if info.existing && is_named_private {
+            settings.placed_private(profile, &info.provider_id, chosen)?
+        } else {
+            settings.placed(profile, &info.provider_id, info.existing, chosen)?
+        };
         // Before the rest is settled, as it may take the place of a sign-in that has to stay here.
         if config.broker.is_none() {
             config.broker = provider.own_broker().await?;
         }
-        let limits = Limits::of(settings, provider)?.on(record.its_name());
         let (copies, next) = older::apply(&mut config, &record, &limits)?;
         // Last, so that no rule sends what has to stay here.
         let ruled = (copies, next);
@@ -1990,6 +2011,14 @@ impl Wares {
             ruled,
         )
         .await?;
+        // One that it got from here goes when it should have none any more, as when the user no longer
+        // calls the computer private.
+        let has_claude = |record: &Record| {
+            let holds = record.holds.get(Slot::Claude.kind());
+            holds.is_some_and(|holds| !holds.is_empty())
+        };
+        let sign_in =
+            sign_in.or_else(|| (info.existing && has_claude(&record)).then_some(SignIn::None));
         let given = given(provider, &record, &config, chosen)?;
         let mut share = Share::read(
             &config,
@@ -2000,7 +2029,8 @@ impl Wares {
         .await?;
         let is_unsure = (provider.concern.as_ref()).is_some_and(|concern| concern.is_unsure);
         let may_be_sent = !(is_unsure && held.is_some());
-        let notes: Vec<_> = held.into_iter().chain(share.note.take()).collect();
+        let notes = not_private.into_iter().chain(held);
+        let notes: Vec<_> = notes.chain(share.note.take()).collect();
         share.note = (!notes.is_empty()).then(|| notes.join("\n"));
         let had_github = share.github.as_ref().is_some_and(|github| {
             match record.holds.get(Slot::Github.kind()) {
@@ -2023,6 +2053,13 @@ impl Wares {
             had_github,
             sign_ins: None,
         })
+    }
+
+    /// What Claude Code signs in with, and whether that was chosen for this machine or for those of its
+    /// provider, so that it also replaces what a computer has of its own.
+    fn claude(&self) -> Option<(&SignIn, bool)> {
+        let is_chosen = self.record.claude.is_some() || self.limits.names_claude();
+        self.sign_in.as_ref().map(|sign_in| (sign_in, is_chosen))
     }
 
     /// Nothing is taken off a machine only because its provider had no answer this time.
@@ -2078,10 +2115,10 @@ impl Wares {
         let uses = setup::Uses::of(&self.config, self.sign_in.as_ref(), self.sign_ins.as_ref());
         self.note_access(provider, machine, &uses.all)?;
         self.giving(provider, machine)?;
-        let (config, sign_in) = (&self.config, self.sign_in.as_ref());
+        let config = &self.config;
         let install = install::ensure(provider, machine, config.bcode.as_deref());
         let install = timing::of("Bcode", install);
-        let settings = setup::send(provider, machine, config, &self.share, sign_in);
+        let settings = setup::send(provider, machine, config, &self.share, self.claude());
         let settings = timing::of("settings", settings);
         if provider.info.existing {
             // One that cannot have Bcode is left as it is.
@@ -2147,8 +2184,8 @@ impl Wares {
             // They differ until they are sent, so that this is told again.
             self.record.sent = None;
         }
-        if let Some(sign_in) = &self.sign_in {
-            claude::apply(provider, machine, sign_in).await?;
+        if let Some((sign_in, any)) = self.claude() {
+            claude::apply_over(provider, machine, sign_in, any).await?;
         }
         if shares {
             setup::use_new_settings(provider, machine).await?;
@@ -2210,7 +2247,7 @@ async fn first_use(
     );
     let set_up = async {
         let record = record::load_or_new(id, machine);
-        let wares = Wares::read_new(settings, provider, record, false).await?;
+        let wares = Wares::read_new(settings, provider, record, Some(machine), false).await?;
         wares.agree(provider, machine, SET_UP, false).await?;
         Box::pin(wares.set_up(provider, machine)).await
     };
@@ -2299,7 +2336,7 @@ async fn bring_up_to_date(
     }
     // One that may have a copy now, after the user had said no, gets it with everything else.
     let sent = (record.sent.clone()).filter(|_| !may_copy_github_now(&record));
-    let mut wares = Wares::read(settings, provider, record, false).await?;
+    let mut wares = Wares::read(settings, provider, record, Some(machine), false).await?;
     wares.harnesses = harnesses;
     if wares.record.sent == sent {
         if let Some(text) = kept_briefly(name, &wares.record) {
@@ -2327,7 +2364,7 @@ pub(crate) async fn replaced_by_sync(
     if as_given {
         keep_given(settings, provider, &mut record, false)?;
     }
-    let mut wares = Wares::look(settings, provider, record, false).await?;
+    let mut wares = Wares::look(settings, provider, record, Some(&machine), false).await?;
     wares.share.may_drop_settings |= as_given;
     wares.replaced(provider, &machine, false).await
 }
@@ -2391,7 +2428,8 @@ async fn sync(
                 if as_given {
                     keep_given(settings, provider, &mut record, false)?;
                 }
-                let mut wares = Wares::read(settings, provider, record, false).await?;
+                let mut wares =
+                    Wares::read(settings, provider, record, Some(&machine), false).await?;
                 wares.share.may_drop_settings |= as_given;
                 let own = share::setting_names(wares.record.layer.as_deref().unwrap_or_default());
                 let nothing = Agreed::nothing();
@@ -2448,14 +2486,14 @@ fn tell_kept(provider: &Provider<'_>, machine: &Machine) {
     }
 }
 
-/// Read the token only for machines that may use it. One that inherits nothing gets a sign-in only
+/// Read the token only for machines that may use it. One without the usual sign-ins gets a sign-in only
 /// when one was chosen for it.
 pub(crate) fn claude_sign_in(
     choice: Option<ClaudeSignIn>,
     config: &MachinesConfig,
 ) -> Result<Option<SignIn>, String> {
     let choice = choice.or(config.claude);
-    if !config.inherits() && choice.is_none() {
+    if !config.signs_in() && choice.is_none() {
         return Ok(None);
     }
     let token = match choice {
@@ -3942,7 +3980,7 @@ impl Plan<'_, '_> {
                 }
                 return Ok(None);
             }
-            let wares = Wares::read_new(settings, provider, record, is_elsewhere);
+            let wares = Wares::read_new(settings, provider, record, None, is_elsewhere);
             wares.await.map(Some)
         });
         let is_free = timing::of("name", self.name_is_free(providers, provider));
@@ -4390,7 +4428,8 @@ async fn add(providers: &Providers<'_>, settings: &Settings, arguments: Add) -> 
         claude,
         ..Record::default()
     };
-    let wares = Wares::read_new(settings, provider, record, false).await?;
+    // Before it is added, so that something missing here shows first.
+    let mut wares = Wares::read_new(settings, provider, record.clone(), None, false).await?;
     let machine = provider
         .create(MachineCreateRequest {
             name: name.clone(),
@@ -4403,6 +4442,9 @@ async fn add(providers: &Providers<'_>, settings: &Settings, arguments: Add) -> 
         })
         .await?;
     let set_up = async {
+        if wares.limits.names_private(&name) {
+            wares = Wares::read_new(settings, provider, record, Some(&machine), false).await?;
+        }
         wares.agree(provider, &machine, SET_UP, yes).await?;
         Box::pin(wares.set_up(provider, &machine)).await
     };

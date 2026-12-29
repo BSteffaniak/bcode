@@ -1,5 +1,6 @@
 //! How Claude Code signs in on a machine: the user's subscription, the broker, or neither.
 use crate::{
+    credentials::{self, Slot},
     providers::Provider,
     setup::{login, remote},
 };
@@ -106,10 +107,35 @@ pub async fn apply(
     machine: &Machine,
     sign_in: &SignIn,
 ) -> Result<(), String> {
+    apply_over(provider, machine, sign_in, true).await
+}
+
+/// The same for a machine that may be a computer which the user already had. Without `any`, a token
+/// that it did not get from here stays there, and nothing takes its place.
+pub async fn apply_over(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    sign_in: &SignIn,
+    any: bool,
+) -> Result<(), String> {
     let output = remote(provider, machine, &login(&read_command()), &[]).await?;
     let Some((_, settings)) = output.rsplit_once(MARK) else {
         return Err("unexpected output from the machine".to_owned());
     };
+    if provider.info.existing
+        && !any
+        && let Some(own) = token_in(settings)?
+        && !credentials::is_from_here(Slot::Claude, &own)?
+    {
+        if *sign_in != SignIn::None && !provider.channels.are_quiet() {
+            eprintln!(
+                "{0}: Claude Code keeps its own sign-in there. `bcode machine setup {0} --claude \
+                 subscription` or `--claude broker` replaces it",
+                machine.name
+            );
+        }
+        return Ok(());
+    }
     let Some(settings) = updated(settings, sign_in)? else {
         return Ok(());
     };

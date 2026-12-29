@@ -277,7 +277,7 @@ async fn set_up_again(
     let with = wanted.fresh.with.clone();
     let (names, layers) = wanted_layers(settings, profile.as_deref(), with)?;
     // A credential that is missing shows before anything changes.
-    let wares = Wares::read_new(settings, provider, record, set_up.is_elsewhere).await?;
+    let wares = Wares::read_new(settings, provider, record, None, set_up.is_elsewhere).await?;
     if set_up.unpacks
         && let Some(packs) = packed(client, settings, &layers).await
     {

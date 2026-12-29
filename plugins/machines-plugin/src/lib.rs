@@ -40,6 +40,7 @@ mod packs;
 #[cfg(feature = "tui")]
 mod panel;
 mod placement;
+mod private;
 mod providers;
 mod record;
 mod rest;

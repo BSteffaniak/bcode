@@ -180,6 +180,17 @@ pub async fn look(provider: &Provider<'_>, machine: &Machine) -> Result<There, S
         .collect())
 }
 
+/// Whether this computer ever gave machines this credential. On a computer that the user already had
+/// there may be one of its own.
+///
+/// # Errors
+/// When it cannot be read which ones there were.
+pub fn is_from_here(slot: Slot, token: &str) -> Result<bool, String> {
+    let one = Secret::new(token).fingerprint();
+    let saved = slot.saved()?.map(|saved| saved.fingerprint());
+    Ok(saved.as_ref() == Some(&one) || ledger::read()?.iter().any(|it| it.fingerprint == one))
+}
+
 /// What became of an old credential on a machine.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Swapped {

@@ -37,6 +37,8 @@ pub enum Access {
     Shared,
     /// They are computers that the user already had.
     Own,
+    /// They are too, and others may get at them.
+    OwnShared,
 }
 
 /// One provider plugin that is not there.
@@ -117,7 +119,7 @@ impl Fake {
                 None => self.not_set_up.then(|| "install it".to_owned()),
             },
             not_set_up: self.not_set_up && (self.signed_out.is_none() || self.is_signed_out()),
-            existing: self.access == Access::Own,
+            existing: matches!(self.access, Access::Own | Access::OwnShared),
             no_copies: false,
             disposable: self.disposable,
         }
@@ -126,7 +128,7 @@ impl Fake {
     fn answer_kind(&self) -> ServiceResponse {
         match self.against.clone().expect("kind") {
             Ok(against_credentials) => said(&KindOfMachines {
-                private: self.access != Access::Shared,
+                private: !matches!(self.access, Access::Shared | Access::OwnShared),
                 kept: self.access != Access::Shared,
                 against_credentials,
             }),

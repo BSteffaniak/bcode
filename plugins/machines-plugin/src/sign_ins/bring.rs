@@ -36,7 +36,7 @@ pub struct Bringing {
     limits: Option<Limits>,
     /// Whether the machine is new, so that it has nothing that it could keep.
     pub is_new: bool,
-    /// The rules for this machine, where they were asked, with whether it inherits the usual ones.
+    /// The rules for this machine, where they were asked, with whether it has the usual ones.
     rules: Option<(BTreeMap<String, Rule>, bool)>,
     /// Whether it gets the settings of its agents from this computer.
     shares_settings: bool,
@@ -66,7 +66,7 @@ impl Bringing {
         let (host, plugins) = provider.sign_ins();
         let asked = limits;
         let limits = Some(limits.clone());
-        let rules = Some((rules_for(config, &record.ways), config.inherits()));
+        let rules = Some((rules_for(config, &record.ways), config.signs_in()));
         if plugins.is_empty() {
             return Ok(Self {
                 limits,
@@ -279,10 +279,10 @@ impl Bringing {
     /// Whether the rules let no machine of this kind have this sign-in in the way that it has it,
     /// whatever is known of the one on this computer.
     fn forbids(&self, name: &str, placed: &place::Placed) -> bool {
-        let (Some((rules, inherits)), Some(way)) = (&self.rules, placed.way) else {
+        let (Some((rules, as_usual)), Some(way)) = (&self.rules, placed.way) else {
             return false;
         };
-        let rule = settle(rules, name, *inherits);
+        let rule = settle(rules, name, *as_usual);
         if !rule.ways().contains(&way) {
             return true;
         }

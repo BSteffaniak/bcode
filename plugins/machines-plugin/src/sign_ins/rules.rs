@@ -130,11 +130,11 @@ impl Settled {
 }
 
 /// Settle the rule for a sign-in: its own over the one for all, over the default. A machine that
-/// `inherits` nothing has no default.
-pub fn settle(rules: &BTreeMap<String, Rule>, name: &str, inherits: bool) -> Settled {
+/// does not sign in as usual has no default.
+pub fn settle(rules: &BTreeMap<String, Rule>, name: &str, as_usual: bool) -> Settled {
     let own = rules.get(name);
     let all = rules.get(ALL);
-    let usual = if inherits {
+    let usual = if as_usual {
         vec![Way::Relay, Way::Token, Way::Copy]
     } else {
         Vec::new()

@@ -231,13 +231,14 @@ async fn admit(
 }
 
 /// Send a machine the user's files, settings and sign-ins, which needs no Bcode there. A computer the
-/// user already had only gets what is set for it.
+/// user already had only gets what is set for it. The sign-in of Claude Code says whether it takes the
+/// place of one that such a computer has of its own.
 pub async fn send(
     provider: &Provider<'_>,
     machine: &Machine,
     config: &MachinesConfig,
     share: &Share,
-    sign_in: Option<&SignIn>,
+    sign_in: Option<(&SignIn, bool)>,
 ) -> Result<(), String> {
     let own = provider.info.existing;
     // Before anything adds its own settings beside those in the files.
@@ -251,8 +252,8 @@ pub async fn send(
     if !own || !share.is_empty() {
         share.send(provider, machine, &Agreed::All).await?;
     }
-    if let Some(sign_in) = sign_in {
-        claude::apply(provider, machine, sign_in).await?;
+    if let Some((sign_in, any)) = sign_in {
+        claude::apply_over(provider, machine, sign_in, any).await?;
     }
     Ok(())
 }

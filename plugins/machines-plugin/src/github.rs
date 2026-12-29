@@ -107,7 +107,7 @@ pub async fn choose_with(
             .await?
             .map(|(github, _)| Some(github).into())
             .ok_or_else(|| "`gh` is not signed in to GitHub here".to_owned()),
-        None if !config.inherits() || brokered(config) => Ok(None.into()),
+        None if !config.signs_in() || brokered(config) => Ok(None.into()),
         None => {
             if let Some(github) = usable()? {
                 return Ok(Some(github).into());
@@ -148,7 +148,7 @@ pub fn brokered(config: &MachinesConfig) -> bool {
         .is_some_and(|broker| broker.github.is_some());
     offered
         && config.github.map_or_else(
-            || config.inherits(),
+            || config.signs_in(),
             |choice| choice == GithubSignIn::Broker,
         )
 }

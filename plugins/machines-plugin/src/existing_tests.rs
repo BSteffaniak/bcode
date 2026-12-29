@@ -1,11 +1,14 @@
 //! Computers that the user already had: their first use, and what is said of them.
 use super::*;
 use crate::{
+    claude,
     cli::several_tests::does_with,
     find::tests::{Access, Fakes},
     fleet::Fleet,
-    held::Limits,
-    sign_ins::rules::{Way, settle},
+    sign_ins::{
+        consent,
+        place::tests::{Agent, Both},
+    },
 };
 use bcode_machine_models::Ability;
 use std::{collections::BTreeMap, path::Path};
@@ -95,22 +98,96 @@ async fn the_first_task_sets_a_computer_up() {
     assert!(git.is_some_and(|git| git.contains("Ada")));
 }
 
+/// Set a computer up as the user would, with one agent that is signed in here.
+async fn set_up(fleet: &Fleet, settings: &str) {
+    let agent = Agent::default();
+    let both = Both::new(&agent, fleet);
+    let providers = both.providers();
+    let cli = Cli::try_parse_from(["machine", "setup", "desk", "--yes"]).expect("command");
+    let client = BcodeClient::default_endpoint_without_runtime_context();
+    let command = cli.command.expect("command");
+    let done = run_with(&client, &providers, &Settings::of(settings), command).await;
+    done.expect("set up");
+}
+
+fn claude_token() -> String {
+    format!("sk-ant-oat01-{}", "a".repeat(95))
+}
+
+/// The sign-ins of the agent and of Claude Code on a computer.
+fn sign_ins(home: &Path) -> (bool, Option<String>) {
+    let settings = std::fs::read_to_string(home.join(".claude/settings.json"));
+    let token = claude::token_in(&settings.unwrap_or_default()).expect("settings");
+    (home.join(".agent/key").exists(), token)
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn the_user_says_which_computers_are_private() {
-    let mut fleet = own(["desk"]);
-    fleet.fake.access = Access::Shared;
-    fleet.fake.against = Some(Ok(None));
-    let fakes = fleet.fakes();
-    let providers = fakes.providers();
-    let provider = providers.named("one").await.expect("provider");
-    let settings = Settings::of("providers.one.private = [\"desk\"]");
-    let copies = |name: Option<&str>| {
-        let limits = Limits::of(&settings, provider).expect("limits").on(name);
-        let rule = settle(&BTreeMap::new(), "some-agent", true);
-        rule.ways().contains(&Way::Copy) && rule.copies_to(limits.kind())
+async fn a_computer_gets_sign_ins_once_the_user_calls_it_private() {
+    let directory = tempfile::tempdir().expect("directory");
+    record::use_directory(directory.path().join("machines"));
+    claude::write_private(&Slot::Claude.file(), &claude_token()).expect("saved");
+    consent::allow(["agent-key".to_owned()]).expect("allowed");
+    let desk = |id: &str| {
+        let mut fleet = own([id]);
+        fleet.fake.machines = vec![crate::find::tests::machine(id, "desk")];
+        fleet.fake.access = Access::OwnShared;
+        fleet.fake.against = Some(Ok(None));
+        fleet
     };
-    assert!(copies(Some("desk")));
-    assert!(!copies(Some("other")) && !copies(None));
+    let agent = "providers.one.agent.harness = \"agent\"\n";
+    let private = format!("{agent}providers.one.private = [\"desk\"]\n");
+
+    let fleet = desk("mine");
+    set_up(&fleet, agent).await;
+    assert_eq!(sign_ins(&fleet.home("mine")), (false, None));
+    set_up(&fleet, &private).await;
+    let home = fleet.home("mine");
+    assert_eq!(sign_ins(&home), (true, Some(claude_token())));
+    // Nothing else of this computer goes there.
+    let settings = home.join(".config/bcode/bcode.toml");
+    assert!(!settings.exists() && !home.join(".gitconfig").exists());
+    // What the user says of all machines holds for it as well.
+    let none = "claude = \"none\"\nsign_ins.agent-key.ways = []\n";
+    for less in [none, "inherit = false\n", "providers.one.inherit = false\n"] {
+        set_up(&fleet, &private).await;
+        set_up(&fleet, &format!("{less}{private}")).await;
+        assert_eq!(sign_ins(&home), (false, None), "{less}");
+    }
+    set_up(&fleet, &private).await;
+    set_up(&fleet, agent).await;
+    assert_eq!(sign_ins(&home), (false, None));
+
+    // Another computer that is called so later is not private by that.
+    let friend = desk("friend");
+    set_up(&friend, &private).await;
+    assert_eq!(sign_ins(&friend.home("friend")), (false, None));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computer_keeps_the_claude_sign_in_that_it_had() {
+    let directory = tempfile::tempdir().expect("directory");
+    record::use_directory(directory.path().join("machines"));
+    claude::write_private(&Slot::Claude.file(), &claude_token()).expect("saved");
+    let mut fleet = own(["desk"]);
+    fleet.fake.against = Some(Ok(None));
+    let home = fleet.home("desk");
+    std::fs::create_dir_all(home.join(".claude")).expect("directory");
+    let its_own = r#"{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"its own"}}"#;
+    fleet.write("desk", ".claude/settings.json", its_own);
+    for usual in [
+        "providers.one.private = [\"desk\"]",
+        "providers.one.inherit = true",
+        "providers.one.claude = \"none\"",
+    ] {
+        set_up(&fleet, usual).await;
+        assert_eq!(sign_ins(&home).1.as_deref(), Some("its own"), "{usual}");
+    }
+    set_up(&fleet, "providers.one.claude = \"subscription\"").await;
+    assert_eq!(sign_ins(&home).1, Some(claude_token()));
+}
+
+#[test]
+fn only_a_provider_has_names_of_private_computers() {
     for elsewhere in ["private = [\"desk\"]", "profiles.web.private = [\"desk\"]"] {
         let text: toml::Table = toml::from_str(elsewhere).expect("TOML");
         let error = Settings::parse(toml::Value::Table(text)).expect_err("refused");

@@ -278,7 +278,7 @@ async fn the_broker_takes_the_place_of_a_sign_in_that_has_to_stay_here() {
         let providers = plugins(&host, false, true);
         let provider = providers.of("machines").await.expect("provider");
         let settings = Settings::of("");
-        let wares = Wares::look(&settings, provider, Record::default(), false);
+        let wares = Wares::look(&settings, provider, Record::default(), None, false);
         let wares = wares.await.expect("settled");
         assert_eq!(wares.sign_in, Some(claude));
         assert_eq!(github::brokered(&wares.config), broker.is_some());

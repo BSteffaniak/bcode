@@ -30,6 +30,8 @@ const SHARED: [&str; 10] = [
     "setup",
     "sign_ins",
 ];
+/// Those of them that say how it signs in to the usual services.
+const SIGN_INS: [&str; 3] = ["claude", "github", "sign_ins"];
 /// Lists that every level adds to, the later ones after the earlier.
 const ADDED: [&str; 2] = ["config", "instructions"];
 
@@ -85,6 +87,9 @@ pub struct MachinesConfig {
     pub setup: Option<PathBuf>,
     /// Gives each new machine its own access to the owner's auth broker.
     pub broker: Option<BrokerConfig>,
+    /// Whether it gets the usual sign-ins though it gets nothing else that is not set for it.
+    #[serde(skip)]
+    pub signs_in: bool,
     /// Whether it saves its work to the store for another machine. One that keeps nothing once it
     /// is off does so otherwise, and one that its service may take back when there is a store.
     pub save_work: Option<bool>,
@@ -111,6 +116,11 @@ impl MachinesConfig {
     /// Whether the machine gets what this computer has.
     pub fn inherits(&self) -> bool {
         self.inherit != Some(false)
+    }
+
+    /// Whether the machine gets what this computer is signed in with, as the rules say.
+    pub fn signs_in(&self) -> bool {
+        self.signs_in || self.inherits()
     }
 }
 
@@ -508,7 +518,7 @@ impl Settings {
 
     /// The settings before the provider is known, which may choose it.
     pub fn unplaced(&self, profile: Option<&str>) -> Result<MachinesConfig, String> {
-        self.merged(profile, None, false, false)
+        self.merged(profile, None, Begins::WithAll, false)
     }
 
     /// The settings of a machine of this provider. `existing` tells that its machines are computers
@@ -522,7 +532,23 @@ impl Settings {
         existing: bool,
         chosen: bool,
     ) -> Result<MachinesConfig, String> {
-        self.merged(profile, Some(provider), existing, chosen)
+        let begins = if existing {
+            Begins::Empty
+        } else {
+            Begins::WithAll
+        };
+        self.merged(profile, Some(provider), begins, chosen)
+    }
+
+    /// The same of a computer that the user already had and calls private: it gets the usual sign-ins
+    /// too, as the general settings say, unless a later level inherits nothing.
+    pub fn placed_private(
+        &self,
+        profile: Option<&str>,
+        provider: &str,
+        chosen: bool,
+    ) -> Result<MachinesConfig, String> {
+        self.merged(profile, Some(provider), Begins::WithSignIns, chosen)
     }
 
     /// What the settings of this provider name by themselves.
@@ -542,14 +568,20 @@ impl Settings {
         &self,
         profile: Option<&str>,
         provider: Option<&str>,
-        existing: bool,
+        begins: Begins,
         named: bool,
     ) -> Result<MachinesConfig, String> {
         let mut settings = self.general.clone();
-        let mut agent_is_meant = !existing;
+        let mut agent_is_meant = begins == Begins::WithAll;
+        let mut signs_in = begins == Begins::WithSignIns;
         keep_none(&mut settings);
-        if existing {
+        if begins != Begins::WithAll {
+            // Whoever shares nothing with any machine means these too.
+            signs_in &= settings.get("inherit").and_then(Value::as_bool) != Some(false);
+            let kept = SIGN_INS.map(|name| (name, settings.get(name).cloned()));
             clear(&mut settings);
+            let kept = kept.into_iter().filter(|_| signs_in);
+            settings.extend(kept.filter_map(|(name, value)| Some((name.to_owned(), value?))));
         }
         let profile = profile.and_then(|name| self.profiles.get(name));
         let chosen = profile.and_then(|profile| profile.settings.get("provider"));
@@ -582,6 +614,7 @@ impl Settings {
         for level in levels.into_iter().flatten() {
             if level.get("inherit").and_then(Value::as_bool) == Some(false) {
                 clear(&mut settings);
+                signs_in = false;
             }
             let mut level = level.clone();
             let agent = level.get("agent").and_then(|agent| agent.get("harness"));
@@ -628,9 +661,21 @@ impl Settings {
         }
         Ok(MachinesConfig {
             agent_is_meant,
+            signs_in,
             ..typed(&settings)?
         })
     }
+}
+
+/// What a machine gets before the settings of its provider and its profile say more.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Begins {
+    /// What this computer has, and the general settings.
+    WithAll,
+    /// Of what is shared, only the usual sign-ins.
+    WithSignIns,
+    /// Nothing that is shared.
+    Empty,
 }
 
 /// Forget what a machine would get from this computer.

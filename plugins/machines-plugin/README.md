@@ -567,9 +567,9 @@ A machine can use a sign-in in three ways:
 | `copy` | the same secret as this computer |
 
 It gets the first that works. A **copy goes only to private machines**, which are those that nobody but you can get
-at: boats, sprites, codespaces and computers you `add`. GitHub's runners get none, and neither do computers that you
-reach through BMUX until you [say that they are private](#computers-you-already-have). Before the first copy you see what
-goes where, and choose once, always or never. Without a terminal nothing is copied, and you are told what to run:
+at: boats, sprites and codespaces. GitHub's runners get none. Of the computers that you already had, only those get
+any that you [call private](#computers-you-already-have). Before the first copy you see what goes where, and choose
+once, always or never. Without a terminal nothing is copied, and you are told what to run:
 
 ```sh
 bcode accounts allow codex     # copy it without asking
@@ -990,23 +990,32 @@ where you name it, also for tasks. It never counts as [idle](#machines-that-nobo
 | `~/.claude/settings.json` and the like | sign-ins of other agents, where you share any |
 | your home directory | the `files` and the targets of `credentials` that you set for it |
 
-Nobody but you may know whether such a computer is **private**. Those that you `add` count as private. Those of BMUX
-do not, since they may be anybody's, so no sign-in is copied there. Name those that only you can get at:
+Such a computer inherits nothing, so it gets **no sign-ins** by itself. Only you know whether nobody else can get at it.
+Say so, and it gets the [usual sign-ins](#sign-ins), by the rules that you have for all machines, and still nothing else
+of yours:
 
 ```toml
 [plugins.config."bcode.machines".providers.bmux]
 private = ["desk"]
 ```
 
-The names are those in `bcode machine list`. When you rename a computer, change this too.
+* The names are those in `bcode machine list`. When you rename a computer, change this too.
+* A name stands for the computer that had it when Bcode first used it after you wrote this. When another one is called so
+  later, such as a friend's that you paired as `desk`, you are asked whether that one is private too. Without a terminal,
+  and until you say yes, it is not. BMUX knows a paired computer by its host key; one that a plugin of BMUX names
+  without a key is known by its name alone.
+* Before the first copy of each sign-in you are asked as usual. Claude Code keeps a sign-in that somebody made on that
+  computer, unless you choose one for it, with `--claude` or in `providers.NAME`.
+* Once you take a name out, what came from here goes with the next `setup`, `sync` or task.
+* `inherit = false` or `claude = "none"` and the like hold here too. Computers that you `add` over SSH work in the same
+  way, with `providers.ssh`.
 
 If you reach **one computer both ways**, it is there twice, as `ssh/desk` and `bmux/desk`. Bcode refuses the bare name
 then and tells both. It is still one computer: its sessions show under both, `--all` does things there twice, and each
-way sends its own settings, of which the last ones count. Best use
-one of them. Computers that BMUX itself reaches over SSH, which `bmux machine add` puts on the list that Bcode's SSH
-machines use, are only shown as SSH machines.
+way sends its own settings, of which the last ones count. Best use one of them. Computers that BMUX itself reaches over
+SSH, which `bmux machine add` puts on the list that Bcode's SSH machines use, are only shown as SSH machines.
 
-To share with them after all, say so where it counts for them:
+To share all of your setup with them after all, say so where it counts for them:
 
 ```toml
 [plugins.config."bcode.machines".providers.ssh]
@@ -1313,8 +1322,10 @@ credentials = { other = "name" }   # for other sign-ins, by their names in `bcod
 daily_tokens = 5000000  # each machine's limit per UTC day, without cached input
 ```
 
-`private` belongs only into `providers.NAME` and lists the computers there that nobody but you can get at; see
-[above](#computers-you-already-have). All but `provider`, `target`, `placement` and `store` can also be set in `providers.NAME`, and all but
+`private` belongs only into `providers.NAME` and lists the computers there that nobody but you can get at, which get your
+sign-ins then; see [above](#computers-you-already-have).
+
+All but `provider`, `target`, `placement` and `store` can also be set in `providers.NAME`, and all but
 `placement` and `store` in `profiles.NAME`. The general `size` and `project` belong to the general `provider`: they do not count
 when a profile or `--provider` names another one, or names one while there is no general one.
 The `size` and `project` of a profile belong to its provider in the same way.
