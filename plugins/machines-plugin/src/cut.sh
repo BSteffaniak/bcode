@@ -2,12 +2,20 @@
 
 # Prints "session ID" for the sessions that no other one began, then "runs ID COMMAND" for each command
 # that an agent runs, without what that starts in turn. Bcode marks what it runs for an agent with its
-# session. For what a harness runs itself nobody knows the session, which is "-" then.
+# session. For what a harness runs itself nobody knows the session, which is "-" then: that may also be
+# a program that it needs for itself.
 cut_off() {
     newest 400 | sed 's/^/session /'
     ps -A -o pid= -o ppid= -o args= 2>/dev/null </dev/null | while read -r pid parent words; do
-        session=$(tr '\0' '\n' 2>/dev/null <"${BCODE_PROC:-/proc}/$pid/environ" |
-            sed -n 's/^BCODE_SESSION_ID=\([0-9a-f-]*\)$/\1/p') 2>/dev/null
+        environment=$(tr '\0\n' '\n ' <"${BCODE_PROC:-/proc}/$pid/environ") 2>/dev/null
+        session=$(printf '%s\n' "$environment" | sed -n 's/^BCODE_SESSION_ID=\([0-9a-f-]*\)$/\1/p')
+        case $words in
+        *__CLAUDE_CC_COMMAND_TEXT*)
+            # Claude Code hands its shell the command this way.
+            typed=$(printf '%s\n' "$environment" | sed -n 's/^__CLAUDE_CC_COMMAND_TEXT=//p')
+            [ -z "$typed" ] || words="sh -c $typed"
+            ;;
+        esac
         printf '%s %s %s %s\n' "$pid" "$parent" "${session:--}" "$words"
     done | awk -v self="$$" '
         function is_bcode(pid, words) {
@@ -36,7 +44,7 @@ cut_off() {
                     # Not what an agent of a harness runs, which Bcode started.
                     continue
                 }
-                print "runs", session[pid], substr(args[pid], 1, 200)
+                print "runs", session[pid], substr(args[pid], 1, 4000)
             }
         }'
 }

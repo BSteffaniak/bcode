@@ -1184,6 +1184,12 @@ fn the_commands_of_agents_are_told_and_nothing_else() {
         "1 0 /sbin/init\n10 1 /usr/bin/bcode server run\n\
          20 10 sh -c cargo build --release\n21 20 cargo build --release\n\
          30 10 claude --print\n31 30 bash -c npm test\n32 31 node test\n\
+         33 30 python3 /home/me/computer-mcp.py /run/driver\n34 33 sh -c driver mcp\n\
+         35 30 /bin/bash -c source /home/me/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null \
+         || true && shopt -u extglob 2>/dev/null || true && eval 'grep '\\''a b'\\'' x && sleep 600' \
+         < /dev/null && pwd -P >| /tmp/claude-1-cwd\n\
+         36 30 /bin/bash -c \\eval \"${__CLAUDE_CC_COMMAND_TEXT?}\"\n\
+         37 30 codex-linux-sandbox --cwd /x -- /bin/bash -lc make all\n\
          40 10 sleep 100\n50 1 sshd\n51 50 sh -l\n60 10 /usr/bin/bcode bridge\n",
     );
     let mark = |pid: u32, session: &str| {
@@ -1193,6 +1199,9 @@ fn the_commands_of_agents_are_told_and_nothing_else() {
     for pid in [1, 10, 30, 31, 32, 50, 51] {
         there.write(&format!("proc/{pid}/environ"), "HOME=/x\0");
     }
+    let snapshot = "HOME=/x\0__CLAUDE_CC_COMMAND_TEXT=source /x/shell-snapshots/s.sh || true && \\builtin \
+                    eval \"echo \\\"hi\\\"\nsleep 5\" < /dev/null && pwd -P >| /tmp/c\0A=b\0";
+    there.write("proc/36/environ", snapshot);
     mark(20, WAITS);
     mark(21, WAITS);
     mark(60, WAITS);
@@ -1212,8 +1221,11 @@ fn the_commands_of_agents_are_told_and_nothing_else() {
         .map(|runs| (runs.session.is_some(), runs.command))
         .collect();
     let expected = [
-        (true, "sh -c cargo build --release"),
-        (false, "bash -c npm test"),
+        (true, "cargo build --release"),
+        (false, "npm test"),
+        (false, "grep 'a b' x && sleep 600"),
+        (false, "echo \"hi\" sleep 5"),
+        (false, "make all"),
         (false, "sleep 100"),
     ];
     assert_eq!(runs, expected.map(|(own, text)| (own, text.to_owned())));

@@ -395,6 +395,9 @@ pub async fn tell_once(
     (remote(provider, machine, &command, text.as_bytes()).await).map(drop)
 }
 
+/// How much of a command is told.
+const MOST_TYPED: usize = 200;
+
 /// A command that an agent runs, with its session where that is known.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Runs {
@@ -416,15 +419,81 @@ fn running(output: &str) -> Vec<Runs> {
     let sessions: Vec<SessionId> = ids.filter_map(|id| id.parse().ok()).collect();
     let lines = output.lines().filter_map(|line| line.strip_prefix("runs "));
     let all = lines.filter_map(|line| {
-        let (session, command) = line.split_once(' ')?;
+        let (session, line) = line.split_once(' ')?;
+        let command = match script_of(line) {
+            Some(script) => typed(script),
+            // A harness runs commands in a shell. Anything else it started for itself, such as a server
+            // for its tools, and does so again.
+            None if session == "-" => return None,
+            None => line.to_owned(),
+        };
         // What another session began has no user, who could tell it something.
         let session = session.parse().ok().filter(|id| sessions.contains(id));
         Some(Runs {
             session,
-            command: printable(command),
+            command: printable(&command).chars().take(MOST_TYPED).collect(),
         })
     });
     all.collect()
+}
+
+/// What a shell was given to run, if this line starts one, itself or with what goes before `--`, such as a
+/// sandbox.
+fn script_of(line: &str) -> Option<&str> {
+    let given = |line: &'_ str| -> Option<usize> {
+        let (program, rest) = line.split_once(' ')?;
+        let name = program.rsplit('/').next()?;
+        if !matches!(
+            name,
+            "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish"
+        ) {
+            return None;
+        }
+        let mut at = program.len() + 1;
+        for word in rest.split(' ') {
+            at += word.len() + 1;
+            let options = word.strip_prefix('-')?;
+            if !options.starts_with('-') && options.ends_with('c') {
+                return (at < line.len()).then_some(at);
+            }
+        }
+        None
+    };
+    let after = line
+        .match_indices(" -- ")
+        .map(|(at, dashes)| at + dashes.len());
+    std::iter::once(0)
+        .chain(after)
+        .find_map(|start| Some(&line[start + given(&line[start..])?..]))
+}
+
+/// The command that an agent typed. Claude Code brings its shell into the state of the user's before that,
+/// from a file, and has it note its directory afterwards.
+fn typed(script: &str) -> String {
+    let own = || script.to_owned();
+    if !script.contains("shell-snapshots/") && !script.contains("&& pwd -P >|") {
+        return own();
+    }
+    let Some((_, evaluated)) = script.split_once("eval ") else {
+        return own();
+    };
+    let mut command = String::new();
+    let mut quote = None;
+    let mut letters = evaluated.chars().peekable();
+    while let Some(letter) = letters.next() {
+        match (quote, letter) {
+            (None, '\'' | '"') => quote = Some(letter),
+            (Some(open), _) if letter == open => quote = None,
+            (None, '\\') => command.extend(letters.next()),
+            (Some('"'), '\\') => {
+                let is_escape = |next: &char| matches!(next, '"' | '\\' | '$' | '`');
+                command.push(letters.next_if(is_escape).unwrap_or(letter));
+            }
+            (None, ' ') => break,
+            _ => command.push(letter),
+        }
+    }
+    if command.is_empty() { own() } else { command }
 }
 
 /// Look only at what is in use on a machine, which is noted.
