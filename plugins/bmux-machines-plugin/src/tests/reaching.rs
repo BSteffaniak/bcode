@@ -158,6 +158,43 @@ fn whoever_cancels_ends_the_command_there() {
     }
 }
 
+/// `script` gives it a terminal, in the foreground of which it runs with all that it starts.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_interrupt_in_a_terminal_reaches_the_command_once() {
+    // For it alone, or by the key, which the terminal sends to `bmux` as well.
+    for is_key in [false, true] {
+        let fake = Fake::new(&[]);
+        let line = format!(
+            "echo $$ >'{}'; exec '{}' --exact tests::reaching::stands_for_the_program --nocapture --quiet",
+            fake.path("pid").display(),
+            std::env::current_exe().expect("this program").display()
+        );
+        let mut terminal = Command::new("script")
+            .args(["-qec", &line, "/dev/null"])
+            .env(PROGRAM, fake.program())
+            .env(HOST, "desk")
+            .env(LINE, long(&fake))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("script");
+        let mut keys = terminal.stdin.take().expect("keys");
+        wait_for("it runs", || exists(&fake.path("runs")));
+        if is_key {
+            keys.write_all(b"\x03").expect("Ctrl-C");
+        } else {
+            let sent = Command::new("kill")
+                .args(["-INT", fake.read("pid").trim()])
+                .status();
+            assert!(sent.expect("kill").success());
+        }
+        wait_for("it was told", || exists(&fake.path("told")));
+        assert_eq!(terminal.wait().expect("ended").code(), Some(143));
+        assert_eq!(fake.read("ended"), "INT\n");
+    }
+}
+
 #[tokio::test]
 async fn nobody_waits_longer_for_one_answer_than_for_all() {
     let fake = Fake::new(&[]);

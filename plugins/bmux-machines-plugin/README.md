@@ -18,8 +18,12 @@ when it is missing, too old, or connected to nothing. No other command mentions 
   list with that reason.
 * **Nobody waits for it:** `list` and the like wait a second at most for `bmux`. A computer that may be off is asked
   meanwhile, and shown as `not known yet` until it answered or 8 seconds have passed. For ten minutes its answer is shown
-  and renewed in the same way. A command that names a computer asks it first. When `bmux` is broken or hangs, `list` says
-  so in one line, and everything else goes on without it.
+  and renewed in the same way. A command that names a computer asks it first, and `--all` asks those that seem off. It
+  leaves out only what is off then, and says so. When `bmux` is broken or hangs, `list` says so in one line, and
+  everything else goes on without it.
+* **When `bmux` cannot tell all**, because it does not run, is slow, or one of its plugins does not answer, `list` says that
+  computers may be missing, and shows those of before while it is slow. A computer that is missing then is not taken for
+  gone. Whatever connects to one waits up to 10 seconds for a new list, as its name may be that of another computer by now.
 * **Commands** get exactly their arguments, input, output and exit code. When the connection is lost, the computer is
   asked what became of the command, by an identifier that BMUX runs only once. Nothing is started a second time. If
   the command had succeeded, it still counts as failed, because the end of its output may be missing. When that stays

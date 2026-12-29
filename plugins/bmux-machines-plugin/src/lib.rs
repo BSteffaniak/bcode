@@ -56,11 +56,7 @@ impl contract::v1::MachineProvider for BmuxMachinesPlugin {
         &self,
         _cx: &Call,
     ) -> impl Future<Output = author::Result<MachineList>> + Send {
-        // What bmux could not tell of its plugins' hosts is for `check`: most users have none.
-        ready(told(self.bmux.list().map(|machines| MachineList {
-            machines,
-            problems: Vec::new(),
-        })))
+        ready(told(self.bmux.list()))
     }
 
     fn get(

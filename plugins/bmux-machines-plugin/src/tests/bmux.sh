@@ -7,7 +7,12 @@ case "$1 $2" in
 'remote hosts')
     file=$here/hosts.json waits=$here/slow
     [ "$4" != --check ] || file=$here/checked.json waits=$here/slow-check
-    [ ! -e "$waits" ] || exec sleep "$(cat "$waits")"
+    if [ -e "$waits" ]; then
+        # Then it has something else to say, or nobody waits for it.
+        sleep "$(cat "$waits")"
+        [ -e "$here/later.json" ] || exit 1
+        file=$here/later.json
+    fi
     cat "$file"
     ;;
 'remote result')

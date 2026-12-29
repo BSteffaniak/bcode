@@ -179,6 +179,7 @@ async fn result(program: &Path, host: &str, id: &str) -> Option<State> {
 #[cfg(unix)]
 mod signals {
     use rustix::process::Signal as Kind;
+    use signal_hook::{consts::SIGINT, iterator::SignalsInfo, iterator::exfiltrator::WithOrigin};
     use std::{
         path::Path,
         process::{Child as Guarding, Command, Stdio},
@@ -186,6 +187,7 @@ mod signals {
     use tokio::{
         process::Child,
         signal::unix::{Signal, SignalKind, signal},
+        sync::mpsc::{UnboundedReceiver, unbounded_channel},
     };
 
     /// Waits until nobody holds its input any more, which is when `bcode` was killed.
@@ -197,7 +199,8 @@ rm -rf "$2""#;
     /// What asks this process to end is passed on to `bmux` once. The second time, that kills the
     /// command.
     pub struct Signals {
-        interrupt: Option<Signal>,
+        /// Whether another process sent it to this one, rather than the terminal to all in front of it.
+        interrupt: Option<UnboundedReceiver<bool>>,
         hangup: Option<Signal>,
         terminate: Option<Signal>,
         /// Whether `bmux` is with this process in the foreground of a terminal, which sends the first
@@ -209,7 +212,7 @@ rm -rf "$2""#;
         pub fn new() -> Self {
             let listen = |kind| signal(kind).ok();
             Self {
-                interrupt: listen(SignalKind::interrupt()),
+                interrupt: interrupts(),
                 hangup: listen(SignalKind::hangup()),
                 terminate: listen(SignalKind::terminate()),
                 shares_terminal: is_in_foreground(),
@@ -227,11 +230,37 @@ rm -rf "$2""#;
         pub async fn next(&mut self) -> Option<Kind> {
             let by_terminal = |kind| (!self.shares_terminal).then_some(kind);
             tokio::select! {
-                () = come(&mut self.interrupt) => by_terminal(Kind::INT),
+                was_sent = interrupted(&mut self.interrupt) => {
+                    if was_sent { Some(Kind::INT) } else { by_terminal(Kind::INT) }
+                }
                 () = come(&mut self.hangup) => by_terminal(Kind::HUP),
                 () = come(&mut self.terminate) => Some(Kind::TERM),
             }
         }
+    }
+
+    /// Every interrupt, with whether a process sent it.
+    fn interrupts() -> Option<UnboundedReceiver<bool>> {
+        let mut signals = SignalsInfo::<WithOrigin>::new([SIGINT]).ok()?;
+        let (sender, interrupts) = unbounded_channel();
+        std::thread::spawn(move || {
+            for origin in signals.forever() {
+                let was_sent = origin.process.is_some_and(|sender| sender.pid > 0);
+                if sender.send(was_sent).is_err() {
+                    return;
+                }
+            }
+        });
+        Some(interrupts)
+    }
+
+    async fn interrupted(interrupts: &mut Option<UnboundedReceiver<bool>>) -> bool {
+        if let Some(interrupts) = interrupts
+            && let Some(was_sent) = interrupts.recv().await
+        {
+            return was_sent;
+        }
+        std::future::pending().await
     }
 
     fn is_in_foreground() -> bool {

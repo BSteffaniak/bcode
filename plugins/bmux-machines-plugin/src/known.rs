@@ -20,9 +20,12 @@ pub struct Times {
     pub patience: Duration,
     /// Until then a list serves again. One command asks for it several times.
     pub list: Duration,
-    /// After `bmux` did not answer at all, nobody asks it again for so long.
+    /// After `bmux` did not answer at all, nobody waits for it again for so long.
     pub silence: Duration,
-    /// When computers that did not answer, or were not asked, are asked again.
+    /// So long it may take to answer whoever named a computer.
+    pub named: Duration,
+    /// When computers that did not answer, or were not asked, are asked again, and a `bmux` that did
+    /// not.
     pub ask_again: Duration,
     /// Until then it counts what a computer said.
     pub said: Duration,
@@ -35,6 +38,7 @@ impl Default for Times {
             patience: Duration::from_secs(12),
             list: Duration::from_secs(1),
             silence: Duration::from_mins(1),
+            named: Duration::from_secs(10),
             ask_again: Duration::from_secs(20),
             said: Duration::from_mins(10),
         }
@@ -43,8 +47,10 @@ impl Default for Times {
 
 #[derive(Default)]
 struct State {
-    /// The last list, and when it came.
+    /// The last answer, and when it came.
     list: Option<(Instant, Result<Hosts, Silent>)>,
+    /// The last list that there was.
+    told: Option<Hosts>,
     /// Since when it is asked for a new one.
     listing: Option<Instant>,
     /// Since when it asks computers how they are, and when it last had.
@@ -59,6 +65,29 @@ struct State {
 }
 
 impl State {
+    fn answered(&mut self, list: Result<Hosts, Silent>) {
+        if let Ok(list) = &list {
+            self.told = Some(list.clone());
+        }
+        self.list = Some((Instant::now(), list));
+        self.listing = None;
+    }
+
+    /// What it told before it was slow, with that.
+    fn before(&self) -> Result<Hosts, Silent> {
+        let told = self.told.clone().ok_or_else(late)?;
+        Ok(told.with_doubt("it does not answer in time, so these are the computers of before"))
+    }
+
+    /// What it answered last, and what it told before when that was nothing.
+    fn answer(&self) -> Result<Hosts, Silent> {
+        match &self.list {
+            Some((_, Err(silent))) if *silent == late() => self.before(),
+            Some((_, list)) => list.clone(),
+            None => self.before(),
+        }
+    }
+
     fn hear(&mut self, host: &Host) {
         self.said.insert(host.id(), (Instant::now(), host.clone()));
     }
@@ -100,23 +129,20 @@ impl Known {
         waited.unwrap_or_else(PoisonError::into_inner).0
     }
 
-    /// The last list, while it serves again.
-    fn recent(&self) -> Option<Result<Hosts, Silent>> {
-        let answer = self.state().list.clone();
-        let (at, list) = answer?;
-        let lasts = match &list {
-            Err(silent) if *silent == late() => self.times.silence,
-            _ => self.times.list,
-        };
-        (at.elapsed() < lasts).then_some(list)
-    }
-
-    /// The computers as `bmux` has them at hand. While it is slow, those that it told last.
+    /// The computers as `bmux` has them at hand. While it is slow, those that it told last, which is then
+    /// one of the problems of the list. Nobody may be connected to one of these by its name: another
+    /// computer may have that by now. [`Self::fresh`] is for that.
     pub fn hosts(self: &Arc<Self>, program: &Path) -> Result<Hosts, Silent> {
-        if let Some(list) = self.recent() {
-            return list;
-        }
         let mut state = self.state();
+        let age = state.list.as_ref().map(|(at, _)| at.elapsed());
+        let was_late = matches!(&state.list, Some((_, Err(silent))) if *silent == late());
+        if !was_late && age.is_some_and(|age| age < self.times.list) {
+            return state.answer();
+        }
+        let is_silent = was_late && age.is_some_and(|age| age < self.times.silence);
+        if is_silent && age.is_some_and(|age| age < self.times.ask_again) {
+            return state.answer();
+        }
         let since = state.listing.unwrap_or_else(|| {
             let (known, program) = (Arc::clone(self), program.to_owned());
             let changes = state.changes;
@@ -124,8 +150,7 @@ impl Known {
                 let list = hosts(&program, false, known.times.patience);
                 let mut state = known.state();
                 if state.changes == changes {
-                    state.list = Some((Instant::now(), list));
-                    state.listing = None;
+                    state.answered(list);
                 }
                 drop(state);
                 known.news.notify_all();
@@ -133,23 +158,40 @@ impl Known {
             Instant::now()
         });
         state.listing = Some(since);
+        if is_silent {
+            return state.answer();
+        }
         state = self.wait(state, since, |state| state.listing.is_some());
-        let is_late = state.listing.is_some();
-        let list = match &state.list {
-            Some((_, Err(_))) | None if is_late => Err(late()),
-            Some((_, list)) => list.clone(),
-            None => Err(late()),
-        };
+        if state.listing.is_some() {
+            state.before()
+        } else {
+            state.answer()
+        }
+    }
+
+    /// The computers as `bmux` has them now, which is waited for: what it told before says nothing about
+    /// whose a name is.
+    pub fn fresh(&self, program: &Path) -> Result<Hosts, Silent> {
+        let changes = self.state().changes;
+        let list = hosts(program, false, self.times.named)?;
+        let mut state = self.state();
+        if state.changes == changes {
+            // Whatever was asked before this knows less.
+            state.changes += 1;
+            state.answered(Ok(list.clone()));
+        }
         drop(state);
-        list
+        self.news.notify_all();
+        Ok(list)
     }
 
     /// The same, with what those said that `bmux` does not know to be there. They are asked again
     /// without anybody waiting for one that is off.
-    pub fn checked(self: &Arc<Self>, program: &Path) -> Result<Vec<Host>, Silent> {
-        let all = self.hosts(program)?.hosts;
+    pub fn checked(self: &Arc<Self>, program: &Path) -> Result<Hosts, Silent> {
+        let list = self.hosts(program)?;
+        let all = &list.computers;
         if all.iter().all(Host::is_online) {
-            return Ok(all);
+            return Ok(list);
         }
         let mut state = self.state();
         let has_said = |state: &State, host: &Host| {
@@ -184,7 +226,10 @@ impl Known {
         });
         let hosts = hosts.collect();
         drop(state);
-        Ok(hosts)
+        Ok(Hosts {
+            computers: hosts,
+            ..list
+        })
     }
 
     /// Ask all of them now, however long that takes.
@@ -196,7 +241,7 @@ impl Known {
 
     fn told(&self, all: Option<&Hosts>) {
         let mut state = self.state();
-        for host in all.into_iter().flat_map(|all| &all.hosts) {
+        for host in all.into_iter().flat_map(|all| &all.computers) {
             state.hear(host);
         }
         state.asking = None;
@@ -215,6 +260,7 @@ impl Known {
     pub fn changed(&self) {
         let mut state = self.state();
         state.list = None;
+        state.told = None;
         state.listing = None;
         state.changes += 1;
     }

@@ -90,6 +90,13 @@ impl Fake {
         }
     }
 
+    /// What `bmux` tells first, with one computer less and that it may not be all.
+    fn is_not_running(&self) {
+        let why = "bmux is not running: hosts that its plugins know are missing";
+        let some = format!(r#"{{"hosts":[],"complete":false,"problems":["{why}"]}}"#);
+        self.write("hosts.json", &some);
+    }
+
     /// The same, which waits and remembers for so long.
     fn bmux_with(&self, times: Times) -> Bmux {
         Bmux {
@@ -104,6 +111,12 @@ impl Fake {
     }
 }
 
+impl Bmux {
+    fn machines(&self) -> Vec<Machine> {
+        self.list().expect("listed").machines
+    }
+}
+
 fn named<'a>(machines: &'a [Machine], name: &str) -> &'a Machine {
     let mut all = machines.iter().filter(|machine| machine.name == name);
     let found = all.next().unwrap_or_else(|| panic!("no {name}"));
@@ -114,7 +127,7 @@ fn named<'a>(machines: &'a [Machine], name: &str) -> &'a Machine {
 #[tokio::test]
 async fn it_does_what_it_says_it_can() {
     let fake = Fake::new(&[host("desk", "")]);
-    let machines = fake.bmux().list().expect("listed");
+    let machines = fake.bmux().machines();
     let plugin = Arc::new(BmuxMachinesPlugin { bmux: fake.bmux() });
     let provider = Provider::new(&plugin, PLUGIN_MANIFEST)
         .with_offers(&plugin)
@@ -202,13 +215,17 @@ fn a_bmux_that_hangs_costs_a_moment_and_then_nothing() {
     };
     let bmux = fake.bmux_with(times);
     let began = Instant::now();
-    let problem = bmux.describe().problem.expect("a problem");
-    assert!(problem.contains("did not answer in time"), "{problem}");
-    bmux.list().expect_err("not known");
+    // It may still answer whoever names a computer.
+    assert_eq!(bmux.describe().problem, None);
+    let failure = bmux.list().expect_err("not known");
+    assert!(
+        failure.message.contains("did not answer in time"),
+        "{failure:?}"
+    );
     std::thread::sleep(4 * SHORT);
     // It is left alone now.
     for _ in 0..3 {
-        assert!(bmux.describe().problem.is_some());
+        bmux.list().expect_err("not known");
     }
     assert!(began.elapsed() < SOON, "{:?}", began.elapsed());
     assert_eq!(fake.asked("remote hosts --json"), 1);
@@ -226,8 +243,90 @@ fn a_slow_bmux_still_shows_what_it_told_before() {
     wait_for("it answered", || bmux.list().is_ok());
     fake.write("slow", "20");
     let began = Instant::now();
-    assert_eq!(bmux.list().expect("known")[0].name, "desk");
+    let list = bmux.list().expect("known");
+    assert_eq!(list.machines[0].name, "desk");
+    assert!(list.problems[0].contains("computers of before"), "{list:?}");
     assert!(began.elapsed() < SOON, "{:?}", began.elapsed());
+}
+
+#[test]
+fn a_name_that_another_computer_has_now_reaches_nobody() {
+    let fake = Fake::new(&[host("desk", "")]);
+    let bmux = fake.bmux_with(Times {
+        wait: SHORT,
+        list: Duration::ZERO,
+        ..Times::default()
+    });
+    wait_for("it answered", || bmux.list().is_ok());
+    let mine = bmux.machines()[0].id.clone();
+    // The user forgot it and paired a friend's by the name, and `bmux` is slow.
+    let friend = host("desk", r#""host_key":"key-friend""#);
+    fake.write("later.json", &all(&[friend]));
+    fake.write("slow", "1");
+    assert_eq!(bmux.machines()[0].id, mine, "it is shown for a while");
+    for failure in [
+        bmux.reach(&mine, false).expect_err("another computer"),
+        bmux.get(&mine).expect_err("another computer"),
+        bmux.rename(&mine, "study").expect_err("another computer"),
+    ] {
+        assert_eq!(failure.code, "machine_not_found", "{failure:?}");
+    }
+    assert!(!fake.read("log").contains("remote rename"));
+    let friend = bmux.machines()[0].id.clone();
+    assert_ne!(friend, mine);
+    let reached = bmux.reach(&friend, false).expect("a command");
+    assert_eq!(reached.args, cli::reach("desk"));
+}
+
+#[test]
+fn a_computer_that_is_missing_in_part_of_a_list_is_not_gone() {
+    let web = host("web", r#""source":"cloud","host_key":null"#);
+    let fake = Fake::new(&[web]);
+    let bmux = fake.bmux_with(Times {
+        list: Duration::ZERO,
+        ..Times::default()
+    });
+    let id = bmux.machines()[0].id.clone();
+    fake.is_not_running();
+    for failure in [
+        bmux.get(&id).expect_err("nobody knows"),
+        bmux.reach(&id, false).expect_err("nobody knows"),
+        bmux.delete(&id).expect_err("nobody knows"),
+    ] {
+        assert_eq!(failure.code, "bmux_failed");
+        assert!(failure.message.contains("cannot tell"), "{failure:?}");
+    }
+    let list = bmux.list().expect("listed");
+    assert_eq!(list.problems.len(), 1, "{list:?}");
+    assert!(list.problems[0].contains("not running"));
+    // Whoever has no computer there need not hear of it.
+    let info = bmux.describe();
+    assert_eq!((info.problem, info.not_set_up), (None, true));
+    fake.write("hosts.json", &all(&[]));
+    let failure = bmux.get(&id).expect_err("gone");
+    assert_eq!(failure.code, "machine_not_found");
+}
+
+#[test]
+fn a_bmux_that_is_back_is_used_at_once() {
+    let fake = Fake::new(&[host("desk", "")]);
+    let bmux = fake.bmux_with(Times {
+        wait: SHORT,
+        patience: 2 * SHORT,
+        list: Duration::ZERO,
+        ..Times::default()
+    });
+    wait_for("it answered", || bmux.list().is_ok());
+    let id = bmux.machines()[0].id.clone();
+    fake.write("slow", "20");
+    bmux.machines();
+    std::thread::sleep(4 * SHORT);
+    // What it told before is still shown.
+    assert_eq!(bmux.list().expect("known").problems.len(), 1);
+    fs::remove_file(fake.path("slow")).expect("fast");
+    assert_eq!(bmux.describe().problem, None);
+    bmux.reach(&id, false).expect("reached");
+    assert_eq!(bmux.list().expect("known").problems, Vec::<String>::new());
 }
 
 #[test]
@@ -248,7 +347,7 @@ fn nobody_waits_for_a_computer_that_is_off() {
         (away.state, away.detail.clone().unwrap_or_default())
     };
     let began = Instant::now();
-    let machines = bmux.list().expect("listed");
+    let machines = bmux.machines();
     assert!(began.elapsed() < SOON, "{:?}", began.elapsed());
     // Of the other one it is known at once.
     assert_eq!(named(&machines, "desk").state, MachineState::Running);
@@ -259,12 +358,12 @@ fn nobody_waits_for_a_computer_that_is_off() {
     // The answer comes while nobody waits, and is remembered.
     fs::remove_file(fake.path("slow-check")).expect("fast");
     wait_for("the answer is known", || {
-        away(&bmux.list().expect("listed")).1 == "it is off"
+        away(&bmux.machines()).1 == "it is off"
     });
     fake.write("slow-check", "20");
     let began = Instant::now();
     for _ in 0..3 {
-        let machines = bmux.list().expect("listed");
+        let machines = bmux.machines();
         assert_eq!(away(&machines), (MachineState::Stopped, "it is off".into()));
     }
     assert!(began.elapsed() < SOON, "{:?}", began.elapsed());
@@ -285,7 +384,7 @@ fn each_computer_is_told_with_what_is_in_the_way() {
     ];
 
     let fake = Fake::new(&hosts);
-    let machines = fake.bmux().list().expect("listed");
+    let machines = fake.bmux().machines();
     let state = |name| {
         let one = named(&machines, name);
         (one.state, one.detail.clone().unwrap_or_default())
@@ -309,7 +408,7 @@ fn each_computer_is_told_with_what_is_in_the_way() {
 #[test]
 fn nobody_waits_for_computers_that_are_known_to_be_there() {
     let fake = Fake::new(&[host("desk", "")]);
-    fake.bmux().list().expect("listed");
+    fake.bmux().machines();
     assert!(!fake.read("log").contains("--check"));
 }
 
@@ -320,7 +419,7 @@ fn a_computer_of_ssh_is_not_told_a_second_time() {
         host("shed", r#""source":"ssh","host_key":null"#),
         host("web", r#""source":"cloud","host_key":null"#),
     ]);
-    let machines = fake.bmux().list().expect("listed");
+    let machines = fake.bmux().machines();
     let names: Vec<_> = machines.iter().map(|one| &*one.name).collect();
     assert_eq!(names, ["desk", "web"]);
 }
@@ -329,7 +428,7 @@ fn a_computer_of_ssh_is_not_told_a_second_time() {
 fn a_computer_stays_the_same_one_by_another_name() {
     let fake = Fake::new(&[host("desk", ""), host("lap", "")]);
     let bmux = fake.bmux();
-    let before = named(&bmux.list().expect("listed"), "desk").id.clone();
+    let before = named(&bmux.machines(), "desk").id.clone();
     let renamed = bmux.rename(&before, "study").expect("renamed");
     assert_eq!((&*renamed.id, &*renamed.name), (&*before, "study"));
     let failure = bmux
@@ -342,7 +441,7 @@ fn a_computer_stays_the_same_one_by_another_name() {
 fn a_name_of_two_sources_is_still_that_of_one() {
     let ids = |text: &str| {
         let fake = Fake::new(&[host(text, r#""source":"cloud","host_key":null"#)]);
-        fake.bmux().list().expect("listed")[0].id.clone()
+        fake.bmux().machines()[0].id.clone()
     };
     // It is called so for as long as a paired one has its name.
     assert_eq!(ids("web"), ids("cloud:web"));
@@ -357,7 +456,7 @@ fn one_computer_is_asked_alone() {
     ]);
     let bmux = fake.bmux();
     let id = |name| {
-        let checked = bmux.list().expect("listed");
+        let checked = bmux.machines();
         named(&checked, name).id.clone()
     };
     let (desk, away) = (id("desk"), id("away"));
@@ -373,7 +472,7 @@ fn one_computer_is_asked_alone() {
 fn a_command_is_run_by_this_program_and_gets_no_terminal() {
     let fake = Fake::new(&[host("desk", "")]);
     let bmux = fake.bmux();
-    let id = bmux.list().expect("listed")[0].id.clone();
+    let id = bmux.machines()[0].id.clone();
     let command = bmux.reach(&id, false).expect("a command");
     assert_eq!(command.program, "/bin/bcode");
     assert_eq!(command.args, cli::reach("desk"));

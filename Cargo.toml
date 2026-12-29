@@ -675,6 +675,7 @@ sha2 = { version = "0.11.0", default-features = false }
 shuck-ast = { version = "0.2.3", default-features = false }
 shuck-formatter = { version = "0.2.3", default-features = false }
 shuck-parser = { version = "0.2.3", default-features = false }
+signal-hook = { version = "0.4.7", default-features = false }
 smallvec = { version = "1.15.2", default-features = false, features = [
     "union",
 ] }

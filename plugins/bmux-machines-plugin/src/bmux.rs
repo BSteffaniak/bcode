@@ -3,8 +3,8 @@
 //! Everything goes through the program and its `--json` output.
 use crate::known::Known;
 use bcode_machine_models::{
-    Ability, AccountCheck, Machine, MachineCommand, MachineProviderInfo, MachineState, Offers,
-    existing_offers,
+    Ability, AccountCheck, Machine, MachineCommand, MachineList, MachineProviderInfo, MachineState,
+    Offers, existing_offers,
 };
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -97,8 +97,31 @@ pub struct Host {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Hosts {
-    pub hosts: Vec<Host>,
-    problems: Vec<String>,
+    #[serde(rename = "hosts")]
+    pub computers: Vec<Host>,
+    /// Whether these are all. Without `bmux` running, those that its plugins know are missing.
+    pub complete: bool,
+    pub problems: Vec<String>,
+}
+
+impl Hosts {
+    /// The same list, of which `why` says that it may not be all of it.
+    pub fn with_doubt(mut self, why: &str) -> Self {
+        self.complete = false;
+        self.problems.push(why.to_owned());
+        self
+    }
+
+    /// Why computers may be missing from it. Nothing when it is whole.
+    fn doubts(&self) -> Vec<String> {
+        if self.complete {
+            return Vec::new();
+        }
+        if self.problems.is_empty() {
+            return vec!["bmux could not tell of all its computers".to_owned()];
+        }
+        self.problems.clone()
+    }
 }
 
 impl Host {
@@ -295,7 +318,7 @@ pub fn hosts(program: &Path, asks: bool, limit: Duration) -> Result<Hosts, Silen
         .map_err(|_| Silent::Failed("its list of computers cannot be read".to_owned()))?;
     // One that was paired under two names is one computer.
     let mut seen = std::collections::BTreeSet::new();
-    all.hosts.retain(|host| {
+    all.computers.retain(|host| {
         let is_name = !host.name.is_empty() && !host.name.starts_with('-');
         host.source != SSH && is_name && seen.insert(host.id())
     });
@@ -314,11 +337,15 @@ impl Bmux {
 
     pub fn describe(&self) -> MachineProviderInfo {
         let (problem, not_set_up) = match self.known.hosts(&self.program) {
-            Ok(all) if all.hosts.is_empty() => (
+            // Nobody knows that there is none. Whoever lists or names one hears why.
+            Ok(all) if all.computers.is_empty() && !all.complete => (None, true),
+            Ok(all) if all.computers.is_empty() => (
                 Some("bmux is paired with no computer; `bmux connect --pair` does that".to_owned()),
                 true,
             ),
             Ok(_) => (None, false),
+            // It may answer whoever names a computer, for which it is waited longer.
+            Err(silent) if silent == late() => (None, false),
             // Whoever does not use it for this need not hear of it.
             Err(silent) => {
                 let is_unused = matches!(silent, Silent::Missing | Silent::TooOld);
@@ -338,17 +365,31 @@ impl Bmux {
 
     /// All of them as far as that is known now. Those that may not answer are asked meanwhile, for the
     /// next time.
-    pub fn list(&self) -> Result<Vec<Machine>, Failure> {
+    pub fn list(&self) -> Result<MachineList, Failure> {
         let all = self.known.checked(&self.program)?;
-        Ok(all.iter().map(Host::machine).collect())
+        Ok(MachineList {
+            machines: all.computers.iter().map(Host::machine).collect(),
+            problems: all.doubts(),
+        })
     }
 
+    /// The computer with this identifier, by the name that it has now.
     fn find(&self, id: &str) -> Result<Host, Failure> {
-        let hosts = self.known.hosts(&self.program)?.hosts;
-        let host = hosts.into_iter().find(|host| host.id() == id);
-        host.ok_or_else(|| Failure {
-            code: "machine_not_found",
-            message: "bmux does not know that computer any more".to_owned(),
+        let all = self.known.fresh(&self.program)?;
+        let doubts = all.doubts();
+        let host = all.computers.into_iter().find(|host| host.id() == id);
+        host.ok_or_else(|| {
+            if doubts.is_empty() {
+                Failure {
+                    code: "machine_not_found",
+                    message: "bmux does not know that computer any more".to_owned(),
+                }
+            } else {
+                Failure::new(format!(
+                    "bmux cannot tell now whether it still knows that computer: {}",
+                    doubts.join("; ")
+                ))
+            }
         })
     }
 
@@ -402,7 +443,7 @@ impl Bmux {
     /// Whether each of them can be used.
     pub fn check(&self) -> Result<AccountCheck, Failure> {
         let all = self.known.check(&self.program)?;
-        let machines = all.hosts.iter().map(Host::machine);
+        let machines = all.computers.iter().map(Host::machine);
         let unusable = machines.filter_map(|machine| {
             let detail = machine.detail?;
             Some(format!("{}: {detail}", machine.name))

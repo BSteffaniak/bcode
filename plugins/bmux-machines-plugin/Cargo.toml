@@ -28,12 +28,14 @@ tokio                = { workspace = true, features = [
     "process",
     "rt",
     "signal",
+    "sync",
     "time",
 ] }
 uuid                 = { workspace = true, features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["process", "std", "termios"] }
+rustix      = { workspace = true, features = ["process", "std", "termios"] }
+signal-hook = { workspace = true, features = ["extended-siginfo", "iterator"] }
 
 [dev-dependencies]
 bcode_machine_contract_tests = { workspace = true }
