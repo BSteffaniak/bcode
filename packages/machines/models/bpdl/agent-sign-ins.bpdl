@@ -169,3 +169,29 @@ interface agent-sign-in {
     /// and the models that the user added. Only those that are known to hold no secret are written.
     command settings(request: settings-request) -> packed-settings;
 }
+
+/// Whether somebody is signed in on a machine itself, for those sign-ins of `agent-sign-in` that are
+/// made there. A plugin without it goes on to work: nobody can tell then, so that only the command is
+/// named.
+@capability(SIGN_INS)
+@interface-version(1)
+interface agent-sign-in-check {
+    /// How to find that out for one sign-in.
+    record sign-in-check {
+        /// The name of the sign-in, as `agent-sign-in` tells it.
+        name: string,
+        /// A POSIX shell command line for the machine, which asks for nothing and changes nothing. It
+        /// exits with 0 when somebody is signed in there, in whichever way, and with 1 when nobody is.
+        /// Any other status tells nothing, as that of a program that is missing.
+        check: string,
+    }
+
+    /// Those that can be found out.
+    record sign-in-checks {
+        /// Each once.
+        checks: list<sign-in-check>,
+    }
+
+    /// The checks of the plugin's sign-ins.
+    command checks() -> sign-in-checks;
+}

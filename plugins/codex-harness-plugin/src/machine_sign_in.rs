@@ -11,6 +11,7 @@ use bcode_machine_models::{
         self, AgentDescription, AgentProgram, FoundSignIn, FoundSignIns, PackRequest,
         PackedSettings, PackedSignIn, SettingsRequest, SignInOffer, SignInState, SignInWay,
     },
+    agent_check::{self, SignInCheck, SignInChecks},
 };
 use bmux_plugin_sdk::author::{self, Call};
 use serde_json::{Value, json};
@@ -320,6 +321,17 @@ impl agent::v1::AgentSignIn for CodexHarnessPlugin {
         request: SettingsRequest,
     ) -> impl Future<Output = author::Result<PackedSettings>> + Send {
         ready(home().and_then(|home| shared_settings(&home, Path::new(&request.directory))))
+    }
+}
+
+impl agent_check::v1::AgentSignInCheck for CodexHarnessPlugin {
+    fn checks(&self, _cx: &Call) -> impl Future<Output = author::Result<SignInChecks>> + Send {
+        ready(Ok(SignInChecks {
+            checks: vec![SignInCheck {
+                name: NAME.to_owned(),
+                check: "codex login status".to_owned(),
+            }],
+        }))
     }
 }
 

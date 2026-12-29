@@ -10,6 +10,12 @@ name         = "Antigravity on machines"
 
 [[services]]
 class        = "service"
+description  = "Whether Antigravity is signed in on a machine"
+interface_id = "agent-sign-in-check/v1"
+name         = "Antigravity sign-in there"
+
+[[services]]
+class        = "service"
 description  = "Native Antigravity ACP managed session backend"
 interface_id = "harness/v1"
 name         = "Antigravity managed sessions"

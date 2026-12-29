@@ -10,6 +10,12 @@ name         = "Codex on machines"
 
 [[services]]
 class        = "service"
+description  = "Whether Codex is signed in on a machine"
+interface_id = "agent-sign-in-check/v1"
+name         = "Codex sign-in there"
+
+[[services]]
+class        = "service"
 description  = "Native Codex app-server managed session backend"
 interface_id = "harness/v1"
 name         = "Codex managed sessions"

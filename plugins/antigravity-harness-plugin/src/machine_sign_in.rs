@@ -10,6 +10,7 @@ use bcode_machine_models::{
         self, AgentDescription, AgentProgram, FoundSignIn, FoundSignIns, PackRequest,
         PackedSettings, PackedSignIn, SettingsRequest, SignInState,
     },
+    agent_check::{self, SignInCheck, SignInChecks},
 };
 use bmux_plugin_sdk::author::{self, Call};
 use serde_json::{Value, json};
@@ -141,6 +142,17 @@ impl agent::v1::AgentSignIn for AntigravityHarnessPlugin {
                 .ok_or_else(|| failed("the home directory is unknown"))
                 .and_then(|home| shared_settings(&home, Path::new(&request.directory))),
         )
+    }
+}
+
+impl agent_check::v1::AgentSignInCheck for AntigravityHarnessPlugin {
+    fn checks(&self, _cx: &Call) -> impl Future<Output = author::Result<SignInChecks>> + Send {
+        ready(Ok(SignInChecks {
+            checks: vec![SignInCheck {
+                name: HARNESS.to_owned(),
+                check: "agy login --status".to_owned(),
+            }],
+        }))
     }
 }
 

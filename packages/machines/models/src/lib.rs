@@ -135,6 +135,9 @@ pub mod agent_bpdl {
 /// Interface identity, operations and endpoints of `agent-sign-in/v1`.
 pub use agent_bpdl::agent_sign_in as agent;
 
+/// The same of `agent-sign-in-check/v1`.
+pub use agent_bpdl::agent_sign_in_check as agent_check;
+
 /// The contract of whoever knows the user's accounts here and on machines, generated from
 /// `bpdl/accounts.bpdl`.
 #[allow(
@@ -275,6 +278,16 @@ mod tests {
             "machine-entries",
             crate::entries::SERVICE_CONTRACT,
             "1a68b144d40f416bd9401950be852eb28e15db9b870f1ad56d63d62866730498",
+        ),
+        (
+            "agent-sign-in",
+            crate::agent::SERVICE_CONTRACT,
+            "ce89d6ec228ae33dd2e56bf19da9fd5b12d758517cdf4fe44c5dc8c77b301eb1",
+        ),
+        (
+            "agent-sign-in-check",
+            crate::agent_check::SERVICE_CONTRACT,
+            "79a995f6a7b128078bb31b36ae27ab746ee3c85250c7bcfa88be7c5f458c091a",
         ),
     ];
 

@@ -168,6 +168,7 @@ impl Plugin for AntigravityHarnessPlugin {
             .provide::<dyn bcode_harness_models::candidates_contract::v1::HarnessCandidates>()
             .provide::<dyn bcode_harness_models::models_contract::v1::HarnessModels>()
             .provide::<dyn bcode_machine_models::agent::v1::AgentSignIn>()
+            .provide::<dyn bcode_machine_models::agent_check::v1::AgentSignInCheck>()
             .provide::<dyn bcode_harness_models::terminal_auth_contract::v1::HarnessTerminalAuth>()
             .provide::<dyn bcode_harness_models::tool_queue_contract::v1::HarnessToolQueue>()
             .provide::<dyn bcode_harness_models::recovery_contract::v1::HarnessRecovery>();
@@ -1822,6 +1823,10 @@ bcode_plugin_sdk::declared_plugin!(
     provides = [
         (
             bcode_machine_models::agent::SERVICE_DESCRIPTOR,
+            bcode_machine_models::agent_bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_machine_models::agent_check::SERVICE_DESCRIPTOR,
             bcode_machine_models::agent_bpdl::SERVICE_PACKAGES
         ),
         (
