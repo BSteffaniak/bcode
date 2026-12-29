@@ -51,6 +51,7 @@ pub fn stage_root_submission(
     // what helps then.
     let is_help = is_command && chat.app.managed_resume_unavailable();
     if !is_help
+        && !chat.app.agent_is_starting()
         && chat.app.managed_execution_session().is_some_and(|owner| {
             !chat.app.managed_input_ready() || chat.attached_session_id() != Some(owner)
         })
@@ -66,10 +67,15 @@ pub fn stage_root_submission(
     }
     if is_command {
         chat.app.clear_pending_submission(&message);
-        if chat.app.starting_agent().is_some() && !works_without_agent(&message) {
+        let refusal = if chat.app.agent_is_gone() {
+            (!works_without_model(&message)).then_some("Choose a model with /model first")
+        } else {
+            (chat.app.starting_agent().is_some() && !works_without_agent(&message))
+                .then_some("This command works once the agent has started")
+        };
+        if let Some(refusal) = refusal {
             chat.app.replace_composer_with(&message);
-            chat.app
-                .set_status("This command works once the agent has started".to_owned());
+            chat.app.set_status(refusal.to_owned());
             return RootSubmission::MessageStaged(false);
         }
         return RootSubmission::SlashCommand(message);
@@ -121,6 +127,14 @@ fn works_without_agent(message: &str) -> bool {
                     | Id::Exit
             )
         })
+}
+
+/// Commands that have no model work, so that they work in a session whose agent is gone.
+fn works_without_model(message: &str) -> bool {
+    use slash_registry::BuiltinCommandId as Id;
+    slash_registry::slash_command_name(message)
+        .and_then(slash_registry::builtin_command)
+        .is_some_and(|command| !matches!(command.id(), Id::Compact | Id::Skill))
 }
 
 /// Send the oldest message that waits, once the agent can take it.

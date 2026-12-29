@@ -4953,6 +4953,23 @@ impl BmuxApp {
         }
     }
 
+    /// Take the request to have the agent of this conversation resumed. While it starts, there is
+    /// nothing else to connect to either. Input stays fenced until the conversation is entered
+    /// again.
+    pub const fn take_resume_request(&mut self) -> bool {
+        let is_starting = match &self.starting_agent {
+            Some(agent) => !agent.failed,
+            None => false,
+        };
+        match self.managed_composer.execution.exit_request {
+            Some(ManagedExitRequest::Recover) => {}
+            Some(ManagedExitRequest::Reattach) if is_starting => {}
+            _ => return false,
+        }
+        self.managed_composer.execution.exit_request = None;
+        !is_starting
+    }
+
     /// Pending managed exit request, if any.
     #[must_use]
     pub const fn managed_exit_request(&self) -> Option<ManagedExitRequest> {

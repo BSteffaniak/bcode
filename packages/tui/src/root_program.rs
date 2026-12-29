@@ -3561,19 +3561,57 @@ impl BcodeRuntimeModel {
                 self.chat.app.set_status(format!("{label} is ready"));
                 self.loop_state.started_agent = Some(started);
             }
+            // The conversation stays and is entered again without its agent.
+            Err(reason) if self.chat.app.managed_execution_session().is_some() => {
+                self.loop_state.failed_resume = Some(reason);
+            }
+            Err(_) if self.chat.app.session_id().is_some() => self.chat.app.lose_agent(&label),
             Err(reason) => self.chat.app.fail_agent_start(&reason),
+        }
+    }
+
+    /// Resume the agent of this managed conversation behind it, when that is asked for. Text can be
+    /// written meanwhile and goes along.
+    fn resume_agent_behind(&mut self) {
+        let Some((commands, generation)) =
+            (self.loop_state.managed_commands().cloned()).zip(self.loop_state.managed_generation())
+        else {
+            return;
+        };
+        if !self.chat.app.take_resume_request() {
+            return;
+        }
+        self.chat.app.begin_agent_resume();
+        if self.loop_state.resumes.allow(Instant::now()) {
+            let chosen =
+                (self.chat.app.starting_agent()).map_or_default(|agent| agent.chosen.clone());
+            self.loop_state.agent_start = Some(crate::AgentStart::begin(
+                chosen.label,
+                chosen.model,
+                super::managed_flow::resume_agent(commands, generation),
+            ));
+        } else {
+            self.loop_state.failed_resume = Some("The agent stopped again and again.".to_owned());
         }
     }
 
     /// Go over to the started agent once nothing else is open. The runner first stops reading the
     /// terminal, so that every key pressed before is part of what goes along.
     fn hand_over_to_started_agent(&mut self) {
-        if self.loop_state.started_agent.is_none() {
+        if self.loop_state.started_agent.is_none() && self.loop_state.failed_resume.is_none() {
+            return;
+        }
+        // Going over leaves the last frame on the screen for a moment, so it shows the history by
+        // then.
+        if self.chat.app.managed_execution_session().is_some()
+            && !self.transcript_host.history_is_settled()
+        {
             return;
         }
         if !self.chat.app.agent_is_starting() {
             // The user went to another conversation, which stays open.
             self.loop_state.started_agent = None;
+            self.loop_state.failed_resume = None;
             self.chat.app.set_status(LEFT_AGENT_READY.into());
         } else if self.screen == BcodeRuntimeScreen::Chat && !self.loop_state.command_running {
             self.loop_state.input_gate.ask_to_stop();
@@ -3590,8 +3628,9 @@ impl BcodeRuntimeModel {
             && !self.leaving()
         {
             self.loop_state.handed_over = self.loop_state.started_agent.take();
+            self.loop_state.resume_ended = self.loop_state.failed_resume.take();
         }
-        if self.loop_state.handed_over.is_none() {
+        if self.loop_state.handed_over.is_none() && self.loop_state.resume_ended.is_none() {
             self.loop_state.input_gate.resume.notify_one();
         }
     }
@@ -3600,7 +3639,8 @@ impl BcodeRuntimeModel {
     fn leaving(&self) -> bool {
         self.exit_requested
             || self.chat.app.should_exit()
-            || self.managed_exit_is_due()
+            || self.chat.app.managed_exit_request().is_some()
+            || self.loop_state.resume_ended.is_some()
             || self.loop_state.managed_open_requested()
             || self.loop_state.execution_picker.is_some()
             || self.loop_state.handed_over.is_some()
@@ -4178,6 +4218,13 @@ impl BcodeRuntimeModel {
         );
         let (mut commands, notes) = self.loop_state.take_pending_effects(&mut self.chat, handle);
         commands.extend(self.take_child_follow_up_command());
+        if let Some(start) = self.loop_state.agent_start.take() {
+            commands.push(bmux_tui_runtime::Command::concurrent(async move {
+                Some(BcodeRuntimeMessage::AgentStartSettled(
+                    start.settled().await,
+                ))
+            }));
+        }
         commands.extend(super::model_switcher_host::commands(
             &mut self.loop_state,
             handle,
@@ -5281,21 +5328,6 @@ impl BcodeRuntimeModel {
         commands
     }
 
-    /// Whether to leave the managed conversation now. Resuming the agent takes a while in which
-    /// the last frame stays on the screen, so its history is shown first.
-    fn managed_exit_is_due(&self) -> bool {
-        let Some(request) = self.chat.app.managed_exit_request() else {
-            return false;
-        };
-        let window = self.transcript_host.engine().window();
-        let in_flight = &window.in_flight;
-        let is_loading = in_flight.older || in_flight.newer || in_flight.replace.is_some();
-        // A load that fails is no longer in flight.
-        request != super::app::ManagedExitRequest::Recover
-            || window.last_sequence.is_some()
-            || !is_loading
-    }
-
     /// The transcript host (scenario and test observation seam).
     #[cfg(test)]
     pub(crate) fn transcript_host_for_test(&self) -> &super::transcript_v2_host::TranscriptV2Host {
@@ -5527,14 +5559,6 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                 let mut update = bmux_tui_runtime::Update::redraw()
                     .with_subscription(session_subscription)
                     .with_subscription(artifact_subscription);
-                if let Some(start) = self.loop_state.agent_start.take() {
-                    update =
-                        update.with_command(bmux_tui_runtime::Command::concurrent(async move {
-                            Some(BcodeRuntimeMessage::AgentStartSettled(
-                                start.settled().await,
-                            ))
-                        }));
-                }
                 // Read ahead, so that the first frame of the picker has them.
                 self.loop_state
                     .model_switcher_work
@@ -6314,7 +6338,9 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
         let transcript_invalidation = self.flush_transcript();
         self.invalidation = self.invalidation.merge(transcript_invalidation);
         let agent = self.transcript_host.engine().external_agent();
-        if self.loop_state.tell_of_former_agent(&mut self.chat, agent) {
+        if self.loop_state.await_starting_agent(&mut self.chat, agent)
+            || self.loop_state.ask_for_model_after(&mut self.chat, agent)
+        {
             let told = self.flush_transcript();
             self.invalidation = self
                 .invalidation
@@ -6326,6 +6352,7 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
         if let Some(writer) = &self.sidebar_writer {
             writer.observe(&self.chat.app);
         }
+        self.resume_agent_behind();
         self.hand_over_to_started_agent();
         if super::composer_flow::release_waiting_message(
             self.settings.launch_working_directory(),
@@ -6469,9 +6496,19 @@ pub struct InputGate {
     resume: tokio::sync::Notify,
     /// Asked to stop, and the runner has not said yet that it did.
     stopping: std::sync::atomic::AtomicBool,
+    /// What was typed before the root was there. It comes before all that the terminal still has.
+    first: std::sync::Mutex<Vec<Event>>,
 }
 
 impl InputGate {
+    /// Have the root begin with what was typed before.
+    pub fn begin_with(&self, typed: Vec<Event>) {
+        *self
+            .first
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = typed;
+    }
+
     /// Have the reading stopped, unless that was asked for already.
     fn ask_to_stop(&self) {
         if !self
@@ -6509,6 +6546,22 @@ async fn run_with_input<T, I: TerminalReader>(
     gate: &InputGate,
     read: impl Fn() -> I,
 ) -> T {
+    let first = std::mem::take(
+        &mut *gate
+            .first
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let given = async {
+        for event in first {
+            let _ = handle.send_terminal(event).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        outcome = &mut runtime => return outcome,
+        () = given => {}
+    }
     loop {
         let mut input = read();
         let outcome = tokio::select! {

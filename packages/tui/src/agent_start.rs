@@ -17,7 +17,7 @@ pub struct StartedAgent {
 }
 
 /// What was chosen for a conversation that has no session yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChosenAgent {
     /// Name of the agent, such as "Claude Code".
     pub label: String,
@@ -61,6 +61,25 @@ impl AgentStart {
     }
 }
 
+/// What was written in a conversation while its agent started again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Written {
+    /// Messages to send, oldest first.
+    pub waiting: Vec<String>,
+    /// Text of the composer.
+    pub draft: String,
+}
+
+impl Written {
+    /// All of it as one text, for a composer.
+    #[must_use]
+    pub fn into_text(self) -> String {
+        let mut texts = self.waiting;
+        texts.extend((!self.draft.trim().is_empty()).then_some(self.draft));
+        texts.join("\n\n")
+    }
+}
+
 /// An agent's session, and what was written while it started.
 #[derive(Debug)]
 pub struct OpenedAgent {
@@ -68,6 +87,8 @@ pub struct OpenedAgent {
     pub chosen: ChosenAgent,
     /// The session to open.
     pub started: StartedAgent,
+    /// The text was written in that session already, so that it includes the session's draft.
+    pub in_its_session: bool,
     /// Text of the composer.
     pub draft: String,
     /// Messages to send, oldest first.

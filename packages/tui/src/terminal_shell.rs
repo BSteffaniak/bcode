@@ -49,6 +49,10 @@ pub struct TerminalShell {
     selected_frontend: Option<Box<crate::plugin_tui::SelectedFrontendStartup>>,
     explicit_frontend_selected: bool,
     starts_with: Option<SessionListStart>,
+    /// What the next chat screen tells first.
+    notice: Option<String>,
+    /// What was typed during the last wait, for the conversation that opens after it.
+    typed: Vec<Event>,
 }
 
 /// The session list, as the first thing that a chat screen shows.
@@ -262,12 +266,19 @@ impl TerminalShell {
             selected_frontend: None,
             explicit_frontend_selected: false,
             starts_with: None,
+            notice: None,
+            typed: Vec::new(),
         })
     }
 
     /// Have the next chat screen start with the session list.
     pub fn start_with_session_list(&mut self, start: SessionListStart) {
         self.starts_with = Some(start);
+    }
+
+    /// Have the next chat screen tell `notice` in its conversation.
+    pub(crate) fn open_with_notice(&mut self, notice: Option<String>) {
+        self.notice = notice;
     }
 
     /// Select compatible executable frontend artifacts for the next chat startup.
@@ -479,6 +490,7 @@ impl TerminalShell {
         let crate::agent_start::OpenedAgent {
             chosen,
             started,
+            in_its_session,
             draft,
             waiting,
         } = opened;
@@ -490,7 +502,11 @@ impl TerminalShell {
         let attached = attach_started(&started, request).await;
         let error = match attached {
             Ok((connection, mut attached)) => {
-                attached.draft = joined_draft(attached.draft.take(), draft);
+                attached.draft = if in_its_session {
+                    Some(draft)
+                } else {
+                    joined_draft(attached.draft.take(), draft)
+                };
                 let handover = crate::runtime::Handover::of(waiting);
                 let taken = handover.taken();
                 let result = Box::pin(self.run_managed_chat_bound(
@@ -518,7 +534,10 @@ impl TerminalShell {
             "The agent is ready, but its conversation could not be opened: {error}. Open it from Sessions. Nothing was sent, and your text is kept."
         ))
         .await?;
-        let (opening, draft) = after_failed_open(chosen, &texts);
+        let (mut opening, draft) = after_failed_open(chosen, &texts);
+        if in_its_session {
+            opening = Opening::Session(Some(started.session_id));
+        }
         Box::pin(self.run_opening(opening, plugins, options, draft)).await
     }
 
@@ -598,6 +617,8 @@ impl TerminalShell {
         let start = crate::runtime::ChatStart {
             draft,
             session_list: self.starts_with.take(),
+            notice: self.notice.take(),
+            typed: self.take_typed(),
         };
         Box::pin(crate::runtime::run_prepared_chat_with_presentation(
             &mut self.terminal()?,
@@ -649,7 +670,7 @@ impl TerminalShell {
         plugins: &[bcode_plugin::StaticBundledPlugin],
         options: TuiLaunchOptions,
     ) -> Result<(), TuiError> {
-        self.run_managed_chat_bound(client, session_id, None, plugins, options, None)
+        Box::pin(self.run_managed_chat_bound(client, session_id, None, plugins, options, None))
             .await
     }
 
@@ -672,7 +693,8 @@ impl TerminalShell {
             .session_id()
             .parse()
             .map_err(|_| io::Error::other("Invalid selected session identity"))?;
-        self.run_managed_chat_bound(client, session_id, Some(target), plugins, options, None)
+        let target = Some(target);
+        Box::pin(self.run_managed_chat_bound(client, session_id, target, plugins, options, None))
             .await
     }
 
@@ -696,6 +718,29 @@ impl TerminalShell {
         }))
     }
 
+    /// Attach a managed session again. Its history is on the screen already, and stays there. The
+    /// terminal is not read meanwhile: keys stay in it for the conversation. `None` when the agent
+    /// did not come back and nothing is left to attach to.
+    async fn managed_reentry(
+        &mut self,
+        client: bcode_client::ManagedSessionClient,
+        session_id: bcode_session_models::SessionId,
+        notes: &mut crate::runtime::ManagedEntryNotes,
+    ) -> Result<Option<ManagedEntry>, TuiError> {
+        let window =
+            crate::history_flow::initial_transcript_window_request(self.terminal()?.area());
+        let attached = client.attach_session_projection_window(session_id, window);
+        match attached.await {
+            Ok((connection, attached)) => Ok(Some(ManagedEntry {
+                connection,
+                attached,
+                handover: std::mem::take(&mut notes.handover),
+            })),
+            Err(_) if notes.resume_unavailable.is_some() => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     #[allow(clippy::future_not_send)]
     async fn run_managed_chat_bound(
         &mut self,
@@ -711,12 +756,22 @@ impl TerminalShell {
         let expected_config = bcode_config::encode_effective_config(&bcode_config::load_config()?)?;
         let mut expected_binding = None;
         let mut budget = crate::runtime::ManagedReentryBudget::default();
-        let mut status = None;
-        let mut resumed = false;
+        let mut notes = crate::runtime::ManagedEntryNotes::default();
         loop {
             require_unchanged_config(&expected_config)?;
             let entry = if let Some(entry) = started.take() {
-                status = Some("Ready".to_owned());
+                notes.status = Some("Ready".to_owned());
+                entry
+            } else if notes.resumed || notes.resume_unavailable.is_some() {
+                let Some(entry) =
+                    Box::pin(self.managed_reentry(client, session_id, &mut notes)).await?
+                else {
+                    // Nothing is left to attach to: the session asks for a model.
+                    self.open_with_notice(notes.resume_unavailable);
+                    let opening = Opening::Session(Some(session_id));
+                    return Box::pin(self.run_opening(opening, plugins, options, notes.draft))
+                        .await;
+                };
                 entry
             } else {
                 let Some(entry) = Box::pin(self.managed_entry(client, session_id)).await? else {
@@ -729,6 +784,7 @@ impl TerminalShell {
                 attached,
                 handover,
             } = entry;
+            notes.handover = handover;
             let binding = connection.binding().await?;
             validate_selected_target(selected_target.as_ref(), &binding.target)?;
             let claim = (binding.instance, binding.target.generation());
@@ -743,39 +799,32 @@ impl TerminalShell {
             }
             let generation = claim.1;
             expected_binding = Some(claim);
+            notes.resumes = budget;
+            notes.typed = self.take_typed();
             let exit = Box::pin(crate::runtime::run_managed_chat(
                 &mut self.terminal()?,
                 connection,
                 attached,
                 plugins,
                 options,
-                crate::runtime::ManagedEntryNotes {
-                    status: status.take(),
-                    handover,
-                    resumed: std::mem::take(&mut resumed),
-                    ..crate::runtime::ManagedEntryNotes::default()
-                },
+                notes.for_entry(),
             ))
             .await?;
-            match Box::pin(crate::runtime::next_managed_step(
-                exit,
-                generation,
-                &mut budget,
-            ))
-            .await
-            {
+            match crate::runtime::next_managed_step(exit, generation, &mut budget) {
                 Step::Continue {
                     generation: next,
                     status: next_status,
+                    written,
                 } => {
                     // Recovery advances ownership: the selected-creation target no longer
                     // applies, and the next attachment must present exactly the new claim.
                     if next != generation {
-                        resumed = true;
+                        notes.resumed = true;
                         selected_target = None;
                         expected_binding = expected_binding.map(|(instance, _)| (instance, next));
                     }
-                    status = Some(next_status);
+                    notes.status = Some(next_status);
+                    notes.carry(written);
                 }
                 Step::End(End::ExecutionPicker(request)) => {
                     return Box::pin(self.run_execution_selection(*request, plugins, options))
@@ -784,9 +833,12 @@ impl TerminalShell {
                 Step::End(End::Closed) => {
                     return Ok(());
                 }
-                Step::End(End::Failed(message)) => {
-                    self.show_error_without_retry(&message).await?;
-                    return Ok(());
+                Step::End(End::Failed(message, written)) => {
+                    // The conversation stays readable, and says why.
+                    if let Some(message) = notes.keep_readable(message, written) {
+                        self.show_error_without_retry(&message).await?;
+                        return Ok(());
+                    }
                 }
                 Step::End(End::Navigate(target)) => {
                     return Box::pin(self.run_chat(target, plugins, options)).await;
@@ -1037,6 +1089,11 @@ impl TerminalShell {
         .map(|_| ())
     }
 
+    /// What was typed during the last wait and nobody has yet.
+    pub(crate) fn take_typed(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.typed)
+    }
+
     /// Show `text` at once and return. The terminal is not read, so that keys pressed meanwhile are
     /// there for the next screen.
     ///
@@ -1063,31 +1120,13 @@ impl TerminalShell {
         label: &str,
         future: impl Future<Output = Result<T, TuiError>>,
     ) -> Result<Option<T>, TuiError> {
-        self.wait_on(WaitScreen::Progress, label, future).await
-    }
-
-    /// Await an operation as [`Self::wait`] does, behind what the screen shows already.
-    /// # Errors
-    /// Returns the errors of [`Self::wait`].
-    pub(crate) async fn wait_behind<T>(
-        &mut self,
-        label: &str,
-        future: impl Future<Output = Result<T, TuiError>>,
-    ) -> Result<Option<T>, TuiError> {
-        self.wait_on(WaitScreen::Previous, label, future).await
-    }
-
-    async fn wait_on<T>(
-        &mut self,
-        screen: WaitScreen,
-        label: &str,
-        future: impl Future<Output = Result<T, TuiError>>,
-    ) -> Result<Option<T>, TuiError> {
         self.stop_requested = false;
+        let mut typed = Vec::new();
         let mut terminal = self.terminal()?;
         let mut input = bmux_tui_runtime::ManagedTerminalInput::start(32);
         let (result, stop, presentation_error) =
-            wait_operation(&mut terminal, &mut input, screen, label, future).await;
+            wait_operation(&mut terminal, &mut input, label, &mut typed, future).await;
+        self.typed = typed;
         let cleanup = presentation_error.map_or(Ok(()), Err);
         self.stop_requested = stop || cleanup.is_err();
         // Preserve committed work for reconciliation even if the screen failed.
@@ -1226,37 +1265,16 @@ const fn managed_auth_outcome(
 /// How long an operation may run before its progress screen replaces the previous screen.
 const WAIT_SCREEN_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// What the screen shows while an operation is awaited.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WaitScreen {
-    /// Its progress, once it takes longer than [`WAIT_SCREEN_GRACE`].
-    Progress,
-    /// What it showed before, until the user asks to stop.
-    Previous,
-}
+/// How many keys and pastes of a wait are kept.
+const MAX_TYPED: usize = 4_096;
 
-impl WaitScreen {
-    /// What replaces the previous screen, if anything does.
-    const fn message(self, label: &str, stop: bool) -> Option<&str> {
-        match (self, stop) {
-            (_, true) => Some("Finishing initialization safely before closing…"),
-            (Self::Progress, false) => Some(label),
-            (Self::Previous, false) => None,
-        }
-    }
-
-    /// What to show once the terminal tells its size. Each reader of input tells it as it starts,
-    /// so only another size than the previous screen was drawn for makes that screen useless.
-    fn resized(self, drawn: Rect, now: Rect) -> Self {
-        if drawn == now { self } else { Self::Progress }
-    }
-}
-
+/// Run `future` behind a progress screen. What is typed meanwhile, apart from a request to stop, is
+/// added to `typed`.
 async fn wait_operation<T, W: std::io::Write>(
     terminal: &mut Terminal<&mut W>,
     input: &mut bmux_tui_runtime::ManagedTerminalInput,
-    mut screen: WaitScreen,
     label: &str,
+    typed: &mut Vec<Event>,
     future: impl Future<Output = Result<T, TuiError>>,
 ) -> (Result<T, TuiError>, bool, Option<TuiError>) {
     let mut presentation_error = None;
@@ -1290,7 +1308,8 @@ async fn wait_operation<T, W: std::io::Write>(
                                 input_open = false;
                             }
                             None => { stop = true; input_open = false; }
-                            _ => {}
+                            Some(Ok(Some(event))) => keep_typed(typed, event),
+                            Some(Ok(None)) => {}
                         },
                         () = std::future::ready(()) => break,
                     }
@@ -1301,21 +1320,18 @@ async fn wait_operation<T, W: std::io::Write>(
                 if let Ok(Some(event)) = event { terminal.observe_event(event); }
             }) {
                 Some(Ok(Some(Event::Key(key)))) if wants_stop(key.key, key.modifiers.ctrl) => stop = true,
-                Some(Ok(Some(Event::Resize(size)))) => {
-                    let area = Rect::new(0, 0, size.width, size.height);
-                    screen = screen.resized(terminal.area(), area);
-                    terminal.resize(area);
-                }
+                Some(Ok(Some(Event::Resize(size)))) => terminal.resize(Rect::new(0, 0, size.width, size.height)),
                 Some(Err(error)) => {
                     presentation_error.get_or_insert_with(|| error.into());
                     stop = true;
                     input_open = false;
                 }
                 None => { stop = true; input_open = false; }
-                _ => {}
+                Some(Ok(Some(event))) => keep_typed(typed, event),
+                Some(Ok(None)) => {}
             },
-            _ = ticks.tick(), if paint && screen.message(label, stop).is_some() => {
-                let status = screen.message(label, stop).unwrap_or_default();
+            _ = ticks.tick(), if paint => {
+                let status = if stop { "Finishing initialization safely before closing…" } else { label };
                 let text = format!("{} {status}\n\nEsc / Ctrl-C to request exit", ["⠋", "⠙", "⠹", "⠸"][phase % 4]);
                 phase = phase.wrapping_add(1);
                 if let Err(error) = paint_text(terminal, &text) {
@@ -1374,6 +1390,12 @@ async fn read_recovery<W: std::io::Write>(
     };
     input.shutdown().await;
     finish_screen(result, terminal)
+}
+
+fn keep_typed(typed: &mut Vec<Event>, event: Event) {
+    if matches!(event, Event::Key(_) | Event::Paste(_)) && typed.len() < MAX_TYPED {
+        typed.push(event);
+    }
 }
 
 fn wants_stop(key: bmux_keyboard::KeyCode, ctrl: bool) -> bool {
@@ -1615,8 +1637,8 @@ mod tests {
         let (result, stopped, screen_error) = wait_operation(
             &mut terminal,
             &mut input,
-            WaitScreen::Progress,
             "Loading…",
+            &mut Vec::new(),
             async {
                 attempts.set(attempts.get() + 1);
                 // Outlast the grace period so the progress screen paints.
@@ -1637,13 +1659,32 @@ mod tests {
         assert!(input.recv().await.is_none());
     }
 
-    #[test]
-    fn the_previous_screen_stays_until_the_terminal_has_another_size() {
-        let drawn = Rect::new(0, 0, 40, 4);
-        let told_again = WaitScreen::Previous.resized(drawn, drawn);
-        assert_eq!(told_again.message("Loading…", false), None);
-        let resized = WaitScreen::Previous.resized(drawn, Rect::new(0, 0, 20, 4));
-        assert_eq!(resized.message("Loading…", false), Some("Loading…"));
+    #[tokio::test]
+    async fn what_is_typed_during_a_wait_is_kept() {
+        let key = |code| Event::Key(KeyStroke::simple(code));
+        let pasted = Event::Paste("later".into());
+        let mut bytes = Vec::new();
+        let mut terminal = Terminal::new(&mut bytes, Rect::new(0, 0, 40, 4));
+        let mut input = bmux_tui_runtime::ManagedTerminalInput::from_events(
+            [
+                key(KeyCode::Char('a')),
+                Event::Resize(bmux_tui::geometry::Size::new(30, 4)),
+                key(KeyCode::Enter),
+                key(KeyCode::Escape),
+                pasted.clone(),
+            ]
+            .map(|event| Ok(Some(event))),
+        );
+        let mut typed = Vec::new();
+        let (result, stopped, _screen_error) =
+            wait_operation(&mut terminal, &mut input, "Loading…", &mut typed, async {
+                Ok(())
+            })
+            .await;
+        result.unwrap();
+        assert!(stopped, "Escape still asks for the end");
+        let kept = [key(KeyCode::Char('a')), key(KeyCode::Enter), pasted];
+        assert_eq!(typed, kept);
     }
 
     #[tokio::test]
@@ -1670,8 +1711,8 @@ mod tests {
         let (result, stopped, screen_error) = wait_operation(
             &mut terminal,
             &mut input,
-            WaitScreen::Progress,
             "Loading…",
+            &mut Vec::new(),
             async { Ok(23) },
         )
         .await;
@@ -1724,8 +1765,8 @@ mod tests {
             let (result, stopped, _screen_error) = wait_operation(
                 &mut terminal,
                 &mut input,
-                WaitScreen::Progress,
                 "Opening review…",
+                &mut Vec::new(),
                 async {
                     attempts.set(attempts.get() + 1);
                     // Do not commit until the same foreground terminal has presented the
@@ -1784,16 +1825,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_conversation_that_connects_again_stays_until_the_user_asks_to_stop() {
-        assert_eq!(WaitScreen::Previous.message("Opening", false), None);
-        assert!(WaitScreen::Previous.message("Opening", true).is_some());
-        assert_eq!(
-            WaitScreen::Progress.message("Opening", false),
-            Some("Opening")
-        );
-    }
-
     #[tokio::test]
     async fn a_quick_operation_leaves_the_previous_screen_in_place() {
         let mut bytes = Vec::new();
@@ -1802,8 +1833,8 @@ mod tests {
         let (result, _stopped, screen_error) = wait_operation(
             &mut terminal,
             &mut input,
-            WaitScreen::Progress,
             "Loading chat",
+            &mut Vec::new(),
             async {
                 tokio::time::sleep(WAIT_SCREEN_GRACE / 5).await;
                 Ok(5)
@@ -1831,8 +1862,8 @@ mod tests {
         let (result, stopped, _screen_error) = wait_operation(
             &mut terminal,
             &mut input,
-            WaitScreen::Progress,
             "Loading…",
+            &mut Vec::new(),
             async { Ok(17) },
         )
         .await;

@@ -269,6 +269,12 @@ impl HostData {
         self.retries.remove(&lane);
     }
 
+    /// Whether the last read in some lane failed.
+    #[must_use]
+    pub fn has_failures(&self) -> bool {
+        !self.failures.is_empty()
+    }
+
     /// Earliest due retry.
     #[must_use]
     pub fn next_retry(&self) -> Option<Instant> {
