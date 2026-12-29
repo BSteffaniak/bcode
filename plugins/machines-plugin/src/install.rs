@@ -161,6 +161,9 @@ mkdir "$new/bcode"
 if tar -xf "$new/archive" -C "$new/bcode" 2>/dev/null; then
     rm "$new/archive"
 else
+    # What looks like files within a program was unpacked before tar gave up.
+    rm -rf "$new/bcode"
+    mkdir "$new/bcode"
     mv "$new/archive" "$new/bcode/bcode"
 fi
 chmod 755 "$new/bcode" "$new/bcode/bcode"
@@ -311,6 +314,30 @@ mod tests {
         std::fs::write(build.path().join("beside"), "two\n").expect("file");
         assert!(works(&pack(build.path(), &archive)));
         assert_eq!(installed(home.path()), "two\n");
+    }
+
+    #[test]
+    fn nothing_within_a_program_is_unpacked_beside_it() {
+        let home = tempfile::tempdir().expect("home");
+        let build = tempfile::tempdir().expect("build");
+        let packed = home.path().join("packed");
+        std::fs::write(build.path().join("litter"), "").expect("file");
+        let litter = Command::new("tar")
+            .arg("-cf")
+            .arg(&packed)
+            .arg("-C")
+            .args([build.path(), Path::new("litter")])
+            .status();
+        assert!(litter.expect("tar").success());
+        // It has a whole archive in it, where tar looks for the next file.
+        let mut input = program(build.path(), "echo one\nexit");
+        input.resize(512, b'\n');
+        input.extend(std::fs::read(&packed).expect("archive"));
+        assert!(install(home.path(), RECEIVE, &input).status.success());
+        assert_eq!(installed(home.path()), "one\n");
+        let files = std::fs::read_dir(home.path().join(".local/lib/bcode")).expect("files");
+        let files: Vec<_> = files.map(|file| file.expect("file").file_name()).collect();
+        assert_eq!(files, ["bcode"]);
     }
 
     #[test]
