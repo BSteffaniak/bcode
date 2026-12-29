@@ -816,6 +816,7 @@ fn time_of(millis: i64) -> SystemTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use switchy::database::schema::drop_table;
 
     #[test]
     fn entries_round_trip_by_key_and_prefix_and_survive_reopening() {
@@ -853,6 +854,33 @@ mod tests {
             again.get_many(CacheKind::Stack, &["gh|o/r|1".into()])["gh|o/r|1"].value,
             "stack"
         );
+    }
+
+    #[tokio::test]
+    async fn pending_migrations_are_done_together_or_not_at_all() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = open_database(&dir.path().join("cache.db")).await.unwrap();
+        let database = &*database;
+        // The second one fails, since its table is there.
+        let mut source = CodeMigrationSource::new();
+        for (id, table) in [("002_new", "new"), ("003_fails", TABLE)] {
+            source.add_migration(CodeMigration::new(
+                id.to_owned(),
+                Box::new(create_table(table).column(column("id", DataType::Text))),
+                None,
+            ));
+        }
+        let runner =
+            MigrationRunner::new(Box::new(source)).with_table_name(MIGRATIONS_TABLE.to_owned());
+        migrate(database, &runner).await.unwrap_err();
+        assert!(!database.table_exists("new").await.unwrap());
+
+        drop_table(TABLE).execute(database).await.unwrap();
+        migrate(database, &runner).await.unwrap();
+        assert!(database.table_exists("new").await.unwrap());
+        assert!(database.table_exists(TABLE).await.unwrap());
+        let records = database.select(MIGRATIONS_TABLE).execute(database).await;
+        assert_eq!(records.unwrap().len(), 3);
     }
 
     #[test]
