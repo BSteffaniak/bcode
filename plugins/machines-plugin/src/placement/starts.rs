@@ -1630,7 +1630,7 @@ impl Starts {
     /// [`Self::settle`] does where nobody does.
     ///
     /// # Errors
-    /// When there is none, or its agent has the task.
+    /// When there is none, or its agent has the task, or the command that has it asks the user something.
     pub fn cancel(&self, name: &str) -> Result<(), String> {
         let starts = self.read().starts.into_iter();
         let mut starts: Vec<_> = starts.filter(|start| start.is_called(name)).collect();
@@ -1639,11 +1639,22 @@ impl Starts {
                 "{name} is given its task just now. `bcode machine delete {name}` ends it"
             ));
         }
+        // One that has nothing left for the background, while its command asks before it gives the task.
+        let asks = |start: &Start| {
+            start.state == State::Done && start.note.is_some() && self.take(&start.id).is_none()
+        };
+        let is_asked = starts.iter().any(asks);
         starts.retain(|start| {
             matches!(start.state, State::Waiting | State::Chosen | State::Made)
                 || start.state == State::Asked && start.attempt.is_some()
                 || start.may_try_again()
         });
+        if starts.is_empty() && is_asked {
+            return Err(format!(
+                "the command that starts {name} asks you something just now. End that command, and no \
+                 agent gets the task"
+            ));
+        }
         if starts.is_empty() {
             return Err(format!("nothing called {name} waits or is being started"));
         }
@@ -2233,6 +2244,22 @@ mod tests {
         assert_eq!(starts.read().starts[0].state, State::Done);
         std::fs::write(starts.file(&done.id), waits).expect("written");
         assert_eq!(held.decide(choose), Ok(Some(2000)));
+    }
+
+    #[test]
+    fn whoever_cancels_while_a_command_asks_is_told_to_end_that() {
+        let directory = tempfile::tempdir().expect("directory");
+        let starts = starts(&directory);
+        let mut held = reserve(&starts, one("web", 1000));
+        held.start.machine = Some("web".to_owned());
+        held.turn(State::Made).expect("saved");
+        held.start.note = Some("it ended".to_owned());
+        held.finish().expect("saved");
+        let error = starts.cancel("web").expect_err("it asks");
+        assert!(error.contains("End that command"), "{error}");
+        drop(held);
+        let error = starts.cancel("web").expect_err("it ended");
+        assert!(error.contains("nothing called web"), "{error}");
     }
 
     #[test]
