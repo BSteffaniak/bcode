@@ -5,13 +5,19 @@ use std::path::Path;
 use switchy::database::{
     Database, DatabaseValue,
     query::FilterableQuery as _,
-    schema::{Column, DataType, create_table, drop_table},
+    schema::{Column, DataType, alter_table, create_table, drop_index, drop_table},
 };
 
 use super::{GlobalSessionDb, SessionDb, SessionStorageCompatibility, global_catalog_db_path};
 
 const CATALOG_RECORDS: &str = "__bcode_global_migrations";
 const SESSION_RECORDS: &str = "__bcode_session_migrations";
+/// The migrations of the catalog that come after the two of the first version.
+const LATER_CATALOG_MIGRATIONS: [&str; 3] = [
+    "003_global_composer_drafts_table",
+    "004_global_session_parent_column",
+    "005_global_session_parent_index",
+];
 
 /// Bring the records of `table` into the form of the earlier version, without those of `pending`.
 async fn to_earlier_records(db: &dyn Database, table: &str, pending: &[&str]) {
@@ -58,6 +64,37 @@ async fn to_earlier_records(db: &dyn Database, table: &str, pending: &[&str]) {
     }
 }
 
+/// Bring the catalog in `db` back to the first version.
+async fn to_earlier_catalog(db: &dyn Database) {
+    to_earlier_records(db, CATALOG_RECORDS, &LATER_CATALOG_MIGRATIONS).await;
+    drop_table("composer_drafts").execute(db).await.unwrap();
+    drop_index("idx_sessions_parent_id", "sessions")
+        .execute(db)
+        .await
+        .unwrap();
+    drop_parent_column(db).await;
+}
+
+async fn add_parent_column(db: &dyn Database) {
+    alter_table("sessions")
+        .add_column("parent_id".to_owned(), DataType::Text, true, None)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+async fn drop_parent_column(db: &dyn Database) {
+    alter_table("sessions")
+        .drop_column("parent_id".to_owned())
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+async fn record_count(db: &dyn Database) -> usize {
+    db.select(CATALOG_RECORDS).execute(db).await.unwrap().len()
+}
+
 async fn has_order(db: &dyn Database, table: &str) -> bool {
     db.column_exists(table, "run_order").await.unwrap()
 }
@@ -98,21 +135,14 @@ async fn an_earlier_catalog_gets_all_pending_migrations_or_none() {
         .await
         .unwrap();
     let db = catalog.database();
-    let ids: Vec<String> = db
-        .select(CATALOG_RECORDS)
-        .columns(&["id"])
-        .execute(db)
-        .await
-        .unwrap()
-        .iter()
-        .map(|row| row.get("id").unwrap().as_str().unwrap().to_owned())
-        .collect();
-    let drafts = ids
-        .iter()
-        .find(|id| id.contains("composer_drafts"))
-        .unwrap();
-    to_earlier_records(db, CATALOG_RECORDS, &[drafts]).await;
-    drop_table("composer_drafts").execute(db).await.unwrap();
+    let count = record_count(db).await;
+    to_earlier_catalog(db).await;
+    // The second one that is pending fails, since its column is there.
+    add_parent_column(db).await;
+    super::run_global_migrations(db).await.unwrap_err();
+    assert!(!db.table_exists("composer_drafts").await.unwrap());
+    assert!(!has_order(db, CATALOG_RECORDS).await);
+    drop_parent_column(db).await;
     drop(catalog);
 
     let catalog = GlobalSessionDb::open_turso_in_root(root.path())
@@ -120,11 +150,11 @@ async fn an_earlier_catalog_gets_all_pending_migrations_or_none() {
         .unwrap();
     let db = catalog.database();
     assert!(db.table_exists("composer_drafts").await.unwrap());
+    assert!(db.column_exists("sessions", "parent_id").await.unwrap());
     assert!(has_order(db, CATALOG_RECORDS).await);
     let lock = format!("{CATALOG_RECORDS}_lock");
     assert!(!db.table_exists(&lock).await.unwrap());
-    let records = db.select(CATALOG_RECORDS).execute(db).await.unwrap();
-    assert_eq!(records.len(), ids.len());
+    assert_eq!(record_count(db).await, count);
 }
 
 #[tokio::test]

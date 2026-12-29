@@ -3783,29 +3783,29 @@ mod tests {
 
     #[tokio::test]
     async fn pending_migrations_are_done_together_or_not_at_all() {
+        use switchy::database::schema::{create_index, drop_index};
+
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.db");
         let database = earlier_database(&path, 2).await;
         let database = &*database;
         let has_order = || database.column_exists(MIGRATIONS_TABLE, "run_order");
 
-        // After the pending ones, one more that fails because its table is there already.
-        let failing = MigrationRunner::new(Box::new({
-            let mut source = settings_migrations();
-            source.add_migration(CodeMigration::new(
-                "999_fails".to_owned(),
-                Box::new(create_table("control_state_kv").column(text_column("key"))),
-                None,
-            ));
-            source
-        }))
-        .with_table_name(MIGRATIONS_TABLE.to_owned());
-        let transaction = database.begin_transaction().await.unwrap();
-        failing.run(&*transaction).await.unwrap_err();
-        transaction.rollback().await.unwrap();
+        // An index has the name of the last table, so the migrations before it are done by then.
+        create_index("setup_recommendations")
+            .table("control_state_kv")
+            .column("key")
+            .execute(database)
+            .await
+            .unwrap();
+        run_migrations(database).await.unwrap_err();
         assert!(!database.table_exists("onboarding_sections").await.unwrap());
         assert!(!has_order().await.unwrap());
 
+        drop_index("setup_recommendations", "control_state_kv")
+            .execute(database)
+            .await
+            .unwrap();
         run_migrations(database).await.unwrap();
         assert!(database.table_exists("onboarding_sections").await.unwrap());
         assert!(has_order().await.unwrap());
