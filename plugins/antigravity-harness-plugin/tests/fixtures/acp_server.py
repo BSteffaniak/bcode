@@ -275,8 +275,23 @@ def perform_mcp_handshake(gemini_dir, mcp_servers):
     return {"url": url, "headers": headers}
 
 
+def is_signed_in(gemini_dir):
+    """Like agy, whose sign-in is in a file only for whoever comes over SSH."""
+    if not os.path.exists(os.path.join(gemini_dir, "STORES")):
+        return True
+    if any(os.environ.get(name) for name in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")):
+        token = os.path.join(gemini_dir, "antigravity-cli", "antigravity-oauth-token-unified")
+        return os.path.exists(token) and os.path.getsize(token) > 0
+    return os.path.exists(os.path.join(gemini_dir, "KEYRING"))
+
+
 def main():
     args = sys.argv[1:]
+    home_gemini = os.path.join(os.environ.get("HOME", ""), ".gemini")
+    if args == ["login", "--status"]:
+        with open(os.path.join(home_gemini, "asked"), "a") as asked:
+            asked.write("x")
+        return 0 if is_signed_in(home_gemini) else 1
     if args == ["--version"]:
         print("1.5.15")
         return 0
@@ -294,6 +309,8 @@ def main():
         account = os.path.join(os.environ["HOME"], ".gemini", "MODELS")
         with open("models-home", "w") as home:
             home.write(os.environ["HOME"])
+        if not is_signed_in(home_gemini):
+            return 1
         print("Fetching available models...")
         if os.path.exists(account):
             with open(account) as models:
@@ -314,6 +331,10 @@ def main():
             gemini_dir = args[idx + 1]
 
     unauth = os.path.exists(os.path.join(gemini_dir, "UNAUTH")) if gemini_dir else False
+    unauth = unauth or not is_signed_in(gemini_dir)
+    if os.path.exists(os.path.join(gemini_dir, "STORES")):
+        with open(os.path.join(gemini_dir, "over-ssh"), "w") as over_ssh:
+            over_ssh.write(os.environ.get("SSH_CONNECTION", ""))
     session_id = "11111111-2222-4333-8444-555555555555"
     current_model = "gemini-4-neon-high"
     current_mode = "default"

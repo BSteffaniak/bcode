@@ -9,8 +9,8 @@
 //! No session is created, no prompt is sent, and no native credentials are copied or changed.
 //! Launching `agy acp` does let the native CLI initialize its own bookkeeping files (settings,
 //! installation id, logs) inside an existing namespace.
-use crate::PLUGIN_ID;
 use crate::transport::{AcpError, AcpServer, Launch, wipe_value};
+use crate::{PLUGIN_ID, store};
 use bcode_harness_models::HarnessAuthBinding;
 use bcode_provider_auth_models::managed::{
     AuthCustodyMode, AuthNamespace, AuthReadiness, ManagedAuthStatus,
@@ -31,9 +31,7 @@ pub fn inspect_status(
         return Err(AcpError::Unsupported);
     }
     let readiness = if launch.gemini_dir.is_dir() {
-        let mut server = AcpServer::spawn(launch)?;
-        let _version = server.initialize(launch)?;
-        probe_readiness(&mut server)
+        launch_readiness(launch)?
     } else {
         AuthReadiness::LoginRequired
     };
@@ -45,6 +43,21 @@ pub fn inspect_status(
         custody: AuthCustodyMode::NativeManaged,
         readiness,
     })
+}
+
+/// Probe readiness on a short-lived ACP server. Where a login is required, the next look at the
+/// installation asks anew where its sign-in is.
+///
+/// # Errors
+/// * Those of [`AcpServer::spawn`] and [`AcpServer::initialize`].
+pub(crate) fn launch_readiness(launch: &Launch) -> Result<AuthReadiness, AcpError> {
+    let mut server = AcpServer::spawn(launch)?;
+    server.initialize(launch)?;
+    let readiness = probe_readiness(&mut server);
+    if readiness == AuthReadiness::LoginRequired {
+        store::forget(launch);
+    }
+    Ok(readiness)
 }
 
 /// Probe readiness on an already-initialized ACP server using non-mutating `session/list`.

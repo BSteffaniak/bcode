@@ -4,7 +4,7 @@
 //! readiness nor permission; the host reinspects status afterwards.
 use crate::config::Config;
 use crate::transport::AcpError;
-use crate::{AUTH_PROVIDER_ID, PLUGIN_ID};
+use crate::{AUTH_PROVIDER_ID, PLUGIN_ID, store};
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessAuthCustody, HarnessInstance, HarnessLoginExecution,
     HarnessLoginMethod, HarnessLoginPlan, HarnessLoginReply, HarnessLoginRequest,
@@ -111,13 +111,12 @@ pub fn prepare_login(
         .and_then(|config| {
             config.validate_instance(&request.instance)?;
             // The version that is installed now, which an update makes differ from the configured one.
-            crate::transport::probe_version(&crate::launch(
-                &request.instance,
-                &request.instance.config_namespace,
-            )?)
+            let launch = crate::launch(&request.instance, &request.instance.config_namespace)?;
+            let version = crate::transport::probe_version(&launch)?;
+            Ok((launch, version))
         })
-        .and_then(|version| {
-            login_plan(
+        .and_then(|(launch, version)| {
+            let mut plan = login_plan(
                 &request.instance,
                 &version,
                 ALLOWED_ENVIRONMENT.iter().filter_map(|key| {
@@ -125,7 +124,13 @@ pub fn prepare_login(
                         .ok()
                         .map(|value| ((*key).to_owned(), value))
                 }),
-            )
+            )?;
+            // It goes where the account that is used now is.
+            store::forget(&launch);
+            let store = store::of(&launch).environment();
+            let store = store.map(|(key, value)| (key.to_owned(), value.to_owned()));
+            plan.environment.extend(store);
+            Ok(plan)
         });
     let plan = plan.map_err(|_| {
         author::Error::service("policy", "Native login selection unsupported or mismatched")
@@ -189,7 +194,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = |name: &str| directory.path().join(name).to_str().unwrap().to_owned();
         let executable = path("native");
-        std::fs::write(&executable, "#!/bin/sh\necho '1.9.0'\n").unwrap();
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '1.9.0'; else [ -n \"$SSH_CONNECTION\" ]; fi\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         let home = path("home");
         std::fs::create_dir(&home).unwrap();
@@ -211,7 +220,16 @@ mod tests {
             request_id: "login".into(),
             instance,
         };
-        let reply = prepare_login(request, &context).unwrap();
+        let reply = prepare_login(request.clone(), &context).unwrap();
         assert_eq!(reply.plan.expected_version, "1.9.0");
+        assert!(!reply.plan.environment.contains_key("SSH_CONNECTION"));
+
+        // The account that is used is in the file.
+        let file = Path::new(&home).join("antigravity-cli/antigravity-oauth-token-unified");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "{}").unwrap();
+        let plan = prepare_login(request, &context).unwrap().plan;
+        plan.validate().unwrap();
+        assert_eq!(plan.environment["SSH_CONNECTION"], "bcode");
     }
 }

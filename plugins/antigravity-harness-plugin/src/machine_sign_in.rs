@@ -6,7 +6,11 @@
 //! same time, and each renews it by itself. Google does not say whether it allows this, and its terms
 //! restrict the use of the token outside its own programs: <https://antigravity.google/terms>. It is
 //! therefore only done when the user wants it, and only `agy` ever uses the token.
-use crate::AntigravityHarnessPlugin;
+use crate::{
+    AntigravityHarnessPlugin, candidates,
+    store::{self, OVER_SSH, SignedIn},
+    transport::{Clock, Launch},
+};
 use bcode_machine_models::{
     PlacedFile,
     agent::{
@@ -23,10 +27,7 @@ use std::{
     borrow::Cow,
     collections::BTreeMap,
     future::{Future, ready},
-    io::ErrorKind,
-    path::Path,
-    process::Stdio,
-    time::Duration,
+    path::{Path, PathBuf},
 };
 
 const HARNESS: &str = "antigravity";
@@ -39,29 +40,48 @@ const MOST: u64 = 16 * 1024;
 /// The least length of a token. Those of version 1.6.5 have more than a hundred letters. A short one could
 /// be a part of a file that is somebody's own.
 const SHORTEST: usize = 40;
-/// Whether somebody is signed in on a machine, as the program itself tells.
-const CHECK: &str = "agy login --status";
-/// How long the program may take to say whether somebody is signed in.
-const LIMIT: Duration = Duration::from_secs(8);
 
 fn failed(error: impl std::fmt::Display) -> author::Error {
     author::Error::service("sign_in_failed", error.to_string())
 }
 
-/// Whether somebody is signed in here, as the program itself tells.
-async fn state(program: &Path) -> SignInState {
-    let mut command = tokio::process::Command::new(program);
-    command
-        .args(["login", "--status"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    match tokio::time::timeout(LIMIT, command.status()).await {
-        Ok(Ok(status)) if status.success() => SignInState::SignedIn,
-        Ok(Ok(_)) => SignInState::SignedOut,
-        Ok(Err(error)) if error.kind() == ErrorKind::NotFound => SignInState::SignedOut,
-        Ok(Err(_)) | Err(_) => SignInState::Unknown,
+/// Whether somebody is signed in on a machine, as the program itself tells. Bcode there finds the same, as
+/// it looks like [`store::look`] and not only where this connection has it look.
+fn check() -> String {
+    let (name, value) = OVER_SSH;
+    format!(
+        "command -v agy >/dev/null 2>&1 || exit 3\n\
+         if (unset SSH_CONNECTION SSH_CLIENT SSH_TTY; agy login --status); then exit 0; fi\n\
+         [ -e \"{TOKEN}\" ] || exit 1\n\
+         {name}={value} agy login --status"
+    )
+}
+
+/// Whether somebody is signed in here with the `agy` on this path, as the program itself tells.
+fn state(path: &std::ffi::OsStr, home: Option<PathBuf>) -> SignInState {
+    let mut programs = std::env::split_paths(path).filter(|directory| directory.is_absolute());
+    let program = programs.find_map(|directory| {
+        let program = directory.join(candidates::PROGRAM);
+        program.is_file().then_some(program)
+    });
+    let Some(executable) = program else {
+        return SignInState::SignedOut;
+    };
+    let Some(home) = home else {
+        return SignInState::Unknown;
+    };
+    let launch = Launch {
+        executable,
+        gemini_dir: home.join(".gemini"),
+        working_directory: home,
+        timeout: store::LIMIT,
+        clock: Clock::system(),
+        instructions: None,
+    };
+    match store::look(&launch) {
+        SignedIn::In(_) => SignInState::SignedIn,
+        SignedIn::Out => SignInState::SignedOut,
+        SignedIn::Unknown => SignInState::Unknown,
     }
 }
 
@@ -167,7 +187,7 @@ fn shared_sign_in(directory: &Path) -> author::Result<PackedSignIn> {
             "(\n{}\n) || exit 1\nif [ ! -e \"{TOKEN}\" ]; then rm -f \"{marker}\"; fi\n",
             file.remove()
         ),
-        check: Some(format!("command -v agy >/dev/null 2>&1 || exit 3\n{CHECK}")),
+        check: Some(check()),
         renew_by: None,
     })
 }
@@ -226,8 +246,13 @@ impl agent::v1::AgentSignIn for AntigravityHarnessPlugin {
     }
 
     async fn find(&self, _cx: &Call) -> author::Result<FoundSignIns> {
+        let here = || {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            state(&path, std::env::home_dir())
+        };
+        let here = self.runtime.run_blocking(here).await;
         Ok(FoundSignIns {
-            sign_ins: vec![found(state("agy".as_ref()).await)],
+            sign_ins: vec![found(here.unwrap_or(SignInState::Unknown))],
         })
     }
 
@@ -261,7 +286,7 @@ impl agent_check::v1::AgentSignInCheck for AntigravityHarnessPlugin {
         ready(Ok(SignInChecks {
             checks: vec![SignInCheck {
                 name: HARNESS.to_owned(),
-                check: CHECK.to_owned(),
+                check: check(),
             }],
         }))
     }
@@ -285,21 +310,58 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
 
-    #[tokio::test]
-    async fn the_program_tells_whether_somebody_is_signed_in() {
-        let directory = tempfile::tempdir().expect("directory");
-        let program = directory.path().join("agy");
-        assert_eq!(state(&program).await, SignInState::SignedOut);
-        for (text, expected) in [
-            ("[ \"$*\" = \"login --status\" ]", SignInState::SignedIn),
-            ("exit 1", SignInState::SignedOut),
-        ] {
-            let new = directory.path().join("new");
-            std::fs::write(&new, format!("#!/bin/sh\n{text}\n")).expect("program");
-            std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).expect("mode");
-            std::fs::rename(&new, &program).expect("program");
-            assert_eq!(state(&program).await, expected);
+    /// Run the check of a machine there.
+    fn checked(home: &Path, bin: &Path, over_ssh: bool) -> Option<i32> {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", &check()]).env_clear();
+        command.env("HOME", home).env("PATH", bin);
+        if over_ssh {
+            command.env("SSH_CONNECTION", "1 2 3 4").env("SSH_TTY", "x");
         }
+        command.status().expect("shell").code()
+    }
+
+    #[test]
+    fn the_program_tells_whether_somebody_is_signed_in() {
+        let home = tempfile::tempdir().expect("directory");
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin).expect("bin");
+        let here = || {
+            let asked = state(bin.as_os_str(), Some(home.path().to_owned()));
+            // Whoever asks a machine over SSH is told the same as Bcode there.
+            let told = match asked {
+                SignInState::SignedIn => Some(0),
+                _ if bin.join("agy").exists() => Some(1),
+                _ => Some(3),
+            };
+            for over_ssh in [true, false] {
+                assert_eq!(checked(home.path(), &bin, over_ssh), told, "{asked:?}");
+            }
+            asked
+        };
+        assert_eq!(here(), SignInState::SignedOut);
+        // Like `agy`, with a file in the place of the keyring.
+        let program = format!(
+            "#!/bin/sh\n[ \"$*\" = 'login --status' ] || exit 2\n\
+             if [ -n \"$SSH_CONNECTION$SSH_CLIENT$SSH_TTY\" ]; then test -s \"{TOKEN}\"; \
+             else test -e \"$HOME/.gemini/keyring\"; fi\n"
+        );
+        std::fs::write(bin.join("new"), program).expect("program");
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(bin.join("new"), mode).expect("mode");
+        std::fs::rename(bin.join("new"), bin.join("agy")).expect("program");
+        assert_eq!(here(), SignInState::SignedOut);
+        let token = home
+            .path()
+            .join(TOKEN.strip_prefix("$HOME/").expect("below it"));
+        std::fs::create_dir_all(token.parent().expect("directory")).expect("directory");
+        std::fs::write(&token, "").expect("one that ended");
+        assert_eq!(here(), SignInState::SignedOut);
+        std::fs::write(&token, SIGN_IN).expect("token");
+        assert_eq!(here(), SignInState::SignedIn);
+        std::fs::remove_file(&token).expect("removed");
+        std::fs::write(home.path().join(".gemini/keyring"), "").expect("keyring");
+        assert_eq!(here(), SignInState::SignedIn);
         // Nothing of this computer is offered, and the user is told how to sign in there.
         let told = found(SignInState::SignedIn);
         assert!(told.ways.is_empty() && told.sign_in_there.is_some());

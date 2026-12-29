@@ -14,6 +14,7 @@ mod models;
 mod recovery;
 mod retention;
 pub mod session;
+mod store;
 mod subagents;
 mod terminal_auth;
 pub mod transport;
@@ -704,6 +705,10 @@ impl AntigravityHarness {
             tool_queue,
             &mut unused,
         );
+        if result.is_err() {
+            // It may be for lack of a sign-in.
+            store::forget(&launch);
+        }
         match self.lock() {
             Ok(mut state) => {
                 if let Some(unused) = unused {
@@ -804,6 +809,8 @@ impl AntigravityHarness {
         }
         let launch =
             self.native_launch(instance, configuration.auth_working_directory(instance))?;
+        // The user signs in meanwhile.
+        store::forget(&launch);
         let status = auth::inspect_status(&launch, &instance.auth)?;
         let complete = status.readiness == AuthReadiness::Ready;
         if complete {

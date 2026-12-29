@@ -5,6 +5,7 @@
 //! * Inbound notifications, inbound server->client requests (e.g. `session/request_permission`),
 //!   and RPC replies are bounded; queue overflow fences the entire transport rather than silently
 //!   dropping a permission callback.
+use crate::store;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -175,6 +176,13 @@ impl Launch {
         Ok(())
     }
 
+    /// [`Self::base_command`], for what uses the account.
+    fn account_command(&self) -> Result<Command, AcpError> {
+        let mut command = self.base_command()?;
+        store::of(self).select(&mut command);
+        Ok(command)
+    }
+
     fn base_command(&self) -> Result<Command, AcpError> {
         self.validate()?;
         let mut cmd = Command::new(&self.executable);
@@ -230,18 +238,23 @@ pub fn probe_version(launch: &Launch) -> Result<String, AcpError> {
 /// * As [`run_bounded_cli`].
 pub fn run_models(launch: &Launch) -> Result<String, AcpError> {
     // Kept until the run is over.
-    let (command, _home) = models_command(launch, std::env::home_dir().as_deref())?;
-    run_bounded(launch, command)
+    let (mut command, _home) = home_command(launch, std::env::home_dir().as_deref())?;
+    command.arg("models");
+    store::of(launch).select(&mut command);
+    let models = run_bounded(launch, command);
+    if models.is_err() {
+        store::forget(launch);
+    }
+    models
 }
 
-/// The `agy models` command for a user with home directory `user_home`, with the temporary home
-/// directory it runs in, if it needs one.
-fn models_command(
+/// `agy` for a command that accepts no `--gemini-dir`, for a user with home directory `user_home`, with
+/// the temporary home directory it runs in, if it needs one.
+pub(crate) fn home_command(
     launch: &Launch,
     user_home: Option<&Path>,
 ) -> Result<(Command, Option<tempfile::TempDir>), AcpError> {
     let mut command = launch.base_command()?;
-    command.arg("models");
     if let Some(user_home) = user_home
         && user_home.join(".gemini") == launch.gemini_dir
     {
@@ -324,20 +337,7 @@ fn run_bounded(launch: &Launch, mut command: Command) -> Result<String, AcpError
     std::thread::spawn(move || read_bounded_bytes(stderr, MAX_STDERR_BYTES));
 
     let deadline = launch.clock.now() + launch.timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if launch.clock.now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Ok(None) | Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(AcpError::Disconnected);
-            }
-        }
-    };
-    if !status.success() {
+    if !wait_until(&mut child, &launch.clock, deadline)?.success() {
         return Err(AcpError::Disconnected);
     }
     let out_bytes = loop {
@@ -348,6 +348,39 @@ fn run_bounded(launch: &Launch, mut command: Command) -> Result<String, AcpError
         }
     };
     String::from_utf8(out_bytes).map_err(|_| AcpError::Protocol)
+}
+
+/// Wait for a short-lived process, and end it when it takes longer.
+fn wait_until(
+    child: &mut Child,
+    clock: &Clock,
+    deadline: Instant,
+) -> Result<std::process::ExitStatus, AcpError> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if clock.now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AcpError::Disconnected);
+            }
+        }
+    }
+}
+
+/// Whether a short-lived command, whose output is of no interest, ends with success.
+///
+/// # Errors
+/// * Returns `Disconnected` when it cannot be started or takes longer than the launch allows.
+pub(crate) fn ends_well(launch: &Launch, mut command: Command) -> Result<bool, AcpError> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().map_err(|_| AcpError::Disconnected)?;
+    let deadline = launch.clock.now() + launch.timeout;
+    wait_until(&mut child, &launch.clock, deadline).map(|status| status.success())
 }
 
 fn read_bounded_bytes<R: Read>(reader: R, limit: usize) -> Result<Vec<u8>, ()> {
@@ -605,7 +638,7 @@ impl AcpServer {
     /// # Panics
     /// * Panics if a supervisor or pipe reader thread cannot be created.
     pub fn spawn(launch: &Launch) -> Result<Self, AcpError> {
-        let mut cmd = launch.base_command()?;
+        let mut cmd = launch.account_command()?;
         cmd.args(["acp", "--stdio", "--disable-telemetry", "--gemini-dir"])
             .arg(&launch.gemini_dir)
             .stdin(Stdio::piped())
@@ -1297,7 +1330,7 @@ mod tests {
     fn models_of_the_default_directory_run_in_the_users_own_home() {
         let user = tempfile::tempdir().expect("user home");
         let launch = models_launch(user.path().join(".gemini"));
-        let (command, temporary) = models_command(&launch, Some(user.path())).expect("command");
+        let (command, temporary) = home_command(&launch, Some(user.path())).expect("command");
         assert!(temporary.is_none());
         assert_eq!(home_of(&command), user.path());
     }
@@ -1307,7 +1340,7 @@ mod tests {
         let user = tempfile::tempdir().expect("user home");
         std::fs::create_dir_all(user.path().join(KEYCHAINS)).expect("keychains");
         let launch = models_launch(user.path().join("other"));
-        let (command, temporary) = models_command(&launch, Some(user.path())).expect("command");
+        let (command, temporary) = home_command(&launch, Some(user.path())).expect("command");
         let home = temporary.expect("temporary home");
         assert_eq!(home_of(&command), home.path());
         assert_eq!(

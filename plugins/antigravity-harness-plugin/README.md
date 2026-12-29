@@ -65,6 +65,14 @@ contract, not a model provider. Verified against Antigravity CLI `1.5.15`.
   keychain belongs to the user, not to the directory, so it may decide the account.
 * Native processes receive only a non-credential environment allowlist (locale, user
   directories, proxy and trust-store selection, session bus); API-key variables are dropped.
+* `agy` 1.6.5 keeps its sign-in in the system's keyring, or in a file below the Gemini directory where it
+  runs over SSH. It reads the file only while `SSH_CONNECTION`, `SSH_CLIENT` or `SSH_TTY` is set, whatever
+  the value, and has no setting for that. Bcode does not forward these variables: a server that was started
+  over SSH would lose a sign-in in the keyring. Where there is a file, the plugin runs `agy login --status`
+  without them, and again with `SSH_CONNECTION=bcode` when that says signed out. What is signed in is used
+  for everything that follows; the keyring wins when both are. The answer is remembered for 30 seconds and
+  forgotten at a login or a failure. With that variable `agy` may not open a browser, and commands
+  that it runs see the variable too.
 
 ## Configuration
 

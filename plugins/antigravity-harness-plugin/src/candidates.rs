@@ -6,7 +6,7 @@
 //! needing login without launching the ACP server, so discovery never creates it; inspecting an
 //! existing namespace lets the native CLI initialize its own bookkeeping files there.
 use crate::config::InstanceConfig;
-use crate::transport::{AcpServer, Launch};
+use crate::transport::Launch;
 use crate::{AUTH_PROVIDER_ID, PLUGIN_ID};
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessAuthBinding, HarnessAuthCustody,
@@ -22,6 +22,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
+/// The file name of the program.
+pub const PROGRAM: &str = if cfg!(windows) { "agy.exe" } else { "agy" };
 const MAX_PATH_BYTES: usize = 16 * 1024;
 /// Bound on the version probe and on each request of the readiness inspection.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -83,12 +85,11 @@ fn search_candidates(
     input: &SearchEnvironment,
     mut resolve: impl FnMut(&Path) -> Result<Option<HarnessCandidateExecutableIdentity>, HarnessFailure>,
 ) -> (Vec<HarnessCandidateExecutableIdentity>, bool) {
-    let name = if cfg!(windows) { "agy.exe" } else { "agy" };
     let mut seen = BTreeSet::new();
     let mut found = Vec::new();
     let mut complete = input.path_complete;
     for directory in &input.directories {
-        let identity = match resolve(&directory.join(name)) {
+        let identity = match resolve(&directory.join(PROGRAM)) {
             Ok(Some(identity)) => identity,
             Ok(None) => continue,
             Err(_) => {
@@ -149,11 +150,7 @@ fn inspect_account(launch: &Launch) -> HarnessCandidateReadiness {
     if !launch.gemini_dir.is_dir() {
         return HarnessCandidateReadiness::LoginRequired;
     }
-    let result = AcpServer::spawn(launch).and_then(|mut server| {
-        server.initialize(launch)?;
-        Ok(crate::auth::probe_readiness(&mut server))
-    });
-    match result {
+    match crate::auth::launch_readiness(launch) {
         Ok(AuthReadiness::Ready | AuthReadiness::Verified) => {
             HarnessCandidateReadiness::ExistingNativeLogin
         }

@@ -1575,3 +1575,112 @@ fn a_refused_model_leaves_at_most_one_native_session() {
     opened("sixth");
     assert_eq!(created(), 4);
 }
+
+/// An installation that says where it is signed in, as `agy` does since it has two places for that.
+struct Stores {
+    launch: Launch,
+    harness: AntigravityHarness,
+    opened: std::cell::Cell<u64>,
+}
+
+impl Stores {
+    fn new(directory: &Path) -> Self {
+        let launch = test_launch(directory);
+        std::fs::write(launch.gemini_dir.join("STORES"), "").expect("stores");
+        std::fs::create_dir(launch.gemini_dir.join("antigravity-cli")).expect("directory");
+        Self {
+            launch,
+            harness: test_harness(),
+            opened: std::cell::Cell::new(0),
+        }
+    }
+
+    fn keyring(&self) -> PathBuf {
+        self.launch.gemini_dir.join("KEYRING")
+    }
+
+    fn file(&self) -> PathBuf {
+        let name = "antigravity-cli/antigravity-oauth-token-unified";
+        self.launch.gemini_dir.join(name)
+    }
+
+    fn readiness(&self) -> AuthReadiness {
+        let kind = HarnessRequestKind::AuthStatus { verify: false };
+        let instance = plugin_instance(&self.launch);
+        match invoke_harness(&self.harness, &instance, "status", kind) {
+            HarnessServiceResponseKind::AuthStatus { response, .. } => response.readiness,
+            other => panic!("expected AuthStatus, got {other:?}"),
+        }
+    }
+
+    /// What the last process that uses the account got to read the file.
+    fn over_ssh(&self) -> String {
+        std::fs::read_to_string(self.launch.gemini_dir.join("over-ssh")).expect("launched")
+    }
+
+    /// Open a session, and close it again.
+    fn opens(&self) -> bool {
+        self.opened.set(self.opened.get() + 1);
+        let id = format!("open-{}", self.opened.get());
+        let binding = HarnessSessionBinding {
+            session_id: id.clone(),
+            native_session_id: id.clone(),
+            ..initial_binding()
+        };
+        let kind = HarnessRequestKind::Open {
+            request: HarnessOpenRequest {
+                context: None,
+                open_id: id.clone(),
+                session_id: binding.session_id,
+                generation: 1,
+                working_directory: self.launch.working_directory.to_string_lossy().into_owned(),
+                resume: None,
+                parent_assistance: None,
+                bridged_tools: Vec::new(),
+            },
+        };
+        let instance = plugin_instance(&self.launch);
+        let opened = invoke_harness(&self.harness, &instance, &id, kind);
+        matches!(opened, HarnessServiceResponseKind::Opened { .. })
+    }
+}
+
+#[test]
+fn a_sign_in_in_the_file_is_used_where_the_keyring_has_none() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let stores = Stores::new(directory.path());
+    assert_eq!(stores.readiness(), AuthReadiness::LoginRequired);
+    assert_eq!(stores.over_ssh(), "");
+    // Without a file nobody asks where it is.
+    assert!(!stores.launch.gemini_dir.join("asked").exists());
+    std::fs::write(stores.file(), "").expect("one that ended");
+    assert_eq!(stores.readiness(), AuthReadiness::LoginRequired);
+
+    // Somebody signs in, which is known at once.
+    std::fs::write(stores.file(), "a token").expect("token");
+    assert_eq!(stores.readiness(), AuthReadiness::Ready);
+    assert_eq!(stores.over_ssh(), "bcode");
+    assert!(!run_models(&stores.launch).expect("models").is_empty());
+    let asked = || std::fs::read(stores.launch.gemini_dir.join("asked")).expect("asked");
+    let before = asked().len();
+    assert!(stores.opens());
+    assert_eq!(stores.over_ssh(), "bcode");
+    assert_eq!(asked().len(), before, "it is remembered");
+}
+
+#[test]
+fn a_sign_in_in_the_keyring_goes_over_the_one_in_the_file() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let stores = Stores::new(directory.path());
+    std::fs::write(stores.file(), "a token").expect("token");
+    std::fs::write(stores.keyring(), "").expect("keyring");
+    assert_eq!(stores.readiness(), AuthReadiness::Ready);
+    assert_eq!(stores.over_ssh(), "");
+    assert!(!run_models(&stores.launch).expect("models").is_empty());
+
+    // Signed out of the keyring: what fails for that has the next one ask again.
+    std::fs::remove_file(stores.keyring()).expect("signed out");
+    assert!(!stores.opens());
+    assert!(stores.opens());
+    assert_eq!(stores.over_ssh(), "bcode");
+}
