@@ -431,6 +431,18 @@ pub trait ManagedSessionBackend: Send + Sync {
         let _ = session_id;
         false
     }
+    /// Whether `parent`'s agent may approve what its child's native agent asks under `request_id`:
+    /// only what the parent could do now without asking anybody. A request that does not wait
+    /// passes, because the answer to it is refused on its own.
+    fn parent_may_approve<'a>(
+        &'a self,
+        parent: SessionId,
+        child: SessionId,
+        request_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        let _ = (parent, child, request_id);
+        Box::pin(std::future::ready(false))
+    }
     /// Resolve auth from the same admitted canonical runtime.
     fn auth_scope<'a>(
         &'a self,
@@ -1394,6 +1406,40 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
     }
     fn has_live_tool_queue(&self, session_id: SessionId) -> bool {
         self.tool_queues.has_live_queue(session_id)
+    }
+    fn parent_may_approve<'a>(
+        &'a self,
+        parent: SessionId,
+        child: SessionId,
+        request_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            let Some((_, request)) = self
+                .runtime
+                .native_requests()
+                .into_iter()
+                .find(|(session, request)| *session == child && request.request_id == request_id)
+            else {
+                return true;
+            };
+            let Some(state) = self.state.upgrade() else {
+                return false;
+            };
+            if self.tool_queues.parent_turn_bypasses(&state, parent).await {
+                return true;
+            }
+            let Ok(Some(native)) = state.sessions.session_external_harness_state(child).await
+            else {
+                return false;
+            };
+            crate::harness::native_policy::allows_without_asking(
+                &state,
+                parent,
+                &native.instance.plugin_id,
+                &request,
+            )
+            .await
+        })
     }
     fn poll_owned_observations<'a>(
         &'a self,
@@ -3762,6 +3808,31 @@ fn delegated_watch(
         )
 }
 
+/// The parent, its child and the request, when a parent's tool call approves what the child's
+/// native agent asks for.
+fn approval_by_parent<'a>(
+    caller: &ManagedCaller,
+    call: &'a ManagedSessionCall,
+) -> Option<(SessionId, SessionId, &'a str)> {
+    let (
+        ManagedCaller::Invocation {
+            session_id: parent, ..
+        },
+        HarnessRequestKind::Respond { response, .. },
+    ) = (caller, &call.harness.kind)
+    else {
+        return None;
+    };
+    let bcode_harness_models::HarnessResponseValue::Approval { approved: true, .. } =
+        response.value
+    else {
+        return None;
+    };
+    // An identity that cannot be read is refused by the call itself.
+    let child = response.session_id.parse().ok()?;
+    Some((*parent, child, &response.request_id))
+}
+
 /// Hold a decision to the one operation it authorizes.
 const fn require_answer_of_decision(
     caller: &ManagedCaller,
@@ -3912,6 +3983,14 @@ pub(crate) async fn invocation(
     let Some(backend) = state.managed_sessions.get() else {
         return ServiceOutcome::failed(NO_BACKEND.0, NO_BACKEND.1);
     };
+    if let Some((parent, child, request_id)) = approval_by_parent(&caller, &request)
+        && !backend.parent_may_approve(parent, child, request_id).await
+    {
+        return ServiceOutcome::failed(
+            "managed_session_user_answers",
+            "this session would itself have to ask the user before doing this, so the user decides; the request is shown to them",
+        );
+    }
     // Every call operation answers the same response record.
     backend
         .execute(&caller, request)

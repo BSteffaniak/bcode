@@ -700,6 +700,20 @@ fn policy_reason(response: bcode_agent_profile::EvaluateToolCallResponse) -> Opt
     })
 }
 
+/// Whether the rules of `session_id` allow a native call that another session's agent asks for,
+/// for certain and without a question.
+pub async fn allows_without_asking(
+    state: &std::sync::Arc<crate::ServerState>,
+    session_id: SessionId,
+    plugin_id: &str,
+    approval: &HarnessInteraction,
+) -> bool {
+    let input = whole_input(approval, &[]);
+    agent_decision(state, session_id, plugin_id, approval, input.as_ref())
+        .await
+        .is_some_and(|answer| answer.approved)
+}
+
 async fn agent_decision(
     state: &std::sync::Arc<crate::ServerState>,
     session_id: SessionId,
