@@ -1108,10 +1108,8 @@ pub fn worktree_base_ref_override_toml(base_ref: WorktreeBaseRefConfig) -> Strin
     format!("[worktree]\nbase_ref = \"{value}\"\n")
 }
 
-fn process_config_overrides() -> &'static std::sync::RwLock<Option<ConfigLoadOverrides>> {
-    static OVERRIDES: std::sync::OnceLock<std::sync::RwLock<Option<ConfigLoadOverrides>>> =
-        std::sync::OnceLock::new();
-    OVERRIDES.get_or_init(|| std::sync::RwLock::new(None))
+fn process_config_overrides() -> Option<ConfigLoadOverrides> {
+    bcode_process_state::read(|state| state.config_overrides.clone())
 }
 
 /// Guard that restores prior process-scoped config load overrides when dropped.
@@ -1122,22 +1120,15 @@ pub struct ConfigOverrideGuard {
 
 impl Drop for ConfigOverrideGuard {
     fn drop(&mut self) {
-        let mut guard = process_config_overrides()
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (*guard).clone_from(&self.previous);
+        let previous = self.previous.take();
+        bcode_process_state::update(|state| state.config_overrides = previous);
     }
 }
 
 /// Apply process-scoped config load overrides until the returned guard is dropped.
 #[must_use]
 pub fn push_process_config_overrides(overrides: ConfigLoadOverrides) -> ConfigOverrideGuard {
-    let mut guard = process_config_overrides()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let previous = guard.clone();
-    *guard = Some(overrides);
-    drop(guard);
+    let previous = bcode_process_state::update(|state| state.config_overrides.replace(overrides));
     ConfigOverrideGuard { previous }
 }
 
@@ -1174,12 +1165,9 @@ pub fn push_process_inline_config_overlay(
 ///
 /// Launchers must explicitly forward this selection to child Bcode processes;
 /// process-scoped overrides are not inherited across process boundaries.
+#[must_use]
 pub fn process_exclusive_config_path() -> Option<PathBuf> {
-    process_config_overrides()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .and_then(|overrides| overrides.exclusive_config_path.clone())
+    process_config_overrides().and_then(|overrides| overrides.exclusive_config_path)
 }
 
 /// Merge TOML documents using the shared format-neutral composition engine.
@@ -7062,47 +7050,30 @@ mod explicit_state_tests {
     }
 }
 
-/// Process-scoped explicit state selection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ProcessStateSelection {
-    root: PathBuf,
-    sessions_root: Option<PathBuf>,
-}
-
-fn process_state_selection() -> &'static std::sync::RwLock<Option<ProcessStateSelection>> {
-    static SELECTION: std::sync::OnceLock<std::sync::RwLock<Option<ProcessStateSelection>>> =
-        std::sync::OnceLock::new();
-    SELECTION.get_or_init(|| std::sync::RwLock::new(None))
-}
-
 fn process_state_location_root() -> Option<PathBuf> {
-    process_state_selection()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .map(|selection| selection.root.clone())
+    bcode_process_state::read(|state| {
+        let location = state.state_location.as_ref()?;
+        Some(location.root.clone())
+    })
 }
 
 fn process_state_sessions_root() -> Option<PathBuf> {
-    process_state_selection()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .and_then(|selection| selection.sessions_root.clone())
+    bcode_process_state::read(|state| {
+        let location = state.state_location.as_ref()?;
+        Some(location.sessions_root.clone())
+    })
 }
 
 /// Guard that restores the prior process-scoped state selection when dropped.
 #[derive(Debug)]
 pub struct StateLocationGuard {
-    previous: Option<ProcessStateSelection>,
+    previous: Option<bcode_process_state::StateRoots>,
 }
 
 impl Drop for StateLocationGuard {
     fn drop(&mut self) {
-        let mut guard = process_state_selection()
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (*guard).clone_from(&self.previous);
+        let previous = self.previous.take();
+        bcode_process_state::update(|state| state.state_location = previous);
     }
 }
 
@@ -7114,16 +7085,11 @@ impl Drop for StateLocationGuard {
 /// session's canonical storage; it only selects which location this process uses.
 #[must_use]
 pub fn push_process_state_location(location: &StateLocation) -> StateLocationGuard {
-    let sessions_root = Some(location.sessions_root().to_path_buf());
-    let mut guard = process_state_selection()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let previous = guard.clone();
-    *guard = Some(ProcessStateSelection {
+    let selected = bcode_process_state::StateRoots {
         root: location.root().to_path_buf(),
-        sessions_root,
-    });
-    drop(guard);
+        sessions_root: location.sessions_root().to_path_buf(),
+    };
+    let previous = bcode_process_state::update(|state| state.state_location.replace(selected));
     StateLocationGuard { previous }
 }
 
@@ -8774,10 +8740,7 @@ pub fn load_config_from_paths_with_environment(
     paths: &[PathBuf],
     environment: &impl ConfigEnvironment,
 ) -> Result<BcodeConfig, ConfigError> {
-    let process_overrides = process_config_overrides()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+    let process_overrides = process_config_overrides();
     process_overrides.as_ref().map_or_else(
         || {
             load_config_from_paths_with_overrides_and_environment(
@@ -8793,13 +8756,9 @@ pub fn load_config_from_paths_with_environment(
 }
 
 fn effective_config_overrides(environment: &impl ConfigEnvironment) -> ConfigLoadOverrides {
-    process_config_overrides()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-        .unwrap_or_else(|| {
-            ConfigLoadOverrides::from_config_environment_with_cli(environment, None, None)
-        })
+    process_config_overrides().unwrap_or_else(|| {
+        ConfigLoadOverrides::from_config_environment_with_cli(environment, None, None)
+    })
 }
 
 /// Load composed raw configuration from default paths.

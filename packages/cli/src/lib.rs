@@ -496,11 +496,7 @@ pub async fn run_with_selected_cli(
     // Clients need their exact image for reconnect, pinned once they reach a daemon
     // (daemon starts pin it themselves). Pinning here would make argument and request
     // validation depend on the state directory's health.
-    bcode_client::set_verified_connection_hook(|| {
-        bcode_daemon_lifecycle::pinned_bcode_executable()
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    });
+    bcode_process_state::update(|state| state.pins_executable = true);
     initialize_startup_reports(&matches, process_started)?;
     record_early_startup([
         process_started,

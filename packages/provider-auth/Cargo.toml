@@ -17,6 +17,7 @@ bcode_confined_fs          = { workspace = true }
 bcode_machine_models       = { workspace = true }
 bcode_model                = { workspace = true }
 bcode_plugin_sdk           = { workspace = true }
+bcode_process_state        = { workspace = true }
 bcode_provider_auth_models = { workspace = true }
 hex                        = { workspace = true }
 serde                      = { workspace = true, features = ["derive"] }

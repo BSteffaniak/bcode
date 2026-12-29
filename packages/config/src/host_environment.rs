@@ -5,29 +5,18 @@
 //! commands remove them alongside Bcode's own private variables and the configured
 //! `tools.shell.remove_env`.
 
-use std::collections::BTreeSet;
-use std::sync::{PoisonError, RwLock};
-
-static HOST_PRIVATE_ENV: RwLock<BTreeSet<String>> = RwLock::new(BTreeSet::new());
-
 /// Keep `names` out of the environment of commands Bcode runs in this process from now on.
 /// Names accumulate; empty names are ignored.
 pub fn register_host_private_env(names: impl IntoIterator<Item = String>) {
-    let mut registered = HOST_PRIVATE_ENV
-        .write()
-        .unwrap_or_else(PoisonError::into_inner);
-    registered.extend(names.into_iter().filter(|name| !name.is_empty()));
+    let names = names.into_iter().filter(|name| !name.is_empty());
+    let names = names.collect::<Vec<_>>();
+    bcode_process_state::update(|state| state.host_private_env.extend(names));
 }
 
 /// The variables registered with [`register_host_private_env`], in name order.
 #[must_use]
 pub fn host_private_env() -> Vec<String> {
-    HOST_PRIVATE_ENV
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .cloned()
-        .collect()
+    bcode_process_state::read(|state| state.host_private_env.iter().cloned().collect())
 }
 
 #[cfg(test)]

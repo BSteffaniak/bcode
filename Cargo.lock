@@ -2113,6 +2113,7 @@ dependencies = [
  "bcode_plugin_config",
  "bcode_plugin_sdk",
  "bcode_presentation_policy",
+ "bcode_process_state",
  "bcode_prompt_cache",
  "bcode_provider_auth",
  "bcode_provider_auth_models",
@@ -2172,6 +2173,7 @@ dependencies = [
  "bcode_model_catalog",
  "bcode_model_catalog_models",
  "bcode_plugin_sdk",
+ "bcode_process_state",
  "bcode_provider_auth",
  "bcode_provider_auth_models",
  "bcode_session_feed",
@@ -2439,7 +2441,6 @@ dependencies = [
  "bcode_session_models",
  "bmux_ipc",
  "bmux_plugin_sdk",
- "clap",
  "serde",
  "serde_json",
  "switchy_uuid",
@@ -2478,6 +2479,7 @@ dependencies = [
  "bcode_plugin_models",
  "bcode_plugin_sdk",
  "bcode_presentation_policy_models",
+ "bcode_process_state",
  "bcode_provider_auth_models",
  "bcode_session_view_models",
  "bcode_skill_models",
@@ -2525,6 +2527,7 @@ dependencies = [
  "bcode_ipc",
  "bcode_metrics",
  "bcode_plugin_sdk",
+ "bcode_process_state",
  "bcode_session_models",
  "hex",
  "libc",
@@ -3166,6 +3169,7 @@ name = "bcode_hello_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_bpdl_build",
+ "bcode_config",
  "bcode_model_provider_runtime",
  "bcode_plugin_sdk",
  "bcode_provider_auth_models",
@@ -3176,6 +3180,7 @@ dependencies = [
  "bmux_plugin_sdk",
  "bmux_text_edit",
  "bmux_tui",
+ "clap",
  "serde",
  "serde_json",
 ]
@@ -3285,6 +3290,7 @@ dependencies = [
  "bcode_model_catalog_models",
  "bcode_plugin_models",
  "bcode_plugin_sdk",
+ "bcode_process_state",
  "bcode_provider_auth_models",
  "bcode_session_import",
  "bcode_session_models",
@@ -3946,6 +3952,7 @@ dependencies = [
  "bcode_path_display",
  "bcode_plugin_models",
  "bcode_plugin_sdk",
+ "bcode_process_state",
  "bcode_provider_auth_models",
  "bcode_session_import",
  "bcode_session_models",
@@ -3966,6 +3973,7 @@ dependencies = [
  "serde",
  "serde_json",
  "switchy",
+ "switchy_async",
  "switchy_uuid",
  "tempfile",
  "tokio",
@@ -3989,6 +3997,14 @@ dependencies = [
  "serde",
  "serde_json",
  "toml 1.2.2+spec-1.1.0",
+]
+
+[[package]]
+name = "bcode_process_state"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_config_layers",
+ "bcode_provider_auth_models",
 ]
 
 [[package]]
@@ -4063,6 +4079,7 @@ dependencies = [
  "bcode_machine_models",
  "bcode_model",
  "bcode_plugin_sdk",
+ "bcode_process_state",
  "bcode_provider_auth_models",
  "hex",
  "libc",

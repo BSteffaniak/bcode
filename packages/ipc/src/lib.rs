@@ -184,8 +184,75 @@ pub const CURRENT_PROTOCOL_VERSION: u16 = 82;
 pub const CURRENT_SESSION_STORAGE_WRITER_EPOCH: u32 =
     bcode_session_models::CURRENT_SESSION_STORAGE_WRITER_EPOCH;
 
-/// Build-scoped daemon fingerprint generated at compile time.
+/// Build-scoped daemon fingerprint of this library, generated at compile time. What a client and its
+/// daemon must agree on is [`build_fingerprint`].
 pub const BUILD_FINGERPRINT: &str = env!("BCODE_BUILD_FINGERPRINT");
+
+/// The build fingerprint of the running program, which a plugin library does not share: see
+/// [`host_program`].
+#[must_use]
+pub fn build_fingerprint() -> String {
+    bcode_process_state::read(|state| {
+        let host = state.host.as_ref()?;
+        Some(host.build_fingerprint.clone())
+    })
+    .unwrap_or_else(|| BUILD_FINGERPRINT.to_owned())
+}
+
+/// The formats that this library shares with a daemon.
+pub const DAEMON_FORMATS: bcode_process_state::DaemonFormats = bcode_process_state::DaemonFormats {
+    protocol: CURRENT_PROTOCOL_VERSION,
+    session_events: bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION as u32,
+    storage_writer: CURRENT_SESSION_STORAGE_WRITER_EPOCH,
+};
+
+/// The identity of this program, for the plugin libraries that act for it.
+///
+/// # Panics
+///
+/// Panics like [`ArtifactId::current`].
+#[must_use]
+pub fn host_program() -> bcode_process_state::HostProgram {
+    bcode_process_state::read(|state| state.host.clone()).unwrap_or_else(|| {
+        bcode_process_state::HostProgram {
+            artifact_id: ArtifactId::current().0,
+            artifact_id_embedded: ArtifactId::embedded().is_some(),
+            build_fingerprint: BUILD_FINGERPRINT.to_owned(),
+            formats: DAEMON_FORMATS,
+        }
+    })
+}
+
+/// Check that this library can talk to the daemon of the program that runs it.
+///
+/// Always so in the program itself. A plugin installed as a library that was built with another
+/// protocol or storage format can not.
+///
+/// # Errors
+///
+/// Returns what differs and what to do.
+pub fn check_host_formats() -> Result<(), String> {
+    bcode_process_state::read(|state| {
+        let Some(host) = &state.host else {
+            return Ok(());
+        };
+        let (host, own) = (host.formats, DAEMON_FORMATS);
+        if host == own {
+            return Ok(());
+        }
+        Err(format!(
+            "this plugin was built for another version of Bcode (its protocol {}, session events \
+             {} and storage {}; this Bcode has {}, {} and {}); update the plugin, or rebuild it \
+             with this version",
+            own.protocol,
+            own.session_events,
+            own.storage_writer,
+            host.protocol,
+            host.session_events,
+            host.storage_writer,
+        ))
+    })
+}
 
 /// Producer label embedded at compilation; raw builds resolve final-byte identity at runtime.
 /// Use [`ArtifactId::current`] for routing rather than this label.
@@ -236,6 +303,9 @@ impl ArtifactId {
     /// executable must not fall back to a potentially shared build-script label.
     #[must_use]
     pub fn current() -> Self {
+        if let Some(host) = Self::of_host() {
+            return host;
+        }
         CURRENT_ARTIFACT_ID
             .get_or_init(|| {
                 if env!("BCODE_ARTIFACT_ID_EXPLICIT") == "true" {
@@ -249,10 +319,25 @@ impl ArtifactId {
             .clone()
     }
 
+    /// The identity of the program that runs this library, which owns the daemon.
+    fn of_host() -> Option<Self> {
+        bcode_process_state::read(|state| {
+            let host = state.host.as_ref()?;
+            Some(Self(host.artifact_id.clone()))
+        })
+    }
+
     /// The identity release automation embedded at build time, if any. Raw Cargo
     /// builds embed none: their identity is their executable's digest.
     #[must_use]
     pub fn embedded() -> Option<Self> {
+        let host = bcode_process_state::read(|state| {
+            let host = state.host.as_ref()?;
+            Some((host.artifact_id_embedded, host.artifact_id.clone()))
+        });
+        if let Some((embedded, artifact_id)) = host {
+            return embedded.then_some(Self(artifact_id));
+        }
         (env!("BCODE_ARTIFACT_ID_EXPLICIT") == "true").then(|| Self(ARTIFACT_ID.to_owned()))
     }
 
@@ -267,7 +352,7 @@ impl ArtifactId {
     /// # Errors
     /// Returns an error for a digest that is not 64 lowercase hexadecimal digits.
     pub fn set_current_from_executable_digest(digest: &str) -> Result<Self, ArtifactIdParseError> {
-        if env!("BCODE_ARTIFACT_ID_EXPLICIT") == "true" {
+        if Self::embedded().is_some() || Self::of_host().is_some() {
             return Ok(Self::current());
         }
         if digest.len() != 64
@@ -305,8 +390,8 @@ impl ArtifactId {
     pub fn for_executable_with_digest(
         reader: &mut impl std::io::Read,
     ) -> std::io::Result<(Self, Option<String>)> {
-        if env!("BCODE_ARTIFACT_ID_EXPLICIT") == "true" {
-            return Ok((Self(ARTIFACT_ID.to_owned()), None));
+        if let Some(embedded) = Self::embedded() {
+            return Ok((embedded, None));
         }
         Self::from_executable_with_digest(reader).map(|(identity, digest)| (identity, Some(digest)))
     }

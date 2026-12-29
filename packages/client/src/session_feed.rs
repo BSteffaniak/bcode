@@ -40,10 +40,12 @@ impl BcodeClient {
     pub fn session_owner(&self, session_id: SessionId) -> SessionOwner {
         match bcode_session_feed::read_marker(&self.sessions_root(), session_id) {
             Ok(Some(marker)) if marker.owning && process_alive(marker.owner.pid) => {
-                let build = self.explicit_daemon_target.as_ref().map_or(
-                    bcode_ipc::BUILD_FINGERPRINT,
-                    bcode_daemon_lifecycle::DaemonTarget::build_fingerprint,
-                );
+                let build = self
+                    .explicit_daemon_target
+                    .as_ref()
+                    .map_or_else(bcode_ipc::build_fingerprint, |target| {
+                        target.build_fingerprint().to_owned()
+                    });
                 if marker.owner.build_fingerprint == build {
                     SessionOwner::ThisBuild(Box::new(marker))
                 } else {

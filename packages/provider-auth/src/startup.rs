@@ -9,13 +9,10 @@ use bcode_provider_auth_models::{
 };
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::{OnceLock, RwLock};
 use zeroize::Zeroizing;
 
 type EnabledProviderDeclarations =
-    std::collections::BTreeMap<String, (String, AuthProviderContribution)>;
-
-static ENABLED_PROVIDERS: OnceLock<RwLock<EnabledProviderDeclarations>> = OnceLock::new();
+    std::collections::BTreeMap<String, bcode_process_state::EnabledAuthProvider>;
 
 /// Register enabled host-owned declarations for this client process only.
 ///
@@ -25,15 +22,12 @@ static ENABLED_PROVIDERS: OnceLock<RwLock<EnabledProviderDeclarations>> = OnceLo
 /// retained.
 ///
 /// # Errors
-/// Returns a secret-safe error for malformed or duplicate contributions or poisoned registry state.
+/// Returns a secret-safe error for malformed or duplicate contributions.
 pub fn set_enabled_providers<'a>(
     providers: impl IntoIterator<Item = (&'a str, &'a AuthProviderContribution)>,
 ) -> Result<(), &'static str> {
     let enabled = validated_enabled_providers(providers)?;
-    *ENABLED_PROVIDERS
-        .get_or_init(|| RwLock::new(std::collections::BTreeMap::new()))
-        .write()
-        .map_err(|_| "enabled authentication declarations unavailable")? = enabled;
+    bcode_process_state::update(|state| state.enabled_auth_providers = Some(enabled));
     Ok(())
 }
 
@@ -48,7 +42,10 @@ fn validated_enabled_providers<'a>(
         if enabled
             .insert(
                 contribution.provider_id.clone(),
-                (plugin_id.to_owned(), contribution.clone()),
+                bcode_process_state::EnabledAuthProvider {
+                    plugin_id: plugin_id.to_owned(),
+                    contribution: contribution.clone(),
+                },
             )
             .is_some()
         {
@@ -168,13 +165,10 @@ pub(crate) fn resolve_remembered_environment(
     let Some(source) = selected_environment_for_selection(config, selection)? else {
         return Ok(None);
     };
-    let enabled = ENABLED_PROVIDERS
-        .get()
+    let enabled = bcode_process_state::read(|state| state.enabled_auth_providers.clone())
         .ok_or_else(|| {
             startup_error("selected environment provider must be verified by the application host")
-        })?
-        .read()
-        .map_err(|_| startup_error("enabled authentication declarations unavailable"))?;
+        })?;
     resolve_from_enabled(&enabled, selection, &source, |name| {
         std::env::var(name).ok().map(Zeroizing::new)
     })
@@ -187,16 +181,16 @@ fn resolve_from_enabled(
     source: &SelectedStartupEnvironment,
     environment: impl FnMut(&str) -> Option<Zeroizing<String>>,
 ) -> Result<bcode_model::ProviderRequestContext, bcode_config::ConfigError> {
-    let (owner, contribution) = enabled
+    let provider = enabled
         .get(&source.auth_provider_id)
         .ok_or_else(|| startup_error("selected environment provider is disabled or unavailable"))?;
-    if selection.provider_plugin_id.as_deref() != Some(owner.as_str()) {
+    if selection.provider_plugin_id.as_deref() != Some(provider.plugin_id.as_str()) {
         return Err(startup_error(
             "selected environment provider ownership is inconsistent",
         ));
     }
     let mut context = resolve_selected_environment(
-        contribution,
+        &provider.contribution,
         &source.method_id,
         &source.credential_id,
         &source.name,
@@ -461,6 +455,13 @@ mod tests {
         );
     }
 
+    fn declared_by(plugin_id: &str) -> bcode_process_state::EnabledAuthProvider {
+        bcode_process_state::EnabledAuthProvider {
+            plugin_id: plugin_id.to_owned(),
+            contribution: provider(),
+        }
+    }
+
     #[test]
     fn disabled_or_foreign_provider_never_reads_selected_environment() {
         let source = SelectedStartupEnvironment {
@@ -480,20 +481,16 @@ mod tests {
             ))
             .is_err()
         );
-        let foreign = EnabledProviderDeclarations::from([(
-            "fake".to_owned(),
-            ("other.plugin".to_owned(), provider()),
-        )]);
+        let foreign =
+            EnabledProviderDeclarations::from([("fake".to_owned(), declared_by("other.plugin"))]);
         assert!(
             resolve_from_enabled(&foreign, &selection, &source, |_| panic!(
                 "foreign provider must not read"
             ))
             .is_err()
         );
-        let enabled = EnabledProviderDeclarations::from([(
-            "fake".to_owned(),
-            ("fake.plugin".to_owned(), provider()),
-        )]);
+        let enabled =
+            EnabledProviderDeclarations::from([("fake".to_owned(), declared_by("fake.plugin"))]);
         assert!(resolve_from_enabled(&enabled, &selection, &source, |_| None).is_err());
         let context = resolve_from_enabled(&enabled, &selection, &source, |name| {
             assert_eq!(name, "FAKE_SECONDARY");

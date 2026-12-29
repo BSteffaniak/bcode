@@ -19,6 +19,7 @@ bcode_model = { workspace = true }
 bcode_model_catalog_models = { workspace = true }
 bcode_plugin_models = { workspace = true }
 bcode_plugin_sdk = { workspace = true }
+bcode_process_state = { workspace = true }
 bcode_provider_auth_models = { workspace = true }
 bcode_session_import = { workspace = true }
 bcode_session_models = { workspace = true }
@@ -43,7 +44,7 @@ zeroize = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 bmux_socket_path = { workspace = true }
-rustix = { workspace = true, features = ["net", "std"] }
+rustix           = { workspace = true, features = ["net", "std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

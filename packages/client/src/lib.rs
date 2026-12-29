@@ -2711,20 +2711,6 @@ pub mod session_feed;
 pub use account_lifecycle::AccountLifecycleClient;
 pub use presence::DaemonPresence;
 
-/// A process-wide step run after every verified daemon connection, before it is
-/// used ([`set_verified_connection_hook`]).
-static VERIFIED_CONNECTION_HOOK: std::sync::OnceLock<fn() -> Result<(), String>> =
-    std::sync::OnceLock::new();
-
-/// Run `hook` after each verified daemon connection, before the connection is used.
-///
-/// A hook error fails the connection with its message. The Bcode CLI pins its exact
-/// executable image here, so a process pins it only once it actually reaches a daemon
-/// (or starts one), never before validating its own arguments. The first hook set wins.
-pub fn set_verified_connection_hook(hook: fn() -> Result<(), String>) {
-    let _ = VERIFIED_CONNECTION_HOOK.set(hook);
-}
-
 /// Client configured for a local Bcode server endpoint.
 #[derive(Debug, Clone)]
 pub struct BcodeClient {
@@ -3807,7 +3793,7 @@ impl BcodeClient {
             && status.namespace == expected_namespace
             && status.protocol_version == expected_protocol
             && status.artifact_id.as_ref() == Some(&expected_artifact_id)
-            && status.build_fingerprint == bcode_ipc::BUILD_FINGERPRINT
+            && status.build_fingerprint == bcode_ipc::build_fingerprint()
             && status.storage_writer_epoch == Some(expected_writer_epoch)
             && status.session_event_schema_version == Some(expected_event_schema)
             // A daemon that does not advertise a state location is unverifiable, not
@@ -3820,7 +3806,7 @@ impl BcodeClient {
         Err(ClientError::IncompatibleDaemon {
             message: format!(
                 "client expects namespace={expected_namespace} artifact={expected_artifact_id} protocol={expected_protocol} build={} session_event_schema={expected_event_schema} storage_writer_epoch={expected_writer_epoch} state_location={expected_state_location}; daemon reported namespace={} artifact={} protocol={} build={} executable={} session_event_schema={} storage_writer_epoch={} state_location={}",
-                bcode_ipc::BUILD_FINGERPRINT,
+                bcode_ipc::build_fingerprint(),
                 status.namespace,
                 status
                     .artifact_id
@@ -7615,12 +7601,17 @@ impl BcodeClient {
     ) -> Result<ClientConnection, ClientError> {
         let phase = bcode_metrics::startup::phase("client.verified_connection_attempt");
         let started = std::time::Instant::now();
+        bcode_ipc::check_host_formats()
+            .map_err(|message| ClientError::IncompatibleDaemon { message })?;
         let result =
             tokio::time::timeout(self.connect_timeout, self.connect_once(client_name)).await;
-        if matches!(&result, Ok(Ok(_)))
-            && let Some(hook) = VERIFIED_CONNECTION_HOOK.get()
+        if matches!(&result, Ok(Ok(_))) && bcode_process_state::read(|state| state.pins_executable)
         {
-            hook().map_err(|message| ClientError::IncompatibleDaemon { message })?;
+            bcode_daemon_lifecycle::pinned_bcode_executable().map_err(|error| {
+                ClientError::IncompatibleDaemon {
+                    message: error.to_string(),
+                }
+            })?;
         }
         if matches!(&result, Ok(Ok(_))) {
             phase.finish();
@@ -7727,10 +7718,12 @@ impl BcodeClient {
                             target.artifact_id().clone()
                         }),
                 ),
-                build_fingerprint: self.explicit_daemon_target.as_ref().map_or_else(
-                    || bcode_ipc::BUILD_FINGERPRINT.to_owned(),
-                    |target| target.build_fingerprint().to_owned(),
-                ),
+                build_fingerprint: self
+                    .explicit_daemon_target
+                    .as_ref()
+                    .map_or_else(bcode_ipc::build_fingerprint, |target| {
+                        target.build_fingerprint().to_owned()
+                    }),
                 state_location_id: Some(self.explicit_daemon_target.as_ref().map_or_else(
                     || {
                         self.expected_state_location

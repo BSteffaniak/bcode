@@ -32,7 +32,7 @@ pub use execution_lifetime::{
     released_execution_lifetime_artifact,
 };
 
-use bcode_ipc::{BUILD_FINGERPRINT, CURRENT_PROTOCOL_VERSION, IpcEndpoint, daemon_namespace};
+use bcode_ipc::{CURRENT_PROTOCOL_VERSION, IpcEndpoint, daemon_namespace};
 use bcode_plugin_sdk::artifact_resources::BCODE_ARTIFACT_RESOURCES_ENV;
 use bcode_plugin_sdk::path::display_from_current_dir;
 use serde::{Deserialize, Serialize};
@@ -230,7 +230,7 @@ impl DaemonRecord {
             namespace: daemon_namespace(),
             protocol_version: u32::from(CURRENT_PROTOCOL_VERSION),
             artifact_id: Some(bcode_ipc::ArtifactId::current()),
-            build_fingerprint: BUILD_FINGERPRINT.to_string(),
+            build_fingerprint: bcode_ipc::build_fingerprint(),
             storage_writer_epoch: None,
             state_location_id: Some(bcode_ipc::state_location_id()),
             pid: Some(std::process::id()),
@@ -473,7 +473,7 @@ async fn probe_daemon_status(endpoint: &IpcEndpoint) -> Option<bcode_ipc::Daemon
             runtime_context: None,
             daemon_namespace: daemon_namespace(),
             artifact_id: Some(bcode_ipc::ArtifactId::current()),
-            build_fingerprint: BUILD_FINGERPRINT.to_owned(),
+            build_fingerprint: bcode_ipc::build_fingerprint(),
             state_location_id: Some(bcode_ipc::state_location_id()),
         },
     )
@@ -1356,6 +1356,19 @@ impl PinnedBcodeExecutable {
 static PINNED_EXECUTABLE: OnceLock<PinnedBcodeExecutable> = OnceLock::new();
 static PINNED_EXECUTABLE_INITIALIZATION: Mutex<()> = Mutex::new(());
 
+/// The executable that the program running this library pinned, which holds its image while the
+/// library runs.
+fn carried_pin() -> Option<PinnedBcodeExecutable> {
+    bcode_process_state::read(|state| {
+        let pinned = state.pinned_executable.as_ref()?;
+        Some(PinnedBcodeExecutable {
+            path: pinned.path.clone(),
+            digest: pinned.digest.clone(),
+            _image_use: None,
+        })
+    })
+}
+
 /// Access the process-pinned Bcode executable, never a PATH-resolved replacement.
 ///
 /// The first call caches the running executable under the default state directory, if needed,
@@ -1375,6 +1388,11 @@ pub fn pinned_bcode_executable() -> Result<&'static PinnedBcodeExecutable, Daemo
                 path: PathBuf::from("<pinned executable>"),
                 source: std::io::Error::other("pinned executable initialization poisoned"),
             })?;
+    if PINNED_EXECUTABLE.get().is_none()
+        && let Some(pinned) = carried_pin()
+    {
+        let _ = PINNED_EXECUTABLE.set(pinned);
+    }
     if PINNED_EXECUTABLE.get().is_none() {
         let state_dir = bcode_config::default_state_dir();
         // Serialize publication and acquisition with deletion, then retain only this image.
@@ -1386,6 +1404,12 @@ pub fn pinned_bcode_executable() -> Result<&'static PinnedBcodeExecutable, Daemo
         let digest = bootstrap.digest()?;
         // The state directory exists now: let later processes skip hashing this executable.
         bootstrap.remember_digest(&state_dir, &digest);
+        bcode_process_state::update(|state| {
+            state.pinned_executable = Some(bcode_process_state::PinnedExecutable {
+                path: path.clone(),
+                digest: digest.clone(),
+            });
+        });
         let _ = PINNED_EXECUTABLE.set(PinnedBcodeExecutable {
             path,
             digest,
@@ -2146,7 +2170,7 @@ mod tests {
             namespace: daemon_namespace(),
             protocol_version: u32::from(CURRENT_PROTOCOL_VERSION),
             artifact_id: Some(bcode_ipc::ArtifactId::current()),
-            build_fingerprint: BUILD_FINGERPRINT.to_owned(),
+            build_fingerprint: bcode_ipc::build_fingerprint(),
             executable_digest: Some(initialize_artifact_bootstrap().unwrap().digest().unwrap()),
             storage_writer_epoch: Some(bcode_ipc::CURRENT_SESSION_STORAGE_WRITER_EPOCH),
             session_event_schema_version: Some(
@@ -4765,7 +4789,7 @@ mod startup_budget_tests {
             namespace: daemon_namespace(),
             protocol_version: u32::from(CURRENT_PROTOCOL_VERSION),
             artifact_id: Some(bcode_ipc::ArtifactId::current()),
-            build_fingerprint: BUILD_FINGERPRINT.to_owned(),
+            build_fingerprint: bcode_ipc::build_fingerprint(),
             executable_digest: Some(initialize_artifact_bootstrap().unwrap().digest().unwrap()),
             storage_writer_epoch: Some(bcode_ipc::CURRENT_SESSION_STORAGE_WRITER_EPOCH),
             state_location_id: Some(bcode_ipc::state_location_id()),
@@ -4825,7 +4849,7 @@ fn daemon_status_matches_current_executable(status: &bcode_ipc::DaemonStatus) ->
             .is_ok_and(|digest| status.executable_digest.as_deref() == Some(digest.as_str()))
         && status.protocol_version == u32::from(CURRENT_PROTOCOL_VERSION)
         && status.artifact_id.as_ref() == Some(&bcode_ipc::ArtifactId::current())
-        && status.build_fingerprint == BUILD_FINGERPRINT
+        && status.build_fingerprint == bcode_ipc::build_fingerprint()
         && status.storage_writer_epoch == Some(bcode_ipc::CURRENT_SESSION_STORAGE_WRITER_EPOCH)
         && status.session_event_schema_version
             == Some(bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION)

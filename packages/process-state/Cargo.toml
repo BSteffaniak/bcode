@@ -1,0 +1,19 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "State that belongs to the whole Bcode process, carried into plugin libraries"
+edition     = { workspace = true }
+keywords    = ["bcode", "plugin", "process"]
+license     = { workspace = true }
+name        = "bcode_process_state"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bcode_config_layers        = { workspace = true }
+bcode_provider_auth_models = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = []

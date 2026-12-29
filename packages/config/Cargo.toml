@@ -19,6 +19,7 @@ bcode_page_models                = { workspace = true }
 bcode_plugin_models              = { workspace = true }
 bcode_plugin_sdk                 = { workspace = true }
 bcode_presentation_policy_models = { workspace = true }
+bcode_process_state              = { workspace = true }
 bcode_provider_auth_models       = { workspace = true }
 bcode_session_view_models        = { workspace = true }
 bcode_skill_models               = { workspace = true }

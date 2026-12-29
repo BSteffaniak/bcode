@@ -11,11 +11,12 @@ repository  = { workspace = true }
 version     = { workspace = true }
 
 [dependencies]
-bcode_confined_fs    = { workspace = true }
 bcode_config         = { workspace = true }
+bcode_confined_fs    = { workspace = true }
 bcode_ipc            = { workspace = true }
 bcode_metrics        = { workspace = true }
 bcode_plugin_sdk     = { workspace = true }
+bcode_process_state  = { workspace = true }
 bcode_session_models = { workspace = true }
 hex                  = { workspace = true }
 libc                 = { workspace = true }
@@ -35,8 +36,8 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
-tempfile             = { workspace = true }
-tokio                = { workspace = true, features = ["test-util"] }
+tempfile = { workspace = true }
+tokio    = { workspace = true, features = ["test-util"] }
 
 [features]
 default          = []
