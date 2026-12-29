@@ -216,6 +216,10 @@ pub enum ManagedHarnessError {
     /// The agent needs its user to sign in before it can work.
     #[error("the agent is not signed in")]
     SignedOut,
+    /// The agent of the session is being started or resumed right now, which ends by itself. Until
+    /// then it is open whether the session has an agent.
+    #[error("the agent of this session is starting")]
+    Starting,
     /// The operation conflicts with current state, such as a mutation ID reused with different
     /// content or a missing native target.
     #[error("conflicting managed harness mutation")]

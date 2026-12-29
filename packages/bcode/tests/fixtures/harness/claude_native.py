@@ -372,6 +372,10 @@ def main():
     if frame.get("request", {}).get("subtype") != "initialize":
         raise ValueError()
     mark(root, "initialize-received")
+    if (root / "hold-resume").exists() and any(arg.startswith("--resume=") for arg in sys.argv):
+        # The daemon has recorded the resume, and nobody has the agent yet.
+        (root / "resume-held").touch()
+        wait_for(root, "release-resume")
     # Real initialize negotiation does not confirm a native session identity.
     # A pre-turn identity waiter deadlocks here and must fail the application
     # acceptance deadline instead of receiving fabricated fixture confirmation.

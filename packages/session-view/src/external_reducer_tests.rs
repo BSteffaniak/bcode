@@ -777,6 +777,39 @@ fn an_answer_of_bcodes_own_agent_after_an_external_one_is_not_labelled_as_its() 
 }
 
 #[test]
+fn a_model_that_the_user_chose_afterwards_takes_the_place_of_the_agent() {
+    use bcode_session_models::ModelSelectionSource;
+    let mut fixture = Fixture::new();
+    let mut pair = Pair::new();
+    let agents = |pair: &Pair| {
+        [&pair.ordinary, &pair.bounded].map(|view| view.external_agent().map(str::to_owned))
+    };
+    let known = [
+        Some("Claude Code".to_owned()),
+        Some("Claude Code".to_owned()),
+    ];
+    let chosen = |fixture: &mut Fixture, selection_source| {
+        let mut event = fixture.configured();
+        event.kind = SessionEventKind::ModelChanged {
+            provider: "provider".into(),
+            model: "model".into(),
+            selection_source,
+            external_auth_binding: None,
+            account_reference: None,
+            execution_fingerprint: None,
+        };
+        event
+    };
+    pair.durable(&fixture.configured());
+    pair.durable(&chosen(&mut fixture, ModelSelectionSource::ConfigDefault));
+    assert_eq!(agents(&pair), known, "nobody chose that");
+    pair.durable(&chosen(&mut fixture, ModelSelectionSource::UserExplicit));
+    assert_eq!(agents(&pair), [None, None]);
+    pair.durable(&fixture.configured());
+    assert_eq!(agents(&pair), known, "an external agent works again");
+}
+
+#[test]
 fn durable_text_supersedes_the_live_stream_with_the_shared_identity() {
     let mut fixture = Fixture::new();
     let mut pair = Pair::new();

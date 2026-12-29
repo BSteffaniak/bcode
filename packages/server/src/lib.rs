@@ -458,6 +458,8 @@ pub struct ServerState {
     managed_sessions: std::sync::OnceLock<Arc<dyn harness_dispatch::ManagedSessionBackend>>,
     managed_auth: tokio::sync::OnceCell<harness_auth::HarnessAuthService>,
     harness_configuration_views: harness::configuration_views::ConfigurationViews,
+    /// The external agents that this daemon is starting or resuming.
+    opening_agents: harness::opening::OpeningAgents,
     /// Interactions sessions keep open after the invocation that asked them returned.
     background_interactions: background_interactions::BackgroundInteractions,
     /// Plugin-owned background jobs this daemon follows for exit notifications.
@@ -2104,6 +2106,7 @@ impl ServerState {
             managed_auth: tokio::sync::OnceCell::new(),
             harness_configuration_views: harness::configuration_views::ConfigurationViews::default(
             ),
+            opening_agents: harness::opening::OpeningAgents::default(),
             background_interactions: background_interactions::BackgroundInteractions::default(),
             background_jobs: background_jobs::BackgroundJobs::default(),
             delegation_queues: delegation_queue::Queues::default(),
@@ -25825,23 +25828,20 @@ async fn session_runtime_selection_payload(
     state: &ServerState,
     session_id: SessionId,
 ) -> bcode_session_models::SessionRuntimeSelection {
-    if state
-        .sessions
-        .current_runtime_selection(session_id)
-        .await
-        .is_err()
-    {
+    let Ok(persisted) = state.sessions.current_runtime_selection(session_id).await else {
         return bcode_session_models::SessionRuntimeSelection::default();
-    }
+    };
     // A managed conversation executes on its native harness, never with a Bcode model, so it
     // reports no Bcode model selection. Clients present the native model from the canonical
-    // harness evidence in the session's own history instead.
+    // harness evidence in the session's own history instead. Once that harness is gone and the
+    // user chose a model, the session is Bcode's own.
     if matches!(
         state
             .sessions
             .session_external_harness_state(session_id)
             .await,
-        Ok(Some(_))
+        Ok(Some(external))
+            if external.target.is_some() || !persisted.model_selection_source.is_sticky()
     ) {
         return bcode_session_models::SessionRuntimeSelection {
             agent_id: Some(session_agent_selection(state, session_id).await),

@@ -26,6 +26,12 @@ use bmux_plugin_sdk::TypedServiceEndpoint;
 use serde::{Serialize, de::DeserializeOwned};
 use zeroize::Zeroize as _;
 
+/// Error code of a host that is starting or resuming the agent of the session right now.
+///
+/// The host answers otherwise once that ended, so whoever needs the session's binding asks again.
+/// Hosts from before this code say that there is no binding meanwhile.
+pub const SESSION_STARTING: &str = "managed_session_starting";
+
 /// The managed-session contract generated from `bpdl/managed-session.bpdl`.
 #[allow(
     clippy::all,

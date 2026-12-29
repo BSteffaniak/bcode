@@ -39,6 +39,8 @@ pub struct ExternalSessionState {
     pub capabilities: Option<Box<HarnessCapabilities>>,
     /// Highest observed ownership generation.
     pub generation: Option<u64>,
+    /// The user chose a model of Bcode's own agent after everything the external agent did.
+    pub replaced: bool,
 }
 
 impl ExternalSessionState {
@@ -51,6 +53,7 @@ impl ExternalSessionState {
             label,
             capabilities,
             generation: _,
+            replaced: _,
         } = self;
         // An ordinary session retains no external state; only present owners are charged.
         let mut usage = ObservationRetentionUsage::default();
@@ -375,9 +378,23 @@ fn finish_external_tool(
 
 impl SessionView {
     /// The external agent that worked in the session, by name, as far as its history is loaded.
+    /// There is none any more once the user chose a model to go on with.
     #[must_use]
     pub fn external_agent(&self) -> Option<&str> {
-        self.external.label.as_deref()
+        self.external
+            .label
+            .as_deref()
+            .filter(|_| !self.external.replaced)
+    }
+
+    /// The model of Bcode's own agent changed because of `source`.
+    pub(crate) const fn own_model_changed(
+        &mut self,
+        source: bcode_session_models::ModelSelectionSource,
+    ) {
+        if source.is_sticky() {
+            self.external.replaced = true;
+        }
     }
 
     /// Whether Bcode's own agent answers in `turn_id`, also where an external one did before.
@@ -603,6 +620,7 @@ impl SessionView {
         journal: &mut ExternalJournal,
     ) {
         let mut next = self.external.clone();
+        next.replaced = false;
         if let Some(label) = projection.label.take() {
             next.label = Some(label);
         }
