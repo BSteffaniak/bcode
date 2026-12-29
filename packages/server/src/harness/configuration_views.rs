@@ -292,14 +292,16 @@ pub enum ConfigurationRefusal {
          shows them"
     )]
     Changed,
-    /// A layer or a shared pool file lies where this daemon does not read for others.
+    /// A layer or a shared pool file is where, or named or sized as, this daemon does not read
+    /// for others.
     #[error(
-        "a configuration file of this command, or a file with shared account pools that it names, \
-         lies outside your Bcode configuration directory, or \
-         links out of its project. The running Bcode server reads such files only if it was \
-         started with them. Move the file into that directory, or end the server once it has no \
-         work with `bcode server stop-if-idle` and repeat the command. A server of its own beside \
-         it, with sessions of its own, runs with `--state-root DIRECTORY`"
+        "the running Bcode server does not read a configuration file of this command, or a file \
+         with shared account pools that it names: it lies outside your Bcode configuration \
+         directory, links out of its project, has `..` in its path or is too large. The server \
+         reads some such files only if it was started with them. Put the file into that directory \
+         and name it directly, or end the server once it has no work with `bcode server \
+         stop-if-idle` and repeat the command. A server of its own beside it, with sessions of \
+         its own, runs with `--state-root DIRECTORY`"
     )]
     OutsideFile,
     /// A layer or a selected name is missing or invalid.
