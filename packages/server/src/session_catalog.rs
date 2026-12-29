@@ -1296,7 +1296,7 @@ fn snapshot_locked(
         .sources
         .get(&native_source_key())
         .map_or(&[][..], SourceCache::sessions);
-    let native_imports = native_import_identities(native_sessions);
+    let own = OwnConversations::of(native_sessions);
     let mut sessions = Vec::new();
     let mut sources = Vec::new();
     // Resolve each distinct directory once per snapshot, not once per session.
@@ -1341,11 +1341,9 @@ fn snapshot_locked(
                     .iter()
                     .filter(|session| {
                         session.import.as_ref().is_none_or(|import| {
-                            !hide_imported
-                                || !native_imports.contains(&(
-                                    import.source_id.clone(),
-                                    import.external_session_id.clone(),
-                                ))
+                            let is_own = own.are_run_as(import)
+                                || (hide_imported && own.are_copied_from(import));
+                            !is_own
                         })
                     })
                     .cloned(),
@@ -1412,8 +1410,8 @@ fn import_status(
     };
     // Discovery was for this directory; not every source names it again.
     let everywhere = bcode_session_models::SessionDiscoveryScope::AllWorkingDirectories;
-    let imported = std::cell::LazyCell::new(|| {
-        native_import_identities(
+    let own = std::cell::LazyCell::new(|| {
+        OwnConversations::of(
             inner
                 .sources
                 .get(&native_source_key())
@@ -1424,8 +1422,8 @@ fn import_status(
         session.import.as_ref().is_some_and(|import| {
             import.imported_at_ms == 0
                 && catalog_summary_matches(session, &everywhere, text, None)
-                && !imported
-                    .contains(&(import.source_id.clone(), import.external_session_id.clone()))
+                && !own.are_run_as(import)
+                && !own.are_copied_from(import)
         })
     });
     // Sessions known to be missing say more than discovery that still runs or failed.
@@ -1521,16 +1519,35 @@ fn source_relevant_to_working_directory(key: &CatalogSourceKey, working_director
     }
 }
 
-fn native_import_identities(sessions: &[SessionSummary]) -> BTreeSet<(String, String)> {
-    sessions
-        .iter()
-        .filter_map(|session| {
-            session.import.as_ref().and_then(|import| {
-                (import.imported_at_ms != 0)
-                    .then(|| (import.source_id.clone(), import.external_session_id.clone()))
-            })
-        })
-        .collect()
+/// The conversations of other programs that this daemon has as sessions of its own.
+struct OwnConversations {
+    /// The source and identity of each copy.
+    copies: BTreeSet<(String, String)>,
+    sessions: BTreeSet<String>,
+}
+
+impl OwnConversations {
+    fn of(sessions: &[SessionSummary]) -> Self {
+        let copies = sessions
+            .iter()
+            .filter_map(|session| session.import.as_ref())
+            .filter(|import| import.imported_at_ms != 0)
+            .map(|import| (import.source_id.clone(), import.external_session_id.clone()));
+        Self {
+            copies: copies.collect(),
+            sessions: (sessions.iter().map(|session| session.id.to_string())).collect(),
+        }
+    }
+
+    /// Whether an agent runs `import` for a session here, under the identity it got from it. An
+    /// agent that chooses its own is known only to the store of the session, which no list opens.
+    fn are_run_as(&self, import: &bcode_session_models::SessionImportSummary) -> bool {
+        self.sessions.contains(&import.external_session_id)
+    }
+
+    fn are_copied_from(&self, import: &bcode_session_models::SessionImportSummary) -> bool {
+        (self.copies).contains(&(import.source_id.clone(), import.external_session_id.clone()))
+    }
 }
 
 fn source_status(key: &CatalogSourceKey, source: &SourceCache) -> SessionCatalogSourceStatus {
@@ -2605,6 +2622,57 @@ mod tests {
         catalog
             .apply_source_result(key, super::native_metadata(), result)
             .await;
+    }
+
+    /// Agents write logs also of the conversations that they have for a session here.
+    #[tokio::test]
+    async fn a_conversation_that_an_agent_has_for_a_session_here_is_listed_once() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().canonicalize().unwrap();
+        let sessions = root.path().join("sessions");
+        let manager = bcode_session::SessionManager::persistent(&sessions).unwrap();
+        let own = manager.create_session(None, project.clone()).await.unwrap();
+        manager.flush_catalog_updates().await;
+        let state = single_location_state(&sessions);
+        let catalog = &state.session_catalog;
+        let page = || {
+            let scope =
+                bcode_session_models::SessionDiscoveryScope::WorkingDirectory(project.clone());
+            let query = bcode_session_models::SessionCatalogQuery::default();
+            catalog.page_with_scope(&state, scope, query, None, 10)
+        };
+        let native = SourceLoadResult {
+            sessions: vec![own.clone()],
+            diagnostics: SourceDiagnostics::default(),
+        };
+        catalog
+            .apply_source_result(
+                super::native_source_key(),
+                super::native_metadata(),
+                Ok(native),
+            )
+            .await;
+        let mut run_here = importable();
+        run_here.import.as_mut().unwrap().external_session_id = own.id.to_string();
+        discovered(catalog, &project, Ok(vec![run_here.clone()])).await;
+        assert_eq!(
+            page().await.unwrap().catalog_status,
+            bcode_session_models::SessionCatalogStatus::Loaded,
+            "nothing is missing"
+        );
+        let other = importable();
+        discovered(catalog, &project, Ok(vec![run_here, other.clone()])).await;
+        for hide_imported in [true, false] {
+            let inner = catalog.inner.lock().await;
+            let listed = super::snapshot_locked(&inner, &project, hide_imported).sessions;
+            drop(inner);
+            let mut listed: Vec<_> = listed.iter().map(|session| session.id).collect();
+            listed.sort_unstable();
+            let mut expected = [own.id, other.id];
+            expected.sort_unstable();
+            assert_eq!(listed, expected);
+        }
+        drop(state);
     }
 
     #[tokio::test]
