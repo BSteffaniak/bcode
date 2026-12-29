@@ -10791,7 +10791,8 @@ mod client_timeout_tests {
 
     #[test]
     fn caller_paths_are_absolute_and_relative_paths_use_the_caller_cwd() {
-        let caller_cwd = Path::new("/tmp/bcode-client-cwd");
+        // Not below `/tmp`, which is a link on macOS.
+        let caller_cwd = Path::new("/bcode-client-cwd");
 
         assert_eq!(
             resolve_path_from(None, caller_cwd),
@@ -10802,8 +10803,8 @@ mod client_timeout_tests {
             caller_cwd.join("nested")
         );
         assert_eq!(
-            resolve_path_from(Some("/tmp/explicit".into()), caller_cwd),
-            Path::new("/tmp/explicit")
+            resolve_path_from(Some("/bcode-explicit".into()), caller_cwd),
+            Path::new("/bcode-explicit")
         );
     }
 
