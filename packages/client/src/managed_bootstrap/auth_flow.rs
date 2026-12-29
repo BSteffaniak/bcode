@@ -163,6 +163,10 @@ impl ManagedSessionAuthFlow {
                     message: "managed authentication admission or status inspection rejected; no login replayed".into(),
                 });
             }
+            // That the daemon is gone says nothing of the login, and the caller attaches again.
+            Err(error) if error.is_daemon_unavailable() || error.is_daemon_stopped() => {
+                return Err(error);
+            }
             Err(_) => return Err(invalid()),
         };
         let Ok(value) = response.decode::<E>() else {

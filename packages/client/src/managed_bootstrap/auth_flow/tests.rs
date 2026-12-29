@@ -162,6 +162,26 @@ async fn readiness_preserves_only_typed_host_failure_code_without_sensitive_mess
     server.await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn readiness_tells_that_the_daemon_is_gone() {
+    let directory = crate::ipc_test_support::private_directory();
+    let socket = directory.path().join("ipc");
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(&socket)
+        .unwrap();
+    let endpoint = bcode_ipc::IpcEndpoint::unix_socket(socket.join("auth-gone.sock"));
+    let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).unwrap();
+    let stream = bcode_ipc::LocalIpcStream::connect(&endpoint).await.unwrap();
+    drop(listener.accept().await.unwrap());
+    let session_id = bcode_session_models::SessionId::new();
+    let mut flow = protocol_flow(connection(stream), session_id);
+    let error = flow.readiness().await.unwrap_err();
+    assert!(error.is_daemon_unavailable(), "{error:?}");
+    // The exchange may have arrived, so that this channel takes no other.
+    assert!(flow.uncertain);
+}
+
 /// Answer request `id` with one managed-session response frame.
 async fn reply(
     stream: &mut bcode_ipc::LocalIpcStream,
