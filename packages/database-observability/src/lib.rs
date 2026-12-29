@@ -159,6 +159,14 @@ struct ObservedTransaction {
 }
 
 impl ObservedTransaction {
+    /// Whoever is given a database learns from `AlreadyInTransaction` that it is a transaction, as
+    /// a migration runner does. Nothing began or failed then, so nothing is recorded.
+    fn record_begin<T>(&self, started: Option<Instant>, result: &Result<T, DatabaseError>) {
+        if !matches!(result, Err(DatabaseError::AlreadyInTransaction)) {
+            self.record(DatabaseOperation::Begin, None, started, result);
+        }
+    }
+
     fn record<T>(
         &self,
         operation: DatabaseOperation,
@@ -708,7 +716,7 @@ impl Database for ObservedTransaction {
     ) -> Result<Box<dyn DatabaseTransaction>, DatabaseError> {
         let started = self.metrics.started_at();
         let result = self.inner.begin_transaction_with_mode(mode).await;
-        self.record(DatabaseOperation::Begin, None, started, &result);
+        self.record_begin(started, &result);
         result.map(|inner| {
             Box::new(Self {
                 inner,
@@ -866,7 +874,7 @@ impl Database for ObservedTransaction {
     async fn begin_transaction(&self) -> Result<Box<dyn DatabaseTransaction>, DatabaseError> {
         let started = self.metrics.started_at();
         let result = self.inner.begin_transaction().await;
-        self.record(DatabaseOperation::Begin, None, started, &result);
+        self.record_begin(started, &result);
         result.map(|inner| {
             Box::new(Self {
                 inner,
@@ -1708,5 +1716,30 @@ mod tests {
             assert!(super::is_database_lock_error(words), "{words}");
         }
         assert!(!super::is_database_lock_error("permission denied"));
+    }
+
+    #[tokio::test]
+    async fn finding_out_about_a_transaction_is_not_a_failed_begin() {
+        let metrics = MetricsRegistry::in_memory();
+        let database = observed(&metrics);
+        let transaction = database.begin_transaction().await.expect("begin");
+        let before = metrics.report().snapshot;
+        assert!(matches!(
+            transaction.begin_transaction().await,
+            Err(DatabaseError::AlreadyInTransaction)
+        ));
+        assert!(matches!(
+            transaction
+                .begin_transaction_with_mode(TransactionMode::Deferred)
+                .await,
+            Err(DatabaseError::AlreadyInTransaction)
+        ));
+        let after = metrics.report().snapshot;
+        assert_eq!(after.counters, before.counters);
+        assert_eq!(
+            after.histograms["database.physical.begin.none.duration_ms"].count,
+            1
+        );
+        transaction.rollback().await.expect("rollback");
     }
 }
