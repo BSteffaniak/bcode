@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use bcode_client::{BcodeClient, ClientError, SessionCatalogChange};
 use bcode_session_elsewhere::{
@@ -12,12 +13,12 @@ use bcode_session_elsewhere::{
 };
 use bcode_session_import::application::ImportApplication as _;
 use bcode_session_models::{
-    MAX_SESSION_GLANCE_BATCH, SessionActivityWatchScope, SessionCatalogPage, SessionCatalogQuery,
-    SessionCatalogStatus, SessionDiscoveryScope, SessionGlanceEntry, SessionId, SessionSummary,
-    application::SessionApplication as _,
+    MAX_SESSION_GLANCE_BATCH, SessionActivityWatchHandle, SessionActivityWatchScope,
+    SessionCatalogPage, SessionCatalogQuery, SessionCatalogStatus, SessionDiscoveryScope,
+    SessionGlanceEntry, SessionId, SessionSummary, application::SessionApplication as _,
 };
 use bcode_session_view::{
-    catalog::{SessionListDetails, session_list_details},
+    catalog::{SessionListDetails, session_list_details, session_list_state},
     navigation::SessionNavigationKey,
     project::Project,
 };
@@ -29,6 +30,60 @@ use super::effects::TuiEffectResult;
 const PAGE: usize = 256;
 /// How many of them the list has before the user asks for older ones, and gets more with each time.
 pub const PAGES: usize = 8;
+
+/// How long until a session that was busy is looked at again, when nobody tells of its end.
+const LOOK_AGAIN: Duration = Duration::from_secs(5);
+/// How long until a watch that ended is opened again.
+const WATCH_AGAIN: Duration = Duration::from_secs(1);
+
+/// A session of the list, as it was when the list was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Listed {
+    id: SessionId,
+    updated_at_ms: u64,
+}
+
+/// Where the list learns what its sessions do.
+trait Glances: Sync {
+    /// A watch that is open.
+    type Watch: Send;
+
+    /// Watch some sessions.
+    fn watch(&self, ids: Vec<SessionId>) -> impl Future<Output = Option<Self::Watch>> + Send;
+
+    /// What the watched sessions do, now and then with each change. `None` ends the watch.
+    fn next(
+        &self,
+        watch: &mut Self::Watch,
+    ) -> impl Future<Output = Option<Vec<SessionGlanceEntry>>> + Send;
+
+    /// What some sessions do now.
+    fn glance(
+        &self,
+        ids: Vec<SessionId>,
+    ) -> impl Future<Output = Option<Vec<SessionGlanceEntry>>> + Send;
+}
+
+impl Glances for BcodeClient {
+    type Watch = SessionActivityWatchHandle;
+
+    async fn watch(&self, ids: Vec<SessionId>) -> Option<Self::Watch> {
+        let scope = SessionActivityWatchScope {
+            glance: ids,
+            ..SessionActivityWatchScope::default()
+        };
+        self.open_activity_watch(scope).await.ok()
+    }
+
+    async fn next(&self, watch: &mut Self::Watch) -> Option<Vec<SessionGlanceEntry>> {
+        let delivery = self.pull_activity_watch(*watch).await.ok()?;
+        Some(delivery.snapshot.glance)
+    }
+
+    async fn glance(&self, ids: Vec<SessionId>) -> Option<Vec<SessionGlanceEntry>> {
+        Some(self.session_glance(ids).await.ok()?.entries)
+    }
+}
 
 /// What is added to a list that is already shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,7 +243,7 @@ async fn catalog(
     client: &BcodeClient,
     request: &SessionListRequest,
     output: &Output,
-    shown: &watch::Sender<Vec<SessionId>>,
+    shown: &watch::Sender<Vec<Listed>>,
 ) -> ClientError {
     match fill(client, request, output, shown).await {
         Ok(never) => match never {},
@@ -200,7 +255,7 @@ async fn fill(
     client: &BcodeClient,
     request: &SessionListRequest,
     output: &Output,
-    shown: &watch::Sender<Vec<SessionId>>,
+    shown: &watch::Sender<Vec<Listed>>,
 ) -> Result<std::convert::Infallible, ClientError> {
     let project = Project::of(&request.directory);
     let show = async |catalog: &Catalog| {
@@ -333,7 +388,7 @@ pub fn sort_sessions(sessions: &mut [SessionSummary], is_here: impl Fn(&SessionS
 }
 
 /// The sessions whose details are worth reading, those that are seen first at the start.
-fn in_order(sessions: &[SessionSummary], project: &Project) -> Vec<SessionId> {
+fn in_order(sessions: &[SessionSummary], project: &Project) -> Vec<Listed> {
     let mut sessions: Vec<_> = (sessions.iter())
         .filter(|session| (session.import.as_ref()).is_none_or(|it| it.imported_at_ms != 0))
         .collect();
@@ -346,13 +401,18 @@ fn in_order(sessions: &[SessionSummary], project: &Project) -> Vec<SessionId> {
     });
     let mut seen = BTreeSet::new();
     (sessions.into_iter())
-        .map(|session| session.id)
-        .filter(|id| seen.insert(*id))
+        .filter(|session| seen.insert(session.id))
+        .map(|session| Listed {
+            id: session.id,
+            updated_at_ms: session.updated_at_ms,
+        })
         .collect()
 }
 
-fn newest(ids: &[SessionId]) -> BTreeSet<SessionId> {
-    ids.iter().take(MAX_SESSION_GLANCE_BATCH).copied().collect()
+fn newest(sessions: &[Listed]) -> BTreeSet<SessionId> {
+    (sessions.iter().take(MAX_SESSION_GLANCE_BATCH))
+        .map(|session| session.id)
+        .collect()
 }
 
 fn details(entries: Vec<SessionGlanceEntry>) -> SessionListAddition {
@@ -363,32 +423,41 @@ fn details(entries: Vec<SessionGlanceEntry>) -> SessionListAddition {
     )
 }
 
+/// The sessions that work or wait for the user. That ends, which a list must not miss.
+fn busy(entries: &[SessionGlanceEntry]) -> BTreeSet<SessionId> {
+    (entries.iter())
+        .filter(|entry| {
+            (entry.glance.as_ref())
+                .is_ok_and(|glance| session_list_state(&glance.activity).is_some())
+        })
+        .map(|entry| entry.session_id)
+        .collect()
+}
+
 /// Tell what the first sessions of the list do, also when that changes.
 async fn newest_details(
-    client: &BcodeClient,
-    mut shown: watch::Receiver<Vec<SessionId>>,
+    glances: &impl Glances,
+    mut shown: watch::Receiver<Vec<Listed>>,
     output: &Output,
 ) {
     loop {
         let ids = newest(&shown.borrow_and_update());
+        // Returns only when the list is closed.
         let watching = async {
             if ids.is_empty() {
-                return true;
+                return std::future::pending().await;
             }
-            let scope = SessionActivityWatchScope {
-                glance: ids.iter().copied().collect(),
-                ..SessionActivityWatchScope::default()
-            };
-            let Ok(handle) = client.open_activity_watch(scope).await else {
-                return true;
-            };
-            // A watch that ends is opened again with the next change of the list.
-            while let Ok(delivery) = client.pull_activity_watch(handle).await {
-                if !output.add(details(delivery.snapshot.glance)).await {
-                    return false;
+            loop {
+                if let Some(mut watch) = glances.watch(ids.iter().copied().collect()).await {
+                    while let Some(entries) = glances.next(&mut watch).await {
+                        if !output.add(details(entries)).await {
+                            return;
+                        }
+                    }
                 }
+                // A new watch begins with what the sessions do then, so that nothing is missed.
+                tokio::time::sleep(WATCH_AGAIN).await;
             }
-            true
         };
         let other = async {
             while shown.changed().await.is_ok() {
@@ -401,12 +470,7 @@ async fn newest_details(
         // Dropping the watch closes it.
         let is_open = tokio::select! {
             is_open = other => is_open,
-            is_open = async {
-                if watching.await {
-                    std::future::pending::<()>().await;
-                }
-                false
-            } => is_open,
+            () = watching => false,
         };
         if !is_open {
             return;
@@ -414,31 +478,49 @@ async fn newest_details(
     }
 }
 
-/// Tell once what the other sessions of the list do.
+/// Tell what the other sessions of the list do: once, again after they changed, and now and then
+/// while they are busy.
 async fn older_details(
-    client: &BcodeClient,
-    mut shown: watch::Receiver<Vec<SessionId>>,
+    glances: &impl Glances,
+    mut shown: watch::Receiver<Vec<Listed>>,
     output: &Output,
 ) {
-    let mut told = BTreeSet::new();
+    let mut told = BTreeMap::new();
+    let mut working = BTreeSet::new();
     loop {
-        let batch: Vec<_> = (shown.borrow_and_update().iter())
+        let older: Vec<_> = (shown.borrow_and_update().iter())
             .skip(MAX_SESSION_GLANCE_BATCH)
-            .filter(|id| !told.contains(*id))
-            .take(MAX_SESSION_GLANCE_BATCH)
             .copied()
             .collect();
+        let ids: BTreeSet<_> = older.iter().map(|session| session.id).collect();
+        told.retain(|id, _| ids.contains(id));
+        working.retain(|id| ids.contains(id));
+        let batch: Vec<_> = (older.into_iter())
+            .filter(|session| told.get(&session.id) != Some(&session.updated_at_ms))
+            .take(MAX_SESSION_GLANCE_BATCH)
+            .collect();
         if batch.is_empty() {
-            if shown.changed().await.is_err() {
-                return;
+            tokio::select! {
+                changed = shown.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep(LOOK_AGAIN), if !working.is_empty() => {
+                    told.retain(|id, _| !working.contains(id));
+                }
             }
             continue;
         }
-        told.extend(batch.iter().copied());
-        if let Ok(glances) = client.session_glance(batch).await
-            && !output.add(details(glances.entries)).await
-        {
-            return;
+        told.extend(batch.iter().map(|it| (it.id, it.updated_at_ms)));
+        let ids: Vec<_> = batch.iter().map(|session| session.id).collect();
+        // Without an answer, those that were busy are asked for again.
+        if let Some(entries) = glances.glance(ids.clone()).await {
+            working.retain(|id| !ids.contains(id));
+            working.extend(busy(&entries));
+            if !output.add(details(entries)).await {
+                return;
+            }
         }
     }
 }
@@ -513,3 +595,7 @@ async fn sessions_of(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "session_list_loader_tests.rs"]
+mod tests;
