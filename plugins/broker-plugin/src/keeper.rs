@@ -246,7 +246,7 @@ async fn link_to_broker(
     shared: &Shared,
     current: &watch::Sender<Current>,
 ) -> Result<(), String> {
-    let plugins = Plugins::read().await?;
+    let plugins = Plugins::beside().await?;
     let place = Place {
         plugins: &plugins,
         placed,
@@ -308,7 +308,7 @@ fn follow(
     });
     if !gone.is_empty() {
         tokio::spawn(async move {
-            if let Ok(plugins) = Plugins::read().await {
+            if let Ok(plugins) = Plugins::beside().await {
                 detach(&plugins, &gone).await;
             }
         });
@@ -335,7 +335,7 @@ async fn link_to_machine(
     port: u16,
     shared: &Shared,
 ) -> Result<(), String> {
-    let plugins = Plugins::read().await?;
+    let plugins = Plugins::beside().await?;
     // Reaching one that is off could start it.
     if !place::machine_runs(&plugins, &route.plugin_id, &route.machine).await? {
         return Err("the machine is off".to_owned());

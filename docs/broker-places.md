@@ -61,6 +61,12 @@ what could not be ended when that was asked for. Without a public address, for e
 `bcode broker at attach` there, and many connections share its input and output as HTTP/2 streams. A
 process on the machine holds the port, so that requests wait while the connection is away.
 
+It is a service of the system, and must not start the daemon that the user's sessions run in: on macOS
+that would be a program of its own, without the user's permissions for folders, and projects on an
+external drive would hang in it. So it asks the plugins of machines through a daemon that runs, and
+otherwise through one `bcode plugin invoke` for each question, which ends with its answer. The connections
+come up after a restart of the computer all the same.
+
 ## A place of your own
 
 Any computer that a `machine-provider` plugin reaches is a place already. A service that runs programs
