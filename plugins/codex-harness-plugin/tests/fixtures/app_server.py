@@ -41,6 +41,52 @@ def marker(text="result-fixture-end", item_id="marker"):
 def completed(status="completed"):
     emit({"method": "turn/completed", "params": {"threadId": "native-thread", "turn": turn(status)}})
 
+class Interrupted(Exception):
+    """The host interrupted the turn while a tool of Bcode ran."""
+
+def call_bcode_tool(name, arguments):
+    """Call one of Bcode's tools: whether it worked, and what the agent reads. A call that Bcode
+    cancelled lasts until the interrupt that it announces."""
+    global bcode_calls
+    bcode_calls += 1
+    rpc_id = 1000 + bcode_calls
+    emit({"id": rpc_id, "method": "item/tool/call", "params": {
+        "threadId": "native-thread", "turnId": current_turn, "callId": f"call-{rpc_id}",
+        "tool": name, "arguments": arguments, "namespace": None}})
+    while True:
+        incoming = json.loads(sys.stdin.readline())
+        if incoming.get("method") is None and incoming.get("id") == rpc_id:
+            answer = incoming["result"]
+            text = answer["contentItems"][0]["text"]
+            if not answer["success"] and text.startswith(("cancelled", "uncertain")):
+                # An interrupt takes the tools away first, and the agent still thinks then.
+                continue
+            return answer["success"], text
+        if incoming.get("method") == "turn/interrupt":
+            result(incoming, {})
+            raise Interrupted()
+        if incoming.get("method") == "thread/backgroundTerminals/list":
+            result(incoming, {"data": [], "nextCursor": None})
+        elif "method" in incoming and "id" in incoming:
+            emit({"id": incoming["id"], "error": {"code": -32601, "message": "not during a tool"}})
+
+def ordered_turn(order):
+    """The one tool call that a message of a test orders, and with `follow` the child's result."""
+    works, text = call_bcode_tool(order["tool"], order["arguments"])
+    if works and order.get("follow"):
+        child = json.loads(text)["session_id"]
+        while True:
+            works, text = call_bcode_tool("harness_result", {"session_id": child})
+            summary = json.loads(text) if works else {}
+            if not works or summary["activity"] in ("settled", "interrupted", "failed"):
+                text = f"{summary['activity']}: {summary['latest_result']}" if works else text
+                break
+            time.sleep(0.2)
+    emit({"method": "item/completed", "params": {"threadId": "native-thread", "turnId": current_turn,
+          "item": {"type": "agentMessage", "id": f"{current_turn}-answer", "text": text, "phase": "final_answer"}}})
+
+bcode_calls = 0
+
 with open("server.pid", "w", encoding="utf-8") as pid:
     pid.write(str(os.getpid()))
 
@@ -154,6 +200,13 @@ for line in sys.stdin:
             sys.stderr.flush()
         result(request, {"turn": turn("inProgress")} if method == "turn/start" else {"turnId": "turn-1"})
         emit({"method": "turn/started", "params": {"threadId": "native-thread", "turn": turn("inProgress")}})
+        if text.startswith("turn-orders "):
+            try:
+                ordered_turn(json.loads(text.removeprefix("turn-orders ")))
+                completed()
+            except Interrupted:
+                completed("interrupted")
+            continue
         if text.startswith("lifecycle-"):
             def item_event(method, item, turn_id="turn-1", thread_id="native-thread"):
                 emit({"method": method, "params": {"threadId": thread_id, "turnId": turn_id, "item": item}})

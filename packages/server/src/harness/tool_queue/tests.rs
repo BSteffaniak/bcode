@@ -1255,23 +1255,12 @@ async fn delegated_queue_fixture(
     )
     .unwrap();
     let state = queue_server(sessions, harness);
-    let client = bcode_session_models::ClientId::new();
-    state
-        .set_client_runtime_context(
-            client,
-            Some(bcode_ipc::ClientRuntimeContext {
-                working_directory: Some(root.path().into()),
-                ..Default::default()
-            }),
-        )
-        .await;
     let parent = state
         .sessions
         .create_session(None, root.path().to_path_buf())
         .await
         .unwrap()
         .id;
-    let child = SessionId::new();
     let instance = HarnessInstance {
         instance_id: "bypass-native".into(),
         plugin_id: "test.bypass-queue".into(),
@@ -1284,21 +1273,44 @@ async fn delegated_queue_fixture(
             custody: HarnessAuthCustody::NativeManaged,
         },
     };
+    let (child, target) = open_managed_child(&state, root.path(), parent, &instance).await;
+    (root, state, parent, child, instance, target)
+}
+
+/// Open a managed child of `parent` as a client does.
+async fn open_managed_child(
+    state: &Arc<ServerState>,
+    directory: &std::path::Path,
+    parent: SessionId,
+    instance: &HarnessInstance,
+) -> (SessionId, HarnessSessionTarget) {
+    let client = bcode_session_models::ClientId::new();
+    state
+        .set_client_runtime_context(
+            client,
+            Some(bcode_ipc::ClientRuntimeContext {
+                working_directory: Some(directory.into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+    let child = SessionId::new();
+    let open_id = format!("open-{child}");
     let open_call = ManagedSessionCall {
         session_id: Some(child.into()),
         parent_session_id: Some(parent.to_string()),
         assistance_destination_session_id: None,
         harness: HarnessRequest {
             schema_version: HARNESS_SCHEMA_VERSION,
-            request_id: "open-child".into(),
+            request_id: open_id.clone(),
             instance: instance.clone(),
             kind: HarnessRequestKind::Open {
                 request: HarnessOpenRequest {
                     context: None,
-                    open_id: "open-child".into(),
+                    open_id: open_id.clone(),
                     session_id: child.to_string(),
                     generation: 1,
-                    working_directory: root.path().to_str().unwrap().into(),
+                    working_directory: directory.to_str().unwrap().into(),
                     resume: None,
                     parent_assistance: None,
                     bridged_tools: Vec::new(),
@@ -1307,7 +1319,7 @@ async fn delegated_queue_fixture(
         },
     };
     crate::harness_dispatch::dispatch(
-        &state,
+        state,
         ManagedCaller::Client(client),
         bcode_ipc::ManagedSessionRequest::call(
             bcode_plugin_sdk::managed_session::CallOperation::Start,
@@ -1325,7 +1337,7 @@ async fn delegated_queue_fixture(
         .unwrap()
         .target
         .unwrap();
-    (root, state, parent, child, instance, target)
+    (child, target)
 }
 
 /// Make `session`'s current Bcode turn one admitted with `mode`, as a delegating parent's.
@@ -1470,6 +1482,71 @@ async fn an_endpoint_that_does_not_answer_in_time_has_not_lost_its_grant() {
     assert_eq!(probe(&silent).await, None);
     drop(held);
     assert_eq!(probe(&silent).await, Some(false));
+}
+
+/// An agent that starts an agent that starts an agent: the last one has no more authority than
+/// each of those above it, also when one of them leaves permission bypass on the way.
+#[tokio::test]
+async fn bypass_reaches_a_grandchild_only_while_everyone_above_it_has_it() {
+    let (root, state, first, second, instance, second_target) =
+        Box::pin(delegated_queue_fixture(bypass_queue_plugin())).await;
+    let (third, third_target) =
+        Box::pin(open_managed_child(&state, root.path(), second, &instance)).await;
+    let host = ToolQueueHost::default();
+    let mut submissions = 0;
+    // What the grant of `child` runs with after a tool call of `parent` submitted to it.
+    let mut submit = async |parent, child: SessionId, target: &HarnessSessionTarget| {
+        submissions += 1;
+        let id = format!("submission-{submissions}");
+        let caller = ManagedCaller::Invocation {
+            session_id: parent,
+            plugin_id: "bcode.harness".into(),
+            invocation_id: id.clone(),
+        };
+        let call = ManagedSessionCall {
+            session_id: Some(child.into()),
+            parent_session_id: None,
+            assistance_destination_session_id: None,
+            harness: HarnessRequest {
+                schema_version: HARNESS_SCHEMA_VERSION,
+                request_id: id.clone(),
+                instance: instance.clone(),
+                kind: HarnessRequestKind::Submit {
+                    target: target.clone(),
+                    submission: HarnessSubmission {
+                        submission_id: id.clone(),
+                        attempt_id: format!("{id}-attempt"),
+                        session_id: child.to_string(),
+                        generation: 1,
+                        text: "delegated work".into(),
+                        placement: HarnessPlacement::NextTurn,
+                    },
+                },
+            },
+        };
+        host.install(&state, &caller, &call)
+            .await
+            .unwrap()
+            .expect("delegated grant installed");
+        host.live.lock().await[&child].admitted_permission_mode
+    };
+    let modes = || [second, third].map(|session| crate::permission_mode::current(&state, session));
+    let (bypass, enforce) = (TurnPermissionMode::Bypass, TurnPermissionMode::Enforce);
+
+    for leaving in [first, second] {
+        crate::permission_mode::set(&state, first, bypass).await;
+        install_parent_turn(&state, first, bypass).await;
+        assert_eq!(submit(first, second, &second_target).await, bypass);
+        assert_eq!(submit(second, third, &third_target).await, bypass);
+        assert_eq!(modes(), [bypass, bypass]);
+        // Whoever leaves takes everyone below along at once, and for what they start next.
+        crate::permission_mode::set(&state, leaving, enforce).await;
+        assert_eq!(modes(), [enforce, enforce]);
+        assert_eq!(submit(second, third, &third_target).await, enforce);
+        assert_eq!(modes(), [enforce, enforce]);
+    }
+    drop(state);
+    host.shutdown().await;
 }
 
 #[tokio::test]
