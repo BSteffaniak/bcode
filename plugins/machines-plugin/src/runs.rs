@@ -41,6 +41,7 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 const CANCEL_LIMIT: Duration = Duration::from_mins(1);
 /// How long the last output of a command that was ended may take.
 const LAST_OUTPUT: Duration = Duration::from_secs(5);
+const BROKE_OFF: &str = "the connection broke, and nobody knows how much of it arrived";
 /// The exit status when Bcode fails, and not the command. OpenSSH has the same.
 pub const FAILED: u8 = 255;
 /// The exit status when nobody reads what a command prints any more, as if that signal had ended it.
@@ -129,7 +130,8 @@ impl Input {
                 Ok(Some(feeder)) => break feeder,
                 // It ended, or reads nothing.
                 Ok(None) => std::future::pending().await,
-                Err(_) => {
+                Err(Unfed::Broke) => return BROKE_OFF.to_owned(),
+                Err(Unfed::Again) => {
                     failures += 1;
                     tokio::time::sleep(pause(failures)).await;
                 }
@@ -150,7 +152,7 @@ impl Input {
         match feeder.wait().await {
             // It succeeds also when the command does not want all of it.
             Ok(status) if status.success() => std::future::pending().await,
-            Ok(_) => "the connection broke, and nobody knows how much of it arrived".to_owned(),
+            Ok(_) => BROKE_OFF.to_owned(),
             Err(error) => error.to_string(),
         }
     }
@@ -220,6 +222,14 @@ enum Broke {
     Lost,
 }
 
+/// Why a command got no input over a connection.
+enum Unfed {
+    /// Nothing was sent, so another one does as well.
+    Again,
+    /// An earlier one began to, and nobody knows how much arrived.
+    Broke,
+}
+
 impl Run<'_> {
     fn note(&self, text: &str) {
         eprintln!("{}: {text}", self.machine.name);
@@ -234,9 +244,9 @@ impl Run<'_> {
     }
 
     /// A connection whose input the command gets. None when it does not want any.
-    async fn feeder(&self) -> Result<Option<Child>, String> {
-        let reach = self.provider.reach(&self.machine.id, false).await?;
-        let failed = |error: std::io::Error| format!("could not run {}: {error}", reach.program);
+    async fn feeder(&self) -> Result<Option<Child>, Unfed> {
+        let reach = self.provider.reach(&self.machine.id, false).await;
+        let reach = reach.map_err(|_| Unfed::Again)?;
         let feeds = script(&format!("feed_run {}", self.id));
         let mut child = tokio::process::Command::new(&reach.program)
             .args(&reach.args)
@@ -246,27 +256,33 @@ impl Run<'_> {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(failed)?;
-        let mut told = String::new();
-        if let Some(output) = child.stdout.take() {
+            .map_err(|_| Unfed::Again)?;
+        if let (Some(output), Some(input)) = (child.stdout.take(), &mut child.stdin) {
             let mut output = BufReader::new(output);
             // Whoever signs in may say something before.
-            let is_ready = async {
-                while !told.ends_with("ready\n") {
-                    told.clear();
-                    if output.read_line(&mut told).await.map_err(failed)? == 0 {
-                        return Ok(false);
+            let is_open = async {
+                let mut told = String::new();
+                while output.read_line(&mut told).await.is_ok_and(|size| size > 0) {
+                    if told.ends_with("begun\n") {
+                        return Err(Unfed::Broke);
+                    } else if told.ends_with("open\n") {
+                        return Ok(true);
+                    } else if told.ends_with("ready\n") && input.write_all(b"go\n").await.is_err() {
+                        break;
                     }
+                    told.clear();
                 }
-                Ok::<_, String>(true)
+                Ok(false)
             };
-            let is_ready = tokio::time::timeout(REACHED, is_ready).await;
-            if is_ready.map_err(|_| "it does not answer".to_owned())?? {
+            let is_open = tokio::time::timeout(REACHED, is_open).await;
+            if is_open.map_err(|_| Unfed::Again)?? {
                 return Ok(Some(child));
             }
         }
-        let status = child.wait().await.map_err(failed)?;
-        (status.success().then_some(None)).ok_or_else(|| "the connection broke".to_owned())
+        match child.wait().await {
+            Ok(status) if status.success() => Ok(None),
+            _ => Err(Unfed::Again),
+        }
     }
 
     /// Start it unless it was, and show what it prints until it ends. Returns its exit status.

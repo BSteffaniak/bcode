@@ -14,7 +14,8 @@ bytes() { wc -c 2>/dev/null <"$1" || echo 0; }
 # with all that it started.
 apart() {
     if command -v setsid >/dev/null 2>&1; then exec setsid "$@"; fi
-    exec perl -e 'use POSIX; POSIX::setsid(); exec @ARGV or exit 127' "$@"
+    # It would complain about a locale that is not there.
+    exec env PERL_BADLANG=0 perl -e 'use POSIX; POSIX::setsid(); delete $ENV{PERL_BADLANG}; exec @ARGV or exit 127' "$@"
 }
 
 # Notes that this shell follows, and has $1 bytes of the output and $2 of the errors. At once, as whoever
@@ -104,7 +105,8 @@ see_to() {
             if env --default-signal=INT,QUIT true 2>/dev/null; then
                 exec env --default-signal=INT,QUIT "$@"
             elif command -v perl >/dev/null 2>&1; then
-                exec perl -e "\$SIG{INT} = \$SIG{QUIT} = q(DEFAULT); exec @ARGV or exit 127" "$@"
+                exec env PERL_BADLANG=0 perl -e "\$SIG{INT} = \$SIG{QUIT} = q(DEFAULT);
+                    delete \$ENV{PERL_BADLANG}; exec @ARGV or exit 127" "$@"
             fi
             exec "$@"' sh "$1" "$uses"
     ) <in >out 2>err &
@@ -289,7 +291,9 @@ end_run() {
     done
 }
 
-# Gives this input to the command $1, which may be about to begin. Says "ready" when it takes it.
+# Gives this input to the command $1, which may be about to begin. Says "ready" when it can take it, and
+# "open" once it does, after a first line that is not for the command. The command takes the end of that for
+# the end of all, so nobody can begin a second time: "begun" says that somebody did.
 feed_run() {
     # Not before it has opened its input. It may also be gone already.
     try=0
@@ -299,8 +303,14 @@ feed_run() {
         [ $try -lt 300 ] || return 1
         pause 0.1
     done
+    [ ! -e "$runs/$1/in.begun" ] || {
+        echo begun
+        return 1
+    }
+    echo ready
+    IFS= read -r _ || return 1
     # A command need not read all of it.
-    (trap '' PIPE; exec 4>"$runs/$1/in" && : >"$runs/$1/in.begun" && echo ready && cat >&4) 2>/dev/null
+    (trap '' PIPE; exec 4>"$runs/$1/in" && : >"$runs/$1/in.begun" && echo open && cat >&4) 2>/dev/null
     return 0
 }
 
