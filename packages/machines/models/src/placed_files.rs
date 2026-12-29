@@ -41,11 +41,7 @@ impl PlacedFile<'_> {
     fn is_same(&self) -> String {
         self.identity.map_or_else(
             || "cmp -s \"$f\" \"$t\"".to_owned(),
-            |identity| {
-                format!(
-                    "grep -qF -e \"$(cat \"$SIGN_IN_DIRECTORY/{identity}\")\" \"$t\" 2>/dev/null"
-                )
-            },
+            |identity| format!("grep -qF -f \"$SIGN_IN_DIRECTORY/{identity}\" \"$t\" 2>/dev/null"),
         )
     }
 

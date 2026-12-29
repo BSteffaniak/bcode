@@ -1,16 +1,20 @@
-//! What machines can have of Antigravity: its program and its model, and no sign-in.
+//! What machines can have of Antigravity: its program, its model, and a sign-in that was made on one.
 //!
-//! Google documents a sign-in in the system's keyring and one without a browser on a machine itself,
-//! and no way to move one: <https://antigravity.google/docs/cli/install>. Its terms restrict the use
-//! of the token outside its own programs: <https://antigravity.google/terms>.
+//! Google documents a sign-in in the system's keyring and one without a browser on a machine itself:
+//! <https://antigravity.google/docs/cli/install>. So nothing of this computer goes to a machine. Where
+//! no keyring is open, `agy` keeps its sign-in in a file. That one also works on other machines, at the
+//! same time, and each renews it by itself. Google does not say whether it allows this, and its terms
+//! restrict the use of the token outside its own programs: <https://antigravity.google/terms>. It is
+//! therefore only done when the user wants it, and only `agy` ever uses the token.
 use crate::AntigravityHarnessPlugin;
 use bcode_machine_models::{
     PlacedFile,
     agent::{
         self, AgentDescription, AgentProgram, FoundSignIn, FoundSignIns, PackRequest,
-        PackedSettings, PackedSignIn, SettingsRequest, SignInState,
+        PackedSettings, PackedSignIn, SettingsRequest, SignInState, SignInWay,
     },
     agent_check::{self, SignInCheck, SignInChecks},
+    agent_share::{self, SignInShare, SignInShares},
 };
 use bmux_plugin_sdk::author::{self, Call};
 use serde_json::{Value, json};
@@ -25,6 +29,12 @@ use std::{
 const HARNESS: &str = "antigravity";
 /// Below the home directory.
 const SETTINGS: &str = ".gemini/antigravity-cli/settings.json";
+/// Where a machine without an open keyring has the sign-in.
+const TOKEN: &str = "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified";
+/// How many bytes that may have. It has less than one KiB in version 1.6.5.
+const MOST: u64 = 16 * 1024;
+/// Whether somebody is signed in on a machine, as the program itself tells.
+const CHECK: &str = "agy login --status";
 /// How long the program may take to say whether somebody is signed in.
 const LIMIT: Duration = Duration::from_secs(8);
 
@@ -56,8 +66,8 @@ fn found(state: SignInState) -> FoundSignIn {
         harnesses: vec![HARNESS.to_owned()],
         state,
         reason: Some(
-            "Antigravity has no way to move it to a machine, and Google's terms restrict its use \
-             outside Antigravity"
+            "it is made on a machine itself, as Antigravity has no way to bring the one of this \
+             computer there"
                 .to_owned(),
         ),
         account: None,
@@ -67,6 +77,51 @@ fn found(state: SignInState) -> FoundSignIn {
         sign_in_there: Some("agy login --no-browser".to_owned()),
         ways: Vec::new(),
     }
+}
+
+/// Have a machine use the sign-in that was made on another one, which is in the file `shared`. That
+/// came from a machine, so that it is only taken when it is what `agy` writes.
+fn shared_sign_in(directory: &Path) -> author::Result<PackedSignIn> {
+    // Never with what is in it.
+    let unknown = || failed("the file is not the sign-in that Antigravity writes");
+    let text = std::fs::read_to_string(directory.join("shared")).map_err(|_| unknown())?;
+    if text.len() as u64 > MOST {
+        return Err(unknown());
+    }
+    let whole: Value = serde_json::from_str(&text).map_err(|_| unknown())?;
+    let part = |name: &str| whole["token"][name].as_str().filter(|part| is_token(part));
+    let (Some(_), Some(refresh)) = (part("access_token"), part("refresh_token")) else {
+        return Err(unknown());
+    };
+    // It stays the same when the rest is renewed.
+    std::fs::write(directory.join("refresh"), refresh).map_err(failed)?;
+    let file = PlacedFile {
+        name: "shared",
+        target: TOKEN,
+        identity: Some("refresh"),
+    };
+    let marker = format!("{TOKEN}-session");
+    Ok(PackedSignIn {
+        // An empty file beside it belongs to it. Whoever signed in there keeps both.
+        place: format!(
+            "set -e\numask 077\n(\n{}\n)\n\
+             if [ -e \"$SIGN_IN_DIRECTORY/shared.placed\" ] && [ ! -e \"{marker}\" ]; then\n\
+             : >\"{marker}\"\nfi\n",
+            file.place()
+        ),
+        remove: format!(
+            "(\n{}\n) || exit 1\nif [ ! -e \"{TOKEN}\" ]; then rm -f \"{marker}\"; fi\n",
+            file.remove()
+        ),
+        check: Some(format!("command -v agy >/dev/null 2>&1 || exit 3\n{CHECK}")),
+        renew_by: None,
+    })
+}
+
+/// Whether this can be part of a token. Nothing else is searched for or written there.
+fn is_token(text: &str) -> bool {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte);
+    !text.is_empty() && text.bytes().all(plain)
 }
 
 /// Write the model, which is all that machines get of the settings.
@@ -125,11 +180,13 @@ impl agent::v1::AgentSignIn for AntigravityHarnessPlugin {
     fn pack(
         &self,
         _cx: &Call,
-        _request: PackRequest,
+        request: PackRequest,
     ) -> impl Future<Output = author::Result<PackedSignIn>> + Send {
-        ready(Err(failed(
-            "the sign-in of Antigravity cannot be used on a machine",
-        )))
+        ready(if request.way == SignInWay::Copy {
+            shared_sign_in(Path::new(&request.directory))
+        } else {
+            Err(failed("Antigravity can only use a copy on a machine"))
+        })
     }
 
     fn settings(
@@ -150,7 +207,20 @@ impl agent_check::v1::AgentSignInCheck for AntigravityHarnessPlugin {
         ready(Ok(SignInChecks {
             checks: vec![SignInCheck {
                 name: HARNESS.to_owned(),
-                check: "agy login --status".to_owned(),
+                check: CHECK.to_owned(),
+            }],
+        }))
+    }
+}
+
+impl agent_share::v1::AgentSignInShare for AntigravityHarnessPlugin {
+    fn shares(&self, _cx: &Call) -> impl Future<Output = author::Result<SignInShares>> + Send {
+        ready(Ok(SignInShares {
+            shares: vec![SignInShare {
+                name: HARNESS.to_owned(),
+                file: TOKEN.to_owned(),
+                most: MOST,
+                risk: "Google does not say whether it allows that".to_owned(),
             }],
         }))
     }
@@ -176,9 +246,88 @@ mod tests {
             std::fs::rename(&new, &program).expect("program");
             assert_eq!(state(&program).await, expected);
         }
-        // Nothing is offered, and the user is told how to sign in there.
+        // Nothing of this computer is offered, and the user is told how to sign in there.
         let told = found(SignInState::SignedIn);
         assert!(told.ways.is_empty() && told.sign_in_there.is_some());
+    }
+
+    const SIGN_IN: &str = r#"{"token":{"access_token":"ya29.a-1_b","refresh_token":"1//0c-d_e","expiry":"2026-01-01T00:00:00Z"}}"#;
+
+    /// Run one of the scripts as a machine does.
+    fn run(home: &Path, pack: &Path, script: &str) {
+        let status = std::process::Command::new("sh")
+            .args(["-c", script])
+            .env("HOME", home)
+            .env("SIGN_IN_DIRECTORY", pack)
+            .status();
+        assert!(status.expect("shell").success(), "{script}");
+    }
+
+    #[test]
+    fn a_sign_in_of_a_machine_is_placed_and_taken_back_on_others() {
+        let home = tempfile::tempdir().expect("directory");
+        let pack = tempfile::tempdir().expect("directory");
+        let (home, pack) = (home.path(), pack.path());
+        std::fs::write(pack.join("shared"), SIGN_IN).expect("shared");
+        let packed = shared_sign_in(pack).expect("packed");
+        for script in [&packed.place, &packed.remove] {
+            assert!(!script.contains("ya29") && !script.contains("1//0c"));
+        }
+        let token = home.join(TOKEN.strip_prefix("$HOME/").expect("below it"));
+        let marker = token.with_file_name("antigravity-oauth-token-unified-session");
+        let read = || std::fs::read_to_string(&token).ok();
+        run(home, pack, &packed.place);
+        run(home, pack, &packed.place);
+        assert_eq!(read().as_deref(), Some(SIGN_IN));
+        for file in [&token, &marker] {
+            let mode = std::fs::metadata(file).expect("file").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // `agy` renewed it, so that it is still the same.
+        std::fs::write(&token, SIGN_IN.replace("ya29.a", "ya29.z")).expect("renewed");
+        run(home, pack, &packed.remove);
+        assert!(read().is_none() && !marker.exists());
+
+        // Somebody signed in there, before or after.
+        let own = SIGN_IN.replace("1//0c", "1//0x");
+        for is_before in [true, false] {
+            if !is_before {
+                run(home, pack, &packed.place);
+            }
+            std::fs::create_dir_all(token.parent().expect("directory")).expect("directory");
+            std::fs::write(&token, &own).expect("own");
+            std::fs::write(&marker, "").expect("own");
+            if is_before {
+                run(home, pack, &packed.place);
+            }
+            run(home, pack, &packed.remove);
+            assert_eq!(read().as_deref(), Some(&*own));
+            assert!(marker.exists());
+            std::fs::remove_file(&token).expect("removed");
+            std::fs::remove_file(&marker).expect("removed");
+        }
+    }
+
+    #[test]
+    fn only_what_antigravity_writes_is_taken_from_a_machine() {
+        let pack = tempfile::tempdir().expect("directory");
+        let quoted = SIGN_IN.replace("1//0c-d_e", "$(touch x)");
+        let large = format!("{SIGN_IN}{}", " ".repeat(20_000));
+        for text in [
+            "",
+            "secret-text",
+            "{}",
+            r#"{"token":"secret-text"}"#,
+            r#"{"token":{"access_token":"secret-text"}}"#,
+            r#"{"token":{"access_token":"secret-text","refresh_token":""}}"#,
+            &quoted,
+            &large,
+        ] {
+            std::fs::write(pack.path().join("shared"), text).expect("shared");
+            let error = shared_sign_in(pack.path()).expect_err("refused");
+            assert!(!format!("{error:?}").contains("secret-text"));
+        }
+        assert!(!pack.path().join("refresh").exists());
     }
 
     #[test]

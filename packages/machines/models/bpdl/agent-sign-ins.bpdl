@@ -195,3 +195,35 @@ interface agent-sign-in-check {
     /// The checks of the plugin's sign-ins.
     command checks() -> sign-in-checks;
 }
+
+/// Using a sign-in that was made on one machine on others too, for those of `agent-sign-in` that are
+/// made there and that work in several places at once. A plugin without it has none.
+///
+/// Whoever keeps such a file asks `pack` of `agent-sign-in` for the way `copy`, with a directory that
+/// has it under the name `shared`. Both the first time and later, `pack` fails unless that is what the
+/// agent writes, as a machine may send anything. Nothing in it is run.
+@capability(SIGN_INS)
+@interface-version(1)
+interface agent-sign-in-share {
+    /// Where the agent keeps one on a machine.
+    record sign-in-share {
+        /// The name of the sign-in, as `agent-sign-in` tells it.
+        name: string,
+        /// The path of its file there, as it stands between double quotes in a shell, such as
+        /// `$HOME/.agent/key`.
+        file: string,
+        /// How many bytes that may have.
+        most: u64,
+        /// What using it on several machines risks, in one sentence.
+        risk: string,
+    }
+
+    /// Those that can be used so.
+    record sign-in-shares {
+        /// Each once.
+        shares: list<sign-in-share>,
+    }
+
+    /// What can be used on other machines of the same user.
+    command shares() -> sign-in-shares;
+}

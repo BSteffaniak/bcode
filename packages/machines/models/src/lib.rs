@@ -138,6 +138,9 @@ pub use agent_bpdl::agent_sign_in as agent;
 /// The same of `agent-sign-in-check/v1`.
 pub use agent_bpdl::agent_sign_in_check as agent_check;
 
+/// The same of `agent-sign-in-share/v1`.
+pub use agent_bpdl::agent_sign_in_share as agent_share;
+
 /// The contract of whoever knows the user's accounts here and on machines, generated from
 /// `bpdl/accounts.bpdl`.
 #[allow(
@@ -288,6 +291,11 @@ mod tests {
             "agent-sign-in-check",
             crate::agent_check::SERVICE_CONTRACT,
             "79a995f6a7b128078bb31b36ae27ab746ee3c85250c7bcfa88be7c5f458c091a",
+        ),
+        (
+            "agent-sign-in-share",
+            crate::agent_share::SERVICE_CONTRACT,
+            "72c5416219695b940a02a901da1fd2a906413cabd014e19758ec267021c31b90",
         ),
     ];
 
