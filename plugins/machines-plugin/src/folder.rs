@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
-    io::Write as _,
+    io::{ErrorKind, Write as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -50,6 +50,9 @@ pub struct State {
     /// Files that are not taken, as they look like secrets, and repositories within the folder that are
     /// not its own.
     pub held_back: Vec<String>,
+    /// Files that look like secrets and are gone from the folder, but not from the last commit, which machines
+    /// get as well.
+    pub committed: Vec<String>,
     /// The commit that is checked out, and the name of its branch.
     head: Option<String>,
     branch: Option<String>,
@@ -82,17 +85,42 @@ struct Entry {
 }
 
 impl Entry {
+    /// None when a folder's state cannot have it, such as another repository.
+    fn of(mode: &str, object: &str) -> Option<Self> {
+        let is_mode = matches!(mode, NOTHING | "100644" | "100755" | "120000");
+        (is_mode && is_object(object)).then(|| Self {
+            mode: mode.to_owned(),
+            object: object.to_owned(),
+        })
+    }
+
     fn is_there(&self) -> bool {
         self.mode != NOTHING
     }
+}
+
+fn is_object(name: &str) -> bool {
+    matches!(name.len(), 40 | 64) && name.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// What became of changed files that were brought back.
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct Brought {
     pub written: Vec<String>,
-    /// Those that differ here from what was taken, with where the other version is.
-    pub conflicts: BTreeMap<String, PathBuf>,
+    /// Those that differ here from what was taken, with where the machine's version is, unless it has none.
+    pub conflicts: BTreeMap<String, Option<PathBuf>>,
+    /// Those that could not be written, with the reason. They are as they were.
+    pub failed: BTreeMap<String, String>,
+}
+
+/// What a machine tells of a folder after a command.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Noted {
+    pub state: String,
+    /// Only to tell of. What is brought back is found out here.
+    pub changed: Vec<Changed>,
+    /// Repositories that came to be there, which stay there.
+    pub left: Vec<String>,
 }
 
 /// A folder here, with its store.
@@ -297,7 +325,8 @@ impl Folder {
             )
             .trim_start_matches(['-', '.'])
             .to_owned();
-        let name = if matches!(&*name, "" | "git" | "tree") {
+        // Beside these, also on a disk that takes `Git` for the same.
+        let name = if matches!(&*name.to_lowercase(), "" | "git" | "tree") {
             format!("{name}-folder")
         } else {
             name
@@ -400,12 +429,10 @@ impl Folder {
             files.check_size()?;
         }
         // The repository may have dropped what an earlier state shares with it.
-        let tree = self.write_tree(&files).or_else(|_| {
-            let _ = fs::remove_file(self.store.join("git/index"));
-            self.write_tree(&files)
+        let id = self.write_state(&files).or_else(|_| {
+            self.forget_index();
+            self.write_state(&files)
         })?;
-        let state = self.states(&["commit-tree", &tree, "-m", "folder"], b"")?;
-        let id = line(state).ok_or("git wrote no state")?;
         self.states(&["update-ref", "refs/states/now", &id], b"")?;
         // Now and then it packs what became many files. The state is there without that too.
         let packs = ["-c", "gc.autoDetach=false", "gc", "--auto", "--quiet"];
@@ -414,13 +441,38 @@ impl Folder {
         let branch = reads(&self.top, &["symbolic-ref", "-q", "--short", "HEAD"]);
         files.held_back.sort_unstable();
         files.held_back.dedup();
+        let committed = reads(&self.top, &["ls-tree", "-r", "-z", "--name-only", "HEAD"]);
+        let mut committed = paths(&committed.unwrap_or_default())?;
+        committed.retain(|path| looks_secret(path) && !files.taken.contains(path));
         Ok(State {
             id,
             held_back: files.held_back,
+            committed,
             head: head.ok().and_then(line),
             branch: branch.ok().and_then(line),
             excludes: self.excludes(),
         })
+    }
+
+    /// So that every file is read again, and stored if nothing has it any more.
+    fn forget_index(&self) {
+        let _ = fs::remove_file(self.store.join("git/index"));
+    }
+
+    /// Fails when something of the state is missing, which Git does not notice by itself.
+    fn write_state(&self, files: &Files) -> Result<String, String> {
+        let tree = self.write_tree(files)?;
+        let state = self.states(&["commit-tree", &tree, "-m", "folder"], b"")?;
+        let state = line(state).ok_or("git wrote no state")?;
+        let all = ["rev-list", "--objects", "--missing=print", &state];
+        let all = self.states(&all, b"")?;
+        if all
+            .split(|byte| *byte == b'\n')
+            .any(|one| one.starts_with(b"?"))
+        {
+            return Err("something of the state is missing".to_owned());
+        }
+        Ok(state)
     }
 
     fn write_tree(&self, files: &Files) -> Result<String, String> {
@@ -486,7 +538,7 @@ impl Folder {
     /// What `put_state` gets there: the command, and its input.
     ///
     /// # Errors
-    /// When Git cannot pack it.
+    /// When Git cannot pack it, as the repository dropped something of it since. Taking the state again helps.
     pub fn put(&self, state: &State, known: Option<&str>) -> Result<(String, Vec<u8>), String> {
         let pack = |head: Option<&str>, known: Option<&str>| {
             // Its history stays here.
@@ -503,7 +555,8 @@ impl Folder {
         let (packed, head, known) = [(head, known), (None, known), (head, None)]
             .into_iter()
             .find_map(|(head, known)| Some((pack(head, known).ok()?, head, known)))
-            .map_or_else(|| Ok((pack(None, None)?, None, None)), Ok::<_, String>)?;
+            .map_or_else(|| Ok((pack(None, None)?, None, None)), Ok::<_, String>)
+            .inspect_err(|_| self.forget_index())?;
         let words = [
             &*self.place,
             &self.name,
@@ -519,80 +572,297 @@ impl Folder {
         Ok((command, input))
     }
 
-    /// Bring files that were changed on a machine since a state was taken. `pack` has what they are now.
-    /// One that is not as it was taken stays as it is, and what the machine has is put beside the store.
+    /// Bring the files that a machine changed since a state was taken. `pack` has what `after` has and `state`
+    /// lacks. A file that is not as it was taken stays as it is, and what the machine has is put beside the
+    /// store.
+    ///
+    /// The machine may send anything. So only Git's own look at what arrived tells what changed, and nothing
+    /// is used that is neither in the pack nor in the state.
     ///
     /// # Errors
-    /// When one cannot be read or written. Those before it are.
-    pub fn bring(&self, changed: &[Changed], pack: &[u8], name: &str) -> Result<Brought, String> {
-        self.states(&["index-pack", "--stdin", "--fix-thin"], pack)?;
+    /// When what it sent is not in order. Nothing was changed then.
+    pub fn bring(&self, state: &str, after: &str, pack: &[u8]) -> Result<Brought, String> {
+        if state == after {
+            return Ok(Brought::default());
+        }
+        let received = tempfile::Builder::new()
+            .prefix("received-")
+            .tempdir_in(&self.store)
+            .map_err(|error| format!("{}: {error}", self.store.display()))?;
+        let received = Received::of(received, pack)?;
+        let changed = received.changed(&self.store, state, after)?;
         let mut brought = Brought::default();
+        let mut beside = None;
         // What makes place for others goes first.
         let (gone, new): (Vec<_>, Vec<_>) = changed.iter().partition(|one| !one.after.is_there());
         for one in gone.into_iter().chain(new) {
-            check_path(&one.path)?;
-            let is_free = is_within(&self.top, &one.path, &mut BTreeMap::new());
-            if is_free && self.is_as(&one.path, &one.after)? {
-                continue;
+            let content = if one.after.is_there() {
+                Some(received.git(&["cat-file", "blob", &one.after.object], b"")?)
+            } else {
+                None
+            };
+            let path = one.path.clone();
+            match self.replace(one, content.as_deref()) {
+                Ok(Replaced::Already) => {}
+                Ok(Replaced::Done) => brought.written.push(path),
+                Err(error) => drop(brought.failed.insert(path, error)),
+                Ok(Replaced::Differs) => {
+                    let other =
+                        content.map(|content| self.put_beside(&mut beside, &path, &content));
+                    match other.transpose() {
+                        Ok(other) => drop(brought.conflicts.insert(path, other)),
+                        Err(error) => drop(brought.failed.insert(path, error)),
+                    }
+                }
             }
-            if is_free && self.is_as(&one.path, &one.before)? {
-                self.write(&self.top.join(&one.path), &one.after)?;
-                brought.written.push(one.path.clone());
-                continue;
-            }
-            let beside = self.store.join("other").join(name).join(&one.path);
-            if one.after.is_there() {
-                self.write(&beside, &one.after)?;
-            }
-            brought.conflicts.insert(one.path.clone(), beside);
         }
         Ok(brought)
     }
 
+    /// Keep the machine's version of a file apart from the user's. `directory` is a new one for all of them.
+    fn put_beside(
+        &self,
+        directory: &mut Option<(PathBuf, usize)>,
+        path: &str,
+        content: &[u8],
+    ) -> Result<PathBuf, String> {
+        let (directory, count) = directory.get_or_insert_with(|| {
+            let new = uuid::Uuid::new_v4().simple().to_string();
+            (self.store.join("other").join(new), 0)
+        });
+        *count += 1;
+        // Never a link, and never a name that means something.
+        let name = path.rsplit('/').next().unwrap_or_default();
+        let name = name.replace(
+            |one: char| !one.is_alphanumeric() && !"._-".contains(one),
+            "-",
+        );
+        let name: String = name.chars().take(60).collect();
+        let file = directory.join(format!("{count}-{name}"));
+        fs::create_dir_all(directory)
+            .and_then(|()| write_new(&file, content, true))
+            .map_err(|error| format!("{}: {error}", file.display()))?;
+        Ok(file)
+    }
+
     /// Whether the folder has this under a path now.
-    fn is_as(&self, path: &str, entry: &Entry) -> Result<bool, String> {
-        let full = self.top.join(path);
-        let Ok(file) = fs::symlink_metadata(&full) else {
-            return Ok(!entry.is_there());
+    fn is_as(&self, full: &Path, entry: &Entry) -> Result<bool, String> {
+        let failed = |error: std::io::Error| format!("{}: {error}", full.display());
+        let file = match fs::symlink_metadata(full) {
+            Ok(file) => file,
+            Err(error) if is_absent(&error) => return Ok(!entry.is_there()),
+            Err(error) => return Err(failed(error)),
         };
-        if !entry.is_there() || file.is_dir() {
+        if !entry.is_there() || !(file.is_file() || file.is_symlink()) {
             return Ok(false);
         }
         let content = if file.is_symlink() {
-            let to = fs::read_link(&full).map_err(|error| format!("{path}: {error}"))?;
+            let to = fs::read_link(full).map_err(failed)?;
             to.into_os_string().into_encoded_bytes()
         } else {
-            fs::read(&full).map_err(|error| format!("{path}: {error}"))?
+            fs::read(full).map_err(failed)?
         };
         let object = self.states(&["hash-object", "--stdin"], &content)?;
         Ok(line(object).as_deref() == Some(&entry.object) && mode(&file) == entry.mode)
     }
 
-    fn write(&self, to: &Path, entry: &Entry) -> Result<(), String> {
+    /// Have a file as it is after a change, if it is still as before. Somebody may write it meanwhile.
+    fn replace(&self, one: &Changed, content: Option<&[u8]>) -> Result<Replaced, String> {
+        let to = self.top.join(&one.path);
         let failed = |error: std::io::Error| format!("{}: {error}", to.display());
-        if !entry.is_there() {
-            return fs::remove_file(to).map_err(failed);
+        if !is_within(&self.top, &one.path, &mut BTreeMap::new()) {
+            return Ok(Replaced::Differs);
+        }
+        if self.is_as(&to, &one.after)? {
+            return Ok(Replaced::Already);
+        }
+        if !self.is_as(&to, &one.before)? {
+            return Ok(Replaced::Differs);
         }
         let above = to.parent().ok_or("a file without a directory")?;
-        fs::create_dir_all(above).map_err(failed)?;
-        let content = self.states(&["cat-file", "blob", &entry.object], b"")?;
-        // Whoever reads it meanwhile sees the one before.
-        let new = above.join(format!(".bcode-{}", uuid::Uuid::new_v4().simple()));
-        let written = if entry.mode == "120000" {
-            link(&content, &new)
-        } else {
-            fs::write(&new, content).and_then(|()| run_by_all(&new, entry.mode == "100755"))
+        let aside = above.join(format!(".bcode-{}", uuid::Uuid::new_v4().simple()));
+        let Some(content) = content else {
+            // Whoever wrote it just now has it aside, and gets it back.
+            fs::rename(&to, &aside).map_err(failed)?;
+            if self.is_as(&aside, &one.before)? {
+                fs::remove_file(&aside).map_err(failed)?;
+                self.remove_empty(above);
+                return Ok(Replaced::Done);
+            }
+            place_new(&aside, &to).map_err(|error| {
+                format!("{}: {error}; it is in {}", to.display(), aside.display())
+            })?;
+            return Ok(Replaced::Differs);
         };
-        written
-            .and_then(|()| fs::rename(&new, to))
-            .map_err(|error| {
-                let _ = fs::remove_file(&new);
-                failed(error)
-            })
+        match fs::create_dir_all(above) {
+            Ok(()) => {}
+            // A file is where the directory was.
+            Err(_) if !above.is_dir() => return Ok(Replaced::Differs),
+            Err(error) => return Err(failed(error)),
+        }
+        let before = fs::symlink_metadata(&to).ok();
+        let prepared = if one.after.mode == "120000" {
+            link(content, &aside)
+        } else {
+            write_new(&aside, content, before.is_some())
+                .and_then(|()| permit(&aside, before.as_ref(), one.after.mode == "100755"))
+        };
+        let placed = prepared.map_err(failed).and_then(|()| {
+            // As late as this can be.
+            if !self.is_as(&to, &one.before)? {
+                return Ok(Replaced::Differs);
+            }
+            let placed = if one.before.is_there() {
+                fs::rename(&aside, &to)
+            } else {
+                place_new(&aside, &to)
+            };
+            match placed {
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(Replaced::Differs),
+                placed => placed.map(|()| Replaced::Done).map_err(failed),
+            }
+        });
+        if !matches!(placed, Ok(Replaced::Done)) {
+            let _ = fs::remove_file(&aside);
+        }
+        placed
+    }
+
+    /// Directories that only a removed file was in go with it, as Git does it.
+    fn remove_empty(&self, from: &Path) {
+        for directory in from.ancestors() {
+            // One that is not empty stays.
+            if directory == self.top || fs::remove_dir(directory).is_err() {
+                return;
+            }
+        }
     }
 }
 
-/// A machine may send anything. A path must not lead out of the folder, or into its repository.
+/// What became of a file.
+enum Replaced {
+    Done,
+    /// Somebody else had the same change.
+    Already,
+    /// It is not as it was taken.
+    Differs,
+}
+
+fn is_absent(error: &std::io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+/// Write a file that is not there yet, for the user alone where others may not know of it.
+fn write_new(file: &Path, content: &[u8], is_private: bool) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if is_private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = is_private;
+    options.open(file)?.write_all(content)
+}
+
+/// Give a file its name, unless something has it.
+fn place_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::hard_link(from, to) {
+        Ok(()) => fs::remove_file(from),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(error),
+        // A disk without such links.
+        Err(_) if fs::symlink_metadata(to).is_err() => fs::rename(from, to),
+        Err(error) => Err(error),
+    }
+}
+
+/// What a machine sent, in a repository of its own, where nothing of the user's is found.
+struct Received {
+    directory: tempfile::TempDir,
+    objects: BTreeSet<String>,
+}
+
+impl Received {
+    fn of(directory: tempfile::TempDir, pack: &[u8]) -> Result<Self, String> {
+        let mut received = Self {
+            directory,
+            objects: BTreeSet::new(),
+        };
+        received.git(&["init", "-q", "--bare"], b"")?;
+        // One that builds on what it does not have is refused: it could tell the machine what that is.
+        received.git(&["index-pack", "--stdin", "--fsck-objects"], pack)?;
+        let all = [
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname)",
+        ];
+        let all = String::from_utf8(received.git(&all, b"")?).unwrap_or_default();
+        received.objects = all.lines().map(str::to_owned).collect();
+        Ok(received)
+    }
+
+    fn git(&self, words: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+        let mut command = Command::new("git");
+        command
+            .arg("--git-dir")
+            .arg(self.directory.path())
+            .args(["-c", "core.protectHFS=true", "-c", "core.protectNTFS=true"])
+            .args(words)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        git(&mut command, input)
+    }
+
+    /// What differs between a state of the store and one that was sent, when all of it is in order.
+    fn changed(&self, store: &Path, state: &str, after: &str) -> Result<Vec<Changed>, String> {
+        let not_in_order = |what: &str| format!("what the machine sent is not in order: {what}");
+        if !is_object(after) || !self.objects.contains(after) {
+            return Err(not_in_order("the state is missing"));
+        }
+        let mut objects = store
+            .join("git/objects")
+            .into_os_string()
+            .into_encoded_bytes();
+        objects.push(b'\n');
+        let alternates = self.directory.path().join("objects/info/alternates");
+        fs::write(&alternates, objects)
+            .map_err(|error| format!("{}: {error}", alternates.display()))?;
+        let known = self.git(&["ls-tree", "-r", "-z", state], b"")?;
+        let known: BTreeSet<_> = (paths(&known)?.iter())
+            .filter_map(|entry| Some(entry.split_once('\t')?.0.rsplit(' ').next()?.to_owned()))
+            .collect();
+        let differs = ["diff-tree", "-r", "-z", "--no-renames", state, after];
+        let changed = differences(&self.git(&differs, b"")?)
+            .ok_or_else(|| not_in_order("it has more than files and links"))?;
+        let there = || changed.iter().filter(|one| one.after.is_there());
+        let all: BTreeSet<_> = there().map(|one| &*one.path).collect();
+        let mut entries = Vec::new();
+        for one in &changed {
+            let path = one.path.escape_debug();
+            check_path(&one.path)?;
+            let mut above = one.path.rmatch_indices('/').map(|(at, _)| &one.path[..at]);
+            if one.after.is_there() && above.any(|above| all.contains(above)) {
+                return Err(not_in_order(&format!("{path} is in a file")));
+            }
+            let object = &one.after.object;
+            if one.after.is_there() && !self.objects.contains(object) && !known.contains(object) {
+                return Err(not_in_order(&format!("{path} was not sent")));
+            }
+            if one.after.is_there() {
+                entries.extend(format!("{} {object}\t{}\0", one.after.mode, one.path).into_bytes());
+            }
+        }
+        if all.len() != there().count() {
+            return Err(not_in_order("a file is there twice"));
+        }
+        // Git knows more names that some disk takes for `.git`.
+        self.git(&["update-index", "-z", "--index-info"], &entries)
+            .map_err(|error| not_in_order(&error))?;
+        Ok(changed)
+    }
+}
+
+/// A path must not lead out of the folder, or into its repository.
 fn check_path(path: &str) -> Result<(), String> {
     let is_plain = |part: &str| {
         !matches!(part, "" | "." | "..")
@@ -627,15 +897,18 @@ fn link(to: &[u8], at: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(OsStr::from_bytes(to), at)
 }
 
+/// What the one before allowed others stays allowed, and nothing else.
 #[cfg(unix)]
-fn run_by_all(file: &Path, runs: bool) -> std::io::Result<()> {
+fn permit(file: &Path, before: Option<&fs::Metadata>, runs: bool) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
-    if !runs {
-        return Ok(());
-    }
-    // As whoever reads it may.
-    let mode = fs::metadata(file)?.permissions().mode();
-    fs::set_permissions(file, fs::Permissions::from_mode(mode | (mode & 0o444) >> 2))
+    let before = before.filter(|before| before.is_file());
+    let mode = match before {
+        Some(before) => before.permissions().mode() & 0o777,
+        None => fs::metadata(file)?.permissions().mode() & 0o777,
+    };
+    // Whoever reads it may run it.
+    let runs = if runs { (mode & 0o444) >> 2 } else { 0 };
+    fs::set_permissions(file, fs::Permissions::from_mode(mode & !0o111 | runs))
 }
 
 #[cfg(not(unix))]
@@ -649,34 +922,46 @@ fn link(_: &[u8], _: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn run_by_all(_: &Path, _: bool) -> std::io::Result<()> {
+fn permit(_: &Path, _: Option<&fs::Metadata>, _: bool) -> std::io::Result<()> {
     Ok(())
 }
 
-/// What `note_state` tells: the state, and what differs from the one before.
-pub fn noted(output: &str) -> Option<(String, Vec<Changed>)> {
-    use base64::Engine as _;
-    let told = |word: &str| output.lines().find_map(|line| line.strip_prefix(word));
-    let state = told("state ")?;
-    let is_id = !state.is_empty() && state.bytes().all(|byte| byte.is_ascii_hexdigit());
-    let changed = told("changed ")?;
-    let changed = base64::engine::general_purpose::STANDARD.decode(changed);
-    let changed = paths(&changed.ok()?).ok()?;
-    let each = changed.as_chunks::<2>().0.iter();
+/// What `git diff-tree -z` prints. None when that is not of files and links alone.
+fn differences(output: &[u8]) -> Option<Vec<Changed>> {
+    let all = paths(output).ok()?;
+    let (each, []) = all.as_chunks::<2>() else {
+        return None;
+    };
     // ":MODE MODE OBJECT OBJECT STATUS", and then the path.
-    let changed: Option<Vec<_>> = each
-        .map(|one| {
-            let mut facts = one[0].strip_prefix(':')?.split(' ').map(str::to_owned);
-            let (before, after) = (facts.next()?, facts.next()?);
-            let entry = |mode, object| Entry { mode, object };
+    each.iter()
+        .map(|[facts, path]| {
+            let facts: Vec<_> = facts.strip_prefix(':')?.split(' ').collect();
+            let [before, after, old, new, _] = facts[..] else {
+                return None;
+            };
             Some(Changed {
-                path: one[1].clone(),
-                before: entry(before, facts.next()?),
-                after: entry(after, facts.next()?),
+                path: path.clone(),
+                before: Entry::of(before, old)?,
+                after: Entry::of(after, new)?,
             })
         })
-        .collect();
-    is_id.then(|| Some((state.to_owned(), changed?)))?
+        .collect()
+}
+
+/// What `note_state` tells.
+pub fn noted(output: &str) -> Option<Noted> {
+    use base64::Engine as _;
+    let told = |word: &str| output.lines().find_map(|line| line.strip_prefix(word));
+    let list = |word: &str| {
+        let list = base64::engine::general_purpose::STANDARD.decode(told(word)?);
+        list.ok()
+    };
+    let state = told("state ").filter(|state| is_object(state))?;
+    Some(Noted {
+        state: state.to_owned(),
+        changed: differences(&list("changed ")?)?,
+        left: paths(&list("left ")?).ok()?,
+    })
 }
 
 #[cfg(all(test, unix))]

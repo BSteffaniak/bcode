@@ -56,21 +56,28 @@ head_of() (
         { [ -z "$2" ] || git update-ref "refs/heads/$2" "$1"; } && git read-tree "$1"
 )
 
+# The files that Git does not know, each on a line, where NUL stands for a line break. Another repository
+# is "NAME/".
+unknown() { states ls-files -z -o --exclude-standard | tr '\n\0' '\0\n'; }
+
 # Notes the folder $1 as it is now, after the state $2 was put there, under the name $3. Prints the state,
-# and then what differs, as Git tells it, in base64.
+# then what differs, as Git tells it, and the repositories that came to be there, both in base64.
 note_state() {
     at=$folders/$1
     umask 077
-    states add -A && tree=$(states write-tree) && state=$(states commit-tree "$tree" -m folder </dev/null) &&
+    states add -u && unknown | sed '/\/$/d' | tr '\n\0' '\0\n' | states update-index --add -z --stdin && tree=$(states write-tree) && state=$(states commit-tree "$tree" -m folder </dev/null) &&
         states update-ref "refs/states/after-$3" "$state" || return 1
     echo "state $state"
     printf 'changed '
     states diff-tree -r -z --no-renames "$2" "$state" | base64 | tr -d '\n'
+    printf '\nleft '
+    unknown | sed -n '/\/$/p' | tr '\n\0' '\0\n' | base64 | tr -d '\n'
     echo
 }
 
-# Prints a pack with what the state $3 of the folder $1 has and $2 does not.
+# Prints a pack with what the state $3 of the folder $1 has and $2 does not. It is whole by itself, as nothing
+# else is taken from here.
 pack_state() {
     at=$folders/$1
-    printf '%s\n^%s^{tree}\n' "$3" "$2" | states pack-objects -q --revs --thin --stdout
+    printf '%s\n^%s^{tree}\n' "$3" "$2" | states pack-objects -q --revs --stdout
 }

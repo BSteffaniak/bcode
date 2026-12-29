@@ -256,12 +256,60 @@ fn a_submodule_is_a_part_of_the_folder() {
     assert_eq!(has(&there, "part/new").as_deref(), Some("three"));
 }
 
+/// What a machine tells of its folder now, and what it sends of that.
+fn note(two: &Two, state: &State) -> (Noted, Vec<u8>) {
+    let place = two.folder().place;
+    let (done, told) = two.runs(&format!("note_state {place} {} run", state.id), b"");
+    let told = String::from_utf8(told).expect("text");
+    assert!(done, "{told}");
+    let noted = noted(&told).expect("read");
+    let (done, pack) = two.runs(
+        &format!("pack_state {place} {} {}", state.id, noted.state),
+        b"",
+    );
+    assert!(done);
+    (noted, pack)
+}
+
+fn bring(two: &Two, state: &State) -> Brought {
+    let (noted, pack) = note(two, state);
+    let brought = two.folder().bring(&state.id, &noted.state, &pack);
+    let brought = brought.expect("brought");
+    assert_eq!(brought.failed, BTreeMap::new());
+    brought
+}
+
+fn permissions(top: &Path, path: &str) -> u32 {
+    let file = fs::metadata(top.join(path)).expect("there");
+    file.permissions().mode() & 0o777
+}
+
+fn permit(top: &Path, path: &str, mode: u32) {
+    fs::set_permissions(top.join(path), fs::Permissions::from_mode(mode)).expect("mode");
+}
+
+/// All that begins with this in the folder, such as what was left of writing.
+fn left(top: &Path, begins: &str) -> usize {
+    let all = fs::read_dir(top).expect("read").flatten();
+    all.filter(|one| one.file_name().to_string_lossy().starts_with(begins))
+        .count()
+}
+
 #[test]
 fn what_changed_there_comes_back_without_replacing_what_changed_here() {
     let two = Two::new();
-    for path in ["formatted", "both", "same", "gone"] {
+    let top = two.top();
+    for path in [
+        "formatted",
+        "both",
+        "same",
+        "gone",
+        "alone/gone",
+        "gone-both",
+    ] {
         two.write(path, "before\n");
     }
+    permit(&top, "formatted", 0o600);
     // Only the user's own rules ignore this, and the machine knows them.
     two.write(".git/info/exclude", "*.log");
     let state = two.take();
@@ -276,74 +324,275 @@ fn what_changed_there_comes_back_without_replacing_what_changed_here() {
     ] {
         write(&there, path, "after\n");
     }
-    let runs = fs::Permissions::from_mode(0o700);
-    fs::set_permissions(there.join("new/made"), runs).expect("mode");
-    fs::remove_file(there.join("gone")).expect("removed");
-    let place = two.folder().place;
-    let (done, told) = two.runs(&format!("note_state {place} {} run", state.id), b"");
-    assert!(done);
-    let (after, changed) = noted(&String::from_utf8(told).expect("text")).expect("read");
-    let differs: BTreeSet<_> = changed.iter().map(|one| &*one.path).collect();
-    let wanted = ["both", "formatted", "gone", "new/made", "same"];
-    assert_eq!(differs, wanted.into());
+    permit(&there, "new/made", 0o700);
+    for path in ["gone", "alone/gone", "gone-both"] {
+        fs::remove_file(there.join(path)).expect("removed");
+    }
+    // Repositories stay there, with commits or without.
+    does(&there, &["init", "-q", "nested"]);
+    write(&there, "nested/file", "x");
+
+    let (noted, _) = note(&two, &state);
+    let differs: Vec<_> = noted.changed.iter().map(|one| &*one.path).collect();
+    let gone = ["alone/gone", "gone", "gone-both"];
+    assert_eq!(
+        differs,
+        [
+            gone[0],
+            "both",
+            "formatted",
+            gone[1],
+            gone[2],
+            "new/made",
+            "same"
+        ]
+    );
+    assert_eq!(noted.left, ["nested/"]);
 
     // Meanwhile somebody works here.
     two.write("both", "mine\n");
     two.write("same", "after\n");
-    let (done, pack) = two.runs(&format!("pack_state {place} {} {after}", state.id), b"");
-    assert!(done);
-    let brought = two.folder().bring(&changed, &pack, "run").expect("brought");
-    assert_eq!(brought.written, ["gone", "formatted", "new/made"]);
-    let top = two.top();
+    two.write("gone-both", "mine\n");
+    let brought = bring(&two, &state);
+    assert_eq!(
+        brought.written,
+        ["alone/gone", "gone", "formatted", "new/made"]
+    );
     assert_eq!(has(&top, "formatted").as_deref(), Some("after\n"));
+    assert_eq!(permissions(&top, "formatted"), 0o600);
     assert_eq!(has(&top, "both").as_deref(), Some("mine\n"));
-    assert_eq!(has(&top, "gone"), None);
-    let made = fs::metadata(top.join("new/made")).expect("made");
-    assert_eq!(made.permissions().mode() & 0o100, 0o100);
+    assert_eq!(has(&top, "gone-both").as_deref(), Some("mine\n"));
+    assert!(!top.join("gone").exists() && !top.join("alone").exists());
+    assert_eq!(permissions(&top, "new/made") & 0o100, 0o100);
+    assert_eq!(left(&top, ".bcode-"), 0);
     let conflicts: Vec<_> = brought.conflicts.iter().collect();
-    let [(path, other)] = conflicts[..] else {
+    let [(both, Some(other)), (gone, None)] = conflicts[..] else {
         panic!("{conflicts:?}");
     };
-    assert_eq!(
-        (
-            &**path,
-            has(Path::new("/"), other.to_str().expect("text")).as_deref()
-        ),
-        ("both", Some("after\n"))
-    );
+    assert_eq!([&**both, gone], ["both", "gone-both"]);
+    assert_eq!(fs::read(other).expect("kept"), b"after\n");
+
+    // A second time, there is nothing left to do.
+    let again = bring(&two, &state);
+    assert_eq!((again.written.len(), again.conflicts.len()), (0, 2));
 }
 
 #[test]
-fn a_machine_cannot_write_elsewhere() {
+fn a_file_and_a_directory_take_the_place_of_each_other() {
     let two = Two::new();
-    let outside = tempfile::tempdir().expect("directory");
-    symlink(outside.path(), two.top().join("away")).expect("link");
+    for path in ["file", "directory/a", "used/a", "mine"] {
+        two.write(path, "before");
+    }
     let state = two.take();
     let (there, _) = two.sent(&state, None);
-    write(&there, "evil", "x");
-    let place = two.folder().place;
-    let (_, told) = two.runs(&format!("note_state {place} {} run", state.id), b"");
-    let (after, changed) = noted(&String::from_utf8(told).expect("text")).expect("read");
-    let (_, pack) = two.runs(&format!("pack_state {place} {} {after}", state.id), b"");
-    for path in [
-        "../evil",
-        ".git/hooks/pre-commit",
-        "a/.GIT/config",
-        "/evil",
-        "",
-    ] {
-        let mut changed = changed.clone();
-        path.clone_into(&mut changed[0].path);
-        assert!(
-            two.folder().bring(&changed, &pack, "run").is_err(),
-            "{path}"
-        );
+    for path in ["directory", "used"] {
+        fs::remove_dir_all(there.join(path)).expect("removed");
+        write(&there, path, "a file");
     }
-    let mut changed = changed;
-    "away/evil".clone_into(&mut changed[0].path);
-    let brought = two.folder().bring(&changed, &pack, "run").expect("brought");
-    assert_eq!(brought.conflicts.len(), 1);
-    assert_eq!(fs::read_dir(outside.path()).expect("read").count(), 0);
+    for path in ["file", "mine"] {
+        fs::remove_file(there.join(path)).expect("removed");
+        write(&there, &format!("{path}/in"), "in a directory");
+    }
+    two.write("used/other", "mine");
+    two.write("mine", "changed");
+    let brought = bring(&two, &state);
+    let top = two.top();
+    assert_eq!(has(&top, "directory").as_deref(), Some("a file"));
+    assert_eq!(has(&top, "file/in").as_deref(), Some("in a directory"));
+    assert_eq!(has(&top, "used/other").as_deref(), Some("mine"));
+    assert_eq!(has(&top, "mine").as_deref(), Some("changed"));
+    let conflicts: Vec<_> = brought.conflicts.keys().collect();
+    assert_eq!(conflicts, ["mine", "mine/in", "used"]);
+}
+
+#[test]
+fn a_link_from_a_machine_leads_nowhere() {
+    let two = Two::new();
+    let outside = tempfile::tempdir().expect("directory");
+    let to = outside.path().to_str().expect("text");
+    symlink(to, two.top().join("away")).expect("link");
+    two.write("mine", "before");
+    two.write("within/file", "before");
+    let state = two.take();
+    let (there, _) = two.sent(&state, None);
+    // A file is where the link was, and links where files were.
+    fs::remove_file(there.join("away")).expect("removed");
+    write(&there, "away/evil", "x");
+    fs::remove_file(there.join("mine")).expect("removed");
+    symlink(to, there.join("mine")).expect("link");
+    write(&there, "within/file", "after");
+    // Here, the user changed one, and has a link to another place now.
+    two.write("mine", "changed");
+    fs::remove_dir_all(two.top().join("within")).expect("removed");
+    write(outside.path(), "file", "before");
+    symlink(to, two.top().join("within")).expect("link");
+    let brought = bring(&two, &state);
+    assert_eq!(brought.written, ["away", "away/evil"]);
+    let link = brought.conflicts["mine"].as_deref().expect("kept");
+    assert!(!link.is_symlink());
+    assert_eq!(fs::read(link).expect("kept"), to.as_bytes());
+    assert!(brought.conflicts.contains_key("within/file"));
+    assert_eq!(has(outside.path(), "file").as_deref(), Some("before"));
+    assert_eq!(fs::read_dir(outside.path()).expect("read").count(), 1);
+}
+
+#[test]
+fn a_machine_that_lies_changes_nothing() {
+    let two = Two::new();
+    two.write("secret/.env", "password");
+    let known: Vec<_> = (0..9000).map(|each| each.to_string()).collect();
+    let known = known.join(" ");
+    two.write("known", &known);
+    let state = two.take();
+    let (there, _) = two.sent(&state, None);
+    let top = two.top();
+    // Objects of the user's repository that no state has.
+    let object = |words: &[&str], input: &[u8]| {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(&top).args(words);
+        line(git(&mut command, input).expect("git")).expect("object")
+    };
+    let secret = object(&["hash-object", "-w", "--stdin"], b"password");
+    let at = there.parent().expect("directory").join("git");
+    let at = at.to_str().expect("text");
+    let made = |words: &[&str], input: &str| {
+        let mut command = Command::new("git");
+        command.args(["--git-dir", at]).args(words);
+        for who in ["AUTHOR", "COMMITTER"] {
+            command.env(format!("GIT_{who}_NAME"), "a");
+            command.env(format!("GIT_{who}_EMAIL"), "a@example.com");
+        }
+        git(&mut command, input.as_bytes()).expect("git")
+    };
+    let made_line = |words: &[&str], input: &str| line(made(words, input)).expect("object");
+    let evil = made_line(&["hash-object", "-w", "--stdin"], "evil");
+    let within = made_line(
+        &["mktree"],
+        &format!("100644 blob {evil}\tauthorized_keys\n"),
+    );
+    let zero = "\u{200c}";
+    let before = says(&top, &["status", "--porcelain", "--ignored"]);
+    let inside = format!("040000 tree {within}");
+    for (entries, reason) in [
+        (format!("{inside}\t.git"), "hasDotgit"),
+        (format!("{inside}\t.GIT"), "hasDotgit"),
+        (format!("{inside}\tgit~1"), "hasDotgit"),
+        (format!("{inside}\t.g{zero}it"), "hasDotgit"),
+        (format!("{inside}\t.."), "hasDotdot"),
+        (format!("100644 blob {evil}\ta\\b"), "no path of a file"),
+        (format!("120000 blob {evil}\ta\n{inside}\ta"), "duplicate"),
+        (
+            format!("160000 commit {}\tmodule", "1".repeat(40)),
+            "more than files",
+        ),
+        (format!("100644 blob {secret}\tfound"), "found was not sent"),
+    ] {
+        // One that is in order comes with each, and is not written either.
+        let entries = format!("100644 blob {evil}\tfirst\n{entries}\n");
+        let tree = made_line(&["mktree", "--missing"], &entries);
+        let after = made_line(&["commit-tree", &tree, "-m", "x"], "");
+        let wants = format!("{after}\n{tree}\n{evil}\n{within}\n");
+        let all = made(&["pack-objects", "-q", "--stdout"], &wants);
+        let error = two
+            .folder()
+            .bring(&state.id, &after, &all)
+            .expect_err(reason);
+        assert!(error.contains(reason), "{entries}: {error}");
+    }
+    assert_eq!(says(&top, &["status", "--porcelain", "--ignored"]), before);
+    assert!(!top.join("first").exists());
+
+    // Neither is one that builds on something that was not sent.
+    write(&there, "known", format!("{known}, and changed"));
+    let (noted, pack) = note(&two, &state);
+    let child = [
+        "commit-tree",
+        &format!("{}^{{tree}}", noted.state),
+        "-p",
+        &state.id,
+        "-m",
+        "x",
+    ];
+    let child = made_line(&child, "");
+    let wants = format!("{child}\n^{}\n", state.id);
+    let thin = made(
+        &["pack-objects", "-q", "--revs", "--thin", "--stdout"],
+        &wants,
+    );
+    assert!(thin.len() < pack.len());
+    let brought = two.folder().bring(&state.id, &child, &thin);
+    let error = brought.expect_err("builds on something else");
+    assert!(error.contains("unresolved"), "{error}");
+    let same = two.folder().bring(&state.id, &state.id, &pack);
+    assert_eq!(same, Ok(Brought::default()));
+    assert!(two.folder().bring(&state.id, &evil, &pack).is_err());
+    assert!(two.folder().bring(&state.id, "--output=x", &pack).is_err());
+    assert_eq!(noted_of("160000", &evil), None);
+    assert_eq!(noted_of("100644", "../../x"), None);
+    assert!(noted_of("100644", &evil).is_some());
+}
+
+/// What `note_state` would print of one new file.
+fn noted_of(mode: &str, object: &str) -> Option<Noted> {
+    use base64::Engine as _;
+    let zeros = "0".repeat(40);
+    let changed = format!(":000000 {mode} {zeros} {object} A\0file\0");
+    let changed = base64::engine::general_purpose::STANDARD.encode(changed);
+    noted(&format!("state {zeros}\nchanged {changed}\nleft \n"))
+}
+
+#[test]
+fn a_file_that_somebody_just_made_is_not_replaced() {
+    let two = Two::new();
+    two.write("old", "x");
+    two.write("new", "mine");
+    let [old, new] = ["old", "new"].map(|path| two.top().join(path));
+    let error = place_new(&old, &new).expect_err("it is there");
+    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(has(&two.top(), "new").as_deref(), Some("mine"));
+    fs::remove_file(&new).expect("removed");
+    place_new(&old, &new).expect("placed");
+    assert!(!old.exists() && new.exists());
+}
+
+#[test]
+fn a_secret_that_is_only_in_the_last_commit_is_named() {
+    let two = Two::new();
+    two.write("deep/.env", "x");
+    does(&two.top(), &["add", "-A"]);
+    does(&two.top(), &["commit", "-q", "-m", "second"]);
+    assert_eq!(two.take().committed, Vec::<String>::new());
+    fs::remove_file(two.top().join("deep/.env")).expect("removed");
+    assert_eq!(two.take().committed, ["deep/.env"]);
+}
+
+#[test]
+fn a_folder_may_have_the_name_of_what_is_beside_it() {
+    let here = tempfile::tempdir().expect("directory");
+    for (name, wanted) in [
+        ("Git", "Git-folder"),
+        ("TREE", "TREE-folder"),
+        ("...", "-folder"),
+    ] {
+        let top = here.path().join(name);
+        fs::create_dir(&top).expect("directory");
+        does(&top, &["init", "-q"]);
+        assert_eq!(Folder::of(&top, None).expect("folder").name, wanted);
+    }
+}
+
+#[test]
+fn what_only_a_commit_had_is_stored_again_when_the_repository_dropped_it() {
+    let two = Two::new();
+    // So the state has a directory of its own, but not the content of its other file.
+    two.write("extra", "x");
+    two.take();
+    does(&two.top(), &["rm", "-q", "--cached", "kept"]);
+    does(&two.top(), &["commit", "-q", "--amend", "-m", "other"]);
+    does(&two.top(), &["reflog", "expire", "--expire=now", "--all"]);
+    does(&two.top(), &["gc", "-q", "--prune=now"]);
+    let (there, _) = two.sent(&two.take(), None);
+    assert_eq!(has(&there, "kept").as_deref(), Some("one\n"));
 }
 
 #[test]
