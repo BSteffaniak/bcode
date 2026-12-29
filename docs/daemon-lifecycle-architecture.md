@@ -99,8 +99,9 @@ A program that stays open sends the settings that it read at its start. After it
 the daemon refuses them, because it cannot tell an old file from invented settings. The program
 has to start again; its sessions stay.
 
-Admission failures keep the stable `managed_configuration_unavailable` code and name the
-failed check in the message. Background daemons log each rejection at warn under
+Admission failures keep the stable `managed_configuration_unavailable` code, also when an
+external agent is opened or resumed, and the message says what differs and which command
+helps. Background daemons log each rejection at warn under
 `bcode_server::config_admission` with a fixed reason identifier and the secret-free recovery
 error, never configuration contents. Launch provenance records the raw process directory and
 runtime contexts the canonical one; they correlate when both canonicalize to the same directory.

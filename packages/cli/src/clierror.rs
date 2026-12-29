@@ -275,6 +275,11 @@ impl CliDiagnosticError {
             return diagnostic;
         }
         match code {
+            "managed_configuration_unavailable" => Self::diagnostic(
+                "managed_configuration_unavailable",
+                "configuration",
+                "The running server cannot check this program's settings; nothing was started. Start the program again if its files changed, or end the idle server with `bcode server stop-if-idle` and repeat the command.",
+            ),
             "session_database_locked" => Self::diagnostic(
                 "session_database_locked",
                 "session_create",

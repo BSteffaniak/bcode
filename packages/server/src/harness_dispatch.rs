@@ -1474,6 +1474,7 @@ fn log_admitted_failure(
 ) {
     let category = match error {
         ManagedHarnessError::Invalid => "invalid",
+        ManagedHarnessError::ConfigurationRefused(_) => "configuration_refused",
         ManagedHarnessError::Storage => "storage",
         ManagedHarnessError::StaleOwner => "stale_owner",
         ManagedHarnessError::Unauthorized => "unauthorized",
@@ -2676,6 +2677,9 @@ impl crate::ServerState {
 pub fn failure(error: ManagedHarnessError) -> ErrorResponse {
     let code = match error {
         ManagedHarnessError::Invalid => "managed_session_invalid",
+        ManagedHarnessError::ConfigurationRefused(_) => {
+            crate::harness::configuration_views::REFUSED_CODE
+        }
         ManagedHarnessError::Storage => "managed_session_storage_unavailable",
         ManagedHarnessError::StaleOwner => "managed_session_stale_owner",
         ManagedHarnessError::Unauthorized => "managed_session_unauthorized",

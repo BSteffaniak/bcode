@@ -204,6 +204,9 @@ pub enum ManagedHarnessError {
     /// Request or plugin response violates the portable contract.
     #[error("invalid managed harness contract")]
     Invalid,
+    /// The settings of a client cannot be served by this daemon.
+    #[error(transparent)]
+    ConfigurationRefused(super::configuration_views::ConfigurationRefusal),
     /// Canonical session storage could not commit or inspect trustworthy state.
     #[error("managed harness canonical storage unavailable")]
     Storage,

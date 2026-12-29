@@ -149,6 +149,7 @@ impl ManagedSessionAuthFlow {
                 if matches!(
                     code.as_str(),
                     "managed_session_invalid"
+                        | "managed_configuration_unavailable"
                         | "managed_session_storage_unavailable"
                         | "managed_session_stale_owner"
                         | "managed_session_conflict"

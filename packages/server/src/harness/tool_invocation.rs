@@ -78,6 +78,7 @@ fn grant_rejected(category: &'static str) {
 fn owner_lookup_rejected(error: super::ManagedHarnessError) {
     let category = match error {
         super::ManagedHarnessError::Invalid => "invalid",
+        super::ManagedHarnessError::ConfigurationRefused(_) => "configuration_refused",
         super::ManagedHarnessError::Storage => "storage",
         super::ManagedHarnessError::StaleOwner => "stale_owner",
         super::ManagedHarnessError::Unauthorized => "unauthorized",

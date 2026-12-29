@@ -329,3 +329,42 @@ fn a_session_starts_with_a_chosen_model_beside_a_working_one() {
     let cancelled = fixture.run(&["cancel", &working]);
     assert!(cancelled.ok, "{}", cancelled.output);
 }
+
+#[test]
+fn settings_that_a_running_daemon_cannot_check_are_refused_with_what_helps() {
+    let mut fixture = Fixture::new(0);
+    let before = fixture.start_session("first");
+    fixture.await_answer(&before);
+    let daemon = fixture.daemon();
+
+    let mut command = fixture.command();
+    command.env("BCODE_CONFIG_TOML", "[model]\nmodel_id = \"fake-tools\"\n");
+    let output = command.args(["session", "create"]).output().unwrap();
+    let refused = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{refused}");
+    assert!(refused.contains("BCODE_CONFIG_TOML"), "{refused}");
+
+    // A file that is neither the daemon's own nor in the user's configuration directory.
+    fixture.config = fixture.root.path().join("elsewhere.toml");
+    fixture.turn_delay_ms = 1;
+    fixture.write_settings("");
+    let refused = fixture.run(&["session", "create"]);
+    assert!(!refused.ok, "{}", refused.output);
+    assert!(
+        refused.output.contains("managed_configuration_unavailable")
+            && refused.output.contains("`bcode server stop-if-idle`"),
+        "{}",
+        refused.output
+    );
+    assert_eq!(
+        fixture.daemon(),
+        daemon,
+        "a refusal does not cost the daemon"
+    );
+
+    let stopped = fixture.run(&["server", "stop-if-idle", "--wait"]);
+    assert!(stopped.ok, "{}", stopped.output);
+    let after = fixture.start_session("second");
+    fixture.await_answer(&after);
+    assert!(fixture.history(&before).contains("first"));
+}

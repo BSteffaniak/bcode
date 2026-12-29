@@ -1649,12 +1649,14 @@ fn failure(code: &str, message: &str) -> SessionApplicationFailure {
 fn configuration_admission_failure(
     error: crate::harness::ManagedHarnessError,
 ) -> SessionApplicationFailure {
-    use crate::harness::ManagedHarnessError;
+    use crate::harness::{ManagedHarnessError, configuration_views::REFUSED_CODE};
     tracing::warn!(target: crate::harness::configuration_views::ADMISSION_TARGET, %error, "session configuration admission failed");
     let message = match error {
+        ManagedHarnessError::ConfigurationRefused(refusal) => {
+            return failure(REFUSED_CODE, &refusal.to_string());
+        }
         ManagedHarnessError::Conflict => {
-            "session configuration admission failed: client configuration does not match \
-             daemon-verified configuration sources or loaded plugins"
+            "session configuration admission failed: the loaded plugins changed meanwhile"
         }
         ManagedHarnessError::Invalid => {
             "session configuration admission failed: client configuration is invalid or has \
@@ -1668,7 +1670,7 @@ fn configuration_admission_failure(
         }
         _ => "session configuration admission failed",
     };
-    failure("managed_configuration_unavailable", message)
+    failure(REFUSED_CODE, message)
 }
 
 impl bcode_session_models::application::RuntimeWorkApplication for SessionApplicationHandle<'_> {

@@ -1,6 +1,7 @@
 //! Ephemeral host-admitted plugin configuration, never durable recovery authority.
 use std::{collections::BTreeMap, sync::Arc};
 
+use bcode_config::recovery::ConfigRecoveryError;
 use bcode_plugin::PluginServiceConfigView;
 use bcode_session_models::{ClientId, SessionId};
 use sha2::Digest as _;
@@ -277,6 +278,64 @@ fn verify_startup_sources(
     Ok(())
 }
 
+/// Stable code of a refusal because of a client's settings.
+pub const REFUSED_CODE: &str = "managed_configuration_unavailable";
+
+/// Why this daemon cannot serve the settings of a client, for people: what differs, and which
+/// command helps. Names no paths and no values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigurationRefusal {
+    /// What the files give now is not what the client sent.
+    #[error(
+        "the settings of this program are not those that its configuration files give now. If the \
+         files changed while it ran, start it again; the sessions stay, and `bcode session list` \
+         shows them"
+    )]
+    Changed,
+    /// A layer lies where this daemon does not read for others.
+    #[error(
+        "a configuration file of this command lies outside your Bcode configuration directory, or \
+         links out of its project. The running Bcode server reads such files only if it was \
+         started with them. Move the file into that directory, or end the server once it has no \
+         work with `bcode server stop-if-idle` and repeat the command. A server of its own beside \
+         it, with sessions of its own, runs with `--state-root DIRECTORY`"
+    )]
+    OutsideFile,
+    /// A layer or a selected name is missing or invalid.
+    #[error(
+        "a configuration file of this program is gone or invalid now, or no longer declares what \
+         the program was started with. Correct the file, and start the program again"
+    )]
+    InvalidFile,
+    /// The client has settings that are in no file.
+    #[error(
+        "this command has settings that are in no file, such as those in BCODE_CONFIG_TOML, and \
+         the running Bcode server cannot check them. Put them into a file in your Bcode \
+         configuration directory and name it in BCODE_CONFIG"
+    )]
+    Inline,
+    /// This daemon has no sources of its own to compare with.
+    #[error(
+        "the running Bcode server was started with settings that are in no file, such as those in \
+         BCODE_CONFIG_TOML, and serves no others. End it once it has no work with `bcode server \
+         stop-if-idle`, and repeat the command"
+    )]
+    ServerInline,
+    /// The settings select other plugins than this daemon loaded.
+    #[error(
+        "the settings of this command select other plugins than the running Bcode server has \
+         loaded. End it once it has no work with `bcode server stop-if-idle`, and repeat the \
+         command"
+    )]
+    Plugins,
+}
+
+impl From<ConfigurationRefusal> for ManagedHarnessError {
+    fn from(refusal: ConfigurationRefusal) -> Self {
+        Self::ConfigurationRefused(refusal)
+    }
+}
+
 /// Secret-free diagnostics target for client configuration admission; enabled at warn by
 /// default for background daemons.
 pub const ADMISSION_TARGET: &str = "bcode_server::config_admission";
@@ -291,12 +350,18 @@ pub(super) fn rejected(reason: &'static str, error: ManagedHarnessError) -> Mana
 
 /// Record why supplied configuration was not reproduced from its verified sources.
 /// Recovery errors are secret-free by contract; configuration contents are never logged.
-pub(super) fn source_mismatch(
-    error: bcode_config::recovery::ConfigRecoveryError,
-) -> ManagedHarnessError {
+pub(super) fn source_mismatch(error: ConfigRecoveryError) -> ManagedHarnessError {
     tracing::warn!(target: ADMISSION_TARGET, reason = "source_verification_failed", %error,
         "client configuration was not reproduced from daemon-verified sources");
-    ManagedHarnessError::Conflict
+    match error {
+        ConfigRecoveryError::Changed | ConfigRecoveryError::UnsupportedVersion => {
+            ConfigurationRefusal::Changed
+        }
+        ConfigRecoveryError::SourceBounds => ConfigurationRefusal::OutsideFile,
+        ConfigRecoveryError::InvalidSource => ConfigurationRefusal::InvalidFile,
+        ConfigRecoveryError::Unavailable => ConfigurationRefusal::Inline,
+    }
+    .into()
 }
 
 fn same_declarative_config(
@@ -342,7 +407,7 @@ fn verify_changed_config(
     if sources.inline_overrides {
         return Err(rejected(
             "client_inline_overrides_unverifiable",
-            ManagedHarnessError::Invalid,
+            ConfigurationRefusal::Inline.into(),
         ));
     }
     let cwd = context.working_directory.as_deref().ok_or_else(|| {
@@ -363,7 +428,7 @@ fn verify_changed_config(
         .ok_or_else(|| {
             rejected(
                 "daemon_source_authority_unavailable",
-                ManagedHarnessError::Invalid,
+                ConfigurationRefusal::ServerInline.into(),
             )
         })?
         .verify_workspace(config, sources)
@@ -438,7 +503,7 @@ pub async fn declarative_for_client(
         {
             return Err(rejected(
                 "client_plugin_selection_differs",
-                ManagedHarnessError::Conflict,
+                ConfigurationRefusal::Plugins.into(),
             ));
         }
         let digest = bcode_config::recovery::execution_fingerprint(&config).map_err(|_| {
@@ -658,6 +723,59 @@ mod tests {
             },
         );
         assert!(for_client(&state, client).await.is_err());
+        drop(state);
+    }
+
+    #[tokio::test]
+    async fn a_program_older_than_its_files_is_told_to_start_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        let environment = bcode_config::ConfigEnvironmentSnapshot::isolated(dir.path());
+        let load = |prefix: &str| {
+            std::fs::write(
+                &file,
+                format!("[worktree]\nbranch_prefix = \"{prefix}/\"\n"),
+            )
+            .unwrap();
+            let overrides = bcode_config::ConfigLoadOverrides {
+                exclusive_config_path: Some(file.clone()),
+                ..Default::default()
+            };
+            bcode_config::recovery::load_config_with_recovery_context(&environment, &overrides)
+                .unwrap()
+        };
+        let (startup, launch) = load("daemon");
+        let state = Arc::new({
+            let mut state = crate::tests::test_server_state(crate::SessionManager::default());
+            state.startup_plugin_selection = bcode_config::plugin_selection_with_default_plugin_ids(
+                &startup,
+                &state.default_plugin_ids,
+            );
+            state.startup_config_authority =
+                bcode_config::recovery::ConfigSourceAuthority::capture_read_only(
+                    launch.recovery_sources.as_ref().unwrap(),
+                )
+                .ok();
+            state
+        });
+        let client = ClientId::new();
+        let (config, launch) = load("program");
+        let context = crate::ClientRuntimeContext {
+            effective_config_toml: Some(Box::new(
+                bcode_config::encode_effective_config(&config).unwrap(),
+            )),
+            config_launch: Some(Box::new(launch)),
+            working_directory: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        (state.client_runtime_contexts.lock().await).insert(client, context);
+        assert!(for_client(&state, client).await.is_ok());
+
+        load("newer");
+        assert_eq!(
+            for_client(&state, client).await.err(),
+            Some(ConfigurationRefusal::Changed.into())
+        );
         drop(state);
     }
 
