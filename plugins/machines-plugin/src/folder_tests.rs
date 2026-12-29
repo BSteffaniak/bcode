@@ -273,7 +273,7 @@ fn note(two: &Two, state: &State) -> (Noted, Vec<u8>) {
 
 fn bring(two: &Two, state: &State) -> Brought {
     let (noted, pack) = note(two, state);
-    let brought = two.folder().bring(&state.id, &noted.state, &pack);
+    let brought = two.folder().bring(&state.id, &noted.state, &pack, false);
     let brought = brought.expect("brought");
     assert_eq!(brought.failed, BTreeMap::new());
     brought
@@ -378,6 +378,91 @@ fn what_changed_there_comes_back_without_replacing_what_changed_here() {
 }
 
 #[test]
+fn a_folder_with_rules_for_git_comes_back() {
+    let two = Two::new();
+    two.write(".gitattributes", "* text=auto\n");
+    two.write("below/file", "before\n");
+    let state = two.take();
+    let (there, _) = two.sent(&state, None);
+    write(&there, "below/file", "after\n");
+    assert_eq!(bring(&two, &state).written, ["below/file"]);
+    write(&there, "below/.gitattributes", "*.md text\n");
+    write(&there, ".gitattributes", "* -text\n");
+    let brought = bring(&two, &state);
+    assert_eq!(brought.written, [".gitattributes", "below/.gitattributes"]);
+}
+
+#[test]
+fn what_is_too_large_comes_back_only_when_asked_for() {
+    let two = Two::new();
+    let state = two.take();
+    let (there, _) = two.sent(&state, None);
+    // One content under many names is sent once.
+    let content = "0".repeat(30 << 20);
+    for name in 0..8 {
+        write(&there, &format!("large/{name}"), &content);
+    }
+    let (noted, pack) = note(&two, &state);
+    assert!(pack.len() < 1 << 20);
+    let folder = two.folder();
+    let error = folder.bring(&state.id, &noted.state, &pack, false);
+    let error = error.expect_err("too large");
+    assert!(error.contains("240 MB") && error.contains("30 MB  large/7"), "{error}");
+    assert!(!two.top().join("large").exists());
+    let brought = folder.bring(&state.id, &noted.state, &pack, true).expect("brought");
+    assert_eq!(brought.written.len(), 8);
+}
+
+#[test]
+fn what_cannot_be_removed_stays_as_it_was() {
+    let two = Two::new();
+    two.write("gone", "x");
+    let state = two.take();
+    let (there, _) = two.sent(&state, None);
+    fs::remove_file(there.join("gone")).expect("removed");
+    let (noted, pack) = note(&two, &state);
+    let folder = two.folder();
+    let place = folder.top.join("gone");
+    let changed = Changed {
+        path: "gone".to_owned(),
+        before: noted.changed[0].before.clone(),
+        after: noted.changed[0].after.clone(),
+    };
+    // It is a directory by the time that it is moved.
+    fs::remove_file(&place).expect("removed");
+    write(&two.top(), "gone/mine", "x");
+    assert!(matches!(folder.replace(&changed, None), Ok(Replaced::Differs)));
+    assert_eq!(has(&two.top(), "gone/mine").as_deref(), Some("x"));
+    let brought = folder.bring(&state.id, &noted.state, &pack, false).expect("brought");
+    assert_eq!(brought.conflicts.len(), 1);
+    assert_eq!(left(&two.top(), ".bcode-"), 0);
+}
+
+#[test]
+fn a_name_that_not_all_take_for_one_stops_no_other() {
+    let two = Two::new();
+    let state = two.take();
+    let (there, _) = two.sent(&state, None);
+    write(&there, "one\\two", "x");
+    write(&there, "three", "x");
+    let (noted, pack) = note(&two, &state);
+    let brought = two.folder().bring(&state.id, &noted.state, &pack, false).expect("brought");
+    assert_eq!(brought.written, ["three"]);
+    assert_eq!(brought.failed.keys().collect::<Vec<_>>(), ["one\\two"]);
+    assert!(!two.top().join("one\\two").exists());
+}
+
+#[test]
+fn what_a_killed_process_left_goes() {
+    let two = Two::new();
+    two.take();
+    let left = two.folder().store.join("received-x/objects");
+    fs::create_dir_all(&left).expect("directory");
+    drop(two.folder());
+    assert!(!left.exists());
+}
+
+#[test]
 fn a_file_and_a_directory_take_the_place_of_each_other() {
     let two = Two::new();
     for path in ["file", "directory/a", "used/a", "mine"] {
@@ -479,7 +564,8 @@ fn a_machine_that_lies_changes_nothing() {
         (format!("{inside}\tgit~1"), "hasDotgit"),
         (format!("{inside}\t.g{zero}it"), "hasDotgit"),
         (format!("{inside}\t.."), "hasDotdot"),
-        (format!("100644 blob {evil}\ta\\b"), "no path of a file"),
+        (format!("100644 blob {evil}\ta\\..\\b"), "no path of a file"),
+        (format!("100644 blob {evil}\t.git\\b"), "hasDotgit"),
         (format!("120000 blob {evil}\ta\n{inside}\ta"), "duplicate"),
         (
             format!("160000 commit {}\tmodule", "1".repeat(40)),
@@ -495,7 +581,7 @@ fn a_machine_that_lies_changes_nothing() {
         let all = made(&["pack-objects", "-q", "--stdout"], &wants);
         let error = two
             .folder()
-            .bring(&state.id, &after, &all)
+            .bring(&state.id, &after, &all, false)
             .expect_err(reason);
         assert!(error.contains(reason), "{entries}: {error}");
     }
@@ -520,13 +606,13 @@ fn a_machine_that_lies_changes_nothing() {
         &wants,
     );
     assert!(thin.len() < pack.len());
-    let brought = two.folder().bring(&state.id, &child, &thin);
+    let brought = two.folder().bring(&state.id, &child, &thin, false);
     let error = brought.expect_err("builds on something else");
     assert!(error.contains("unresolved"), "{error}");
-    let same = two.folder().bring(&state.id, &state.id, &pack);
+    let same = two.folder().bring(&state.id, &state.id, &pack, false);
     assert_eq!(same, Ok(Brought::default()));
-    assert!(two.folder().bring(&state.id, &evil, &pack).is_err());
-    assert!(two.folder().bring(&state.id, "--output=x", &pack).is_err());
+    assert!(two.folder().bring(&state.id, &evil, &pack, false).is_err());
+    assert!(two.folder().bring(&state.id, "--output=x", &pack, false).is_err());
     assert_eq!(noted_of("160000", &evil), None);
     assert_eq!(noted_of("100644", "../../x"), None);
     assert!(noted_of("100644", &evil).is_some());
