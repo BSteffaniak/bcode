@@ -14,6 +14,7 @@ use bmux_tui::geometry::Rect;
 use bmux_tui::terminal::Terminal;
 
 use super::app::{BmuxApp, ManagedExitRequest};
+use super::between_views::{BetweenViews, Carried, LeftBehind, TypedAhead};
 use super::effects::{TuiEffect, TuiEffectQueue};
 use super::{TuiError, chat_loop, history_flow, root_program, session_flow};
 
@@ -159,7 +160,15 @@ pub async fn run_prepared_chat<W: Write + Send>(
     if let Some(warning) = warning {
         initialized.chat.app.set_status(warning);
     }
-    Box::pin(run_root(terminal, initialized, publisher, None, None)).await
+    Box::pin(run_root(
+        terminal,
+        initialized,
+        publisher,
+        None,
+        None,
+        BetweenViews::default(),
+    ))
+    .await
 }
 
 /// Configuration and plugin resources prepared without constructing terminal or session state.
@@ -408,8 +417,8 @@ pub async fn run_prepared_chat_with_presentation<W: Write + Send>(
     presentation: PreparedPresentation,
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
     launch_options: super::TuiLaunchOptions,
-    draft: Option<String>,
     change: Option<ModelChange>,
+    between: BetweenViews,
 ) -> Result<ChatEnd, TuiError> {
     let mut initialized = initialize_tui_with_presentation(
         terminal.area(),
@@ -419,7 +428,7 @@ pub async fn run_prepared_chat_with_presentation<W: Write + Send>(
         presentation,
         None,
     );
-    if let Some(draft) = draft {
+    if let Some(draft) = between.carried.take().draft {
         initialized.chat.app.replace_composer_with(&draft);
     }
     if let Some(warning) = connection.warning {
@@ -431,6 +440,7 @@ pub async fn run_prepared_chat_with_presentation<W: Write + Send>(
         connection.publisher,
         None,
         change,
+        between,
     ))
     .await
 }
@@ -453,6 +463,7 @@ pub async fn run_agent_entry_chat<W: Write + Send>(
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
     launch_options: super::TuiLaunchOptions,
     draft: String,
+    between: BetweenViews,
 ) -> Result<ChatEnd, TuiError> {
     let mut initialized = initialize_tui_with_presentation(
         terminal.area(),
@@ -469,7 +480,7 @@ pub async fn run_agent_entry_chat<W: Write + Send>(
         AgentEntry::Starting(start) => Some(start),
         AgentEntry::Unstarted(_) => None,
     };
-    Box::pin(run_root(terminal, initialized, None, start, None)).await
+    Box::pin(run_root(terminal, initialized, None, start, None, between)).await
 }
 
 struct InitializedTui {
@@ -732,11 +743,37 @@ impl super::TerminalShell {
         plugins: &[bcode_plugin::StaticBundledPlugin],
         options: super::TuiLaunchOptions,
     ) -> Result<(), TuiError> {
+        let between = BetweenViews::new(self.typed_ahead());
+        let result = Box::pin(self.reattach_journey(
+            session_id,
+            instance_id,
+            generation,
+            plugins,
+            options,
+            &between,
+        ))
+        .await;
+        self.end_journey(&between, result).await
+    }
+
+    #[allow(clippy::future_not_send, clippy::too_many_lines)]
+    async fn reattach_journey(
+        &mut self,
+        session_id: SessionId,
+        instance_id: &str,
+        generation: u64,
+        plugins: &[bcode_plugin::StaticBundledPlugin],
+        options: super::TuiLaunchOptions,
+        between: &BetweenViews,
+    ) -> Result<(), TuiError> {
         let config = bcode_config::encode_effective_config(&bcode_config::load_config()?)?;
         let mut retained_instance = None;
         let mut generation = generation;
         let mut budget = ManagedReentryBudget::default();
-        let mut notes = ManagedEntryNotes::default();
+        let mut notes = ManagedEntryNotes {
+            between: between.clone(),
+            ..ManagedEntryNotes::default()
+        };
         loop {
             if bcode_config::encode_effective_config(&bcode_config::load_config()?)? != config {
                 return Err(std::io::Error::other(
@@ -745,7 +782,7 @@ impl super::TerminalShell {
                 .into());
             }
             let request = history_flow::initial_transcript_window_request(self.terminal()?.area());
-            let Some((connection, attached, binding)) = Box::pin(self.wait(
+            let Some((connection, attached, binding)) = Box::pin(self.wait_for_view(
                 "Reattaching the existing managed session…",
                 prepare_managed_reattachment(
                     bcode_client::ManagedSessionClient::default_endpoint(),
@@ -759,7 +796,9 @@ impl super::TerminalShell {
             else {
                 return Ok(());
             };
-            notes.carried.add_typed(self.take_typed());
+            if self.stop_requested() {
+                return Ok(());
+            }
             if retained_instance
                 .as_ref()
                 .is_some_and(|instance| instance != &binding.instance)
@@ -794,20 +833,23 @@ impl super::TerminalShell {
                     notes.status = Some(next_status);
                 }
                 ManagedJourneyStep::End(ManagedJourneyEnd::ExecutionPicker(request)) => {
+                    self.tell_untold(between.carried.take_untold()).await?;
                     return Box::pin(self.run_execution_selection(request, plugins, options)).await;
                 }
                 ManagedJourneyStep::End(ManagedJourneyEnd::Closed) => return Ok(()),
                 ManagedJourneyStep::End(ManagedJourneyEnd::Failed(message)) => {
                     if let Some(message) = notes.keep_readable(message) {
-                        return self.fail_journey(&notes.carried, message).await;
+                        return self.fail_journey(between, message).await;
                     }
                 }
                 ManagedJourneyStep::End(ManagedJourneyEnd::Navigate(target)) => {
+                    self.tell_untold(between.carried.take_untold()).await?;
                     return Box::pin(self.run_chat(target, plugins, options)).await;
                 }
                 ManagedJourneyStep::End(ManagedJourneyEnd::Auth(commands)) => {
                     // Root and its input reader have stopped. /auth login was explicit consent;
                     // the only subsequent reentry is bounded observation, never Start or replay.
+                    between.typed.clear();
                     #[cfg(unix)]
                     {
                         let interface =
@@ -943,116 +985,12 @@ pub struct ManagedEntryNotes {
     /// Why resuming the native agent failed: the conversation opens read-only with this
     /// reason, and is not resumed again in this journey.
     pub resume_unavailable: Option<String>,
-    /// What was written while the agent started; sent by the first entry.
-    pub handover: Handover,
     /// The agent was resumed for this entry.
     pub resumed: bool,
     /// Another model for the agent, asked for by the first entry in which it runs.
     pub change: Option<ModelChange>,
-    /// What the entry before left behind.
-    pub carried: Carried,
-}
-
-/// What goes from one view of a conversation to the next of the same journey. The daemon may be gone
-/// between them, so it does not depend on what the daemon has stored.
-#[derive(Debug, Clone, Default)]
-pub struct Carried(std::sync::Arc<std::sync::Mutex<Option<LeftBehind>>>);
-
-/// What a view of a conversation left behind.
-#[derive(Debug)]
-pub struct LeftBehind {
-    /// What was written and not given to the daemon.
-    draft: String,
-    /// The daemon has stored the draft.
-    stored: bool,
-    /// The message on its way, of which nobody knows whether the daemon got it.
-    doubtful: Option<bcode_session_models::ExternalHarnessRequest>,
-    /// What was typed since, while no view was there to take it.
-    typed: Vec<bmux_tui::event::Event>,
-}
-
-impl LeftBehind {
-    /// What was typed while no view was there to take it.
-    #[must_use]
-    pub fn take_typed(&mut self) -> Vec<bmux_tui::event::Event> {
-        std::mem::take(&mut self.typed)
-    }
-
-    /// Go on in the view of `attached`, whose agent runs as `generation`, or does not run. Returns
-    /// the message of which has to be found out what became of it.
-    pub fn go_on(
-        self,
-        attached: &mut bcode_client::AttachedSessionHistory,
-        generation: Option<u64>,
-    ) -> Option<super::app::DoubtfulMessage> {
-        // It is newer than what the daemon has stored.
-        attached.draft = Some(self.draft);
-        let request = self.doubtful?;
-        let text = chat_loop::written_text(chat_loop::submitted_text(&request)?).to_owned();
-        // Another generation, or an agent that does not run, takes no old request.
-        let repeatable = generation == Some(request.target().1);
-        super::app::DoubtfulMessage::new(request, text, &attached.history, repeatable)
-    }
-}
-
-impl Carried {
-    /// `draft` goes into the first view of a journey.
-    #[must_use]
-    pub fn of(draft: Option<String>) -> Self {
-        let carried = Self::default();
-        if let Some(draft) = draft {
-            carried.put(LeftBehind {
-                draft,
-                stored: false,
-                doubtful: None,
-                typed: Vec::new(),
-            });
-        }
-        carried
-    }
-
-    /// A view ended and left this.
-    pub fn put(&self, left: LeftBehind) {
-        if let Ok(mut slot) = self.0.lock() {
-            *slot = Some(left);
-        }
-    }
-
-    /// `typed` was typed after the view ended. Without a view before, nobody typed it for this
-    /// conversation.
-    pub fn add_typed(&self, typed: Vec<bmux_tui::event::Event>) {
-        if let Ok(mut slot) = self.0.lock()
-            && let Some(left) = slot.as_mut()
-        {
-            left.typed.extend(typed);
-        }
-    }
-
-    /// The next view begins with this, and only that one.
-    #[must_use]
-    pub fn take(&self) -> Option<LeftBehind> {
-        self.0.lock().ok()?.take()
-    }
-
-    /// No further view follows: `message`, and with it the text that is stored nowhere else.
-    #[must_use]
-    pub fn told_in(&self, mut message: String) -> String {
-        use std::fmt::Write as _;
-        let Some(left) = self.take() else {
-            return message;
-        };
-        if let Some(text) = left.doubtful.as_ref().and_then(chat_loop::submitted_text) {
-            let _ = write!(
-                message,
-                "\n\nIt is not certain that this message arrived: {}",
-                chat_loop::written_text(text)
-            );
-        }
-        if !left.stored && !left.draft.trim().is_empty() {
-            let _ = write!(message, "\n\nThis was not sent: {}", left.draft);
-        }
-        message
-    }
+    /// What the entry before left behind, and what was typed since.
+    pub between: BetweenViews,
 }
 
 /// Another model that the agent of a conversation gets as soon as it runs there again.
@@ -1124,46 +1062,15 @@ impl ModelChange {
     }
 }
 
-/// Messages written while an agent started, oldest first, on their way to its conversation.
-#[derive(Debug, Default)]
-pub struct Handover {
-    waiting: Vec<String>,
-    taken: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl Handover {
-    /// Hand `waiting` over.
-    #[must_use]
-    pub fn of(waiting: Vec<String>) -> Self {
-        Self {
-            waiting,
-            ..Self::default()
-        }
-    }
-
-    /// Becomes true when the conversation has the messages. Before that nobody has them, so
-    /// whoever hands them over keeps them if the conversation does not open.
-    #[must_use]
-    pub fn taken(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-        std::sync::Arc::clone(&self.taken)
-    }
-
-    fn take(self) -> Vec<String> {
-        self.taken.store(true, std::sync::atomic::Ordering::Release);
-        self.waiting
-    }
-}
-
 impl ManagedEntryNotes {
     /// The notes for the next entry: the status is shown once, the read-only reason stays.
     fn for_entry(&mut self) -> Self {
         Self {
             status: self.status.take(),
             resume_unavailable: self.resume_unavailable.clone(),
-            handover: std::mem::take(&mut self.handover),
             resumed: std::mem::take(&mut self.resumed),
             change: self.change.clone().filter(|change| !change.is_requested()),
-            carried: self.carried.clone(),
+            between: self.between.clone(),
         }
     }
 
@@ -1181,6 +1088,9 @@ impl ManagedEntryNotes {
         None
     }
 }
+
+/// What comes before text that is told because it is lost otherwise.
+pub const NOT_STORED: &str = "This text is not stored. Copy it if you still need it.";
 
 fn reopen_hint(target: &ManagedJourneyTarget<'_>) -> String {
     format!(
@@ -1264,14 +1174,20 @@ async fn run_managed_reopen<W: Write + Send>(
     plugins: &[bcode_plugin::StaticBundledPlugin],
     options: super::TuiLaunchOptions,
     change: Option<&ModelChange>,
+    between: &BetweenViews,
 ) -> Result<ManagedJourneyEnd, TuiError> {
+    if let Some(draft) = request.draft {
+        between
+            .carried
+            .put(LeftBehind::written(Vec::new(), Some(draft)));
+    }
     let mut generation = request.generation;
     let mut budget = ManagedReentryBudget::default();
     let mut notes = ManagedEntryNotes {
         change: change
             .filter(|change| change.session_id == request.session_id)
             .cloned(),
-        carried: Carried::of(request.draft),
+        between: between.clone(),
         ..ManagedEntryNotes::default()
     };
     loop {
@@ -1290,7 +1206,7 @@ async fn run_managed_reopen<W: Write + Send>(
                 if let Some(change) = &notes.change {
                     change.withdraw();
                 }
-                return Ok(ManagedJourneyEnd::Failed(notes.carried.told_in(format!(
+                return Ok(ManagedJourneyEnd::Failed(between.told_in(format!(
                     "The managed conversation could not be attached ({error}). {}",
                     reopen_hint(&ManagedJourneyTarget {
                         session_id: request.session_id,
@@ -1309,7 +1225,17 @@ async fn run_managed_reopen<W: Write + Send>(
             Some(&binding),
             notes.for_entry(),
         ))
-        .await?;
+        .await;
+        let exit = match exit {
+            Ok(exit) => exit,
+            // It failed before the conversation opened, so the terminal is as it was.
+            Err(error) if between.carried.is_held() => {
+                return Ok(ManagedJourneyEnd::Failed(between.told_in(format!(
+                    "The managed conversation could not be opened ({error})."
+                ))));
+            }
+            Err(error) => return Err(error),
+        };
         let target = ManagedJourneyTarget {
             session_id: request.session_id,
             instance_id: &request.instance_id,
@@ -1333,9 +1259,18 @@ async fn run_managed_reopen<W: Write + Send>(
             }
             ManagedJourneyStep::End(ManagedJourneyEnd::Failed(message)) => {
                 if let Some(message) = notes.keep_readable(message) {
-                    return Ok(ManagedJourneyEnd::Failed(notes.carried.told_in(message)));
+                    return Ok(ManagedJourneyEnd::Failed(between.told_in(message)));
                 }
             }
+            ManagedJourneyStep::End(ManagedJourneyEnd::Navigate(target)) => {
+                return Ok(between
+                    .carried
+                    .take_untold()
+                    .map_or(ManagedJourneyEnd::Navigate(target), |text| {
+                        ManagedJourneyEnd::Failed(format!("{NOT_STORED}\n\n{text}"))
+                    }));
+            }
+            // The shell tells what is stored nowhere.
             ManagedJourneyStep::End(end) => return Ok(end),
         }
     }
@@ -1420,7 +1355,7 @@ pub async fn run_managed_chat<W: Write + Send>(
 #[allow(clippy::too_many_lines)]
 async fn run_managed_chat_bound<W: Write + Send>(
     terminal: &mut Terminal<&mut W>,
-    connection: bcode_client::ManagedSessionConnection,
+    mut connection: bcode_client::ManagedSessionConnection,
     mut attached: bcode_client::AttachedSessionHistory,
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
     launch_options: super::TuiLaunchOptions,
@@ -1430,12 +1365,10 @@ async fn run_managed_chat_bound<W: Write + Send>(
     let ManagedEntryNotes {
         status,
         resume_unavailable,
-        handover,
         resumed,
         change,
-        carried,
+        between,
     } = notes;
-    let mut left = carried.take();
     let session_id = connection.session_id();
     if attached.session.id != session_id {
         return Err(TuiError::Client(bcode_client::ClientError::Protocol(
@@ -1467,11 +1400,27 @@ async fn run_managed_chat_bound<W: Write + Send>(
         structure_rules,
         appearance,
     } = prepare_presentation(static_plugins).await?;
+    let held = if between.carried.needs_the_record(generation) {
+        let window = history_flow::initial_transcript_window_request(terminal.area());
+        read_the_record(&mut connection, &mut attached, window).await
+    } else {
+        None
+    };
+    // Nothing fails from here until the view has it.
+    let mut left = between.carried.take();
+    if let Some(held) = held {
+        left.settle_by_the_record(&held, &attached);
+    }
     let (event_sender, event_receiver) = history_flow::session_stream_channel();
     let agents = session_flow::AgentCatalog::default();
     let cwd = attached.session.working_directory.clone();
     let mut settings = chat_loop::TuiRuntimeSettings::bootstrap(cwd.clone(), static_plugins)
         .with_launch_options(launch_options);
+    let status = if status.is_none() && left.in_doubt.is_none() {
+        sign_in_status(&commands).await
+    } else {
+        status
+    };
     let run = {
         let mut chat = session_flow::ActiveChat {
             app: {
@@ -1514,61 +1463,31 @@ async fn run_managed_chat_bound<W: Write + Send>(
             &mut settings,
             &mut chat,
         );
-        let task = tokio::spawn(history_flow::forward_managed_session_events(
-            connection,
-            event_sender,
-        ));
-        let typed = left.as_mut().map(LeftBehind::take_typed);
-        let running = resume_unavailable.is_none().then_some(generation);
-        let doubtful = left.and_then(|left| left.go_on(&mut attached, running));
-        session_flow::complete_switch_session(&mut chat, session_id, Ok((attached, task)));
-        chat.app.set_managed_execution(session_id);
-        let status = if doubtful.is_some() {
-            Some("Reconnected. Checking whether your last message arrived…".to_owned())
-        } else {
-            status
-        };
-        if let Some(doubtful) = doubtful {
-            chat.app.await_doubtful(doubtful);
-        }
-        settings.announce_configuration_notices(&mut chat);
-        // Input held for this conversation (also across restarts) shows as queued rows.
-        chat.app.mark_queue_unread();
-        chat.start_effect(TuiEffect::LoadManagedQueue);
-        // Agent selection maps a read-only agent to the native plan mode, which needs the
-        // catalog: without it `/plan` would change only Bcode's agent.
-        chat.start_effect(TuiEffect::LoadAgentCatalog);
-        // A given status says already what matters, and sending checks the sign-in itself. Asking
-        // the agent here would hold up the first frame.
-        if status.is_none() {
-            match commands.auth_flow().await {
-        Ok(mut auth) => match auth.readiness().await {
-            Ok(status) if matches!(status.readiness, bcode_provider_auth_models::managed::AuthReadiness::Ready | bcode_provider_auth_models::managed::AuthReadiness::Verified) => {
-                chat.app.set_status("Managed conversation attached; native authentication is ready".into());
-            }
-            Ok(_) => chat.app.set_status("Managed conversation attached; native authentication requires attention before input".into()),
-            Err(_) => chat.app.set_status("Managed conversation attached; native authentication readiness is unavailable".into()),
-        },
-        Err(_) => chat.app.set_status("Managed conversation attached; native authentication channel is unavailable".into()),
-    }
-        }
-        if let Some(status) = status {
-            chat.app.set_status(status);
-        }
-        for message in handover.take() {
-            chat.app.hold_message(message);
-        }
-        if let Some(reason) = resume_unavailable {
-            chat.app.mark_managed_resume_unavailable(reason);
-        }
         let mut loop_state = chat_loop::ChatLoopState::new_managed(commands.clone(), generation);
         loop_state.declarative_streaming_policy = declarative;
         loop_state.streaming_presentation_override = streaming;
-        let change = change.or_else(|| resumed.then(|| ModelChange::unanswered(&chat)).flatten());
-        if let Some(change) = change {
-            change.request(&mut chat, &mut loop_state);
-        }
-        run_managed_root_runtime(terminal, chat, settings, loop_state, typed, carried)
+        loop_state.typed_ahead = between.typed;
+        run_managed_root_runtime(
+            terminal,
+            managed_root_model(
+                chat,
+                settings,
+                loop_state,
+                ManagedView {
+                    attached,
+                    event_task: tokio::spawn(history_flow::forward_managed_session_events(
+                        connection,
+                        event_sender,
+                    )),
+                    left,
+                    status,
+                    read_only: resume_unavailable,
+                    change,
+                    resumed,
+                },
+            ),
+            between.carried,
+        )
     };
     let outcome = finish_managed_attachment(run.await, commands.detach_commands()).await?;
     Ok(match outcome {
@@ -1584,6 +1503,51 @@ async fn run_managed_chat_bound<W: Write + Send>(
             ManagedChatExit::Navigate(target)
         }
     })
+}
+
+/// Read what the daemon's queue holds and then, into `attached`, the conversation again: its record
+/// is complete for every message that is not in the queue. `None` if the daemon does not tell in time.
+async fn read_the_record(
+    connection: &mut bcode_client::ManagedSessionConnection,
+    attached: &mut bcode_client::AttachedSessionHistory,
+    window: bcode_session_models::ProjectionWindowRequest,
+) -> Option<Vec<String>> {
+    let read = async {
+        let queue = connection.command_handle().queued_input().await?;
+        *attached = connection.refresh_projection(window).await?;
+        Ok::<_, bcode_client::ClientError>(queue)
+    };
+    match tokio::time::timeout(Duration::from_secs(5), read).await {
+        Ok(Ok(queue)) => Some(
+            queue
+                .queued
+                .into_iter()
+                .map(|input| input.submission_id)
+                .collect(),
+        ),
+        Ok(Err(error)) => {
+            tracing::debug!(target: "bcode_tui", %error, "could not read what became of a message");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// Whether the agent is signed in, as a status line. Sending checks it itself, so this only is asked
+/// when there is nothing else to say.
+async fn sign_in_status(commands: &bcode_client::ManagedSessionCommandHandle) -> Option<String> {
+    use bcode_provider_auth_models::managed::AuthReadiness::{Ready, Verified};
+    let state = match commands.auth_flow().await {
+        Ok(mut auth) => match auth.readiness().await {
+            Ok(status) if matches!(status.readiness, Ready | Verified) => {
+                "native authentication is ready"
+            }
+            Ok(_) => "native authentication requires attention before input",
+            Err(_) => "native authentication readiness is unavailable",
+        },
+        Err(_) => "native authentication channel is unavailable",
+    };
+    Some(format!("Managed conversation attached; {state}"))
 }
 
 /// How a managed root runtime stopped.
@@ -1615,42 +1579,132 @@ async fn finish_managed_attachment(
     result
 }
 
+/// What a view of a managed conversation begins with.
+pub struct ManagedView {
+    /// The daemon's answer to the attach, and the task that forwards the events since.
+    pub attached: bcode_client::AttachedSessionHistory,
+    pub event_task: tokio::task::JoinHandle<()>,
+    /// What the view before left behind.
+    pub left: LeftBehind,
+    pub status: Option<String>,
+    /// Why the agent does not run here.
+    pub read_only: Option<String>,
+    pub change: Option<ModelChange>,
+    pub resumed: bool,
+}
+
+/// The root of a managed conversation, which `chat` opens. Every view of one begins here.
 pub fn managed_root_model(
-    chat: session_flow::ActiveChat,
-    settings: chat_loop::TuiRuntimeSettings,
-    loop_state: chat_loop::ChatLoopState,
-    typed: Option<Vec<bmux_tui::event::Event>>,
+    mut chat: session_flow::ActiveChat,
+    mut settings: chat_loop::TuiRuntimeSettings,
+    mut loop_state: chat_loop::ChatLoopState,
+    view: ManagedView,
 ) -> root_program::BcodeRuntimeModel {
-    // An earlier view may have ended before it could store its text.
-    let handed_over =
-        typed.is_some() || chat.app.has_waiting_messages() || !chat.app.composer().is_empty();
-    let mut model = root_program::BcodeRuntimeModel::new(chat, settings, loop_state);
-    if handed_over {
-        // What was written before the session existed is not stored with it yet.
-        model.draft_autosave.mark_dirty_now();
+    let ManagedView {
+        mut attached,
+        event_task,
+        mut left,
+        status,
+        read_only,
+        change,
+        resumed,
+    } = view;
+    let session_id = attached.session.id;
+    let running = loop_state
+        .managed_generation()
+        .filter(|_| read_only.is_none());
+    let doubtful = left.take_doubtful(&attached.history, running);
+    // Only what differs from the daemon's draft is stored again.
+    let unsaved = left.draft.is_some() || !left.waiting.is_empty();
+    if let Some(draft) = left.draft {
+        attached.draft = Some(draft);
     }
-    // As if it was typed now: what was sent goes out, and the rest is in the composer.
-    for event in typed.into_iter().flatten() {
-        let event = bmux_tui_runtime::RuntimeEvent::Terminal(event);
-        if let Err(error) = bmux_tui_runtime::Program::update(&mut model, event) {
-            tracing::warn!(target: "bcode_tui", %error, "a key typed between two views was not taken");
+    session_flow::complete_switch_session(&mut chat, session_id, Ok((attached, event_task)));
+    chat.app.set_managed_execution(session_id);
+    settings.announce_configuration_notices(&mut chat);
+    // Input held for this conversation (also across restarts) shows as queued rows.
+    chat.app.mark_queue_unread();
+    chat.start_effect(TuiEffect::LoadManagedQueue);
+    // Agent selection maps a read-only agent to the native plan mode, which needs the
+    // catalog: without it `/plan` would change only Bcode's agent.
+    chat.start_effect(TuiEffect::LoadAgentCatalog);
+    if let Some(doubtful) = doubtful {
+        chat.app.await_doubtful(doubtful);
+        chat.app
+            .set_status("Reconnected. Checking whether your last message arrived…".to_owned());
+    } else if let Some(status) = status {
+        chat.app.set_status(status);
+    }
+    let mut model = {
+        for message in left.waiting {
+            chat.app.hold_again(message);
         }
+        if let Some(reason) = read_only {
+            chat.app.mark_managed_resume_unavailable(reason);
+            loop_state.typed_ahead.do_not_send();
+        } else {
+            for answer in left.answers {
+                super::managed_flow::resume_answer(&mut chat, &mut loop_state, answer);
+            }
+        }
+        let change = change.or_else(|| resumed.then(|| ModelChange::unanswered(&chat)).flatten());
+        if let Some(change) = change {
+            change.request(&mut chat, &mut loop_state);
+        }
+        root_program::BcodeRuntimeModel::new(chat, settings, loop_state)
+    };
+    if unsaved {
+        model.draft_autosave.begin_unsaved();
     }
     model
 }
 
-/// What the view of `model`, which has ended, did not bring to an end.
-pub fn leave_behind(model: &mut root_program::BcodeRuntimeModel) -> LeftBehind {
-    let app = &mut model.chat.app;
-    LeftBehind {
-        draft: app.unsent_text().into_owned(),
-        stored: false,
-        // It may have ended while the message of the view before still was in doubt.
-        doubtful: app
-            .take_doubtful()
-            .map(|doubtful| doubtful.request)
-            .or_else(|| app.take_dispatched()),
-        typed: Vec::new(),
+/// What the view of `model`, which has ended, did not bring to an end, and the draft to store.
+pub fn leave_behind(model: &mut root_program::BcodeRuntimeModel) -> (LeftBehind, Option<String>) {
+    let changed = model.draft_autosave.is_changed(&model.chat);
+    let unsaved = changed.then(|| model.chat.app.unsent_text().into_owned());
+    let waiting = model.chat.app.take_unsent();
+    // Together with messages that wait, the daemon's draft holds those too.
+    let draft =
+        (changed || !waiting.is_empty()).then(|| model.chat.app.composer().text().to_owned());
+    let left = LeftBehind {
+        // The daemon has it and goes on with it, unless this view lost the daemon. Where the same
+        // conversation follows, that looks for it.
+        in_doubt: (model.chat.app.managed_auth_requested()
+            || matches!(
+                model.chat.app.managed_exit_request(),
+                Some(ManagedExitRequest::Reattach | ManagedExitRequest::Recover)
+            ))
+        .then(|| model.chat.app.take_in_doubt())
+        .flatten(),
+        waiting,
+        draft,
+        stored: !changed,
+        answers: model.loop_state.managed_interactions.take_unsettled(),
+    };
+    (left, unsaved)
+}
+
+#[cfg(test)]
+pub fn managed_root_closes(model: &mut root_program::BcodeRuntimeModel) -> bool {
+    managed_root_outcome(model) == ManagedRootOutcome::Closed
+}
+
+/// How the view of `model`, which has ended, goes on. Whoever closes Bcode does not want another
+/// view, whatever else was asked for.
+fn managed_root_outcome(model: &mut root_program::BcodeRuntimeModel) -> ManagedRootOutcome {
+    if model.chat.app.should_exit() {
+        ManagedRootOutcome::Closed
+    } else if let Some(request) = model.loop_state.execution_picker.take() {
+        ManagedRootOutcome::ExecutionPicker(request)
+    } else if model.chat.app.managed_auth_requested() {
+        ManagedRootOutcome::Auth
+    } else {
+        model
+            .chat
+            .app
+            .managed_exit_request()
+            .map_or(ManagedRootOutcome::Closed, ManagedRootOutcome::Exit)
     }
 }
 
@@ -1658,10 +1712,7 @@ pub fn leave_behind(model: &mut root_program::BcodeRuntimeModel) -> LeftBehind {
 // presentation/configuration/attachment setup. This is still the same root UI.
 fn run_managed_root_runtime<'a, 'b, W: Write + Send + 'b>(
     terminal: &'a mut Terminal<&'b mut W>,
-    chat: session_flow::ActiveChat,
-    settings: chat_loop::TuiRuntimeSettings,
-    loop_state: chat_loop::ChatLoopState,
-    typed: Option<Vec<bmux_tui::event::Event>>,
+    model: root_program::BcodeRuntimeModel,
     carried: Carried,
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<ManagedRootOutcome, TuiError>> + Send + 'a>,
@@ -1670,38 +1721,23 @@ where
     'b: 'a,
 {
     let run = {
-        let input_gate = loop_state.input_gate.clone();
-        let (runtime, handle) = root_program::runtime(
-            terminal,
-            managed_root_model(chat, settings, loop_state, typed),
-        );
+        let input_gate = model.loop_state.input_gate.clone();
+        let (runtime, handle) = root_program::runtime(terminal, model);
         Box::pin(root_program::run(runtime, handle, input_gate))
     };
     Box::pin(async move {
         // run owns the model and drains input/accepted operations before reentry.
         let mut model = run.await?;
-        // Nobody received them: they are this conversation's draft now.
-        let mut left = leave_behind(&mut model);
-        let goes_on = model.chat.app.managed_exit_request().is_some();
-        if (goes_on || model.chat.app.has_unsent_messages())
+        let (mut left, unsaved) = leave_behind(&mut model);
+        if let Some(text) = unsaved
             && let Some(commands) = model.loop_state.managed_commands()
         {
-            let save = commands.set_composer_draft(left.draft.clone());
+            let save = commands.set_composer_draft(text);
             let saved = tokio::time::timeout(Duration::from_secs(2), save).await;
             left.stored = matches!(saved, Ok(Ok(())));
         }
         carried.put(left);
-        let outcome = if let Some(request) = model.loop_state.execution_picker.take() {
-            ManagedRootOutcome::ExecutionPicker(request)
-        } else if model.chat.app.managed_auth_requested() {
-            ManagedRootOutcome::Auth
-        } else {
-            model
-                .chat
-                .app
-                .managed_exit_request()
-                .map_or(ManagedRootOutcome::Closed, ManagedRootOutcome::Exit)
-        };
+        let outcome = managed_root_outcome(&mut model);
         drop(model);
         Ok(outcome)
     })
@@ -1734,6 +1770,7 @@ async fn run_root<W: Write + Send>(
     publisher: Option<super::resurrection::Publisher>,
     start: Option<crate::AgentStart>,
     change: Option<ModelChange>,
+    between: BetweenViews,
 ) -> Result<ChatEnd, TuiError> {
     let mut start = start;
     let static_plugins = initialized.settings.static_plugins().to_vec();
@@ -1756,7 +1793,12 @@ async fn run_root<W: Write + Send>(
             let drafts = LaunchDrafts::of(&initialized);
             let (navigation, unsent) = run_root_runtime(
                 terminal,
-                build_root_model(initialized, publisher.take(), start.take()),
+                build_root_model(
+                    initialized,
+                    publisher.take(),
+                    start.take(),
+                    between.typed.clone(),
+                ),
             )
             .await?;
             if let Some(unsent) = unsent {
@@ -1779,6 +1821,7 @@ async fn run_root<W: Write + Send>(
             &static_plugins,
             launch_options,
             change.as_ref(),
+            &between,
         ))
         .await?;
         let next_session = match end {
@@ -1918,6 +1961,7 @@ fn build_root_model(
     initialized: InitializedTui,
     publisher: Option<super::resurrection::Publisher>,
     start: Option<crate::AgentStart>,
+    typed_ahead: TypedAhead,
 ) -> root_program::BcodeRuntimeModel {
     let passive_client = initialized
         .client
@@ -1931,6 +1975,7 @@ fn build_root_model(
     loop_state.declarative_streaming_policy = initialized.declarative_streaming_policy;
     loop_state.streaming_presentation_override = initialized.streaming_presentation_override;
     loop_state.agent_start = start;
+    loop_state.typed_ahead = typed_ahead;
     let mut model =
         root_program::BcodeRuntimeModel::new(initialized.chat, initialized.settings, loop_state);
     model.resurrection = publisher;
@@ -2918,7 +2963,12 @@ mod saved_appearance_tests {
         use bmux_tui_runtime::{Program as _, RuntimeEvent};
         for replaced in [false, true] {
             let first = bcode_session_models::SessionId::new();
-            let mut model = super::build_root_model(start_with_mistyped_binding(first), None, None);
+            let mut model = super::build_root_model(
+                start_with_mistyped_binding(first),
+                None,
+                None,
+                super::TypedAhead::default(),
+            );
             let mut opening = first;
             if replaced {
                 opening = bcode_session_models::SessionId::new();

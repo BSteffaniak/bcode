@@ -3,6 +3,7 @@
 
 use super::BmuxApp;
 use crate::agent_start::ChosenAgent;
+use crate::between_views::InDoubt;
 
 /// An external agent that was chosen for this conversation and has no session yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +23,10 @@ pub struct DoubtfulMessage {
     pub request: bcode_session_models::ExternalHarnessRequest,
     id: bcode_session_models::SubmissionId,
     text: String,
+    /// How the view that sent it showed it, unless it was in the conversation already.
+    pub row: Option<super::PendingSubmission>,
+    /// How far the view that sent it had read the conversation without finding it there.
+    pub absent_until: Option<u64>,
     /// The conversation shows it already.
     recorded: bool,
     /// The agent did not take it.
@@ -37,6 +42,8 @@ impl DoubtfulMessage {
     pub fn new(
         request: bcode_session_models::ExternalHarnessRequest,
         text: String,
+        row: Option<super::PendingSubmission>,
+        absent_until: Option<u64>,
         history: &[bcode_session_models::SessionEvent],
         repeatable: bool,
     ) -> Option<Self> {
@@ -82,6 +89,8 @@ impl DoubtfulMessage {
             request,
             id,
             text,
+            row,
+            absent_until,
             recorded,
             refused,
             repeatable,
@@ -269,9 +278,46 @@ impl BmuxApp {
 
     /// Take the message on its way that was given to the daemon, with the identities by which the
     /// daemon knows it again.
-    pub fn take_dispatched(&mut self) -> Option<bcode_session_models::ExternalHarnessRequest> {
+    fn take_dispatched(&mut self) -> Option<InDoubt> {
         let id = self.pending_submissions.released()?;
-        self.managed_composer.requests.remove(&id.0)
+        let request = self.managed_composer.requests.remove(&id.0)?;
+        // Its record takes the row away.
+        let row = self
+            .pending_submissions
+            .items()
+            .iter()
+            .find(|item| item.id() == id)
+            .cloned();
+        Some(InDoubt {
+            request,
+            absent_until: self.session_view_snapshot().latest_sequence,
+            row,
+        })
+    }
+
+    /// Take the message of which a view that ends now does not know whether the daemon got it: its
+    /// own, or still the one of the view before.
+    pub fn take_in_doubt(&mut self) -> Option<InDoubt> {
+        match self.doubtful_message.take() {
+            Some(message) => Some(InDoubt {
+                request: message.request,
+                row: message.row,
+                absent_until: message.absent_until,
+            }),
+            None => self.take_dispatched(),
+        }
+    }
+
+    /// Take every message that certainly nobody received, oldest first. The one on its way is among
+    /// them as long as it only is prepared.
+    pub fn take_unsent(&mut self) -> Vec<super::PendingSubmission> {
+        let prepared = self.unsent_released().is_some();
+        self.pending_submissions.take_unsent(prepared)
+    }
+
+    /// Hold `message` of an earlier view, behind everything that waits already.
+    pub fn hold_again(&mut self, message: super::PendingSubmission) {
+        self.pending_submissions.hold_again(message);
     }
 
     /// An earlier view of this conversation sent `message` and ended without an answer. Later

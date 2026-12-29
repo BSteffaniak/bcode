@@ -218,6 +218,15 @@ terminal goes over to the session's own root with the draft and the waiting mess
 keys opened something else, the runner reads the terminal again (`InputGate`) and the handover waits;
 if it led to another conversation or closed Bcode, there is no handover. The session's root sends the
 messages one after the other.
+
+Keys and pasted text that no view has handled yet have one owner outside of all views (`TypedAhead`).
+A view that ends for another one, after a choice in the model picker, to open another session or to
+attach again, stops the reading in the same way, but handles no further key: it keeps them there. So
+do the picker on its own screen, once a conversation follows it, and the screens in between. A view
+that is open and asks the user nothing takes them, in order, before newer ones. Setup, the picker on
+its own screen and a native login drop what was typed before them, because it was not meant for those.
+If a choice fails, or the agent does not run, the text goes into the composer and is not sent, because
+it was meant for somebody else.
 Recent and favorite choices are runtime state (`model-choices.toml`), keyed by nonsecret route,
 model, and connection identity. Remembered provider choices do not require optional catalog
 discovery; remembered native choices inspect only their selected instance. Existing first-run

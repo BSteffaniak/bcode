@@ -13,7 +13,7 @@ use super::app::ManagedExitRequest;
 use super::chat_loop::ChatLoopState;
 use super::effects::TuiEffect;
 use super::managed_controls::{
-    self, ManagedInteractionKey, ManagedResponseOutcome, interaction_key,
+    self, ManagedAnswer, ManagedInteractionKey, ManagedResponseOutcome, interaction_key,
 };
 use super::permission_dialog::{
     PermissionDialogResolution, PermissionDialogState, PermissionOrigin,
@@ -187,7 +187,7 @@ fn dispatch_response(
         return;
     }
     let response_id = loop_state.managed_interactions.response_id(key);
-    loop_state.managed_interactions.begin(key);
+    loop_state.managed_interactions.begin(key, value.clone());
     chat.start_effect(TuiEffect::RespondManagedInteraction {
         generation: key.0,
         request_id: key.1.clone(),
@@ -195,6 +195,21 @@ fn dispatch_response(
         value,
     });
     chat.app.set_status("Sending native response…".to_owned());
+}
+
+/// Send `answer` on, which the end of the view before broke off. Under the same identity the daemon
+/// takes it once, or tells what it recorded. It is dropped if nothing waits for it any more.
+pub fn resume_answer(chat: &mut ActiveChat, loop_state: &mut ChatLoopState, answer: ManagedAnswer) {
+    if !current_pending(chat, loop_state)
+        .iter()
+        .any(|view| interaction_key(view) == answer.key)
+    {
+        return;
+    }
+    loop_state
+        .managed_interactions
+        .keep_response_id(&answer.key, answer.response_id);
+    dispatch_response(chat, loop_state, &answer.key, answer.value);
 }
 
 /// Route a permission-dialog decision to its recipient and close the dialog.
@@ -398,6 +413,12 @@ fn settle_doubtful(
             .set_status("Reconnected. Your last message is queued.".to_owned());
         return;
     }
+    if doubtful.was_taken() {
+        chat.app.settle_released(&id);
+        chat.app
+            .set_status("Reconnected. Your last message arrived.".to_owned());
+        return;
+    }
     if doubtful.repeatable {
         // The daemon compares the identities: it answers what became of it, or takes it now.
         chat.app
@@ -411,12 +432,6 @@ fn settle_doubtful(
         if super::chat_loop::resend_retained_native(chat, &id.0, &directory) {
             return;
         }
-    }
-    if doubtful.was_taken() {
-        chat.app.settle_released(&id);
-        chat.app
-            .set_status("Reconnected. Your last message arrived.".to_owned());
-        return;
     }
     super::chat_loop::give_back_uncertain(chat, &id, doubtful.text());
 }
@@ -767,6 +782,58 @@ pub mod tests {
         chat.app.set_status("Sent".into());
         let _ = reconcile_interactions(&mut chat, &mut loop_state);
         assert_eq!(chat.app.status(), "Sent");
+    }
+
+    #[test]
+    fn an_answer_that_the_end_of_a_view_broke_off_goes_out_again_as_the_same_one() {
+        let owner = bcode_session_models::SessionId::new();
+        let view = |request_id: &str| {
+            let mut chat = chat(owner);
+            let mut loop_state = ChatLoopState::new_access(None, None, None, false);
+            loop_state.set_managed_generation_for_test(1);
+            chat.app
+                .set_pending_external_interactions_for_test(vec![interaction(
+                    ExternalInteractionKind::Approval,
+                    request_id,
+                )]);
+            (chat, loop_state)
+        };
+        let (mut chat, mut loop_state) = view("req-1");
+        let value = bcode_harness_models::HarnessResponseValue::Approval {
+            approved: true,
+            reason: None,
+        };
+        dispatch_response(&mut chat, &mut loop_state, &(1, "req-1".into()), value);
+        let sent = |chat: &mut ActiveChat| {
+            let effect = drained(chat).pop();
+            match effect {
+                Some(TuiEffect::RespondManagedInteraction {
+                    request_id,
+                    response_id,
+                    value,
+                    ..
+                }) => (request_id, response_id, value),
+                _ => panic!("expected a managed response"),
+            }
+        };
+        let first = sent(&mut chat);
+        let answers = loop_state.managed_interactions.take_unsettled();
+        assert_eq!(answers.len(), 1);
+
+        let (mut chat, mut loop_state) = view("req-1");
+        resume_answer(&mut chat, &mut loop_state, answers[0].clone());
+        assert_eq!(sent(&mut chat), first);
+        assert!(!reconcile_interactions(&mut chat, &mut loop_state));
+        assert!(loop_state.permission_dialog.is_none(), "it is answered");
+
+        // Nothing waits for it any more, or the agent was started again.
+        let (mut chat, mut loop_state) = view("req-2");
+        resume_answer(&mut chat, &mut loop_state, answers[0].clone());
+        assert!(drained(&mut chat).is_empty());
+        let (mut chat, mut loop_state) = view("req-1");
+        loop_state.set_managed_generation_for_test(2);
+        resume_answer(&mut chat, &mut loop_state, answers[0].clone());
+        assert!(drained(&mut chat).is_empty());
     }
 
     #[test]

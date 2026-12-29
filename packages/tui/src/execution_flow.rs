@@ -189,6 +189,7 @@ impl TerminalShell {
                                 .await?,
                         );
                     }
+                    self.typed_ahead().clear();
                     Box::pin(crate::execution_picker::run_model_switcher(
                         self,
                         request.current.clone(),
@@ -201,6 +202,8 @@ impl TerminalShell {
             match exit {
                 crate::SwitcherExit::Close => return Ok(request.origin()),
                 crate::SwitcherExit::Setup => {
+                    // What was typed was not meant for the screens of the setup.
+                    self.typed_ahead().clear();
                     // The conversation goes on, so that the setup offers no other start.
                     run_native_setup_in_shell(self, false, None).await?;
                 }
@@ -227,7 +230,7 @@ impl TerminalShell {
                             label, model, start,
                         )));
                     }
-                    let applied = Box::pin(self.wait(
+                    let applied = Box::pin(self.wait_for_view(
                         "Switching model…",
                         Box::pin(apply_provider(request, &choice, revision)),
                     ))

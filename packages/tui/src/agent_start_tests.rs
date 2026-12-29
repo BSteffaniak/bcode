@@ -2,6 +2,7 @@
 
 use super::{BcodeRuntimeMessage, BcodeRuntimeModel};
 use crate::agent_start::{AgentStart, ChosenAgent, StartedAgent};
+use crate::between_views::{BetweenViews, LeftBehind};
 use crate::chat_loop::{ChatLoopState, TuiRuntimeSettings};
 use crate::effects::{
     ComposerReceipt, SubmitMessageRequest, SubmitMessageResult, TuiEffect, TuiEffectResult,
@@ -1223,31 +1224,68 @@ fn summary(session_id: SessionId) -> bcode_session_models::SessionSummary {
     .unwrap()
 }
 
-/// The view after `carried` came from the one before, on an agent that runs as `generation`.
+/// A view of `session_id`, on an agent that runs as `generation`, as every such view begins.
+fn view(
+    session_id: SessionId,
+    between: &BetweenViews,
+    history: Vec<bcode_session_models::SessionEvent>,
+    generation: u64,
+    read_only: Option<&str>,
+) -> BcodeRuntimeModel {
+    let mut chat = chat(None);
+    chat.attachment = ChatSessionAttachment::Opening {
+        session_id,
+        anchor_sequence: None,
+    };
+    chat.app = crate::app::BmuxApp::new_with_history(Some(session_id), &[], &[]);
+    chat.app.set_managed_execution(session_id);
+    let settings = TuiRuntimeSettings::bootstrap(std::path::PathBuf::from("."), &[]);
+    let mut state = ChatLoopState::new_access(None, None, None, false);
+    state.set_managed_generation_for_test(generation);
+    state.typed_ahead = between.typed.clone();
+    let view = crate::runtime::ManagedView {
+        attached: attached(session_id, history),
+        event_task: tokio::spawn(std::future::pending()),
+        left: between.carried.take(),
+        status: None,
+        read_only: read_only.map(str::to_owned),
+        change: None,
+        resumed: false,
+    };
+    let mut model = crate::runtime::managed_root_model(chat, settings, state, view);
+    nothing_happens(&mut model);
+    model
+}
+
+/// The next view of an agent that still runs.
 fn next_view(
     session_id: SessionId,
-    carried: &crate::runtime::Carried,
+    between: &BetweenViews,
     history: Vec<bcode_session_models::SessionEvent>,
-    generation: Option<u64>,
+    generation: u64,
 ) -> BcodeRuntimeModel {
-    let mut attached = attached(session_id, history);
-    let doubtful = carried
-        .take()
-        .and_then(|left| left.go_on(&mut attached, generation));
-    let mut chat = chat(Some(session_id));
-    chat.app.set_managed_execution(session_id);
-    chat.app
-        .replace_composer_with(attached.draft.as_deref().unwrap_or_default());
-    chat.app.mark_queue_unread();
-    if let Some(doubtful) = doubtful {
-        chat.app.await_doubtful(doubtful);
-    }
-    let settings = TuiRuntimeSettings::bootstrap(std::path::PathBuf::from("."), &[]);
-    chat.app
-        .set_effective_keymap(settings.keymap().shared_registry());
-    chat.event_task = Some(tokio::spawn(std::future::pending()));
-    let state = ChatLoopState::new_access(None, None, None, false);
-    BcodeRuntimeModel::new(chat, settings, state)
+    view(session_id, between, history, generation, None)
+}
+
+/// The view of `model` ends, and returns the draft that it has the daemon store.
+fn end(model: &mut BcodeRuntimeModel, between: &BetweenViews) -> Option<String> {
+    let (left, unsaved) = crate::runtime::leave_behind(model);
+    between.carried.put(left);
+    unsaved
+}
+
+/// The daemon is gone, or this owner is not the last any more.
+fn lose_the_daemon(model: &mut BcodeRuntimeModel, session_id: SessionId, lost: bool) {
+    let update = if lost {
+        crate::history_flow::SessionStreamUpdate::ManagedOwnershipLost { session_id }
+    } else {
+        crate::history_flow::SessionStreamUpdate::ResyncStarted { session_id }
+    };
+    model
+        .update(RuntimeEvent::Message(BcodeRuntimeMessage::SessionStream(
+            Box::new(update),
+        )))
+        .unwrap();
 }
 
 /// The daemon tells what it holds, or that it cannot.
@@ -1281,11 +1319,7 @@ fn queued(id: &str) -> bcode_session_models::external_harness::QueuedNativeInput
 }
 
 /// A view that gave "one" to the daemon, while "two" waits, ends without an answer.
-fn left_with_one_in_doubt() -> (
-    SessionId,
-    crate::runtime::Carried,
-    bcode_session_models::SubmissionId,
-) {
+fn left_with_one_in_doubt() -> (SessionId, BetweenViews, bcode_session_models::SubmissionId) {
     let mut model = started(&[]);
     let session_id = model.chat.attached_session_id().unwrap();
     send(&mut model, "one");
@@ -1293,90 +1327,183 @@ fn left_with_one_in_doubt() -> (
     let id = request.submission_id.clone();
     dispatch(&mut model, request);
     send(&mut model, "two");
-    let carried = crate::runtime::Carried::default();
-    carried.put(crate::runtime::leave_behind(&mut model));
+    lose_the_daemon(&mut model, session_id, false);
+    let between = BetweenViews::default();
+    end(&mut model, &between);
     drop(model);
-    (session_id, carried, id)
+    (session_id, between, id)
+}
+
+fn paste(text: &str) -> Event {
+    Event::Paste(text.into())
 }
 
 #[tokio::test]
 async fn text_goes_into_the_next_view_once_and_newer_text_replaces_it() {
     let session_id = SessionId::new();
-    let carried = crate::runtime::Carried::of(Some("one".into()));
-    let mut model = next_view(session_id, &carried, Vec::new(), Some(GENERATION));
+    let between = BetweenViews::default();
+    between
+        .carried
+        .put(LeftBehind::written(Vec::new(), Some("one".into())));
+    let mut model = next_view(session_id, &between, Vec::new(), GENERATION);
     assert_eq!(model.chat.app.composer().text(), "one");
     model.chat.app.replace_composer_with("two");
-    carried.put(crate::runtime::leave_behind(&mut model));
-    let mut model = next_view(session_id, &carried, Vec::new(), Some(GENERATION));
+    end(&mut model, &between);
+    drop(model);
+    let mut model = next_view(session_id, &between, Vec::new(), GENERATION);
     assert_eq!(model.chat.app.composer().text(), "two");
     // Not what the daemon stored before it went away.
     model.chat.app.replace_composer_with("");
-    carried.put(crate::runtime::leave_behind(&mut model));
-    let model = next_view(session_id, &carried, Vec::new(), Some(GENERATION));
+    assert_eq!(end(&mut model, &between).as_deref(), Some(""));
+    drop(model);
+    let model = next_view(session_id, &between, Vec::new(), GENERATION);
     assert_eq!(model.chat.app.composer().text(), "");
     drop(model);
 }
 
 #[tokio::test]
-async fn what_is_typed_between_two_views_goes_into_the_next_one() {
-    let typed = || {
-        vec![
-            Event::Paste(" and three".into()),
-            enter(),
-            Event::Paste("four".into()),
-        ]
-    };
-    let (session_id, carried, _) = left_with_one_in_doubt();
-    carried.add_typed(typed());
-    let mut left = carried.take().unwrap();
-    let typed = left.take_typed();
-    carried.put(left);
-    let BcodeRuntimeModel {
-        chat,
-        settings,
-        loop_state,
-        ..
-    } = next_view(session_id, &carried, Vec::new(), Some(GENERATION));
-    let mut model = crate::runtime::managed_root_model(*chat, settings, *loop_state, Some(typed));
-    // "one" still is in doubt, so what was sent since waits behind it.
-    assert_eq!(waiting(&model), ["two and three"]);
-    assert_eq!(model.chat.app.composer().text(), "four");
-    assert_eq!(submissions(&mut model.chat), NOTHING);
+async fn a_view_that_changed_nothing_leaves_the_stored_draft_alone() {
+    let session_id = SessionId::new();
+    let between = BetweenViews::default();
+    let mut model = next_view(session_id, &between, Vec::new(), GENERATION);
+    assert_eq!(model.chat.app.composer().text(), "stored long ago");
+    assert_eq!(model.draft_autosave.next_save_at(), None);
+    // Another client may have written there since.
+    assert_eq!(end(&mut model, &between), None);
     drop(model);
-
-    // Before the first view of a journey the keys were meant for something else.
-    let first = crate::runtime::Carried::default();
-    first.add_typed(vec![enter()]);
-    assert!(first.take().is_none());
+    assert!(between.carried.is_held());
+    let left = between.carried.take();
+    assert_eq!(left.draft, None);
+    assert!(left.stored);
 }
 
 #[tokio::test]
-async fn a_view_ends_for_the_next_one_after_everything_typed_was_handled() {
-    for (lost, expected) in [
-        (true, crate::app::ManagedExitRequest::Recover),
-        (false, crate::app::ManagedExitRequest::Reattach),
-    ] {
-        let (session_id, carried, _) = left_with_one_in_doubt();
-        let mut model = next_view(session_id, &carried, Vec::new(), Some(GENERATION));
-        let update = if lost {
-            crate::history_flow::SessionStreamUpdate::ManagedOwnershipLost { session_id }
-        } else {
-            crate::history_flow::SessionStreamUpdate::ResyncStarted { session_id }
-        };
-        model
-            .update(RuntimeEvent::Message(BcodeRuntimeMessage::SessionStream(
-                Box::new(update),
-            )))
-            .unwrap();
-        assert_eq!(model.chat.app.managed_exit_request(), Some(expected));
+async fn messages_that_wait_stay_separate_ones_in_the_next_view() {
+    let (session_id, between, _) = left_with_one_in_doubt();
+    for event in [paste("three"), enter(), paste("four")] {
+        between.typed.push(event);
+    }
+    let mut model = next_view(session_id, &between, Vec::new(), GENERATION);
+    // "one" still is in doubt, so what was sent since waits behind it.
+    assert_eq!(waiting(&model), ["two", "three"]);
+    assert_eq!(model.chat.app.composer().text(), "four");
+    assert_eq!(submissions(&mut model.chat), NOTHING);
+    assert!(between.typed.is_empty());
+    drop(model);
+}
+
+#[tokio::test]
+async fn what_is_typed_while_a_view_ends_is_kept_unhandled_for_the_next_one() {
+    for lost in [true, false] {
+        let (session_id, between, _) = left_with_one_in_doubt();
+        let mut model = next_view(session_id, &between, Vec::new(), GENERATION);
+        model.update(RuntimeEvent::Terminal(paste("thr"))).unwrap();
+        lose_the_daemon(&mut model, session_id, lost);
         assert!(stopping(&model) && !model.leaving());
         // This was read before, and waits behind the news from the daemon.
-        model
-            .update(RuntimeEvent::Terminal(Event::Paste(" and more".into())))
-            .unwrap();
+        for event in [paste("ee"), enter(), paste("four")] {
+            model.update(RuntimeEvent::Terminal(event)).unwrap();
+        }
         input_stopped(&mut model);
         assert!(model.leaving());
-        assert_eq!(model.chat.app.composer().text(), "two and more");
+        assert_eq!(model.chat.app.composer().text(), "thr");
+        end(&mut model, &between);
+        drop(model);
+        let model = next_view(session_id, &between, Vec::new(), GENERATION);
+        assert_eq!(waiting(&model), ["two", "three"]);
+        assert_eq!(model.chat.app.composer().text(), "four");
+        drop(model);
+    }
+}
+
+#[tokio::test]
+async fn what_is_typed_right_after_a_choice_is_for_the_conversation_that_opens() {
+    let session_id = SessionId::new();
+    let between = BetweenViews::default();
+    let mut model = next_view(session_id, &between, Vec::new(), GENERATION);
+    model.chat.app.replace_composer_with("a draft");
+    model.loop_state.execution_picker = Some(crate::ExecutionPickerRequest {
+        session_id: Some(session_id),
+        unstarted: None,
+        draft: "a draft".into(),
+        working_directory: "/workspace".into(),
+        current: crate::model_switcher::inventory::CurrentChoice::default(),
+        current_effort: None,
+        pending: None,
+    });
+    nothing_happens(&mut model);
+    for event in [paste("one"), enter(), paste("two")] {
+        model.update(RuntimeEvent::Terminal(event)).unwrap();
+    }
+    assert!(stopping(&model) && !model.leaving());
+    input_stopped(&mut model);
+    assert!(model.leaving());
+    assert_eq!(model.chat.app.composer().text(), "a draft");
+    end(&mut model, &between);
+    drop(model);
+
+    let mut model = starting(None);
+    model.loop_state.typed_ahead = between.typed.clone();
+    nothing_happens(&mut model);
+    assert_eq!(waiting(&model), ["one"]);
+    assert_eq!(model.chat.app.composer().text(), "two");
+    drop(model);
+}
+
+#[tokio::test]
+async fn keys_that_were_typed_ahead_wait_until_the_conversation_is_open() {
+    let session_id = SessionId::new();
+    let mut model = own_agent(None);
+    open_session(&mut model, session_id);
+    model.loop_state.typed_ahead.push(paste("one"));
+    // Later ones stay behind them.
+    model.update(RuntimeEvent::Terminal(paste("two"))).unwrap();
+    assert_eq!(model.chat.app.composer().text(), "");
+    opened(&mut model, session_id, true);
+    nothing_happens(&mut model);
+    assert_eq!(model.chat.app.composer().text(), "stored long agoonetwo");
+    drop(model);
+}
+
+#[tokio::test]
+async fn text_typed_for_an_agent_that_does_not_run_is_not_sent() {
+    let between = BetweenViews::default();
+    for event in [paste("one"), enter(), paste("two")] {
+        between.typed.push(event);
+    }
+    let session_id = SessionId::new();
+    between
+        .carried
+        .put(LeftBehind::written(Vec::new(), Some(String::new())));
+    let mut model = view(session_id, &between, Vec::new(), GENERATION, Some("gone"));
+    assert_eq!(model.chat.app.composer().text(), "one\ntwo");
+    assert_eq!(submissions(&mut model.chat), NOTHING);
+    drop(model);
+}
+
+#[tokio::test]
+async fn closing_bcode_right_after_sending_has_nothing_to_tell() {
+    let mut model = started(&[]);
+    send(&mut model, "one");
+    let request = prepared(&mut model, "");
+    dispatch(&mut model, request);
+    model.chat.app.request_exit();
+    let between = BetweenViews::default();
+    assert_eq!(end(&mut model, &between), None);
+    drop(model);
+    assert_eq!(between.take_untold(), None);
+}
+
+#[tokio::test]
+async fn closing_bcode_wins_over_another_view() {
+    let session_id = SessionId::new();
+    let between = BetweenViews::default();
+    for lost in [true, false] {
+        let mut model = next_view(session_id, &between, Vec::new(), GENERATION);
+        lose_the_daemon(&mut model, session_id, lost);
+        assert!(!crate::runtime::managed_root_closes(&mut model));
+        model.chat.app.request_exit();
+        assert!(crate::runtime::managed_root_closes(&mut model));
         drop(model);
     }
 }
@@ -1384,11 +1511,10 @@ async fn a_view_ends_for_the_next_one_after_everything_typed_was_handled() {
 #[tokio::test]
 async fn a_message_in_doubt_is_asked_for_again_with_the_same_identities() {
     use bcode_harness_models::HarnessDeliveryState::NativeAccepted;
-    let (session_id, carried, id) = left_with_one_in_doubt();
-    let mut model = next_view(session_id, &carried, Vec::new(), Some(GENERATION));
-    assert_eq!(model.chat.app.composer().text(), "two");
+    let (session_id, between, id) = left_with_one_in_doubt();
+    let mut model = next_view(session_id, &between, Vec::new(), GENERATION);
+    assert_eq!(waiting(&model), ["two"]);
     assert_eq!(on_its_way(&model), id);
-    model.update(RuntimeEvent::Terminal(enter())).unwrap();
     assert_eq!(
         submissions(&mut model.chat),
         NOTHING,
@@ -1417,8 +1543,8 @@ fn prepared_again(model: &mut BcodeRuntimeModel) -> SubmitMessageRequest {
 #[tokio::test]
 async fn a_message_in_doubt_comes_back_if_the_agent_was_started_again_without_it() {
     for held in [Ok(&[][..]), Err(())] {
-        let (session_id, carried, _) = left_with_one_in_doubt();
-        let mut model = next_view(session_id, &carried, Vec::new(), Some(GENERATION + 1));
+        let (session_id, between, _) = left_with_one_in_doubt();
+        let mut model = next_view(session_id, &between, Vec::new(), GENERATION + 1);
         queue_read(&mut model, held);
         assert_eq!(submissions(&mut model.chat), NOTHING);
         assert_eq!(model.chat.app.composer().text(), "one\n\ntwo");
@@ -1432,26 +1558,105 @@ async fn a_message_in_doubt_comes_back_if_the_agent_was_started_again_without_it
 async fn a_message_in_doubt_does_not_come_back_if_the_daemon_has_it() {
     // It is recorded in the conversation, or the daemon still holds it.
     for recorded in [true, false] {
-        let (session_id, carried, id) = left_with_one_in_doubt();
+        let (session_id, between, id) = left_with_one_in_doubt();
         let claimed = crate::managed_progress_tests::delivery_claimed(session_id, &id.0, "one");
         let history = if recorded { vec![claimed] } else { Vec::new() };
-        let mut model = next_view(session_id, &carried, history, Some(GENERATION + 1));
+        let mut model = next_view(session_id, &between, history, GENERATION + 1);
         let sent_again = format!("{}.retry", id.0);
         let held: &[&str] = if recorded { &[] } else { &[&sent_again] };
         queue_read(&mut model, Ok(held));
-        assert_eq!(model.chat.app.composer().text(), "two");
-        assert!(!model.chat.app.awaits_receipt());
+        assert_eq!(model.chat.app.composer().text(), "");
+        assert_eq!(submissions(&mut model.chat), ["two"]);
         assert_eq!(model.chat.app.queue_keeps_order(), !recorded);
         drop(model);
     }
 }
 
 #[tokio::test]
+async fn a_message_that_arrived_under_its_later_identity_is_not_asked_for_again() {
+    let (session_id, between, id) = left_with_one_in_doubt();
+    let sent_again = format!("{}.retry", id.0);
+    let claimed = crate::managed_progress_tests::delivery_claimed(session_id, &sent_again, "one");
+    let mut model = next_view(session_id, &between, vec![claimed], GENERATION);
+    queue_read(&mut model, Ok(&[]));
+    assert_eq!(submissions(&mut model.chat), ["two"]);
+    assert_eq!(model.chat.app.composer().text(), "");
+    drop(model);
+}
+
+/// An attach after `read` events of the conversation, that begins with event `from`.
+fn recorded(
+    session_id: SessionId,
+    history: Vec<bcode_session_models::SessionEvent>,
+    from: u64,
+) -> bcode_client::AttachedSessionHistory {
+    let mut attached = attached(session_id, history);
+    attached.projection_window = Some(bcode_session_models::ProjectionWindow {
+        projection: bcode_session_models::SessionProjectionKind::Transcript,
+        transcript_items: Vec::new(),
+        source_range: Some(bcode_session_models::ProjectionSourceRange {
+            start_sequence: from,
+            end_sequence: from + 100,
+        }),
+        has_older: from > 0,
+        has_newer: false,
+        scanned_events: 0,
+    });
+    attached
+}
+
+#[tokio::test]
+async fn a_message_that_never_reached_the_agent_goes_out_first_in_the_next_one() {
+    let (session_id, between, _) = left_with_one_in_doubt();
+    assert!(between.carried.needs_the_record(GENERATION + 1));
+    assert!(!between.carried.needs_the_record(GENERATION));
+    let mut left = between.carried.take();
+    left.settle_by_the_record(&[], &recorded(session_id, Vec::new(), 0));
+    between.carried.put(left);
+    for event in [paste("three"), enter()] {
+        between.typed.push(event);
+    }
+    let mut model = next_view(session_id, &between, Vec::new(), GENERATION + 1);
+    assert_eq!(waiting(&model), ["two", "three"]);
+    assert_eq!(submissions(&mut model.chat), ["one"]);
+    assert_eq!(model.chat.app.composer().text(), "");
+    drop(model);
+}
+
+#[tokio::test]
+async fn a_message_stays_in_doubt_if_the_record_does_not_prove_that_it_never_arrived() {
+    let (session_id, between, id) = left_with_one_in_doubt();
+    let mut left = between.carried.take();
+    let retried = format!("{}.retry", id.0);
+    let claimed = crate::managed_progress_tests::delivery_claimed(session_id, &retried, "one");
+    for (held, attached) in [
+        // In the queue, in the conversation, or perhaps in a part that was not read.
+        (vec![retried], recorded(session_id, Vec::new(), 0)),
+        (Vec::new(), recorded(session_id, vec![claimed], 0)),
+        (Vec::new(), recorded(session_id, Vec::new(), 1000)),
+        (Vec::new(), attached(session_id, Vec::new())),
+    ] {
+        left.settle_by_the_record(&held, &attached);
+        assert!(left.in_doubt.is_some());
+        assert_eq!(left.waiting.len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn text_that_is_stored_nowhere_is_told_when_the_journey_ends() {
-    let (_, carried, _) = left_with_one_in_doubt();
-    let told = carried.told_in("It could not be opened.".into());
+    let (_, between, _) = left_with_one_in_doubt();
+    between.typed.push(paste("three"));
+    let told = between.told_in("It could not be opened.".into());
     assert!(told.contains("arrived: one"), "{told}");
     assert!(told.contains("not sent: two"), "{told}");
+    assert!(told.contains("not sent: three"), "{told}");
+    // Once is enough, and what is stored is there the next time.
+    assert_eq!(between.take_untold(), None);
+    between.carried.put(LeftBehind {
+        stored: true,
+        ..LeftBehind::written(vec!["one".into()], Some("two".into()))
+    });
+    assert_eq!(between.take_untold(), None);
 }
 
 /// Send `text` as steering while a turn runs, and tell how it goes out.

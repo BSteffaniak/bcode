@@ -12,6 +12,7 @@ use bmux_tui::prelude::{Style, TextBlock, TextWrap};
 use bmux_tui::terminal::Terminal;
 use bmux_tui::terminal_io::TerminalGuard;
 
+use crate::between_views::{BetweenViews, Carried, LeftBehind, TypedAhead};
 use crate::runtime::ChatEnd;
 use crate::{TuiError, TuiLaunchOptions};
 
@@ -41,8 +42,8 @@ pub struct TerminalShell {
     presentation_cache: Option<crate::runtime::PresentationCacheScope>,
     guard: Option<TerminalGuard<Stdout>>,
     stop_requested: bool,
-    /// What was typed while the last wait went on.
-    typed: Vec<Event>,
+    /// What was typed for a view and not handled yet.
+    typed: TypedAhead,
     // Retain a failed wait's presentation/cleanup independently from its operation result.
     // No fresh terminal may replace uncertain output authority.
     screen_error: Option<TuiError>,
@@ -142,7 +143,6 @@ fn joined_draft(stored: Option<String>, written: String) -> Option<String> {
 struct ManagedEntry {
     connection: bcode_client::ManagedSessionConnection,
     attached: bcode_client::AttachedSessionHistory,
-    handover: crate::runtime::Handover,
 }
 
 /// Attach exactly the session that the start acknowledged.
@@ -197,7 +197,7 @@ impl TerminalShell {
             presentation_cache: Some(crate::runtime::PresentationCacheScope::enter()),
             guard: Some(TerminalGuard::enter(io::stdout())?),
             stop_requested: false,
-            typed: Vec::new(),
+            typed: TypedAhead::default(),
             screen_error: None,
             handoff_blocked: false,
             chat_opened: false,
@@ -344,20 +344,24 @@ impl TerminalShell {
         mut draft: Option<String>,
     ) -> Result<(), TuiError> {
         loop {
+            let between = BetweenViews::new(self.typed.clone());
             let result =
-                Box::pin(self.run_chat_screen(opening, plugins, options, draft.take())).await;
-            let request = match complete_runtime_screen(&mut self.handoff_blocked, result)? {
-                ChatEnd::Closed => return Ok(()),
+                Box::pin(self.run_chat_screen(opening, plugins, options, draft.take(), &between))
+                    .await;
+            let result = complete_runtime_screen(&mut self.handoff_blocked, result);
+            let request = match with_untold(result, &between)? {
+                ChatEnd::Closed => return self.tell_untold(between.take_untold()).await,
                 ChatEnd::Started(opened) => {
                     return Box::pin(self.run_started_agent(opened, plugins, options)).await;
                 }
                 ChatEnd::ExecutionPicker(request) => request,
             };
+            self.tell_untold(between.carried.take_untold()).await?;
             opening = Box::pin(self.select_or_return(&request)).await?;
             draft = goes_along(&opening, &request);
             if self.stop_requested() {
                 keep_for_next_time(&request).await;
-                return Ok(());
+                return self.tell_untold(between.take_untold()).await;
             }
         }
     }
@@ -385,6 +389,8 @@ impl TerminalShell {
             Ok(opening) => return Ok(opening),
             Err(error) => error,
         };
+        // It was meant for what was chosen, not for the conversation that comes back.
+        self.typed.do_not_send();
         // Protocol messages are already written for the user; skip the wrapper text.
         let reason = match &error {
             crate::TuiError::Client(bcode_client::ClientError::Protocol(message)) => {
@@ -426,10 +432,16 @@ impl TerminalShell {
         let attached = attach_started(&started, request).await;
         let error = match attached {
             Ok((connection, mut attached)) => {
-                attached.draft = joined_draft(attached.draft.take(), draft);
-                let handover = crate::runtime::Handover::of(waiting);
-                let taken = handover.taken();
-                let result = Box::pin(self.run_managed_chat_bound(
+                let draft = if draft.is_empty() && waiting.is_empty() {
+                    None
+                } else {
+                    Some(joined_draft(attached.draft.take(), draft).unwrap_or_default())
+                };
+                let between = BetweenViews {
+                    typed: self.typed.clone(),
+                    carried: Carried::of(LeftBehind::written(waiting, draft)),
+                };
+                let result = Box::pin(self.managed_journey(
                     bcode_client::ManagedSessionClient::default_endpoint(),
                     started.session_id,
                     started.target,
@@ -438,14 +450,14 @@ impl TerminalShell {
                     Some(ManagedEntry {
                         connection,
                         attached,
-                        handover,
                     }),
+                    &between,
                 ))
                 .await;
                 match result {
                     // The conversation never opened, so all text still is here.
-                    Err(error) if !taken.load(std::sync::atomic::Ordering::Acquire) => error,
-                    result => return result,
+                    Err(error) if !between.carried.was_opened() => error,
+                    result => return self.end_journey(&between, result).await,
                 }
             }
             Err(error) => error,
@@ -465,6 +477,7 @@ impl TerminalShell {
         plugins: &[bcode_plugin::StaticBundledPlugin],
         options: TuiLaunchOptions,
         draft: Option<String>,
+        between: &BetweenViews,
     ) -> Result<ChatEnd, TuiError> {
         self.chat_opened = true;
         // An explicit selection is one launch's executable authority; a later chat
@@ -510,12 +523,17 @@ impl TerminalShell {
                     plugins,
                     options,
                     draft.unwrap_or_default(),
+                    between.clone(),
                 ))
                 .await;
             }
         };
         // Connecting and loading the presentation are independent; neither waits on the other.
-        let Some((connection, presentation)) = Box::pin(self.wait(
+        if draft.is_some() {
+            // Until the conversation has it.
+            between.carried.put(LeftBehind::written(Vec::new(), draft));
+        }
+        let Some((connection, presentation)) = Box::pin(self.wait_for_view(
             "Opening the conversation…",
             Box::pin(async {
                 tokio::try_join!(
@@ -537,8 +555,8 @@ impl TerminalShell {
             presentation,
             plugins,
             options,
-            draft,
             change,
+            between.clone(),
         ))
         .await
     }
@@ -561,12 +579,14 @@ impl TerminalShell {
         )>,
         TuiError,
     > {
-        Box::pin(self.wait("Connecting to the managed session…", async {
-            client
-                .attach_session_projection_window(session_id, request)
-                .await
-                .map_err(TuiError::from)
-        }))
+        Box::pin(
+            self.wait_for_view("Connecting to the managed session…", async {
+                client
+                    .attach_session_projection_window(session_id, request)
+                    .await
+                    .map_err(TuiError::from)
+            }),
+        )
         .await
     }
 
@@ -581,7 +601,7 @@ impl TerminalShell {
         plugins: &[bcode_plugin::StaticBundledPlugin],
         options: TuiLaunchOptions,
     ) -> Result<(), TuiError> {
-        self.run_managed_chat_bound(client, session_id, None, plugins, options, None)
+        self.run_managed_chat_bound(client, session_id, None, plugins, options)
             .await
     }
 
@@ -604,7 +624,7 @@ impl TerminalShell {
             .session_id()
             .parse()
             .map_err(|_| io::Error::other("Invalid selected session identity"))?;
-        self.run_managed_chat_bound(client, session_id, Some(target), plugins, options, None)
+        self.run_managed_chat_bound(client, session_id, Some(target), plugins, options)
             .await
     }
 
@@ -612,11 +632,49 @@ impl TerminalShell {
     #[allow(clippy::future_not_send)]
     pub(crate) async fn fail_journey(
         &mut self,
-        carried: &crate::runtime::Carried,
+        between: &BetweenViews,
         message: String,
     ) -> Result<(), TuiError> {
-        let message = carried.told_in(message);
+        let message = between.told_in(message);
         self.show_error_without_retry(&message).await.map(drop)
+    }
+
+    /// No further view follows, for whatever `result`: the user reads the text that is stored nowhere
+    /// else, if there is any.
+    #[allow(clippy::future_not_send)]
+    pub(crate) async fn end_journey(
+        &mut self,
+        between: &BetweenViews,
+        result: Result<(), TuiError>,
+    ) -> Result<(), TuiError> {
+        match result {
+            Ok(()) => self.tell_untold(between.take_untold()).await,
+            // No view had it, so that this is not a failure of the terminal.
+            Err(error) if between.carried.is_held() && self.can_continue() => {
+                match between.take_untold() {
+                    Some(text) => self
+                        .show_error_without_retry(&format!("{error}\n\n{text}"))
+                        .await
+                        .map(drop),
+                    None => Err(error),
+                }
+            }
+            result => with_untold(result, between),
+        }
+    }
+
+    /// Show `text`, which is stored nowhere, before the screens that had it are gone.
+    #[allow(clippy::future_not_send)]
+    pub(crate) async fn tell_untold(&mut self, text: Option<String>) -> Result<(), TuiError> {
+        let Some(text) = text else {
+            return Ok(());
+        };
+        let text = format!("{}\n\n{text}", crate::runtime::NOT_STORED);
+        if self.can_continue() {
+            self.show_error_without_retry(&text).await.map(drop)
+        } else {
+            Err(io::Error::other(text).into())
+        }
     }
 
     /// Attach a managed session; `None` when the user closed Bcode meanwhile.
@@ -635,12 +693,34 @@ impl TerminalShell {
         Ok(prepared.map(|(connection, attached)| ManagedEntry {
             connection,
             attached,
-            handover: crate::runtime::Handover::default(),
         }))
     }
 
     #[allow(clippy::future_not_send)]
     async fn run_managed_chat_bound(
+        &mut self,
+        client: bcode_client::ManagedSessionClient,
+        session_id: bcode_session_models::SessionId,
+        selected_target: Option<bcode_harness_models::HarnessSessionTarget>,
+        plugins: &[bcode_plugin::StaticBundledPlugin],
+        options: TuiLaunchOptions,
+    ) -> Result<(), TuiError> {
+        let between = BetweenViews::new(self.typed.clone());
+        let result = Box::pin(self.managed_journey(
+            client,
+            session_id,
+            selected_target,
+            plugins,
+            options,
+            None,
+            &between,
+        ))
+        .await;
+        self.end_journey(&between, result).await
+    }
+
+    #[allow(clippy::future_not_send, clippy::too_many_arguments)]
+    async fn managed_journey(
         &mut self,
         mut client: bcode_client::ManagedSessionClient,
         session_id: bcode_session_models::SessionId,
@@ -648,6 +728,7 @@ impl TerminalShell {
         plugins: &[bcode_plugin::StaticBundledPlugin],
         options: TuiLaunchOptions,
         mut started: Option<ManagedEntry>,
+        between: &BetweenViews,
     ) -> Result<(), TuiError> {
         use crate::runtime::{ManagedJourneyEnd as End, ManagedJourneyStep as Step};
         self.chat_opened = true;
@@ -656,7 +737,6 @@ impl TerminalShell {
         let mut budget = crate::runtime::ManagedReentryBudget::default();
         let mut status = None;
         let mut resumed = false;
-        let carried = crate::runtime::Carried::default();
         loop {
             require_unchanged_config(&expected_config)?;
             let entry = if let Some(entry) = started.take() {
@@ -666,13 +746,11 @@ impl TerminalShell {
                 let Some(entry) = Box::pin(self.managed_entry(client, session_id)).await? else {
                     return Ok(());
                 };
-                carried.add_typed(self.take_typed());
                 entry
             };
             let ManagedEntry {
                 connection,
                 attached,
-                handover,
             } = entry;
             let binding = connection.binding().await?;
             validate_selected_target(selected_target.as_ref(), &binding.target)?;
@@ -697,9 +775,8 @@ impl TerminalShell {
                 options,
                 crate::runtime::ManagedEntryNotes {
                     status: status.take(),
-                    handover,
                     resumed: std::mem::take(&mut resumed),
-                    carried: carried.clone(),
+                    between: between.clone(),
                     ..crate::runtime::ManagedEntryNotes::default()
                 },
             ))
@@ -730,18 +807,21 @@ impl TerminalShell {
                     status = Some(next_status);
                 }
                 Step::End(End::ExecutionPicker(request)) => {
+                    self.tell_untold(between.carried.take_untold()).await?;
                     return Box::pin(self.run_execution_selection(request, plugins, options)).await;
                 }
                 Step::End(End::Closed) => {
                     return Ok(());
                 }
                 Step::End(End::Failed(message)) => {
-                    return self.fail_journey(&carried, message).await;
+                    return self.fail_journey(between, message).await;
                 }
                 Step::End(End::Navigate(target)) => {
+                    self.tell_untold(between.carried.take_untold()).await?;
                     return Box::pin(self.run_chat(target, plugins, options)).await;
                 }
                 Step::End(End::Auth(commands)) => {
+                    between.typed.clear();
                     self.recover_managed_auth(&commands).await?;
                     commands.detach_commands().await;
                 }
@@ -940,14 +1020,32 @@ impl TerminalShell {
         label: &str,
         future: impl Future<Output = Result<T, TuiError>>,
     ) -> Result<Option<T>, TuiError> {
+        self.wait_typing(label, &TypedAhead::default(), future)
+            .await
+    }
+
+    /// [`Self::wait`] before a conversation opens: what is typed meanwhile is for that.
+    pub(crate) async fn wait_for_view<T>(
+        &mut self,
+        label: &str,
+        future: impl Future<Output = Result<T, TuiError>>,
+    ) -> Result<Option<T>, TuiError> {
+        let typed = self.typed.clone();
+        self.wait_typing(label, &typed, future).await
+    }
+
+    async fn wait_typing<T>(
+        &mut self,
+        label: &str,
+        typed: &TypedAhead,
+        future: impl Future<Output = Result<T, TuiError>>,
+    ) -> Result<Option<T>, TuiError> {
         self.stop_requested = false;
         let mut terminal = self.terminal()?;
         let mut input = bmux_tui_runtime::ManagedTerminalInput::start(32);
-        let mut typed = Vec::new();
         let (result, stop, presentation_error) =
-            wait_operation(&mut terminal, &mut input, &mut typed, label, future).await;
+            wait_operation(&mut terminal, &mut input, typed, label, future).await;
         drop(terminal);
-        self.typed = typed;
         let cleanup = presentation_error.map_or(Ok(()), Err);
         self.stop_requested = stop || cleanup.is_err();
         // Preserve committed work for reconciliation even if the screen failed.
@@ -955,9 +1053,9 @@ impl TerminalShell {
         result.map(Some)
     }
 
-    /// Take what was typed while the last [`Self::wait`] went on, for the view that follows it.
-    pub(crate) fn take_typed(&mut self) -> Vec<Event> {
-        std::mem::take(&mut self.typed)
+    /// What was typed for a view and not handled yet.
+    pub(crate) fn typed_ahead(&self) -> TypedAhead {
+        self.typed.clone()
     }
 
     /// Show a caller-normalized, secret-safe error until an explicit recovery choice.
@@ -1029,6 +1127,14 @@ impl TerminalShell {
     }
 }
 
+/// An error after which no screen can open tells the text that is stored nowhere else.
+fn with_untold<T>(result: Result<T, TuiError>, between: &BetweenViews) -> Result<T, TuiError> {
+    result.map_err(|error| match between.take_untold() {
+        Some(text) => io::Error::other(format!("{error}\n\n{text}")).into(),
+        None => error,
+    })
+}
+
 // A runtime error may include failed pointer restoration. Without typed proof of clean
 // ownership release, fail closed and return the original error to journey finalization.
 const fn complete_runtime_screen<T>(
@@ -1094,7 +1200,7 @@ const WAIT_SCREEN_GRACE: std::time::Duration = std::time::Duration::from_millis(
 async fn wait_operation<T, W: std::io::Write>(
     terminal: &mut Terminal<&mut W>,
     input: &mut bmux_tui_runtime::ManagedTerminalInput,
-    typed: &mut Vec<Event>,
+    typed: &TypedAhead,
     label: &str,
     future: impl Future<Output = Result<T, TuiError>>,
 ) -> (Result<T, TuiError>, bool, Option<TuiError>) {
@@ -1129,7 +1235,7 @@ async fn wait_operation<T, W: std::io::Write>(
                                 input_open = false;
                             }
                             None => { stop = true; input_open = false; }
-                            Some(Ok(Some(event))) => keep_typed(typed, event),
+                            Some(Ok(Some(event))) => typed.push(event),
                             Some(Ok(None)) => {}
                         },
                         () = std::future::ready(()) => break,
@@ -1148,7 +1254,7 @@ async fn wait_operation<T, W: std::io::Write>(
                     input_open = false;
                 }
                 None => { stop = true; input_open = false; }
-                Some(Ok(Some(event))) => keep_typed(typed, event),
+                Some(Ok(Some(event))) => typed.push(event),
                 Some(Ok(None)) => {}
             },
             _ = ticks.tick(), if paint => {
@@ -1164,20 +1270,18 @@ async fn wait_operation<T, W: std::io::Write>(
         }
     };
     input.shutdown().await;
+    // What was read before the end is there still.
+    while let Some(event) = input.recv().await {
+        if let Ok(Some(event)) = event {
+            typed.push(event);
+        }
+    }
     let presentation_error = finish_screen(presentation_error.map_or(Ok(()), Err), terminal).err();
     (
         result,
         stop || presentation_error.is_some(),
         presentation_error,
     )
-}
-
-/// Keep a key or pasted text that this screen has no use for. A held key must not grow it for ever.
-fn keep_typed(typed: &mut Vec<Event>, event: Event) {
-    const MOST: usize = 4096;
-    if matches!(event, Event::Key(_) | Event::Paste(_)) && typed.len() < MOST {
-        typed.push(event);
-    }
 }
 
 async fn read_recovery<W: std::io::Write>(
@@ -1292,6 +1396,22 @@ fn require_unchanged_config(expected: &str) -> Result<(), TuiError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_error_tells_the_text_that_is_stored_nowhere_else() {
+        let between = BetweenViews::default();
+        let failed = || Err::<(), _>(TuiError::from(io::Error::other("the daemon is gone")));
+        let error = with_untold(failed(), &between).unwrap_err().to_string();
+        assert_eq!(error, failed().unwrap_err().to_string());
+        between
+            .carried
+            .put(LeftBehind::written(vec!["one".into()], Some("two".into())));
+        between.typed.push(Event::Paste("three".into()));
+        let error = with_untold(failed(), &between).unwrap_err().to_string();
+        for text in ["the daemon is gone", "one\n\ntwo", "three"] {
+            assert!(error.contains(text), "{error}");
+        }
+    }
+
     #[test]
     fn selected_attachment_rejects_replacement_identity_or_generation() {
         use bcode_harness_models::{HarnessPreparedSession, HarnessSessionTarget};
@@ -1460,7 +1580,7 @@ mod tests {
         let (result, stopped, screen_error) = wait_operation(
             &mut terminal,
             &mut input,
-            &mut Vec::new(),
+            &TypedAhead::default(),
             "Loading…",
             async {
                 attempts.set(attempts.get() + 1);
@@ -1506,7 +1626,7 @@ mod tests {
         let (result, stopped, screen_error) = wait_operation(
             &mut terminal,
             &mut input,
-            &mut Vec::new(),
+            &TypedAhead::default(),
             "Loading…",
             async { Ok(23) },
         )
@@ -1560,7 +1680,7 @@ mod tests {
             let (result, stopped, _screen_error) = wait_operation(
                 &mut terminal,
                 &mut input,
-                &mut Vec::new(),
+                &TypedAhead::default(),
                 "Opening review…",
                 async {
                     attempts.set(attempts.get() + 1);
@@ -1628,7 +1748,7 @@ mod tests {
         let (result, _stopped, screen_error) = wait_operation(
             &mut terminal,
             &mut input,
-            &mut Vec::new(),
+            &TypedAhead::default(),
             "Loading chat",
             async {
                 tokio::time::sleep(WAIT_SCREEN_GRACE / 5).await;
@@ -1657,7 +1777,7 @@ mod tests {
         let (result, stopped, _screen_error) = wait_operation(
             &mut terminal,
             &mut input,
-            &mut Vec::new(),
+            &TypedAhead::default(),
             "Loading…",
             async { Ok(17) },
         )
@@ -1679,15 +1799,17 @@ mod tests {
         let mut input = bmux_tui_runtime::ManagedTerminalInput::from_events(
             typed_keys.clone().map(|event| Ok(Some(event))),
         );
-        let mut typed = Vec::new();
-        let (result, _, _) =
-            wait_operation(&mut terminal, &mut input, &mut typed, "Loading…", async {
-                tokio::time::sleep(WAIT_SCREEN_GRACE * 2).await;
-                Ok(17)
-            })
-            .await;
+        let typed = TypedAhead::default();
+        let (result, _, _) = wait_operation(&mut terminal, &mut input, &typed, "Loading…", async {
+            tokio::time::sleep(WAIT_SCREEN_GRACE * 2).await;
+            Ok(17)
+        })
+        .await;
         assert_eq!(result.unwrap(), 17);
-        assert_eq!(typed, typed_keys);
+        assert_eq!(
+            std::iter::from_fn(|| typed.next()).collect::<Vec<_>>(),
+            typed_keys
+        );
     }
 
     #[test]

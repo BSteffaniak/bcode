@@ -1077,7 +1077,9 @@ policy lives in `packages/tui/src/managed_controls.rs`; transitions in
   free text allowed; assistance is free text only). A decision emits
   `TuiEffect::RespondManagedInteraction`, executed only through the sealed
   `ManagedSessionCommandHandle::managed_session_respond`. One response identity is minted
-  per decision and reused while an outcome is uncertain; nothing is re-sent automatically.
+  per decision and reused while an outcome is uncertain. Nothing is re-sent automatically but an
+  answer whose sending the end of a view broke off: the next view of the same generation gives it
+  again under the same identity, which the daemon takes once.
   Dismissing a question sends no response; `/permissions` presents held requests again and
   `/native respond <generation> <request> <response> approve|deny|answer <choice> [text]|assist <text>|<JSON>`
   remains the text fallback.
@@ -1107,14 +1109,18 @@ policy lives in `packages/tui/src/managed_controls.rs`; transitions in
   same owner. Automatic continuation is bounded (three attempts per minute); on failure the
   TUI shows an actionable message naming `bcode tui <id> --managed-instance <instance>
   --managed-generation <generation>`. No Start or native process is replayed.
-  What was written goes from one view to the next in the client, because the daemon may be gone. The
-  view that ends first handles everything that was typed there. The screen in between keeps what is
-  typed, and the next view takes it as if it was typed there. A
-  message that was given to the daemon without an answer is looked for once the daemon's queue is
-  read: if it is queued or recorded, it stays there. On the same generation it is asked for again
-  with exactly the same identities, which the daemon answers from its record or takes once. On a
-  new generation it returns to the composer, and the status says that it is not certain. Until then
-  later messages wait.
+* **From one view to the next** (`between_views`). What was written goes along in the client, because
+  the daemon may be gone. Messages that wait stay separate messages, in order. The composer goes
+  along, and is stored, only if this view changed it, so that an idle client does not overwrite what
+  another one wrote. A message that was given to the daemon without an answer holds back later ones
+  until it is known what became of it. If it is queued or recorded, it stays there. On the same
+  generation it is asked for again with exactly the same identities, which the daemon answers from
+  its record or takes once. On a new generation the client reads the queue and then the conversation:
+  a delivery is recorded before the message leaves the queue and before the agent gets it, so a
+  message in neither never arrived and goes out again before the later ones. If that cannot be
+  proven, for example because the part of the conversation was not read, it returns to the composer
+  with the later ones, and the status says that it is not certain. If no view follows, because of an
+  error or because the user closes Bcode, the screen tells the text that could not be stored.
 * **Routing.** An ordinary open (`bcode tui <id>`, the session picker, search navigation)
   first reads the managed binding; a managed session is handed to the managed reattach
   route instead of an ordinary model attachment.

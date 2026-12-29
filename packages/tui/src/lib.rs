@@ -22,6 +22,7 @@ mod auth_browser;
 pub mod auth_inline;
 pub(crate) mod auth_pool_picker;
 pub(crate) mod auth_pool_picker_render;
+pub(crate) mod between_views;
 pub(crate) mod chat_loop;
 mod child_request_fence;
 pub(crate) mod clipboard_image;

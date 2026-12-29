@@ -116,6 +116,23 @@ impl PendingSubmissions {
         texts
     }
 
+    /// Take everything out that waits, oldest first, and before it the message on its way with
+    /// `prepared` if that certainly nobody received.
+    pub fn take_unsent(&mut self, prepared: bool) -> Vec<PendingSubmission> {
+        let released = if prepared { self.released.take() } else { None };
+        self.items
+            .extract_if(.., |item| {
+                item.is_waiting() || released.as_ref() == Some(item.id())
+            })
+            .map(|item| item.anew())
+            .collect()
+    }
+
+    /// Add `item`, which waits, behind everything else.
+    pub fn hold_again(&mut self, item: PendingSubmission) {
+        self.items.push(item);
+    }
+
     /// Take the newest waiting text out.
     pub fn take_newest_waiting(&mut self) -> Option<String> {
         let index = self.items.iter().rposition(PendingSubmission::is_waiting)?;
