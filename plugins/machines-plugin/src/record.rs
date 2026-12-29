@@ -4,6 +4,7 @@ use crate::{
     claude::ClaudeSignIn,
     cli::Typed,
     config::AgentConfig,
+    placement::starts::Starts,
     providers::Provider,
     rest::Resting,
     sign_ins::{place::Placed, rules::Way},
@@ -15,7 +16,7 @@ use bcode_session_models::SessionId;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
+    fs::{File, TryLockError},
     io::ErrorKind,
     path::{Path, PathBuf},
 };
@@ -200,9 +201,28 @@ pub struct Record {
     pub reuse: Option<bool>,
     /// The larger size that it gets, or that the user is asked about.
     pub sizing: Box<Sizing>,
+    #[serde(skip)]
+    pub as_read: AsRead,
+}
+
+/// The file that a record was read from. The user may delete the machine before it is written again, which
+/// must not undo that.
+#[derive(Clone, Debug, Default)]
+pub struct AsRead(Option<PathBuf>);
+
+/// A record is the same wherever it was read.
+impl PartialEq for AsRead {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl Record {
+    /// Whether another machine has its work, and with that its name.
+    fn is_over(&self, provider: &str, id: &str) -> bool {
+        self.left.is_some() || self.moving.is_some() && after(provider, id).is_some()
+    }
+
     pub fn its_name(&self) -> Option<&str> {
         let saved = self.work.as_ref().map(|work| &*work.name);
         self.name.as_deref().or(saved)
@@ -282,27 +302,88 @@ pub struct Claim {
 
 /// Claim a machine, unless another start has it.
 pub fn claim(provider: &str, id: &str) -> Option<Claim> {
-    let path = directory().join(format!("{}-{id}.claim", safe(provider)));
-    std::fs::create_dir_all(directory()).ok()?;
-    let file = File::create(path).ok()?;
-    file.try_lock().ok()?;
-    Some(Claim {
-        _file: Locked::new(file),
-    })
+    claim_file(&claimed(provider, id, "claim")).ok()?
+}
+
+/// The file that whoever claims a machine for this locks.
+fn claimed(provider: &str, id: &str, what: &str) -> PathBuf {
+    directory().join(format!("{}-{id}.{what}", safe(provider)))
+}
+
+/// Returns nothing when another process has it.
+fn claim_file(path: &Path) -> Result<Option<Claim>, String> {
+    let lock = || {
+        std::fs::create_dir_all(directory())?;
+        let file = File::create(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Claim {
+                _file: Locked::new(file),
+            })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    };
+    lock().map_err(|error: std::io::Error| format!("could not lock {}: {error}", path.display()))
 }
 
 /// Claim that a machine gets another size, unless another process sees to that.
 pub fn claim_size(provider: &str, id: &str) -> Option<Claim> {
-    std::fs::create_dir_all(directory()).ok()?;
-    let file = File::create(size_file(provider, id)).ok()?;
-    file.try_lock().ok()?;
-    Some(Claim {
-        _file: Locked::new(file),
-    })
+    claim_file(&claimed(provider, id, "size")).ok()?
 }
 
-fn size_file(provider: &str, id: &str) -> PathBuf {
-    directory().join(format!("{}-{id}.size", safe(provider)))
+/// Hold this while a machine is deleted that the user named: no work arrives there, or leaves it, for as
+/// long.
+///
+/// # Errors
+/// When its name means another one by now, as its work moved on since the user named it.
+pub fn is_to_end(provider: &str, machine: &Machine) -> Result<Option<Claim>, String> {
+    let _alone = alone()?;
+    is_same(provider, machine)?;
+    claim_file(&claimed(provider, &machine.id, "ends"))
+}
+
+/// Fails when the name of a machine means another one by now, as its work moved on since it was looked up.
+fn is_same(provider: &str, machine: &Machine) -> Result<(), String> {
+    let name = &machine.name;
+    let is_other = load(provider, machine).is_some_and(|record| {
+        let is_over = record.is_over(provider, &machine.id);
+        match record.called {
+            Some(called) if is_over => format!("{called}{BEFORE}") != *name,
+            Some(called) => called != *name,
+            None => is_over && !name.ends_with(BEFORE),
+        }
+    });
+    if is_other {
+        Err(has_moved(name))
+    } else {
+        Ok(())
+    }
+}
+
+/// As `is_to_end`, for saved work whose machine is gone.
+///
+/// # Errors
+/// When the work is on another machine by now.
+pub fn work_is_to_end(work: &Work) -> Result<Option<Claim>, String> {
+    let _alone = alone()?;
+    let has_left = read(&file(&work.provider, &work.machine)).is_some_and(|it| it.left.is_some());
+    if !has_left && after(&work.provider, &work.machine).is_some() {
+        return Err(has_moved(&work.name));
+    }
+    claim_file(&claimed(&work.provider, &work.machine, "ends"))
+}
+
+fn has_moved(name: &str) -> String {
+    format!(
+        "the work of {name} just moved on to another machine, which has that name now, so nothing was \
+         done. Try again to mean that one"
+    )
+}
+
+/// Whether the user deletes this machine just now.
+fn ends(provider: &str, id: &str) -> Result<bool, String> {
+    let path = claimed(provider, id, "ends");
+    Ok(path.exists() && claim_file(&path)?.is_none())
 }
 
 /// What looks at a machine told about its use. Apart from its record, as each look writes it.
@@ -472,6 +553,7 @@ fn read(path: &Path) -> Option<Record> {
         });
         (tells.texts).extend(untold.map(|session| (session, GO_ON.to_owned())));
     }
+    record.as_read = AsRead(Some(path.to_owned()));
     Some(record)
 }
 
@@ -574,12 +656,71 @@ fn left_alone(there: &Known, before: &TookOver, now: u64) -> Result<(), String> 
     write_alone(&before.provider, &before.machine, &record)
 }
 
+/// What became of work that was put onto another machine.
+pub enum Arrival {
+    /// It is on that one, which has the name now, and this record.
+    There(Machine, Box<Record>),
+    /// It was there already.
+    Left,
+    /// It does not move any more: the user deleted its machine, or wants it to stay.
+    Stays,
+}
+
+/// Note that a machine has this work, if that still moves. `takes` tells the new record what the old one
+/// has now. Nobody changes either of them meanwhile.
+///
+/// # Errors
+/// When one of them is being deleted, or that cannot be noted.
+pub fn arrives(
+    work: &Work,
+    provider: &Provider<'_>,
+    machine: &Machine,
+    takes: impl FnOnce(&Record, &mut Record),
+) -> Result<Arrival, String> {
+    let own = &provider.info.provider_id;
+    let _alone = alone()?;
+    if ends(&work.provider, &work.machine)? || ends(own, &machine.id)? {
+        return Err(format!("{} is being deleted", work.name));
+    }
+    let Some(old) = read(&file(&work.provider, &work.machine)) else {
+        return Ok(Arrival::Stays);
+    };
+    match old.stage() {
+        Stage::Leaves => {}
+        Stage::Left => return Ok(Arrival::Left),
+        Stage::Prepares | Stage::Stays => return Ok(Arrival::Stays),
+    }
+    let ledger = Starts::here().read();
+    let next = ledger.of(own, &machine.id);
+    if next.is_none_or(|next| next.moves.is_none()) {
+        return Err(format!("{} was given up, or is gone", machine.name));
+    }
+    let mut new = load(own, machine).unwrap_or_default();
+    let name = &work.name;
+    new.there = Some(machine.name.clone());
+    new.called = Some(name.clone());
+    if let Some(its) = &mut new.work {
+        its.name.clone_from(name);
+    }
+    takes(&old, &mut new);
+    let machine = Machine {
+        name: name.clone(),
+        ..machine.clone()
+    };
+    let new = noted(provider, &machine, &new);
+    write_alone(own, &machine.id, &new)?;
+    Ok(Arrival::There(machine, Box::new(new)))
+}
+
 /// The machine that took over the work of this one, with its record.
 pub fn after(provider: &str, id: &str) -> Option<(Known, Record)> {
     all_in(&directory()).find(|(_, record)| {
         (record.took_over.as_ref()).is_some_and(|before| before.is_of(provider, id))
     })
 }
+
+/// Ends the name of a machine whose work another one has under that name.
+const BEFORE: &str = "-before";
 
 /// What machines are called here whose provider has them under other names.
 pub struct Called {
@@ -622,7 +763,7 @@ impl Called {
                     .filter_map(|(_, record)| record.took_over.as_ref())
                     .any(|before| before.is_of(&self.provider, &machine.id));
         if is_over {
-            machine.name.push_str("-before");
+            machine.name.push_str(BEFORE);
         }
         machine
     }
@@ -807,8 +948,13 @@ pub fn save_for(work: &Work, record: &Record) -> Result<(), String> {
     write(&work.provider, &work.machine, record)
 }
 
+/// Write what may have been read a while ago. One that was forgotten since stays so.
 fn write(provider: &str, id: &str, record: &Record) -> Result<(), String> {
     let _alone = alone()?;
+    let path = file(provider, id);
+    if record.as_read.0.as_ref() == Some(&path) && !path.exists() {
+        return Ok(());
+    }
     write_alone(provider, id, record)
 }
 
@@ -853,8 +999,9 @@ fn remove(provider: &str, id: &str) -> Result<(), String> {
     let _ = std::fs::remove_file(use_file(provider, id));
     let _ = std::fs::remove_file(idle_file(provider, id));
     let _ = std::fs::remove_file(short_file(provider, id));
-    let _ = std::fs::remove_file(size_file(provider, id));
-    let _ = std::fs::remove_file(directory().join(format!("{}-{id}.claim", safe(provider))));
+    for what in ["claim", "size", "ends"] {
+        let _ = std::fs::remove_file(claimed(provider, id, what));
+    }
     match std::fs::remove_file(file(provider, id)) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(error.to_string()),
         _ => Ok(()),

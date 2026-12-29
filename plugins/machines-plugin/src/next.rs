@@ -13,7 +13,7 @@ use crate::{
         starts::{Moves, Next, Start, Starts, State, Undeleted},
     },
     providers::{Provider, Providers, seconds},
-    record::{self, Known, Left, Record, Refused, Stage, Tells, TookOver},
+    record::{self, Arrival, Known, Left, Record, Refused, Stage, Tells, TookOver},
     rest, setup, sizing, stores, unsaved,
     work::{self, InUse, Work},
 };
@@ -922,7 +922,8 @@ impl Moving<'_, '_> {
         if old.is_some()
             && let Some(in_use) = record.moving.take()
         {
-            record.tells = tells(&in_use, |_| STAYS.to_owned());
+            // It may be interrupted again later, and hears of that too.
+            record.tells = tells(&in_use, format!("stays-{now}"), |_| STAYS.to_owned());
         }
         record::save_for(self.work, &record)?;
         if let Some((owner, machine)) = old {
@@ -980,13 +981,12 @@ impl Moving<'_, '_> {
         let store = stores::choose(self.client, self.settings.store.as_deref())
             .await?
             .ok_or("saved work is in a store, and none is ready")?;
-        let (_used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
+        let (used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
         (self.bring_up_to_date(&record, provider, &machine)).await?;
         // What is there from now on is here too, so that it can be deleted when this fails. Not so when
         // somebody did something there already. When nobody can tell, nothing is put there.
         let starts = Starts::here();
-        let used = Box::pin(in_the_way(provider, &machine, next)).await?;
-        let is_unused = used.is_none();
+        let is_unused = (Box::pin(in_the_way(provider, &machine, next)).await?).is_none();
         starts.gets_copy(own, &machine.id, is_unused.then(crate::cli::now))?;
         let failed = match put_back(&store, work, (provider, &machine), &work.name).await {
             Ok(failed) => failed,
@@ -997,33 +997,37 @@ impl Moving<'_, '_> {
                 return Err(error);
             }
         };
-        let in_use = record.moving.clone().unwrap_or_default();
-        let mut new = record::load(own, &machine).unwrap_or_default();
-        take_choices(&mut new, &record);
-        new.there = Some(machine.name.clone());
-        new.called = Some(work.name.clone());
-        if let Some(its) = &mut new.work {
-            its.name.clone_from(&work.name);
-        }
-        new.shown = in_use.shown;
-        new.reuse = record.reuse;
-        new.stays_on = record.stays_on;
-        new.took_over = Some(Box::new(TookOver {
-            provider: work.provider.clone(),
-            machine: work.machine.clone(),
-            lacks: failed,
-            ..TookOver::default()
-        }));
-        new.tells = tells(&in_use, |session| {
-            let told = sizing::told_after_move(&record, session);
-            told.unwrap_or_else(|| work::GO_ON.to_owned())
-        });
-        let machine = Machine {
-            name: work.name.clone(),
-            ..machine.clone()
+        // The user may have deleted the old machine since, or chosen something else for it.
+        // From here on its name means the new one.
+        let arrival = record::arrives(work, provider, &machine, |old, new| {
+            let in_use = old.moving.clone().unwrap_or_default();
+            let took_over = TookOver {
+                provider: work.provider.clone(),
+                machine: work.machine.clone(),
+                lacks: failed,
+                ..TookOver::default()
+            };
+            take_choices(new, old);
+            new.shown = in_use.shown;
+            new.reuse = old.reuse;
+            new.stays_on = old.stays_on;
+            new.tells = tells(&in_use, took_over.its_message(), |session| {
+                let told = sizing::told_after_move(old, session);
+                told.unwrap_or_else(|| work::GO_ON.to_owned())
+            });
+            new.took_over = Some(Box::new(took_over));
+        })?;
+        let (machine, new) = match arrival {
+            Arrival::There(machine, new) => (machine, new),
+            Arrival::Left => return Ok(()),
+            Arrival::Stays => {
+                if is_unused {
+                    starts.gets_copy(own, &machine.id, Some(crate::cli::now() + 1))?;
+                }
+                drop(used);
+                return self.is_unwanted(old, now).await;
+            }
         };
-        // From here on the name means the new one.
-        record::save(provider, &machine, &new)?;
         let known = Known {
             provider: own.to_owned(),
             id: machine.id.clone(),
@@ -1038,6 +1042,20 @@ impl Moving<'_, '_> {
         // Whoever does not hear it is told at the next look at that machine.
         let _ = Box::pin(tell_all(provider, &machine, now)).await;
         ended
+    }
+
+    /// The user did something meanwhile after which the work does not move: nothing is left of the new
+    /// machine, and agents that were interrupted go on where they are.
+    async fn is_unwanted(
+        &self,
+        old: Option<(&Provider<'_>, &Machine)>,
+        now: u64,
+    ) -> Result<(), String> {
+        if let Some(record) = self.recorded().filter(|it| it.moving.is_some()) {
+            let why = "its work was not to move on any more, so it stays";
+            self.stops(record, old, why, now).await?;
+        }
+        self.give_up().await
     }
 
     /// The work is on another machine: leave nothing of this one, and of what it saved once the other one
@@ -1088,11 +1106,11 @@ impl Moving<'_, '_> {
     }
 }
 
-/// What these are told, if there is anybody.
-fn tells(in_use: &InUse, text: impl Fn(SessionId) -> String) -> Option<Box<Tells>> {
+/// What these are told under this name, if there is anybody.
+fn tells(in_use: &InUse, id: String, text: impl Fn(SessionId) -> String) -> Option<Box<Tells>> {
     let texts = in_use.working.iter().map(|id| (*id, text(*id))).collect();
     let tells = Tells {
-        id: SessionId::new().to_string(),
+        id,
         texts,
         starts: !in_use.limited.is_empty(),
         stuck: None,

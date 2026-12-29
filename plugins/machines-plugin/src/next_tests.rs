@@ -1463,3 +1463,41 @@ fn a_machine_with_older_work_gets_another_name_and_blocks_nothing() {
     let limit = std::time::Duration::from_secs(30);
     is_done.recv_timeout(limit).expect("it ends");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_work_arrives_while_its_machine_is_deleted() {
+    let there = There::new("", Typed::default());
+    there.hands_over(now()).await.expect("asked for");
+    there.settles().await;
+    let (old, new) = (machine("a", "web"), machine("web-m2", "web-m2"));
+    let read = record::load("one", &old).expect("record");
+    for (provider, machine) in [("one", &old), ("two", &new)] {
+        let ends = record::is_to_end(provider, machine).expect("the same");
+        assert!(ends.is_some());
+        let error = there.hands_over(now()).await.expect_err("it stays");
+        assert!(error.contains("is being deleted"), "{error}");
+        assert!(record::after("one", "a").is_none());
+    }
+    // It was not deleted after all.
+    there.hands_over(now()).await.expect("moved");
+    // Whoever looked it up before means something else.
+    let error = record::is_to_end("two", &new).err().expect("another");
+    assert!(error.contains("just moved on"), "{error}");
+    let now_called = machine("web-m2", "web");
+    assert!(record::is_to_end("two", &now_called).is_ok());
+    // What was read before does not bring the old one back.
+    assert!(!record::is_known("one", "a"));
+    let work = read.work.clone().expect("work");
+    record::save_for(&work, &read).expect("nothing to do");
+    assert!(!record::is_known("one", "a"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_means_another_machine_by_now_deletes_nothing() {
+    let there = was_moved_before().await;
+    for name in ["web", "web-before"] {
+        let done = record::is_to_end("one", &machine("a", name));
+        assert_eq!(done.is_ok(), name == "web-before", "{name}");
+    }
+    assert_eq!(there.fakes.changes(), NOTHING);
+}

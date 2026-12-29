@@ -1638,6 +1638,7 @@ async fn delete(
         ending::agree(Ending::Delete, &lost, yes)?;
     }
     for (name, work) in &ended {
+        let _ends = record::work_is_to_end(work)?;
         forget_work(client, settings, work).await?;
         println!("{name}: its saved work is deleted");
     }
@@ -1697,6 +1698,7 @@ async fn delete_one(
 ) -> Result<Option<String>, String> {
     let (record, config) = settings_of(settings, provider, machine)?;
     provider.has_no_broker(&machine.id).await?;
+    let _ends = record::is_to_end(&provider.info.provider_id, machine)?;
     // Access ends first, so that a failed deletion cannot leave a machine signed in.
     let note = setup::disconnect_for_good(provider, machine, &config).await;
     provider.delete(&machine.id).await?;

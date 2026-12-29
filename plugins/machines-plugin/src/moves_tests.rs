@@ -4,11 +4,11 @@
 use super::*;
 use crate::{
     carry,
-    setup::breaks::{Breaks, Fault, NOW, is_gone},
+    setup::breaks::{Breaks, Fault, Meanwhile, NOW, USER, is_gone},
 };
 use std::{
     collections::BTreeMap,
-    sync::{Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex},
 };
 
 const RESTS: &str = "0b0e7f2a-91c5-4f0b-9a53-5f7f0f3c1d22";
@@ -29,6 +29,12 @@ enum Deletes {
     Other,
 }
 
+/// What the user does while a step of the move goes on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum During {
+    Deletes(Deletes),
+}
+
 #[derive(Clone, Debug)]
 struct Plan {
     why: Why,
@@ -40,6 +46,8 @@ struct Plan {
     /// Once the first try to move failed, somebody puts something onto the new machine, and deletes the
     /// old one.
     leaves: bool,
+    /// After so many answers.
+    during: Option<(During, usize)>,
 }
 
 impl Plan {
@@ -52,6 +60,7 @@ impl Plan {
             on: None,
             deletes: None,
             leaves: false,
+            during: None,
         }
     }
 }
@@ -65,12 +74,14 @@ struct Came {
 }
 
 struct Run {
-    there: There,
+    there: Arc<There>,
     plan: Plan,
     /// When a task that failed is tried again, and how long the pause was.
     failed: BTreeMap<String, (u64, u64)>,
     by_user: bool,
     has_left: bool,
+    /// What the user did while a step went on.
+    did: Option<During>,
 }
 
 impl Run {
@@ -88,11 +99,12 @@ impl Run {
         let states = format!("{WORKS} running\n{RESTS} idle\n");
         there.fleet.write("a", "states", &states);
         Self {
-            there,
+            there: Arc::new(there),
             plan: plan.clone(),
             failed: BTreeMap::new(),
             by_user: false,
             has_left: false,
+            did: None,
         }
     }
 
@@ -170,7 +182,8 @@ impl Run {
             self.failed.insert(key, (clock + pause, pause));
             // What a provider cannot tell is in the list itself.
             let is_told = why.contains("the service is down") || !Self::shown(clock).is_empty();
-            let is_over = Self::tasks(clock).is_empty();
+            // Nor is there anything to tell of one that the user deleted.
+            let is_over = Self::tasks(clock).is_empty() || !record::is_known("one", "a");
             assert!(
                 is_told || is_over,
                 "{:?}: nothing tells of: {why}",
@@ -189,6 +202,38 @@ impl Run {
         }
         let next = starts.need_care(clock).then_some(clock + 30);
         next.into_iter().chain(due).min()
+    }
+
+    /// The same, while the user does something at the step of the plan.
+    async fn looks_with_user(&mut self, clock: u64) -> Option<u64> {
+        let Some((what, _)) = self.plan.during.filter(|_| USER.get().is_some()) else {
+            return self.looks(clock).await;
+        };
+        let there = Arc::clone(&self.there);
+        let (next, done) = {
+            let mut looks = std::pin::pin!(self.looks(clock));
+            let user = async {
+                while USER.get() != Some(Meanwhile::Now) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                let done = does_during(&there, what).await;
+                USER.set(None);
+                done
+            };
+            let mut user = std::pin::pin!(user);
+            tokio::select! {
+                next = &mut looks => match USER.get() {
+                    Some(Meanwhile::Now) => (next, user.await),
+                    _ => (next, false),
+                },
+                done = &mut user => (looks.await, done),
+            }
+        };
+        if done {
+            self.by_user |= matches!(what, During::Deletes(_));
+            self.did = Some(what);
+        }
+        next
     }
 
     /// What the background has to do for the move.
@@ -270,6 +315,10 @@ impl Run {
         NOW.set(None);
         let context = format!("{plan:?} {did:?} {:?}", self.there.fakes.changes());
         let machines = self.machines().await;
+        if self.did == Some(During::Deletes(Deletes::Web)) {
+            assert!(machines.is_empty(), "{context}: {machines:?} lives on");
+            return;
+        }
         if self.has_left {
             let new = self.there.fleet.home("web-m2").join("shop/new");
             let is_there = machines.iter().any(|id| id == "web-m2") && new.exists();
@@ -349,8 +398,31 @@ fn has_to_tell(id: &str) -> bool {
     })
 }
 
+/// Returns whether it was done. The user is told when the name means another machine just now, or keeps
+/// its meaning for some minutes.
+async fn does_during(there: &There, what: During) -> bool {
+    let web = there.means("web").await;
+    let words = match what {
+        During::Deletes(Deletes::Web) => ["delete", "web", "--yes"].to_vec(),
+        During::Deletes(Deletes::Other) if web.as_deref() == Some("a") => {
+            ["delete", "web-m2", "--yes"].to_vec()
+        }
+        During::Deletes(Deletes::Other) => ["delete", "web-before", "--yes"].to_vec(),
+    };
+    match there.does(&words).await {
+        Ok(()) => true,
+        Err(why) => {
+            let is_told = why.contains("just moved on");
+            let is_missing = what == During::Deletes(Deletes::Other) && why.contains("no machine");
+            assert!(is_told || is_missing, "{words:?}: {why}");
+            false
+        }
+    }
+}
+
 async fn goes_through(plan: &Plan) -> Came {
     let mut run = Run::new(plan);
+    USER.set(plan.during.map(|(_, after)| Meanwhile::After(after)));
     let began = now();
     NOW.set(Some(Breaks {
         fault: plan.fault,
@@ -381,7 +453,7 @@ async fn goes_through(plan: &Plan) -> Came {
             run.leaves().await;
         }
         // Nothing happens until something is due. While all looks find the same, a few will do.
-        if let Some(next) = run.looks(clock).await {
+        if let Some(next) = run.looks_with_user(clock).await {
             let same = format!(
                 "{:?}{:?}",
                 record::known_all(),
@@ -596,4 +668,26 @@ fn the_user_deletes_one_of_them() {
         });
         go_through(each.collect());
     }
+}
+
+/// Have the user do this after each answer.
+fn during_each_step(what: During) {
+    for why in [Why::Size, Why::End] {
+        let plan = Plan::new(why);
+        let each = (0..steps(&plan)).map(|after| Plan {
+            during: Some((what, after)),
+            ..plan.clone()
+        });
+        go_through(each.collect());
+    }
+}
+
+#[test]
+fn the_user_deletes_the_machine_while_its_work_moves() {
+    during_each_step(During::Deletes(Deletes::Web));
+}
+
+#[test]
+fn the_user_deletes_the_other_machine_while_the_work_moves() {
+    during_each_step(During::Deletes(Deletes::Other));
 }

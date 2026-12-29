@@ -117,6 +117,8 @@ pub async fn remote(
     breaks::begins(&machine.id)?;
     let done = remote_now(provider, machine, command, input).await;
     #[cfg(test)]
+    breaks::meanwhile().await;
+    #[cfg(test)]
     breaks::ends(&machine.id)?;
     done
 }
@@ -125,7 +127,11 @@ pub async fn remote(
 /// provider.
 #[cfg(test)]
 pub mod breaks {
-    use std::{cell::RefCell, path::PathBuf};
+    use std::{
+        cell::{Cell, RefCell},
+        path::PathBuf,
+        time::Duration,
+    };
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum Fault {
@@ -227,6 +233,38 @@ pub mod breaks {
             return Err("the connection ended before it answered".to_owned());
         }
         Ok(())
+    }
+
+    /// The user does something after so many commands were answered.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum Meanwhile {
+        After(usize),
+        Now,
+    }
+
+    thread_local! {
+        pub static USER: Cell<Option<Meanwhile>> = const { Cell::new(None) };
+    }
+
+    /// Whoever sent this command goes on when the user is done, or waits for something of it.
+    async fn waits() {
+        for _ in 0..600 {
+            if USER.get() != Some(Meanwhile::Now) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    pub async fn meanwhile() {
+        match USER.get() {
+            Some(Meanwhile::After(0)) => {
+                USER.set(Some(Meanwhile::Now));
+                waits().await;
+            }
+            Some(Meanwhile::After(count)) => USER.set(Some(Meanwhile::After(count - 1))),
+            Some(Meanwhile::Now) | None => {}
+        }
     }
 
     /// No command reaches this machine any more.
