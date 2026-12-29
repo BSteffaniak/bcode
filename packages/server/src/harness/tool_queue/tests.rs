@@ -1463,6 +1463,15 @@ async fn parent_tool_calls_give_children_inherited_tool_grants_that_outlive_the_
     host.shutdown().await;
 }
 
+/// A busy computer does not take the tools of an agent away in the middle of its turn.
+#[tokio::test(start_paused = true)]
+async fn an_endpoint_that_does_not_answer_in_time_has_not_lost_its_grant() {
+    let (silent, held) = ManagedToolEndpoint::silent();
+    assert_eq!(probe(&silent).await, None);
+    drop(held);
+    assert_eq!(probe(&silent).await, Some(false));
+}
+
 #[tokio::test]
 async fn parent_tool_calls_opening_children_advertise_bridged_tools() {
     let (root, state, parent, child, instance, _target) =
