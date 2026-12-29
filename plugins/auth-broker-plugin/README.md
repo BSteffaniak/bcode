@@ -151,6 +151,8 @@ A refusal matches when everything that is given is so: `equals` for whole values
 texts begin, each by its place in the JSON answer. The first match counts. `ends = "next_month"` says
 when a limit ends. A 401 that nothing matches means `key_ended`.
 
+When every key rests, each is tried once.
+
 A request is repeated only after such a refusal, so the API did nothing for it. Other failures, such as
 a lost connection, are never repeated. The broker holds each request until its answer begins, up to 64
 MiB. A larger one gets the error 413 `request_too_large`, whether or not there are several keys.
@@ -174,7 +176,7 @@ configuration gives and no part of the key.
   sign-in that expires is renewed ahead of time by the host, once for everyone, and stored before
   it is used. Clients meeting an expired or refused credential share that renewal. A sign-in that
   needs the owner is checked again every minute, so fixing it needs no restart. With several keys, one
-  that cannot be read rests like one that the API refuses.
+  that is missing rests like one that the API refuses.
 * **Usage.** The broker counts each machine's requests and tokens by UTC day, credential and model,
   from what the services report, and keeps two months in `usage.json` beside the machine list. It
   records no prompts, answers or keys. A daily token limit counts input and output but not cached

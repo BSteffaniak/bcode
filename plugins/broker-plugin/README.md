@@ -93,8 +93,8 @@ whichever key that is.
   minutes, then 10, and so on up to 6 hours. The first key is used again as soon as it works. After you
   paid or raised a limit, `bcode broker keys anthropic --order …` tries all of them again at once, as
   does every other change of the keys.
-* **When all rest**, machines get what the service answers, as with one key. Each request still tries one
-  key that is only used up, so a payment counts at once.
+* **When all rest**, machines get what the service answers, as with one key. Each request still tries
+  every key once, so a payment for any of them counts at once.
 * **A rate limit or an overloaded service changes no key.** Both pass within minutes, and the prompt
   cache belongs to the organization of a key: another one pays for the whole conversation again. The
   same happens once whenever the broker does change the key. An organization that Anthropic put on hold

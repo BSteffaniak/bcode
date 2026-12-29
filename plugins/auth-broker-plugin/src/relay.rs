@@ -374,7 +374,7 @@ impl Relay {
     ) -> Result<Response, Response> {
         let keys = &upstream.keys;
         let mut turns = keys.turns();
-        let mut refusal = None;
+        let mut refusal: Option<Result<Answer, Response>> = None;
         while let Some(turn) = turns.next((self.clock)()) {
             match self.attempt(upstream, message, &turn.access).await? {
                 Attempt::Answered(answer) => {
@@ -386,7 +386,10 @@ impl Relay {
                 Attempt::Refused(why, answer) => {
                     keys.rest(&turn, why, (self.clock)());
                     // What the service says about an account tells more than that a key is refused.
-                    if answer.is_ok() || refusal.is_none() {
+                    if refusal
+                        .as_ref()
+                        .is_none_or(|it| answer.is_ok() && it.is_err())
+                    {
                         refusal = Some(answer);
                     }
                 }
@@ -1483,12 +1486,28 @@ mod tests {
             let (status, body) = several.send(&token).await;
             assert_eq!((status.as_u16(), body), credit());
         }
-        // One that was only used up is asked again, as its owner may have paid meanwhile.
-        assert_eq!(several.used(), ["first", "second", "first"]);
+        // One that was only used up is asked first, as its owner may have paid meanwhile.
+        assert_eq!(several.used(), ["first", "second", "first", "second"]);
         several.serve("first");
         assert_eq!(several.send(&token).await.0, StatusCode::OK);
         assert_eq!(several.look()[0]["state"], "used");
         assert_eq!(several.look()[1]["state"], "rests");
+    }
+
+    #[tokio::test]
+    async fn a_payment_for_any_of_them_counts_at_once() {
+        let several = Several::new(RelayStrategy::Failover, true).await;
+        for key in ["first", "second"] {
+            several.answer(key, credit());
+        }
+        let token = several.token("vm-a").await;
+        several.send(&token).await;
+        several.used();
+        several.serve("second");
+        assert_eq!(several.send(&token).await.0, StatusCode::OK);
+        assert_eq!(several.used(), ["first", "second"]);
+        assert_eq!(several.look()[1]["state"], "used");
+        assert_eq!(several.look()[0]["cooldown_until_unix"], NOW + 300);
     }
 
     #[tokio::test]

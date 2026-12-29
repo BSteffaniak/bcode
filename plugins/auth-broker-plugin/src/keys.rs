@@ -251,7 +251,6 @@ impl Keys {
             keys: self,
             first,
             tried: BTreeSet::new(),
-            is_over: false,
         }
     }
 
@@ -373,16 +372,12 @@ pub struct Turns<'a> {
     keys: &'a Keys,
     first: usize,
     tried: BTreeSet<usize>,
-    is_over: bool,
 }
 
 impl Turns<'_> {
-    /// The next key that does not rest. When there is none, one that does is tried all the same: it
-    /// may have credit again, and the machine gets what the service says rather than a guess.
+    /// The next key that does not rest. When there is none, each one that does is tried once all the
+    /// same: it may have credit again, and the machine gets what the service says rather than a guess.
     pub fn next(&mut self, now: u64) -> Option<Turn> {
-        if self.is_over {
-            return None;
-        }
         let inner = &self.keys.inner;
         let usable = self.keys.usable();
         let count = usable.len();
@@ -395,7 +390,6 @@ impl Turns<'_> {
         let rest = |index: usize| of_api.get(&usable[index].0);
         let is_free = |index: &usize| rest(*index).is_none_or(|rest| rest.is_over(now));
         let free = left.iter().copied().find(is_free);
-        self.is_over = free.is_none();
         let index = free
             // One that is only used up says more than one that does not count any more.
             .or_else(|| {
