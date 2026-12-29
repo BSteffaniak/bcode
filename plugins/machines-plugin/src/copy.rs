@@ -516,8 +516,9 @@ pub async fn copy(providers: &Providers<'_>, options: &Copy) -> Result<(), Strin
     };
     let which = Which::new(&[machines.to_owned()], false);
     let (sources, path) = (&sources, &*path);
-    let chosen =
-        (choose(providers, &which).await.found()?).in_state(&which, &[MachineState::Running]);
+    let chosen = (choose(providers, &which).await.found()?)
+        .in_state(&which, &[MachineState::Running])
+        .await;
     // What is replaced on each machine, which the user agreed to.
     let mut agreed = BTreeMap::new();
     if before.is_none() {

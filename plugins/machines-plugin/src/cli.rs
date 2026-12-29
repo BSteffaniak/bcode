@@ -1225,7 +1225,10 @@ async fn set_up_again(
     // What was refused is asked again, as the user may want it now.
     record.no_copy.clear();
     record.ways.extend(ways);
-    private::ask_again(&provider.info.provider_id, &machine)?;
+    let identity = (Limits::of(settings, provider)?)
+        .identity(provider, &machine)
+        .await?;
+    private::ask_again(&provider.info.provider_id, &machine.name, &identity)?;
     let wares = Wares::read(settings, provider, record, Some(&machine), false).await?;
     wares.may_replace()?;
     wares.agree(provider, &machine, SET_UP, options.yes).await?;
@@ -1247,7 +1250,8 @@ async fn extend(
         .await
         .found()?
         .rented()
-        .in_state(which, &[MachineState::Running]);
+        .in_state(which, &[MachineState::Running])
+        .await;
     let words = ("Set the time of", "extended");
     ending::agree_told(&[Ability::Extend], words, &chosen.names(), yes)?;
     chosen
@@ -1278,7 +1282,8 @@ async fn stop(providers: &Providers<'_>, which: &Which, yes: bool) -> Result<(),
         .await
         .found()?
         .rented()
-        .in_state(which, &[MachineState::Running, MachineState::Starting]);
+        .in_state(which, &[MachineState::Running, MachineState::Starting])
+        .await;
     ending::agree_ending(Ending::Stop, &chosen.machines, yes).await?;
     chosen
         .each(|provider, machine| {
@@ -1311,7 +1316,8 @@ async fn start(
         .await
         .found()?
         .rented()
-        .in_state(&which, &[MachineState::Stopped, MachineState::Stopping]);
+        .in_state(&which, &[MachineState::Stopped, MachineState::Stopping])
+        .await;
     ending::agree_told(
         &[Ability::Start],
         ("Start", "started"),
@@ -1460,6 +1466,7 @@ async fn run_on(
         .await
         .found()?
         .in_state(&which, &[MachineState::Running])
+        .await
         .each(|provider, machine| {
             Box::pin(async move {
                 rest::start_if_stopping(provider, &machine).await?;
@@ -1981,6 +1988,7 @@ impl Wares {
         let mut limits = Limits::of(settings, provider)?;
         let (mut is_named_private, mut not_private) = (false, None);
         if let Some(machine) = machine {
+            let identity = limits.identity(provider, machine).await?;
             let ask = |name: &str| {
                 if provider.channels.are_quiet() {
                     private::Word::Nobody
@@ -1988,7 +1996,7 @@ impl Wares {
                     private::ask(name)
                 }
             };
-            (limits, is_named_private, not_private) = limits.on(machine, ask)?;
+            (limits, is_named_private, not_private) = limits.on(&machine.name, &identity, ask)?;
         }
         let mut config = if info.existing && is_named_private {
             settings.placed_private(profile, &info.provider_id, chosen)?
@@ -2389,7 +2397,8 @@ async fn sync(
     let mut chosen = choose(providers, which)
         .await
         .found()?
-        .in_state(which, &[MachineState::Running]);
+        .in_state(which, &[MachineState::Running])
+        .await;
     // Prepared machines have no record. They stay signed out.
     chosen.machines.retain(
         |One {
@@ -2545,6 +2554,7 @@ async fn apply(
         .await
         .found()?
         .in_state(&which, &[MachineState::Running])
+        .await
         .each(|provider, machine| {
             Box::pin(async move {
                 let (_used, machine) = rest::keep_running(provider, &machine, For::Moment).await?;

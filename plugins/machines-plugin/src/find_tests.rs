@@ -2,14 +2,14 @@ use super::*;
 use crate::providers::Host;
 use bcode_machine_models::{
     Ability, AccountCheck, ActionRequest, ActionResult, AttemptResult, CredentialsConcern,
-    KeptMachine, KeptMachines, KindOfMachines, LimitCheck, LimitResult, LimitState, LookAnswer,
-    MachineAbility, MachineAllowance, MachineAmount, MachineCommand, MachineCreateRequest,
-    MachineDeleted, MachineList, MachineLog, MachineProviderInfo, MachineState, MachineUsage,
-    Notices, Offers, Refused, RenameRequest, Room, SignInState, SignedOut, SizeList,
-    SleepingMachines, Snapshot, SnapshotCreateRequest, SnapshotList, SnapshotSaveRequest,
-    SnapshotState, StartResult, account, actions, allowances, attempts, care, contract,
-    contract::client as api, kind, looks, notices, offers, projects, reclaim, room, sign_in, sizes,
-    sleep, snapshots, spending_limit, starting,
+    Identity, KeptMachine, KeptMachines, KindOfMachines, LimitCheck, LimitResult, LimitState,
+    LookAnswer, MachineAbility, MachineAllowance, MachineAmount, MachineCommand,
+    MachineCreateRequest, MachineDeleted, MachineList, MachineLog, MachineProviderInfo,
+    MachineState, MachineUsage, Notices, Offers, Refused, RenameRequest, Room, SignInState,
+    SignedOut, SizeList, SleepingMachines, Snapshot, SnapshotCreateRequest, SnapshotList,
+    SnapshotSaveRequest, SnapshotState, StartResult, account, actions, allowances, attempts, care,
+    contract, contract::client as api, identity, kind, looks, notices, offers, projects, reclaim,
+    room, sign_in, sizes, sleep, snapshots, spending_limit, starting,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
@@ -49,7 +49,7 @@ pub struct Fake {
     pub fails: Option<&'static str>,
     /// The machine about which alone it cannot tell.
     pub fails_for: Option<&'static str>,
-    /// It says that it was never set up, or no longer is.
+    /// It says that it was never set up, or no longer is. With `fails_for`, it works all the same.
     pub not_set_up: bool,
     /// Why nothing works there, which it can still tell.
     pub broken: Option<&'static str>,
@@ -109,6 +109,10 @@ pub struct Fake {
     pub limit: Option<LimitState>,
     /// What it finds at its service, one after the other. After that, it fails.
     pub limit_checks: Vec<LimitCheck>,
+    /// What it knows its machines by, beside their identifiers.
+    pub address: Option<&'static str>,
+    /// Its list says this of each of its machines, as it was before.
+    pub lists: Option<MachineState>,
 }
 
 impl Fake {
@@ -118,7 +122,9 @@ impl Fake {
             display_name: id.to_uppercase(),
             problem: match &self.signed_out {
                 Some(_) => (self.is_signed_out()).then(|| "nobody is there".to_owned()),
-                None if self.not_set_up => Some("install it".to_owned()),
+                None if self.not_set_up && self.fails_for.is_none() => {
+                    Some("install it".to_owned())
+                }
                 None => self.broken.map(str::to_owned),
             },
             not_set_up: self.not_set_up && (self.signed_out.is_none() || self.is_signed_out()),
@@ -169,7 +175,7 @@ impl Fake {
 }
 
 /// The interfaces beside the first, with their identities.
-const OPTIONAL: [(&str, &[u8]); 18] = [
+const OPTIONAL: [(&str, &[u8]); 19] = [
     (kind::INTERFACE_ID_STR, kind::SERVICE_CONTRACT),
     (starting::INTERFACE_ID_STR, starting::SERVICE_CONTRACT),
     (reclaim::INTERFACE_ID_STR, reclaim::SERVICE_CONTRACT),
@@ -187,6 +193,7 @@ const OPTIONAL: [(&str, &[u8]); 18] = [
     (notices::INTERFACE_ID_STR, notices::SERVICE_CONTRACT),
     (looks::INTERFACE_ID_STR, looks::SERVICE_CONTRACT),
     (projects::INTERFACE_ID_STR, projects::SERVICE_CONTRACT),
+    (identity::INTERFACE_ID_STR, identity::SERVICE_CONTRACT),
     (
         spending_limit::INTERFACE_ID_STR,
         spending_limit::SERVICE_CONTRACT,
@@ -312,6 +319,15 @@ impl Fakes {
         machines
     }
 
+    /// The same as its list shows them.
+    fn listed(&self, fake: &Fake) -> Vec<Machine> {
+        let mut machines = self.machines(fake);
+        for machine in &mut machines {
+            machine.state = fake.lists.unwrap_or(machine.state);
+        }
+        machines
+    }
+
     fn change(&self, fake: &Fake, id: &str, what: &str, state: Option<MachineState>) -> Machine {
         (self.changes.lock().expect("changes")).push(what.to_owned());
         let machine = self.machines(fake).into_iter().find(|one| one.id == id);
@@ -341,6 +357,7 @@ impl Fakes {
                 looks::INTERFACE_ID_STR => fake.leaves.is_some(),
                 spending_limit::INTERFACE_ID_STR => fake.limit.is_some(),
                 projects::INTERFACE_ID_STR => false,
+                identity::INTERFACE_ID_STR => fake.address.is_some(),
                 _ => fake.offers.is_some(),
             });
             let serves = serves.map(|(interface, _)| *interface);
@@ -388,7 +405,7 @@ impl Fakes {
                 return ServiceResponse::error("failed", "nobody is there".to_owned());
             }
             "list-machines" => encode_service_message(&MachineList {
-                machines: self.machines(fake),
+                machines: self.listed(fake),
                 problems: fake.problems.clone(),
             }),
             "get" => {
@@ -569,6 +586,9 @@ impl Fakes {
                     leave: leave.then(|| "it would cost something".to_owned()),
                 })
             }
+            "identify" => said(&Identity {
+                identity: fake.address.expect("address").to_owned(),
+            }),
             other => panic!("{other} was not expected"),
         }
     }
@@ -599,7 +619,7 @@ impl Fakes {
             }
             "sizes" => said(fake.sizes.as_ref().expect("sizes")),
             "room" => said(fake.room.as_ref().expect("room")),
-            "before-create" | "may-look" => Self::answer_before(fake, operation, body),
+            "before-create" | "may-look" | "identify" => Self::answer_before(fake, operation, body),
             "create-once" | "find-attempt" => self.answer_attempt(fake, operation, body),
             "declare" if fake.undeclared => {
                 ServiceResponse::error("failed", "it lost its list".to_owned())
@@ -896,6 +916,22 @@ async fn a_leftover_record_does_not_lock_out_another_machine() {
     let told = told.expect("missing");
     assert!(told.starts_with("no machine is called api\napi is remembered as a machine of ONE"));
     assert!(told.contains("`bcode machine forget one/api`"));
+}
+
+#[tokio::test]
+async fn a_provider_that_cannot_tell_now_leaves_its_machine_to_no_other() {
+    let mut cannot_tell = with(&[]);
+    cannot_tell.not_set_up = true;
+    cannot_tell.fails_for = Some("a");
+    let fakes = Fakes::new([("one", cannot_tell), ("two", with(&[("b", "web")]))]);
+    let records = [Known::new("one", "a", true)];
+    let error = looked(&fakes, &records).await.expect_err("refused");
+    assert!(
+        error.contains("no answer") && error.contains("PROVIDER/web"),
+        "{error}"
+    );
+    let named = looked_for(&fakes, "two/web", Purpose::Use, &[]).await;
+    assert_eq!(named.as_deref(), Ok("two b"));
 }
 
 #[tokio::test]

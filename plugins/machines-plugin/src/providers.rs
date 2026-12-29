@@ -25,9 +25,9 @@ use bcode_machine_models::{
     Room, RoomRequest, SignInPage, SignInRequest, SizeList, SizesRequest, Snapshot,
     SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest, StartRequest, StartResult,
     account::client as account_api, actions::client as actions_api, agent, allowances, attempts,
-    care::client as care_api, contract, contract::client as api, credential, entries, kind, looks,
-    notices, offers, offers::client as offers_api, projects, reclaim, room, sign_in, sign_in_page,
-    sizes, sleep, snapshots::client as snapshots_api, spending_limit, starting,
+    care::client as care_api, contract, contract::client as api, credential, entries, identity,
+    kind, looks, notices, offers, offers::client as offers_api, projects, reclaim, room, sign_in,
+    sign_in_page, sizes, sleep, snapshots::client as snapshots_api, spending_limit, starting,
 };
 use bcode_plugin_sdk::{ServiceError, ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::TypedServiceEndpoint;
@@ -978,6 +978,22 @@ impl Provider<'_> {
         };
         self.call::<spending_limit::client::AnswerEndpoint>(&request)
             .await
+    }
+
+    /// What a machine is known by, however its name is used later. It is the identifier, unless its
+    /// provider makes that from the name.
+    pub async fn identity(&self, machine: &Machine) -> Result<String, String> {
+        if !self.serves.contains(identity::INTERFACE_ID_STR) {
+            return Ok(machine.id.clone());
+        }
+        let id = machine.id.clone();
+        let request = identity::client::IdentifyRequest {
+            request: MachineRequest { id },
+        };
+        let answer = self
+            .call::<identity::client::IdentifyEndpoint>(&request)
+            .await?;
+        Ok(answer.identity)
     }
 
     /// Why one of its machines is to be left alone while nobody asks for it, if so.

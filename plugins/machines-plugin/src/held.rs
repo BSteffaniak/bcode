@@ -9,8 +9,9 @@ use crate::{
     credentials::Slot,
     github, private,
     providers::{Provider, UNKNOWN_KIND},
+    record,
     sign_ins::{
-        older::{Copies, Next},
+        older::{self, Copies, Next},
         rules::{self, Way},
     },
 };
@@ -85,7 +86,7 @@ impl Limits {
         self.named.private.contains(name)
     }
 
-    /// The same for one of its machines. The user may have said that nobody else gets at it, or be
+    /// The same for one of its machines, which its provider knows by `identity`. The user may have said that nobody else gets at it, or be
     /// asked with `ask` when it is another one than they said that of. Returns whether they said so,
     /// and what to tell them when they did of another.
     ///
@@ -93,10 +94,16 @@ impl Limits {
     /// When that is not known.
     pub fn on(
         mut self,
-        machine: &Machine,
+        name: &str,
+        identity: &str,
         ask: impl FnOnce(&str) -> private::Word,
     ) -> Result<(Self, bool, Option<String>), String> {
-        let is = private::settle(&self.named.private, &self.provider_id, machine, ask)?;
+        let is = private::settle(
+            &self.named.private,
+            &self.provider_id,
+            (name, identity),
+            ask,
+        )?;
         let is_named = is == private::Is::Private;
         self.kind.private |= is_named;
         let told = match is {
@@ -104,6 +111,18 @@ impl Limits {
             _ => None,
         };
         Ok((self, is_named, told))
+    }
+
+    /// What one of these machines is known by, which matters only where its name is called private.
+    pub async fn identity(
+        &self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+    ) -> Result<String, String> {
+        if self.names_private(&machine.name) {
+            return provider.identity(machine).await;
+        }
+        Ok(machine.id.clone())
     }
 
     /// Those of machines of this kind, against which nothing speaks.
@@ -374,18 +393,57 @@ pub fn may_stay_as_copied(provider: &Provider<'_>) -> Result<(), String> {
 /// Whether a renewed credential stays here too, although the machine has an older one.
 ///
 /// # Errors
-/// The settings cannot be read, or the provider could not say what speaks against it. The machine
-/// is better left as it is then.
-pub fn stays(provider: &Provider<'_>, slot: Slot) -> Result<bool, String> {
-    let Some(concern) = &provider.concern else {
+/// The settings cannot be read, or nobody could say what speaks against it. The machine is better left
+/// as it is then.
+pub async fn stays(provider: &Provider<'_>, machine: &Machine, slot: Slot) -> Result<bool, String> {
+    if provider.concern.is_none() && !provider.info.existing {
         return Ok(false);
-    };
-    let limits = Limits::of(&Settings::load()?, provider)?;
-    let is_named = limits.lets(slot.kind(), Way::Token);
-    if !is_named && concern.is_unsure {
-        return Err(concern.why.clone());
     }
-    Ok(!is_named)
+    stays_by(&Settings::load()?, provider, machine, slot).await
+}
+
+async fn stays_by(
+    settings: &Settings,
+    provider: &Provider<'_>,
+    machine: &Machine,
+    slot: Slot,
+) -> Result<bool, String> {
+    let limits = Limits::of(settings, provider)?;
+    if let Some(concern) = &provider.concern
+        && !limits.lets(slot.kind(), Way::Token)
+    {
+        return if concern.is_unsure {
+            Err(concern.why.clone())
+        } else {
+            Ok(true)
+        };
+    }
+    if !provider.info.existing {
+        return Ok(false);
+    }
+    // The settings may give a computer that the user already had none any more, as when they no
+    // longer call it private.
+    let id = &provider.info.provider_id;
+    let record = record::load_or_new(id, machine);
+    let profile = record.profile.as_deref();
+    let identity = limits.identity(provider, machine).await?;
+    let nobody = |_: &str| private::Word::Nobody;
+    let (limits, is_private, _) = limits.on(&machine.name, &identity, nobody)?;
+    let mut config = if is_private {
+        settings.placed_private(profile, id, false)?
+    } else {
+        settings.placed(profile, id, true, false)?
+    };
+    older::apply(&mut config, &record, &limits)?;
+    let gets = match slot {
+        Slot::Claude => (record.claude.or(config.claude))
+            .map_or_else(|| config.signs_in(), |it| it == ClaudeSignIn::Subscription),
+        Slot::Github => (config.github).map_or_else(
+            || config.signs_in() && !github::brokered(&config),
+            |it| brings_github(Some(it)),
+        ),
+    };
+    Ok(!gets)
 }
 
 #[cfg(test)]

@@ -52,7 +52,7 @@ pub enum Snapshots {
 pub async fn recover(providers: &Providers<'_>, which: &Which, yes: bool) -> Result<(), String> {
     let broken = [MachineState::Running, MachineState::Failed];
     let chosen = choose(providers, which).await.found()?.rented();
-    let mut chosen = chosen.in_state(which, &broken);
+    let mut chosen = chosen.in_state(which, &broken).await;
     if let [one] = &chosen.machines[..]
         && one.named
     {

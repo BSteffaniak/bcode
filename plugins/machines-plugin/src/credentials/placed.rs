@@ -4,7 +4,7 @@
 //! and Git and `gh` from files. So each kind that machines can get has a place here.
 use super::ledger::{self, Entry};
 use crate::{
-    choose::{LOOKS_AT_ONCE, One, at_once},
+    choose::{LOOKS_AT_ONCE, One, at_once, now},
     claude::{self, SignIn},
     find,
     github::{self, Github},
@@ -218,7 +218,7 @@ pub async fn swap(
     let mut swapped = Swapped::No;
     if has(&there) {
         let new = match new {
-            Some(_) if held::stays(provider, slot)? => None,
+            Some(_) if held::stays(provider, machine, slot).await? => None,
             new => new,
         };
         swapped = new.map_or(Swapped::Removed, |_| Swapped::Given);
@@ -426,7 +426,12 @@ async fn holder<'b, 'a>(
     record: Record,
 ) -> Holder<'b, 'a> {
     let (mut there, mut holds) = (There::new(), record.holds);
+    let (machine, unknown) = match now(provider, &machine).await {
+        Ok(now) => (now.unwrap_or(machine), None),
+        Err(why) => (machine, Some(why)),
+    };
     let standing = match machine.state {
+        _ if let Some(why) = unknown => Standing::Unreachable(why),
         _ if provider.is_asleep(&machine) => Standing::Asleep,
         MachineState::Running => {
             let answer = tokio::time::timeout(LIMIT, look(provider, &machine)).await;

@@ -155,6 +155,7 @@ pub async fn send(providers: &Providers<'_>, options: Send) -> Result<(), String
         .await
         .found()?
         .in_state(&which, &[MachineState::Running])
+        .await
         .each(|provider, machine| {
             Box::pin(async move {
                 let (_used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
@@ -263,14 +264,18 @@ pub async fn go_on(
         return Err("there is no text to send".to_owned());
     }
     let (which, text) = (options.which, text.as_deref());
-    let mut chosen = choose(providers, &which).await.found()?.in_state(
-        &which,
-        &[
-            MachineState::Running,
-            MachineState::Stopping,
-            MachineState::Stopped,
-        ],
-    );
+    let mut chosen = choose(providers, &which)
+        .await
+        .found()?
+        .in_state(
+            &which,
+            &[
+                MachineState::Running,
+                MachineState::Stopping,
+                MachineState::Stopped,
+            ],
+        )
+        .await;
     // Another one that is off has no agent that waits for this.
     (chosen.machines).retain(|one| {
         one.named
@@ -525,7 +530,8 @@ async fn all_asked(providers: &Providers<'_>, which: &Which) -> Result<MachinesA
     let chosen = choose(providers, which)
         .await
         .found()?
-        .in_state(which, &[MachineState::Running]);
+        .in_state(which, &[MachineState::Running])
+        .await;
     let mut problems = chosen.problems;
     let mut looks: Vec<BoxFuture<'_, _>> = Vec::new();
     for One {

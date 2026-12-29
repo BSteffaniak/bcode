@@ -1003,10 +1003,12 @@ private = ["desk"]
 * A name stands for the computer that had it when Bcode first used it after you wrote this. When another one is called so
   later, such as a friend's that you paired as `desk`, you are asked whether that one is private too. Without a terminal,
   and until you say yes, it is not. BMUX knows a paired computer by its host key; one that a plugin of BMUX names
-  without a key is known by its name alone.
+  without a key is known by its name alone. Over SSH a computer is known by where its name leads: the address, port,
+  account and way there that `ssh -G` tells. So you are asked again when you change one of these.
 * Before the first copy of each sign-in you are asked as usual. Claude Code keeps a sign-in that somebody made on that
   computer, unless you choose one for it, with `--claude` or in `providers.NAME`.
-* Once you take a name out, what came from here goes with the next `setup`, `sync` or task.
+* Once you take a name out, what came from here goes with the next `setup`, `sync` or task, and it gets no renewed
+  credential.
 * `inherit = false` or `claude = "none"` and the like hold here too. Computers that you `add` over SSH work in the same
   way, with `providers.ssh`.
 

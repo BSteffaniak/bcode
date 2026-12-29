@@ -3,7 +3,6 @@
 //! The settings name them. A name may be that of another computer later, such as one that was paired
 //! after the first was forgotten, so it stands only for the one that had it when it was first used.
 use crate::{claude::write_private, record};
-use bcode_machine_models::Machine;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,7 +14,7 @@ use std::{
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Meant {
-    /// The identifier of the computer that is private.
+    /// What the computer that is private is known by.
     id: String,
     /// Those of later ones that are not, as the user said.
     not: BTreeSet<String>,
@@ -58,17 +57,17 @@ fn read() -> Result<Known, String> {
     }
 }
 
-/// Whether this computer is private, when the settings of its provider call these names so.
+/// Whether the computer with this name and [identity](crate::providers::Provider::identity) is private,
+/// when the settings of its provider call these names so.
 ///
 /// # Errors
 /// When it is not known, or cannot be noted, for which computer a name was used.
 pub fn settle(
     named: &BTreeSet<String>,
     provider: &str,
-    machine: &Machine,
+    (name, identity): (&str, &str),
     ask: impl FnOnce(&str) -> Word,
 ) -> Result<Is, String> {
-    let name = &machine.name;
     if !named.contains(name) {
         return Ok(Is::NotNamed);
     }
@@ -82,8 +81,8 @@ pub fn settle(
     let known = read()?;
     let meant = known.get(provider).and_then(|names| names.get(name));
     let word = match meant {
-        Some(meant) if meant.id == machine.id => return Ok(Is::Private),
-        Some(meant) if meant.not.contains(&machine.id) => return Ok(another()),
+        Some(meant) if meant.id == identity => return Ok(Is::Private),
+        Some(meant) if meant.not.contains(identity) => return Ok(another()),
         Some(_) => ask(&format!("{provider}/{name}")),
         None => Word::Yes,
     };
@@ -91,14 +90,14 @@ pub fn settle(
         Word::Nobody => Ok(another()),
         Word::Yes => {
             note(provider, name, |meant| {
-                meant.not.remove(&machine.id);
-                machine.id.clone_into(&mut meant.id);
+                meant.not.remove(identity);
+                identity.clone_into(&mut meant.id);
             })?;
             Ok(Is::Private)
         }
         Word::No => {
             note(provider, name, |meant| {
-                meant.not.insert(machine.id.clone());
+                meant.not.insert(identity.to_owned());
             })?;
             Ok(another())
         }
@@ -106,16 +105,14 @@ pub fn settle(
 }
 
 /// Forget that the user said no about this computer, as when they set it up again.
-pub fn ask_again(provider: &str, machine: &Machine) -> Result<(), String> {
+pub fn ask_again(provider: &str, name: &str, identity: &str) -> Result<(), String> {
     let known = read()?;
-    let meant = known
-        .get(provider)
-        .and_then(|names| names.get(&machine.name));
-    if meant.is_none_or(|meant| !meant.not.contains(&machine.id)) {
+    let meant = known.get(provider).and_then(|names| names.get(name));
+    if meant.is_none_or(|meant| !meant.not.contains(identity)) {
         return Ok(());
     }
-    note(provider, &machine.name, |meant| {
-        meant.not.remove(&machine.id);
+    note(provider, name, |meant| {
+        meant.not.remove(identity);
     })
 }
 
@@ -151,7 +148,6 @@ pub fn ask(name: &str) -> Word {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::find::tests::machine;
 
     #[test]
     fn a_name_is_private_only_for_the_computer_that_had_it() {
@@ -163,7 +159,7 @@ mod tests {
                 assert_eq!(asked, "bmux/desk");
                 word.expect("nothing is asked")
             };
-            settle(&named, "bmux", &machine(id, name), ask).expect("settled")
+            settle(&named, "bmux", (name, id), ask).expect("settled")
         };
         assert_eq!(is("a", "lap", None), Is::NotNamed);
         assert_eq!(is("mine", "desk", None), Is::Private);
@@ -175,11 +171,11 @@ mod tests {
         assert!(not(is("friend", "desk", None)));
         assert_eq!(is("mine", "desk", None), Is::Private);
         // It is asked again when the user sets it up.
-        ask_again("bmux", &machine("friend", "desk")).expect("forgotten");
+        ask_again("bmux", "desk", "friend").expect("forgotten");
         assert_eq!(is("friend", "desk", Some(Word::Yes)), Is::Private);
         assert!(not(is("mine", "desk", Some(Word::Nobody))));
         // The same name at another provider is one more computer.
-        let ssh = settle(&named, "ssh", &machine("x", "desk"), |_| Word::Nobody);
+        let ssh = settle(&named, "ssh", ("desk", "x"), |_| Word::Nobody);
         assert_eq!(ssh, Ok(Is::Private));
     }
 
@@ -189,7 +185,7 @@ mod tests {
         record::use_directory(directory.path().join("machines"));
         write_private(&file(), "{").expect("damage");
         let named = BTreeSet::from(["desk".to_owned()]);
-        let is = settle(&named, "bmux", &machine("a", "desk"), |_| Word::Yes);
+        let is = settle(&named, "bmux", ("desk", "a"), |_| Word::Yes);
         assert!(is.is_err());
     }
 }

@@ -18,7 +18,7 @@ use bcode_machine_models::{
         self, AgentDescription, AgentProgram, FoundSignIn, FoundSignIns, PackedSettings,
         PackedSignIn, SignInOffer, SignInState, client as agent_api,
     },
-    kind,
+    identity, kind,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
@@ -161,6 +161,9 @@ impl<'a> Both<'a> {
         let mut one: BTreeSet<_> = serves(bcode_machine_models::contract::INTERFACE_ID_STR);
         if self.1.plugins["one"].against.is_some() {
             one.insert(kind::INTERFACE_ID_STR.to_owned());
+        }
+        if self.1.plugins["one"].address.is_some() {
+            one.insert(identity::INTERFACE_ID_STR.to_owned());
         }
         Providers::new(
             self,

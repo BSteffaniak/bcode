@@ -314,8 +314,11 @@ async fn recorded<'a, 'b>(
     for answer in join_all(asked).await.into_iter().flatten() {
         match answer {
             Ok(machine) => found.push(machine),
-            // The user no longer uses it, which must not stand in the way of others' machines.
-            Err((provider, told)) if provider.info.not_set_up => remembered.push(told),
+            // The user no longer uses it, which must not stand in the way of others' machines. One
+            // that works and only cannot tell of this machine now is still in use.
+            Err((provider, told)) if provider.info.not_set_up && provider.problem().is_some() => {
+                remembered.push(told);
+            }
             Err((_, told)) => {
                 return Err(format!(
                     "{told}\nTo use a machine of another provider, name both, as in PROVIDER/{name}."

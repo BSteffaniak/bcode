@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    find::tests::{Fakes, machine},
+    find::tests::{Access, Fakes, machine},
     fleet::{Fleet, working},
     share,
 };
@@ -889,4 +889,54 @@ async fn a_new_one_does_not_go_where_something_speaks_against_it() {
     assert_eq!(go_on(&service).await, Ok(()));
     assert_eq!(on(&fleet, "web"), "");
     assert_eq!(service.asked_to_end(), [OLD]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computer_that_its_list_does_not_show_right_still_has_what_it_got() {
+    let mut fleet = Fleet::new(["seems-off", "missing"]);
+    fleet.fake.access = Access::Own;
+    let mut service = Service::new(&fleet, Slot::Github);
+    machines(&fleet, &service).await;
+    let fake = service.fakes.plugins.get_mut("one").expect("one");
+    fake.lists = Some(MachineState::Stopped);
+    fake.machines.retain(|machine| machine.id != "missing");
+    let old = Entry {
+        kind: Slot::Github.kind().to_owned(),
+        fingerprint: github(OLD).fingerprint(),
+        ..Entry::default()
+    };
+    let standing = async |service: &Service| {
+        let providers = service.providers();
+        let holders = survey(&providers).await.into_iter();
+        let holders = holders.map(|one| (one.name.clone(), (one.has(&old), one.standing)));
+        holders.collect::<BTreeMap<_, _>>()
+    };
+    // The list is whole, so that one is gone.
+    let holders = standing(&service).await;
+    assert_eq!(holders.len(), 1);
+    assert_eq!(holders["seems-off"], (Has::Yes, Standing::Reached));
+    let fake = service.fakes.plugins.get_mut("one").expect("one");
+    fake.problems = vec!["one part did not answer".to_owned()];
+    let holders = standing(&service).await;
+    let (has, how) = &holders["missing"];
+    assert!(
+        *has == Has::Yes && matches!(how, Standing::Unreachable(why) if why.contains("one part"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computer_that_is_not_private_any_more_gets_no_renewed_one() {
+    let mut fleet = Fleet::new(["desk"]);
+    fleet.fake.access = Access::Own;
+    let service = Service::new(&fleet, Slot::Github);
+    machines(&fleet, &service).await;
+    assert_eq!(on(&fleet, "desk"), OLD);
+    let providers = service.providers();
+    let answers = crate::find::asked(&providers).await;
+    let (provider, desk) = &answers.machines[0];
+    let olds = [github(OLD).fingerprint()].into();
+    // Nothing in the settings calls it private.
+    let swapped = swap(provider, desk, Slot::Github, &olds, Some(&github(NEW))).await;
+    assert_eq!(swapped, Ok(Swapped::Removed));
+    assert_eq!(on(&fleet, "desk"), "");
 }

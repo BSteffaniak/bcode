@@ -207,13 +207,17 @@ impl<'b, 'a> Chosen<'b, 'a> {
 
     /// Keep those in one of these states. The others are told, unless the user means all that it can
     /// be done with. One that the user named stays, so that it fails with its state.
-    pub fn in_state(mut self, which: &Which, wanted: &[MachineState]) -> Self {
+    pub async fn in_state(mut self, which: &Which, wanted: &[MachineState]) -> Self {
+        if wanted.contains(&MachineState::Running) {
+            self.look_again().await;
+        }
         self.machines.retain(|one| {
             let state = one.machine.state;
             // Only a user who names one that sleeps wakes it.
             let fits =
                 one.named || (wanted.contains(&state) && !one.provider.is_asleep(&one.machine));
-            if !fits && !which.all {
+            // A computer that the user already had may only be off for now.
+            if !fits && (!which.all || one.provider.info.existing) {
                 eprintln!(
                     "{}: left alone, it is {}",
                     one.machine.name,
@@ -223,6 +227,32 @@ impl<'b, 'a> Chosen<'b, 'a> {
             fits
         });
         self
+    }
+
+    /// Ask each computer that the user already had and that does not seem to run: its list may be of
+    /// before, or not tell yet. One that cannot be asked is a problem, not one that is off.
+    async fn look_again(&mut self) {
+        let looks = std::mem::take(&mut self.machines).into_iter().map(|one| {
+            let look: BoxFuture<'_, _> = Box::pin(async move {
+                if one.named {
+                    return Ok(Some(one));
+                }
+                let One {
+                    provider, machine, ..
+                } = &one;
+                match now(provider, machine).await {
+                    Ok(machine) => Ok(machine.map(|machine| One { machine, ..one })),
+                    Err(why) => Err(format!("{}: left out: {why}", machine.name)),
+                }
+            });
+            look
+        });
+        for look in at_once(LOOKS_AT_ONCE, looks.collect()).await {
+            match look {
+                Ok(one) => self.machines.extend(one),
+                Err(why) => self.problems.push(why),
+            }
+        }
     }
 
     /// Their providers and names, for a question about all of them.
@@ -284,6 +314,18 @@ impl<'b, 'a> Chosen<'b, 'a> {
             Err(problems.join("\n"))
         }
     }
+}
+
+/// A machine of a list as it is now, or nothing when it no longer exists. Only a computer that the user
+/// already had is asked, and only when it does not seem to run.
+///
+/// # Errors
+/// When nobody can tell.
+pub async fn now(provider: &Provider<'_>, machine: &Machine) -> Result<Option<Machine>, String> {
+    if !provider.info.existing || machine.state == MachineState::Running {
+        return Ok(Some(machine.clone()));
+    }
+    provider.look_up(&machine.id).await
 }
 
 /// The results of all of these in their order, with so many under way at once.

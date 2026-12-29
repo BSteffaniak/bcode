@@ -1,5 +1,5 @@
 use super::*;
-use crate::find::tests::{Fake, Fakes, machine};
+use crate::find::tests::{Access, Fake, Fakes, machine};
 
 fn which(words: &[&str]) -> Which {
     let words: Vec<_> = words.iter().map(|word| (*word).to_owned()).collect();
@@ -87,4 +87,31 @@ async fn one_that_fails_stops_none_of_the_others() {
         .await;
     assert_eq!(result, Err("it failed on 1 of 3 machines".to_owned()));
     assert_eq!(done.lock().expect("done").len(), 2);
+}
+
+#[tokio::test]
+async fn a_computer_that_only_seems_off_is_not_left_out() {
+    let own = Fake {
+        machines: ["off", "on", "unknown"]
+            .map(|name| machine(name, name))
+            .into(),
+        access: Access::Own,
+        lists: Some(MachineState::Stopped),
+        fails_for: Some("unknown"),
+        ..Fake::default()
+    };
+    let fakes = Fakes::new([("one", own)]);
+    fakes.set("off", MachineState::Stopped);
+    let providers = fakes.providers();
+    let which = Which::new(&[], true);
+    let all = choose(&providers, &which).await.found().expect("found");
+    let all = all.in_state(&which, &[MachineState::Running]).await;
+    let names: Vec<_> = all.machines.iter().map(|one| &*one.machine.name).collect();
+    assert_eq!(names, ["on"]);
+    assert_eq!(all.machines[0].machine.state, MachineState::Running);
+    assert!(
+        matches!(&all.problems[..], [one] if one.contains("unknown") && one.contains("no answer")),
+        "{:?}",
+        all.problems
+    );
 }

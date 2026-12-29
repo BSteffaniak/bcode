@@ -164,6 +164,31 @@ async fn a_computer_gets_sign_ins_once_the_user_calls_it_private() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_name_with_another_address_is_not_private_by_itself() {
+    let directory = tempfile::tempdir().expect("directory");
+    record::use_directory(directory.path().join("machines"));
+    claude::write_private(&Slot::Claude.file(), &claude_token()).expect("saved");
+    let desk = |address| {
+        // Its identifier is made of its name alone.
+        let mut fleet = own(["desk"]);
+        fleet.fake.access = Access::OwnShared;
+        fleet.fake.against = Some(Ok(None));
+        fleet.fake.address = Some(address);
+        fleet
+    };
+    let private = "providers.one.private = [\"desk\"]\n";
+    for (address, token) in [
+        ("me@10.0.0.1", Some(claude_token())),
+        ("friend@10.0.0.2", None),
+        ("me@10.0.0.1", Some(claude_token())),
+    ] {
+        let fleet = desk(address);
+        set_up(&fleet, private).await;
+        assert_eq!(sign_ins(&fleet.home("desk")).1, token, "{address}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_computer_keeps_the_claude_sign_in_that_it_had() {
     let directory = tempfile::tempdir().expect("directory");
     record::use_directory(directory.path().join("machines"));

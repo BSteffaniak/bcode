@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     cli::several_tests::does_with,
-    find::tests::{Fakes, machine},
+    find::tests::{Access, Fakes, machine},
     fleet::Fleet,
     record::{self, Record},
 };
@@ -439,4 +439,40 @@ async fn nothing_for_one_machine_is_nothing_and_a_name_that_nothing_has_is_refus
     let one = ["setup", "web", "--yes", "--sign-in", "github=token"];
     assert_eq!(does_with(&settings, &open, &one).await, Ok(()));
     assert_eq!(on(&fleet, "web"), [false, true, true]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computer_gets_a_renewed_credential_only_while_the_settings_give_it_one() {
+    let directory = tempfile::tempdir().expect("directory");
+    record::use_directory(directory.path().join("machines"));
+    let mut fleet = Fleet::new(["desk"]);
+    fleet.fake.access = Access::OwnShared;
+    let fakes = place(&mut fleet, Ok(None));
+    saved();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    let desk = machine("desk", "desk");
+    let private = "providers.one.private = [\"desk\"]\n";
+    for (text, stays) in [
+        (private.to_owned(), false),
+        (String::new(), true),
+        ("providers.one.private = [\"lap\"]".to_owned(), true),
+        (
+            "claude = \"subscription\"\ngithub = \"machine\"".to_owned(),
+            true,
+        ),
+        (
+            format!("claude = \"none\"\ngithub = \"none\"\n{private}"),
+            true,
+        ),
+        (
+            "providers.one = { claude = \"subscription\", github = \"machine\" }".to_owned(),
+            false,
+        ),
+    ] {
+        for slot in Slot::ALL {
+            let result = stays_by(&Settings::of(&text), provider, &desk, slot).await;
+            assert_eq!(result, Ok(stays), "{text} {slot:?}");
+        }
+    }
 }
