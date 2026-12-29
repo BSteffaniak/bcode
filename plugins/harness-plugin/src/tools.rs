@@ -225,7 +225,15 @@ fn delegates_natively(
             }
             .into());
         }
-        crate::delegation::resolve_instance(config, input.instance_id.as_deref())?;
+        crate::delegation::resolve_instance(config, input.instance_id.as_deref()).map_err(
+            |error| {
+                if native.enabled {
+                    format!("{error}, bcode (a Bcode child)")
+                } else {
+                    error
+                }
+            },
+        )?;
     }
     if !native_target && !input.native_options().is_empty() {
         return Err("title, agent, model, cwd, worktree, worktree_name, permissions, cancel_with_turn and notify_parent apply only to Bcode children (instance_id \"bcode\")".into());
@@ -776,7 +784,11 @@ mod tests {
             &delegate_input(json!({"prompt":"t","instance_id":"codex","title":"bg"})),
         )
         .unwrap_err();
-        assert_eq!(error, "external agent instance \"codex\" is not configured");
+        assert_eq!(
+            error,
+            "external agent instance \"codex\" is not configured. instance_id is one of: \
+             claude (bcode.claude-code, default), bcode (a Bcode child)"
+        );
     }
 
     #[test]
