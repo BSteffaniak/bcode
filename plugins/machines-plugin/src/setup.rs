@@ -6,6 +6,7 @@ use crate::{
     ending::Agreed,
     github,
     providers::{Provider, seconds},
+    put::{Put, begins},
     record,
     share::{self, Share},
     sign_ins::{bring::Bringing, place},
@@ -437,7 +438,11 @@ pub async fn send(
         let files = home_paths("files", &config.files)?;
         let home = std::env::home_dir().ok_or("the home directory is unknown")?;
         let archive = archive(&home, &files).await?;
-        remote(provider, machine, &login(&unpack_command(&files)), &archive).await?;
+        let unpack = Put::on(provider, machine)?.map_or_else(
+            || unpack_command(&files),
+            |put| format!("{}put_home_files", put.begins()),
+        );
+        remote(provider, machine, &login(&unpack), &archive).await?;
     }
     // A copied machine loses what the original had, also when it gets nothing itself.
     if !own || !share.is_empty() {
@@ -502,21 +507,36 @@ pub async fn settle_access(
         return leave_broker(provider, machine, config).await;
     };
     let name = record::new_broker_name(provider, machine);
-    let init = login(&init_command(&settings.url, &name));
+    let put = Put::on(provider, machine)?;
+    let before = put.as_ref().map_or_else(String::new, |put| {
+        format!("{}begin_identity\n", put.begins())
+    });
+    let init = login(&format!("{before}{}", init_command(&settings.url, &name)));
     let output = remote(provider, machine, &init, &[]).await?;
     // A login shell may print greetings first.
     let key = output.lines().next_back().unwrap_or_default();
     let credentials: Vec<_> = uses.all.iter().collect();
     admit(provider, machine, settings, &name, key, &credentials).await?;
-    let mut command = format!("mv -f {NEW_IDENTITY} {IDENTITY}");
+    let mut command = format!("{}mv -f {NEW_IDENTITY} {IDENTITY}", begins(put.as_ref()));
+    if put.is_some() {
+        command.push_str(" && end_identity && begin_text \"$HOME/.gitconfig\" broker");
+    }
     // Other agents are pointed at it by what brings their sign-ins.
     if uses.claude.is_some() || uses.github.is_some() {
+        if uses.claude.is_some() {
+            claude::before_connecting(provider, machine).await?;
+        }
         let connect = connect_command(uses.claude.as_ref(), uses.github.as_ref());
         let _ = write!(command, " && {connect}");
     }
-    remote(provider, machine, &login(&command), &[])
-        .await
-        .map(drop)
+    if put.is_some() {
+        command.push_str(" && end_text \"$HOME/.gitconfig\" broker");
+    }
+    remote(provider, machine, &login(&command), &[]).await?;
+    if uses.claude.is_some() {
+        claude::after_connecting(provider, machine).await?;
+    }
+    Ok(())
 }
 
 /// Separates an answer from what a login shell prints first.
@@ -552,8 +572,22 @@ async fn leave_broker(
     if let Some(note) = disconnect(provider, machine, config).await? {
         eprintln!("{}: {note}", machine.name);
     }
+    // What was there before comes back. One from before there was a record goes by its name.
+    if let Some(put) = Put::on(provider, machine)? {
+        let undo = login(&format!("{}undo_identity >/dev/null", put.begins()));
+        remote(provider, machine, &undo, &[]).await?;
+    }
     let forget = each("rm -f \"$one\"");
     remote(provider, machine, &forget, &[]).await.map(drop)
+}
+
+/// Have a computer that keeps a record note what nobody can undo later.
+pub async fn note(provider: &Provider<'_>, machine: &Machine, what: &str) -> Result<(), String> {
+    let Some(put) = Put::on(provider, machine)? else {
+        return Ok(());
+    };
+    let note = login(&format!("{}note {}", put.begins(), quote(what)));
+    remote(provider, machine, &note, &[]).await.map(drop)
 }
 
 /// Run the user's script on a machine that has everything else.
@@ -566,6 +600,7 @@ pub async fn finish(
         let script = config::local_path(script)?;
         let script = std::fs::read(&script)
             .map_err(|error| format!("could not read {}: {error}", script.display()))?;
+        note(provider, machine, "your `setup` script ran").await?;
         remote(provider, machine, &login("sh -s"), &script).await?;
     }
     Ok(())

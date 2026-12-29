@@ -60,7 +60,7 @@ toml = { workspace = true, features = ["display"] }
 uuid = { workspace = true, features = ["std", "v4"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["process", "std", "time"] }
+rustix = { workspace = true, features = ["process", "std", "system", "time"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

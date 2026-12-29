@@ -42,7 +42,7 @@ impl Home {
     }
 
     fn receive(&self, share: &Share) {
-        self.sh("sh -s", share.script().expect("script").as_bytes());
+        self.sh("sh -s", share.script(None).expect("script").as_bytes());
     }
 
     /// What sending this would replace there.

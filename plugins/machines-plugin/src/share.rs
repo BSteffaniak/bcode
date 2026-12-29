@@ -8,6 +8,7 @@ use crate::{
     ending::Agreed,
     github::{self, Github},
     providers::Provider,
+    put::Put,
     setup::{archive, home_paths, login, quote, remote},
     sign_ins::older::Copies,
     written,
@@ -343,6 +344,7 @@ impl Share {
         machine: &Machine,
         agreed: &Agreed,
     ) -> Result<bool, String> {
+        let put = Put::on(provider, machine)?;
         let staged = self.staged(provider, machine).await?;
         let changed = if *agreed == Agreed::All {
             Changed::default()
@@ -356,12 +358,19 @@ impl Share {
             } else {
                 archive(staged.directory.path(), &staged.names).await?
             };
-            let command = login(&configuration_command(&staged.names));
+            let command = put.as_ref().map_or_else(
+                || configuration_command(&staged.names),
+                |put| {
+                    let some = if packed.is_empty() { "" } else { "1" };
+                    format!("{}put_configuration '{some}'", put.begins())
+                },
+            );
+            let command = login(&command);
             remote(provider, machine, &command, &packed).await?;
         }
         if changed.credentials.is_empty() {
             // On standard input, where no other user of the machine can see it.
-            let script = self.script()?;
+            let script = self.script(put.as_ref())?;
             remote(provider, machine, &login("sh -s"), script.as_bytes()).await?;
         }
         if !changed.settings.is_empty() {
@@ -449,9 +458,46 @@ impl Share {
         Ok(names)
     }
 
-    /// The commands that put credentials and Git's settings in place of the earlier ones.
-    fn script(&self) -> Result<String, String> {
-        let mut script = format!("{DIRECTORY}\n{SIGN_GH_OUT}{REMOVE}");
+    /// What the record of a computer that has one is told before any of this is written, and after.
+    fn recorded(&self, put: &Put) -> Result<(String, String), String> {
+        let names = self.credentials.iter().map(|one| &*one.name);
+        let github = self.github.is_some().then_some("github");
+        let names: Vec<_> = names.chain(github).collect();
+        let mut before = format!("{}begin_credentials {}\n", put.begins(), names.join(" "));
+        if github.is_some() {
+            before.push_str("parents \"$hosts\"\n");
+        }
+        let files = self.credentials.iter().filter_map(|one| {
+            let file = one.config.to.file.as_ref()?;
+            Some(home_paths("credentials", std::slice::from_ref(file)))
+        });
+        for file in files.collect::<Result<Vec<_>, _>>()?.concat() {
+            let _ = writeln!(before, "begin_target \"$HOME\"/{}", quote(file));
+        }
+        let has_git = self.name.is_some()
+            || self.email.is_some()
+            || github.is_some()
+            || (self.credentials.iter()).any(|one| one.config.to.git.is_some());
+        let has_environment = (self.credentials.iter()).any(|one| one.config.to.env.is_some());
+        let mut after = String::new();
+        for (is_used, lines) in [(has_git, "include"), (has_environment, "environment")] {
+            if is_used {
+                let _ = writeln!(before, "begin_{lines}");
+                let _ = writeln!(after, "end_{lines}");
+            }
+        }
+        after.push_str("end_credentials\n");
+        Ok((before, after))
+    }
+
+    /// The commands that put credentials and Git's settings in place of the earlier ones. With `put`,
+    /// the computer keeps a record of it.
+    fn script(&self, put: Option<&Put>) -> Result<String, String> {
+        let (before, after) = match put {
+            Some(put) => self.recorded(put)?,
+            None => ("is_put() { false; }\n".to_owned(), String::new()),
+        };
+        let mut script = format!("{before}{DIRECTORY}\n{SIGN_GH_OUT}{REMOVE}");
         let mut git = String::new();
         let mut environment = false;
         if self.name.is_some() || self.email.is_some() {
@@ -463,7 +509,7 @@ impl Share {
             }
         }
         if let Some(Github { token, login }) = &self.github {
-            put(&mut script, "github", token.as_bytes());
+            write_credential(&mut script, "github", token.as_bytes());
             git_host(&mut git, "github.com", "github", "x-access-token");
             // So that addresses for SSH, which has no key there, work too.
             git.push_str(
@@ -481,7 +527,7 @@ impl Share {
             let value = value
                 .as_deref()
                 .ok_or_else(|| format!("the credential {name} was not read"))?;
-            put(&mut script, name, value);
+            write_credential(&mut script, name, value);
             if let Some(variable) = &config.to.env {
                 environment = true;
                 let _ = writeln!(
@@ -514,6 +560,7 @@ impl Share {
         if environment {
             script.push_str(ENVIRONMENT);
         }
+        script.push_str(&after);
         Ok(script)
     }
 }
@@ -521,7 +568,7 @@ impl Share {
 /// Take away the credentials and Git settings the machine got, so that it can be copied. Bcode's
 /// configuration and other copied files stay.
 pub async fn remove(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
-    let script = Share::default().script()?;
+    let script = Share::default().script(Put::on(provider, machine)?.as_ref())?;
     remote(provider, machine, &login("sh -s"), script.as_bytes())
         .await
         .map(drop)
@@ -534,12 +581,21 @@ pub async fn swap_github(
     machine: &Machine,
     new: Option<&Github>,
 ) -> Result<(), String> {
-    let mut script =
-        format!("{DIRECTORY}\n{SIGN_GH_OUT}rm -f \"$d/gh\" \"$d/credentials/github\"\n");
+    let put = Put::on(provider, machine)?;
+    let mut script = put
+        .as_ref()
+        .map_or_else(String::new, |put| format!("{}begin_github\n", put.begins()));
+    let _ = write!(
+        script,
+        "{DIRECTORY}\n{SIGN_GH_OUT}rm -f \"$d/gh\" \"$d/credentials/github\"\n"
+    );
     if let Some(Github { token, login }) = new {
         script.push_str("mkdir -p \"$d/credentials\"\n");
-        put(&mut script, "github", token.as_bytes());
+        write_credential(&mut script, "github", token.as_bytes());
         script.push_str(&gh_command(token, login.as_deref()));
+    }
+    if put.is_some() {
+        script.push_str("end_github\n");
     }
     remote(provider, machine, &login("sh -s"), script.as_bytes())
         .await
@@ -557,8 +613,9 @@ hosts="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml"
 if [ -e "$d/gh" ] && [ -s "$d/credentials/github" ] && grep -qF "$(cat "$d/credentials/github")" "$hosts" 2>/dev/null; then rm -f "$hosts"; fi
 "#;
 
-/// Takes back the other earlier credentials, wherever they went.
-const REMOVE: &str = r#"if [ -e "$d/files" ]; then while IFS= read -r file; do rm -f "$HOME/$file"; done <"$d/files"; fi
+/// Takes back the other earlier credentials, wherever they went. The record of a computer that has one
+/// sees to its files.
+const REMOVE: &str = r#"if [ -e "$d/files" ]; then while IFS= read -r file; do is_put "$HOME/$file" || rm -f "$HOME/$file"; done <"$d/files"; fi
 rm -rf "$d/gh" "$d/files" "$d/credentials" "$d/gitconfig" "$d/environment" "$d/environment.fish"
 mkdir "$d/credentials"
 "#;
@@ -584,7 +641,7 @@ if command -v fish >/dev/null; then
 fi
 "#;
 
-fn put(script: &mut String, name: &str, value: &[u8]) {
+fn write_credential(script: &mut String, name: &str, value: &[u8]) {
     let value = base64::engine::general_purpose::STANDARD.encode(value);
     let _ = writeln!(
         script,

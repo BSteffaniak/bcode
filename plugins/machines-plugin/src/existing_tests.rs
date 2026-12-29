@@ -209,6 +209,9 @@ async fn a_computer_keeps_the_claude_sign_in_that_it_had() {
     }
     set_up(&fleet, "providers.one.claude = \"subscription\"").await;
     assert_eq!(sign_ins(&home).1, Some(claude_token()));
+    // Without that choice its own comes back from under it.
+    set_up(&fleet, "providers.one.private = [\"desk\"]").await;
+    assert_eq!(sign_ins(&home).1.as_deref(), Some("its own"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -252,6 +255,13 @@ async fn what_somebody_signed_in_with_at_a_computer_is_not_overridden() {
         // Whoever chooses one for this computer wants it instead.
         set_up(&fleet, "providers.one.claude = \"subscription\"").await;
         assert_eq!(sign_ins(&home).1, Some(claude_token()), "{file} {text}");
+        if is_own {
+            // Without that choice it is used again.
+            set_up(&fleet, private).await;
+            assert_eq!(sign_ins(&home).1, None, "{file} {text}");
+            let now = std::fs::read_to_string(home.join(file)).expect("kept");
+            assert_eq!(now, text);
+        }
         // One that somebody made there since takes the place of what came from here.
         fleet.write("desk", ".claude/.credentials.json", login);
         set_up(&fleet, private).await;

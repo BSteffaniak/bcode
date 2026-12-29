@@ -2041,6 +2041,10 @@ impl Wares {
         chosen: bool,
     ) -> Result<Self, String> {
         let info = &provider.info;
+        // Nothing was put there without a record then.
+        if machine.is_some_and(|machine| is_first_use(provider, machine)) {
+            record.noted_there = Some(true);
+        }
         let profile = record.profile.as_deref();
         // It may have been removed from the settings since.
         settings.profile(profile)?;
@@ -2238,6 +2242,8 @@ impl Wares {
         let brought = self.bring(provider, machine, true).await;
         Box::pin(credentials::given(provider, machine, &mut self.record)).await;
         self.note_none(false);
+        // From now on that computer tells what was there before.
+        self.record.noted_there = provider.info.existing.then_some(true);
         record::save(provider, machine, &self.record)?;
         access.and(brought)
     }

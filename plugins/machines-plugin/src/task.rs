@@ -3,6 +3,7 @@ use crate::{
     config::AgentConfig,
     install::{TooOld, for_tasks},
     providers::Provider,
+    put::Put,
     setup::{login, quote, remote},
 };
 use bcode_machine_models::Machine;
@@ -30,15 +31,17 @@ pub async fn give(
     agent: &AgentConfig,
     task: &str,
 ) -> Result<SessionId, NotGiven> {
-    let command = login(&start_command(agent));
+    let put = Put::on(provider, machine).map_err(NotGiven::Certainly)?;
+    let command = login(&start_command(agent, put.as_ref()));
     let output = remote(provider, machine, &command, task.as_bytes())
         .await
         .map_err(NotGiven::Perhaps)?;
     started(&output)
 }
 
-/// The command that starts the session, with the task on its standard input.
-fn start_command(agent: &AgentConfig) -> String {
+/// The command that starts the session, with the task on its standard input. With `put`, the computer
+/// notes that the session was started from here.
+fn start_command(agent: &AgentConfig, put: Option<&Put>) -> String {
     let mut command = "bcode session start --stdin --json".to_owned();
     // The command runs in the home directory.
     let directory = agent.directory.as_deref().map(|directory| {
@@ -56,7 +59,15 @@ fn start_command(agent: &AgentConfig) -> String {
         }
     }
     // What it prints when it fails tells whether an agent may have the task.
-    for_tasks(&format!("{command} || :"))
+    let Some(put) = put else {
+        return for_tasks(&format!("{command} || :"));
+    };
+    // The record is not held while Bcode tries.
+    let told = for_tasks(&format!("said=$({command} || :)"));
+    format!(
+        "{}\n( open_record )\nsaid=\n{told}\nprintf '%s\\n' \"$said\"\nnote_session \"$said\"",
+        put.library()
+    )
 }
 
 /// The session among what the command printed. A login shell may print more.
@@ -114,7 +125,7 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("mode");
         let give = |agent: &AgentConfig, task: &str| {
             let mut child = std::process::Command::new("sh")
-                .args(["-c", &start_command(agent)])
+                .args(["-c", &start_command(agent, None)])
                 .env("HOME", home.path())
                 .env("PATH", format!("{}:/usr/bin:/bin", home.path().display()))
                 .stdin(Stdio::piped())
@@ -164,7 +175,7 @@ mod tests {
         ));
         // It is certain where the task was not even sent.
         let output = std::process::Command::new("/bin/sh")
-            .args(["-c", &start_command(&AgentConfig::default())])
+            .args(["-c", &start_command(&AgentConfig::default(), None)])
             .env("PATH", "/nowhere")
             .output()
             .expect("shell");
@@ -172,7 +183,7 @@ mod tests {
         assert!(matches!(started(&output), Err(NotGiven::TooOld(_))));
         // The command itself succeeds, so that the answer is read.
         let status = std::process::Command::new("/bin/sh")
-            .args(["-c", &start_command(&AgentConfig::default())])
+            .args(["-c", &start_command(&AgentConfig::default(), None)])
             .env("PATH", "/nowhere")
             .stderr(Stdio::null())
             .status();

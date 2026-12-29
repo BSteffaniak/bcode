@@ -2,14 +2,16 @@
 use crate::{
     credentials::{self, Slot},
     providers::Provider,
+    put::Put,
     setup::{login, remote},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bcode_claude_code::parse_setup_token as parse_token;
 use bcode_machine_models::Machine;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::{io::Write as _, path::PathBuf};
+use std::{fmt::Write as _, io::Write as _, path::PathBuf};
 
 const TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 /// Separates the settings from what a login shell prints first.
@@ -124,18 +126,28 @@ pub async fn apply_over(
     sign_in: &SignIn,
     any: bool,
 ) -> Result<(), String> {
-    let output = remote(provider, machine, &login(&read_command()), &[]).await?;
-    let Some((_, settings)) = output.rsplit_once(MARK) else {
-        return Err("unexpected output from the machine".to_owned());
-    };
-    if provider.info.existing
+    let put = Put::on(provider, machine)?;
+    let mut noted = Noted::read(provider, machine).await?;
+    let settings = noted.settings.clone().unwrap_or_default();
+    if put.is_some()
         && !any
-        && let Some(own) = token_in(settings)?
+        && let Some(own) = token_in(&settings)?
         && !credentials::is_from_here(Slot::Claude, &own)?
     {
         return Ok(());
     }
-    let Some(settings) = updated(settings, sign_in)? else {
+    if let Some(put) = &put {
+        let me = &put.here.id;
+        if *sign_in == SignIn::None && !any && noted.has(me) {
+            noted.take_out(me)?;
+        } else if let Some(new) = updated(&settings, sign_in)? {
+            noted.put(me, Some(new));
+        } else {
+            return Ok(());
+        }
+        return noted.write(put, provider, machine).await;
+    }
+    let Some(settings) = updated(&settings, sign_in)? else {
         return Ok(());
     };
     remote(
@@ -155,15 +167,21 @@ pub async fn apply_over(
 /// When the machine does not tell.
 pub async fn has_own(provider: &Provider<'_>, machine: &Machine) -> Result<bool, String> {
     let output = remote(provider, machine, &login(&own_command()), &[]).await?;
-    let told = output.rsplit_once(MARK).and_then(|(before, settings)| {
+    let told = output.rsplit_once(MARK).and_then(|(before, noted)| {
         let (_, found) = before.rsplit_once(OWN)?;
-        Some((found, settings))
+        Some((found, noted))
     });
-    let (found, settings) = told.ok_or("unexpected output from the machine")?;
-    if !found.trim().is_empty() || names_own(settings)? {
+    let (found, noted) = told.ok_or("unexpected output from the machine")?;
+    let mut noted = Noted::told(noted)?;
+    // One of its own may be under what came from here since.
+    if let Some(put) = Put::on(provider, machine)? {
+        noted.take_out(&put.here.id)?;
+    }
+    let settings = noted.settings.unwrap_or_default();
+    if !found.trim().is_empty() || names_own(&settings)? {
         return Ok(true);
     }
-    token_in(settings)?.map_or(Ok(false), |token| {
+    token_in(&settings)?.map_or(Ok(false), |token| {
         credentials::is_from_here(Slot::Claude, &token).map(|is_from_here| !is_from_here)
     })
 }
@@ -182,15 +200,14 @@ fn names_own(settings: &str) -> Result<bool, String> {
 }
 
 /// Print a line for each sign-in of its own that Claude Code has there beside its settings, and then
-/// these. No secret is printed that is not in the settings.
+/// these with what is noted of them. No other secret is printed.
 fn own_command() -> String {
     // What Bcode put into the environment is not the computer's own.
     let variables = [&KEYS[..], &[TOKEN]].concat().join(" ");
     let look = format!(
         r#"echo '{OWN}'
 ours="$HOME/.config/bcode/machine/environment"
-tr -d '
-' 2>/dev/null <"${{file%/*}}/.credentials.json" |
+tr -d '\n' 2>/dev/null <"${{file%/*}}/.credentials.json" |
     grep -q '"claudeAiOauth" *: *{{[^}}]*"accessToken" *: *"[^"]' && echo login
 grep -q '"primaryApiKey" *: *"[^"]' "${{CLAUDE_CONFIG_DIR:-$HOME}}/.claude.json" 2>/dev/null && echo key
 for name in {variables}; do
@@ -207,7 +224,238 @@ if [ "$(uname)" = Darwin ]; then
 fi
 "#
     );
-    shell(&format!("{{ {look}}} 2>/dev/null; {READ}"))
+    shell(&format!("{{ {look}}} 2>/dev/null; {}", read_noted()))
+}
+
+/// Note that Bcode there is about to have Claude Code ask the broker.
+pub async fn before_connecting(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+    let Some(put) = Put::on(provider, machine)? else {
+        return Ok(());
+    };
+    let mut noted = Noted::read(provider, machine).await?;
+    noted.put(&put.here.id, None);
+    noted.write(&put, provider, machine).await
+}
+
+/// Note what it wrote.
+pub async fn after_connecting(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+    let Some(put) = Put::on(provider, machine)? else {
+        return Ok(());
+    };
+    let mut noted = Noted::read(provider, machine).await?;
+    let now = noted.settings.clone();
+    if let Some(layer) = noted.layers.last_mut().filter(|it| it.who == put.here.id) {
+        layer.put = now;
+        noted.tidy();
+        noted.write(&put, provider, machine).await?;
+    }
+    Ok(())
+}
+
+/// Prints the settings and what is noted of them, for [`Noted::told`].
+fn read_noted() -> String {
+    format!(
+        "echo '{MARK}'; for one in \"$file\" \"$HOME/.config/bcode/machine/put/claude.json\"; do \
+         if [ -e \"$one\" ]; then echo \"+$(base64 <\"$one\" | tr -d '\\n')\"; else echo -; fi; done"
+    )
+}
+
+/// What one computer put into the settings of another one's Claude Code.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct Layer {
+    who: String,
+    /// All of the settings as they were before, if there were any.
+    before: Option<String>,
+    /// All of them as they were then. Absent while Bcode there writes them, to ask the broker.
+    put: Option<String>,
+}
+
+/// Claude Code's settings on a machine, with what is noted of them where there is a record.
+#[derive(Debug, Default)]
+struct Noted {
+    settings: Option<String>,
+    /// The last one is the one in use.
+    layers: Vec<Layer>,
+}
+
+impl Noted {
+    async fn read(provider: &Provider<'_>, machine: &Machine) -> Result<Self, String> {
+        let command = shell(&read_noted());
+        let output = remote(provider, machine, &login(&command), &[]).await?;
+        let (_, told) = (output.rsplit_once(MARK)).ok_or("unexpected output from the machine")?;
+        Self::told(told)
+    }
+
+    /// The same from what the machine printed.
+    fn told(told: &str) -> Result<Self, String> {
+        let unexpected = || "unexpected output from the machine".to_owned();
+        let mut files = told
+            .trim()
+            .lines()
+            .map(|line| match line.strip_prefix('+') {
+                Some(text) => {
+                    let text = STANDARD.decode(text.trim()).map_err(|_| unexpected())?;
+                    String::from_utf8(text)
+                        .map(Some)
+                        .map_err(|_| INVALID.to_owned())
+                }
+                None => Ok(None),
+            });
+        let settings = files.next().ok_or_else(unexpected)??;
+        let layers = files.next().ok_or_else(unexpected)??;
+        let layers = layers.map_or_else(|| Ok(Vec::new()), |text| serde_json::from_str(&text));
+        Ok(Self {
+            settings,
+            layers: layers
+                .map_err(|_| "the record of Claude Code's settings is damaged".to_owned())?,
+        })
+    }
+
+    /// The record first, so that it never misses anything.
+    async fn write(
+        &self,
+        put: &Put,
+        provider: &Provider<'_>,
+        machine: &Machine,
+    ) -> Result<(), String> {
+        let layers = serde_json::to_string(&self.layers).map_err(|error| error.to_string())?;
+        let mut script = format!(
+            "{}{FILE}\nprintf %s '{}' | base64 -d >\"$P/claude.new\"\nmv \"$P/claude.new\" \"$P/claude.json\"\n",
+            put.begins(),
+            STANDARD.encode(layers)
+        );
+        match &self.settings {
+            Some(settings) => {
+                let _ = write!(
+                    script,
+                    "parents \"$file\"\n[ ! -e \"$file\" ] || cp -p \"$file\" \"$file.new\"\n\
+                     printf %s '{}' | base64 -d >\"$file.new\"\n\
+                     if [ -L \"$file\" ]; then cat \"$file.new\" >\"$file\"; rm -f \"$file.new\"; \
+                     else mv \"$file.new\" \"$file\"; fi\n",
+                    STANDARD.encode(settings)
+                );
+            }
+            None => script.push_str("rm -f \"$file\"\n"),
+        }
+        // On standard input, where no other user of that computer can see it.
+        remote(provider, machine, &login("sh -s"), script.as_bytes())
+            .await
+            .map(drop)
+    }
+
+    fn has(&self, who: &str) -> bool {
+        self.layers.iter().any(|layer| layer.who == who)
+    }
+
+    /// Have the settings be these, or whatever Bcode there writes next, as put by this computer. What
+    /// their owner changed meanwhile is theirs.
+    fn put(&mut self, who: &str, new: Option<String>) {
+        let now = self.settings.clone();
+        if let Some(mine) = self.layers.last_mut().filter(|layer| layer.who == who) {
+            if now != mine.put {
+                let own = now.as_deref().map(|now| mine.undone(now));
+                if let Some(Ok(own)) = own {
+                    mine.before = own;
+                }
+            }
+            mine.put.clone_from(&new);
+        } else {
+            self.splice(who);
+            self.layers.push(Layer {
+                who: who.to_owned(),
+                before: now,
+                put: new.clone(),
+            });
+        }
+        if new.is_some() {
+            self.settings = new;
+            self.tidy();
+        }
+    }
+
+    /// Forget the only layer when it changed nothing.
+    fn tidy(&mut self) {
+        if let [one] = &self.layers[..]
+            && one.put.is_some()
+            && one.put == one.before
+        {
+            self.layers.clear();
+        }
+    }
+
+    /// Take out a layer that is not the last: the next one came in its place.
+    fn splice(&mut self, who: &str) {
+        let Some(at) = self.layers.iter().position(|layer| layer.who == who) else {
+            return;
+        };
+        let mine = self.layers.remove(at);
+        if let Some(next) = self.layers.get_mut(at)
+            && let Some(Ok(before)) = next.before.as_deref().map(|before| mine.undone(before))
+        {
+            next.before = before;
+        }
+    }
+
+    fn take_out(&mut self, who: &str) -> Result<(), String> {
+        if let Some(mine) = self.layers.last().filter(|layer| layer.who == who) {
+            if let Some(now) = &self.settings {
+                self.settings = mine.undone(now)?;
+            }
+            self.layers.pop();
+        } else {
+            self.splice(who);
+        }
+        Ok(())
+    }
+}
+
+impl Layer {
+    /// These settings without what this layer put in them. All else in them is their owner's.
+    fn undone(&self, settings: &str) -> Result<Option<String>, String> {
+        if self.put.as_deref() == Some(settings) {
+            return Ok(self.before.clone());
+        }
+        let mut now = parsed(settings)?;
+        let before = parsed(self.before.as_deref().unwrap_or_default())?;
+        let put = self.put.as_deref().map(parsed).transpose()?;
+        let is_brokered = is_brokered(&now);
+        for (table, name) in [
+            (None, "apiKeyHelper"),
+            (Some("env"), "ANTHROPIC_BASE_URL"),
+            (Some("env"), TOKEN),
+        ] {
+            let of = |all: &Map<String, Value>| {
+                let from = table.map_or_else(|| all.get(name), |table| all.get(table)?.get(name));
+                from.cloned()
+            };
+            let is_ours = put.as_ref().map_or(is_brokered && name != TOKEN, |put| {
+                of(put) == of(&now) && of(put) != of(&before)
+            });
+            if !is_ours {
+                continue;
+            }
+            let inner = match table {
+                Some(table) => {
+                    let inner = now.entry(table).or_insert_with(|| Map::new().into());
+                    inner.as_object_mut().ok_or(INVALID)?
+                }
+                None => &mut now,
+            };
+            match of(&before) {
+                Some(value) => drop(inner.insert(name.to_owned(), value)),
+                None => drop(inner.remove(name)),
+            }
+        }
+        if !before.contains_key("env") && now.get("env") == Some(&Map::new().into()) {
+            now.remove("env");
+        }
+        if now.is_empty() && self.before.is_none() {
+            return Ok(None);
+        }
+        serde_json::to_string_pretty(&now)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    }
 }
 
 pub fn read_command() -> String {
@@ -220,6 +468,10 @@ fn write_command() -> String {
     )
 }
 
+/// Where Claude Code has its settings.
+const FILE: &str = "file=\"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json\"";
+const INVALID: &str = "Claude Code's settings on the machine are not valid";
+
 /// The token in Claude Code's settings.
 pub fn token_in(settings: &str) -> Result<Option<String>, String> {
     let settings = parsed(settings)?;
@@ -231,8 +483,7 @@ fn parsed(settings: &str) -> Result<Map<String, Value>, String> {
     if settings.trim().is_empty() {
         return Ok(Map::new());
     }
-    serde_json::from_str(settings)
-        .map_err(|_| "Claude Code's settings on the machine are not valid".to_owned())
+    serde_json::from_str(settings).map_err(|_| INVALID.to_owned())
 }
 
 /// Whether the program that gives a key is that of the broker, which Bcode put there.
@@ -242,7 +493,7 @@ fn is_brokered(settings: &Map<String, Value>) -> bool {
 }
 
 fn shell(script: &str) -> String {
-    let script = format!("file=\"${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/settings.json\"; {script}");
+    let script = format!("{FILE}; {script}");
     format!("sh -c {}", crate::setup::quote(&script))
 }
 
@@ -254,7 +505,7 @@ fn updated(settings: &str, sign_in: &SignIn) -> Result<Option<String>, String> {
     let mut variables = match after.remove("env") {
         None => Map::new(),
         Some(Value::Object(variables)) => variables,
-        Some(_) => return Err("Claude Code's settings on the machine are not valid".to_owned()),
+        Some(_) => return Err(INVALID.to_owned()),
     };
     variables.remove(TOKEN);
     // A key helper outranks the token.
@@ -305,6 +556,44 @@ mod tests {
             choose(Some(ClaudeSignIn::None), saved(), true),
             Ok(Some(SignIn::None))
         );
+    }
+
+    #[test]
+    fn a_layer_takes_out_only_what_it_put_there() {
+        let own = json!({"model": "opus", "env": {"CLAUDE_CODE_OAUTH_TOKEN": "its own"}});
+        let ours = json!({"model": "opus", "env": {"CLAUDE_CODE_OAUTH_TOKEN": "ours"}});
+        let layer = |before: Option<&Value>, put: Option<&Value>| Layer {
+            who: "me".to_owned(),
+            before: before.map(Value::to_string),
+            put: put.map(Value::to_string),
+        };
+        let undone = |layer: &Layer, now: &Value| {
+            let undone = layer.undone(&now.to_string()).expect("settings");
+            undone.map(|text| serde_json::from_str::<Value>(&text).expect("JSON"))
+        };
+        let replaced = layer(Some(&own), Some(&ours));
+        assert_eq!(undone(&replaced, &ours), Some(own.clone()));
+        assert_eq!(undone(&layer(None, Some(&ours)), &ours), None);
+        // What the owner changed since is theirs, and the rest still goes.
+        let mut now = ours;
+        now["model"] = json!("haiku");
+        let mut expected = own.clone();
+        expected["model"] = json!("haiku");
+        assert_eq!(undone(&replaced, &now), Some(expected));
+        now["env"][TOKEN] = json!("another");
+        assert_eq!(undone(&replaced, &now), Some(now.clone()));
+        // Bcode there was cut off, so nobody noted what it wrote.
+        let cut_off = layer(Some(&own), None);
+        let mut now = own.clone();
+        now["apiKeyHelper"] = json!("'bcode' 'auth-broker' 'token' '--device' 'x'");
+        now["env"]["ANTHROPIC_BASE_URL"] = json!("https://broker");
+        assert_eq!(undone(&cut_off, &now), Some(own.clone()));
+        now["env"][TOKEN] = json!("another");
+        let mut expected = own.clone();
+        expected["env"][TOKEN] = json!("another");
+        assert_eq!(undone(&cut_off, &now), Some(expected));
+        assert_eq!(undone(&cut_off, &own), Some(own));
+        assert!(replaced.undone("{").is_err());
     }
 
     #[test]

@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     providers::Provider,
+    put::{Here, Put, begins},
     setup::{archive, login, remote},
 };
 use bcode_machine_models::{
@@ -171,11 +172,14 @@ impl Packing {
         let unfinished =
             way.map_or_else(|| UNFINISHED.to_owned(), |way| Placed::unfinished(way).mark);
         let one = self.directory.path().join(&self.name);
+        let put = Put::on(provider, machine)?;
         for (file, text) in [
             ("place", Some(&*packed.place)),
             ("remove", Some(&*packed.remove)),
             ("check", packed.check.as_deref()),
             ("mark", Some(&unfinished)),
+            // Another computer may have placed one of the same name.
+            ("owner", put.as_ref().map(|put| &*put.here.id)),
         ] {
             if let Some(text) = text {
                 std::fs::write(one.join(file), text).map_err(failed)?;
@@ -184,9 +188,10 @@ impl Packing {
         let name = &self.name;
         let archive = archive(self.directory.path(), &[name]).await?;
         let command = format!(
-            "set -e; umask 077; {DIRECTORY}; n={name}; {SCRIPT}; mkdir -p \"$d\"; {TAKE_BACK}; \
+            "{}set -e; umask 077; {DIRECTORY}; n={name}; {SCRIPT}; mkdir -p \"$d\"; {TAKE_BACK}; \
              tar -xf - -C \"$d\"; if ! run place; then if run remove; then rm -rf \"$d/$n\"; fi; exit 1; fi; \
-             echo '{mark}' >\"$d/$n/mark\""
+             echo '{mark}' >\"$d/$n/mark\"",
+            begins(put.as_ref())
         );
         remote(provider, machine, &login(&command), &archive)
             .await
@@ -262,12 +267,26 @@ pub async fn send_settings(
     }))
 }
 
+/// Defines whether the sign-in `$n` is from here. On a machine that Bcode made all are. An earlier
+/// version did not note it.
+fn own(provider: &Provider<'_>) -> Result<String, String> {
+    if !provider.info.existing {
+        return Ok("is_own() { :; }".to_owned());
+    }
+    Ok(format!(
+        "is_own() {{ [ ! -e \"$d/$n/owner\" ] || [ \"$(cat \"$d/$n/owner\")\" = {} ]; }}",
+        Here::get()?.id
+    ))
+}
+
 /// Take back one that a machine got. It is no error when it is not there.
 pub async fn remove(provider: &Provider<'_>, machine: &Machine, name: &str) -> Result<(), String> {
     if !is_name(name) {
         return Err("unexpected name of a sign-in".to_owned());
     }
-    let command = format!("set -e; {DIRECTORY}; n={name}; {SCRIPT}; {TAKE_BACK}");
+    let own = own(provider)?;
+    let command =
+        format!("set -e; {DIRECTORY}; n={name}; {SCRIPT}; {own}; if is_own; then {TAKE_BACK}; fi");
     remote(provider, machine, &login(&command), &[])
         .await
         .map(drop)
@@ -289,8 +308,10 @@ pub async fn there(
     provider: &Provider<'_>,
     machine: &Machine,
 ) -> Result<BTreeMap<String, String>, String> {
+    let own = own(provider)?;
     let command = format!(
-        "echo '{MARK}'; {DIRECTORY}; for one in \"$d\"/*; do [ -e \"$one/mark\" ] || continue; \
+        "echo '{MARK}'; {DIRECTORY}; {own}; for one in \"$d\"/*; do [ -e \"$one/mark\" ] || continue; \
+         n=${{one##*/}}; is_own || continue; \
          echo \"${{one##*/}} $(cat \"$one/mark\")\"; done"
     );
     let answer = remote(provider, machine, &login(&command), &[]).await?;

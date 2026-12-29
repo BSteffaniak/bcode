@@ -43,6 +43,7 @@ mod panel;
 mod placement;
 mod private;
 mod providers;
+mod put;
 mod record;
 mod resize;
 mod rest;

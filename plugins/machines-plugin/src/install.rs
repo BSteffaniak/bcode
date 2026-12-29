@@ -2,6 +2,7 @@
 use crate::{
     cli::printable,
     providers::Provider,
+    put::Put,
     setup::{login, quote, remote},
 };
 use bcode_machine_models::Machine;
@@ -85,9 +86,20 @@ pub async fn ensure(
     machine: &Machine,
     local: Option<&Path>,
 ) -> Result<(), String> {
+    let put = Put::on(provider, machine)?;
+    let noted = async |what: &str| match &put {
+        Some(put) => {
+            let command = login(&format!("{}{what}", put.begins()));
+            remote(provider, machine, &command, &[]).await.map(drop)
+        }
+        None => Ok(()),
+    };
     let old = match there(provider, machine).await? {
-        There::Current => return Ok(()),
-        There::Old(old) if !old.can_change(local.is_some()) => return Ok(()),
+        // Another computer may have put it there, and take it away again.
+        There::Current => return noted("use_program").await,
+        There::Old(old) if !old.can_change(local.is_some()) => {
+            return noted("use_program").await;
+        }
         There::Old(old) => Some(old),
         There::Nothing => None,
     };
@@ -104,7 +116,9 @@ pub async fn ensure(
         }
         None => (download(RELEASES), Vec::new()),
     };
-    let script = format!("sh -c {}", quote(&install_script(&source)));
+    noted("begin_program").await?;
+    let aside = if put.is_some() { SET_ASIDE } else { "" };
+    let script = format!("sh -c {}", quote(&install_script(&source, aside)));
     remote(provider, machine, &login(&script), &input)
         .await
         .map_err(|_| format!("Bcode could not be installed on {}", machine.name))?;
@@ -147,9 +161,14 @@ async fn there(provider: &Provider<'_>, machine: &Machine) -> Result<There, Stri
     })
 }
 
+/// Keeps the Bcode of the owner of a computer that has a record, which then says that there was one.
+const SET_ASIDE: &str = r#"put="$HOME/.config/bcode/machine/put/program"
+if [ -e "$put/had-lib" ] && [ ! -e "$put/lib" ]; then mv "$HOME/.local/lib/bcode" "$put/lib"; fi
+"#;
+
 /// Take `$new/archive` as a release or as the program itself, and put it in place only once it
-/// has run. A release keeps its other files beside the program.
-fn install_script(source: &str) -> String {
+/// has run. A release keeps its other files beside the program. `aside` runs before what is there goes.
+fn install_script(source: &str, aside: &str) -> String {
     format!(
         r#"set -eu
 umask 022
@@ -171,7 +190,7 @@ if ! version=$("$new/bcode/bcode" --version); then
     echo "this Bcode does not run on $(uname -s) $(uname -m) here" >&2
     exit 1
 fi
-rm -rf "$HOME/.local/lib/bcode"
+{aside}rm -rf "$HOME/.local/lib/bcode"
 mv "$new/bcode" "$HOME/.local/lib/bcode"
 ln -sf ../lib/bcode/bcode "$HOME/.local/bin/bcode"
 echo "installed $version" >&2
@@ -183,7 +202,7 @@ echo "installed $version" >&2
 /// for the user who runs it.
 #[must_use]
 pub fn release_script() -> String {
-    install_script(&download(RELEASES))
+    install_script(&download(RELEASES), "")
 }
 
 const RECEIVE: &str = r#"cat >"$new/archive""#;
@@ -267,7 +286,7 @@ mod tests {
         let script = format!(
             "uname() {{ case $1 in -s) echo Linux ;; -m) echo {processor} ;; esac; }}\n\
              {}",
-            install_script(source)
+            install_script(source, "")
         );
         let mut child = Command::new("sh")
             .args(["-c", &script])

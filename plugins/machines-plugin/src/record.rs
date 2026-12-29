@@ -132,6 +132,9 @@ pub struct Record {
     pub brokered: Option<BTreeSet<String>>,
     /// Whether that is all done.
     pub access: Access,
+    /// Whether all that was put there from here is in the record that the computer itself keeps. Only
+    /// for one that the user already had.
+    pub noted_there: Option<bool>,
     /// Kind of machine.
     pub profile: Option<String>,
     /// What was chosen for Claude Code on this machine alone.

@@ -172,7 +172,8 @@ impl Bringing {
         for problem in &self.all.problems {
             tell(problem);
         }
-        if again {
+        // Another computer may have put its own in the place of one of these.
+        if again || provider.info.existing && !record.sign_ins.is_empty() {
             self.look(provider, machine, record).await;
         }
         // Some sign-ins are placed by the agent's own program.
@@ -447,6 +448,8 @@ pub async fn install(
         return Err(by_hand("is not installed"));
     };
     eprintln!("{}: installing {title}", machine.name);
+    let noted = format!("{title} was installed by its own script");
+    crate::setup::note(provider, machine, &noted).await?;
     let command = format!("(\n{script}\n) >&2 </dev/null");
     if let Err(error) = remote(provider, machine, &login(&command), &[]).await {
         return Err(by_hand(&format!("was not installed: {error}")));
