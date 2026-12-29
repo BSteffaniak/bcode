@@ -200,15 +200,19 @@ impl ConfigSourceAuthority {
     /// file is accepted when its parent directory canonicalizes inside the root; the file
     /// itself may be a symlink, read like the daemon's own selected sources. The daemon
     /// still reads every source itself and requires the supplied configuration to match.
-    /// A root that cannot be canonicalized grants nothing, nor does any root on an authority
-    /// from [`Self::capture`].
+    /// The root may itself be a link, so it is resolved at each check. While it cannot be
+    /// canonicalized it grants nothing, nor does any root on an authority from
+    /// [`Self::capture`].
     #[must_use]
     pub fn with_explicit_source_root(mut self, root: &Path) -> Self {
-        self.explicit_root = root
-            .canonicalize()
-            .ok()
-            .filter(|root| self.read_only && root.is_dir());
+        self.explicit_root = (self.read_only && root.is_absolute()).then(|| root.to_owned());
         self
+    }
+
+    /// The explicit source root as it is now.
+    fn current_root(&self) -> Option<PathBuf> {
+        let root = self.explicit_root.as_ref()?.canonicalize().ok()?;
+        root.is_dir().then_some(root)
     }
 
     /// Verify retained provenance and current path confinement, then use existing replay.
@@ -238,26 +242,33 @@ impl ConfigSourceAuthority {
         {
             return Err(ConfigRecoveryError::SourceBounds);
         }
-        let targets = authority_paths(sources)?
+        let targets = layer_roles(sources)
             .into_iter()
+            .zip(authority_paths(sources)?)
             .zip(&self.targets)
-            .map(|((path, required), retained)| self.current_target(path, required, retained))
+            .map(|((role, layer), retained)| self.current_target(role, layer, retained))
             .collect::<Result<Vec<_>, _>>()?;
         self.verify_targets(config, sources, &targets)
     }
 
     /// Where a layer of startup is read now. Generated files in the explicit source root are
-    /// links that every new generation points elsewhere, so there the link counts. Everywhere
-    /// else the target of startup does.
+    /// links that every new generation points elsewhere, so there the link counts. For files of
+    /// a project and everywhere else the target of startup does.
     fn current_target(
         &self,
-        path: &Path,
-        required: bool,
+        role: LayerRole,
+        (path, required): (&PathBuf, bool),
         retained: &Path,
     ) -> Result<PathBuf, ConfigRecoveryError> {
-        let is_in_root = (self.explicit_root.as_deref())
-            .is_some_and(|root| path.is_absolute() && inside_root(path, root));
-        if !is_in_root {
+        let follows = path.is_absolute()
+            && self.current_root().is_some_and(|root| match role {
+                // The user's own file is right there. One further down belongs to a project.
+                LayerRole::Discovered(_) => (path.parent())
+                    .and_then(|parent| parent.canonicalize().ok())
+                    .is_some_and(|parent| parent == root),
+                _ => inside_root(path, &root),
+            });
+        if !follows {
             return Ok(retained.to_owned());
         }
         authority_target_kind(path, &self.sources.cwd, required, self.read_only)
@@ -278,13 +289,14 @@ impl ConfigSourceAuthority {
             }
         }
         if self.read_only {
+            // The exact targets decide what is read. Directories of startup may be gone by now.
             let (replayed, source_presence) = replay_inner(
                 sources,
-                &RecoveryRoots::Within(self.roots.clone()),
+                &RecoveryRoots::Within(Vec::new()),
                 Some(targets),
                 Some(&PinnedPools {
                     targets: &self.pool_targets,
-                    root: self.explicit_root.as_deref(),
+                    root: self.current_root().as_deref(),
                 }),
             )?;
             let execution_digest = execution_fingerprint(config)?;
@@ -371,7 +383,7 @@ impl ConfigSourceAuthority {
                         *startup_role == role && *startup_path == path
                     })
                 {
-                    return self.current_target(path, required, target);
+                    return self.current_target(role, (path, required), target);
                 }
                 match role {
                     LayerRole::Discovered(_) => {
@@ -411,11 +423,8 @@ impl ConfigSourceAuthority {
 
     /// Target of a substituted explicit file layer inside the explicit source root.
     fn explicit_target(&self, path: &Path) -> Result<PathBuf, ConfigRecoveryError> {
-        let root = self
-            .explicit_root
-            .as_deref()
-            .ok_or(ConfigRecoveryError::Changed)?;
-        if !path.is_absolute() || !inside_root(path, root) {
+        let root = self.current_root().ok_or(ConfigRecoveryError::Changed)?;
+        if !path.is_absolute() || !inside_root(path, &root) {
             return Err(ConfigRecoveryError::SourceBounds);
         }
         let (target, _) = authority_target_kind(path, &self.sources.cwd, true, true)?;
@@ -1987,7 +1996,7 @@ mod tests {
         let authority = pinned.clone().with_explicit_source_root(&root);
         let before = effective(&startup);
         points_to("second.toml", "second");
-        for client in [startup.clone(), sources_in(&other)] {
+        for client in [startup, sources_in(&other)] {
             let now = effective(&client);
             assert_eq!(authority.verify_workspace(&now, &client), Ok(()));
             // The host reads the new file itself, so what the old one said is not taken for it.
@@ -2001,6 +2010,84 @@ mod tests {
                 Err(ConfigRecoveryError::SourceBounds)
             );
         }
+    }
+
+    /// The whole directory may be a link too, and the store drops what no generation needs.
+    #[cfg(unix)]
+    #[test]
+    fn read_authority_follows_a_config_directory_that_was_generated_anew() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        let started_in = dir.path().join("started-in");
+        let other = dir.path().join("other");
+        for directory in [&started_in, &other] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        let generate = |name: &str| {
+            let store = dir.path().join(name);
+            std::fs::create_dir(&store).unwrap();
+            let text = format!("[worktree]\nbranch_prefix = \"{name}/\"\n");
+            std::fs::write(store.join("bcode.toml"), text).unwrap();
+            let _ = std::fs::remove_file(&root);
+            symlink(&store, &root).unwrap();
+            store
+        };
+        let sources_in = |cwd: &Path| ConfigRecoverySources {
+            cwd: cwd.to_owned(),
+            discovered_paths: vec![
+                root.join("bcode.toml"),
+                cwd.join("bcode.toml"),
+                cwd.join(".bcode/bcode.toml"),
+            ],
+            ..Default::default()
+        };
+        let first = generate("first");
+        let authority = ConfigSourceAuthority::capture_read_only(&sources_in(&started_in))
+            .unwrap()
+            .with_explicit_source_root(&root);
+        generate("second");
+        std::fs::remove_dir_all(first).unwrap();
+        // Such as a worktree that is no longer needed.
+        std::fs::remove_dir(&started_in).unwrap();
+        let client = sources_in(&other);
+        let now = replay(&client, &RecoveryRoots::Within(vec![dir.path().to_owned()]))
+            .unwrap()
+            .0;
+        assert_eq!(authority.verify_workspace(&now, &client), Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_authority_keeps_the_target_of_project_files_inside_its_config_root() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let link = project.join("bcode.toml");
+        let [first, second] = ["first.toml", "second.toml"].map(|name| dir.path().join(name));
+        for file in [&first, &second] {
+            std::fs::write(file, "").unwrap();
+        }
+        symlink(&first, &link).unwrap();
+        let sources = ConfigRecoverySources {
+            cwd: project.clone(),
+            discovered_paths: vec![link.clone(), project.join(".bcode/bcode.toml")],
+            ..Default::default()
+        };
+        let authority = ConfigSourceAuthority::capture_read_only(&sources)
+            .unwrap()
+            .with_explicit_source_root(&root);
+        let within = RecoveryRoots::Within(vec![dir.path().to_owned()]);
+        let effective = replay(&sources, &within).unwrap().0;
+        assert_eq!(authority.verify_workspace(&effective, &sources), Ok(()));
+        std::fs::remove_file(&link).unwrap();
+        symlink(&second, &link).unwrap();
+        assert_eq!(
+            authority.verify_workspace(&effective, &sources),
+            Err(ConfigRecoveryError::SourceBounds)
+        );
     }
 
     #[cfg(unix)]
