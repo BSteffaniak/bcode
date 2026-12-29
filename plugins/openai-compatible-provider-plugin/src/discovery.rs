@@ -164,17 +164,9 @@ pub fn merge_live(
             // Go listings also declare capabilities, cache behavior, and reasoning shape;
             // merge those additively so catalog-verified quirks survive.
             if provider_id == "opencode-go" {
-                existing
-                    .capabilities
-                    .extend(model.capabilities.iter().copied());
-                existing
-                    .cache
-                    .capabilities
-                    .extend(model.cache.capabilities.iter().copied());
-                existing
-                    .cache
-                    .ttl_seconds
-                    .extend(model.cache.ttl_seconds.iter().copied());
+                add(&mut existing.capabilities, model.capabilities);
+                add(&mut existing.cache.capabilities, model.cache.capabilities);
+                add(&mut existing.cache.ttl_seconds, model.cache.ttl_seconds);
                 if model.reasoning.is_some() {
                     existing.reasoning = model.reasoning;
                 }
@@ -184,6 +176,11 @@ pub fn merge_live(
         }
     }
     baseline
+}
+
+/// Add to a list that is a set by the contract.
+fn add<T: Ord>(set: &mut Vec<T>, more: Vec<T>) {
+    *set = bcode_model::sorted_set(std::mem::take(set).into_iter().chain(more));
 }
 
 #[cfg(test)]
@@ -301,6 +298,43 @@ mod tests {
                 .capabilities
                 .contains(&bcode_model::ModelCapability::ToolCalls)
         );
+    }
+
+    #[test]
+    fn what_go_declares_of_a_known_model_is_added_once() {
+        let catalog = ModelCatalog::new(bcode_model_catalog::load_embedded_catalog().unwrap());
+        let mut settings = xai_settings();
+        settings.catalog_provider_id = Some("opencode-go".into());
+        let baseline = offline_models_with_catalog(&settings, None, Some(&catalog));
+        let metadata = serde_json::json!({
+            "capabilities": {
+                "tools": {"supported": true},
+                "reasoning": {"supported": true},
+                "structured_output": true,
+                "cache": {"implicit": true, "explicit": {"ttl": ["1h", "5m"]}},
+            },
+            "cost": {"text": {"input": {"price": 1.0, "cache": {"read": 0.1}}}},
+        });
+        let items = (baseline.iter())
+            .map(|model| ModelResponseItem {
+                id: model.model_id.clone(),
+                created: None,
+                metadata: serde_json::from_value(metadata.clone()).unwrap(),
+            })
+            .collect();
+        for model in merge_live(&settings, baseline, items, Some(&catalog)) {
+            let id = &model.model_id;
+            assert!(bcode_model::sorted_unique(&model.capabilities), "{id}");
+            assert!(
+                bcode_model::sorted_unique(&model.cache.capabilities),
+                "{id}"
+            );
+            assert!(bcode_model::sorted_unique(&model.cache.ttl_seconds), "{id}");
+            assert!(
+                (model.capabilities).contains(&bcode_model::ModelCapability::Reasoning),
+                "{id}"
+            );
+        }
     }
 
     fn read_fixture_headers(reader: &mut impl std::io::Read) -> std::io::Result<bool> {
