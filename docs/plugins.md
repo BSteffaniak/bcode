@@ -155,10 +155,12 @@ loads the library of an installed plugin when its command runs, or when its own 
   opening a screen. The options of `bcode`, such as `--profile` and `--state-root`, apply before and
   after the command's name.
 * In a library, the command's future runs on a Tokio runtime that lives only while the command does.
-  Nothing is started when the library loads, for help, or in the terminal interface.
+  Nothing is started when the library loads or for help. A terminal frontend has such a runtime from
+  its first use until it ends. Both can open connections, in their tasks too.
 * A library has its own copy of every process-wide static. What Bcode sets for its whole process, such as
   the state directory and the options given on the command line, is in `bcode_process_state`, and
-  crosses with the invocation. `cargo xtask architecture` lists the statics that may stay separate.
+  crosses with the invocation; a terminal frontend gets it before its first use and after each
+  change. `cargo xtask architecture` lists the statics that may stay separate.
 * A plugin's command replaces a command of Bcode with the same name, except `artifact-id`, `help`,
   `plugin`, `server` and `update`. An alias takes no word from Bcode. A command of two enabled plugins
   does not run, and the message names both.

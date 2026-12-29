@@ -297,6 +297,8 @@ struct FrontendComponent {
     plugin_id: String,
     registrations: ProductRegistrations,
     extensions: std::collections::BTreeMap<String, Arc<dyn ProductComponentExtension>>,
+    // Dropped after the extensions, whose code reads it.
+    state: crate::process_state::FrontendState,
 }
 
 impl FrontendComponent {
@@ -313,7 +315,19 @@ impl FrontendComponent {
             scope,
             plugin_id,
             registrations,
+            state: crate::process_state::FrontendState::default(),
         }
+    }
+
+    /// Take the state of the program's process, for the terminal frontend.
+    fn install_state(&self, payload: &[u8]) -> PluginResult<Vec<u8>> {
+        use crate::process_state::contract::client::InstallEndpoint;
+        let invalid = || PluginCommandError::invalid_arguments("invalid process state");
+        let request = crate::cli_extension::decode_request_frame::<InstallEndpoint>(payload)
+            .map_err(|_| invalid())?;
+        // The error would show what it could not read.
+        self.state.install(request.state).map_err(|_| invalid())?;
+        encode_cli_response::<InstallEndpoint>(&())
     }
 }
 
@@ -359,7 +373,7 @@ impl FrontendComponent {
     }
 }
 
-/// `E`'s response frame for a command line extension call, within the response bound.
+/// `E`'s response frame for an extension call of one operation, within the response bound.
 fn encode_cli_response<E: bmux_plugin_sdk::TypedServiceEndpoint>(
     response: &E::Response,
 ) -> PluginResult<Vec<u8>>
@@ -417,6 +431,9 @@ impl PluginInstance for FrontendComponent {
             if crate::cli_extension::is_cli_contract(&contract) {
                 return self.invoke_cli_extension(call, &contract, &payload).await;
             }
+            if contract == crate::process_state::PROCESS_STATE {
+                return self.install_state(&payload);
+            }
             let Some(extension) = self.extensions.get(&contract) else {
                 return Err(PluginCommandError::invalid_arguments(
                     "unsupported product extension",
@@ -436,6 +453,7 @@ impl PluginInstance for FrontendComponent {
         interfaces.extend(self.extensions.keys().cloned());
         #[cfg(feature = "tui")]
         if self.registrations.frontend.is_some() {
+            interfaces.push(crate::process_state::PROCESS_STATE.to_owned());
             interfaces.push(crate::tui::portable::TUI_FRONTEND_CONTRACT.to_owned());
             interfaces
                 .push(bmux_plugin::surface::embedded::EMBEDDED_SURFACE_CONTRACT_ID.to_owned());

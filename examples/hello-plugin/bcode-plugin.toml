@@ -13,6 +13,11 @@ kind        = "hello-probe"
 title       = "Hello portable probe"
 
 [[tui_surfaces]]
+description = "Shows what the daemon answers"
+kind        = "hello-daemon"
+title       = "Hello daemon"
+
+[[tui_surfaces]]
 description = "Asks for a name, for a caller that waits or as a durable interaction"
 kind        = "hello-name"
 title       = "Hello name"

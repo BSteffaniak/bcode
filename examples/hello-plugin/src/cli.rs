@@ -27,6 +27,8 @@ enum HelloCommand {
     },
     /// Show the state directory and the model profile that Bcode uses.
     Settings,
+    /// Show the running daemon.
+    Daemon,
     /// Open the form that asks for a name.
     Form,
     /// End with this status.
@@ -45,6 +47,11 @@ pub fn registration() -> StaticCliRegistration {
 fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
     Box::pin(async move {
         let hello = Hello::from_arg_matches(&matches).map_err(|error| error.to_string())?;
+        if matches!(hello.command, HelloCommand::Daemon) {
+            let answer = crate::daemon::ask().await?;
+            writeln!(std::io::stdout(), "{answer}").map_err(|error| error.to_string())?;
+            return Ok(StaticCliOutcome::default());
+        }
         run(hello.command).map_err(|error| error.to_string())
     })
 }
@@ -76,6 +83,7 @@ fn run(command: HelloCommand) -> Result<StaticCliOutcome, Box<dyn std::error::Er
                 config.model.profile.as_deref().unwrap_or("no profile")
             )?;
         }
+        HelloCommand::Daemon => return Err("asked before".into()),
         HelloCommand::Form => {
             return Ok(StaticCliOutcome {
                 host_action: Some(StaticCliHostAction::OpenTuiSurface {

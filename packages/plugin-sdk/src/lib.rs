@@ -24,6 +24,7 @@ pub mod harness;
 pub mod host_failure;
 pub mod interaction;
 pub mod interaction_application;
+mod library_runtime;
 pub mod loop_advisory;
 pub mod managed_session;
 pub mod milestones;
@@ -40,6 +41,7 @@ pub use bcode_path_display as path;
 /// Portable contributor-owned action declarations.
 pub use bcode_plugin_models::keymap;
 pub use bcode_plugin_models::partial_json;
+pub mod process_state;
 #[cfg(feature = "tui")]
 pub mod tui;
 pub mod tui_visual;

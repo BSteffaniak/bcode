@@ -19,6 +19,9 @@ pub(super) fn contract_version(contract: &str) -> u32 {
     if crate::cli_extension::is_cli_contract(contract) {
         return crate::cli_extension::VERSION;
     }
+    if contract == crate::process_state::PROCESS_STATE {
+        return crate::process_state::VERSION;
+    }
     #[cfg(feature = "tui")]
     {
         if contract == crate::tui::portable::TUI_FRONTEND_CONTRACT {
@@ -210,6 +213,13 @@ impl ProductExtensionDescriptor {
                 self.unsupported_contract(
                     EMBEDDED_SURFACE_CONTRACT_ID,
                     EMBEDDED_SURFACE_VERSION,
+                    &[],
+                )
+            })
+            .or_else(|| {
+                self.unsupported_contract(
+                    crate::process_state::PROCESS_STATE,
+                    crate::process_state::VERSION,
                     &[],
                 )
             })

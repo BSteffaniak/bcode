@@ -470,6 +470,8 @@ async fn a_command_ends_alike_bundled_and_installed() {
         &["bcode", "hello", "form"][..],
         &["bcode", "hello", "end", "3", "--context", "late"],
         &["bcode", "--context", "early", "hello", "greet", ""],
+        // It connects from a task, and no daemon is there.
+        &["bcode", "hello", "daemon"],
     ] {
         let [bundled, installed] = both_packagings(words).await;
         assert_eq!(bundled, installed, "{words:?}");

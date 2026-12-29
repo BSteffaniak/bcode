@@ -135,35 +135,40 @@ fn only_an_update_of_bcode_replaces_a_bundled_frontend() {
 }
 
 #[cfg(feature = "tui")]
+fn component(contracts: &[(&str, u32)], native_frontend: bool) -> ProductExtensionDescriptor {
+    let contract = |(interface, version): &(&str, u32)| bmux_plugin_sdk::RegistrationContract {
+        kind: bmux_plugin_sdk::RegistrationKind::Extension,
+        interface: (*interface).to_owned(),
+        version: *version,
+        name: (*interface).to_owned(),
+    };
+    ProductExtensionDescriptor {
+        plugin_id: "test.frontend".to_owned(),
+        role: ComponentRole::Frontend,
+        contracts: contracts.iter().map(contract).collect(),
+        native_frontend,
+    }
+}
+
+#[cfg(feature = "tui")]
 #[test]
 fn a_frontend_is_left_out_for_the_contracts_a_host_cannot_serve() {
     use crate::tui::portable::{TUI_FRONTEND_CONTRACT, TUI_FRONTEND_VERSION, settlement};
     use bmux_plugin::surface::embedded::{EMBEDDED_SURFACE_CONTRACT_ID, EMBEDDED_SURFACE_VERSION};
-    let left_out = |contracts: &[(&str, u32)]| {
-        ProductExtensionDescriptor {
-            plugin_id: "test.frontend".to_owned(),
-            role: ComponentRole::Frontend,
-            contracts: contracts
-                .iter()
-                .map(
-                    |(interface, version)| bmux_plugin_sdk::RegistrationContract {
-                        kind: bmux_plugin_sdk::RegistrationKind::Extension,
-                        interface: (*interface).to_owned(),
-                        version: *version,
-                        name: (*interface).to_owned(),
-                    },
-                )
-                .collect(),
-            native_frontend: true,
-        }
-        .left_out_frontend()
-    };
+    let left_out = |contracts: &[(&str, u32)]| component(contracts, true).left_out_frontend();
     let current = (TUI_FRONTEND_CONTRACT, TUI_FRONTEND_VERSION);
     let surface = (EMBEDDED_SURFACE_CONTRACT_ID, EMBEDDED_SURFACE_VERSION);
+    let state = (
+        crate::process_state::PROCESS_STATE,
+        crate::process_state::VERSION,
+    );
     let settled = (settlement::CONTRACT, settlement::VERSION);
-    assert_eq!(left_out(&[current, surface]), None);
-    assert_eq!(left_out(&[current, surface, settled]), None);
-    assert_eq!(left_out(&[("tui-frontend/v6", 6), current, surface]), None);
+    assert_eq!(left_out(&[current, surface, state]), None);
+    assert_eq!(left_out(&[current, surface, state, settled]), None);
+    assert_eq!(
+        left_out(&[("tui-frontend/v6", 6), current, surface, state]),
+        None
+    );
 
     let newer = format!("tui-frontend/v{}", TUI_FRONTEND_VERSION + 1);
     let older_message = "rebuild or update the plugin";
@@ -197,7 +202,7 @@ fn a_frontend_is_left_out_for_the_contracts_a_host_cannot_serve() {
             older_message,
         ),
         (
-            vec![current, surface, (settled.0, settled.1 + 1)],
+            vec![current, surface, state, (settled.0, settled.1 + 1)],
             "tui-frontend-settlement",
             settled.1 + 1,
             settled.1,
@@ -228,6 +233,7 @@ fn a_frontend_is_left_out_for_the_contracts_a_host_cannot_serve() {
     for (contracts, contract) in [
         (vec![settled, surface], "tui-frontend"),
         (vec![current], "bmux.surface.embedded"),
+        (vec![current, surface], "process-state"),
     ] {
         assert_eq!(
             left_out(&contracts).unwrap().reason,
@@ -244,23 +250,7 @@ fn a_component_with_only_commands_is_no_left_out_frontend() {
     use crate::cli_extension::{CLASSIFY, INVOKE, VERSION};
     use crate::tui::portable::{TUI_FRONTEND_CONTRACT, TUI_FRONTEND_VERSION};
     let only_commands = |contracts: &[(&str, u32)], native_frontend| {
-        ProductExtensionDescriptor {
-            plugin_id: "test.commands".to_owned(),
-            role: ComponentRole::Frontend,
-            contracts: contracts
-                .iter()
-                .map(
-                    |(interface, version)| bmux_plugin_sdk::RegistrationContract {
-                        kind: bmux_plugin_sdk::RegistrationKind::Extension,
-                        interface: (*interface).to_owned(),
-                        version: *version,
-                        name: (*interface).to_owned(),
-                    },
-                )
-                .collect(),
-            native_frontend,
-        }
-        .only_command_lines()
+        component(contracts, native_frontend).only_command_lines()
     };
     let commands = [(CLASSIFY, VERSION), (INVOKE, VERSION)];
     let screens = (TUI_FRONTEND_CONTRACT, TUI_FRONTEND_VERSION);

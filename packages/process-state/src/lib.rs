@@ -9,19 +9,47 @@
 //! selects, is not there. A command line that runs in such a library must see the state of the
 //! program that runs it. So what a command reads of the process is kept here and not in the crates
 //! it concerns: the program takes a [`snapshot`], the plugin SDK carries it into the library, and
-//! [`install`] puts it in place there while the command runs.
+//! [`install`] puts it in place there while the command runs. A terminal frontend is there for
+//! longer, so the terminal watches [`changes`] and carries the state again after each.
 //!
 //! The architecture check (`cargo xtask architecture`) lists the other statics of the crates that a
 //! command links, each with the reason why the library may have its own.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{PoisonError, RwLock};
+use std::sync::{LazyLock, PoisonError, RwLock};
 
 pub use bcode_config_layers::ConfigLoadOverrides;
 use bcode_provider_auth_models::AuthProviderContribution;
+use tokio::sync::watch;
 
-static STATE: RwLock<ProcessState> = RwLock::new(ProcessState::new());
+static STATE: RwLock<States> = RwLock::new(States {
+    own: ProcessState::new(),
+    installed: Vec::new(),
+    next: 0,
+});
+
+/// Counts what may have changed the state.
+static CHANGES: LazyLock<watch::Sender<u64>> = LazyLock::new(watch::Sender::default);
+
+struct States {
+    /// What this image set itself.
+    own: ProcessState,
+    /// The states of the program that are in place, by the number of their guard; the last counts.
+    /// A plugin that is loaded anew has its next frontend before the last one ends, so guards do
+    /// not end in order.
+    installed: Vec<(u64, ProcessState)>,
+    next: u64,
+}
+
+impl States {
+    fn current(&mut self) -> &mut ProcessState {
+        match self.installed.last_mut() {
+            Some((_, state)) => state,
+            None => &mut self.own,
+        }
+    }
+}
 
 /// What a Bcode process set for itself.
 ///
@@ -112,12 +140,30 @@ pub struct PinnedExecutable {
 
 /// Read the process state.
 pub fn read<R>(read: impl FnOnce(&ProcessState) -> R) -> R {
-    read(&STATE.read().unwrap_or_else(PoisonError::into_inner))
+    let states = STATE.read().unwrap_or_else(PoisonError::into_inner);
+    read(
+        states
+            .installed
+            .last()
+            .map_or(&states.own, |(_, state)| state),
+    )
 }
 
 /// Change the process state.
 pub fn update<R>(update: impl FnOnce(&mut ProcessState) -> R) -> R {
-    update(&mut STATE.write().unwrap_or_else(PoisonError::into_inner))
+    change(|states| update(states.current()))
+}
+
+fn change<R>(change: impl FnOnce(&mut States) -> R) -> R {
+    let result = change(&mut STATE.write().unwrap_or_else(PoisonError::into_inner));
+    CHANGES.send_modify(|count| *count = count.wrapping_add(1));
+    result
+}
+
+/// Wakes after each change. Not every change makes another state.
+#[must_use]
+pub fn changes() -> watch::Receiver<u64> {
+    CHANGES.subscribe()
 }
 
 /// The whole process state, to carry it into a library.
@@ -126,25 +172,38 @@ pub fn snapshot() -> ProcessState {
     read(Clone::clone)
 }
 
-/// Restores the previous process state when dropped.
+/// A state of the program in a library, in place until this is dropped.
 #[derive(Debug)]
 #[must_use = "the state is in place only while the guard lives"]
 pub struct InstalledState {
-    previous: Option<ProcessState>,
+    id: u64,
 }
 
-/// Replace the process state while the returned guard lives.
+/// Put `state` in the place of the process state while the returned guard lives.
 pub fn install(state: ProcessState) -> InstalledState {
-    InstalledState {
-        previous: Some(update(|current| std::mem::replace(current, state))),
+    change(|states| {
+        let id = states.next;
+        states.next += 1;
+        states.installed.push((id, state));
+        InstalledState { id }
+    })
+}
+
+impl InstalledState {
+    /// Put `state` in the place of the state that this guard installed.
+    pub fn replace(&self, state: ProcessState) {
+        change(|states| {
+            if let Some((_, installed)) = states.installed.iter_mut().find(|(id, _)| *id == self.id)
+            {
+                *installed = state;
+            }
+        });
     }
 }
 
 impl Drop for InstalledState {
     fn drop(&mut self) {
-        if let Some(previous) = self.previous.take() {
-            update(|current| *current = previous);
-        }
+        change(|states| states.installed.retain(|(id, _)| *id != self.id));
     }
 }
 
@@ -163,9 +222,21 @@ mod tests {
             ..ProcessState::default()
         };
         assert!(!format!("{state:?}").contains("hidden-value"));
+        let mut changes = changes();
         let installed = install(state.clone());
         assert_eq!(snapshot(), state);
+        assert!(changes.has_changed().unwrap());
+        changes.mark_unchanged();
+
+        // A second one, as of a frontend that is loaded anew, stays when the first ends.
+        let later = ProcessState::default();
+        let second = install(later.clone());
         drop(installed);
+        assert_eq!(snapshot(), later);
+        second.replace(state.clone());
+        assert_eq!(snapshot(), state);
+        drop(second);
         assert_eq!(snapshot(), ProcessState::default());
+        assert!(changes.has_changed().unwrap());
     }
 }

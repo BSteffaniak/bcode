@@ -1,5 +1,5 @@
 use super::classify_contract::{Classification, CommandLine};
-use super::invoke_contract::{Invocation, Outcome, ProcessState};
+use super::invoke_contract::{Invocation, Outcome};
 use super::*;
 use crate::{StaticCliHostAction, StaticCliOutcome, StaticCliRegistration};
 use bcode_process_state::{
@@ -140,7 +140,7 @@ fn invocation(words: &[&str]) -> Invocation {
     Invocation {
         line: line(words),
         execution: None,
-        state: ProcessState::of(state(), program()).expect("state"),
+        state: crate::process_state::contract::State::of(state(), program()).expect("state"),
     }
 }
 

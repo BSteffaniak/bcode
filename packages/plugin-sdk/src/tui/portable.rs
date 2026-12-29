@@ -654,9 +654,9 @@ impl RetainedExecutor {
     }
 }
 
-/// One author-local worker; its Tokio TLS belongs to this linked SDK image.
+/// The runtimes of this linked SDK image for author code, on one worker.
 struct AuthorExecutor {
-    handle: tokio::runtime::Handle,
+    context: crate::library_runtime::Context,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -667,13 +667,11 @@ impl AuthorExecutor {
         let worker = std::thread::Builder::new()
             .name("bcode-frontend-author".to_owned())
             .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .max_blocking_threads(1)
-                    .enable_all()
-                    .build();
-                match runtime {
+                let mut builder = tokio::runtime::Builder::new_current_thread();
+                builder.max_blocking_threads(1);
+                match crate::library_runtime::LibraryRuntime::start(builder) {
                     Ok(runtime) => {
-                        if ready.send(Ok(runtime.handle().clone())).is_ok() {
+                        if ready.send(Ok(runtime.context())).is_ok() {
                             runtime.block_on(async {
                                 let _ = stopped.await;
                             });
@@ -685,9 +683,9 @@ impl AuthorExecutor {
                 }
             })
             .map_err(|_| "frontend author worker unavailable".to_owned())?;
-        if let Ok(Ok(handle)) = receive.recv() {
+        if let Ok(Ok(context)) = receive.recv() {
             Ok(Self {
-                handle,
+                context,
                 shutdown: Some(shutdown),
                 worker: Some(worker),
             })
@@ -1483,7 +1481,7 @@ impl ProductComponentExtension for AuthorFrontend {
             let executor = self.executor.get().map_err(|message| failure(&message))?;
             let retained = self.capture_retained(&call)?;
             let mut execution = std::pin::pin!(self.execute_retained(request, retained));
-            // Enter on every poll: Tokio runtime TLS is image-local and a future
+            // Enter on every poll: runtime TLS is image-local and a future
             // may resume on another host thread. Never block_on a caller thread.
             // The borrowed adapter and its turn stay inside this admitted future;
             // cancellation drops it rather than detaching effectful work.
@@ -1491,7 +1489,7 @@ impl ProductComponentExtension for AuthorFrontend {
                 if call.cancellation.is_cancelled() {
                     return std::task::Poll::Ready(Err(failure("frontend operation cancelled")));
                 }
-                let _entered = executor.handle.enter();
+                let _entered = executor.context.enter();
                 std::future::Future::poll(execution.as_mut(), cx)
             })
             .await?;

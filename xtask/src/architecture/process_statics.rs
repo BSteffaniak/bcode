@@ -25,7 +25,7 @@ const OWN_COPY: &[(&str, &str, &str)] = &[
     (
         "config",
         "TUI_STATE_UPDATE",
-        "orders writes of one image; the program waits while a command runs",
+        "orders writes of one image; another image is as another Bcode process",
     ),
     (
         "daemon-lifecycle",
@@ -92,11 +92,16 @@ const OWN_COPY: &[(&str, &str, &str)] = &[
         "RECORDER",
         "the startup report of the program, whose file has one writer",
     ),
+    (
+        "process-state",
+        "CHANGES",
+        "each image wakes its own readers",
+    ),
     ("process-state", "STATE", "what crosses"),
     (
         "provider-auth",
         "STATE_LOCK",
-        "orders writes of one image; the program waits while a command runs",
+        "orders writes of one image; a lock on the file orders the images",
     ),
 ];
 

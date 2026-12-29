@@ -1,6 +1,6 @@
 /// The command lines of a frontend component, as component extensions of the actual selected
 /// plugin instance: side-effect-free classification of the words of one launch, and its
-/// invocation. Each contract is a single operation; the extension call carries its checked
+/// invocation; and the state of the program's process, for its commands and terminal frontend. Each contract is a single operation; the extension call carries its checked
 /// frames, and the extension contract id is the interface id.
 ///
 /// The library runs in the terminal's process. It parses with the author's parser, and the
@@ -90,35 +90,11 @@ interface cli-classify {
     query classify(line: command-line) -> classification;
 }
 
-/// One command-line invocation, exactly once.
+/// The state of the program's process. A library has its own copy of every static, so it gets this
+/// from the program: with each command that it runs, and as a terminal frontend by `install`.
 @capability(CLI_EXTENSION)
-@interface-version(2)
-interface cli-invoke {
-    /// Permission prompts of the launch's agent turns.
-    enum permission-mode {
-        /// Ask as configured.
-        enforce,
-        /// Allow structurally valid operations without asking.
-        bypass,
-    }
-
-    /// Agent tools of the launch's agent turns.
-    enum tool-policy {
-        /// Offered as configured.
-        enabled,
-        /// Neither offered nor executed.
-        disabled,
-    }
-
-    /// The execution mode that the launch asked for.
-    @strict
-    record execution {
-        /// Permission prompts.
-        permission_mode: permission-mode,
-        /// Agent tools.
-        tool_policy: tool-policy,
-    }
-
+@interface-version(1)
+interface process-state {
     /// The configuration layers that the launch selected.
     @strict
     record config-overrides {
@@ -154,7 +130,7 @@ interface cli-invoke {
         contribution: string,
     }
 
-    /// The program that runs the library, whose daemon the command talks to.
+    /// The program that runs the library, whose daemon the library talks to.
     @strict
     record host-program {
         /// Produced-artifact identity.
@@ -180,10 +156,9 @@ interface cli-invoke {
         digest: string,
     }
 
-    /// What the program set for its whole process. A library has its own copy of every static, so
-    /// it gets this with each invocation.
+    /// What the program set for its whole process.
     @strict
-    record process-state {
+    record state {
         /// Selected configuration layers.
         config_overrides: config-overrides?,
         /// Selected state location.
@@ -200,6 +175,40 @@ interface cli-invoke {
         pinned_executable: pinned-executable?,
     }
 
+    /// Put `state` in place for the terminal frontend, until the component ends or gets another
+    /// one. The terminal sends it before anything else, and again whenever it changes.
+    command install(state: state) -> unit;
+}
+
+/// One command-line invocation, exactly once.
+@capability(CLI_EXTENSION)
+@interface-version(2)
+interface cli-invoke {
+    /// Permission prompts of the launch's agent turns.
+    enum permission-mode {
+        /// Ask as configured.
+        enforce,
+        /// Allow structurally valid operations without asking.
+        bypass,
+    }
+
+    /// Agent tools of the launch's agent turns.
+    enum tool-policy {
+        /// Offered as configured.
+        enabled,
+        /// Neither offered nor executed.
+        disabled,
+    }
+
+    /// The execution mode that the launch asked for.
+    @strict
+    record execution {
+        /// Permission prompts.
+        permission_mode: permission-mode,
+        /// Agent tools.
+        tool_policy: tool-policy,
+    }
+
     /// One invocation.
     @strict
     record invocation {
@@ -208,7 +217,7 @@ interface cli-invoke {
         /// The execution mode, when the launch asked for one.
         execution: execution?,
         /// The process state of the program.
-        state: process-state,
+        state: process-state.state,
     }
 
     /// A local application action the command asks the terminal host for.

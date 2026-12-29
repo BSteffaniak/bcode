@@ -607,7 +607,7 @@ async fn invoke_installed(
     line: classify_contract::CommandLine,
     execution: Option<StaticCliExecution>,
 ) -> Result<StaticCliOutcome, CliError> {
-    let state = invoke_contract::ProcessState::of(
+    let state = bcode_plugin_sdk::process_state::contract::State::of(
         bcode_process_state::snapshot(),
         bcode_ipc::host_program(),
     )

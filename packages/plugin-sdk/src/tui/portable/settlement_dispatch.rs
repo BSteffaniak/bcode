@@ -51,7 +51,7 @@ impl AuthorFrontend {
             let execution = self.dispatch_settlement(request, retained);
             tokio::pin!(execution);
             let response = std::future::poll_fn(|cx| {
-                let _entered = executor.handle.enter();
+                let _entered = executor.context.enter();
                 std::future::Future::poll(execution.as_mut(), cx)
             })
             .await?;

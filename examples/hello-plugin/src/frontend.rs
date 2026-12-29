@@ -35,6 +35,7 @@ const SOURCE: &str = "H界e\u{301}";
 pub fn registry() -> PluginTuiRegistry {
     let mut registry = PluginTuiRegistry::default();
     registry.register_factory(Box::new(ProbeFactory));
+    registry.register_factory(Box::new(DaemonFactory));
     registry.register_visual_adapter(
         ["hello-shell-request-card", "hello-shell-card"],
         Box::new(ShellCard),
@@ -234,6 +235,39 @@ impl PluginTuiStatusReporter for Reporter {
             .filter(|character| !character.is_control())
             .collect();
         format!("\x1b]7770;hello;{state};{text}\x07").into_bytes()
+    }
+}
+
+/// Opens with what the daemon answered.
+struct DaemonFactory;
+impl PluginTuiSurfaceFactory for DaemonFactory {
+    fn surface_kind(&self) -> &'static str {
+        "hello-daemon"
+    }
+    fn open(&self, _request: PluginTuiSurfaceOpenRequest) -> PluginTuiSurfaceFuture {
+        Box::pin(async {
+            let answer = crate::daemon::ask().await.unwrap_or_else(|error| error);
+            Ok(Box::new(DaemonAnswer(answer)) as BoxedPluginTuiSurface)
+        })
+    }
+}
+struct DaemonAnswer(String);
+impl PluginTuiSurface for DaemonAnswer {
+    fn id(&self) -> &'static str {
+        "hello-daemon"
+    }
+    fn title(&self) -> &'static str {
+        "Hello daemon"
+    }
+    fn preferred_height(&mut self, _width: u16) -> u16 {
+        1
+    }
+    fn render(&mut self, area: Rect, frame: &mut PaintCx<'_, '_>) {
+        let row = LocalRect::new(i32::from(area.x), i64::from(area.y), area.width, 1);
+        frame.write_line(row, &Line::from(self.0.as_str()));
+    }
+    fn handle_event(&mut self, _event: &Event, _host: &dyn PluginTuiHost) -> PluginTuiAction {
+        PluginTuiAction::None
     }
 }
 

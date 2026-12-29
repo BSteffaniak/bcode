@@ -7,6 +7,8 @@
 #[cfg(feature = "tui")]
 mod cli;
 #[cfg(feature = "tui")]
+mod daemon;
+#[cfg(feature = "tui")]
 mod frontend;
 
 /// The example service contract generated from `bpdl/hello.bpdl`.

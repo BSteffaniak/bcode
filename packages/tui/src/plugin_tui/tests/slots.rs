@@ -567,3 +567,69 @@ mod interactions {
         drop(presentation);
     }
 }
+
+mod connections {
+    use super::*;
+    use bcode_ipc::LocalIpcListener;
+    use std::time::Duration;
+
+    fn state_location(root: &std::path::Path) -> bcode_process_state::StateRoots {
+        bcode_process_state::StateRoots {
+            root: root.to_path_buf(),
+            sessions_root: root.join("sessions"),
+        }
+    }
+
+    /// What a daemon at the endpoint that the process selects now would listen on.
+    fn listen() -> LocalIpcListener {
+        LocalIpcListener::bind(&bcode_ipc::default_endpoint()).unwrap()
+    }
+
+    /// Open the surface that asks the daemon while `listener` takes one connection and ends it.
+    /// Whether one came.
+    async fn asks(presentation: &PluginTuiPresentation, listener: &LocalIpcListener) -> bool {
+        let connection = async {
+            tokio::select! {
+                connection = listener.accept() => connection.is_ok(),
+                () = tokio::time::sleep(Duration::from_secs(1)) => false,
+            }
+        };
+        let (opened, connected) = tokio::join!(
+            presentation.open_surface_kind("hello-daemon", probe_request()),
+            connection,
+        );
+        opened.unwrap();
+        connected
+    }
+
+    /// A frontend's code connects to the daemon that the program uses, from a task, and to
+    /// another one once the program does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_frontend_connects_to_the_programs_daemon_bundled_and_installed() {
+        for installed in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let mut state = bcode_process_state::snapshot();
+            state.state_location = Some(state_location(first.path()));
+            let program = bcode_process_state::install(state.clone());
+            let listener = listen();
+            let presentation = hello(installed, root.path()).await;
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while !asks(&presentation, &listener).await {}
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the first daemon is asked (installed: {installed})"));
+
+            drop(listener);
+            state.state_location = Some(state_location(second.path()));
+            program.replace(state);
+            let listener = listen();
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while !asks(&presentation, &listener).await {}
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the second daemon is asked (installed: {installed})"));
+            drop(presentation);
+        }
+    }
+}

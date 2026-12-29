@@ -17,6 +17,7 @@ crate-type = ["rlib"]
 features = ["tui"]
 
 [dependencies]
+bcode_client                 = { workspace = true, optional = true }
 bcode_config                 = { workspace = true, optional = true }
 bcode_model_provider_runtime = { workspace = true }
 bcode_plugin_sdk             = { workspace = true }
@@ -31,6 +32,7 @@ bmux_tui                     = { workspace = true, optional = true }
 clap                         = { workspace = true, optional = true, features = ["derive", "std"] }
 serde                        = { workspace = true, features = ["derive", "std"] }
 serde_json                   = { workspace = true }
+switchy_async                = { workspace = true, optional = true }
 
 [build-dependencies]
 bcode_bpdl_build = { workspace = true }
@@ -44,8 +46,10 @@ dynamic-frontend = []
 fail-on-warnings = []
 tui = [
     "bcode_plugin_sdk/tui",
+    "dep:bcode_client",
     "dep:bcode_config",
     "dep:clap",
+    "dep:switchy_async",
     "dep:bmux_tui",
     "dep:bmux_keyboard",
     "dep:bmux_text_edit",

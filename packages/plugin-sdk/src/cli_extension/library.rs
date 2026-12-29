@@ -4,8 +4,8 @@
 //! A command's code expects what it has in the program: a Tokio runtime around it, and the state
 //! of the program's process. Neither is there in a library. This module is the one place that
 //! supplies them, and only while a command runs: [`invoke`] installs the carried process state,
-//! runs the command on a runtime of the library, and shuts the runtime down before it answers.
-//! The library's sockets need a second one, of `switchy_async` ([`Sockets`]).
+//! runs the command on a runtime of the library ([`LibraryRuntime`]), and shuts the runtime down
+//! before it answers.
 //! Nothing starts when the library is loaded or parses.
 
 use std::ffi::OsString;
@@ -18,6 +18,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use super::classify_contract::{Classification, CommandLine, GlobalOption};
 use super::invoke_contract::{Invocation, Outcome};
 use crate::definition::PluginResult;
+use crate::library_runtime::LibraryRuntime;
 use crate::{StaticCliExecution, StaticCliFuture, StaticCliRegistration};
 
 /// Stack of each thread of a command's runtime: what the program's own runtime gives a command.
@@ -174,59 +175,15 @@ pub async fn invoke(
     .map_err(|_| PluginCommandError::failed("the command did not end normally"))?
 }
 
-/// What the sockets of a library need while a command runs.
-///
-/// In a packaged library `switchy_async` has the host run its tasks and timers, but not its
-/// sockets: they are the native backend's, which refuses to open one on a thread without a native
-/// runtime. A command connects to the daemon, so it gets such a runtime, driven by one thread.
-#[cfg(all(bmux_plugin_dylib, not(windows)))]
-struct Sockets {
-    runtime: switchy_async::native::runtime::Handle,
-    /// Dropped to end the driver.
-    _end: tokio::sync::oneshot::Sender<()>,
-}
-
-#[cfg(all(bmux_plugin_dylib, not(windows)))]
-impl Sockets {
-    fn start() -> std::io::Result<Self> {
-        use switchy_async::GenericRuntime as _;
-        let runtime = switchy_async::native::runtime::Runtime::new();
-        let handle = runtime.handle();
-        let (end, ended) = tokio::sync::oneshot::channel::<()>();
-        std::thread::Builder::new()
-            .name("bcode-command-sockets".to_owned())
-            .spawn(move || {
-                let _ = runtime.block_on(ended);
-                runtime.shutdown_background();
-            })?;
-        Ok(Self {
-            runtime: handle,
-            _end: end,
-        })
-    }
-
-    /// Let every worker of the command's own runtime open sockets, for as long as it lives.
-    fn on_workers(&self, builder: &mut tokio::runtime::Builder) {
-        let runtime = self.runtime.clone();
-        builder.on_thread_start(move || std::mem::forget(runtime.enter()));
-    }
-}
-
-/// Run a command to its end on a Tokio runtime that lives only for it.
+/// Run a command to its end on a runtime that lives only for it.
 ///
 /// The runtime ends like the program's own does: a command that worked is waited for with the
 /// blocking work it left behind, and any other end leaves such work alone.
 fn run(start: impl FnOnce() -> StaticCliFuture) -> PluginResult<Outcome> {
-    let no_runtime = |_| PluginCommandError::failed("the command's runtime could not start");
     let mut builder = tokio::runtime::Builder::new_multi_thread();
-    builder.thread_stack_size(THREAD_STACK_BYTES).enable_all();
-    #[cfg(all(bmux_plugin_dylib, not(windows)))]
-    let sockets = Sockets::start().map_err(no_runtime)?;
-    #[cfg(all(bmux_plugin_dylib, not(windows)))]
-    sockets.on_workers(&mut builder);
-    #[cfg(all(bmux_plugin_dylib, not(windows)))]
-    let _sockets = sockets.runtime.enter();
-    let runtime = builder.build().map_err(no_runtime)?;
+    builder.thread_stack_size(THREAD_STACK_BYTES);
+    let runtime = LibraryRuntime::start(builder)
+        .map_err(|_| PluginCommandError::failed("the command's runtime could not start"))?;
     let ended = std::panic::catch_unwind(AssertUnwindSafe(|| {
         runtime.block_on(async move { start().await })
     }));

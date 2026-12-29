@@ -1103,7 +1103,10 @@ fn a_failed_executor_start_is_retried_and_a_started_one_is_kept() {
         assert!(used.iter().all(|address| *address == used[0]));
     });
     assert_eq!(STARTS.load(Ordering::SeqCst), 2);
-    let worker = executor.get().unwrap().handle.spawn(async { 7 });
+    let worker = {
+        let _entered = executor.get().unwrap().context.enter();
+        tokio::spawn(async { 7 })
+    };
     let result = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()

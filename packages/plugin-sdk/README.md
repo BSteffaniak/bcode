@@ -126,8 +126,8 @@ Command lines are registered with `with_cli`, once for every command, and named 
 invokes `cli-classify` (parse a command line; the library writes help and argument errors itself)
 and `cli-invoke` (run it once). The command uses the process's own standard streams and
 terminal, so its output does not cross the contract, only its exit status, a host action or an
-error. The adapter in `src/cli_extension/library.rs` runs the author's future on a Tokio runtime
-of the library that ends with the command, under the program's process state, which the
+error. The adapter in `src/cli_extension/library.rs` runs the author's future on runtimes
+of the library that end with the command (`src/library_runtime.rs`), under the program's process state, which the
 invocation carries.
 
 Composer contributors are registered in the frontend's registry
@@ -180,6 +180,12 @@ the `TUI_FRONTEND_CONTRACT` / `TUI_FRONTEND_VERSION` constants. The optional cor
 settlement contract, `tui-frontend-settlement/v1` (`bpdl/tui-frontend-settlement.bpdl`),
 carries the unchanged frontend call it executes and the frontend response frame it
 retains as base64.
+
+An installed frontend also serves `process-state/v1` (`bpdl/cli-extension.bpdl`): the terminal
+installs the state of its process ([`bcode_process_state`](../process-state)) before the first
+operation and again after each change, because the library has its own copy of every static. While
+the frontend is active, its library runs Tokio and the sockets of `switchy_async`, so author code,
+tasks included, can connect to the daemon as it does in the program.
 
 Plain input carries the revision the host displayed. Version 3 answers input that
 names a superseded revision with `Response::Stale { revision }` (nothing applied)

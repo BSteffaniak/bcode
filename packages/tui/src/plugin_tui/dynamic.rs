@@ -419,6 +419,68 @@ fn blocking_invoke(
     })
 }
 
+/// Keeps the state of this process in an installed frontend, whose library has its own copy of
+/// every static, for as long as its registry lives.
+struct CarriedState(tokio::task::JoinHandle<()>);
+
+impl CarriedState {
+    /// Send the state, and again after each change.
+    ///
+    /// While the terminal runs, the image that its executable is pinned to changes, and the
+    /// enabled authentication providers do. The rest was settled before it started.
+    fn install(runtime: &tokio::runtime::Handle, owner: ProductExtensions) -> Result<Self, String> {
+        let mut changes = bcode_process_state::changes();
+        let state = bcode_process_state::snapshot();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| runtime.block_on(install_state(&owner, state.clone())))
+                .join()
+                .map_err(|_| "frontend preparation worker failed".to_owned())?
+        })?;
+        Ok(Self(runtime.spawn(async move {
+            let mut sent = state;
+            while changes.changed().await.is_ok() {
+                let state = bcode_process_state::snapshot();
+                if state == sent {
+                    continue;
+                }
+                if let Err(error) = install_state(&owner, state.clone()).await {
+                    tracing::warn!(%error, "an installed frontend keeps an older process state");
+                    return;
+                }
+                sent = state;
+            }
+        })))
+    }
+}
+
+impl Drop for CarriedState {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn install_state(
+    owner: &ProductExtensions,
+    state: bcode_process_state::ProcessState,
+) -> Result<(), String> {
+    use bcode_plugin_sdk::process_state::{PROCESS_STATE, contract};
+    // An error of the encoding could show what it holds.
+    let state = contract::State::of(state, bcode_ipc::host_program())
+        .map_err(|_| "the process state cannot be encoded".to_owned())?;
+    let request = contract::client::InstallRequest { state };
+    let frame =
+        bcode_plugin_sdk::cli_extension::request_frame::<contract::client::InstallEndpoint>(
+            &request,
+        )
+        .map_err(|_| "the process state cannot be encoded".to_owned())?;
+    owner
+        .invoke(PROCESS_STATE, frame)
+        .await
+        .map(|_| ())
+        .map_err(|_| "the frontend does not take the process state".to_owned())
+}
+
 impl PortableFrontendAdapter for DynamicFrontendAdapter {
     fn registry(
         &self,
@@ -437,6 +499,8 @@ impl PortableFrontendAdapter for DynamicFrontendAdapter {
                 descriptor,
                 EmbeddedSurfaceLimits::default(),
             )?;
+            // Before anything of the author runs.
+            let state = CarriedState::install(&self.runtime, owner.clone())?;
             let wire::Response::Descriptor(declaration) =
                 blocking_invoke(&self.runtime, &owner, wire::Request::Describe)?
             else {
@@ -467,6 +531,7 @@ impl PortableFrontendAdapter for DynamicFrontendAdapter {
                 Box::new(Configuration {
                     owner: owner.clone(),
                     runtime: self.runtime.clone(),
+                    _state: state,
                 }),
             );
             let commands = Arc::new(Commands::new(
@@ -523,6 +588,7 @@ impl PortableFrontendAdapter for DynamicFrontendAdapter {
 struct Configuration {
     owner: ProductExtensions,
     runtime: tokio::runtime::Handle,
+    _state: CarriedState,
 }
 impl PluginTuiVisualAdapter for Configuration {
     fn supports(&self, _: &str) -> bool {
