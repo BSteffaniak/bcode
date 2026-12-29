@@ -238,7 +238,30 @@ impl ConfigSourceAuthority {
         {
             return Err(ConfigRecoveryError::SourceBounds);
         }
-        self.verify_targets(config, sources, &self.targets)
+        let targets = authority_paths(sources)?
+            .into_iter()
+            .zip(&self.targets)
+            .map(|((path, required), retained)| self.current_target(path, required, retained))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.verify_targets(config, sources, &targets)
+    }
+
+    /// Where a layer of startup is read now. Generated files in the explicit source root are
+    /// links that every new generation points elsewhere, so there the link counts. Everywhere
+    /// else the target of startup does.
+    fn current_target(
+        &self,
+        path: &Path,
+        required: bool,
+        retained: &Path,
+    ) -> Result<PathBuf, ConfigRecoveryError> {
+        let is_in_root = (self.explicit_root.as_deref())
+            .is_some_and(|root| path.is_absolute() && inside_root(path, root));
+        if !is_in_root {
+            return Ok(retained.to_owned());
+        }
+        authority_target_kind(path, &self.sources.cwd, required, self.read_only)
+            .map(|(target, _)| target)
     }
 
     fn verify_targets(
@@ -283,12 +306,13 @@ impl ConfigSourceAuthority {
     /// explicit files, against this retained authority.
     ///
     /// Each client layer gets a host-derived read target. A layer identical to startup keeps
-    /// its retained target. A substituted workspace-discovery layer is derived from the
-    /// client's working directory with the standard discovery rules and read only when its
-    /// target stays inside that canonical workspace root. A substituted explicit file layer
-    /// (exclusive, base, environment or command-line) is read only inside the explicit source
-    /// root (see [`Self::with_explicit_source_root`]). Supplied paths never select files
-    /// outside those rules. User layers and context/profile selectors stay pinned, and the
+    /// its retained target, or follows its link when it is inside the explicit source root.
+    /// A substituted workspace-discovery layer is derived from the client's working directory
+    /// with the standard discovery rules and read only when its target stays inside that
+    /// canonical workspace root. A substituted explicit file layer (exclusive, base,
+    /// environment or command-line) is read only inside the explicit source root (see
+    /// [`Self::with_explicit_source_root`]). Supplied paths never select files outside those
+    /// rules. User layers and context/profile selectors stay pinned, and the
     /// supplied configuration must match what the host replays.
     ///
     /// # Errors
@@ -341,13 +365,13 @@ impl ConfigSourceAuthority {
         layer_roles(sources)
             .into_iter()
             .zip(authority_paths(sources)?)
-            .map(|(role, (path, _))| {
+            .map(|(role, (path, required))| {
                 if let Some((_, _, target)) =
                     startup.iter().find(|(startup_role, startup_path, _)| {
                         *startup_role == role && *startup_path == path
                     })
                 {
-                    return Ok((*target).clone());
+                    return self.current_target(path, required, target);
                 }
                 match role {
                     LayerRole::Discovered(_) => {
@@ -1920,6 +1944,63 @@ mod tests {
             authority.verify_workspace(&client_effective, &added),
             Ok(())
         );
+    }
+
+    /// Nix and Home Manager point the user's file to another one with each generation.
+    #[cfg(unix)]
+    #[test]
+    fn read_authority_follows_a_user_file_that_was_generated_anew() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        let [store, other] = ["store", "other"].map(|name| dir.path().join(name));
+        for directory in [&root, &store, &other] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        let link = root.join("bcode.toml");
+        let points_to = |name: &str, prefix: &str| {
+            let target = store.join(name);
+            std::fs::write(
+                &target,
+                format!("[worktree]\nbranch_prefix = \"{prefix}/\"\n"),
+            )
+            .unwrap();
+            let _ = std::fs::remove_file(&link);
+            symlink(target, &link).unwrap();
+        };
+        let sources_in = |cwd: &Path| ConfigRecoverySources {
+            cwd: cwd.to_owned(),
+            discovered_paths: vec![
+                link.clone(),
+                cwd.join("bcode.toml"),
+                cwd.join(".bcode/bcode.toml"),
+            ],
+            ..Default::default()
+        };
+        let startup = sources_in(dir.path());
+        let effective = |sources: &ConfigRecoverySources| {
+            let within = RecoveryRoots::Within(vec![dir.path().to_owned()]);
+            replay(sources, &within).unwrap().0
+        };
+        points_to("first.toml", "first");
+        let pinned = ConfigSourceAuthority::capture_read_only(&startup).unwrap();
+        let authority = pinned.clone().with_explicit_source_root(&root);
+        let before = effective(&startup);
+        points_to("second.toml", "second");
+        for client in [startup.clone(), sources_in(&other)] {
+            let now = effective(&client);
+            assert_eq!(authority.verify_workspace(&now, &client), Ok(()));
+            // The host reads the new file itself, so what the old one said is not taken for it.
+            assert_eq!(
+                authority.verify_workspace(&before, &client),
+                Err(ConfigRecoveryError::Changed)
+            );
+            // Without the root, the target of startup counts.
+            assert_eq!(
+                pinned.verify_workspace(&now, &client),
+                Err(ConfigRecoveryError::SourceBounds)
+            );
+        }
     }
 
     #[cfg(unix)]

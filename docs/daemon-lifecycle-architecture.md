@@ -78,9 +78,11 @@ explicit base/environment/CLI/exclusive file, and a shared pool first referenced
 read only when its parent directory canonicalizes inside the daemon's own user
 configuration directory. The file itself may be a symlink (generated configuration is
 commonly linked from a read-only store), read exactly like the daemon's own selected
-sources; traversal and directory symlinks leaving that directory are rejected. Everything
-else stays pinned to startup: user layers, context and profile selectors, the remaining
-shared-pool targets, and the plugin selection. Inline overrides that change configuration
+sources; traversal and directory symlinks leaving that directory are rejected. A file of
+startup in that directory may be such a link too. A new generation of Nix or Home Manager
+points it elsewhere, and the daemon then reads it there. Everything else stays pinned to
+startup: which user layers there are, the targets of files outside that directory, context
+and profile selectors, the remaining shared-pool targets, and the plugin selection. Inline overrides that change configuration
 have no verifiable source and are rejected.
 
 Admission failures keep the stable `managed_configuration_unavailable` code and name the
