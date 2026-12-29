@@ -108,7 +108,8 @@ fn main() {
                     Ok(json) => eprintln!("{json}"),
                     Err(_) => eprintln!("{{\"schema_version\":1,\"code\":\"cli_failure\",\"phase\":\"operation\",\"message\":\"CLI operation failed.\"}}"),
                 }
-            } else {
+            } else if !matches!(error, bcode_cli::CliError::PluginCliExit(_)) {
+                // A plugin that returns a status has said what there is to say.
                 eprintln!("error: {error}");
             }
             std::process::exit(i32::from(error.exit_code()));

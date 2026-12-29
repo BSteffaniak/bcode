@@ -49,6 +49,7 @@ mod record;
 mod resize;
 mod rest;
 mod run;
+mod runs;
 mod service;
 mod setup;
 mod share;

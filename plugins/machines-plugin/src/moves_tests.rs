@@ -515,7 +515,7 @@ async fn goes_through(plan: &Plan) -> Came {
             run.leaves().await;
         }
         // Nothing happens until something is due. While all looks find the same, a few will do.
-        if let Some(next) = run.looks_with_user(clock).await {
+        if let Some(next) = Box::pin(run.looks_with_user(clock)).await {
             let same = format!(
                 "{:?}{:?}",
                 record::known_all(),

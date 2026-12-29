@@ -167,6 +167,16 @@ pub struct Channel {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     errors: Option<Errors>,
+    /// How many commands had ended before the present one.
+    before: u64,
+}
+
+/// What a command on a channel does next.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Line {
+    Printed(Vec<u8>),
+    /// Whether it succeeded.
+    Ended(bool),
 }
 
 /// A connection whose input and output somebody else has. It ends with this.
@@ -210,6 +220,7 @@ impl Channel {
             stdin,
             stdout,
             errors,
+            ..
         } = Self::start(reach, command, None)?;
         Ok((stdin, stdout, Held { child, errors }))
     }
@@ -239,6 +250,7 @@ impl Channel {
             stdin,
             stdout: BufReader::new(stdout),
             errors,
+            before: 0,
         })
     }
 
@@ -249,6 +261,7 @@ impl Channel {
             stdin,
             stdout,
             errors,
+            ..
         } = self;
         drop((stdin, stdout));
         Held { child, errors }.last_words().await
@@ -270,28 +283,44 @@ impl Channel {
         input: &[u8],
         output: &mut Vec<u8>,
     ) -> Option<bool> {
+        self.begin(command, input).await?;
+        loop {
+            match self.line().await? {
+                Line::Printed(line) => output.extend(line),
+                Line::Ended(succeeded) => {
+                    // Without the line break before the end mark.
+                    output.pop();
+                    return Some(succeeded);
+                }
+            }
+        }
+    }
+
+    /// Begin a command line, for whoever wants what it prints as it comes.
+    pub async fn begin(&mut self, command: &str, input: &[u8]) -> Option<()> {
         let script = script(command, input);
-        let before = self.errors.as_ref().map_or(0, |errors| {
+        self.before = self.errors.as_ref().map_or(0, |errors| {
             errors.begin();
             *errors.ended.borrow()
         });
         self.stdin.write_all(script.as_bytes()).await.ok()?;
-        self.stdin.flush().await.ok()?;
-        loop {
-            let start = output.len();
-            if self.stdout.read_until(b'\n', output).await.ok()? == 0 {
-                return None;
-            }
-            if let Some(status) = output[start..].strip_prefix(END.as_bytes()) {
-                let succeeded = status.trim_ascii() == b"0";
-                // Without the line break before the end mark.
-                output.truncate(start.saturating_sub(1));
-                if let Some(errors) = &mut self.errors {
-                    errors.command_ended(before).await;
-                }
-                return Some(succeeded);
-            }
+        self.stdin.flush().await.ok()
+    }
+
+    /// The next line that the command printed, or its end, before which comes an additional line break.
+    pub async fn line(&mut self) -> Option<Line> {
+        let mut line = Vec::new();
+        if self.stdout.read_until(b'\n', &mut line).await.ok()? == 0 {
+            return None;
         }
+        let Some(status) = line.strip_prefix(END.as_bytes()) else {
+            return Some(Line::Printed(line));
+        };
+        let succeeded = status.trim_ascii() == b"0";
+        if let Some(errors) = &mut self.errors {
+            errors.command_ended(self.before).await;
+        }
+        Some(Line::Ended(succeeded))
     }
 }
 

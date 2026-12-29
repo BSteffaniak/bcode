@@ -53,6 +53,7 @@ tokio = { workspace = true, features = [
     "macros",
     "process",
     "rt",
+    "signal",
     "sync",
     "time",
 ] }
@@ -79,7 +80,6 @@ dynamic-frontend = []
 fail-on-warnings = []
 # The control panel, for programs with a terminal.
 tui = [
-    "tokio/signal",
     "bcode_plugin_sdk/tui",
     "dep:bcode_harness_models",
     "dep:bcode_machines_ui",

@@ -33,7 +33,7 @@ const ABOUT: u64 = 60;
 
 /// Tells the process with this number from every other one that has or had it, also before the machine
 /// started again: by when it began. It prints nothing where nobody can tell. There are no single quotes in it.
-const WHICH_ONE: &str = r#"
+pub const WHICH_ONE: &str = r#"
 which_one() {
     if [ -r "/proc/$1/stat" ]; then
         echo "$(cat /proc/sys/kernel/random/boot_id) $(sed "s/.*) //" "/proc/$1/stat" | cut -d " " -f 20)"

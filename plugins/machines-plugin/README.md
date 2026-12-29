@@ -341,6 +341,23 @@ Up to 16 machines are worked on at the same time. Each gets a line with its resu
 when one of them failed. When a machine that you named does not exist, nothing is done to the others. Of
 what `run` prints on a machine, the first megabyte is kept.
 
+### When the connection breaks
+
+`bcode machine run work -- cargo test` ends with the status of the command, or with 255 when Bcode fails. The command goes on
+when the connection breaks, or this computer sleeps: Bcode reaches the machine again and shows what was printed
+meanwhile. Ctrl-C ends the command there, with all that it started. When only the terminal is closed, it goes on, and
+its machine stays on for it; see [below](#machines-that-nobody-uses). Commands on several machines, or with
+`--timeout`, end with their connection as far as their machine sees to that.
+
+Until such a command has ended and you have seen its end, the machine keeps what it is and prints in
+`~/.local/state/bcode/runs`, of its output the last 64 MB or so. Only your user there can read that. It goes away right
+after the command ended, and after a week when nobody came back for it, with the next command that begins there. To
+remove it at once:
+
+```sh
+bcode machine shell work    # and there: rm -r ~/.local/state/bcode/runs
+```
+
 ### Before something is lost
 
 `delete`, `logout`, `snapshot delete`, `credentials replace`, `credentials revoke` and `--forget` always ask

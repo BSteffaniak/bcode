@@ -35,7 +35,7 @@ use crate::{
     private,
     providers::{self, Begun, Provider, Providers},
     record::{self, Access, Claim, Named, Record},
-    resize, rest, run, service, setup,
+    resize, rest, run, runs, service, setup,
     share::{self, Share},
     sign_ins::{
         bring::{Bringing, where_to},
@@ -845,8 +845,17 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
             timing::begin();
         }
         let exit_code = if let Some(command) = cli.command {
+            let is_run = is_run_on_one(&command);
             let done = Box::pin(run(command, cli.machine_id)).await;
             timing::tell();
+            let done = done.or_else(|error| {
+                if !is_run {
+                    return Err(error);
+                }
+                // So that it is not taken for the status of the command.
+                eprintln!("{}", printable_lines(&error));
+                Ok(runs::FAILED)
+            });
             // Much of what goes wrong is told in the words of a machine or a service.
             done.map_err(|error| printable_lines(&error))?
         } else {
@@ -1052,10 +1061,23 @@ async fn run_with(
         Operation::Queue(options) => {
             Box::pin(queue::run(client, providers, settings, options)).await
         }
+        command if is_run_on_one(&command) => {
+            let Operation::Run { name, command, .. } = command else {
+                return Ok(0);
+            };
+            let (provider, machine) = find(providers, &name).await?;
+            Box::pin(runs::attached(provider, &machine, &command_line(&command))).await
+        }
         command => Box::pin(do_with(client, providers, settings, command))
             .await
             .map(|()| 0),
     }
+}
+
+/// Whether this is `run` on one machine, which passes input, output and exit status on.
+fn is_run_on_one(command: &Operation) -> bool {
+    matches!(command, Operation::Run { all: false, name, timeout: None, .. }
+        if !is_pattern(name) && !name.contains(','))
 }
 
 /// Do what succeeds or fails.
@@ -1087,15 +1109,6 @@ async fn do_with(
         Operation::Send(arguments) => talk::send(providers, arguments).await,
         Operation::GoOn(arguments) => talk::go_on(client, providers, settings, arguments).await,
         Operation::Answer(arguments) => talk::answer(providers, arguments).await,
-        Operation::Run {
-            all: false,
-            name,
-            timeout: None,
-            command,
-        } if !is_pattern(&name) && !name.contains(',') => {
-            let command = again::marked(&command_line(&command));
-            attach(providers, &name, false, Some(&command)).await
-        }
         Operation::Run {
             all,
             name,
@@ -5076,7 +5089,7 @@ async fn attach(
 
 /// Wait until a machine ends whose service does not see to that, and say so ten minutes before.
 /// Returns why the connection to it ends.
-async fn until_its_end(
+pub(crate) async fn until_its_end(
     provider: &Provider<'_>,
     machine: &Machine,
     used: &rest::Used,
