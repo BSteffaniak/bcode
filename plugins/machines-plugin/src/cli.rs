@@ -3624,7 +3624,7 @@ impl Made<'_, '_> {
         self.gives().await?;
         if let Some(held) = &mut self.held {
             held.start.note = Some(format!(
-                "its command ended before the task was given, so no agent has it. Give it with `{}`",
+                "its command ended before the task was given, so no agent has the task. Give it with `{}`",
                 task_command(&self.machine.name, agent.harness(), file)
             ));
             held.finish()?;

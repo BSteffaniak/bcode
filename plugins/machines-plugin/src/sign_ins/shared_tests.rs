@@ -17,7 +17,7 @@ use crate::{
 /// Signs in, and has the agent write a new key each time.
 const SIGNS_IN: &str = "mkdir -p ~/.agent; echo x >>~/.signed-in; \
                         printf 'a-secret-that-nobody-sees%s' \"$(wc -l <~/.signed-in | tr -d ' ')\" >~/.agent/key";
-const CHECK: &str = "grep -q secret ~/.agent/key 2>/dev/null";
+const CHECK: &str = "grep -qs secret ~/.agent/key || exit 1";
 const NAMES: [&str; 3] = ["web", "api", "off"];
 
 struct There {
@@ -143,6 +143,8 @@ async fn one_sign_in_serves_all_private_machines_until_it_is_forgotten() {
     there.task("off", None).await;
     assert_eq!(there.key("off").as_deref(), Some(&*new));
 
+    // Somebody signed in on that one, so that it has nothing from here any more.
+    assert_eq!(There::copies(), ["off".to_owned()].into());
     let both = there.both();
     let providers = both.providers();
     assert_eq!(forget(&providers, "agent-key").await, Ok(()));
@@ -153,6 +155,80 @@ async fn one_sign_in_serves_all_private_machines_until_it_is_forgotten() {
     assert!(there.key("web").is_some() && there.key("api").is_some());
     assert!(forget(&providers, "other").await.is_err());
     assert!(forget(&providers, "../agent-key").await.is_err());
+}
+
+#[tokio::test]
+async fn a_machine_with_its_own_that_ended_is_asked_before_that_is_replaced() {
+    let there = There::new(agent(), true).await;
+    let words = ["sign-in", "web", "agent"];
+    assert_eq!(there.does(&words, Some("y\n")).await, Ok(()));
+    std::fs::create_dir_all(there.fleet.home("api").join(".agent")).expect("directory");
+    there.fleet.write("api", ".agent/key", "ended");
+    there.task("api", None).await;
+    assert_eq!(there.key("api").as_deref(), Some("ended"));
+    assert!(There::copies().is_empty(), "it has none from here");
+    let packed = ".config/bcode/machine/sign-ins/agent-key";
+    assert!(!there.fleet.home("api").join(packed).exists());
+
+    there.task("api", Some("y\n")).await;
+    assert_eq!(there.key("api"), there.key("web"));
+    assert_eq!(There::copies(), ["api".to_owned()].into());
+    let old = there.fleet.home("api").join(".agent/key.before-bcode");
+    assert_eq!(std::fs::read_to_string(old).expect("old"), "ended");
+    assert!(!there.fleet.home("api").join(".signed-in").exists());
+}
+
+#[tokio::test]
+async fn nothing_is_placed_while_a_machine_cannot_tell_whether_somebody_is_in() {
+    let mut there = There::new(agent(), true).await;
+    let words = ["sign-in", "web", "agent"];
+    assert_eq!(there.does(&words, Some("y\n")).await, Ok(()));
+    there.agent = Agent::shared(SIGNS_IN, "exit 3", "$HOME/.agent/key");
+    there.task("api", None).await;
+    assert_eq!(there.key("api"), None);
+    there.agent = agent();
+    there.task("api", None).await;
+    assert!(there.key("api").is_some());
+}
+
+#[tokio::test]
+async fn whoever_forgets_it_is_told_which_machines_may_still_have_it() {
+    let mut there = There::new(agent(), true).await;
+    let words = ["sign-in", "web", "agent"];
+    assert_eq!(there.does(&words, Some("y\n")).await, Ok(()));
+    for name in ["api", "off"] {
+        there.task(name, None).await;
+    }
+    // Nobody noted the name of this one.
+    for entry in std::fs::read_dir(record::directory()).expect("records") {
+        let path = entry.expect("entry").path();
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let record = serde_json::from_str::<serde_json::Value>(&text);
+        if let Ok(mut record) = record
+            && record["name"] == "off"
+        {
+            record["name"] = serde_json::Value::Null;
+            std::fs::write(&path, record.to_string()).expect("written");
+        }
+    }
+    there.fleet.fake.fails = Some("no answer");
+    let forgets = async |there: &There| {
+        let both = there.both();
+        let providers = both.providers();
+        forget(&providers, "agent-key").await
+    };
+    let error = forgets(&there).await.expect_err("nobody was asked");
+    assert!(error.contains("may still have it: api, off"), "{error}");
+    assert_eq!(There::copies().len(), 1, "one has no name");
+    there.fleet.fake.fails = None;
+    // What somebody put in its place is theirs.
+    there.fleet.write("api", ".agent/key", "somebody's own");
+    assert_eq!(forgets(&there).await, Ok(()));
+    assert_eq!(there.key("api").as_deref(), Some("somebody's own"));
+    assert_eq!(there.key("off"), None);
+    let known = record::known_all();
+    let has = |record: &Record| record.sign_ins.contains_key("agent-key");
+    assert!(known.iter().all(|(_, record)| !has(record)));
 }
 
 #[tokio::test]

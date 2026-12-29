@@ -146,6 +146,7 @@ async fn a_command_that_ends_while_somebody_signs_in_leaves_no_task_to_the_backg
         "web",
         there::ToOffer {
             found,
+            own: None,
             lacks,
             is_private: false,
         },

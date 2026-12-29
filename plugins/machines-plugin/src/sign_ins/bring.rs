@@ -2,7 +2,7 @@
 use super::{
     consent::{self, Copy, Word},
     found::{self, All, Program},
-    place::{self, Works},
+    place::{self, Came, Works},
     plan::{Fix, Left, Plan, plan, rules_for},
     rules::{Rule, Way, settle, settle_shared},
     shared::{self, Shared},
@@ -20,6 +20,7 @@ use bcode_machine_models::{Machine, agent::SignInState};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
+    sync::{Mutex, MutexGuard, PoisonError},
 };
 
 /// Separates an answer from what a login shell prints first.
@@ -44,6 +45,8 @@ pub struct Bringing {
     rules: Option<(BTreeMap<String, Rule>, bool)>,
     /// Whether it gets the settings of its agents from this computer.
     shares_settings: bool,
+    /// The files there that are somebody's own, in the place of a sign-in that machines share.
+    theirs: Mutex<BTreeMap<String, String>>,
 }
 
 /// Something that a machine lacks.
@@ -137,6 +140,7 @@ impl Bringing {
             is_new: false,
             rules,
             shares_settings: config.inherits(),
+            theirs: Mutex::default(),
         })
     }
 
@@ -248,37 +252,58 @@ impl Bringing {
             }
             record.told_to_set_up.remove(&told.name);
             // Where somebody signed in, that is what its agent uses.
-            if before.is_none()
-                && planned.found.shared == Shared::Kept
-                && signed(provider, machine, &planned.found).await == Ok(Signed::In)
-            {
-                continue;
+            if before.is_none() && planned.found.shared == Shared::Kept {
+                match signed(provider, machine, &planned.found).await {
+                    Ok(Signed::Out) => {}
+                    Ok(Signed::In) => continue,
+                    // Without a check nobody ever knows more.
+                    _ if matches!(planned.found.check(provider).await, Ok(None)) => {}
+                    _ => {
+                        tell(&format!(
+                            "{}: it could not be told whether somebody is signed in there, so the one \
+                             that your private machines share was not placed. The next use tries again",
+                            told.title
+                        ));
+                        continue;
+                    }
+                }
             }
-            if let Err(error) = give(provider, machine, record, planned).await {
-                tell(&error);
+            match give(provider, machine, record, planned).await {
+                Ok(None) => {}
+                Ok(Some(path)) => drop(self.theirs().insert(told.name.clone(), path)),
+                Err(error) => tell(&error),
             }
         }
         let taken_back = self.take_back(provider, machine, record).await;
+        self.send_settings(provider, machine, record).await;
+        taken_back
+    }
+
+    /// Bring the settings of the agents that work there, or take them back.
+    async fn send_settings(&self, provider: &Provider<'_>, machine: &Machine, record: &mut Record) {
         for program in self.programs_there() {
             let name = place::settings_name(&program.told.harness);
             let before = record.sign_ins.get(&name);
             let sent = if self.shares_settings {
                 place::send_settings(provider, machine, program, before).await
             } else if before.is_some() {
-                place::remove(provider, machine, &name).await.map(|()| None)
+                place::remove(provider, machine, &name).await.map(|_| None)
             } else {
                 continue;
             };
             match sent {
                 Ok(Some(placed)) => drop(record.sign_ins.insert(name, placed)),
                 Ok(None) => drop(record.sign_ins.remove(&name)),
-                Err(error) => tell(&format!(
-                    "the settings of {} were not sent: {error}",
-                    program.told.title
-                )),
+                Err(error) => eprintln!(
+                    "{}: the settings of {} were not sent: {error}",
+                    machine.name, program.told.title
+                ),
             }
         }
-        taken_back
+    }
+
+    fn theirs(&self) -> MutexGuard<'_, BTreeMap<String, String>> {
+        self.theirs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The programs of the agents that work there.
@@ -351,15 +376,19 @@ impl Bringing {
             let is_barred = (limits.filter(|limits| limits.clears || self.is_new))
                 .is_some_and(|limits| placed.way.is_some_and(|way| !limits.lets(name, way)));
             let is_forbidden = is_barred || self.forbids(name, placed);
-            if is_forbidden || (known && !planned && !self.keeps(name)) {
+            // Its plugin need not be there to say so.
+            let is_forgotten = self.all.sign_in(name).is_none()
+                && placed.way == Some(Way::Copy)
+                && shared::is_refused(name);
+            if is_forbidden || is_forgotten || (known && !planned && !self.keeps(name)) {
                 gone.push(name.clone());
             }
         }
         let mut left = Vec::new();
         for name in gone {
             match place::remove(provider, machine, &name).await {
-                Ok(()) => {
-                    eprintln!("{}: {name} was taken back", machine.name);
+                Ok(taken) => {
+                    eprintln!("{}: {}", machine.name, taken.told(&name));
                     let noted = record::note_sign_in(provider, machine, record, &name, None);
                     if let Err(error) = noted {
                         eprintln!("{}: {error}", machine.name);
@@ -421,16 +450,23 @@ impl Bringing {
                 continue;
             }
             let told = &found.told;
-            let lacks = format!(
-                "{}: the one that your private machines share does not work there any more",
-                told.title
-            );
+            let own = self.theirs().get(&told.name).cloned();
+            let why = if own.is_some() {
+                "this machine has one of its own, which does not work any more, so it did not get the \
+                 one that your private machines share"
+            } else {
+                "the one that your private machines share does not work there any more"
+            };
+            let lacks = format!("{}: {why}", told.title);
             lacking.push(Lacking {
                 text: format!(
                     "{lacks}. Run `{}`",
                     super::there::command(&machine.name, &told.name)
                 ),
-                there: Some(self.to_offer(found, lacks)),
+                there: Some(ToOffer {
+                    own,
+                    ..self.to_offer(found, lacks)
+                }),
                 is_wanted,
             });
         }
@@ -447,6 +483,7 @@ impl Bringing {
         ToOffer {
             found: found.clone(),
             lacks,
+            own: None,
             is_private: self.limits.as_ref().is_some_and(Limits::is_private),
         }
     }
@@ -465,13 +502,14 @@ impl Bringing {
 }
 
 /// Place one, and note it before, so that it is known whatever happens. When that fails, the machine
-/// is asked what it has now.
-async fn give(
+/// is asked what it has now. Returns the path of somebody's own file that is there in the place of one that
+/// machines share.
+pub async fn give(
     provider: &Provider<'_>,
     machine: &Machine,
     record: &mut Record,
     planned: &super::plan::Planned,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let name = &planned.found.told.name;
     let before = record.sign_ins.get(name).cloned();
     let mut is_sent = false;
@@ -483,7 +521,12 @@ async fn give(
     });
     let placed = placed.await;
     match placed {
-        Ok(placed) => record::note_sign_in(provider, machine, record, name, Some(&placed)),
+        Ok(Came::Placed(placed)) => {
+            record::note_sign_in(provider, machine, record, name, Some(&placed)).map(|()| None)
+        }
+        Ok(Came::Theirs(path)) => {
+            record::note_sign_in(provider, machine, record, name, None).map(|()| Some(path))
+        }
         Err(error) => {
             if is_sent && let Ok(mut there) = place::there(provider, machine).await {
                 let mark = there.remove(name);

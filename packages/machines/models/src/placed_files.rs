@@ -45,8 +45,8 @@ impl PlacedFile<'_> {
         )
     }
 
-    /// Puts it there, unless the user has a file of their own. That it does is noted before, so that it
-    /// can be taken back wherever this breaks off.
+    /// Puts it there, unless the user has a file of their own, whose path is in `$SIGN_IN_DIRECTORY/kept`
+    /// then. That it does is noted before, so that it can be taken back wherever this breaks off.
     #[must_use]
     pub fn place(&self) -> String {
         let Self { name, target, .. } = self;
@@ -58,7 +58,10 @@ umask 077
 t="{target}"
 noted_at "$f.placed"
 if [ -e "$t" ] || [ -L "$t" ]; then
-    if [ ! -e "$f.placed" ] || ! {is_same}; then exit 0; fi
+    if [ ! -e "$f.placed" ] || ! {is_same}; then
+        printf '%s\n' "$t" >"$SIGN_IN_DIRECTORY/kept"
+        exit 0
+    fi
 fi
 [ -d "${{t%/*}}" ] || : >"$f.made"
 printf '%s\n' "$t" >"$f.placed"

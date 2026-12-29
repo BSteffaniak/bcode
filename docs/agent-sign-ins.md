@@ -44,11 +44,14 @@ the file that the agent has on a machine, how large that may be, and the risk, w
 * It is off until the user says yes, for a sign-in on a machine that nobody else can get at. That is asked once, after
   it was made. `bcode machine sign-in NAME AGENT --share` asks again.
 * This computer then keeps the text beside the credentials of machines (`credentials/shared-NAME.json`, only for its
-  user). From then on the sign-in has the way `copy`, and everything below holds for it as for any other.
+  user). From then on the sign-in has the way `copy`, and everything below holds for it as for any other, with one
+  exception: only a `copy_to` of its own name sends it to machines that are not private, and not one for `"*"`.
 * What a machine sends is not trusted. Only an ordinary file of the user is read, no link, and not more than the plugin
   says. `pack` has to know it as what the agent writes before it is kept, and again before it is placed. It is only
   ever copied, and nothing in it is run.
-* Where somebody signed in, the machine keeps that, and gets no copy.
+* Where somebody signed in, the machine keeps that, and gets no copy. The same while its check cannot tell. A file of
+  somebody's own is never replaced without a question. `PlacedFile` lists it in `$SIGN_IN_DIRECTORY/kept`; a script of
+  another kind that places nothing for that reason has to do so too.
 * A plugin must not serve it for a sign-in whose copies end each other, such as that of ChatGPT.
 
 | Way | What the machine has | Ended by |

@@ -10,9 +10,10 @@ use super::{
     shared::{self, Shared},
 };
 use crate::{
+    cli::printable,
     providers::Provider,
     put::{Here, Put},
-    setup::{archive, login, remote},
+    setup::{archive, login, quote, remote},
 };
 use bcode_machine_models::{
     Machine,
@@ -34,9 +35,49 @@ const SCRIPT: &str = "run() { SIGN_IN_DIRECTORY=\"$d/$n/files\" \
                       BROKER_DEVICE=\"$HOME/.config/bcode/auth-broker-device.json\" \
                       sh \"$d/$n/$1\" </dev/null; }";
 
-/// Takes back the sign-in `$n`, when it is there.
+/// Goes before the name of one that was taken back, when a file in its place there is somebody's own.
+const STAYS: &str = "--- stays: ";
+/// Goes before the path of a file that is somebody's own, so that nothing was placed there.
+const THEIRS: &str = "--- theirs: ";
+
+/// Takes back the sign-in `$n`, when it is there. Its script lists what stays.
 const TAKE_BACK: &str = "if [ -d \"$d/$n\" ]; then if [ -e \"$d/$n/remove\" ]; then run remove; fi; \
+                         if [ -s \"$d/$n/files/kept\" ]; then echo \"--- stays: $n\"; fi; \
                          rm -rf \"$d/$n\"; fi";
+
+/// The rest of the line that begins with this in the answer of a machine.
+fn after<'a>(answer: &'a str, begin: &str) -> Option<&'a str> {
+    let mut lines = answer.lines();
+    lines.find_map(|line| line.trim_end().strip_prefix(begin))
+}
+
+/// What became of one that was to be placed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Came {
+    Placed(Placed),
+    /// Somebody's own is there, in the file of this path, and stays.
+    Theirs(String),
+}
+
+/// What became of one that was to be taken back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Taken {
+    Back,
+    /// What somebody put in its place there stays.
+    Stays,
+}
+
+impl Taken {
+    /// What to say of the sign-in of this name.
+    pub fn told(self, name: &str) -> String {
+        match self {
+            Self::Back => format!("{name} was taken back"),
+            Self::Stays => format!(
+                "{name} is not from here any more: somebody signed in there or changed it, and that stays"
+            ),
+        }
+    }
+}
 
 /// What a machine got.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -160,7 +201,8 @@ impl Packing {
     }
 
     /// Send it. What was there before of this name goes first. What cannot be placed is taken back,
-    /// and stays noted there when that fails too. Only one that was placed gets its `mark`.
+    /// and stays noted there when that fails too. Only one that was placed gets its `mark`. Returns the
+    /// path of a file in its place that is somebody's own, if there is one.
     async fn send(
         self,
         provider: &Provider<'_>,
@@ -168,7 +210,7 @@ impl Packing {
         packed: &PackedSignIn,
         way: Option<Way>,
         mark: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         let unfinished =
             way.map_or_else(|| UNFINISHED.to_owned(), |way| Placed::unfinished(way).mark);
         let one = self.directory.path().join(&self.name);
@@ -187,29 +229,38 @@ impl Packing {
         }
         let name = &self.name;
         let archive = archive(self.directory.path(), &[name]).await?;
+        let theirs = |files: &str| {
+            format!(
+                "if [ -s \"{files}/kept\" ]; then echo \"{THEIRS}$(head -n 1 \"{files}/kept\")\"; fi"
+            )
+        };
         let command = put.map_or_else(
             || {
                 format!(
                     "set -e; umask 077; {DIRECTORY}; n={name}; {SCRIPT}; mkdir -p \"$d\"; {TAKE_BACK}; \
                      tar -xf - -C \"$d\"; if ! run place; then if run remove; then rm -rf \"$d/$n\"; fi; exit 1; fi; \
-                     echo '{mark}' >\"$d/$n/mark\""
+                     echo '{mark}' >\"$d/$n/mark\"; {}",
+                    theirs("$d/$n/files")
                 )
             },
-            |put| format!("{}place_sign_in {name} '{mark}'", put.begins()),
+            |put| {
+                let theirs = theirs(&format!("$d/sign-ins/{name}/files"));
+                format!("{}place_sign_in {name} '{mark}'\n{theirs}", put.begins())
+            },
         );
-        remote(provider, machine, &login(&command), &archive)
-            .await
-            .map(drop)
+        let answer = remote(provider, machine, &login(&command), &archive).await?;
+        Ok(after(&answer, THEIRS).map(str::to_owned))
     }
 }
 
-/// Have the plugin pack a sign-in, and place it. `note` is called before anything there changes.
+/// Have the plugin pack a sign-in, and place it. `note` is called before anything there changes. Of one
+/// that machines share, nothing stays where somebody's own is in its place.
 pub async fn place(
     provider: &Provider<'_>,
     machine: &Machine,
     planned: &Planned,
     note: impl FnOnce() -> Result<(), String>,
-) -> Result<Placed, String> {
+) -> Result<Came, String> {
     let told = &planned.found.told;
     let packing = Packing::new(&told.name)?;
     let broker = planned.broker.clone();
@@ -227,12 +278,18 @@ pub async fn place(
     note()?;
     let way = Some(planned.way);
     let sent = packing.send(provider, machine, &packed, way, &mark).await;
-    sent.map_err(|error| format!("{} was not placed: {error}", told.title))?;
-    Ok(Placed {
+    let theirs = sent.map_err(|error| format!("{} was not placed: {error}", told.title))?;
+    if planned.found.shared == Shared::Kept
+        && let Some(path) = theirs
+    {
+        remove(provider, machine, &told.name).await?;
+        return Ok(Came::Theirs(path));
+    }
+    Ok(Came::Placed(Placed {
         way: Some(planned.way),
         mark,
         renew_by: packed.renew_by,
-    })
+    }))
 }
 
 /// Place a sign-in of this name, whose only file `key` has this text.
@@ -248,6 +305,7 @@ pub async fn place_packed(
     packing
         .send(provider, machine, packed, None, "copy-one-")
         .await
+        .map(drop)
 }
 
 /// The name under which the settings of an agent are placed.
@@ -302,13 +360,65 @@ fn own(provider: &Provider<'_>) -> Result<String, String> {
 }
 
 /// Take back one that a machine got. It is no error when it is not there.
-pub async fn remove(provider: &Provider<'_>, machine: &Machine, name: &str) -> Result<(), String> {
+pub async fn remove(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    name: &str,
+) -> Result<Taken, String> {
     if !is_name(name) {
         return Err("unexpected name of a sign-in".to_owned());
     }
     let command = Put::on(provider, machine)?.map_or_else(
         || format!("set -e; {DIRECTORY}; n={name}; {SCRIPT}; {TAKE_BACK}"),
-        |put| format!("{}undo_sign_in {name}", put.begins()),
+        |put| {
+            format!(
+                "{}undo_sign_in {name}\nif [ -e \"$T/said\" ] && \
+                 grep -Eq '^(changed|holds)' \"$T/said\"; then echo '{STAYS}{name}'; fi",
+                put.begins()
+            )
+        },
+    );
+    let answer = remote(provider, machine, &login(&command), &[]).await?;
+    Ok(if after(&answer, STAYS).is_some() {
+        Taken::Stays
+    } else {
+        Taken::Back
+    })
+}
+
+/// Have nothing of one be from here any more, and leave alone what its agent uses there now: somebody
+/// signed in there since.
+pub async fn let_go(provider: &Provider<'_>, machine: &Machine, name: &str) -> Result<(), String> {
+    if !is_name(name) {
+        return Err("unexpected name of a sign-in".to_owned());
+    }
+    let command = Put::on(provider, machine)?.map_or_else(
+        || format!("{DIRECTORY}; rm -rf \"$d/{name}\""),
+        |put| {
+            // What is still to be told of it stays noted.
+            format!(
+                "{}s=\"$d/sign-ins/{name}\"\n\
+                 if [ -e \"$s/owner\" ] && ! has_line \"$me\" \"$s/owner\"; then exit 0; fi\n\
+                 if [ -s \"$s/held/paths\" ]; then rm -f \"$s/mark\"; else discard \"$s\"; fi",
+                put.begins()
+            )
+        },
+    );
+    remote(provider, machine, &login(&command), &[])
+        .await
+        .map(drop)
+}
+
+/// Give a file there that is somebody's own another name beside it.
+pub async fn set_aside(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    path: &str,
+) -> Result<(), String> {
+    let command = format!(
+        "set -e; p={}; n=; while [ -e \"$p.before-bcode$n\" ] || [ -L \"$p.before-bcode$n\" ]; do \
+         n=$((${{n:-1}} + 1)); done; mv \"$p\" \"$p.before-bcode$n\"",
+        quote(path)
     );
     remote(provider, machine, &login(&command), &[])
         .await
@@ -321,9 +431,12 @@ pub async fn remove_all(provider: &Provider<'_>, machine: &Machine) -> Result<()
         "set -e; {DIRECTORY}; {SCRIPT}; for one in \"$d\"/*; do [ -d \"$one\" ] || continue; \
          n=${{one##*/}}; {TAKE_BACK}; done"
     );
-    remote(provider, machine, &login(&command), &[])
-        .await
-        .map(drop)
+    let answer = remote(provider, machine, &login(&command), &[]).await?;
+    let lines = answer.lines();
+    for name in lines.filter_map(|line| line.trim_end().strip_prefix(STAYS)) {
+        eprintln!("{}: {}", machine.name, Taken::Stays.told(&printable(name)));
+    }
+    Ok(())
 }
 
 /// The sign-ins that a machine got from here and has now, with their marks.

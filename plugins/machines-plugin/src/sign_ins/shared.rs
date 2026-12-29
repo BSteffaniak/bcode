@@ -126,6 +126,11 @@ pub fn is_kept(name: &str) -> bool {
     read(name).is_ok_and(|kept| kept.is_some_and(|kept| kept.text.is_some()))
 }
 
+/// Whether no machine should have it from here any more.
+pub fn is_refused(name: &str) -> bool {
+    read(name).is_ok_and(|kept| kept.is_some_and(|kept| kept.text.is_none()))
+}
+
 /// The command that says yes later.
 fn command(machine: &str, name: &str) -> String {
     format!("bcode machine sign-in {machine} {name} --share")
@@ -265,7 +270,7 @@ async fn knows(provider: &Provider<'_>, found: &Found, text: &str) -> Result<(),
 /// others lose theirs when they are used next.
 ///
 /// # Errors
-/// When none was kept, or when a machine that runs may still have it.
+/// When none was kept, or when a machine that runs or cannot be asked for may still have it.
 pub async fn forget(providers: &Providers<'_>, name: &str) -> Result<(), String> {
     let nothing = || {
         format!(
@@ -288,30 +293,40 @@ pub async fn forget(providers: &Providers<'_>, name: &str) -> Result<(), String>
     // A command that was killed may have left one where it was packed.
     packing::sweep().map_err(|error| format!("could not clear up private files: {error}"))?;
     println!("{name} is not kept here any more. It stays valid until you end it at its service");
-    let mut have: Vec<_> = record::all()
+    // Also those whose name nobody noted.
+    let mut have: Vec<_> = record::all_still_there()
         .into_iter()
         .filter(|(_, record)| {
             let placed = record.sign_ins.get(name);
             placed.is_some_and(|placed| placed.way == Some(Way::Copy))
         })
         .collect();
+    if !have.is_empty() {
+        println!("A snapshot of a machine that had it still has it");
+    }
     let answers = find::asked(providers).await;
-    let mut failed = Vec::new();
+    for problem in answers.problems() {
+        eprintln!("{problem}");
+    }
+    let (mut failed, mut later) = (Vec::new(), BTreeSet::new());
     for (provider, machine) in &answers.machines {
         let has = |(known, _): &(record::Known, _)| known.is_of(provider) && known.id == machine.id;
         let Some(at) = have.iter().position(has) else {
             continue;
         };
+        let (_, mut record) = have.remove(at);
         if machine.state != MachineState::Running || provider.is_asleep(machine) {
+            later.insert(printable(&machine.name));
             continue;
         }
-        let (_, mut record) = have.remove(at);
         let removed = match place::remove(provider, machine, name).await {
-            Ok(()) => record::note_sign_in(provider, machine, &mut record, name, None),
+            Ok(taken) => {
+                record::note_sign_in(provider, machine, &mut record, name, None).map(|()| taken)
+            }
             Err(error) => Err(error),
         };
         match removed {
-            Ok(()) => println!("{}: {name} was taken back", machine.name),
+            Ok(taken) => println!("{}: {}", machine.name, taken.told(name)),
             Err(error) => failed.push(format!(
                 "{}: {name} may still be there: {error}",
                 machine.name
@@ -319,13 +334,31 @@ pub async fn forget(providers: &Providers<'_>, name: &str) -> Result<(), String>
         }
         provider.leave(&machine.id);
     }
-    let later: BTreeSet<_> = (have.iter())
-        .filter(|(_, record)| record.gone.is_none_or(|gone| gone >= crate::cli::now()))
-        .map(|(known, record)| record.its_name().unwrap_or(&known.id))
-        .collect();
+    let (gone, unknown): (Vec<_>, Vec<_>) = have.iter().partition(|(known, _)| {
+        let mut asked = answers.providers.iter();
+        asked.any(|provider| known.is_of(provider) && answers.is_whole(provider))
+    });
+    let names = |these: &[&(record::Known, record::Record)]| {
+        let names = these.iter();
+        let names = names.map(|(known, record)| record.its_name().unwrap_or(&known.id));
+        names.map(printable).collect::<BTreeSet<_>>()
+    };
+    let joined = |names: BTreeSet<String>| names.into_iter().collect::<Vec<_>>().join(", ");
     if !later.is_empty() {
-        let later = later.into_iter().collect::<Vec<_>>().join(", ");
-        println!("These do not run, and lose it when they are used next: {later}");
+        println!(
+            "These do not run, and lose it when they are used next: {}",
+            joined(later)
+        );
+    }
+    if !gone.is_empty() {
+        println!("These are not there any more: {}", joined(names(&gone)));
+    }
+    if !unknown.is_empty() {
+        failed.push(format!(
+            "These could not be asked and may still have it: {}. Run `bcode accounts forget {name}` again \
+             when their providers answer",
+            joined(names(&unknown))
+        ));
     }
     if failed.is_empty() {
         Ok(())

@@ -650,9 +650,11 @@ web: may your other private machines use this sign-in too? Whoever gets at one o
 ```
 
 This is off until you say yes, and without a terminal nothing is asked or taken. After a yes, this computer keeps the
-file of the agent, which only you can read, and copies it to private machines when they are used. All rules for
-[copies](#sign-ins) hold for it, such as `copy_to`, `--sign-in antigravity=none` and `bcode accounts forbid antigravity`.
-A machine on which somebody signed in keeps its own.
+file of the agent, which only you can read, and copies it to private machines when they are used. The rules for
+[copies](#sign-ins) hold for it, such as `--sign-in antigravity=none` and `bcode accounts forbid antigravity`. A machine
+that is not private only gets it when `sign_ins.antigravity.copy_to` says so; a `copy_to` for all sign-ins does not do.
+A machine on which somebody signed in keeps its own. When that one has ended, you are asked whether the shared one takes
+its place. The old file then stays beside it.
 
 ```sh
 bcode machine sign-in web antigravity --share   # ask again, as after a no
@@ -660,7 +662,8 @@ bcode accounts                                  # which machines have it
 bcode accounts forget antigravity               # keep it no longer, and take the copies back
 ```
 
-`forget` takes the copies off the machines that run. The others lose theirs when they are used next. The sign-in stays
+`forget` takes the copies off the machines that run. The others lose theirs when they are used next. It fails and names
+the machines that could not be asked, so that you can repeat it. Snapshots keep what the machine had. The sign-in stays
 valid until you end it at its service, and also where you made it. When it no longer works on a machine, you are told, and
 offered to sign in there again. If you want, the new one then takes the place of the old one everywhere.
 

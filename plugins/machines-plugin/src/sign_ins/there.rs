@@ -4,12 +4,15 @@
 //! shows or what is typed, and nothing is noted of it: it is the user's, so that it is neither replaced
 //! nor taken back, and only the machine knows whether somebody is signed in.
 use super::{
-    bring::install,
+    bring::{self, install},
     found::{self, Found},
+    place,
+    plan::Planned,
+    rules::Way,
     shared,
 };
 use crate::{
-    cli::{connect_with, printable_lines},
+    cli::{connect_with, printable, printable_lines},
     config::Settings,
     ending,
     find::find,
@@ -43,6 +46,8 @@ pub struct ToOffer {
     pub found: Found,
     /// What it is and why it is not brought there.
     pub lacks: String,
+    /// The file there that is somebody's own and in the place of the one that machines share.
+    pub own: Option<String>,
     /// Whether nobody but the user can get at the machine.
     pub is_private: bool,
 }
@@ -107,7 +112,12 @@ async fn sign_in(provider: &Provider<'_>, machine: &Machine, found: &Found) -> R
     );
     let ended = Box::pin(ended).await;
     let is_in = match signed(provider, machine, found).await {
-        Ok(Signed::In) => true,
+        Ok(Signed::In) => {
+            if let Err(error) = is_theirs_now(provider, machine, &told.name).await {
+                eprintln!("{}: {error}", machine.name);
+            }
+            true
+        }
         Ok(Signed::Out) => false,
         // Only the program itself can tell.
         Ok(Signed::Unknown) | Err(_) => ended.is_ok(),
@@ -125,6 +135,57 @@ async fn sign_in(provider: &Provider<'_>, machine: &Machine, found: &Found) -> R
     ))
 }
 
+/// Note that what a machine had of a sign-in from here is somebody's own there now.
+async fn is_theirs_now(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    name: &str,
+) -> Result<(), String> {
+    let Some(mut record) = record::load(&provider.info.provider_id, machine) else {
+        return Ok(());
+    };
+    let placed = record.sign_ins.get(name);
+    if placed.is_none_or(|placed| placed.way != Some(Way::Copy)) {
+        return Ok(());
+    }
+    place::let_go(provider, machine, name).await?;
+    record::note_sign_in(provider, machine, &mut record, name, None)
+}
+
+/// Ask whether the sign-in that machines share takes the place of the machine's own, in the file `own`,
+/// which does not work any more. Returns whether somebody is signed in with it then.
+async fn replace(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    found: &Found,
+    own: &str,
+) -> Result<bool, String> {
+    let name = &machine.name;
+    let question = format!(
+        "{name}: use the one that your private machines share there, in the place of its own? The old \
+         file stays beside it, as {}.before-bcode",
+        printable(own)
+    );
+    if !ending::decide(&question, true)? {
+        return Ok(false);
+    }
+    let mut record = record::load(&provider.info.provider_id, machine).unwrap_or_default();
+    place::set_aside(provider, machine, own).await?;
+    let planned = Planned {
+        found: found.clone(),
+        way: Way::Copy,
+        broker: None,
+    };
+    bring::give(provider, machine, &mut record, &planned).await?;
+    let is_in = signed(provider, machine, found).await? == Signed::In;
+    if is_in {
+        eprintln!("{name}: signed in ({})", found.told.title);
+    } else {
+        eprintln!("{name}: that one does not work there either");
+    }
+    Ok(is_in)
+}
+
 /// Offer the sign-ins that bringing this machine up to date found missing there. Only a command that
 /// offers them has any.
 ///
@@ -136,6 +197,13 @@ pub async fn offer(provider: &Provider<'_>, machine: &Machine) -> Result<(), Str
         let ToOffer { found, lacks, .. } = &one;
         let told = &found.told;
         eprintln!("{name}: {}", printable_lines(lacks));
+        if let Some(own) = &one.own {
+            match replace(provider, machine, found, own).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => eprintln!("{name}: {error}"),
+            }
+        }
         let there = told.sign_in_there.as_deref().unwrap_or_default();
         let question = format!(
             "{name}: sign in there now? That is needed once for this machine, and runs `{there}` \
