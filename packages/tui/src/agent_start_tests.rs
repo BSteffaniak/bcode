@@ -1932,3 +1932,35 @@ async fn the_draft_is_read_also_while_another_conversation_opens_that_then_fails
     ));
     drop(model);
 }
+#[tokio::test]
+async fn text_for_a_conversation_that_does_not_open_is_not_sent_to_another_one() {
+    let (a, b) = (SessionId::new(), SessionId::new());
+    // The one shown before comes back, or a new one.
+    for before in [Some(a), None] {
+        let mut model = own_agent(before);
+        open_session(&mut model, b);
+        model.loop_state.typed_ahead.push(paste("hello"));
+        for event in [enter(), paste("more")] {
+            model.update(RuntimeEvent::Terminal(event)).unwrap();
+        }
+        assert!(model.chat.app.status().contains("What you type is kept"));
+        let failed = crate::TuiError::SessionUnavailable {
+            session_id: b,
+            reason: "gone".into(),
+        };
+        model
+            .update(RuntimeEvent::Message(BcodeRuntimeMessage::EffectCompleted(
+                Box::new(crate::effects::TuiEffectResult::SessionOpened {
+                    session_id: b,
+                    result: Box::new(Err(failed)),
+                }),
+            )))
+            .unwrap();
+        assert_eq!(model.chat.attached_session_id(), before);
+        assert_eq!(model.chat.app.composer().text(), "hello\nmore");
+        assert_eq!(waiting(&model), NOTHING);
+        assert_eq!(submissions(&mut model.chat), NOTHING);
+        drop(model);
+    }
+}
+

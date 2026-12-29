@@ -1263,12 +1263,14 @@ async fn run_managed_reopen<W: Write + Send>(
                 }
             }
             ManagedJourneyStep::End(ManagedJourneyEnd::Navigate(target)) => {
-                return Ok(between
-                    .carried
-                    .take_untold()
-                    .map_or(ManagedJourneyEnd::Navigate(target), |text| {
+                return Ok(between.carried.take_untold().map_or(
+                    ManagedJourneyEnd::Navigate(target),
+                    |text| {
+                        // It was meant for the target, which does not open now.
+                        between.typed.do_not_send();
                         ManagedJourneyEnd::Failed(format!("{NOT_STORED}\n\n{text}"))
-                    }));
+                    },
+                ));
             }
             // The shell tells what is stored nowhere.
             ManagedJourneyStep::End(end) => return Ok(end),

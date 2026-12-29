@@ -5566,6 +5566,10 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
     ) -> Result<bmux_tui_runtime::Update<Self::Message>, Self::Error> {
         let mut update = match self.keep_for_later(event) {
             Some(event) => self.handle(event)?,
+            None if self.chat.opening_session_id().is_some() => {
+                self.chat.app.set_status(TYPING_IS_KEPT.to_owned());
+                bmux_tui_runtime::Update::redraw()
+            }
             None => bmux_tui_runtime::Update::none(),
         };
         while let Some(event) = self.next_typed_ahead() {
@@ -6647,6 +6651,9 @@ impl InputGate {
             .store(false, std::sync::atomic::Ordering::Release);
     }
 }
+
+/// What the status says when somebody types before the conversation is open.
+const TYPING_IS_KEPT: &str = "Opening the conversation… What you type is kept.";
 
 /// What follows the last key once the reading has stopped.
 pub const INPUT_STOPPED: &str = "bcode.input_stopped";

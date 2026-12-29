@@ -4210,6 +4210,8 @@ pub fn apply_effect_result_with_frontend(
                 chat.app.push_ephemeral_system_plain(notice);
             }
             if !successful {
+                // It was meant for the conversation that did not open, not for the one shown now.
+                loop_state.typed_ahead.do_not_send();
                 return;
             }
             if frontend.is_none() {
