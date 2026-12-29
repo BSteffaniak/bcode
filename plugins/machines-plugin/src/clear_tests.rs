@@ -867,6 +867,70 @@ async fn files_that_are_sent_and_added_to_come_back_as_they_were() {
     }
 }
 
+/// Nothing can be taken out of settings that are not valid, so a token in them is kept in mind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_in_settings_that_are_not_valid_is_told_when_they_come_back() {
+    let desk = Desk::new();
+    let file = ".claude/settings.json";
+    desk.write(file, "{\"model\":\"first\"}");
+    let sign_in = |computer: &str| {
+        let token = format!("sk-ant-oat01-{}", computer[..1].repeat(95));
+        claude::write_private(&Slot::Claude.file(), &token).expect("saved");
+        token
+    };
+    let settings = "providers.one.claude = \"subscription\"";
+    let sent = tempfile::tempdir().expect("directory");
+    std::fs::create_dir(sent.path().join(".claude")).expect("directory");
+    std::fs::write(sent.path().join(file), "{\"model\":\"sent\"}").expect("file");
+    let archive = setup::archive(sent.path(), &[file]).await.expect("archive");
+    let fakes = desk.fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    let machine = crate::find::tests::machine("desk", "desk");
+    let sets_up = async || {
+        let put = setup::put_files(provider, &machine, &[file], &archive).await;
+        assert_eq!(put, Ok(()));
+        desk.set_up(settings).await;
+    };
+    desk.from("mine");
+    let token = sign_in("mine");
+    sets_up().await;
+    let with = desk.read(file).expect("settings");
+    assert!(with.contains(&token));
+    let end = with.rfind('}').expect("end");
+    let invalid = format!("{},\n}}\n", with[..end].trim_end());
+    assert!(serde_json::from_str::<serde_json::Value>(&invalid).is_err());
+
+    // It comes back, or beside what the owner made of the new one.
+    let beside = format!("{file}.before-bcode");
+    for (is_changed, back) in [(false, file), (true, &*beside)] {
+        desk.write(file, &invalid);
+        sets_up().await;
+        if is_changed {
+            desk.write(file, "{\"model\":\"theirs\"}");
+        }
+        // Told each time, for as long as it is there.
+        for _ in 0..2 {
+            let (done, _, told) = desk.clears_telling(settings, false, |_| false).await;
+            assert!(done.is_ok_and(|last| last.is_none()), "{told}");
+            let told_of = told.lines().find(|line| line.contains("still with a"));
+            assert!(told_of.is_some_and(|line| line.contains(back)), "{told}");
+            assert_eq!(desk.read(back).as_deref(), Some(&*invalid));
+        }
+        desk.write(back, "{}");
+        let (done, _, told) = desk.clears_telling(settings, false, |_| false).await;
+        assert!(done.is_ok_and(|last| last.is_some()), "{told}");
+        assert!(!desk.has(".config/bcode/machine"));
+        for left in [&beside, &format!("{beside}2")] {
+            let _ = std::fs::remove_file(desk.home().join(left));
+        }
+        // The next one begins with a setup of its own.
+        if !is_changed {
+            sets_up().await;
+        }
+    }
+}
+
 /// Another computer may sign in there, also after a setup that failed.
 #[tokio::test(flavor = "multi_thread")]
 async fn files_that_cannot_all_be_sent_leave_the_sign_in_there() {

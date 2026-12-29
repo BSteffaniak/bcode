@@ -323,13 +323,18 @@ pub async fn held(
         let mut is_done = false;
         for _ in 0..TRIES {
             let mut noted = Noted::read(provider, machine, Some(path)).await?;
-            let settings = noted.settings.clone();
-            let mut is_held = false;
-            for layer in layers.iter().filter(|layer| layer.who == *me) {
-                is_held |= layer.is_held_in(settings.as_deref())?;
+            let mut files = beside(provider, machine, path).await?;
+            files.extend(noted.settings.clone().map(|text| (path.to_owned(), text)));
+            let before = told.len();
+            for (file, text) in files {
+                for layer in layers.iter().filter(|layer| layer.who == *me) {
+                    if layer.is_held_in(Some(&text))? {
+                        told.push(file);
+                        break;
+                    }
+                }
             }
-            if is_held {
-                told.push(path.to_owned());
+            if told.len() > before {
                 is_done = true;
                 break;
             }
@@ -401,6 +406,29 @@ pub async fn connect(
     Err(BUSY.to_owned())
 }
 
+/// The copies that were put beside these settings, each with its path.
+async fn beside(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    path: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let list = format!(
+        "echo '{MARK}'\nfor f in {}.before-bcode*; do\n[ -f \"$f\" ] || continue\n\
+         base64 <\"$f\" | tr -d '\\n'\nprintf ' %s\\n' \"$f\"\ndone",
+        quote(path)
+    );
+    let output = remote(provider, machine, &login(&list), &[]).await?;
+    let (_, files) = (output.rsplit_once(MARK)).ok_or("unexpected output from the machine")?;
+    let files = files.lines().filter_map(|line| line.split_once(' '));
+    files
+        .map(|(text, file)| {
+            let text = STANDARD.decode(text).map_err(|error| error.to_string())?;
+            let text = String::from_utf8_lossy(&text).into_owned();
+            Ok((file.to_owned(), text))
+        })
+        .collect()
+}
+
 /// Defines `without_claude` of the library there, when there are layers in Claude Code's settings: they are
 /// not part of a file that is compared, kept or replaced as a whole. [`add_back`] has to follow.
 ///
@@ -416,9 +444,9 @@ pub async fn kept_apart(
     for path in first.all.keys().filter(|path| !path.starts_with(HELD)) {
         let mut noted = Noted::read(provider, machine, Some(path)).await?;
         // Of settings that cannot be read, nothing can be taken out.
-        let Ok(bare) = noted.bare() else {
-            continue;
-        };
+        let bare = noted.bare();
+        let is_valid = bare.is_ok();
+        let bare = bare.unwrap_or_else(|_| noted.settings.clone());
         // What the owner made of them may come back much later.
         let mut is_held = false;
         for layer in noted.layers().to_vec() {
@@ -427,6 +455,9 @@ pub async fn kept_apart(
         noted.is_as_read = true;
         if is_held && !noted.write(put, provider, machine, First::Record).await? {
             return Err(BUSY.to_owned());
+        }
+        if !is_valid {
+            continue;
         }
         let was_none = if bare.is_none() { "1" } else { "" };
         let _ = write!(
@@ -467,6 +498,7 @@ pub async fn add_back(
         for _ in 0..TRIES {
             let mut noted = Noted::read(provider, machine, Some(path)).await?;
             noted.add_layers(leaving)?;
+            noted.is_back = true;
             is_done = noted.write(put, provider, machine, First::Record).await?;
             if is_done {
                 break;
@@ -476,8 +508,7 @@ pub async fn add_back(
             return Err(BUSY.to_owned());
         }
     }
-    let forget = login(&format!("rm -f {out}"));
-    remote(provider, machine, &forget, &[]).await.map(drop)
+    Ok(())
 }
 
 /// Stands before a path in the record when the settings there are without what was put into them, but have
@@ -531,6 +562,8 @@ struct Noted {
     is_top_gone: bool,
     /// Whether only the record changes.
     is_as_read: bool,
+    /// Whether the layers that were taken out are in the settings again.
+    is_back: bool,
 }
 
 impl Noted {
@@ -578,6 +611,7 @@ impl Noted {
             sums: [sum, sum_of_all],
             is_top_gone: false,
             is_as_read: false,
+            is_back: false,
         })
     }
 
@@ -633,6 +667,14 @@ impl Noted {
             }
         }
         script.push_str(&record(&self.all)?);
+        if self.is_back {
+            let _ = write!(
+                script,
+                "{{ grep -vxF -e {} \"$P/claude-out\" || :; }} | keep \"$P/claude-out\"\n\
+                 [ -s \"$P/claude-out\" ] || rm -f \"$P/claude-out\"\n",
+                quote(&self.path)
+            );
+        }
         // On standard input, where no other user of that computer can see it.
         let output = remote(provider, machine, &login("sh -s"), script.as_bytes()).await?;
         Ok(!output.lines().any(|line| line == CHANGED))
