@@ -424,7 +424,8 @@ plugin direct execution authority, credentials, or synchronous daemon callbacks.
   session (or a delegating parent) records a workspace or ownership change, and when the daemon
   stops. A check every 30 seconds covers what has no notification, such as a workspace path that
   resolves elsewhere. This only decides how soon an unused queue stops: every request, preparation
-  and invocation is checked against its grant on its own before it runs.
+  and invocation is checked against its grant on its own before it runs. A check that gets no answer
+  in time, as on a busy computer, stops nothing and is repeated.
 * **Per-harness transports.**
   * *Claude Code* (`bcode.claude-code`): in-band SDK MCP server `bcode-tools` exposing bridged
     tools as `mcp__bcode-tools__<wire_name>` over the existing stdio control stream.
