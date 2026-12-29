@@ -757,6 +757,43 @@ impl BatchedHistory {
 }
 
 #[test]
+fn a_child_whose_agent_ended_with_its_daemon_is_not_called_running() {
+    let mut child = Child::default();
+    FakeApplication::observation(
+        &mut child,
+        PARENT,
+        HarnessObservationKind::SubmissionAccepted {
+            submission_id: "submit".into(),
+            attempt_id: "attempt".into(),
+            native_turn_id: "turn".into(),
+        },
+    );
+    let app = Arc::new(BatchedHistory {
+        batches: vec![child.observations],
+    });
+    let invocation = SimpleInvocation::parse(RESULT_TOOL, &json!({"session_id": PARENT}))
+        .unwrap()
+        .unwrap();
+    for (connectivity, activity) in [("unknown", "running"), ("disconnected", "stopped")] {
+        let app = Arc::clone(&app);
+        let host = TestHost::new(move |operation, payload| {
+            let mut answer = app.call(operation, &payload);
+            answer["status"]["connectivity"] = json!(connectivity);
+            Ok(answer)
+        });
+        let instance = instance();
+        let outcome = now(execute(
+            &host,
+            &scope(),
+            "poll",
+            &invocation,
+            Some(&instance),
+        ));
+        assert_eq!(outcome.output["activity"], activity, "{}", outcome.output);
+    }
+}
+
+#[test]
 fn result_reads_past_empty_committed_batches_until_the_cursor_stops() {
     let mut child = Child::default();
     FakeApplication::observation(
