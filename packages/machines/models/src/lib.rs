@@ -44,6 +44,7 @@ pub use bpdl::machine_care::{
     KeptMachine, KeptMachines, LogRequest, MachineAmount, MachineLog, MachineUsage, RenameRequest,
 };
 pub use bpdl::machine_entries::{Entry, EntryAnswer, EntryList, EntryRequest};
+pub use bpdl::machine_identity::Identity;
 pub use bpdl::machine_kind::{CredentialsConcern, KindOfMachines};
 pub use bpdl::machine_looks::LookAnswer;
 pub use bpdl::machine_notices::{NoticeRequest, Notices};
@@ -75,11 +76,12 @@ pub use bpdl::machine_start::{StartRequest, StartResult};
 pub use bpdl::{
     machine_account as account, machine_actions as actions, machine_allowances as allowances,
     machine_attempts as attempts, machine_care as care, machine_entries as entries,
-    machine_kind as kind, machine_looks as looks, machine_notices as notices,
-    machine_offers as offers, machine_projects as projects, machine_reclaim as reclaim,
-    machine_room as room, machine_sign_in as sign_in, machine_sign_in_page as sign_in_page,
-    machine_sizes as sizes, machine_sleep as sleep, machine_snapshots as snapshots,
-    machine_spending_limit as spending_limit, machine_start as starting,
+    machine_identity as identity, machine_kind as kind, machine_looks as looks,
+    machine_notices as notices, machine_offers as offers, machine_projects as projects,
+    machine_reclaim as reclaim, machine_room as room, machine_sign_in as sign_in,
+    machine_sign_in_page as sign_in_page, machine_sizes as sizes, machine_sleep as sleep,
+    machine_snapshots as snapshots, machine_spending_limit as spending_limit,
+    machine_start as starting,
 };
 
 /// The contract of services that keep files for machines, generated from `bpdl/file-store.bpdl`.
@@ -232,6 +234,11 @@ mod tests {
             "machine-looks",
             crate::looks::SERVICE_CONTRACT,
             "37e7c79da1b7962576856c5df25a259e36c78427442068d1793dd3a2683a8abd",
+        ),
+        (
+            "machine-identity",
+            crate::identity::SERVICE_CONTRACT,
+            "b3115b2adcc741d29ab1de2d0b824a6f7a2a983600f27bd730842ff0b1eca2bc",
         ),
         (
             "machine-projects",

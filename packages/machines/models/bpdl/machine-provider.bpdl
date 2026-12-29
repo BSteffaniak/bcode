@@ -776,6 +776,22 @@ interface machine-looks {
     command may-look(request: machine-provider.machine-request) -> look-answer;
 }
 
+/// Which computer a machine is, where its identifier does not tell: it may be made of a name that the user
+/// gives to another computer later. What the user said of the first, such as that nobody else gets at it,
+/// does not hold for the second.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-identity {
+    record identity {
+        /// One line that is another one for another computer, such as its address. It is only compared,
+        /// and has no secret in it.
+        identity: string,
+    }
+
+    /// Answered without reaching the computer.
+    command identify(request: machine-provider.machine-request) -> identity;
+}
+
 /// Projects that the service itself puts on a machine, so that nobody clones them again. Only finished
 /// checkouts are listed: one that is still being cloned would be taken for the whole project.
 @capability(MACHINES)

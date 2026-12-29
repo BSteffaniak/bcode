@@ -16,6 +16,16 @@ const NOT_FOUND: &str = "machine_not_found";
 /// Keeps these identifiers apart from other providers'.
 const ID_PREFIX: &str = "ssh-";
 
+/// What `ssh -G` calls the settings that lead to one computer, and to one account there.
+const PLACE: [&str; 6] = [
+    "hostname",
+    "hostkeyalias",
+    "port",
+    "proxycommand",
+    "proxyjump",
+    "user",
+];
+
 /// Why an operation failed.
 #[derive(Debug)]
 pub struct Failure {
@@ -180,6 +190,31 @@ impl Ssh {
         Ok(self.connection(computer).command(terminal))
     }
 
+    /// Where its name leads now, which the identifier does not say. A computer that shows another key at
+    /// the same place is refused by `ssh` itself.
+    pub fn identity(&self, saved: &Path, id: &str) -> Result<String, Failure> {
+        let computers = load(saved)?;
+        let address = &find(&computers, id)?.address;
+        // An address may be a name in the user's configuration, which can be given another place.
+        let settings = Command::new(&self.program)
+            .args(["-G", "--", address])
+            .stdin(Stdio::null())
+            .output();
+        let settings = settings.ok().filter(|output| output.status.success());
+        let settings = settings.map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
+        let settings = settings.unwrap_or_default();
+        let is_place = |line: &&str| {
+            let name = line.split(' ').next().unwrap_or_default();
+            PLACE.iter().any(|one| name.eq_ignore_ascii_case(one))
+        };
+        let place: Vec<_> = settings.lines().filter(is_place).collect();
+        Ok(if place.is_empty() {
+            address.clone()
+        } else {
+            place.join(" ").replace(char::is_control, " ")
+        })
+    }
+
     fn connection(&self, computer: &Computer) -> Connection {
         Connection::new(&self.program, &computer.address)
     }
@@ -321,6 +356,10 @@ mod tests {
     /// An `ssh` that logs its arguments. `off` and `locked` refuse; others run the command.
     const SSH: &str = r#"#!/bin/sh
 echo "$*" >>"$0.log"
+if [ "$1" = -G ]; then
+    [ ! -e "$0.config" ] || { echo "user me"; cat "$0.config"; exit; }
+    exit 1
+fi
 while [ "$1" != -- ] && [ $# -gt 1 ]; do shift; done
 case "$2" in
 off) echo "warning" >&2; echo "ssh: connect to host off port 22: Operation timed out" >&2; exit 255;;
@@ -402,7 +441,8 @@ esac
             .with_offers(&plugin)
             .with_kind(&plugin)
             .with_account(&plugin)
-            .with_care(&plugin);
+            .with_care(&plugin)
+            .with_identity(&plugin);
         let given = Given {
             running: "ssh-one",
             stopped: None,
@@ -430,6 +470,37 @@ esac
             ["three", "two"]
         );
         assert_eq!(ssh.check(&saved).expect("check").problems, [""; 0]);
+    }
+
+    #[test]
+    fn a_name_for_another_computer_is_told_apart() {
+        let (ssh, directory, saved) = fake();
+        let add = |address| {
+            let _ = ssh.remove(&saved, "ssh-desk");
+            ssh.add(&saved, &request("desk", Some(address)))
+                .expect("added");
+            ssh.identity(&saved, "ssh-desk").expect("identity")
+        };
+        // An `ssh` that does not tell more.
+        let mine = add("me@box");
+        assert_ne!(add("friend@lap"), mine);
+        assert_eq!(add("me@box"), mine);
+        // A name in its configuration that leads elsewhere now.
+        let config = directory.path().join("ssh.config");
+        let mut places = Vec::new();
+        for host in ["box", "lap"] {
+            let config_text = format!("hostname {host}\ncompression no\nport 22\n");
+            std::fs::write(&config, config_text).expect("configuration");
+            places.push(ssh.identity(&saved, "ssh-desk").expect("identity"));
+        }
+        assert_eq!(
+            places,
+            [
+                "user me hostname box port 22",
+                "user me hostname lap port 22"
+            ]
+        );
+        assert!(ssh.identity(&saved, "ssh-gone").is_err());
     }
 
     #[test]

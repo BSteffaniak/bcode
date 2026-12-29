@@ -32,6 +32,12 @@ description  = "Whether machines are private and kept"
 interface_id = "machine-kind/v1"
 name         = "SSH Kind of Machines"
 
+[[services]]
+class        = "service"
+description  = "Which computer a name stands for"
+interface_id = "machine-identity/v1"
+name         = "SSH Identity"
+
 [concurrency]
 max  = 8
 type = "limited"

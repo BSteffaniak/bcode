@@ -27,6 +27,7 @@ bundled ones do.
 | `machine-kind/v1` | Whether machines are private and kept, and what speaks against credentials there. |
 | `machine-notices/v1` | What to know before a machine is made, such as which secrets of the account it gets. |
 | `machine-looks/v1` | Whether a machine may be looked at when nobody asked for it. |
+| `machine-identity/v1` | Which computer a machine is, where its identifier is made of a name that another one may get. |
 | `machine-sign-in-page/v1` | The page that a sign-in leads to, so that its address is there where no browser opens. |
 | `machine-projects/v1` | The projects that the service itself puts on a machine, with their directories, so that nobody clones them again. |
 | `machine-spending-limit/v1` | A limit at the service itself, which stops what would cost money: a question that leads the user to it, and a look whether it is set. |
@@ -75,7 +76,7 @@ always asks, and stopping then asks too and says that the losses are not known.
 
 Some things are told by serving their interface alone and have no ability: `machine-allowances/v1`,
 `machine-sign-in/v1`, `machine-sleep/v1`, `machine-sizes/v1`, `machine-room/v1`, `machine-attempts/v1`,
-`machine-notices/v1`, `machine-looks/v1`, `machine-projects/v1`, `machine-sign-in-page/v1`,
+`machine-notices/v1`, `machine-looks/v1`, `machine-identity/v1`, `machine-projects/v1`, `machine-sign-in-page/v1`,
 `machine-spending-limit/v1`, `machine-start/v1` and `machine-reclaim/v1`.
 Where the service does not tell something, leave it out rather than guess: what is absent is not known.
 

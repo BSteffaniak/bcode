@@ -6,10 +6,10 @@
 mod ssh;
 
 use bcode_machine_models::{
-    AccountCheck, KeptMachines, KindOfMachines, LogRequest, Machine, MachineCommand,
+    AccountCheck, Identity, KeptMachines, KindOfMachines, LogRequest, Machine, MachineCommand,
     MachineCommandRequest, MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList,
     MachineLog, MachineProviderInfo, MachineRequest, MachineUsage, Offers, RenameRequest,
-    SignInRequest, SignedOut, account, care, contract, kind, offers,
+    SignInRequest, SignedOut, account, care, contract, identity, kind, offers,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::{
@@ -47,6 +47,7 @@ impl Plugin for SshPlugin {
         d.provide::<dyn offers::v1::MachineOffers>();
         d.provide::<dyn account::v1::MachineAccount>();
         d.provide::<dyn care::v1::MachineCare>();
+        d.provide::<dyn identity::v1::MachineIdentity>();
     }
 }
 
@@ -207,6 +208,19 @@ impl kind::v1::MachineKind for SshPlugin {
     }
 }
 
+impl identity::v1::MachineIdentity for SshPlugin {
+    fn identify(
+        &self,
+        _cx: &Call,
+        request: MachineRequest,
+    ) -> impl Future<Output = author::Result<Identity>> + Send {
+        ready(self.with(|ssh, saved| {
+            let identity = ssh.identity(saved, &request.id)?;
+            Ok(Identity { identity })
+        }))
+    }
+}
+
 bcode_plugin_sdk::declared_plugin!(
     SshPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
@@ -225,6 +239,10 @@ bcode_plugin_sdk::declared_plugin!(
         ),
         (
             account::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            identity::SERVICE_DESCRIPTOR,
             bcode_machine_models::bpdl::SERVICE_PACKAGES
         ),
         (

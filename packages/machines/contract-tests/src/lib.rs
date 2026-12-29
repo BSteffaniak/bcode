@@ -14,8 +14,8 @@ use bcode_machine_models::{
     MachineProviderInfo, MachineRequest, MachineState, NoticeRequest, Offered, Offers,
     RenameRequest, SignInRequest, SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest,
     StartRequest, account, actions, allowances, attempts, care, contract, credential, entries,
-    kind, looks, notices, offers, projects, reclaim, room, sign_in, sign_in_page, sizes, sleep,
-    snapshots, spending_limit, starting,
+    identity, kind, looks, notices, offers, projects, reclaim, room, sign_in, sign_in_page, sizes,
+    sleep, snapshots, spending_limit, starting,
 };
 use bmux_plugin_sdk::author::Error;
 use std::{collections::BTreeSet, fmt::Debug, sync::Arc};
@@ -42,6 +42,7 @@ pub struct Provider {
     attempts: Option<attempts::v1::Client>,
     notices: Option<notices::v1::Client>,
     looks: Option<looks::v1::Client>,
+    identity: Option<identity::v1::Client>,
     spending_limit: Option<spending_limit::v1::Client>,
     sign_in_page: Option<sign_in_page::v1::Client>,
     projects: Option<projects::v1::Client>,
@@ -70,6 +71,7 @@ impl Provider {
             attempts: None,
             notices: None,
             looks: None,
+            identity: None,
             spending_limit: None,
             sign_in_page: None,
             projects: None,
@@ -204,6 +206,13 @@ impl Provider {
     #[must_use]
     pub fn with_looks<P: looks::v1::MachineLooks>(mut self, plugin: &Arc<P>) -> Self {
         self.looks = Some(looks::v1::Client::direct(plugin.clone()));
+        self
+    }
+
+    /// It tells which computers its machines are.
+    #[must_use]
+    pub fn with_identity<P: identity::v1::MachineIdentity>(mut self, plugin: &Arc<P>) -> Self {
+        self.identity = Some(identity::v1::Client::direct(plugin.clone()));
         self
     }
 
@@ -391,6 +400,7 @@ fn interfaces(provider: &Provider, offered: Offered<'_>) {
         (attempts::INTERFACE_ID_STR, provider.attempts.is_some()),
         (notices::INTERFACE_ID_STR, provider.notices.is_some()),
         (looks::INTERFACE_ID_STR, provider.looks.is_some()),
+        (identity::INTERFACE_ID_STR, provider.identity.is_some()),
         (
             spending_limit::INTERFACE_ID_STR,
             provider.spending_limit.is_some(),
