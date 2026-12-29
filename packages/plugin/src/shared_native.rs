@@ -14,6 +14,8 @@ mod admission;
 mod blocking;
 #[path = "runtime_native_lifecycle.rs"]
 mod lifecycle;
+#[path = "runtime_native_loaded.rs"]
+mod loaded;
 use lifecycle::{Ledger, Phase, StepKind};
 
 /// Wake target for one polled native operation.
@@ -273,24 +275,12 @@ impl SharedNative {
     pub(super) fn load_component(
         path: &std::path::Path,
         manifest: &PluginManifest,
-        host: crate::SharedActivationContext,
+        mut host: crate::SharedActivationContext,
         role: bmux_plugin_sdk::definition::ComponentRole,
     ) -> Result<Self, PluginLoadError> {
         host.validate(&manifest.id)?;
-        // A dynamic artifact's plug-rt binds to the reactor current at load time.
-        // Bind it to this activation's selected lifecycle reactor, never to
-        // whichever runtime the caller happens to be polled on.
-        let reactor = host.driver.runtime_handle();
-        let entered = reactor.enter();
-        // SAFETY: Product native loading is explicitly trusted, as with the prior loader.
-        let artifact = unsafe { bmux_plugin::NativePluginLoader::load_definition_artifact(path) }
-            .map_err(|failure| PluginLoadError::NativeLibraryLoad {
-                plugin_id: manifest.id.clone(),
-                path: path.to_path_buf(),
-                details: failure.to_string(),
-            });
-        drop(entered);
-        let artifact = artifact?;
+        let (artifact, driver) = loaded::artifact(path, manifest, &host.driver)?;
+        host.driver = driver;
         if artifact.metadata().plugin_id != manifest.id {
             return Err(PluginLoadError::ManifestIdMismatch {
                 file_id: manifest.id.clone(),
