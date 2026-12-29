@@ -159,19 +159,33 @@ fn whoever_cancels_ends_the_command_there() {
 }
 
 /// `script` gives it a terminal, in the foreground of which it runs with all that it starts.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn an_interrupt_in_a_terminal_reaches_the_command_once() {
-    // For it alone, or by the key, which the terminal sends to `bmux` as well.
-    for is_key in [false, true] {
+    // By the key, which the terminal sends to `bmux` as well, or for it alone, which only Linux tells.
+    let ways: &[bool] = if cfg!(target_os = "linux") {
+        &[true, false]
+    } else {
+        &[true]
+    };
+    for &is_key in ways {
         let fake = Fake::new(&[]);
         let line = format!(
             "echo $$ >'{}'; exec '{}' --exact tests::reaching::stands_for_the_program --nocapture --quiet",
             fake.path("pid").display(),
             std::env::current_exe().expect("this program").display()
         );
-        let mut terminal = Command::new("script")
-            .args(["-qec", &line, "/dev/null"])
+        let mut terminal = Command::new(if cfg!(target_os = "macos") {
+            "/usr/bin/script"
+        } else {
+            "script"
+        });
+        if cfg!(target_os = "macos") {
+            terminal.args(["-q", "/dev/null", "sh", "-c", &line]);
+        } else {
+            terminal.args(["-qec", &line, "/dev/null"]);
+        }
+        let mut terminal = terminal
             .env(PROGRAM, fake.program())
             .env(HOST, "desk")
             .env(LINE, long(&fake))

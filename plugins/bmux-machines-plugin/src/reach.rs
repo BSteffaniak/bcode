@@ -239,13 +239,15 @@ rm -rf "$2""#;
         }
     }
 
-    /// Every interrupt, with whether a process sent it.
+    /// Every interrupt, with whether a process sent it. Only Linux tells: macOS names a sender for the
+    /// key too, so there each counts as the terminal's, and none reaches `bmux` twice.
     fn interrupts() -> Option<UnboundedReceiver<bool>> {
         let mut signals = SignalsInfo::<WithOrigin>::new([SIGINT]).ok()?;
         let (sender, interrupts) = unbounded_channel();
         std::thread::spawn(move || {
             for origin in signals.forever() {
-                let was_sent = origin.process.is_some_and(|sender| sender.pid > 0);
+                let was_sent = cfg!(target_os = "linux")
+                    && origin.process.is_some_and(|sender| sender.pid > 0);
                 if sender.send(was_sent).is_err() {
                     return;
                 }
