@@ -291,7 +291,13 @@ pub async fn forget(providers: &Providers<'_>, name: &str) -> Result<(), String>
     write(name, &kept)?;
     consent::forbid(name)?;
     // A command that was killed may have left one where it was packed.
-    packing::sweep().map_err(|error| format!("could not clear up private files: {error}"))?;
+    let mut failed = match packing::sweep() {
+        Ok((_, stays)) => stays,
+        Err(error) => vec![error.to_string()],
+    };
+    for error in &mut failed {
+        *error = format!("a private file of this computer may still have it: {error}");
+    }
     println!("{name} is not kept here any more. It stays valid until you end it at its service");
     // Also those whose name nobody noted.
     let mut have: Vec<_> = record::all_still_there()
@@ -308,7 +314,7 @@ pub async fn forget(providers: &Providers<'_>, name: &str) -> Result<(), String>
     for problem in answers.problems() {
         eprintln!("{problem}");
     }
-    let (mut failed, mut later) = (Vec::new(), BTreeSet::new());
+    let mut later = BTreeSet::new();
     for (provider, machine) in &answers.machines {
         let has = |(known, _): &(record::Known, _)| known.is_of(provider) && known.id == machine.id;
         let Some(at) = have.iter().position(has) else {

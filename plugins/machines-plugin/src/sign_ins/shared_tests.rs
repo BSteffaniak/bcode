@@ -170,10 +170,23 @@ async fn a_machine_with_its_own_that_ended_is_asked_before_that_is_replaced() {
     let packed = ".config/bcode/machine/sign-ins/agent-key";
     assert!(!there.fleet.home("api").join(packed).exists());
 
+    // When the other one cannot be placed, it has its own again, and signs in there instead.
+    there.fleet.program("api", "cp", "#!/bin/sh\nexit 1\n");
+    there.task("api", Some("y\n")).await;
+    let old = there.fleet.home("api").join(".agent/key.before-bcode");
+    assert!(!old.exists() && There::copies().is_empty());
+    let signed_in = there.fleet.home("api").join(".signed-in");
+    std::fs::remove_file(signed_in).expect("it was asked");
+    there.fleet.write("api", ".agent/key", "ended");
+    there.fleet.program(
+        "api",
+        "cp",
+        "#!/bin/sh\nPATH=/usr/bin:/bin exec cp \"$@\"\n",
+    );
+
     there.task("api", Some("y\n")).await;
     assert_eq!(there.key("api"), there.key("web"));
     assert_eq!(There::copies(), ["api".to_owned()].into());
-    let old = there.fleet.home("api").join(".agent/key.before-bcode");
     assert_eq!(std::fs::read_to_string(old).expect("old"), "ended");
     assert!(!there.fleet.home("api").join(".signed-in").exists());
 }
@@ -184,11 +197,19 @@ async fn nothing_is_placed_while_a_machine_cannot_tell_whether_somebody_is_in() 
     let words = ["sign-in", "web", "agent"];
     assert_eq!(there.does(&words, Some("y\n")).await, Ok(()));
     there.agent = Agent::shared(SIGNS_IN, "exit 3", "$HOME/.agent/key");
-    there.task("api", None).await;
-    assert_eq!(there.key("api"), None);
+    let told = || {
+        let mut all = record::all().into_iter();
+        all.any(|(_, record)| record.told_to_set_up.contains("agent-key"))
+    };
+    for _ in 0..2 {
+        there.task("api", None).await;
+        assert_eq!(there.key("api"), None);
+        assert!(told(), "once is enough");
+    }
     there.agent = agent();
     there.task("api", None).await;
     assert!(there.key("api").is_some());
+    assert!(!told());
 }
 
 #[tokio::test]

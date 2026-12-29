@@ -250,24 +250,14 @@ impl Bringing {
                 }
                 continue;
             }
-            record.told_to_set_up.remove(&told.name);
             // Where somebody signed in, that is what its agent uses.
-            if before.is_none() && planned.found.shared == Shared::Kept {
-                match signed(provider, machine, &planned.found).await {
-                    Ok(Signed::Out) => {}
-                    Ok(Signed::In) => continue,
-                    // Without a check nobody ever knows more.
-                    _ if matches!(planned.found.check(provider).await, Ok(None)) => {}
-                    _ => {
-                        tell(&format!(
-                            "{}: it could not be told whether somebody is signed in there, so the one \
-                             that your private machines share was not placed. The next use tries again",
-                            told.title
-                        ));
-                        continue;
-                    }
-                }
+            if before.is_none()
+                && planned.found.shared == Shared::Kept
+                && !is_free(provider, machine, record, &planned.found, again).await
+            {
+                continue;
             }
+            record.told_to_set_up.remove(&told.name);
             match give(provider, machine, record, planned).await {
                 Ok(None) => {}
                 Ok(Some(path)) => drop(self.theirs().insert(told.name.clone(), path)),
@@ -499,6 +489,44 @@ impl Bringing {
         });
         lines.collect()
     }
+}
+
+/// Whether nobody is signed in there, so that the one that machines share can be placed. When its program
+/// there does not say, as one that is missing, that is told once, and each time that a machine is set up
+/// `again`.
+async fn is_free(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    record: &mut Record,
+    found: &found::Found,
+    again: bool,
+) -> bool {
+    let (name, title) = (&found.told.name, &found.told.title);
+    let why = match signed(provider, machine, found).await {
+        Ok(Signed::Out) => return true,
+        Ok(Signed::In) => {
+            record.told_to_set_up.remove(name);
+            return false;
+        }
+        // Without a check nobody ever knows more.
+        _ if matches!(found.check(provider).await, Ok(None)) => return true,
+        Ok(Signed::Unknown) => {
+            if !record.told_to_set_up.insert(name.clone()) && !again {
+                return false;
+            }
+            "its program there does not say whether somebody is signed in".to_owned()
+        }
+        Err(error) => format!(
+            "it could not be told whether somebody is signed in there: {}",
+            crate::cli::printable(&error)
+        ),
+    };
+    eprintln!(
+        "{}: {title}: {why}. So the one that your private machines share was not placed; each use tries \
+         again",
+        machine.name
+    );
+    false
 }
 
 /// Place one, and note it before, so that it is known whatever happens. When that fails, the machine

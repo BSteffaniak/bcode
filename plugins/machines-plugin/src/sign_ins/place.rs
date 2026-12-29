@@ -39,6 +39,8 @@ const SCRIPT: &str = "run() { SIGN_IN_DIRECTORY=\"$d/$n/files\" \
 const STAYS: &str = "--- stays: ";
 /// Goes before the path of a file that is somebody's own, so that nothing was placed there.
 const THEIRS: &str = "--- theirs: ";
+/// Goes before the new path of a file that was set aside.
+const ASIDE: &str = "--- aside: ";
 
 /// Takes back the sign-in `$n`, when it is there. Its script lists what stays.
 const TAKE_BACK: &str = "if [ -d \"$d/$n\" ]; then if [ -e \"$d/$n/remove\" ]; then run remove; fi; \
@@ -409,16 +411,33 @@ pub async fn let_go(provider: &Provider<'_>, machine: &Machine, name: &str) -> R
         .map(drop)
 }
 
-/// Give a file there that is somebody's own another name beside it.
+/// Give a file there that is somebody's own another name beside it, and return its new path.
 pub async fn set_aside(
     provider: &Provider<'_>,
     machine: &Machine,
     path: &str,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let command = format!(
         "set -e; p={}; n=; while [ -e \"$p.before-bcode$n\" ] || [ -L \"$p.before-bcode$n\" ]; do \
-         n=$((${{n:-1}} + 1)); done; mv \"$p\" \"$p.before-bcode$n\"",
+         n=$((${{n:-1}} + 1)); done; mv \"$p\" \"$p.before-bcode$n\"; echo \"{ASIDE}$p.before-bcode$n\"",
         quote(path)
+    );
+    let answer = remote(provider, machine, &login(&command), &[]).await?;
+    let aside = after(&answer, ASIDE).map(str::to_owned);
+    aside.ok_or_else(|| "unexpected output from the machine".to_owned())
+}
+
+/// Have a file that was set `aside` be at its `path` again, unless there is another one now.
+pub async fn put_back(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    aside: &str,
+    path: &str,
+) -> Result<(), String> {
+    let command = format!(
+        "p={}; if [ -e \"$p\" ] || [ -L \"$p\" ]; then exit 1; fi; mv {} \"$p\"",
+        quote(path),
+        quote(aside)
     );
     remote(provider, machine, &login(&command), &[])
         .await

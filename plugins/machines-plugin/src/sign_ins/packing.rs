@@ -21,23 +21,33 @@ fn all() -> PathBuf {
 }
 
 /// Delete those of commands that were killed, unless another command uses one now. Returns the lock,
-/// in which everybody who uses one has a share.
-pub fn sweep() -> std::io::Result<File> {
+/// in which everybody who uses one has a share, and what could not be deleted, with the reason.
+pub fn sweep() -> std::io::Result<(File, Vec<String>)> {
     bcode_confined_fs::create_private_dir_all(&all())?;
     let lock = File::create(record::directory().join("packing.lock"))?;
+    let mut stays = Vec::new();
     if lock.try_lock().is_ok() {
         for left in std::fs::read_dir(all())?.flatten() {
-            std::fs::remove_dir_all(left.path())?;
+            let path = left.path();
+            let gone = if left.file_type().is_ok_and(|kind| kind.is_dir()) {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            if let Err(error) = gone {
+                stays.push(format!("{}: {error}", path.display()));
+            }
         }
         lock.unlock()?;
     }
-    Ok(lock)
+    Ok((lock, stays))
 }
 
 impl Private {
     /// A new one.
     pub fn new() -> std::io::Result<Self> {
-        let lock = sweep()?;
+        // What stays of others is in the way of nothing here.
+        let (lock, _) = sweep()?;
         lock.lock_shared()?;
         let used = Locked::new(lock);
         // Only its user can read it.
@@ -71,5 +81,33 @@ mod tests {
         assert!(paths.iter().all(|path| !path.exists()));
         drop(sweep().expect("swept"));
         assert!(!left.exists(), "nobody used any");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_cannot_be_deleted_is_told_and_stops_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        drop(Private::new().expect("first"));
+        std::fs::write(all().join(".DS_Store"), "x").expect("file");
+        let left = all().join("left");
+        std::fs::create_dir_all(left.join("in")).expect("left");
+        std::fs::write(left.join("in/key"), "secret").expect("key");
+        let mode = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(left.join("in"), mode).expect("mode");
+        };
+        mode(0o500);
+        // Whoever may do everything can delete it.
+        let is_root = std::fs::write(left.join("in/new"), "").is_ok();
+        let new = Private::new().expect("another one");
+        assert!(new.path().exists() && !all().join(".DS_Store").exists());
+        drop(new);
+        let (_, stays) = sweep().expect("swept");
+        assert_eq!(stays.len(), usize::from(!is_root), "{stays:?}");
+        assert!(is_root || stays[0].contains("packing/left"));
+        if !is_root {
+            mode(0o700);
+        }
+        assert_eq!(sweep().expect("swept").1, Vec::<String>::new());
     }
 }

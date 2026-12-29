@@ -170,13 +170,19 @@ async fn replace(
         return Ok(false);
     }
     let mut record = record::load(&provider.info.provider_id, machine).unwrap_or_default();
-    place::set_aside(provider, machine, own).await?;
+    let aside = place::set_aside(provider, machine, own).await?;
     let planned = Planned {
         found: found.clone(),
         way: Way::Copy,
         broker: None,
     };
-    bring::give(provider, machine, &mut record, &planned).await?;
+    if let Err(error) = bring::give(provider, machine, &mut record, &planned).await {
+        let back = place::put_back(provider, machine, &aside, own).await;
+        return Err(match back {
+            Ok(()) => format!("{error}. Its own file is in its place again"),
+            Err(_) => format!("{error}. Its own file is now {}", printable(&aside)),
+        });
+    }
     let is_in = signed(provider, machine, found).await? == Signed::In;
     if is_in {
         eprintln!("{name}: signed in ({})", found.told.title);
