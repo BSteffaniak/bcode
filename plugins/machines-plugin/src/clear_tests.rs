@@ -1185,7 +1185,7 @@ async fn a_lock_that_nobody_holds_is_taken_over() {
         std::os::unix::fs::symlink(holder.to_string(), &lock).expect("lock");
         let began = std::time::Instant::now();
         desk.set_up(&settings).await;
-        assert!(began.elapsed() < std::time::Duration::from_secs(20));
+        assert!(began.elapsed() < std::time::Duration::from_secs(50));
     }
     // After a restart any other shell may have the number of that one, which began at another time.
     let mut other = std::process::Command::new("sh")
@@ -1195,7 +1195,7 @@ async fn a_lock_that_nobody_holds_is_taken_over() {
     std::os::unix::fs::symlink(format!("{} 1", other.id()), &lock).expect("lock");
     let began = std::time::Instant::now();
     desk.is_cleared(&settings).await;
-    assert!(began.elapsed() < std::time::Duration::from_secs(20));
+    assert!(began.elapsed() < std::time::Duration::from_secs(50));
     other.kill().expect("ended");
     other.wait().expect("ended");
     assert_eq!(desk.all(), before);

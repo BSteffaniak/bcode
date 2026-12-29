@@ -10,7 +10,8 @@ const TOLD: &str = r#"#!/bin/sh
 case "$1" in
 send) if [ -e "$HOME/mute" ]; then exit 1; fi
     { echo "> $2 ${4:-}"; cat; echo; } >>"$HOME/sent"; exit ;;
-cancel) sed -i "s/^$2 running/$2 idle/" "$HOME/states"; exit ;;
+cancel) sed "s/^$2 running/$2 idle/" "$HOME/states" >"$HOME/states.$$"
+    mv "$HOME/states.$$" "$HOME/states"; exit ;;
 esac
 "#;
 

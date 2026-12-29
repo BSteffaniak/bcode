@@ -33,11 +33,13 @@ case "$1 $2 $4" in
         printf '{"parent_id":%s,"id":"%s","updated_at_ms":1}\n' "$parent" "$id"
     done <"$HOME/states" ;;
 "session activity "*)
-    sed -n "s/^$3 \([a-z_]*\).*/$3\t[\"\1\"]/p" "$HOME/states"
+    while read -r id state _; do
+        [ "$id" != "$3" ] || printf '%s\t["%s"]\n' "$id" "$state"
+    done <"$HOME/states"
     [ "${4:-}" = --children ] || exit 0
     # One on each page.
-    sed -n "s/^\([^ ]*\) \([a-z_]*\) $3$/\1 \2/p" "$HOME/states" | sort >"$HOME/children"
-    [ -z "${8:-}" ] || sed -i "0,/^$8 /d" "$HOME/children"
+    sed -n "s/^\([^ ]*\) \([a-z_]*\) $3$/\1 \2/p" "$HOME/states" | sort |
+        awk -v after="${8:-}" 'after == "" || is_past; $1 == after { is_past = 1 }' >"$HOME/children"
     read -r id state <"$HOME/children" || exit 0
     printf '%s\t["%s"]\n' "$id" "$state"
     if [ "$(wc -l <"$HOME/children")" -gt 1 ]; then next=$id; else next=none; fi

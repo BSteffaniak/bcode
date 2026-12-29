@@ -903,22 +903,24 @@ mod tests {
     #[test]
     fn a_command_that_cannot_be_read_there_fails() {
         let directory = tempfile::tempdir().expect("directory");
-        let status = std::process::Command::new("/bin/sh")
-            .args(["-c", &login("exit 0")])
-            .env("SHELL", "/bin/sh")
-            .env("PATH", directory.path())
-            .stderr(Stdio::null())
-            .status();
-        assert!(!status.expect("shell").success());
+        // A login shell of macOS adds the system's programs before it reads this.
+        let path = format!("PATH='{}'; export PATH\n", directory.path().display());
+        std::fs::write(directory.path().join(".profile"), path).expect("profile");
+        let is_done = || {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", &login("exit 0")])
+                .env("SHELL", "/bin/sh")
+                .env("HOME", directory.path())
+                .env("PATH", directory.path())
+                .stderr(Stdio::null())
+                .status()
+                .expect("shell")
+                .success()
+        };
+        assert!(!is_done());
         // The same with a shell but no `base64`.
         std::os::unix::fs::symlink("/bin/sh", directory.path().join("sh")).expect("shell");
-        let status = std::process::Command::new("/bin/sh")
-            .args(["-c", &login("exit 0")])
-            .env("SHELL", "/bin/sh")
-            .env("PATH", directory.path())
-            .stderr(Stdio::null())
-            .status();
-        assert!(!status.expect("shell").success());
+        assert!(!is_done());
     }
 
     #[test]

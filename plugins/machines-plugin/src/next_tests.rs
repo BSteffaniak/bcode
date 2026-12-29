@@ -27,8 +27,11 @@ case "$1 $2" in
     while read -r id state; do
         printf '{"parent_id":null,"id":"%s","updated_at_ms":1000}\n' "$id"
     done <"$HOME/states" ;;
-"session activity") sed -n "s/^$3 \(.*\)/$3\t[\"\1\"]/p" "$HOME/states" ;;
-"cancel "*) sed -i "/^$2 /d" "$HOME/states" ;;
+"session activity")
+    while read -r id state; do
+        [ "$id" != "$3" ] || printf '%s\t["%s"]\n' "$id" "$state"
+    done <"$HOME/states" ;;
+"cancel "*) sed "/^$2 /d" "$HOME/states" >"$HOME/states.$$" && mv "$HOME/states.$$" "$HOME/states" ;;
 "send "*) [ ! -e "$HOME/mute" ] || exit 1
     text=$(cat); echo "$2" >>"$HOME/sent"; echo "$2 $text" >>"$HOME/said" ;;
 esac
