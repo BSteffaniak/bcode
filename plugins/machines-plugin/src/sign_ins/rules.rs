@@ -152,6 +152,21 @@ pub fn settle(rules: &BTreeMap<String, Rule>, name: &str, as_usual: bool) -> Set
     }
 }
 
+/// The rule for a sign-in that was made on a machine and that the user's private machines share. That is
+/// what the user agreed to, so that only a rule of its own lets other machines have it.
+pub fn settle_shared(rules: &BTreeMap<String, Rule>, name: &str, as_usual: bool) -> Settled {
+    let mut settled = settle(rules, name, as_usual);
+    if !names_machines(rules, name) {
+        settled.copy_to = vec![Trait::Private];
+    }
+    settled
+}
+
+/// Whether the user chose for this sign-in alone which machines get a copy.
+pub fn names_machines(rules: &BTreeMap<String, Rule>, name: &str) -> bool {
+    rules.get(name).is_some_and(|rule| rule.copy_to.is_some())
+}
+
 /// What a machine gets of one sign-in.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Choice {

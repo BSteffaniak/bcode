@@ -1,7 +1,8 @@
 //! Which sign-ins one machine gets, by the rules, before anything is sent.
 use super::{
     found::{All, Found},
-    rules::{Choice, Rule, Way, choose, gives_nothing, settle},
+    rules::{Choice, Rule, Way, choose, gives_nothing, names_machines, settle, settle_shared},
+    shared::Shared,
     there,
 };
 use crate::{
@@ -98,7 +99,12 @@ pub fn plan(
         if Slot::of(&told.name).is_some() {
             continue;
         }
-        let rule = settle(&rules, &told.name, config.signs_in());
+        let is_shared = found.shared == Shared::Kept;
+        let rule = if is_shared {
+            settle_shared(&rules, &told.name, config.signs_in())
+        } else {
+            settle(&rules, &told.name, config.signs_in())
+        };
         let is_for_agent = told.harnesses.iter().any(|one| harnesses.contains(one));
         let is_used = is_for_agent || told.harnesses.is_empty() || rule.is_named();
         let broker = (config.broker.as_ref()).and_then(|broker| broker.credential(&told.name));
@@ -110,13 +116,16 @@ pub fn plan(
             Way::Token => false,
             Way::Copy => is_used && signed_in,
         });
+        // Nobody can say now whether a machine is private, and a rule for all does not do for this one.
+        let is_unsure = is_shared && limits.is_unsure() && !names_machines(&rules, &told.name);
+        let lets = |way| limits.lets(&told.name, way) && !(is_unsure && way == Way::Copy);
         let mut choice = choose(&rule, &offers, kind, broker.is_some());
         if let Choice::Use(way) = choice
-            && !limits.lets(&told.name, way)
+            && !lets(way)
         {
             let held = limits.hold(&told.name, &told.title, way);
             plan.held.insert(told.name.clone(), held);
-            offers.retain(|offer| limits.lets(&told.name, offer.way.into()));
+            offers.retain(|offer| lets(offer.way.into()));
             choice = choose(&rule, &offers, kind, broker.is_some());
         }
         match choice {
@@ -135,6 +144,13 @@ pub fn plan(
                     name: told.name.clone(),
                     title: told.title.clone(),
                     why: match told.state {
+                        _ if is_shared && !rule.copies_to(kind) => {
+                            "others may get at this machine, so it does not get the one that your \
+                             private machines share"
+                                .to_owned()
+                        }
+                        // Whether somebody is signed in on this computer does not matter.
+                        _ if is_shared => why,
                         // It can only be used where it was made.
                         _ if told.ways.is_empty() && told.reason.is_some() => {
                             told.reason.clone().unwrap_or(why)

@@ -4,8 +4,8 @@ use super::{
     found::{self, All, Program},
     place::{self, Works},
     plan::{Fix, Left, Plan, plan, rules_for},
-    rules::{Rule, Way, settle},
-    shared::Shared,
+    rules::{Rule, Way, settle, settle_shared},
+    shared::{self, Shared},
     there::{Signed, ToOffer, signed},
 };
 use crate::{
@@ -305,7 +305,12 @@ impl Bringing {
         let (Some((rules, as_usual)), Some(way)) = (&self.rules, placed.way) else {
             return false;
         };
-        let rule = settle(rules, name, *as_usual);
+        // Also when its plugin is not there to say so.
+        let rule = if placed.way == Some(Way::Copy) && shared::is_kept(name) {
+            settle_shared(rules, name, *as_usual)
+        } else {
+            settle(rules, name, *as_usual)
+        };
         if !rule.ways().contains(&way) {
             return true;
         }

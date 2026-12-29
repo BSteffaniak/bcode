@@ -23,6 +23,8 @@ const NAMES: [&str; 3] = ["web", "api", "off"];
 struct There {
     agent: Agent,
     fleet: Fleet,
+    /// More of the user's settings.
+    rules: &'static str,
     _directory: tempfile::TempDir,
 }
 
@@ -41,6 +43,7 @@ impl There {
         let there = Self {
             agent,
             fleet,
+            rules: "",
             _directory: directory,
         };
         let both = there.both();
@@ -69,7 +72,8 @@ impl There {
         providers.lets_sign_in = typed.is_some();
         providers.offers_there = typed.is_some();
         ANSWER.set(typed);
-        let settings = Settings::of("github = \"none\"\nclaude = \"none\"");
+        let settings = format!("github = \"none\"\nclaude = \"none\"\n{}", self.rules);
+        let settings = Settings::of(&settings);
         let done = exits_on(&providers, &settings, words).await;
         ANSWER.set(None);
         done.map(drop)
@@ -178,6 +182,32 @@ async fn nothing_is_taken_from_a_machine_that_others_can_get_at() {
     let error = error.await.expect_err("shared");
     assert!(error.contains("others may get at it"), "{error}");
     assert!(!file("agent-key").exists());
+}
+
+#[tokio::test]
+async fn a_rule_for_all_sign_ins_sends_it_to_no_machine_that_others_can_get_at() {
+    let mut there = There::new(agent(), true).await;
+    let words = ["sign-in", "web", "agent"];
+    assert_eq!(there.does(&words, Some("y\n")).await, Ok(()));
+    there.task("api", None).await;
+    assert!(there.key("api").is_some());
+    there.fleet.fake.access = Access::Shared;
+    for rule in [
+        "sign_ins.\"*\".copy_to = [\"private\", \"shared\"]",
+        "sign_ins.\"*\".copy_to = [\"kept\"]",
+        "sign_ins.agent-key.ways = [\"copy\"]",
+    ] {
+        there.rules = rule;
+        for name in ["api", "off"] {
+            there.task(name, None).await;
+            assert_eq!(there.key(name), None, "{rule}");
+        }
+        assert!(There::copies().is_empty());
+    }
+    // Only a rule of its own says that they may have this one.
+    there.rules = "sign_ins.agent-key.copy_to = [\"shared\"]";
+    there.task("off", None).await;
+    assert!(there.key("off").is_some());
 }
 
 #[tokio::test]
