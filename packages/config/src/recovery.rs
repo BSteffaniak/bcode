@@ -57,8 +57,9 @@ pub struct ConfigRecoverySources {
     /// authority, and applies during replay only where declarative layers select no model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_selection: Option<crate::startup::StartupSelection>,
-    /// Model and account that the command line chose for this launch alone. A running daemon
-    /// verifies them; they are not kept for recovery, which reports them as unavailable.
+    /// What the command line chose for this launch alone: model, account, a single turn without
+    /// retries. A running daemon verifies it; it is not kept for recovery, which reports it as
+    /// unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invocation: Option<InvocationSelection>,
 }
@@ -991,25 +992,33 @@ fn replay_layer(
     remaining: &mut u64,
 ) -> Result<toml::Value, ConfigRecoveryError> {
     let mut layer = toml::from_str(raw).map_err(|_| ConfigRecoveryError::InvalidSource)?;
+    // The reader can only report configuration errors; this is why it stopped, if it did.
+    let mut refused = ConfigRecoveryError::InvalidSource;
     let logical = if logical.is_absolute() {
         logical.to_owned()
     } else {
         sources.cwd.join(logical)
     };
-    crate::shared_pools::expand_with_reader(&mut layer, &logical, |pool| {
+    let mut read_pool = |pool: &Path| {
         let target = if let Some(pinned) = pool_targets {
-            let (target, _) = pool_target(pool, &sources.cwd, true).map_err(pool_source_error)?;
+            let (target, _) = pool_target(pool, &sources.cwd, true)?;
             let retained = pinned.targets.get(pool) == Some(&target);
             if !retained && !pinned.root.is_some_and(|root| inside_root(pool, root)) {
-                return Err(pool_source_error(ConfigRecoveryError::Changed));
+                return Err(ConfigRecoveryError::SourceBounds);
             }
             target
         } else {
-            confined(pool, &sources.cwd, roots).map_err(pool_source_error)?
+            confined(pool, &sources.cwd, roots)?
         };
-        read_bounded_source(&target, remaining).map_err(pool_source_error)
-    })
-    .map_err(|_| ConfigRecoveryError::InvalidSource)?;
+        read_bounded_source(&target, remaining)
+    };
+    let expanded = crate::shared_pools::expand_with_reader(&mut layer, &logical, |pool| {
+        read_pool(pool).map_err(|error| {
+            refused = error;
+            pool_source_error(error)
+        })
+    });
+    expanded.map_err(|_| refused)?;
     // As when the sources were loaded, or the replay would not match.
     let in_cwd = |path: &PathBuf| sources.cwd.join(path);
     let discovered: Vec<PathBuf> = sources.discovered_paths.iter().map(in_cwd).collect();
@@ -1067,17 +1076,23 @@ fn resolve_replayed_config(
         .map_err(|_| ConfigRecoveryError::InvalidSource)?;
     crate::contexts::apply_profile_override(&mut resolved, &overrides)
         .map_err(|_| ConfigRecoveryError::InvalidSource)?;
-    crate::invocation_selection::apply(&mut resolved, &overrides)
+    let invocation = crate::invocation_selection::apply(&mut resolved, &overrides)
         .map_err(|_| ConfigRecoveryError::InvalidSource)?;
     let mut config = crate::validate_config_value(resolved, "recovery")
         .map_err(|_| ConfigRecoveryError::InvalidSource)?;
+    let environment = crate::ConfigEnvironmentSnapshot::new(
+        std::collections::BTreeMap::new(),
+        sources.cwd.clone(),
+    );
+    if let Some(invocation) = invocation {
+        // The checks of the loader hold here too: whoever sent the sources may not have made them.
+        invocation
+            .validate(&config, &environment)
+            .map_err(|_| ConfigRecoveryError::InvalidSource)?;
+    }
     if let Some(selection) = &sources.startup_selection {
         // Recorded only when no environment override declined the fallback, so replay needs
         // no ambient environment or state-directory read. Declarative layers still win.
-        let environment = crate::ConfigEnvironmentSnapshot::new(
-            std::collections::BTreeMap::new(),
-            sources.cwd.clone(),
-        );
         let _ = crate::startup::apply_fallback(&mut config, selection, &environment);
         // Like transported configuration, replay carries no request-local provenance that
         // would make provider authentication consult the current, possibly changed, state.
@@ -1120,6 +1135,7 @@ pub fn load_config_with_recovery_context(
     let cwd = environment.current_dir();
     let paths = crate::default_config_paths_with_environment(environment);
     let mut sources = sources_from_overrides(&cwd, &paths, overrides);
+    let chosen_by_name = sources.selected_names().next().is_some() || sources.invocation.is_some();
     let (config, startup_selection) =
         crate::load_config_reporting_startup_fallback(&paths, overrides, environment)?;
     if matches!(
@@ -1143,7 +1159,7 @@ pub fn load_config_with_recovery_context(
             .chain(sources.cli_config_path.iter())
             .cloned()
             .collect(),
-        inline_overrides: sources.inline_overrides || sources.invocation.is_some(),
+        inline_overrides: sources.inline_overrides || chosen_by_name,
         provider_config_directory: crate::default_config_dir().join("providers"),
         recovery_sources: Some(sources),
     };
@@ -1750,7 +1766,10 @@ mod tests {
                 "[agent.build.tools]\nshell = false\n\
                  [model]\n{model} 'plain'\n[model.profiles.fast]\n{model} '{fast}'\n\
                  [contexts.entries.work.model]\n{model} 'work'\n\
-                 [auth.profiles.mine]\nbackend = 'sshenv'\nowner_plugin_id = 'example.provider'\n"
+                 [contexts.entries.work.auth.profiles.ours]\nbackend = 'sshenv'\n\
+                 owner_plugin_id = 'example.provider'\n\
+                 [auth.profiles.mine]\nbackend = 'sshenv'\nowner_plugin_id = 'example.provider'\n\
+                 [auth.profiles.foreign]\nbackend = 'sshenv'\nowner_plugin_id = 'other.provider'\n"
             );
             std::fs::write(&file, text).unwrap();
         };
@@ -1773,6 +1792,11 @@ mod tests {
             ("[model]\nprofile = 'fast'", "fast"),
             ("[contexts]\nactive = 'work'", "work"),
             ("[invocation_selection]\nmodel_id = 'other'", "other"),
+            ("[invocation_selection]\none_shot = true", "plain"),
+            (
+                "[contexts]\nactive = 'work'\n[invocation_selection]\nauth_profile = 'ours'",
+                "work",
+            ),
             (
                 "[model]\nprofile = 'fast'\n[invocation_selection]\n\
                  model_id = 'other'\nauth_profile = 'mine'",
@@ -1784,7 +1808,11 @@ mod tests {
                 config.resolved_model_selection().model_id.as_deref(),
                 Some(model)
             );
-            assert_eq!(authority.verify_workspace(&config, &sources), Ok(()));
+            assert_eq!(
+                authority.verify_workspace(&config, &sources),
+                Ok(()),
+                "{inline}"
+            );
             // The other way round too: a daemon with a selection serves clients without one.
             let other = ConfigSourceAuthority::capture_read_only(&sources).unwrap();
             assert_eq!(other.verify_workspace(&plain, &startup), Ok(()));
@@ -1802,6 +1830,15 @@ mod tests {
             );
             selected.push((config, sources));
         }
+        // The loader refuses an account of another provider; a client that says otherwise is not
+        // believed.
+        let (mut config, mut sources) = launch("[invocation_selection]\nauth_profile = 'mine'");
+        config.model.auth_profile = Some("foreign".to_owned());
+        sources.invocation.as_mut().unwrap().auth_profile = Some("foreign".to_owned());
+        assert_eq!(
+            authority.verify_workspace(&config, &sources),
+            Err(ConfigRecoveryError::InvalidSource)
+        );
         // The host reads what the files declare now, not what a client read earlier.
         declare("faster");
         let (config, sources) = &selected[0];
@@ -1848,6 +1885,31 @@ mod tests {
         let sources = sources_from_overrides(dir.path(), &[], &from_environment);
         assert_eq!(sources.invocation, None);
         assert!(sources.inline_overrides);
+    }
+
+    #[test]
+    fn a_launch_with_a_choice_beside_its_file_is_not_reproduced_by_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        let model = "provider_plugin_id = 'example.provider'\nmodel_id = 'plain'\n";
+        let text = format!("[model.profiles.fast]\n{model}[contexts.entries.work.model]\n{model}");
+        std::fs::write(&file, text).unwrap();
+        let environment = crate::ConfigEnvironmentSnapshot::isolated(dir.path());
+        for (inline, chosen) in [
+            ("", false),
+            ("[client]\nrequest_timeout_secs = 60", false),
+            ("[model]\nprofile = 'fast'", true),
+            ("[contexts]\nactive = 'work'", true),
+            ("[invocation_selection]\none_shot = true", true),
+        ] {
+            let overrides = ConfigLoadOverrides {
+                exclusive_config_path: Some(file.clone()),
+                cli_config_toml: Some(inline.to_owned()),
+                ..Default::default()
+            };
+            let (_, launch) = load_config_with_recovery_context(&environment, &overrides).unwrap();
+            assert_eq!(launch.inline_overrides, chosen, "{inline}");
+        }
     }
 
     #[test]
@@ -2341,10 +2403,14 @@ mod tests {
             Ok(())
         );
         let escaping = selecting("escaping.toml");
-        assert!(
-            authority
-                .verify_workspace(&load("escaping.toml"), &escaping)
-                .is_err()
+        assert_eq!(
+            authority.verify_workspace(&load("escaping.toml"), &escaping),
+            Err(ConfigRecoveryError::SourceBounds)
+        );
+        std::fs::write(config.join("pools.toml"), "not TOML").unwrap();
+        assert_eq!(
+            authority.verify_workspace(&BcodeConfig::default(), &client),
+            Err(ConfigRecoveryError::InvalidSource)
         );
     }
 

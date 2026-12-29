@@ -1053,7 +1053,8 @@ pub struct CompositionProfile {
 pub struct ConfigLaunchContext {
     /// Explicit file layers, in application order; paths are absolute when captured.
     pub config_files: Vec<PathBuf>,
-    /// Whether inline overrides prevent faithful file-only reproduction.
+    /// Whether something beside the files prevents reproduction from them alone: inline
+    /// overrides, or a context, model profile, model or account that the launch chose by name.
     pub inline_overrides: bool,
     /// Directory containing optional user-managed provider config files.
     pub provider_config_directory: PathBuf,

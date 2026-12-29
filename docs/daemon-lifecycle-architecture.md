@@ -91,9 +91,16 @@ from startup, so one daemon serves such commands beside its other sessions. A na
 an entry of the files or a model: the daemon applies it itself while it reads the files, and
 the result must equal the client's configuration. A selection therefore cannot bring in a file,
 other permission rules or any other setting, and it holds for that client's work only; the
-startup configuration and the sessions of others keep theirs. `--model` and `--account` are not
-part of a recovery reference: a turn that was started with them has none, as with inline
-overrides.
+startup configuration and the sessions of others keep theirs. The checks of the loader hold for
+the daemon too, such as that an account belongs to the selected provider.
+
+`bcode run` marks its launch as one-shot in the same way. The mark has no value: which retries it
+turns off is defined once, beside the selection, for the client and the daemon, so a client cannot
+send retry settings of its own.
+
+`--model`, `--account` and the one-shot mark are not part of a recovery reference: a turn that was
+started with them has none, as with inline overrides. A daemon that comes back therefore ends an
+interrupted one-shot turn and never repeats it; whoever started the run decides about another one.
 
 A program that stays open sends the settings that it read at its start. After its files changed
 the daemon refuses them, because it cannot tell an old file from invented settings. The program
