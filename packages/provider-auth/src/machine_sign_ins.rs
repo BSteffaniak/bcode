@@ -46,14 +46,20 @@ noted_at "$f.placed"
     )
 }
 
-/// Places the choice, unless one was made there. Wherever this breaks off, the next time goes on. The key is
-/// of use without it.
+/// Places the choice, unless one was made there. All of it is written beside the old one first, which stays
+/// when that fails. The sign-in is not placed then, so that the next use tries again, as also where this
+/// breaks off.
 fn choose() -> String {
     format!(
         r#"{}if {{ [ ! -e "$t" ] && [ ! -L "$t" ]; }} || cmp -s "$t" "$t.sent"; then
-    {{ umask 077 && mkdir -p "${{t%/*}}" && printf '%s\n' "$t" >"$f.placed" && rm -f "$t" &&
-        cp "$f" "$t.sent" && cp "$f" "$t.bcode-new" && mv -f "$t.bcode-new" "$t"; }} ||
+    umask 077
+    if ! {{ mkdir -p "${{t%/*}}" && printf '%s\n' "$t" >"$f.placed" &&
+        cp "$f" "$t.sent-new" && cp "$f" "$t.bcode-new" && rm -f "$t" &&
+        mv -f "$t.sent-new" "$t.sent" && mv -f "$t.bcode-new" "$t"; }}; then
+        rm -f "$t.sent-new" "$t.bcode-new"
         echo 'the choice of a model could not be placed' >&2
+        exit 1
+    fi
 fi
 "#,
         choice_there()
@@ -809,5 +815,29 @@ mod tests {
         assert!(!runs(&home, &pack, &packed.remove, true));
         assert_eq!(two.chosen(), None);
         run(&home, &pack, &packed.remove);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_choice_that_cannot_be_written_leaves_the_one_before_and_is_tried_again() {
+        let mut two = Two::new();
+        let home = two.home();
+        two.choose("old", "home");
+        let (old, before) = two.pack("home");
+        run(&home, &old, &before.place);
+        two.choose("new", "work");
+        let (new, after) = two.pack("work");
+        // The disk is full, for the first file or the second.
+        for file in ["sent-new", "bcode-new"] {
+            let full = format!(
+                "cp() {{ case \"$2\" in *.{file}) return 1 ;; esac; command cp \"$@\"; }}\n{}",
+                after.place
+            );
+            assert!(!runs(&home, &new, &full, false));
+            run(&home, &new, &after.remove);
+            assert_eq!(two.chosen().as_deref(), Some("old"));
+        }
+        run(&home, &new, &after.place);
+        assert_eq!(two.chosen().as_deref(), Some("new"));
     }
 }
