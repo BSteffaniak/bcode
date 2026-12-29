@@ -6572,13 +6572,20 @@ const INPUT_STOPPED: &str = "bcode.input_stopped";
 
 /// Something that reads the terminal for a root until it is stopped.
 trait TerminalReader {
-    /// Stop, after everything that was read is with the root.
-    fn stop(&mut self) -> impl std::future::Future<Output = ()> + Send;
+    /// Stop, after everything that was read is with the root, which runs meanwhile.
+    fn finish(&mut self) -> impl std::future::Future<Output = ()> + Send;
+
+    /// Stop for a root that has ended.
+    fn shutdown(&mut self) -> impl std::future::Future<Output = ()> + Send;
 }
 
 impl TerminalReader for bmux_tui_runtime::TerminalInput {
-    async fn stop(&mut self) {
-        self.shutdown().await;
+    async fn finish(&mut self) {
+        Self::finish(self).await;
+    }
+
+    async fn shutdown(&mut self) {
+        Self::shutdown(self).await;
     }
 }
 
@@ -6597,7 +6604,7 @@ async fn run_with_input<T, I: TerminalReader>(
             outcome = &mut runtime => Some(outcome),
             () = async {
                 gate.stop.notified().await;
-                input.stop().await;
+                input.finish().await;
                 // In the queue of the keys it comes after every one that was read.
                 let stopped = Event::User(INPUT_STOPPED.to_owned());
                 let _ = handle.send_terminal(stopped).await;
@@ -6605,7 +6612,7 @@ async fn run_with_input<T, I: TerminalReader>(
             } => None,
         };
         if let Some(outcome) = outcome {
-            input.stop().await;
+            input.shutdown().await;
             return outcome;
         }
     }

@@ -106,12 +106,14 @@ impl Keyboard {
 }
 
 impl super::TerminalReader for Keyboard {
-    async fn stop(&mut self) {
+    async fn finish(&mut self) {
         let last = std::mem::take(&mut *self.last.lock().unwrap());
         for event in last {
             let _ = self.root.send_terminal(event).await;
         }
     }
+
+    async fn shutdown(&mut self) {}
 }
 
 fn enter() -> Event {
