@@ -28,6 +28,15 @@ use tokio::{
 /// Where a service's command keeps what is the broker's.
 const AT_SERVICE: &str = "\"$HOME/broker\"";
 
+/// Ends a shell with what is missing, in one line, where Bcode cannot run a broker or lead to one. The
+/// number of a version does not tell: a release and a later build can have the same.
+pub const HAS_BROKER: &str = "command -v bcode >/dev/null 2>&1 || { \
+    echo 'there is no Bcode on it. Install it with `bcode machine setup`' >&2; exit 1; }; \
+    bcode broker at --help >/dev/null 2>&1 || { \
+    echo \"its Bcode, $(bcode --version 2>/dev/null </dev/null | head -n 1), has no \\`bcode broker\\`. \
+A newer build has it, also of the same version: set \\`bcode\\` in the settings of machines to one for that \
+system, then use \\`bcode machine setup\\`\" >&2; exit 1; }";
+
 /// A program that runs shell command lines somewhere, given as one more argument.
 #[derive(Clone, Debug)]
 pub struct Reach {
@@ -551,19 +560,20 @@ async fn machine(plugins: &Plugins, named: &str) -> Result<Placed, String> {
     let reach = machine_reach(plugins, plugin_id, &machine.id, false).await?;
     let has_it = Command::new(reach.program)
         .args(reach.arguments)
-        .arg(login("bcode broker at --help >/dev/null 2>&1"))
+        .arg(login(HAS_BROKER))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .status();
+        .output();
     let has_it = tokio::time::timeout(Duration::from_mins(1), has_it).await;
-    if !has_it.is_ok_and(|status| status.is_ok_and(|status| status.success())) {
-        return Err(format!(
-            "the Bcode on {named} is missing or too old to run a broker. Install version {} or later \
-             there first",
-            env!("CARGO_PKG_VERSION")
-        ));
+    let has_it = has_it
+        .map_err(|_| format!("{named} did not answer"))?
+        .map_err(|error| format!("{named}: {error}"))?;
+    if !has_it.status.success() {
+        let why = last_line(&*has_it.stderr).await;
+        let why = why.unwrap_or_else(|| "it did not say whether it can run a broker".to_owned());
+        return Err(format!("{named}: {why}"));
     }
     Ok(Placed::Machine {
         plugin_id: plugin_id.to_owned(),

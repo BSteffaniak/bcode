@@ -348,13 +348,9 @@ async fn link_to_machine(
     link::dial(&mut pipe, ([127, 0, 0, 1], port).into()).await
 }
 
-/// What a machine runs. One with an older Bcode says so.
+/// What a machine runs.
 fn attach(port: u16) -> String {
-    format!(
-        "bcode broker at --help >/dev/null 2>&1 || {{ echo 'the Bcode there is too old; install \
-         version {} or later' >&2; exit 1; }}; exec bcode broker at attach {port}",
-        env!("CARGO_PKG_VERSION")
-    )
+    format!("{}; exec bcode broker at attach {port}", place::HAS_BROKER)
 }
 
 const UP: LinkState = LinkState {
@@ -545,6 +541,35 @@ mod tests {
 
     fn links_noted(store: &Store) -> Links {
         read(&store.links_file()).expect("read").expect("noted")
+    }
+
+    #[tokio::test]
+    async fn a_machine_says_what_its_bcode_lacks() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().expect("directory");
+        let program = directory.path().join("bcode");
+        let said = async || {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", &attach(1)]);
+            command.env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", directory.path().display()),
+            );
+            open(command).await.err().expect("no broker")
+        };
+        let none = said().await;
+        assert!(none.starts_with("there is no Bcode on it"), "{none}");
+        // A release and a later build can have the same number.
+        let text = "#!/bin/sh\n[ \"$*\" = --version ] && echo 'bcode v0.0.1-alpha.1'\n";
+        let new = directory.path().join("new");
+        std::fs::write(&new, text).expect("program");
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        std::fs::rename(&new, &program).expect("program");
+        let older = said().await;
+        assert!(
+            older.starts_with("its Bcode, bcode v0.0.1-alpha.1, has no `bcode broker`"),
+            "{older}"
+        );
     }
 
     #[tokio::test]
