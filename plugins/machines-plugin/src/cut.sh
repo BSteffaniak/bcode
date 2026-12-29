@@ -1,5 +1,11 @@
 # What agents run now, which ends when the machine does. Needs `newest` of in_use.sh.
 
+# Prints the variable $2 of the program $1. The others may be secrets: none of them is kept, not even in a
+# variable here, which a shell that tells what it does would show.
+named() {
+    { tr '\0\n' '\n ' <"${BCODE_PROC:-/proc}/$1/environ" | sed -n "s/^$2=//p"; } 2>/dev/null
+}
+
 # Prints "session ID" for the sessions that no other one began, then "runs ID COMMAND" for each command
 # that an agent runs, without what that starts in turn. Bcode marks what it runs for an agent with its
 # session. For what a harness runs itself nobody knows the session, which is "-" then: that may also be
@@ -7,14 +13,10 @@
 cut_off() {
     newest 400 | sed 's/^/session /'
     ps -A -o pid= -o ppid= -o args= 2>/dev/null </dev/null | while read -r pid parent words; do
-        environment=$(tr '\0\n' '\n ' <"${BCODE_PROC:-/proc}/$pid/environ") 2>/dev/null
-        session=$(printf '%s\n' "$environment" | sed -n 's/^BCODE_SESSION_ID=\([0-9a-f-]*\)$/\1/p')
+        session=$(named "$pid" BCODE_SESSION_ID | grep -x '[0-9a-f-]*')
         case $words in
-        *__CLAUDE_CC_COMMAND_TEXT*)
-            # Claude Code hands its shell the command this way.
-            typed=$(printf '%s\n' "$environment" | sed -n 's/^__CLAUDE_CC_COMMAND_TEXT=//p')
-            [ -z "$typed" ] || words="sh -c $typed"
-            ;;
+        # Claude Code hands its shell the command this way.
+        *__CLAUDE_CC_COMMAND_TEXT*) words="__CLAUDE_CC_COMMAND_TEXT=$(named "$pid" __CLAUDE_CC_COMMAND_TEXT)" ;;
         esac
         printf '%s %s %s %s\n' "$pid" "$parent" "${session:--}" "$words"
     done | awk -v self="$$" '

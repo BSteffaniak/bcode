@@ -1242,6 +1242,8 @@ fn the_commands_of_agents_are_told_and_nothing_else() {
          || true && shopt -u extglob 2>/dev/null || true && eval 'grep '\\''a b'\\'' x && sleep 600' \
          < /dev/null && pwd -P >| /tmp/claude-1-cwd\n\
          36 30 /bin/bash -c \\eval \"${__CLAUDE_CC_COMMAND_TEXT?}\"\n\
+         38 30 /bin/bash -c \\eval \"${__CLAUDE_CC_COMMAND_TEXT?}\"\n\
+         39 30 /bin/bash -c \\eval \"${__CLAUDE_CC_COMMAND_TEXT?}\"\n\
          37 30 codex-linux-sandbox --cwd /x -- /bin/bash -lc make all\n\
          40 10 sleep 100\n50 1 sshd\n51 50 sh -l\n60 10 /usr/bin/bcode bridge\n",
     );
@@ -1252,9 +1254,19 @@ fn the_commands_of_agents_are_told_and_nothing_else() {
     for pid in [1, 10, 30, 31, 32, 50, 51] {
         there.write(&format!("proc/{pid}/environ"), "HOME=/x\0");
     }
-    let snapshot = "HOME=/x\0__CLAUDE_CC_COMMAND_TEXT=source /x/shell-snapshots/s.sh || true && \\builtin \
-                    eval \"echo \\\"hi\\\"\nsleep 5\" < /dev/null && pwd -P >| /tmp/c\0A=b\0";
-    there.write("proc/36/environ", snapshot);
+    // Nothing else of the environment is told, whatever it looks like.
+    let secrets = "CLAUDE_CODE_OAUTH_TOKEN=secret\0A=x\n__CLAUDE_CC_COMMAND_TEXT=eval secret\n\
+                   BCODE_SESSION_ID=5ec7e7\0__CLAUDE_CC_COMMAND_TEXT_2=eval secret\0";
+    let snapshot = "__CLAUDE_CC_COMMAND_TEXT=source /x/shell-snapshots/s.sh || true && { 'eval' 'case x \
+                    in esac'; } && \\builtin eval \"echo \\\"hi\\\"\nsleep 5\" < /dev/null && pwd -P >| /tmp/c";
+    let environ = |text: &str| format!("{secrets}{text}\0TOKEN=secret\0");
+    there.write("proc/36/environ", &environ(snapshot));
+    // Nobody knows this form, and here nothing tells the command.
+    there.write(
+        "proc/38/environ",
+        &environ("__CLAUDE_CC_COMMAND_TEXT=another form"),
+    );
+    there.write("proc/39/environ", &environ("B=c"));
     mark(20, WAITS);
     mark(21, WAITS);
     mark(60, WAITS);

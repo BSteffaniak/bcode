@@ -424,7 +424,9 @@ fn running(output: &str) -> Vec<Runs> {
     let all = lines.filter_map(|line| {
         let (session, line) = line.split_once(' ')?;
         let command = match script_of(line) {
-            Some(script) => typed(script),
+            _ if line.starts_with("__CLAUDE_CC_COMMAND_TEXT=") => evaluated(line)?,
+            Some(script) if is_wrapped(script) => evaluated(script)?,
+            Some(script) => script.to_owned(),
             // A harness runs commands in a shell. Anything else it started for itself, such as a server
             // for its tools, and does so again.
             None if session == "-" => return None,
@@ -470,16 +472,16 @@ fn script_of(line: &str) -> Option<&str> {
         .find_map(|start| Some(&line[start + given(&line[start..])?..]))
 }
 
-/// The command that an agent typed. Claude Code brings its shell into the state of the user's before that,
-/// from a file, and has it note its directory afterwards.
-fn typed(script: &str) -> String {
-    let own = || script.to_owned();
-    if !script.contains("shell-snapshots/") && !script.contains("&& pwd -P >|") {
-        return own();
-    }
-    let Some((_, evaluated)) = script.split_once("eval ") else {
-        return own();
-    };
+/// Whether Claude Code put something around the command that an agent typed: it brings its shell into the
+/// state of the user's before that, from a file, and has it note its directory afterwards.
+fn is_wrapped(script: &str) -> bool {
+    script.contains("shell-snapshots/") || script.contains("&& pwd -P >|")
+}
+
+/// The command that an agent typed, out of what is around it. Nothing else of that is told, so there is
+/// none when it looks different.
+fn evaluated(script: &str) -> Option<String> {
+    let (_, evaluated) = script.split_once("eval ")?;
     let mut command = String::new();
     let mut quote = None;
     let mut letters = evaluated.chars().peekable();
@@ -496,7 +498,7 @@ fn typed(script: &str) -> String {
             _ => command.push(letter),
         }
     }
-    if command.is_empty() { own() } else { command }
+    (!command.is_empty()).then_some(command)
 }
 
 /// Look only at what is in use on a machine, which is noted.
