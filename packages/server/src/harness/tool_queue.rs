@@ -529,6 +529,12 @@ where
 }
 
 async fn endpoint_live(endpoint: &ManagedToolEndpoint) -> bool {
+    probe(endpoint).await == Some(true)
+}
+
+/// Whether the endpoint still takes calls under its grant; `None` when it did not answer in time,
+/// as on a busy computer. That says nothing about the grant, which every call checks on its own.
+async fn probe(endpoint: &ManagedToolEndpoint) -> Option<bool> {
     let result = tokio::time::timeout(
         Duration::from_secs(5),
         endpoint.request(ManagedToolRequest {
@@ -544,7 +550,7 @@ async fn endpoint_live(endpoint: &ManagedToolEndpoint) -> bool {
         Ok(Ok(ManagedToolResponse {
             outcome: ManagedToolOutcome::Missing,
             ..
-        })) => return true,
+        })) => return Some(true),
         Ok(Ok(ManagedToolResponse {
             outcome: ManagedToolOutcome::Denied,
             ..
@@ -555,10 +561,13 @@ async fn endpoint_live(endpoint: &ManagedToolEndpoint) -> bool {
         })) => "rejected",
         Ok(Ok(_)) => "unexpected_outcome",
         Ok(Err(_)) => "endpoint_unavailable",
-        Err(_) => "timeout",
+        Err(_) => {
+            tracing::debug!(target: "bcode_server::harness", "managed tool queue liveness unknown");
+            return None;
+        }
     };
     tracing::debug!(target: "bcode_server::harness", category, "managed tool queue liveness failed");
-    false
+    Some(false)
 }
 
 type Task<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
@@ -656,7 +665,7 @@ async fn pump(
     let mut draining: Option<Task<Drained>> = None;
     let mut next_drain = Instant::now();
     let mut backoff = Duration::ZERO;
-    let mut checking: Option<Task<bool>> = None;
+    let mut checking: Option<Task<Option<bool>>> = None;
     // Issuing the grant checked it.
     let mut checked = Instant::now();
     let mut next_check = checked + GRANT_RECHECK;
@@ -681,7 +690,7 @@ async fn pump(
             }
             valid = finished(&mut checking) => {
                 checking = None;
-                if !valid { break "endpoint_not_live"; }
+                if valid == Some(false) { break "endpoint_not_live"; }
             }
             () = tokio::time::sleep_until(next_check), if checking.is_none() => {
                 checked = Instant::now();
@@ -690,7 +699,7 @@ async fn pump(
                 live.grant_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 grant.renew().await;
                 let endpoint = endpoint.clone();
-                checking = Some(Box::pin(async move { endpoint_live(&endpoint).await }));
+                checking = Some(Box::pin(async move { probe(&endpoint).await }));
             }
             Some(result) = pending.next(), if !pending.is_empty() => {
                 let Ok(response) = result else { break "endpoint_request_failed"; };

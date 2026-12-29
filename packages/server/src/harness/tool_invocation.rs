@@ -32,6 +32,14 @@ pub struct ManagedToolEndpoint {
     sender: mpsc::Sender<QueuedCall>,
 }
 impl ManagedToolEndpoint {
+    /// An endpoint that never answers, for as long as the other value lives.
+    #[cfg(test)]
+    #[must_use]
+    pub fn silent() -> (Self, impl Sized) {
+        let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
+        (Self { sender }, receiver)
+    }
+
     /// Queue a bounded request and await its correlated response. Never calls a plugin inline.
     /// # Errors
     /// Rejects malformed requests and closed/revoked host queues.
