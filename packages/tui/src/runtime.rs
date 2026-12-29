@@ -1264,7 +1264,7 @@ async fn run_managed_reopen<W: Write + Send>(
                 generation: next,
                 status: next_status,
             } => {
-                notes.resumed = next != generation;
+                notes.resumed = next != generation.number();
                 generation = generation.moved_to(next);
                 notes.status = Some(next_status);
             }

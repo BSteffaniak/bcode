@@ -59,6 +59,7 @@ fn agent(title: &str, state: AgentState, last_activity_ms: u64) -> AgentStatus {
         title: Some(title.to_owned()),
         directory: Some("/home/user/web".to_owned()),
         state,
+        created_at_ms: None,
         last_activity_ms,
         last_text: None,
         harness: Some("some-agent".to_owned()),

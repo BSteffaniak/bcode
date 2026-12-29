@@ -196,7 +196,7 @@ impl TerminalShell {
                         // There was no conversation yet, only the list.
                         self.start_with_session_list(crate::SessionListStart::default());
                     }
-                    return Ok(request.session_id);
+                    return Ok(request.origin());
                 }
                 Some(PendingSwitch::Apply(choice)) => crate::SwitcherExit::Chose(choice),
                 Some(PendingSwitch::Setup) => crate::SwitcherExit::Setup,
