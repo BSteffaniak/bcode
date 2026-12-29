@@ -291,6 +291,75 @@ def answer_mcp_control(frame):
     return False
 
 
+class Interrupted(Exception):
+    """The host interrupted the turn while a tool of Bcode ran."""
+
+
+def ask_bcode_tools(method, params):
+    """Ask the server of Bcode's tools like the real CLI."""
+    request_id = "bcode-tool-" + str(uuid.uuid4())
+    emit({"type":"control_request", "request_id":request_id,
+          "request":{"subtype":"mcp_message", "server_name":"bcode-tools",
+                     "message":{"jsonrpc":"2.0", "id":1, "method":method, "params":params}}})
+    while True:
+        frame = receive(240)
+        if answer_mcp_control(frame):
+            continue
+        if frame.get("request", {}).get("subtype") == "interrupt":
+            emit({"type":"control_response", "response":{"subtype":"success",
+                  "request_id":frame["request_id"], "response":{}}})
+            raise Interrupted()
+        response = frame.get("response", {}) if frame.get("type") == "control_response" else {}
+        if response.get("request_id") != request_id:
+            raise ValueError()
+        return response["response"]["mcp_response"]
+
+
+def call_bcode_tool(root, name, arguments):
+    """Call one of Bcode's tools: whether it failed, and what the agent reads."""
+    answer = ask_bcode_tools("tools/call", {"name":name, "arguments":arguments})
+    failed = "error" in answer or answer["result"]["isError"]
+    text = answer["error"]["message"] if "error" in answer else answer["result"]["content"][0]["text"]
+    with open(root / "tool-answers.jsonl", "a", encoding="utf-8") as log:
+        log.write(json.dumps({"tool":name, "failed":failed, "text":text}) + "\n")
+    return failed, text
+
+
+def ordered_call(root, order):
+    """The one tool call that a message of a test orders, and with `follow` the child's result."""
+    failed, text = call_bcode_tool(root, order["tool"], order["arguments"])
+    if failed or not order.get("follow"):
+        return text
+    child = json.loads(text)["session_id"]
+    while True:
+        failed, text = call_bcode_tool(root, "harness_result", {"session_id":child})
+        if failed:
+            return text
+        summary = json.loads(text)
+        if summary["activity"] in ("settled", "interrupted", "failed"):
+            return summary["activity"] + ": " + str(summary["latest_result"])
+        time.sleep(0.2)
+
+
+def ordered_turn(root, session, submission_uuid, order):
+    try:
+        # The tools can be others than in the turn before.
+        ask_bcode_tools("tools/list", {})
+        reply = ordered_call(root, order)
+    except Interrupted:
+        reply = "interrupted here"
+    emit({"type":"assistant", "session_id":session, "uuid":str(uuid.uuid4()),
+          "user_message_uuid":submission_uuid,
+          "message":{"role":"assistant", "content":[{"type":"text", "text":reply}]}})
+    emit({"type":"result", "subtype":"success", "session_id":session,
+          "is_error":False, "result":reply, "uuid":str(uuid.uuid4()),
+          "user_message_uuid":submission_uuid, "queued_turn_count":0})
+    emit({"type":"system", "subtype":"session_state_changed",
+          "session_id":session, "state":"idle"})
+    with open(root / "replies.jsonl", "a", encoding="utf-8") as log:
+        log.write(json.dumps({"order":order, "reply":reply}) + "\n")
+
+
 def await_tool_approval(root, session, content):
     """Request native tool permission and require an explicit allow for this exact tool."""
     request_id = "native-permission-" + content
@@ -411,13 +480,20 @@ def main():
                 (root / "unexpected-user.rejected").touch()
                 raise ValueError()
             submission_uuid = str(uuid.UUID(frame["uuid"]))
-            effect(root, content)
+            order = None
+            if content.startswith("turn-orders "):
+                order = json.loads(content.removeprefix("turn-orders "))
+            else:
+                effect(root, content)
             if submission_uuid_seen is None:
                 emit({"type":"system", "subtype":"init", "session_id":session})
                 (root / "binding-confirmed.emitted").touch()
             submission_uuid_seen = submission_uuid
             emit({"type":"system", "subtype":"session_state_changed",
                   "session_id":session, "state":"running"})
+            if order is not None:
+                ordered_turn(root, session, submission_uuid, order)
+                continue
             crash = root / "crash-on"
             if crash.exists() and crash.read_text(encoding="utf-8").strip() == content:
                 # The native process dies mid-turn; the host must resume the conversation.
