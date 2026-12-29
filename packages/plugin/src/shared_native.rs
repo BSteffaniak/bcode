@@ -1045,6 +1045,13 @@ impl SharedNative {
         Ok(())
     }
 }
+/// Only the operation fails: the plugin never sees it.
+fn too_large() -> bmux_plugin_sdk::PluginCommandError {
+    bmux_plugin_sdk::PluginCommandError::invalid_arguments(
+        "the request is larger than an installed plugin takes",
+    )
+}
+
 impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedNative {
     fn product_host_session(
         &self,
@@ -1083,6 +1090,9 @@ impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedNative {
         bmux_plugin_sdk::definition::PluginResult<Vec<u8>>,
     > {
         Box::pin(async move {
+            if !bcode_plugin_sdk::fits_one_operation(&payload) {
+                return Err(too_large());
+            }
             let plugin_id = &self.host.native.plugin_id;
             let invocation = self
                 .admit_active(plugin_id, "extension_scope_admission", || {
@@ -1178,6 +1188,9 @@ impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedNative {
     > {
         Box::pin(async move {
             self.ensure_active()?;
+            if !bcode_plugin_sdk::fits_one_operation(&payload) {
+                return Err(too_large());
+            }
             let id = self
                 .admit_active(
                     &self.host.native.plugin_id,

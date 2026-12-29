@@ -27,6 +27,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::mpsc;
 
 mod codec;
+mod scene;
 mod visual;
 
 pub use visual::{
@@ -54,10 +55,10 @@ pub mod bpdl {
     include!(concat!(env!("OUT_DIR"), "/tui_frontend.rs"));
 }
 
-/// Interface identity, operations and endpoints of `tui-frontend/v9`.
+/// Interface identity, operations and endpoints of `tui-frontend/v10`.
 pub use bpdl::tui_frontend as contract;
 
-/// Independently negotiated terminal surface operation contract, `tui-frontend/v9`
+/// Independently negotiated terminal surface operation contract, `tui-frontend/v10`
 /// ([`contract`]).
 ///
 /// A component extension call carries the generated client's invocation of one operation
@@ -106,9 +107,13 @@ pub use bpdl::tui_frontend as contract;
 /// for one payload, so rows, correspondence, header and sections never come from different
 /// states. [`Request::VisualArtifact`], [`Request::VisualEvent`] and [`Request::VisualViewport`]
 /// are what an adapter gets besides payloads. Version 8 peers are not accepted.
+///
+/// Version 10 sends the cells of a projected scene as runs of one style. Before, each cell was
+/// sent with its whole style, and the scene of a large terminal did not fit one answer. Version 9
+/// peers are not accepted.
 pub const TUI_FRONTEND_CONTRACT: &str = contract::INTERFACE_ID_STR;
 /// Registered version of the terminal surface operation contract.
-pub const TUI_FRONTEND_VERSION: u32 = 9;
+pub const TUI_FRONTEND_VERSION: u32 = 10;
 /// Owner named by the plugin surfaces a frontend projects. Hosts scope every
 /// identity to the activation they trust, never to this producer-supplied name.
 const FRONTEND_SURFACE_OWNER: &str = "bcode.frontend";
@@ -194,7 +199,7 @@ pub struct Viewport {
     pub theme: Option<PluginTuiTheme>,
 }
 
-/// Exact surface operations, each sent as its `tui-frontend/v9` operation. Resource handles
+/// Exact surface operations, each sent as its `tui-frontend/v10` operation. Resource handles
 /// are activation-local, never credentials.
 #[derive(Debug, Clone)]
 pub enum Request {
@@ -1494,7 +1499,7 @@ impl ProductComponentExtension for AuthorFrontend {
             })
             .await?;
             let bytes = response.frame(operation.as_str())?;
-            if bytes.len() > MAX_BYTES {
+            if bytes.len() > MAX_BYTES || !crate::fits_one_operation(&bytes) {
                 return Err(failure(
                     "frontend response exceeds budget; do not replay mutation",
                 ));

@@ -3463,6 +3463,14 @@ library = "libcomposer_fixture.dylib"
         artifact
     }
 
+    /// Within the bound of a request, but not as BMUX encodes it for a library.
+    fn large_call() -> Vec<u8> {
+        let request = bcode_plugin_sdk::tui::portable::Request::Command {
+            id: "x".repeat(bcode_plugin_sdk::MAX_SERVICE_REQUEST_BYTES / 3),
+        };
+        request.call().unwrap()
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn selected_native_frontend_uses_author_codec_and_embedded_surfaces_without_static_fallback()
      {
@@ -3513,6 +3521,9 @@ library = "libcomposer_fixture.dylib"
                 .iter()
                 .any(|kind| kind == "hello-probe")
         );
+        // What does not fit one operation costs that operation only.
+        let refused = owner.invoke(TUI_FRONTEND_CONTRACT, large_call()).await;
+        assert!(refused.unwrap_err().message.contains("is larger"));
         let Response::Opened { resource, .. } = invoke(Request::Open {
             kind: "hello-probe".to_owned(),
             request: PluginTuiSurfaceOpenRequest {

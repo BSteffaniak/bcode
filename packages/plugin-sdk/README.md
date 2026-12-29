@@ -167,13 +167,13 @@ A command line host invokes the `cli_extension` contracts on the same registry.
 
 `with_frontend(factory)` automatically installs exactly one portable adapter
 per selected frontend instance using that same factory and `PluginCreateContext`.
-Backend components do not install or advertise it. The current contract is **`tui-frontend/v9`, version 9**,
+Backend components do not install or advertise it. The current contract is **`tui-frontend/v10`, version 10**,
 declared in `bpdl/tui-frontend.bpdl` and generated into `tui::portable::contract`. A
 component extension call carries the generated client's invocation of one operation
 (`Request::call`); the answer is that operation's response frame (`Response::frame`).
 BMUX terminal input and the resolved `Bindings` (BMUX key strokes and text edit commands)
 cross as declared types, BMUX's terminal input contract (`bmux.tui_input`) imported into the
-schema; each projected `EmbeddedSurface` crosses as its JSON. There is no fallback or
+schema; each projected `EmbeddedSurface` crosses as its JSON, its cells as runs of one style. There is no fallback or
 reinterpretation as an earlier version: a host leaves out a frontend of another version, and only
 that one (`ProductExtensionDescriptor::left_out_frontend`). Registration and both shared invocation paths use
 the `TUI_FRONTEND_CONTRACT` / `TUI_FRONTEND_VERSION` constants. The optional correlated

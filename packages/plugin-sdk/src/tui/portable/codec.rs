@@ -1,4 +1,4 @@
-//! Crossing [`Request`] and [`Response`] as `tui-frontend/v9` operations.
+//! Crossing [`Request`] and [`Response`] as `tui-frontend/v10` operations.
 //!
 //! A request is sent as the generated client's invocation of the operation it is (an
 //! extension call); its answer is that operation's response frame. BMUX terminal input
@@ -9,7 +9,7 @@
 use super::contract::{self, client};
 use super::{
     Binding, Bindings, Descriptor, MAX_MESSAGE_BYTES, MAX_STATUS_REPORT_BYTES, Projection, Request,
-    Response, Viewport, keep_latest, visual,
+    Response, Viewport, keep_latest, scene, visual,
 };
 use crate::definition::PluginResult;
 use crate::definition::extensions::{endpoint_extension_call, endpoint_extension_response};
@@ -107,7 +107,7 @@ fn from_viewport(viewport: contract::Viewport) -> Option<Viewport> {
 }
 
 impl Request {
-    /// The `tui-frontend/v9` operation this request is sent as.
+    /// The `tui-frontend/v10` operation this request is sent as.
     #[must_use]
     pub const fn operation(&self) -> bmux_plugin_sdk::OperationId {
         match self {
@@ -544,11 +544,18 @@ fn bounded(mut messages: Vec<String>) -> Vec<String> {
 }
 
 fn projection(projection: &Projection) -> PluginResult<contract::Projection> {
+    let scene::Packed {
+        scene,
+        styles,
+        cells,
+    } = scene::pack(&projection.scene);
     Ok(contract::Projection {
         action: json(&projection.action)?,
         resource: projection.resource.into(),
         revision: projection.revision,
-        scene: json(&projection.scene)?,
+        scene: json(&scene)?,
+        styles: json(&styles)?,
+        cells,
         logical_height: projection.logical_height,
         focused_rows: projection
             .focused_rows
@@ -567,7 +574,11 @@ fn from_projection(projection: contract::Projection) -> Option<Projection> {
         action: value(projection.action)?,
         resource: projection.resource.into_inner(),
         revision: projection.revision,
-        scene: value(projection.scene)?,
+        scene: scene::unpack(scene::Packed {
+            scene: value(projection.scene)?,
+            styles: value(projection.styles)?,
+            cells: projection.cells,
+        })?,
         logical_height: projection.logical_height,
         focused_rows: projection.focused_rows.map(|rows| rows.start..rows.end),
         field: match projection.field {

@@ -33,6 +33,7 @@ bmux_plugin = { workspace = true, optional = true, features = ["tui"] }
 bmux_plugin_runtime = { workspace = true }
 bmux_plugin_schema = { workspace = true }
 bmux_plugin_sdk = { workspace = true }
+bmux_presentation_scene = { workspace = true, optional = true }
 bmux_text_edit = { workspace = true, optional = true }
 bmux_tui = { workspace = true, optional = true, features = ["serde"] }
 bmux_tui_components = { workspace = true, features = [
@@ -79,6 +80,7 @@ tui = [
     "dep:bcode_keymap",
     "dep:bmux_keyboard",
     "dep:bmux_plugin",
+    "dep:bmux_presentation_scene",
     "dep:bmux_text_edit",
     "dep:bmux_tui",
     "dep:bmux_tui_components",

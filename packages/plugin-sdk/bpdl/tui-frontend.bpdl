@@ -19,7 +19,8 @@
 /// report of the shown session, the grammars of its composer contributors, and surfaces that
 /// present a durable interaction. Version 9 carries its visual adapters: what the transcript
 /// shows of a tool, in one answer per card, and what the adapters get for it: artifact bytes,
-/// input and the space of a running invocation.
+/// input and the space of a running invocation. Version 10 sends the cells of a projected scene
+/// as runs of one style.
 plugin bcode.tui_frontend version 1;
 
 import composer = bcode.composer;
@@ -29,7 +30,7 @@ capability TUI_FRONTEND = bcode.tui.frontend;
 
 /// Terminal surface operations. Every operation is a command.
 @capability(TUI_FRONTEND)
-@interface-version(9)
+@interface-version(10)
 interface tui-frontend {
     /// The author registry's declaration. No executable pointers or native layout cross.
     record descriptor {
@@ -158,6 +159,24 @@ interface tui-frontend {
         end: u16,
     }
 
+    /// Cells next to each other that look the same.
+    record cell-run {
+        /// Index of their style in the projection's styles.
+        style: u32,
+        /// What they show.
+        show: cell-run-show,
+    }
+
+    /// What the cells of a run show.
+    variant cell-run-show {
+        /// One character in each cell.
+        characters(string),
+        /// One grapheme cluster in one cell.
+        cluster(string),
+        /// So many cells keep what is beneath them, such as the rest of a wide character.
+        transparent(u32),
+    }
+
     /// A full scene and controller observations, prepared off the receiving frame loop.
     record projection {
         /// The surface's action (a `PluginTuiAction`).
@@ -166,8 +185,12 @@ interface tui-frontend {
         resource: uuid,
         /// The projection's revision.
         revision: u64,
-        /// The projected scene (a BMUX `EmbeddedSurface`).
+        /// The projected scene (a BMUX `EmbeddedSurface`), its blocks of cells left empty.
         scene: json,
+        /// Every style of the cells once (a list of BMUX `RenderStyle`).
+        styles: json,
+        /// The cells of the scene's blocks, row by row, one block after another.
+        cells: list<cell-run>,
         /// Logical height of the full content.
         logical_height: u16,
         /// Rows of the focused region, when one is focused.

@@ -497,7 +497,7 @@ resume semantics.
 
 An adapter is written once, as a `PluginTuiVisualAdapter` of the plugin's frontend. A bundled one
 renders while the transcript is brought up to date. An installed one renders the same payload on a
-thread of its own (`render-visual` of `tui-frontend/v9`), and neither layout nor a frame waits for it:
+thread of its own (`render-visual` of `tui-frontend/v10`), and neither layout nor a frame waits for it:
 
 * Until the first answer a card is one row, always the same. After that it keeps its last answer,
   cut to a new width at once, until the next one. This spans a tool's draft, request and result.

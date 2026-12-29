@@ -1,4 +1,4 @@
-//! Visuals of `tui-frontend/v9`: what a visual adapter shows, crossing as declared types.
+//! Visuals of `tui-frontend/v10`: what a visual adapter shows, crossing as declared types.
 
 use super::Bindings;
 use super::codec::{json, value};

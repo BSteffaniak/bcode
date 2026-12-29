@@ -56,7 +56,7 @@ impl AuthorFrontend {
             })
             .await?;
             let bytes = response.frame()?;
-            if bytes.len() > MAX_BYTES {
+            if bytes.len() > MAX_BYTES || !crate::fits_one_operation(&bytes) {
                 return Err(failure("frontend settlement response exceeds budget"));
             }
             Ok(bytes)

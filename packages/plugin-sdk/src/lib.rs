@@ -114,6 +114,25 @@ pub use session_status::session_status::{
 pub const MAX_SERVICE_REQUEST_BYTES: usize = 1024 * 1024;
 /// Largest encoded response of one service or extension call between a host and a plugin.
 pub const MAX_SERVICE_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Whether `payload` fits one extension operation of an installed plugin, as its request or as
+/// its outcome.
+///
+/// BMUX encodes an operation as JSON, each byte of a payload as a number, and bounds the
+/// encoding. An operation past the bound ends the instance, so either side has to refuse the
+/// payload before.
+#[must_use]
+pub fn fits_one_operation(payload: &[u8]) -> bool {
+    /// More than what stands beside the payload.
+    const ENVELOPE: usize = 1024;
+    let digits = |byte: &u8| match byte {
+        0..=9 => 1,
+        10..=99 => 2,
+        100..=255 => 3,
+    };
+    let encoded = payload.iter().map(|byte| digits(byte) + 1).sum::<usize>();
+    encoded + ENVELOPE <= bmux_plugin_sdk::abi::MAX_BUFFER_BYTES
+}
 /// Cloneable cancellation state scoped to one service invocation.
 #[derive(Debug, Clone)]
 pub struct ServiceCancellation {
