@@ -35,6 +35,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(2);
 /// How long to wait before a machine is tried again, at first and at most.
 const FIRST_PAUSE: Duration = Duration::from_secs(2);
 const LONGEST_PAUSE: Duration = Duration::from_mins(1);
+/// How long to wait before one that is off is looked at again, where that takes a process each time.
+const OFF_PAUSE: Duration = Duration::from_mins(3);
 /// How long a machine may take to answer. Reaching one can take a while.
 const ANSWER_LIMIT: Duration = Duration::from_mins(2);
 /// Machines that take longer give the port up by themselves.
@@ -234,6 +236,7 @@ async fn to_broker(
         let mut pause = Pause::default();
         loop {
             let ended = link_to_broker(&placed, port, &shared, &current).await;
+            let ended = ended.map_err(Broken::Because);
             pause.after(ended, TO_BROKER, &shared).await;
         }
     }));
@@ -329,23 +332,44 @@ async fn to_machine(name: String, route: Route, port: u16, shared: Arc<Shared>) 
     }
 }
 
+const IS_OFF: &str = "the machine is off";
+
+/// Why a link is not up.
+enum Broken {
+    /// The machine is off, and each look takes a process of its own.
+    Off,
+    Because(String),
+}
+
+impl From<String> for Broken {
+    fn from(why: String) -> Self {
+        Self::Because(why)
+    }
+}
+
 async fn link_to_machine(
     name: &str,
     route: &Route,
     port: u16,
     shared: &Shared,
-) -> Result<(), String> {
+) -> Result<(), Broken> {
     let plugins = Plugins::beside().await?;
     // Reaching one that is off could start it.
     if !place::machine_runs(&plugins, &route.plugin_id, &route.machine).await? {
-        return Err("the machine is off".to_owned());
+        let off = Err(Broken::Because(IS_OFF.to_owned()));
+        return if plugins.are_apart() {
+            Err(Broken::Off)
+        } else {
+            off
+        };
     }
     let reach = place::machine_reach(&plugins, &route.plugin_id, &route.machine, false).await?;
     let mut command = Command::new(reach.program);
     command.args(reach.arguments).arg(login(&attach(port)));
     let mut pipe = open(command).await?;
     shared.note(name, Some(UP));
-    link::dial(&mut pipe, ([127, 0, 0, 1], port).into()).await
+    link::dial(&mut pipe, ([127, 0, 0, 1], port).into()).await?;
+    Ok(())
 }
 
 /// What a machine runs.
@@ -375,8 +399,13 @@ impl Default for Pause {
 
 impl Pause {
     /// Note why the link ended, and wait until it is time for another one.
-    async fn after(&mut self, ended: Result<(), String>, name: &str, shared: &Shared) {
-        let detail = (ended.err()).unwrap_or_else(|| "the connection ended".to_owned());
+    async fn after(&mut self, ended: Result<(), Broken>, name: &str, shared: &Shared) {
+        let is_off = matches!(ended, Err(Broken::Off));
+        let detail = match ended {
+            Ok(()) => "the connection ended".to_owned(),
+            Err(Broken::Off) => IS_OFF.to_owned(),
+            Err(Broken::Because(why)) => why,
+        };
         let state = LinkState {
             is_up: false,
             detail: Some(detail),
@@ -386,9 +415,19 @@ impl Pause {
         if self.begun.elapsed() > LONGEST_PAUSE {
             self.next = FIRST_PAUSE;
         }
-        tokio::time::sleep(self.next).await;
-        self.next = (self.next * 2).min(LONGEST_PAUSE);
+        tokio::time::sleep(self.take(is_off)).await;
         self.begun = tokio::time::Instant::now();
+    }
+
+    /// How long to wait now. The next one is longer, but one that was off is a new beginning.
+    fn take(&mut self, is_off: bool) -> Duration {
+        if is_off {
+            self.next = FIRST_PAUSE;
+            return OFF_PAUSE;
+        }
+        let now = self.next;
+        self.next = (now * 2).min(LONGEST_PAUSE);
+        now
     }
 }
 
@@ -513,6 +552,20 @@ pub fn links(store: &Store) -> Option<Links> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_that_is_off_is_looked_at_less_often_than_one_that_fails() {
+        let mut pause = Pause::default();
+        assert_eq!(
+            [(); 2].map(|()| pause.take(false)),
+            [FIRST_PAUSE, FIRST_PAUSE * 2]
+        );
+        while pause.next < LONGEST_PAUSE {
+            pause.take(false);
+        }
+        assert!(pause.take(true) > LONGEST_PAUSE);
+        assert_eq!(pause.take(false), FIRST_PAUSE);
+    }
 
     #[tokio::test]
     async fn an_access_to_a_broker_with_a_public_address_is_ended_later() {

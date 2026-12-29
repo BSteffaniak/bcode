@@ -8,10 +8,12 @@ use tokio::{io::AsyncWriteExt as _, process::Command, sync::Semaphore};
 
 /// How long one request may take. A service may need minutes to make something.
 const LIMIT: Duration = Duration::from_mins(10);
+/// How long a process may take that only looks something up. Others wait for it.
+const LOOK_LIMIT: Duration = Duration::from_mins(1);
 
 /// How long a daemon that runs may take to say so.
 const RUNNING_LIMIT: Duration = Duration::from_secs(5);
-/// So many calls run at once in processes of their own. Each loads all plugins.
+/// So many calls run at once in processes of their own. Each is a whole Bcode.
 static AT_ONCE: Semaphore = Semaphore::const_new(4);
 
 /// What answers calls.
@@ -86,6 +88,11 @@ impl Plugins {
         })
     }
 
+    /// Whether each call takes a process of its own.
+    pub const fn are_apart(&self) -> bool {
+        matches!(self.host, Host::Process(_))
+    }
+
     /// The plugins that serve this interface.
     pub fn serving<'a>(&'a self, interface: &'a str) -> impl Iterator<Item = &'a str> {
         (self.services.iter())
@@ -106,16 +113,35 @@ impl Plugins {
         plugin_id: &str,
         request: &E::Request,
     ) -> Result<E::Response, ServiceError> {
+        self.call_within::<E>(plugin_id, request, LIMIT).await
+    }
+
+    /// Call one that only looks something up, so that it does not hold up others for long.
+    ///
+    /// # Errors
+    /// What the plugin says.
+    pub async fn look<E: TypedServiceEndpoint>(
+        &self,
+        plugin_id: &str,
+        request: &E::Request,
+    ) -> Result<E::Response, ServiceError> {
+        self.call_within::<E>(plugin_id, request, LOOK_LIMIT).await
+    }
+
+    /// `limit` is that of a process of its own, from when it starts.
+    async fn call_within<E: TypedServiceEndpoint>(
+        &self,
+        plugin_id: &str,
+        request: &E::Request,
+        limit: Duration,
+    ) -> Result<E::Response, ServiceError> {
         let client = match &self.host {
             Host::Daemon(client) => client,
             Host::Process(program) => {
                 let failed = |code, message| ServiceError { code, message };
                 let unavailable = |error| failed("plugin_unavailable".to_owned(), error);
-                let called = call_apart::<E>(program, plugin_id, request);
-                let called = tokio::time::timeout(LIMIT, called).await;
-                let answer = called
-                    .unwrap_or_else(|_| Err("the plugin did not answer".to_owned()))
-                    .map_err(unavailable)?;
+                let called = call_apart::<E>(program, plugin_id, request, limit).await;
+                let answer = called.map_err(unavailable)?;
                 return match answer.error {
                     Some(error) => Err(failed(error.code, error.message)),
                     None => serde_json::from_slice(&answer.payload)
@@ -147,14 +173,26 @@ impl Plugins {
     }
 }
 
-/// Call one operation in a process that ends with its answer.
+/// Call one operation in a process that ends with its answer. Waiting for others that run is not part
+/// of its time.
 async fn call_apart<E: TypedServiceEndpoint>(
     program: &std::path::Path,
     plugin_id: &str,
     request: &E::Request,
+    limit: Duration,
 ) -> Result<Answer, String> {
     let request = serde_json::to_vec(request).map_err(|error| error.to_string())?;
     let _one = AT_ONCE.acquire().await.map_err(|error| error.to_string())?;
+    let answered = answer_of::<E>(program, plugin_id, &request);
+    let answered = tokio::time::timeout(limit, answered).await;
+    answered.unwrap_or_else(|_| Err("the plugin did not answer".to_owned()))
+}
+
+async fn answer_of<E: TypedServiceEndpoint>(
+    program: &std::path::Path,
+    plugin_id: &str,
+    request: &[u8],
+) -> Result<Answer, String> {
     let mut child = Command::new(program)
         .args([
             "plugin",
@@ -174,7 +212,7 @@ async fn call_apart<E: TypedServiceEndpoint>(
         .map_err(|error| error.to_string())?;
     if let Some(mut input) = child.stdin.take() {
         // One that ends early says why.
-        let _ = input.write_all(&request).await;
+        let _ = input.write_all(request).await;
     }
     let output = child.wait_with_output().await;
     let output = output.map_err(|error| error.to_string())?;
@@ -226,6 +264,26 @@ mod tests {
         assert_eq!(get(failed).await, Err("it is gone".to_owned()));
         let error = get("").await.expect_err("nothing");
         assert!(error.contains("a.plugin"), "{error}");
+
+        // The time begins when it runs, not while it waits for others.
+        let text =
+            format!("#!/bin/sh\nif [ -e \"$0.hangs\" ]; then exec sleep 60; fi\necho '{answer}'\n");
+        std::fs::write(&program, text).expect("program");
+        let look =
+            |limit| plugins.call_within::<machines::GetEndpoint>("a.plugin", &request, limit);
+        let others = AT_ONCE.acquire_many(4).await.expect("all");
+        let free = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            drop(others);
+        };
+        let (looked, ()) = tokio::join!(look(Duration::from_secs(2)), free);
+        assert!(looked.is_ok(), "{looked:?}");
+        std::fs::write(directory.path().join("bcode.hangs"), "").expect("hangs");
+        let error = look(Duration::from_millis(200))
+            .await
+            .expect_err("it hangs");
+        assert!(error.message.contains("did not answer"), "{error:?}");
+        assert_eq!(AT_ONCE.available_permits(), 4, "others go on");
     }
 }
 

@@ -409,7 +409,7 @@ pub async fn machine_reach(
         terminal,
     };
     let command = plugins
-        .call::<machines::ReachEndpoint>(plugin_id, &machines::ReachRequest { request })
+        .look::<machines::ReachEndpoint>(plugin_id, &machines::ReachRequest { request })
         .await
         .map_err(|error| printable(&error.message))?;
     Ok(Reach {
@@ -422,7 +422,7 @@ pub async fn machine_reach(
 pub async fn machine_runs(plugins: &Plugins, plugin_id: &str, id: &str) -> Result<bool, String> {
     let request = MachineRequest { id: id.to_owned() };
     plugins
-        .call::<machines::GetEndpoint>(plugin_id, &machines::GetRequest { request })
+        .look::<machines::GetEndpoint>(plugin_id, &machines::GetRequest { request })
         .await
         .map(|machine| machine.state == MachineState::Running)
         .map_err(|error| printable(&error.message))
