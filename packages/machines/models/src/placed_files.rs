@@ -13,33 +13,78 @@ pub struct PlacedFile<'a> {
     pub identity: Option<&'a str>,
 }
 
-impl PlacedFile<'_> {
-    /// Puts it there, unless the user has a file of their own.
-    #[must_use]
-    pub fn place(&self) -> String {
-        let Self { name, target, .. } = self;
-        format!(
-            "set -e\numask 077\nf=\"$SIGN_IN_DIRECTORY/{name}\"\nt=\"{target}\"\n\
-             if [ -e \"$t\" ] && [ ! -e \"$f.placed\" ]; then exit 0; fi\n\
-             mkdir -p \"${{t%/*}}\"\ncp \"$f\" \"$t.new\"\nmv \"$t.new\" \"$t\"\n: >\"$f.placed\"\n"
-        )
-    }
+/// Defines `replace FILE` for a shell, which has the file contain what is on standard input.
+///
+/// All of it is written beside the file first, so that nothing is lost when that fails. The file keeps its mode, and stays where
+/// a link leads to it.
+pub const REPLACE: &str = r#"replace() {
+    r=$1
+    while [ -L "$r" ]; do
+        l=$(readlink "$r")
+        case $l in /*) r=$l ;; *) r=${r%/*}/$l ;; esac
+    done
+    rm -f "$r.bcode-new"
+    if [ -e "$r" ]; then cp -p "$r" "$r.bcode-new" || return 1; fi
+    cat >"$r.bcode-new" && mv -f "$r.bcode-new" "$r"
+}
+"#;
 
-    /// Takes it back, unless something else took its place.
-    #[must_use]
-    pub fn remove(&self) -> String {
-        let Self { name, target, .. } = self;
-        let is_same = self.identity.map_or_else(
+impl PlacedFile<'_> {
+    /// Whether the target is still the sign-in of the pack.
+    fn is_same(&self) -> String {
+        self.identity.map_or_else(
             || "cmp -s \"$f\" \"$t\"".to_owned(),
             |identity| {
                 format!(
                     "grep -qF -e \"$(cat \"$SIGN_IN_DIRECTORY/{identity}\")\" \"$t\" 2>/dev/null"
                 )
             },
-        );
+        )
+    }
+
+    /// Puts it there, unless the user has a file of their own. That it does is noted before, so that it
+    /// can be taken back wherever this breaks off.
+    #[must_use]
+    pub fn place(&self) -> String {
+        let Self { name, target, .. } = self;
+        let is_same = self.is_same();
         format!(
-            "f=\"$SIGN_IN_DIRECTORY/{name}\"\nt=\"{target}\"\n\
-             if [ -e \"$f.placed\" ] && {is_same}; then rm -f \"$t\"; fi\nrm -f \"$f.placed\"\n"
+            r#"set -e
+umask 077
+f="$SIGN_IN_DIRECTORY/{name}"
+t="{target}"
+if [ -e "$t" ] || [ -L "$t" ]; then
+    if [ ! -e "$f.placed" ] || ! {is_same}; then exit 0; fi
+fi
+[ -d "${{t%/*}}" ] || : >"$f.made"
+: >"$f.placed"
+mkdir -p "${{t%/*}}"
+cp "$f" "$t.bcode-new"
+mv -f "$t.bcode-new" "$t"
+"#
+        )
+    }
+
+    /// Takes it back, unless something else took its place. The path of what stays then is added to
+    /// `$SIGN_IN_DIRECTORY/kept`, as it may still have something of the sign-in in it.
+    #[must_use]
+    pub fn remove(&self) -> String {
+        let Self { name, target, .. } = self;
+        let is_same = self.is_same();
+        format!(
+            r#"f="$SIGN_IN_DIRECTORY/{name}"
+t="{target}"
+if [ -e "$f.placed" ]; then
+    rm -f "$t.bcode-new" || exit 1
+    if [ -e "$t" ] && ! {is_same}; then
+        printf '%s\n' "$t" >>"$SIGN_IN_DIRECTORY/kept"
+    else
+        rm -f "$t" || exit 1
+        if [ -e "$f.made" ]; then rmdir "${{t%/*}}" 2>/dev/null || :; fi
+        rm -f "$f.placed" "$f.made"
+    fi
+fi
+"#
         )
     }
 }
@@ -83,12 +128,24 @@ mod tests {
         }
         run(home, &plain.remove());
         assert_eq!(read(), None);
+        assert!(!home.join("a b").exists());
+        // The user's own that came where placing it broke off is not replaced.
+        std::fs::write(home.join("pack/key.placed"), "").expect("noted");
+        std::fs::create_dir(home.join("a b")).expect("directory");
+        std::fs::write(&target, "own").expect("own");
+        run(home, &plain.place());
+        run(home, &plain.remove());
+        assert_eq!(read().as_deref(), Some("own"));
+        std::fs::remove_file(&target).expect("removed");
+        std::fs::remove_file(home.join("pack/kept")).expect("told");
 
         // One that was changed since is the user's.
         run(home, &plain.place());
         std::fs::write(&target, "mine").expect("changed");
         run(home, &plain.remove());
         assert_eq!(read().as_deref(), Some("mine"));
+        let kept = std::fs::read_to_string(home.join("pack/kept")).expect("told");
+        assert_eq!(kept, format!("{}\n", target.display()));
         run(home, &plain.place());
         run(home, &plain.remove());
         assert_eq!(read().as_deref(), Some("mine"));

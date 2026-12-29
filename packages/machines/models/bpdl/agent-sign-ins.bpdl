@@ -130,7 +130,9 @@ interface agent-sign-in {
     record packed-sign-in {
         /// Puts it where the agent reads it, and leaves alone what the user has there.
         place: string,
-        /// Takes back what `place` did, and nothing that somebody changed since.
+        /// Takes back what `place` did, and nothing that somebody changed since. It adds the paths of what
+        /// stays for that reason to the file `kept` in the directory, one on each line, so that the user
+        /// can be told when one still has a part of the sign-in.
         remove: string,
         /// Succeeds when the agent can sign in with it. It exits with 3 when the program is missing.
         @default check: string?,

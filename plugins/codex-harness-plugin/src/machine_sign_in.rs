@@ -6,7 +6,7 @@
 use crate::CodexHarnessPlugin;
 use base64::Engine as _;
 use bcode_machine_models::{
-    PlacedFile,
+    PlacedFile, REPLACE,
     agent::{
         self, AgentDescription, AgentProgram, FoundSignIn, FoundSignIns, PackRequest,
         PackedSettings, PackedSignIn, SettingsRequest, SignInOffer, SignInState, SignInWay,
@@ -174,14 +174,19 @@ fn relayed(credential: &str) -> author::Result<PackedSignIn> {
     }
     Ok(PackedSignIn {
         place: format!(
-            "bcode auth-broker connect --device \"$BROKER_DEVICE\" --codex '{credential}'\n"
+            "[ -e \"${{CODEX_HOME:-$HOME/.codex}}/config.toml\" ] || : >\"$SIGN_IN_DIRECTORY/made\"\n\
+             bcode auth-broker connect --device \"$BROKER_DEVICE\" --codex '{credential}'\n"
         ),
-        // The lines that connecting adds. What else is there stays.
-        remove: "t=\"${CODEX_HOME:-$HOME/.codex}/config.toml\"\n[ -e \"$t\" ] || exit 0\n\
-                 umask 077\n\
-                 grep -vE '^(model_provider = \"bcode-broker\"|model_providers\\.bcode-broker\\.)' \"$t\" >\"$t.new\" || :\n\
-                 cat \"$t.new\" >\"$t\"\nrm -f \"$t.new\"\n"
-            .to_owned(),
+        // The lines that connecting adds, with the empty one after them. What else is there stays.
+        remove: format!(
+            r#"{REPLACE}t="${{CODEX_HOME:-$HOME/.codex}}/config.toml"
+ours='^(model_provider = "bcode-broker"|model_providers\.bcode-broker\.)'
+grep -qE "$ours" "$t" 2>/dev/null || exit 0
+umask 077
+{{ grep -vE "$ours" "$t" || :; }} | sed -e '1{{' -e '/^$/d' -e '}}' | replace "$t" || exit 1
+[ ! -e "$SIGN_IN_DIRECTORY/made" ] || [ -s "$t" ] || rm -f "$t"
+"#
+        ),
         check: Some(
             "command -v codex >/dev/null || exit 3\n\
              bcode auth-broker token --device \"$BROKER_DEVICE\" >/dev/null 2>&1\n"
@@ -238,18 +243,20 @@ fn shared_settings(home: &Path, directory: &Path) -> author::Result<PackedSettin
     Ok(PackedSettings {
         packed: Some(PackedSignIn {
             place: format!(
-                "set -e\nf=\"$SIGN_IN_DIRECTORY/config.toml\"\n\
+                "set -e\n{REPLACE}f=\"$SIGN_IN_DIRECTORY/config.toml\"\n\
                  t=\"${{CODEX_HOME:-$HOME/.codex}}/config.toml\"\n\
                  if grep -qE '^({names})[ =]' \"$t\" 2>/dev/null; then exit 0; fi\n\
-                 umask 077\nmkdir -p \"${{t%/*}}\"\n[ -e \"$t\" ] || : >\"$t\"\n\
-                 cat \"$f\" \"$t\" >\"$t.new\"\ncat \"$t.new\" >\"$t\"\nrm -f \"$t.new\"\n: >\"$f.placed\"\n"
+                 umask 077\nmkdir -p \"${{t%/*}}\"\n[ -e \"$t\" ] || : >\"$f.made\"\n: >\"$f.placed\"\n\
+                 {{ cat \"$f\"; [ ! -e \"$t\" ] || cat \"$t\"; }} | replace \"$t\"\n"
             ),
-            remove: "f=\"$SIGN_IN_DIRECTORY/config.toml\"\n\
-                     t=\"${CODEX_HOME:-$HOME/.codex}/config.toml\"\n\
-                     [ -e \"$f.placed\" ] && [ -e \"$t\" ] || exit 0\numask 077\n\
-                     grep -vxF -f \"$f\" \"$t\" >\"$t.new\" || :\ncat \"$t.new\" >\"$t\"\n\
-                     rm -f \"$t.new\" \"$f.placed\"\n"
-                .to_owned(),
+            remove: format!(
+                "{REPLACE}f=\"$SIGN_IN_DIRECTORY/config.toml\"\n\
+                 t=\"${{CODEX_HOME:-$HOME/.codex}}/config.toml\"\n\
+                 [ -e \"$f.placed\" ] && [ -e \"$t\" ] || exit 0\numask 077\n\
+                 {{ grep -vxF -f \"$f\" \"$t\" || :; }} | replace \"$t\" || exit 1\n\
+                 [ ! -e \"$f.made\" ] || [ -s \"$t\" ] || rm -f \"$t\"\n\
+                 rm -f \"$f.placed\" \"$f.made\"\n"
+            ),
             check: None,
             renew_by: None,
         }),
