@@ -6,6 +6,7 @@
 use super::{
     consent,
     found::{Found, is_name},
+    packing::{self, Private},
     place,
     rules::Way,
 };
@@ -243,8 +244,7 @@ async fn fetch(
 
 /// Have the plugin tell whether this is what its agent writes.
 async fn knows(provider: &Provider<'_>, found: &Found, text: &str) -> Result<(), String> {
-    // Only its user can read a temporary directory.
-    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let directory = Private::new().map_err(|error| error.to_string())?;
     put_text(text, directory.path())?;
     let request = PackRequest {
         name: found.told.name.clone(),
@@ -282,6 +282,8 @@ pub async fn forget(providers: &Providers<'_>, name: &str) -> Result<(), String>
     };
     write(name, &kept)?;
     consent::forbid(name)?;
+    // A command that was killed may have left one where it was packed.
+    packing::sweep().map_err(|error| format!("could not clear up private files: {error}"))?;
     println!("{name} is not kept here any more. It stays valid until you end it at its service");
     let mut have: Vec<_> = record::all()
         .into_iter()

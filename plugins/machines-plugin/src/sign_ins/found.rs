@@ -13,10 +13,20 @@ use bcode_machine_models::{
     agent_share::{SignInShare, client as share_api},
 };
 use futures_util::future::{join, join_all};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 /// The longest name of a sign-in. It is part of paths on machines.
 const LONGEST: usize = 64;
+
+/// How long a plugin may take to write what a machine gets. It may ask a service for it.
+const PACK_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
+
+fn late() -> String {
+    format!(
+        "its plugin did not finish within {} seconds",
+        PACK_LIMIT.as_secs()
+    )
+}
 
 /// One sign-in, with the plugin that owns it.
 #[derive(Clone, Debug)]
@@ -166,6 +176,9 @@ impl All {
 
 impl Program {
     /// Have the plugin write the settings that machines may have.
+    ///
+    /// # Errors
+    /// When it cannot, or takes too long.
     pub async fn settings(
         &self,
         host: &dyn Host,
@@ -176,8 +189,11 @@ impl Program {
             directory,
         };
         let request = api::SettingsRequest { request };
-        let packed = call::<api::SettingsEndpoint>(host, &self.plugin, &request).await;
-        packed.map_err(|error| printable_lines(&error.message))
+        let packed = call::<api::SettingsEndpoint>(host, &self.plugin, &request);
+        let packed = tokio::time::timeout(PACK_LIMIT, packed).await;
+        packed
+            .map_err(|_| late())?
+            .map_err(|error| printable_lines(&error.message))
     }
 }
 
@@ -236,13 +252,21 @@ impl Found {
     }
 
     /// Have the plugin write what a machine needs.
+    ///
+    /// # Errors
+    /// When it cannot, or takes too long.
     pub async fn pack(
         &self,
         host: &dyn Host,
         request: PackRequest,
     ) -> Result<PackedSignIn, String> {
         let request = api::PackRequest { request };
-        let packed = call::<api::PackEndpoint>(host, &self.plugin, &request).await;
-        packed.map_err(|error| format!("{}: {}", self.told.title, printable_lines(&error.message)))
+        let packed = call::<api::PackEndpoint>(host, &self.plugin, &request);
+        let packed = tokio::time::timeout(PACK_LIMIT, packed).await;
+        let packed = packed.map_or_else(
+            |_| Err(late()),
+            |packed| packed.map_err(|error| printable_lines(&error.message)),
+        );
+        packed.map_err(|error| format!("{}: {error}", self.told.title))
     }
 }

@@ -4,6 +4,7 @@
 //! remove it. So it can be taken back later without its plugin, which may be disabled or changed.
 use super::{
     found::{Program, is_name},
+    packing::Private,
     plan::Planned,
     rules::Way,
     shared::{self, Shared},
@@ -114,9 +115,9 @@ pub fn mark(planned: &Planned) -> String {
     parts.join("-")
 }
 
-/// A private directory of this computer, in which one is packed.
+/// Where one is packed.
 struct Packing {
-    directory: tempfile::TempDir,
+    directory: Private,
     name: String,
 }
 
@@ -126,10 +127,8 @@ fn failed(error: impl std::fmt::Display) -> String {
 
 impl Packing {
     fn new(name: &str) -> Result<Self, String> {
-        // Only its user can read a temporary directory.
-        let directory = tempfile::tempdir().map_err(failed)?;
         let packing = Self {
-            directory,
+            directory: Private::new().map_err(failed)?,
             name: name.to_owned(),
         };
         bcode_confined_fs::create_private_dir_all(&packing.files()).map_err(failed)?;

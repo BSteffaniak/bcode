@@ -25,6 +25,8 @@ use std::{collections::BTreeSet, path::Path, sync::Mutex};
 pub const SECRET: &str = "a-secret-that-nobody-sees";
 /// The check of an agent whose plugin fails to tell it.
 pub const NOT_TOLD: &str = "not told";
+/// How an agent places its key whose plugin never answers when it is to write something.
+const NEVER: &str = "never";
 const PRIVATE: KindOfMachines = KindOfMachines {
     private: true,
     kept: true,
@@ -147,6 +149,9 @@ impl Host for Agent {
             &request.payload,
         )
         .expect("request");
+        if self.place == Some(NEVER) && matches!(&*request.operation, "pack" | "settings") {
+            return Box::pin(futures_util::future::pending());
+        }
         Box::pin(ready(match &*request.operation {
             "describe" => said(&AgentDescription {
                 programs: vec![AgentProgram {
@@ -300,6 +305,8 @@ async fn a_sign_in_is_placed_tried_and_taken_back() {
     assert_eq!(std::fs::read_to_string(&key).expect("key"), SECRET);
     for directory in agent.directories.lock().expect("directories").iter() {
         assert!(!Path::new(directory).exists(), "a secret stayed here");
+        let own = crate::record::directory();
+        assert!(Path::new(directory).starts_with(own), "{directory}");
     }
     let fakes = Both::new(&agent, &fleet);
     let providers = fakes.providers();
@@ -346,6 +353,21 @@ async fn one_that_cannot_be_placed_leaves_nothing() {
             .join(".config/bcode/machine/sign-ins/agent-key")
             .exists()
     );
+}
+
+#[tokio::test]
+async fn a_plugin_that_never_answers_is_given_up_on_by_name() {
+    let agent = Agent {
+        place: Some(NEVER),
+        ..Agent::default()
+    };
+    let fleet = Fleet::new(["web"]);
+    let late = "its plugin did not finish within 2 seconds";
+    let error = placed(&agent, &fleet).await.expect_err("it is late");
+    assert_eq!(error, format!("Key of Agent: {late}"));
+    let all = found::ask(&agent, &["plugin.agent".to_owned()]).await;
+    let settings = all.programs[0].settings(&agent, String::new()).await;
+    assert_eq!(settings.expect_err("it is late"), late);
 }
 
 #[tokio::test]
