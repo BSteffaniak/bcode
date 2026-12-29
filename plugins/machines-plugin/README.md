@@ -1359,7 +1359,8 @@ larger one with the same provider, which gets ready meanwhile. That needs a stor
 you are always asked. Until the new one is ready the old one is like any other: it stops when nobody uses it, and its work is
 saved before it ends. Its agents are told only once the new one is right for the work. When that fails, `list`, `status`
 and the panel say why, and after ten times the new one is deleted. It stays when somebody used it, or when it does not
-answer, so that nobody can tell: then its provider ends it, and you are told how to delete it.
+answer, so that nobody can tell: then you are told how to delete it, and where its provider sets no end, it costs money
+until you do.
 The old machine is deleted once the new one has everything. The computers you `add` keep their size.
 
 ## Configuration

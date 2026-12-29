@@ -1521,3 +1521,17 @@ async fn a_name_that_means_another_machine_by_now_deletes_nothing() {
     }
     assert_eq!(there.fakes.changes(), NOTHING);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_tells_why_the_new_machine_does_not_save_its_work() {
+    let there = was_moved_before().await;
+    let save = ".local/state/bcode/work/save";
+    there.fleet.write("web-m2", save, "exit 1\n");
+    let why = there.hands_over(now()).await.expect_err("it does not save");
+    let (work, record) = record::with_work().remove(0);
+    let told = after_end(&work, record, &Next::Unasked);
+    assert!(
+        told.contains("went on at two") && told.contains(&why),
+        "{told}"
+    );
+}

@@ -4828,7 +4828,10 @@ fn after_end(work: &Work, record: Record, next: &Next) -> String {
     let moves = record.moving.is_some();
     let resting = record.resting.filter(|it| moves && now() < it.until);
     if let Some(left) = record.left.filter(|left| !left.is_over) {
-        format!("its work went on at {}", left.provider)
+        let why = left.stuck.as_deref().map_or_else(String::new, |why| {
+            format!(", which could not save it yet, so what was saved before is kept: {why}")
+        });
+        format!("its work went on at {}{why}", left.provider)
     } else if let Some(resting) = resting {
         let until = work::local_time(resting.until);
         format!("goes on at {until} after a usage limit")

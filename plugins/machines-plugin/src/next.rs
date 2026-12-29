@@ -1095,7 +1095,12 @@ impl Moving<'_, '_> {
         match Box::pin(self.has_saved(&left)).await {
             Ok(true) => return forget_work(self.client, self.settings, work).await,
             // The other one may only be off for a while.
-            Err(error) if now < left.since + LATE => return Err(error),
+            Err(error) if now < left.since + LATE => {
+                left.stuck = Some(printable(&error));
+                record.left = Some(Box::new(left));
+                record::save_for(work, &record)?;
+                return Err(error);
+            }
             Ok(false) | Err(_) => {}
         }
         left.is_over = true;
@@ -1106,7 +1111,8 @@ impl Moving<'_, '_> {
         Ok(())
     }
 
-    /// Whether the machine that has the work now saved all of it. One that is gone did not.
+    /// Whether the machine that has the work now saved all of it. One that is gone did not. Until it did,
+    /// what the old one saved is kept.
     async fn has_saved(&self, left: &Left) -> Result<bool, String> {
         let plugin = left.plugin.as_deref().unwrap_or_default();
         let provider = self.providers.of(plugin).await;

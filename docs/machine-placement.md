@@ -546,8 +546,15 @@ could make another machine, so that nothing leads back, also when you delete the
 first, as both cost. What agents still have to hear is noted at the machine where they are, apart from the move. Each
 message has a name there, so that an agent hears it once though its answer was lost.
 
-A new machine that does not answer when it is to be deleted may have been used by somebody. It stays until its provider
-ends it, and Bcode says how to delete it.
+**Several processes may see to one move**, as when an update replaces the background while its commands go on. Whoever
+moves the work of a machine claims that machine for it, and any other waits. So does a new name: while the work moves,
+which may take minutes, the machine keeps its name, and `rename` says so. You can delete a machine at any time. Right
+before the work arrives, Bcode looks again whether the old one is still recorded and still moves, while nobody can
+change that. Otherwise the new one is given up. When the name that you gave to `delete` means the new one by then,
+nothing is deleted, and you are asked to try again.
+
+A new machine that does not answer when it is to be deleted may have been used by somebody. It stays, and Bcode says how
+to delete it. Where its provider sets no end, **it costs money until you do that**.
 
 **What a person typed with `--on`, `--target` or `--provider` binds the successor too**, such as `--on runners`: it
 waits for that target and goes nowhere else. Nobody types anything at that time, so it obeys the limits. Without these
