@@ -1459,13 +1459,10 @@ impl BcodeRuntimeModel {
                 // It had the focus when the input came, also if it left the screen since.
                 self.focused_visual.clone_from(&focus);
             } else {
-                self.visual_input.ignored = true;
-                let routed = self.route_again(event);
-                self.visual_input.ignored = false;
-                update = update.merge(routed?);
+                update = update.merge(self.route_again(event, true)?);
             }
             for event in held {
-                update = update.merge(self.route_again(event)?);
+                update = update.merge(self.route_again(event, false)?);
             }
             return Ok(update);
         }
@@ -1523,12 +1520,21 @@ impl BcodeRuntimeModel {
         }
     }
 
+    /// Handle `event`, for which a frontend was waited, as if it came now: before what was typed
+    /// since. With `ignored`, the content of the card has no use for it.
     fn route_again(
         &mut self,
         event: Event,
+        ignored: bool,
     ) -> Result<bmux_tui_runtime::Update<BcodeRuntimeMessage>, TuiError> {
         let event = bmux_tui_runtime::RuntimeEvent::Terminal(event);
-        bmux_tui_runtime::Program::update(self, event)
+        let Some(event) = self.keep_for_later(event) else {
+            return Ok(bmux_tui_runtime::Update::none());
+        };
+        self.visual_input.ignored = ignored;
+        let update = self.handle(event);
+        self.visual_input.ignored = false;
+        update
     }
 
     fn fresh_session_settings(&self) -> super::plugin_surface_host::FreshSessionSettings {
@@ -3994,6 +4000,11 @@ impl BcodeRuntimeModel {
     /// Everything that was typed is handled, or kept for the view that follows. If none of it led
     /// elsewhere, the conversation goes over to the agent; otherwise the terminal is read again.
     fn input_stopped(&mut self) {
+        // An installed frontend still decides about a key, and others wait behind it.
+        if !self.visual_input.asked.is_empty() {
+            self.visual_input.stopped = true;
+            return;
+        }
         self.loop_state.input_gate.stopped();
         if self.is_followed_by_another_view() {
             // A message that only was prepared at the choice may be on its way since.
@@ -5895,6 +5906,8 @@ struct VisualInput {
     answered: usize,
     /// The event that is routed again is not for the content of a card.
     ignored: bool,
+    /// The terminal is not read any more, which counts once the frontends answered.
+    stopped: bool,
 }
 
 /// The event that a frontend decides about, and what came after it.
@@ -5992,6 +6005,15 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
         if self.closes_instead(&event) {
             self.chat.app.request_exit();
         }
+        // What comes behind a key that an installed frontend decides about waits there, unless older
+        // input still waits here.
+        if let bmux_tui_runtime::RuntimeEvent::Terminal(input)
+        | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(input)) = &event
+            && self.loop_state.typed_ahead.is_empty()
+            && self.waits_for_visual(input)
+        {
+            return Ok(bmux_tui_runtime::Update::none());
+        }
         let mut update = match self.keep_for_later(event) {
             Some(event) => self.handle(event)?,
             None if self.chat.opening_session_id().is_some() => {
@@ -6036,6 +6058,10 @@ impl BcodeRuntimeModel {
         } else {
             bmux_tui_runtime::Update::none()
         };
+        if self.visual_input.stopped && self.visual_input.asked.is_empty() {
+            self.visual_input.stopped = false;
+            self.input_stopped();
+        }
         self.guard_answers(&event);
         // Normalize through the existing application path. Keep the token on this stack:
         // any early return/error drops it as recovery-required, never as acknowledgment.
@@ -8908,6 +8934,52 @@ mod tests {
             assert_eq!(model.chat.app.composer().text(), "x");
             drop(model);
         }
+    }
+
+    /// A view that ends for the next one waits for the frontend, and the next one gets the keys that
+    /// the command had no use for in the order in which they were typed.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unused_keys_go_to_the_next_view_in_order_bundled_and_installed() {
+        use bmux_tui_runtime::{Program as _, RuntimeEvent};
+        let daemon = super::super::chat_loop::typed_input_tests::typed_input_daemon(1);
+        let (mut model, [first, _]) = two_typed_into(
+            &daemon.client,
+            super::super::plugin_tui::tests::cards::shell(true),
+        )
+        .await;
+        gate_shell(&model, Some(0));
+        let recording = super::super::plugin_tui::tests::cards::recording(SHELL_CALL, "name? ");
+        deliver_recording(&model, &recording[1]);
+        show_again(&mut model, &first);
+        press(&mut model, "a");
+        press(&mut model, "b");
+        model.loop_state.execution_picker = Some(crate::ExecutionPickerRequest {
+            session_id: Some(first.0),
+            unstarted: None,
+            draft: String::new(),
+            working_directory: "/workspace".into(),
+            current: crate::model_switcher::inventory::CurrentChoice::default(),
+            current_effort: None,
+            pending: None,
+        });
+        assert!(model.is_followed_by_another_view());
+        press(&mut model, "c");
+        model
+            .update(RuntimeEvent::Message(
+                super::BcodeRuntimeMessage::InputStopped,
+            ))
+            .unwrap();
+        assert!(!model.exit_requested, "the frontend has not answered yet");
+        gate_shell(&model, None);
+        settle_cards(&mut model).await;
+        assert!(model.exit_requested);
+        let typed: Vec<_> = std::iter::from_fn(|| model.loop_state.typed_ahead.next()).collect();
+        let keys = ["a", "b", "c"]
+            .map(|key| bmux_tui::event::Event::Key(bmux_keyboard::parse_key_stroke(key).unwrap()));
+        assert_eq!(typed, keys);
+        assert_eq!(model.chat.app.composer().text(), "");
+        drop(model);
     }
 
     /// Keys that turn out not to be for the command, once the user left its session, reach nothing
