@@ -54,13 +54,21 @@ pub const BCODE_MODEL_PROFILE_ENV: &str = "BCODE_MODEL_PROFILE";
 ///
 /// A daemon has those of the client that started it, and serves others too. What it starts for a
 /// session must not inherit them, or a `bcode` in there would use the choice of another client.
-pub const SELECTION_VARIABLES: [&str; 6] = [
+///
+/// These are Bcode's own names. Those that other programs read too, such as `OPENAI_MODEL`, and
+/// credentials and endpoints of providers are not among them.
+pub const SELECTION_VARIABLES: [&str; 11] = [
     BCODE_CONFIG_ENV,
     BCODE_CONFIG_TOML_ENV,
     BCODE_MODEL_PROFILE_ENV,
     "BCODE_MODEL_PROVIDER",
     "BCODE_PROVIDER",
     "BCODE_AUTH_PROFILE",
+    "BCODE_OPENAI_MODEL",
+    "BCODE_XAI_MODEL",
+    "BCODE_BEDROCK_MODEL",
+    "BCODE_OPENAI_AUTH_PROFILE",
+    "BCODE_XAI_AUTH_PROFILE",
 ];
 
 /// Source of environment-dependent config inputs.

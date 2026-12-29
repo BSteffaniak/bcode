@@ -1054,11 +1054,13 @@ fn run_setup_command(cwd: &Path, command: &str) -> Result<(), String> {
     } else {
         ("sh", "-c")
     };
-    let output = Command::new(shell)
-        .args([flag, command])
-        .current_dir(cwd)
-        .output();
-    Err(match output {
+    let mut process = Command::new(shell);
+    process.args([flag, command]).current_dir(cwd);
+    // The daemon has those of the client that started it, which need not be the one that asks.
+    for name in bcode_config::SELECTION_VARIABLES {
+        process.env_remove(name);
+    }
+    Err(match process.output() {
         Ok(output) if output.status.success() => return Ok(()),
         Ok(output) if output.status.code() == Some(127) => {
             missing_program(command, &String::from_utf8_lossy(&output.stderr)).map_or_else(
@@ -1830,6 +1832,33 @@ mod tests {
             super::run_setup_command(&response.path, "printf 'credential-%s' output >&2; exit 3")
                 .expect_err("it fails");
         assert!(!output.contains("credential-output"), "{output}");
+    }
+
+    #[test]
+    fn setup_commands_do_not_inherit_a_choice_of_configuration() {
+        const INNER: &str = "BCODE_TEST_SETUP_COMMAND";
+        if std::env::var_os(INNER).is_some() {
+            let inherited = bcode_config::SELECTION_VARIABLES.map(|name| format!("${name}"));
+            super::run_setup_command(
+                Path::new("."),
+                &format!("test -z \"{}\" && test -n \"${INNER}\"", inherited.concat()),
+            )
+            .expect("only the other variables are inherited");
+            return;
+        }
+        // Again in a process that has them all.
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::setup_commands_do_not_inherit_a_choice_of_configuration",
+            ])
+            .envs(bcode_config::SELECTION_VARIABLES.map(|name| (name, "inherited")))
+            .env(INNER, "1")
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{printed}");
+        assert!(printed.contains("1 passed"), "{printed}");
     }
 
     #[test]
