@@ -122,6 +122,11 @@ needs](#the-size), in this order:
 disk**, as what is not pushed would be gone at their end. The line says so: "not the free runner, which keeps nothing
 without a store". When only such machines are left, it says that instead. Rules that you wrote stay as they are.
 
+**Computers that you already have are not among them**, though they cost nothing, whether they are reached over SSH or
+through BMUX. Both have one rule: such a computer has a rank only where you gave it one. It is used when you name it, as
+with `--on desk` or `task desk`, and never because it is free, idle or fast, as other things run there or it is somebody
+else's. That holds between the two as well: neither comes before the other.
+
 There are no limits then, and the line says what it costs or that this is not known. No model is asked. A machine that
 does not start within ten minutes makes way for the next target. A configured `provider` is used as today, and so is
 the only one that is ready.
@@ -607,7 +612,7 @@ and the line says "at least 15 of 20". A wrong guess there costs waiting and no 
   signing in saves. So `machine-attempts` is not served, a failed `create` is unclear, and no other place is tried then.
 * **spot:** the price of the next hour is unknown, and `at_most` makes a limit hold. The machine can go at any time,
   so a target there needs a store. What was saved last, up to ten minutes ago, is what moves on.
-* ssh: none of the three, as `create` makes no machine.
+* ssh, bmux: none of the three, as they make no machine.
 
 A provider with only `machine-provider/v1` can be a target too. Give it a `price`, and `need` nothing firm that
 it cannot tell. Its limits are estimates, as nobody tells how its machines end.

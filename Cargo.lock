@@ -1835,6 +1835,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcode_bmux_machines_plugin"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_machine_contract_tests",
+ "bcode_machine_models",
+ "bcode_plugin_sdk",
+ "bmux_plugin_sdk",
+ "clap",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "bcode_bmux_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
@@ -1933,6 +1951,7 @@ dependencies = [
  "bcode_auth_broker_provider_plugin",
  "bcode_bedrock_provider_plugin",
  "bcode_blims_plugin",
+ "bcode_bmux_machines_plugin",
  "bcode_bmux_plugin",
  "bcode_boat_plugin",
  "bcode_broker_plugin",

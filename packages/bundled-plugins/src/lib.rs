@@ -176,6 +176,8 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(sprites_plugin());
     #[cfg(feature = "static-bundled-ssh-plugin")]
     plugins.push(ssh_plugin());
+    #[cfg(feature = "static-bundled-bmux-machines-plugin")]
+    plugins.push(bmux_machines_plugin());
     #[cfg(feature = "static-bundled-machines-plugin")]
     plugins.push(machines_plugin());
     #[cfg(feature = "static-bundled-openai-compatible-provider-plugin")]
@@ -357,6 +359,15 @@ fn ssh_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_ssh_plugin::PLUGIN_MANIFEST,
         bcode_ssh_plugin::plugin_definition,
     )
+}
+
+#[cfg(feature = "static-bundled-bmux-machines-plugin")]
+fn bmux_machines_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
+        bcode_bmux_machines_plugin::PLUGIN_MANIFEST,
+        bcode_bmux_machines_plugin::plugin_definition,
+    )
+    .with_cli_registration(bcode_bmux_machines_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-machines-plugin")]

@@ -1,0 +1,284 @@
+//! Tests with a stand-in for the program `bmux`.
+use super::*;
+use crate::bmux::Bmux;
+use bcode_machine_contract_tests::{Given, Provider, check};
+use bcode_machine_models::MachineState;
+use std::{
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Arc,
+};
+
+mod reaching;
+
+const SCRIPT: &str = include_str!("bmux.sh");
+
+struct Fake {
+    directory: tempfile::TempDir,
+}
+
+/// One computer, as `bmux` tells of it, with what is different about this one.
+fn host(name: &str, different: &str) -> String {
+    let mut host = serde_json::json!({
+        "name": name, "source": "saved", "how": "direct", "last_path": null, "online": true,
+        "system": "linux", "processor": "x86_64", "version": "1", "may_run": true, "known_at": 1,
+        "host_key": format!("key-{name}"), "role": "full", "problem": null,
+    });
+    let different: serde_json::Value =
+        serde_json::from_str(&format!("{{{different}}}")).expect("fields");
+    for (field, value) in different.as_object().expect("fields") {
+        host[field] = value.clone();
+    }
+    host.to_string()
+}
+
+fn all(hosts: &[String]) -> String {
+    format!(
+        r#"{{"hosts":[{}],"complete":true,"problems":[]}}"#,
+        hosts.join(",")
+    )
+}
+
+impl Fake {
+    fn new(hosts: &[String]) -> Self {
+        let directory = tempfile::tempdir().expect("directory");
+        let fake = Self { directory };
+        fake.write("hosts.json", &all(hosts));
+        fake.write("checked.json", &all(hosts));
+        // Another process writes it. A program this one is still writing cannot run, and programs
+        // started by other tests meanwhile would keep it open.
+        let mut writer = Command::new("sh")
+            .args(["-c", r#"cat >"$0" && chmod 755 "$0""#])
+            .arg(fake.program())
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("shell");
+        let mut input = writer.stdin.take().expect("input");
+        input.write_all(SCRIPT.as_bytes()).expect("script");
+        drop(input);
+        assert!(writer.wait().expect("shell").success());
+        fake
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.directory.path().join(name)
+    }
+
+    fn program(&self) -> PathBuf {
+        self.path("bmux")
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        fs::write(self.path(name), text).expect("written");
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.path(name)).unwrap_or_default()
+    }
+
+    fn bmux(&self) -> Bmux {
+        Bmux {
+            program: self.program(),
+            bcode: Some("/bin/bcode".into()),
+        }
+    }
+}
+
+fn named<'a>(machines: &'a [Machine], name: &str) -> &'a Machine {
+    let mut all = machines.iter().filter(|machine| machine.name == name);
+    let found = all.next().unwrap_or_else(|| panic!("no {name}"));
+    assert!(all.next().is_none(), "{name} is there twice");
+    found
+}
+
+#[tokio::test]
+async fn it_does_what_it_says_it_can() {
+    let fake = Fake::new(&[host("desk", "")]);
+    let machines = fake.bmux().list().expect("listed");
+    let plugin = Arc::new(BmuxMachinesPlugin { bmux: fake.bmux() });
+    let provider = Provider::new(&plugin, PLUGIN_MANIFEST)
+        .with_offers(&plugin)
+        .with_account(&plugin)
+        .with_care(&plugin)
+        .with_kind(&plugin);
+    let given = Given {
+        running: &named(&machines, "desk").id,
+        stopped: None,
+        gone: "bmux-00000000000000000000000000000000",
+        may_be_hidden: false,
+        address: Some("me@other"),
+    };
+    check(&provider, given).await;
+    let log = fake.read("log");
+    assert!(!log.contains("forget"), "{log}");
+}
+
+#[test]
+fn who_has_no_bmux_is_told_what_to_do_in_one_line() {
+    let missing = Bmux {
+        program: "/nowhere/bmux".into(),
+        bcode: None,
+    };
+    let old = Fake::new(&[]);
+    old.write(
+        "broken",
+        "error: unexpected argument '--json' found\n\nUsage: bmux\n",
+    );
+    let older = Fake::new(&[]);
+    older.write("broken", "error: unrecognized subcommand 'hosts'\n");
+    let lonely = Fake::new(&[]);
+    for (bmux, says) in [
+        (missing, "install bmux"),
+        (old.bmux(), "too old"),
+        (older.bmux(), "too old"),
+        (lonely.bmux(), "bmux connect --pair"),
+    ] {
+        let info = bmux.describe();
+        let problem = info.problem.expect("a problem");
+        assert!(
+            problem.contains(says) && !problem.contains('\n'),
+            "{problem}"
+        );
+        assert!(info.not_set_up, "nobody asked for it: {problem}");
+    }
+}
+
+#[test]
+fn a_bmux_that_fails_is_no_missing_one() {
+    let fake = Fake::new(&[]);
+    fake.write("broken", "bmux: could not read its settings\n");
+    let info = fake.bmux().describe();
+    let problem = info.problem.expect("a problem");
+    assert!(
+        problem.ends_with("could not read its settings"),
+        "{problem}"
+    );
+    assert!(!info.not_set_up);
+}
+
+#[test]
+fn each_computer_is_told_with_what_is_in_the_way() {
+    let hosts = [
+        host("desk", ""),
+        host("away", r#""online":false,"problem":"it is off""#),
+        host("guest", r#""may_run":false,"role":"view-only""#),
+        host("closed", r#""may_run":false"#),
+        host(
+            "old",
+            r#""online":null,"problem":"the bmux on old is too old""#,
+        ),
+        host("pc", r#""system":"windows""#),
+    ];
+
+    let fake = Fake::new(&hosts);
+    let machines = fake.bmux().list().expect("listed");
+    let state = |name| {
+        let one = named(&machines, name);
+        (one.state, one.detail.clone().unwrap_or_default())
+    };
+    assert_eq!(state("desk"), (MachineState::Running, String::new()));
+    assert_eq!(state("away"), (MachineState::Stopped, "it is off".into()));
+    for (name, says) in [
+        ("guest", "only look"),
+        ("closed", "no commands"),
+        ("old", "too old"),
+        ("pc", "Windows"),
+    ] {
+        let (state, detail) = state(name);
+        assert_eq!(state, MachineState::Failed, "{name}");
+        assert!(detail.contains(says), "{detail}");
+    }
+    let checked = fake.bmux().check().expect("checked");
+    assert_eq!(checked.problems.len(), 5, "{:?}", checked.problems);
+}
+
+#[test]
+fn nobody_waits_for_computers_that_are_known_to_be_there() {
+    let fake = Fake::new(&[host("desk", "")]);
+    fake.bmux().list().expect("listed");
+    assert!(!fake.read("log").contains("--check"));
+}
+
+#[test]
+fn a_computer_of_ssh_is_not_told_a_second_time() {
+    let fake = Fake::new(&[
+        host("desk", ""),
+        host("shed", r#""source":"ssh","host_key":null"#),
+        host("web", r#""source":"cloud","host_key":null"#),
+    ]);
+    let machines = fake.bmux().list().expect("listed");
+    let names: Vec<_> = machines.iter().map(|one| &*one.name).collect();
+    assert_eq!(names, ["desk", "web"]);
+}
+
+#[test]
+fn a_computer_stays_the_same_one_by_another_name() {
+    let fake = Fake::new(&[host("desk", ""), host("lap", "")]);
+    let bmux = fake.bmux();
+    let before = named(&bmux.list().expect("listed"), "desk").id.clone();
+    let renamed = bmux.rename(&before, "study").expect("renamed");
+    assert_eq!((&*renamed.id, &*renamed.name), (&*before, "study"));
+    let failure = bmux
+        .rename(&before, "taken")
+        .expect_err("a name of another");
+    assert_eq!(failure.message, "there is a taken already");
+}
+
+#[test]
+fn a_name_of_two_sources_is_still_that_of_one() {
+    let ids = |text: &str| {
+        let fake = Fake::new(&[host(text, r#""source":"cloud","host_key":null"#)]);
+        fake.bmux().list().expect("listed")[0].id.clone()
+    };
+    // It is called so for as long as a paired one has its name.
+    assert_eq!(ids("web"), ids("cloud:web"));
+    assert_ne!(ids("web"), ids("other"));
+}
+
+#[test]
+fn one_computer_is_asked_alone() {
+    let fake = Fake::new(&[
+        host("desk", r#""online":null"#),
+        host("away", r#""online":null"#),
+    ]);
+    let bmux = fake.bmux();
+    let id = |name| {
+        let checked = bmux.list().expect("listed");
+        named(&checked, name).id.clone()
+    };
+    let (desk, away) = (id("desk"), id("away"));
+    fs::remove_file(fake.path("log")).expect("log");
+    assert_eq!(bmux.get(&desk).expect("told").state, MachineState::Running);
+    let gone = bmux.get(&away).expect("told");
+    assert_eq!(gone.state, MachineState::Stopped);
+    assert_eq!(gone.detail.as_deref(), Some("could not reach away"));
+    assert!(!fake.read("log").contains("--check"));
+}
+
+#[test]
+fn a_command_is_run_by_this_program_and_gets_no_terminal() {
+    let fake = Fake::new(&[host("desk", "")]);
+    let bmux = fake.bmux();
+    let id = bmux.list().expect("listed")[0].id.clone();
+    let command = bmux.reach(&id, false).expect("a command");
+    assert_eq!(command.program, "/bin/bcode");
+    assert_eq!(command.args, cli::reach("desk"));
+    let failure = bmux.reach(&id, true).expect_err("no terminal");
+    assert!(failure.message.contains("bmux connect"), "{failure:?}");
+}
+
+fn wait_for(what: &str, is_so: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if is_so() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("waited in vain until {what}");
+}
+
+fn exists(path: &Path) -> bool {
+    path.exists()
+}

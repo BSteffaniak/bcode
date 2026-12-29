@@ -50,6 +50,7 @@ members = [
     "plugins/question-plugin",
     "plugins/bedrock-provider-plugin",
     "plugins/blims-plugin",
+    "plugins/bmux-machines-plugin",
     "plugins/bmux-plugin",
     "plugins/default-agents-plugin",
     "plugins/prompt-profile-plugin",
@@ -311,6 +312,7 @@ bcode_auth_broker_plugin                = { version = "0.0.1-alpha.1", default-f
 bcode_auth_broker_provider_plugin       = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/auth-broker-provider-plugin" }
 bcode_bedrock_provider_plugin           = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/bedrock-provider-plugin" }
 bcode_blims_plugin                      = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/blims-plugin" }
+bcode_bmux_machines_plugin              = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/bmux-machines-plugin" }
 bcode_bmux_plugin                       = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/bmux-plugin" }
 bcode_boat_plugin                       = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/boat-plugin" }
 bcode_bpdl_build                        = { version = "0.0.1-alpha.1", default-features = false, path = "packages/bpdl-build" }

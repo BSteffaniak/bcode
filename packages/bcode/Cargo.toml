@@ -220,6 +220,10 @@ static-bundled-blims-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-blims-plugin",
 ]
+static-bundled-bmux-machines-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-bmux-machines-plugin",
+]
 static-bundled-bmux-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-bmux-plugin",

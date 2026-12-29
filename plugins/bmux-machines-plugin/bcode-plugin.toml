@@ -1,0 +1,42 @@
+id      = "bcode.bmux-machines"
+name    = "Bcode BMUX Machines"
+version = "0.0.1"
+
+[[services]]
+class        = "service"
+description  = "Computers that your bmux is connected to"
+interface_id = "machine-provider/v1"
+name         = "BMUX Machines"
+
+[[services]]
+class        = "service"
+description  = "What can be done with these computers"
+interface_id = "machine-offers/v1"
+name         = "BMUX Abilities"
+
+[[services]]
+class        = "service"
+description  = "Whether these computers answer"
+interface_id = "machine-account/v1"
+name         = "BMUX Check"
+
+[[services]]
+class        = "service"
+description  = "Names of these computers"
+interface_id = "machine-care/v1"
+name         = "BMUX Care"
+
+[[services]]
+class        = "service"
+description  = "Whether machines are private and kept"
+interface_id = "machine-kind/v1"
+name         = "BMUX Kind of Machines"
+
+[concurrency]
+max  = 8
+type = "limited"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_bmux_machines_plugin.dylib"
+type        = "native"

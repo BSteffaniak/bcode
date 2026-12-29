@@ -1,0 +1,48 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Computers that the user's BMUX is connected to as Bcode machines"
+edition     = { workspace = true }
+keywords    = ["bcode", "bmux", "machine", "plugin"]
+license     = { workspace = true }
+name        = "bcode_bmux_machines_plugin"
+readme      = "README.md"
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+bcode_machine_models = { workspace = true }
+bcode_plugin_sdk     = { workspace = true }
+bmux_plugin_sdk      = { workspace = true }
+clap                 = { workspace = true, features = ["derive", "std"] }
+serde                = { workspace = true, features = ["derive", "std"] }
+serde_json           = { workspace = true }
+sha2                 = { workspace = true }
+tempfile             = { workspace = true }
+tokio                = { workspace = true, features = [
+    "io-util",
+    "macros",
+    "process",
+    "rt",
+    "signal",
+    "time",
+] }
+uuid                 = { workspace = true, features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process", "std"] }
+
+[dev-dependencies]
+bcode_machine_contract_tests = { workspace = true }
+tokio                        = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[features]
+# `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
+# component with one of them; workspace builds never select them.
+default          = []
+dynamic-backend  = []
+dynamic-frontend = []
+fail-on-warnings = []

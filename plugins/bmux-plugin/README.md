@@ -32,6 +32,11 @@ disabled = ["bcode.bmux"]
 
 BMUX still recognizes Bcode by its process and its screen then.
 
+## Other computers
+
+That Bcode's agents work on the computers that BMUX is connected to is the matter of
+[another plugin](../bmux-machines-plugin/README.md), which can be disabled apart from this one.
+
 ## Restoring sessions
 
 A BMUX session that is restored opens the same Bcode sessions. This plugin has no part in that:

@@ -1,0 +1,66 @@
+#!/bin/sh
+# A stand-in for `bmux`. What it is told goes to `log`, and what it knows is beside it.
+here=${0%/*}
+printf '%s\n' "$*" >>"$here/log"
+[ ! -e "$here/broken" ] || { cat "$here/broken" >&2; exit 2; }
+case "$1 $2" in
+'remote hosts')
+    file=$here/hosts.json
+    [ "$4" != --check ] || file=$here/checked.json
+    cat "$file"
+    ;;
+'remote result')
+    shift 2
+    host=$1 id=$2
+    [ "$host" != away ] || { echo 'bmux: could not reach away' >&2; exit 255; }
+    [ "$id" != bcode-asks-whether-you-answer ] || { echo '{"state":"none"}'; exit 1; }
+    count=$(cat "$here/asked" 2>/dev/null || echo 0)
+    echo $((count + 1)) >"$here/asked"
+    # Its first answer is that the command runs still.
+    [ "$count" -gt 0 ] || { echo '{"state":"running"}'; exit 0; }
+    cat "$here/became.json"
+    ;;
+'remote rename')
+    [ "$4" != taken ] || { echo 'bmux: there is a taken already' >&2; exit 1; }
+    sed "s/\"name\":\"$3\"/\"name\":\"$4\"/" "$here/hosts.json" >"$here/new" &&
+        mv "$here/new" "$here/hosts.json"
+    ;;
+'remote exec')
+    shift 2
+    while [ "$1" != -- ]; do
+        case "$1" in
+        --id) id=$2; shift 2 ;;
+        --result) result=$2; shift 2 ;;
+        *) host=$1; shift ;;
+        esac
+    done
+    shift
+    echo "$id" >>"$here/ids"
+    case "$host" in
+    # The command ran, and nobody heard how it ended.
+    lost) "$@"; echo '{"state":"lost"}' >"$result"; exit 255 ;;
+    # Something killed `bmux`, which says nothing then.
+    killed) "$@"; kill -KILL $$ ;;
+    off)
+        echo 'bmux: could not reach off' >&2
+        echo '{"state":"unreachable"}' >"$result"
+        exit 255
+        ;;
+    esac
+    # As `bmux` does, it tells the command to end, and waits for it.
+    exec 3<&0
+    "$@" <&3 &
+    child=$!
+    trap 'kill -TERM $child; echo ended >"$here/ended"' TERM
+    wait $child
+    code=$?
+    [ ! -e "$here/ended" ] || { wait $child; code=143; }
+    if [ $code -gt 128 ]; then
+        echo "{\"state\":\"signalled\",\"signal\":$((code - 128))}" >"$result"
+    else
+        echo "{\"state\":\"exited\",\"code\":$code}" >"$result"
+    fi
+    exit $code
+    ;;
+*) echo "error: unrecognized subcommand '$1'" >&2; exit 2 ;;
+esac

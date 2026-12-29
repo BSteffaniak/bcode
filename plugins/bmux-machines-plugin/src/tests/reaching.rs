@@ -1,0 +1,154 @@
+//! Commands that run there, each in a process of its own as `bcode` starts it.
+use super::*;
+use crate::reach::Reach;
+use std::{
+    process::{Child, Output},
+    time::Duration,
+};
+
+const PROGRAM: &str = "BCODE_TEST_BMUX";
+const HOST: &str = "BCODE_TEST_HOST";
+const LINE: &str = "BCODE_TEST_LINE";
+
+/// Not a test but `bcode bmux-machines reach`, when the tests below start it.
+#[tokio::test]
+async fn stands_for_the_program() {
+    let Some(program) = std::env::var_os(PROGRAM) else {
+        return;
+    };
+    let mut reach = Reach::new(program, &std::env::var(HOST).expect("host"));
+    reach.asks_for = Duration::from_secs(1);
+    reach.pause = Duration::from_millis(50);
+    let line = std::env::var(LINE).expect("command");
+    let code = reach.run(Some(&line)).await;
+    std::process::exit(code.into());
+}
+
+fn start(fake: &Fake, host: &str, line: &str) -> Child {
+    Command::new(std::env::current_exe().expect("this program"))
+        .args(["--exact", "tests::reaching::stands_for_the_program"])
+        .args(["--nocapture", "--quiet"])
+        .env(PROGRAM, fake.program())
+        .env(HOST, host)
+        .env(LINE, line)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("started")
+}
+
+fn run(fake: &Fake, host: &str, line: &str, input: &str) -> Output {
+    let mut child = start(fake, host, line);
+    let mut to = child.stdin.take().expect("input");
+    to.write_all(input.as_bytes()).expect("sent");
+    drop(to);
+    child.wait_with_output().expect("ended")
+}
+
+fn errors(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn signal(child: &Child, name: &str) {
+    let sent = Command::new("kill")
+        .args([name, &child.id().to_string()])
+        .status();
+    assert!(sent.expect("kill").success());
+}
+
+/// How often a command was started.
+fn starts(fake: &Fake) -> usize {
+    fake.read("ids").lines().count()
+}
+
+#[test]
+fn a_command_has_its_streams_its_words_and_its_exit_code() {
+    let fake = Fake::new(&[]);
+    let line = r#"printf '<%s>' "a  b" '$HOME' "ü\"" ''; cat; echo wrong >&2; exit 7"#;
+    let output = run(&fake, "desk", line, "from here");
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        printed.ends_with(r#"<a  b><$HOME><ü"><>from here"#),
+        "{printed}"
+    );
+    assert_eq!(errors(&output), "wrong\n");
+    assert_eq!(output.status.code(), Some(7));
+}
+
+#[test]
+fn what_bmux_says_itself_is_enough() {
+    let fake = Fake::new(&[]);
+    let output = run(&fake, "off", "true", "");
+    assert_eq!(errors(&output), "bmux: could not reach off\n");
+    assert_eq!(output.status.code(), Some(255));
+    assert!(
+        !exists(&fake.path("asked")),
+        "it never ran, which is certain"
+    );
+}
+
+#[test]
+fn a_lost_command_is_asked_for_and_never_run_again() {
+    for host in ["lost", "killed"] {
+        for (became, code, says) in [
+            (r#"{"state":"exited","code":3}"#, 3, "ended on"),
+            (r#"{"state":"exited","code":0}"#, 255, "succeeded on"),
+            (r#"{"state":"signalled","signal":9}"#, 137, "signal 9"),
+            (r#"{"state":"none"}"#, 255, "never ran"),
+            (r#"{"state":"unknown"}"#, 255, "may still run"),
+            (r#"{"state":"something new"}"#, 255, "may still run"),
+        ] {
+            let fake = Fake::new(&[]);
+            fake.write("became.json", became);
+            let line = format!("echo ran >>'{}'", fake.path("ran").display());
+            let output = run(&fake, host, &line, "");
+            let errors = errors(&output);
+            assert_eq!(output.status.code(), Some(code), "{became}: {errors}");
+            assert!(errors.contains(says), "{errors}");
+            assert_eq!((starts(&fake), &*fake.read("ran")), (1, "ran\n"));
+            let id = fake.read("ids");
+            let asked = format!("remote result {host} {} --json", id.trim());
+            assert!(fake.read("log").contains(&asked), "asked by its own name");
+        }
+    }
+}
+
+#[test]
+fn one_that_nobody_can_tell_of_is_given_up() {
+    let fake = Fake::new(&[]);
+    fake.write("became.json", r#"{"state":"running"}"#);
+    let output = run(&fake, "lost", "true", "");
+    assert_eq!(output.status.code(), Some(255));
+    assert!(errors(&output).contains("may still run"));
+    assert_eq!(starts(&fake), 1);
+}
+
+/// A command that tells when it runs, and when it is asked to end.
+fn long(fake: &Fake) -> String {
+    format!(
+        "trap 'echo >\"{0}/told\"; exit 0' TERM; echo >'{0}/runs'; while :; do sleep 0.05; done",
+        fake.directory.path().display()
+    )
+}
+
+#[test]
+fn whoever_cancels_ends_the_command_there() {
+    let fake = Fake::new(&[]);
+    let mut child = start(&fake, "desk", &long(&fake));
+    wait_for("it runs", || exists(&fake.path("runs")));
+    signal(&child, "-TERM");
+    wait_for("it was told", || exists(&fake.path("told")));
+    let status = child.wait().expect("ended");
+    assert_eq!(status.code(), Some(143));
+}
+
+#[test]
+fn it_ends_there_too_when_this_program_is_killed() {
+    let fake = Fake::new(&[]);
+    let mut child = start(&fake, "desk", &long(&fake));
+    wait_for("it runs", || exists(&fake.path("runs")));
+    child.kill().expect("killed");
+    child.wait().expect("ended");
+    wait_for("it was told", || exists(&fake.path("told")));
+}

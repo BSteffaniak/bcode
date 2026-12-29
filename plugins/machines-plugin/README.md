@@ -5,8 +5,9 @@ serves `machine-provider/v1` adds its machines here. Bundled are
 [boat.dev](../boat-plugin/README.md), [GitHub Actions](../github-machines-plugin/README.md),
 [GitHub Codespaces](../codespaces-plugin/README.md), [Fly.io Sprites](../sprites-plugin/README.md),
 [Oracle Cloud](../oracle-plugin/README.md),
-[Minitap, E2B and services like them](../e2b-plugin/README.md), and
-[computers you reach over SSH](../ssh-plugin/README.md). Each plugin can be disabled, and nothing
+[Minitap, E2B and services like them](../e2b-plugin/README.md),
+[computers you reach over SSH](../ssh-plugin/README.md), and
+[computers that your BMUX is connected to](../bmux-machines-plugin/README.md). Each plugin can be disabled, and nothing
 else depends on them.
 
 ```text
@@ -51,6 +52,7 @@ bcode machine prepare base --profile web  # for others to start from
 bcode machine sync work              # send your current settings and credentials again
 
 bcode machine add user@host          # a computer you already have, over SSH
+bcode machine task desk "Fix it."    # one that your BMUX is connected to, with nothing to set up
 ```
 
 Any number of machines can run at once. What an agent does there, including how it uses Git, is
@@ -565,7 +567,8 @@ A machine can use a sign-in in three ways:
 | `copy` | the same secret as this computer |
 
 It gets the first that works. A **copy goes only to private machines**, which are those that nobody but you can get
-at: boats, sprites, codespaces and computers you `add`. GitHub's runners get none. Before the first copy you see what
+at: boats, sprites, codespaces and computers you `add`. GitHub's runners get none, and neither do computers that you
+reach through BMUX until you [say that they are private](#computers-you-already-have). Before the first copy you see what
 goes where, and choose once, always or never. Without a terminal nothing is copied, and you are told what to run:
 
 ```sh
@@ -969,6 +972,40 @@ sign-in unless you pass `--claude`. An agent such as Codex is installed there on
 that computer, with `--harness` or in `providers.ssh`. `open`, `run`, `shell` and `sessions` then work as on any machine.
 `delete` only forgets the computer.
 
+**Computers that your [BMUX](../bmux-machines-plugin/README.md) is connected to** are there without `add`, and the
+same holds for them. The first `task` sets one up, and says so. Their list is that of BMUX, so `delete` refuses them.
+`open` and `shell` do not work there yet, as BMUX gives commands no terminal: use the panel, or `bmux connect`.
+
+Bcode never stops, resizes or deletes a computer that you already had, sets no time limit there, and uses it only
+where you name it, also for tasks. It never counts as [idle](#machines-that-nobody-uses).
+
+**What is put there** you find in these places. Nothing takes it away for you yet:
+
+| Place | What |
+| --- | --- |
+| `~/.local/lib/bcode`, with a link in `~/.local/bin` | Bcode, unless the computer has one already |
+| `~/.local/state/bcode` | the sessions of agents and what else that Bcode notes |
+| `~/.config/bcode` | settings that you share with it. Under `machine`, the name for commits, credentials and sign-ins |
+| `~/.gitconfig`, and the files of login shells such as `~/.profile` | one entry each that names a file in `~/.config/bcode/machine`, where something there is for them |
+| `~/.claude/settings.json` and the like | sign-ins of other agents, where you share any |
+| your home directory | the `files` and the targets of `credentials` that you set for it |
+
+Nobody but you may know whether such a computer is **private**. Those that you `add` count as private. Those of BMUX
+do not, since they may be anybody's, so no sign-in is copied there. Name those that only you can get at:
+
+```toml
+[plugins.config."bcode.machines".providers.bmux]
+private = ["desk"]
+```
+
+The names are those in `bcode machine list`. When you rename a computer, change this too.
+
+If you reach **one computer both ways**, it is there twice, as `ssh/desk` and `bmux/desk`. Bcode refuses the bare name
+then and tells both. It is still one computer: its sessions show under both, `--all` does things there twice, and each
+way sends its own settings, of which the last ones count. Best use
+one of them. Computers that BMUX itself reaches over SSH, which `bmux machine add` puts on the list that Bcode's SSH
+machines use, are only shown as SSH machines.
+
 To share with them after all, say so where it counts for them:
 
 ```toml
@@ -1276,7 +1313,8 @@ credentials = { other = "name" }   # for other sign-ins, by their names in `bcod
 daily_tokens = 5000000  # each machine's limit per UTC day, without cached input
 ```
 
-All but `provider`, `target`, `placement` and `store` can also be set in `providers.NAME`, and all but
+`private` belongs only into `providers.NAME` and lists the computers there that nobody but you can get at; see
+[above](#computers-you-already-have). All but `provider`, `target`, `placement` and `store` can also be set in `providers.NAME`, and all but
 `placement` and `store` in `profiles.NAME`. The general `size` and `project` belong to the general `provider`: they do not count
 when a profile or `--provider` names another one, or names one while there is no general one.
 The `size` and `project` of a profile belong to its provider in the same way.

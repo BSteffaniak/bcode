@@ -179,6 +179,11 @@ a name that the service keeps with the machine, such as a label, and `find-attem
   the service cannot tell the two apart, `start` waits itself.
 * A machine that sleeps is `stopped` in `machine-provider/v1`, and `asleep` of `machine-sleep/v1` names it. No
   operation that reads may wake it. Clients reach it only for a command that names it.
+* An identifier is for good: work, access and settings are noted under it. Make it of what stays when the machine gets
+  another name, and no part of it for people to read. A name is only what is shown and typed. It may hold `/`, as
+  only the first one parts the provider from the name: `bmux/desk/web` is `desk/web` at `bmux`. So a provider can later
+  name a machine that is reached through another one, and nothing that is stored changes. Clients never conclude from a
+  name or an identifier how a machine is reached; that is up to `reach`.
 * `get` fails with `machine_not_found` for one that is gone. Deleting what is gone succeeds.
   Where another key of the account could have made the machine without this one seeing it, nobody knows whether it is
   gone: then deleting fails with `machine_not_found` too, and says what is known. Its tests set `may_be_hidden`.
@@ -227,31 +232,31 @@ plugin and `check` for each entry.
 "No" means that `bcode machine` says why, in the words of the provider. The names are those of the
 abilities, or of the commands of `bcode machine`.
 
-| What a user needs | Before | boat | codespaces | github | ssh | sprites | oracle | minitap, e2b |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Sign in: `login` | with the service's tool | added | added | added | No: `ssh` uses your keys | added, with a token that makes a narrower one | added, in the browser, or by allowing the sign-in that `oci` has | added, with a key |
-| Sign out: `logout` | with the service's tool | added | No: other work uses the sign-in of `gh` too | No: other work uses the sign-in of `gh` too | No: there is none | added | No: it is the sign-in of `oci` | added |
-| Whether it works: `providers --check` | – | added | added | added, with each repository's workflow | added, asks every computer | added | added, with whether it is known what is free | added |
-| Create, with a size | present | present, sizes now listed | added, with what GitHub offers for the repository | present, sizes now listed | `add` instead | present, sizes listed | added, sizes listed | present, a size is a template |
-| Create in a place: `--place` | as `--project` | No: the service has one | as `--project`, else the repository of the checkout, else GitHub's blank template | present, repositories now listed | – | No: the service has one | No: the home region, where it is free | No: the service has one |
-| State, and why it stopped | the state | the reason added | added | present | present | present, with lost memory | present | present, the reason at minitap |
-| Name: `rename` | – | added | added | No: set when it is created | added | No: the service takes a name once | added | added; e2b: No, only when it is created |
-| Time left: `list`, `status` | present | present | No: it is counted from the last use. The state says how. | present | no limit | No: looking would wake it | no limit | present |
-| Hours or money left, and the rate: `status` | present | present | added, as core-hours | No: GitHub does not tell | no limit | No: Fly.io does not tell | No: `providers` tells what is free | the credits of minitap; e2b does not tell |
-| Used by one machine: `usage` | – | added | No: counted for the account | No: counted for the account | No: nobody counts | added, with an estimate of the money | No: Oracle tells it late | added; e2b: No, it does not tell |
-| A limit at the service: `limit`, `login`, `create`, `providers --check` | – | No | added, as a question and an action. What only you can see is told as what you said | No | No | No | No: a budget there only sends mails. Oracle charges no account that was never upgraded to a paid one, and Bcode does not look at that | No: you set it at the service. Minitap is prepaid and has a monthly maximum for buying credits, 50 EUR at first; E2B can have a monthly limit for each project |
-| Extend | present | present, 30 days at once | No: set when it is created, 4 hours without use at most | No: set when it is created, 6 hours at most | – | present: for how long agents keep it awake | No: there is no time limit | present, and by itself while an agent works when `renew_hours` is set; e2b: 1 hour at once without its Pro plan |
-| Stop and start | present | present | added, and GitHub stops it when it is not used | No: a runner keeps nothing | No: it is yours | stops when asked, starts by itself | present | present, pauses with the memory |
-| Asleep, apart from off: `list`, `status` | – | No: a machine is on or off | No: a machine is on or off | No | No | added | No: a machine is on or off | No: a machine is on or paused |
-| Bring back: `recover` | – | added | No: stop it and start it | No: create another | No: it is yours | No: nothing to bring back | added | e2b: added, from the disk alone; minitap: No, create another |
-| How long a disk is kept: `list`, `status` | – | added, 14 days at least | added, 7 days unless `keep_days` says otherwise | No: a runner keeps nothing | for ever | for ever | until you delete it, unless Oracle takes it back | minitap: added, 30 days; e2b: for ever |
-| Keep it longer | – | `start` it, or `snapshot save` | `start` it | `continue` its work | – | – | – | `start` it |
-| Copy a machine: `create --copy-of` | present | present | No | No | No | added, in the size of its source | No: a copy needs more disk than is free | No: make a template |
-| Snapshots: `snapshot`, `create --snapshot` | – | added | No | No | No | No: a copy does it | No: few are free | No: make a template |
-| Commands, a shell: `run`, `shell`, `open` | present | present | added | present | present | present | present | present, through the service |
-| Copy files: `copy` | – | added | added | added | added | added | added | added |
-| Logs: `logs` | – | added, commands of 24 hours | added, how it was made | added, the run's steps and log | No: `run` shows its own | No: `run` shows its own | No: Oracle keeps none | No: the service keeps none |
-| Delete | present | present | added | present | takes it off the list | present | present | present |
+| What a user needs | Before | boat | codespaces | github | ssh | bmux | sprites | oracle | minitap, e2b |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Sign in: `login` | with the service's tool | added | added | added | No: `ssh` uses your keys | No: `bmux connect --pair` adds a computer | added, with a token that makes a narrower one | added, in the browser, or by allowing the sign-in that `oci` has | added, with a key |
+| Sign out: `logout` | with the service's tool | added | No: other work uses the sign-in of `gh` too | No: other work uses the sign-in of `gh` too | No: there is none | No: `bmux remote forget` forgets one | added | No: it is the sign-in of `oci` | added |
+| Whether it works: `providers --check` | – | added | added | added, with each repository's workflow | added, asks every computer | added, asks every computer | added | added, with whether it is known what is free | added |
+| Create, with a size | present | present, sizes now listed | added, with what GitHub offers for the repository | present, sizes now listed | `add` instead | No: the list is that of bmux | present, sizes listed | added, sizes listed | present, a size is a template |
+| Create in a place: `--place` | as `--project` | No: the service has one | as `--project`, else the repository of the checkout, else GitHub's blank template | present, repositories now listed | – | – | No: the service has one | No: the home region, where it is free | No: the service has one |
+| State, and why it stopped | the state | the reason added | added | present | present | present, with why one cannot be used | present, with lost memory | present | present, the reason at minitap |
+| Name: `rename` | – | added | added | No: set when it is created | added | added, for paired ones | No: the service takes a name once | added | added; e2b: No, only when it is created |
+| Time left: `list`, `status` | present | present | No: it is counted from the last use. The state says how. | present | no limit | no limit | No: looking would wake it | no limit | present |
+| Hours or money left, and the rate: `status` | present | present | added, as core-hours | No: GitHub does not tell | no limit | no limit | No: Fly.io does not tell | No: `providers` tells what is free | the credits of minitap; e2b does not tell |
+| Used by one machine: `usage` | – | added | No: counted for the account | No: counted for the account | No: nobody counts | No: nobody counts | added, with an estimate of the money | No: Oracle tells it late | added; e2b: No, it does not tell |
+| A limit at the service: `limit`, `login`, `create`, `providers --check` | – | No | added, as a question and an action. What only you can see is told as what you said | No | No | No | No | No: a budget there only sends mails. Oracle charges no account that was never upgraded to a paid one, and Bcode does not look at that | No: you set it at the service. Minitap is prepaid and has a monthly maximum for buying credits, 50 EUR at first; E2B can have a monthly limit for each project |
+| Extend | present | present, 30 days at once | No: set when it is created, 4 hours without use at most | No: set when it is created, 6 hours at most | – | – | present: for how long agents keep it awake | No: there is no time limit | present, and by itself while an agent works when `renew_hours` is set; e2b: 1 hour at once without its Pro plan |
+| Stop and start | present | present | added, and GitHub stops it when it is not used | No: a runner keeps nothing | No: it is yours | No: it is not Bcode's | stops when asked, starts by itself | present | present, pauses with the memory |
+| Asleep, apart from off: `list`, `status` | – | No: a machine is on or off | No: a machine is on or off | No | No | No | added | No: a machine is on or off | No: a machine is on or paused |
+| Bring back: `recover` | – | added | No: stop it and start it | No: create another | No: it is yours | No: it is not Bcode's | No: nothing to bring back | added | e2b: added, from the disk alone; minitap: No, create another |
+| How long a disk is kept: `list`, `status` | – | added, 14 days at least | added, 7 days unless `keep_days` says otherwise | No: a runner keeps nothing | for ever | for ever | for ever | until you delete it, unless Oracle takes it back | minitap: added, 30 days; e2b: for ever |
+| Keep it longer | – | `start` it, or `snapshot save` | `start` it | `continue` its work | – | – | – | – | `start` it |
+| Copy a machine: `create --copy-of` | present | present | No | No | No | No | added, in the size of its source | No: a copy needs more disk than is free | No: make a template |
+| Snapshots: `snapshot`, `create --snapshot` | – | added | No | No | No | No | No: a copy does it | No: few are free | No: make a template |
+| Commands, a shell: `run`, `shell`, `open` | present | present | added | present | present | `run`; no terminal yet, so neither `shell` nor `open` | present | present | present, through the service |
+| Copy files: `copy` | – | added | added | added | added | added | added | added | added |
+| Logs: `logs` | – | added, commands of 24 hours | added, how it was made | added, the run's steps and log | No: `run` shows its own | No: `run` shows its own | No: `run` shows its own | No: Oracle keeps none | No: the service keeps none |
+| Delete | present | present | added | present | takes it off the list | No: the list is that of bmux | present | present | present |
 
 For the choice of a place:
 
@@ -261,9 +266,9 @@ For the choice of a place:
 | `machine-room/v1` | Running machines of the account and the most there can be, complete | Running codespaces of the account, complete, without the most there can be, as GitHub tells none. The free core-hours of the month, unless `allow_paid` is set: each machine takes what it can use until GitHub stops it after 12 hours. | Jobs of the owner in the repositories in use, and those on macOS apart. GitHub tells no limit and no jobs of other repositories. | No | No: Fly.io does not tell | What is always free: processors, memory, disk, and the hours of this month, with everything the account uses. The hours are not complete, as the bill comes up to two days late. Where a pool cannot be read, nothing is made. | Running machines of the account; at minitap not complete, as a key may see only its own. The most depends on the plan, which neither tells; `most_running` sets it. |
 | `machine-attempts/v1` | By a label. A copy that boat does not rename keeps its first name | By a mark in the name. Bcode shortens a name that is too long | By the name of the run, with a workflow that has the input `attempt` | No | No: the limited token may put no mark on a sprite | By a tag, and a retry token for each part of the region | By a label, and with an `Idempotency-Key` |
 
-**Why `ssh` has none of them.** They are about a machine that is made: which size to take, whether there is a
+**Why `ssh` and `bmux` have none of them.** They are about a machine that is made: which size to take, whether there is a
 place, what it costs, and whether it was made. Here `create` only adds a computer that exists. It has no sizes,
-nobody charges for it, and adding it again finds it on the list.
+nobody charges for it, and adding it again finds it on the list. `bmux` does not even add any.
 
 **What `oracle` tells besides.** It serves `machine-start/v1`, for when Oracle does not tell what the account
 uses. It serves `machine-reclaim/v1`, as Oracle takes back free machines that are idle for a week. Work there is saved by itself when there is a store.
@@ -319,6 +324,16 @@ no sprite. So Bcode stops there, and tries no other place.
 | `code`, `jupyter` | Left out: they are editors |
 | Budgets | `limit` leads to the page. With `--for`, it makes one for an organization that has none, and looks whether it is set |
 | Prebuilds, secrets, dotfiles | Left out: they are set up at GitHub |
+
+### BMUX
+
+| What `bmux` offers | Here |
+| --- | --- |
+| `remote hosts`, with `--check` | `list`, `providers --check` |
+| `remote exec`, `remote result` | `run`, `copy`, and all that Bcode does there |
+| `remote rename` | `rename` |
+| `connect HOST` | Left out: it opens BMUX there and starts no command. `open` and `shell` need a terminal for a command, which `remote exec` does not have |
+| `connect --pair`, `remote forget`, `remote role` | Left out: who may reach which computer is BMUX's own, and is told where it is needed |
 
 ### Plain SSH
 
