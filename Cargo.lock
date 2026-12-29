@@ -2186,6 +2186,7 @@ dependencies = [
  "bcode_code_review_provider",
  "bcode_config",
  "bcode_confined_fs",
+ "bcode_database_observability",
  "bcode_forge_models",
  "bcode_git",
  "bcode_page",
@@ -4623,6 +4624,7 @@ name = "bcode_settings"
 version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_config",
+ "bcode_database_observability",
  "bcode_skill_models",
  "serde",
  "serde_json",

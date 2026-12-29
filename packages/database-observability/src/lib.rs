@@ -2,7 +2,8 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
-//! Centralized, value-blind instrumentation for Switchy database operations.
+//! Centralized, value-blind instrumentation for Switchy database operations, and the reading of
+//! their errors.
 
 use async_trait::async_trait;
 use bcode_metrics::{DatabaseMetrics, DatabaseOperation};
@@ -17,6 +18,23 @@ use switchy_database::schema;
 use switchy_database::{
     Database, DatabaseError, DatabaseTransaction, DatabaseValue, Row, Savepoint, TransactionMode,
 };
+
+/// Whether `error` says that somebody else has the database now, so that trying again can help.
+///
+/// Turso reports a file that another process has open only in words, and an error of Bcode may have
+/// kept nothing but these.
+#[must_use]
+pub fn is_database_lock_error(error: &(impl std::fmt::Display + ?Sized)) -> bool {
+    let message = error.to_string().to_ascii_lowercase();
+    [
+        "locking error",
+        "failed locking file",
+        "database is locked",
+        "busy",
+    ]
+    .iter()
+    .any(|words| message.contains(words))
+}
 
 fn elapsed_ms(started: Option<Instant>) -> u64 {
     started.map_or(0, |started| {
@@ -1677,5 +1695,18 @@ mod tests {
             transaction_select.labels.get("table").map(String::as_str),
             Some("missing_table")
         );
+    }
+
+    #[test]
+    fn only_a_database_in_use_is_a_lock_error() {
+        for words in [
+            "Locking error: Failed locking file '/tmp/session.db-wal'",
+            "failed locking file",
+            "database is locked",
+            "database busy",
+        ] {
+            assert!(super::is_database_lock_error(words), "{words}");
+        }
+        assert!(!super::is_database_lock_error("permission denied"));
     }
 }

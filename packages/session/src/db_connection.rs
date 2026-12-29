@@ -1,5 +1,6 @@
 //! Turso connection initialization and bounded lock retry policy.
 
+use bcode_database_observability::is_database_lock_error;
 use std::{path::Path, time::Duration};
 use switchy::database::Database;
 
@@ -75,22 +76,8 @@ where
     }
 }
 
-pub fn is_database_lock_error(error: &switchy::database_connection::InitTursoError) -> bool {
-    is_database_lock_error_message(&error.to_string())
-}
-
-pub fn is_database_lock_error_message(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    message.contains("locking error")
-        || message.contains("failed locking file")
-        || message.contains("database is locked")
-        || message.contains("busy")
-}
-
 #[cfg(test)]
 mod tests {
-    use super::is_database_lock_error_message;
-
     #[tokio::test]
     async fn probe_attempts_lock_once_and_normal_open_retries() {
         let mut attempts = 0;
@@ -143,13 +130,5 @@ mod tests {
             super::without_open_retries(super::init_turso_local_with_retry(&missing_parent)).await;
         assert!(result.is_err());
         assert!(!missing_parent.exists());
-    }
-
-    #[test]
-    fn lock_error_messages_are_classified_narrowly() {
-        assert!(is_database_lock_error_message("database is locked"));
-        assert!(is_database_lock_error_message("database busy"));
-        assert!(is_database_lock_error_message("failed locking file"));
-        assert!(!is_database_lock_error_message("permission denied"));
     }
 }

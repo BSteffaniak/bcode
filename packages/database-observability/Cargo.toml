@@ -13,13 +13,7 @@ version     = { workspace = true }
 [dependencies]
 async-trait = { workspace = true }
 bcode_metrics = { workspace = true }
-switchy = { workspace = true, features = [
-    "async",
-    "async-sync",
-    "async-tokio",
-    "database",
-    "database-schema",
-] }
+switchy = { workspace = true, features = ["database", "database-schema"] }
 switchy_database = { workspace = true, features = ["cascade", "schema"] }
 
 [dev-dependencies]
