@@ -16,6 +16,7 @@ use bcode_machine_models::{Machine, MachineState};
 use std::{
     io::Write,
     process::Stdio,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -205,6 +206,8 @@ struct Run<'a> {
     machine: &'a Machine,
     id: String,
     command: &'a str,
+    /// Set once Bcode ends it. Following it goes on then, for the last output.
+    is_ending: AtomicBool,
 }
 
 /// How following a command ended, other than with its end.
@@ -302,7 +305,8 @@ impl Run<'_> {
                     self.machine.name
                 ));
             }
-            if was_there && failures == 1 {
+            // Ctrl-C in a terminal ends the connection as well.
+            if was_there && failures == 1 && !self.is_ending.load(Ordering::Relaxed) {
                 self.note(&format!(
                     "the connection broke{why}. The command goes on there; trying to reach it again"
                 ));
@@ -423,6 +427,7 @@ impl Run<'_> {
 
     /// The same, and show what it prints until then, which `rest` does.
     async fn cancel_after(&self, rest: impl Future<Output = ()>) {
+        self.is_ending.store(true, Ordering::Relaxed);
         let ends = async {
             let ended = self.does("end_run").await;
             ended.is_some_and(|told| told.contains("ended"))
@@ -491,6 +496,7 @@ async fn run(
         machine: &machine,
         id: uuid::Uuid::new_v4().to_string(),
         command,
+        is_ending: AtomicBool::new(false),
     };
     let input = Input::of(input).await;
     let has_input = input.is_some();

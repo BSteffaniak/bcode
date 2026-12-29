@@ -112,10 +112,11 @@ see_to() {
     status=$?
     read -r pid _ <pid
     # All of the output is there once both are closed. Something that goes on may still have it, which gets
-    # a second, or more when none is known. The time that somebody takes to read does not count.
+    # a second, or more when none is known. The time that somebody takes to read does not count. Nobody wants
+    # it once all of this was removed.
     try=0 most=200
     ! kill -0 "-$pid" 2>/dev/null || most=20
-    while [ $try -lt $most ] && { [ ! -e o.all ] || [ ! -e e.all ]; }; do
+    while [ $try -lt $most ] && [ -e kept ] && { [ ! -e o.all ] || [ ! -e e.all ]; }; do
         if [ -e o.waits ] || [ -e e.waits ]; then try=0; else try=$((try + 1)); fi
         pause 0.05
     done
@@ -303,4 +304,11 @@ feed_run() {
     return 0
 }
 
-forget_run() { rm -rf "${runs:?}/${1:?}"; }
+forget_run() {
+    # What saw to the command may write its last meanwhile.
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        ! rm -rf "${runs:?}/${1:?}" 2>/dev/null || return 0
+        pause 0.1
+    done
+    return 1
+}

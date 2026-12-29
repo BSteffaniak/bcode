@@ -253,6 +253,7 @@ async fn a_command_is_the_users_alone_and_ends_with_all_that_it_started() {
         machine: &machine,
         id: "one".to_owned(),
         command: "trap '' TERM; sleep 300 & echo $! >below; touch began; wait; sleep 300",
+        is_ending: AtomicBool::new(false),
     };
     let shown = Shown::to(std::io::sink(), std::io::sink());
     let home = fleet.home("web");
