@@ -106,6 +106,9 @@ whichever key that is.
   then, and Anthropic says that Claude Code can get an error 403 for such a conversation. Start a new
   one if that happens. Files, batches and the like that a machine made exist only for the key that made
   them.
+* **OpenAI** API keys go on by the same rules, when credit, a spend limit or a usage limit is used up. For
+  services that no plugin tells the refusals of, only a key that is not accepted (401) is passed over,
+  and `bcode broker keys` says so.
 * Keys of one organization share its credit and its limits, so give keys of different ones.
 
 A broker that an older Bcode set up needs `bcode broker update` once before it can tell when a key is

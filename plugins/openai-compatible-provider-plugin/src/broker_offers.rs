@@ -1,11 +1,19 @@
 //! What the user's auth broker can offer Codex on machines.
 use crate::OpenAiCompatibleProviderPlugin;
-use bcode_broker_models::{BrokerOffer, BrokerOfferList, OfferHeader, OfferSignIn, offers::v1};
+use bcode_broker_models::{
+    BrokerOffer, BrokerOfferList, OfferHeader, OfferRefusalList, OfferRefusals, OfferSignIn,
+    Refusal, RefusalMeaning, offers::v1, refusals::v1 as refusals_v1,
+};
 use bmux_plugin_sdk::author::{self, Call};
-use std::future::{Future, ready};
+use std::{
+    collections::BTreeMap,
+    future::{Future, ready},
+};
 
 const API: &str = "https://api.openai.com";
 const CODEX: &str = "codex";
+/// The offer that is a key.
+const KEY: &str = "openai";
 
 fn offers() -> Vec<BrokerOffer> {
     let offer = |name: &str, title: &str, sign_in, note: &str| BrokerOffer {
@@ -31,7 +39,7 @@ fn offers() -> Vec<BrokerOffer> {
             "OpenAI decides which uses of a plan it permits, so offer it to nobody but yourself.",
         ),
         offer(
-            "openai",
+            KEY,
             "OpenAI API key, for Codex",
             None,
             "Create a key at https://platform.openai.com/api-keys.",
@@ -45,9 +53,74 @@ impl v1::BrokerOffers for OpenAiCompatibleProviderPlugin {
     }
 }
 
+impl refusals_v1::BrokerRefusals for OpenAiCompatibleProviderPlugin {
+    fn refusals(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<OfferRefusalList>> + Send {
+        ready(Ok(OfferRefusalList {
+            offers: vec![OfferRefusals {
+                offer: KEY.to_owned(),
+                refusals: refusals(),
+            }],
+        }))
+    }
+}
+
+/// What `OpenAI` answers when a key cannot pay, by
+/// <https://developers.openai.com/api/docs/guides/error-codes>. A rate limit has the same status and
+/// passes by itself. When a limit ends is not documented.
+fn refusals() -> Vec<Refusal> {
+    let one = |at: &str, value: &str, reason: &str| Refusal {
+        status: 429,
+        equals: BTreeMap::from([(at.to_owned(), value.to_owned())]),
+        begins: BTreeMap::new(),
+        meaning: RefusalMeaning::UsedUp,
+        reason: Some(reason.to_owned()),
+        ends: None,
+    };
+    let code = |value, reason| one("error.code", value, reason);
+    vec![
+        code("credit_balance_exhausted", "out of credit"),
+        code(
+            "organization_spend_limit_exceeded",
+            "the monthly spend limit of its organization is reached",
+        ),
+        code(
+            "project_spend_limit_exceeded",
+            "the spend limit of its project is reached",
+        ),
+        code(
+            "api_key_spend_limit_exceeded",
+            "its own monthly spend limit is reached",
+        ),
+        code(
+            "organization_usage_limit_exceeded",
+            "the usage limit of its organization is reached",
+        ),
+        // The broader type of all these, also with a code that is not known here.
+        one("error.type", "insufficient_quota", "out of quota or credit"),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rate_limit_is_no_sign_of_a_key_that_is_used_up() {
+        let matches = |kind: &str, code: &str| {
+            let error = BTreeMap::from([("error.type", kind), ("error.code", code)]);
+            refusals().iter().any(|refusal| {
+                refusal.status == 429
+                    && (refusal.equals.iter()).all(|(at, value)| error[at.as_str()] == value)
+            })
+        };
+        assert!(matches("insufficient_quota", "insufficient_quota"));
+        assert!(matches("billing_error", "credit_balance_exhausted"));
+        assert!(!matches("rate_limit_error", "slow_down"));
+        assert!(!matches("requests", "rate_limit_exceeded"));
+    }
 
     /// The broker signs in with what the plugin itself contributes.
     #[test]

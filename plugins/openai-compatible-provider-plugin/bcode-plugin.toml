@@ -22,6 +22,12 @@ name         = "OpenAI for the auth broker"
 
 [[services]]
 class        = "service"
+description  = "What OpenAI's refusals say about a key"
+interface_id = "broker-refusals/v1"
+name         = "Refusals of OpenAI for the auth broker"
+
+[[services]]
+class        = "service"
 description  = "What machines can use of the keys of these providers"
 interface_id = "agent-sign-in/v1"
 name         = "Provider keys on machines"

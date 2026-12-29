@@ -839,13 +839,26 @@ impl Engine {
                 }
             }
         }
-        let known = self.refusals(&self.offers().await).await;
-        let is_older = |(service, keys): (&String, &Vec<KeyLook>)| {
-            keys.len() > 1 && known.contains_key(service) && !told.refusals.contains(service)
-        };
-        if looks.iter().any(is_older) {
+        let mut unknown: BTreeSet<_> = (looks.iter())
+            .filter(|(service, keys)| keys.len() > 1 && !told.refusals.contains(*service))
+            .map(|(service, _)| service)
+            .collect();
+        if !unknown.is_empty() {
+            let known = self.refusals(&self.offers().await).await;
+            let before = unknown.len();
+            unknown.retain(|service| !known.contains_key(*service));
+            if unknown.len() < before {
+                eprintln!(
+                    "The broker cannot tell yet when a key is used up. `bcode broker update` changes \
+                     that."
+                );
+            }
+        }
+        if !unknown.is_empty() {
             eprintln!(
-                "The broker cannot tell yet when a key is used up. `bcode broker update` changes that."
+                "Nothing here knows how these say that a key is used up, so the broker only goes on \
+                 with another key when they do not accept one at all: {}",
+                names(unknown)
             );
         }
         if !is_any {
