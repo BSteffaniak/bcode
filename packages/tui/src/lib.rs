@@ -144,6 +144,7 @@ pub(crate) mod transcript_resident_window;
 #[cfg(test)]
 mod transcript_scenarios;
 pub(crate) mod transcript_v2_host;
+mod wait_input;
 pub(crate) mod working_directory_dialog;
 pub(crate) mod working_directory_dialog_render;
 mod workspace_review;

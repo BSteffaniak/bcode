@@ -14,6 +14,7 @@ use bmux_tui::terminal_io::TerminalGuard;
 
 use crate::between_views::{BetweenViews, Carried, LeftBehind, TypedAhead};
 use crate::runtime::ChatEnd;
+use crate::wait_input::{TerminalWaitInput, WaitInput};
 use crate::{TuiError, TuiLaunchOptions};
 
 /// Caller-owned recovery choice after a normalized error is shown.
@@ -1042,7 +1043,7 @@ impl TerminalShell {
     ) -> Result<Option<T>, TuiError> {
         self.stop_requested = false;
         let mut terminal = self.terminal()?;
-        let mut input = bmux_tui_runtime::ManagedTerminalInput::start(32);
+        let mut input = TerminalWaitInput::start();
         let (result, stop, presentation_error) =
             wait_operation(&mut terminal, &mut input, typed, label, future).await;
         drop(terminal);
@@ -1199,7 +1200,7 @@ const WAIT_SCREEN_GRACE: std::time::Duration = std::time::Duration::from_millis(
 
 async fn wait_operation<T, W: std::io::Write>(
     terminal: &mut Terminal<&mut W>,
-    input: &mut bmux_tui_runtime::ManagedTerminalInput,
+    input: &mut impl WaitInput,
     typed: &TypedAhead,
     label: &str,
     future: impl Future<Output = Result<T, TuiError>>,
@@ -1219,44 +1220,23 @@ async fn wait_operation<T, W: std::io::Write>(
     let mut paint = true;
     let result = loop {
         tokio::select! {
-            result = &mut future => {
-                // Preserve exit requests already queued at settlement. Work stays bounded
-                // even if input continuously arrives; the operation is never starved.
-                for _ in 0..32 {
-                    tokio::select! {
-                        biased;
-                        event = input.recv(), if input_open => match event.inspect(|event| {
-                            if let Ok(Some(event)) = event { terminal.observe_event(event); }
-                        }) {
-                            Some(Ok(Some(Event::Key(key)))) if wants_stop(key.key, key.modifiers.ctrl) => stop = true,
-                            Some(Err(error)) => {
-                                presentation_error.get_or_insert_with(|| error.into());
-                                stop = true;
-                                input_open = false;
-                            }
-                            None => { stop = true; input_open = false; }
-                            Some(Ok(Some(event))) => typed.push(event),
-                            Some(Ok(None)) => {}
-                        },
-                        () = std::future::ready(()) => break,
+            result = &mut future => break result,
+            event = input.recv(), if input_open => {
+                if let Some(Ok(event)) = &event {
+                    terminal.observe_event(event);
+                }
+                match event {
+                    Some(Ok(Event::Key(key))) if wants_stop(key.key, key.modifiers.ctrl) => stop = true,
+                    Some(Ok(Event::Resize(size))) => terminal.resize(Rect::new(0, 0, size.width, size.height)),
+                    Some(Ok(event)) => typed.push(event),
+                    Some(Err(error)) => {
+                        presentation_error.get_or_insert_with(|| error.into());
+                        stop = true;
+                        input_open = false;
                     }
+                    None => { stop = true; input_open = false; }
                 }
-                break result;
-            },
-            event = input.recv(), if input_open => match event.inspect(|event| {
-                if let Ok(Some(event)) = event { terminal.observe_event(event); }
-            }) {
-                Some(Ok(Some(Event::Key(key)))) if wants_stop(key.key, key.modifiers.ctrl) => stop = true,
-                Some(Ok(Some(Event::Resize(size)))) => terminal.resize(Rect::new(0, 0, size.width, size.height)),
-                Some(Err(error)) => {
-                    presentation_error.get_or_insert_with(|| error.into());
-                    stop = true;
-                    input_open = false;
-                }
-                None => { stop = true; input_open = false; }
-                Some(Ok(Some(event))) => typed.push(event),
-                Some(Ok(None)) => {}
-            },
+            }
             _ = ticks.tick(), if paint => {
                 let status = if stop { "Finishing initialization safely before closing…" } else { label };
                 let text = format!("{} {status}\n\nEsc / Ctrl-C to request exit", ["⠋", "⠙", "⠹", "⠸"][phase % 4]);
@@ -1269,11 +1249,19 @@ async fn wait_operation<T, W: std::io::Write>(
             }
         }
     };
-    input.shutdown().await;
-    // What was read before the end is there still.
+    // What was read before the end still comes, also a request to close.
+    input.finish();
     while let Some(event) = input.recv().await {
-        if let Ok(Some(event)) = event {
-            typed.push(event);
+        if let Ok(event) = &event {
+            terminal.observe_event(event);
+        }
+        match event {
+            Ok(Event::Key(key)) if wants_stop(key.key, key.modifiers.ctrl) => stop = true,
+            Ok(event) => typed.push(event),
+            Err(error) => {
+                presentation_error.get_or_insert_with(|| error.into());
+                stop = true;
+            }
         }
     }
     let presentation_error = finish_screen(presentation_error.map_or(Ok(()), Err), terminal).err();
@@ -1810,6 +1798,64 @@ mod tests {
             std::iter::from_fn(|| typed.next()).collect::<Vec<_>>(),
             typed_keys
         );
+    }
+
+    /// A terminal with room for one event, which gives out the rest only while it finishes.
+    struct Finishing {
+        events: tokio::sync::mpsc::Receiver<io::Result<Event>>,
+        last: Option<(tokio::sync::mpsc::Sender<io::Result<Event>>, Vec<Event>)>,
+    }
+
+    impl WaitInput for Finishing {
+        async fn recv(&mut self) -> Option<io::Result<Event>> {
+            self.events.recv().await
+        }
+
+        fn finish(&mut self) {
+            if let Some((sender, last)) = self.last.take() {
+                tokio::spawn(async move {
+                    for event in last {
+                        sender.send(Ok(event)).await.unwrap();
+                    }
+                });
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn what_was_read_when_a_wait_ends_is_taken_while_the_reading_finishes() {
+        let key = |code| Event::Key(KeyStroke::simple(code));
+        let text = vec![
+            key(KeyCode::Char('a')),
+            Event::Paste("b".into()),
+            key(KeyCode::Enter),
+        ];
+        for closes in [false, true] {
+            let mut bytes = Vec::new();
+            let mut terminal = Terminal::new(&mut bytes, Rect::new(0, 0, 40, 4));
+            let mut last = text.clone();
+            if closes {
+                last.push(key(KeyCode::Escape));
+            }
+            let (sender, events) = tokio::sync::mpsc::channel(1);
+            let mut input = Finishing {
+                events,
+                last: Some((sender, last)),
+            };
+            let typed = TypedAhead::default();
+            let (result, stopped, screen_error) =
+                wait_operation(&mut terminal, &mut input, &typed, "Loading…", async {
+                    Ok(17)
+                })
+                .await;
+            assert_eq!(result.unwrap(), 17);
+            assert!(screen_error.is_none());
+            assert_eq!(stopped, closes);
+            assert_eq!(
+                std::iter::from_fn(|| typed.next()).collect::<Vec<_>>(),
+                text
+            );
+        }
     }
 
     #[test]

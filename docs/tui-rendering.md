@@ -219,14 +219,22 @@ keys opened something else, the runner reads the terminal again (`InputGate`) an
 if it led to another conversation or closed Bcode, there is no handover. The session's root sends the
 messages one after the other.
 
-Keys and pasted text that no view has handled yet have one owner outside of all views (`TypedAhead`).
-A view that ends for another one, after a choice in the model picker, to open another session or to
-attach again, stops the reading in the same way, but handles no further key: it keeps them there. So
-do the picker on its own screen, once a conversation follows it, and the screens in between. A view
-that is open and asks the user nothing takes them, in order, before newer ones. Setup, the picker on
-its own screen and a native login drop what was typed before them, because it was not meant for those.
-If a choice fails, or the agent does not run, the text goes into the composer and is not sent, because
-it was meant for somebody else.
+Keys and pasted text that no view has handled yet have one owner outside of all views
+(`TypedAhead`). A view that ends for another one, after a choice in the model picker, to open
+another session or to attach again, stops the reading in the same way, but handles no further key:
+it keeps them there. So do the picker on its own screen, once a conversation follows it, and the
+screens in between. A view that is open and asks the user nothing takes them, in order, before newer
+ones. While a session still opens, the status says that typing is kept. While a view ends to attach
+again, Ctrl-C and the exit key still close Bcode. Setup, the picker on its own screen and a native
+login drop what was typed before them, because it was not meant for those. If a choice fails, a
+session does not open, or the agent does not run, the text goes into the composer and is not sent,
+because it was meant for somebody else. The same holds if the agent asked something when the view
+ended: the text may be a part of the answer.
+
+Views, the picker and the screens in between read the terminal through `run_with_input`, whose
+reader finishes: it passes on all that it has read before the next screen reads (`TerminalWaitInput`
+for the screens in between).
+
 Recent and favorite choices are runtime state (`model-choices.toml`), keyed by nonsecret route,
 model, and connection identity. Remembered provider choices do not require optional catalog
 discovery; remembered native choices inspect only their selected instance. Existing first-run
