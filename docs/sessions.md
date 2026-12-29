@@ -26,19 +26,28 @@ id, such as `codex waits` or `web claude`. `origin:APP` finds the sessions that 
 | `Ctrl+N` | Begin a new session |
 | `Ctrl+R`, `Ctrl+D` | Rename or delete |
 
+The selection stays at its session while more sessions arrive, so `Enter` opens what you saw.
+
 The keys can be [changed](tui-keybindings.md#session-picker). The list has the newest 2,048 sessions,
 and that many more each time you ask for older ones.
 
 ## What Enter does
 
 * **A session of Bcode or of an agent that Bcode runs** opens with its history at once. An agent whose
-  process ended is started again behind it. When that fails, the history stays, and a sentence says
-  why. An agent that is only signed out goes on once you have signed in with its own program and open
-  the session again. After any other failure, what you send goes to Bcode's own agent if the session
-  has lost its agent, and the conversation says so.
+  process ended is started again behind it. You can write meanwhile: what you send waits, and goes to
+  the agent when it is ready. When another window starts the agent already, this one waits for it.
+* **When the agent cannot go on**, the history stays, and a sentence says why. An agent that is only
+  signed out goes on once you have signed in with its own program and open the session again. When the
+  session has lost its agent for good, Bcode asks you for a model before your next message goes out. It
+  never goes on with its own agent by itself, and your text stays in the input.
 * **A session begun with an agent's own program** in this directory says `from Claude Code, opens as a
   copy`, or whichever program it is. Bcode [imports](session-import-plugins.md) it and goes on with your
-  model of Bcode. The other program's own session stays as it was.
+  model of Bcode. The other program's own session stays as it was. Each time the list opens, it looks
+  for new ones and reads only logs that changed since, at most 500 of each program, the newest first.
+  When there are more, the next opening goes on with them.
+  What an agent wrote for a session of Bcode is not listed twice, as long as the agent took the
+  session's identity from Bcode, as Claude Code does. Other agents choose their own, so there the
+  session can appear a second time.
 * **A session on a [machine](../plugins/machines-plugin/README.md)** says `on NAME, seen 5 min ago`. It
   opens on that machine, in this terminal, and starts the machine when it sleeps. When you leave it, you
   are back where you were.

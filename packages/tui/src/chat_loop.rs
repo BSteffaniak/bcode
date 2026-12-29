@@ -3048,6 +3048,7 @@ impl ChatLoopState {
                 Some(session_id)
             }
             Err(error) => {
+                picker.end_copy();
                 picker.set_status(format!(
                     "The copy could not be made, and nothing was changed: {error}"
                 ));
