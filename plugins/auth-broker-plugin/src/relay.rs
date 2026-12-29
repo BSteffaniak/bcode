@@ -388,6 +388,7 @@ impl Relay {
         // Refusals that the message itself may have caused, until another key serves it.
         let mut doubtful = Vec::new();
         let mut refusal: Option<Result<Answer, Response>> = None;
+        let mut unready = None;
         while let Some(turn) = turns.next((self.clock)()) {
             match self.attempt(upstream, message, &turn.access).await? {
                 Attempt::Answered(answer) => {
@@ -399,6 +400,7 @@ impl Relay {
                     }
                     return Ok(answer.pass(meter));
                 }
+                Attempt::Unready(answer) => unready = unready.or(Some(answer)),
                 Attempt::Refused(why, answer) => {
                     // A machine can cause a 401 at will, such as by a path that takes other keys.
                     if answer.is_err() || message.headers.contains_key(WORKSPACE) {
@@ -416,6 +418,10 @@ impl Relay {
                 }
             }
         }
+        // That passes within seconds, so the machine had better ask again than give up.
+        if let Some(answer) = unready {
+            return Err(answer);
+        }
         refusal
             .unwrap_or_else(|| Err(access_failure(AccessError::SignInRequired)))
             .map(|answer| answer.pass(meter))
@@ -430,7 +436,7 @@ impl Relay {
     ) -> Result<Attempt, Response> {
         let access = match shared.acquire().await {
             Ok(access) => access,
-            Err(error) => return missing(error),
+            Err(error) => return Ok(missing(error)),
         };
         let first = self.send(upstream, message, &access.access.token).await?;
         let first = Answer::read(first, &upstream.keys).await?;
@@ -439,11 +445,13 @@ impl Relay {
         }
         let access = match shared.replace_rejected(access.generation).await {
             Ok(access) => access,
-            Err(error @ AccessError::Unavailable { .. }) => return Err(access_failure(error)),
+            Err(error @ AccessError::Unavailable { .. }) => {
+                return Ok(Attempt::Unready(access_failure(error)));
+            }
             Err(error) => {
                 return Ok(match first.judged(&upstream.keys) {
                     Attempt::Refused(why, _) => Attempt::Refused(why, Err(access_failure(error))),
-                    answered @ Attempt::Answered(_) => answered,
+                    other => other,
                 });
             }
         };
@@ -459,19 +467,18 @@ enum Attempt {
     Answered(Answer),
     /// Another key may help. Otherwise the machine gets this.
     Refused(Refused, Result<Answer, Response>),
+    /// The key cannot be read or renewed for the moment.
+    Unready(Response),
 }
 
 /// The broker has no such key now.
-fn missing(error: AccessError) -> Result<Attempt, Response> {
+fn missing(error: AccessError) -> Attempt {
     let reason = match error {
-        AccessError::Unavailable { .. } => return Err(access_failure(error)),
+        AccessError::Unavailable { .. } => return Attempt::Unready(access_failure(error)),
         AccessError::SignInRequired => "missing, or its owner has to sign in again",
         AccessError::Refused => "the service refuses it",
     };
-    Ok(Attempt::Refused(
-        Refused::key_ended(reason),
-        Err(access_failure(error)),
-    ))
+    Attempt::Refused(Refused::key_ended(reason), Err(access_failure(error)))
 }
 
 /// An answer of which nothing has reached the machine.
@@ -1336,6 +1343,18 @@ mod tests {
             strategy: RelayStrategy,
             switching: bool,
         ) -> Self {
+            let names = ["first", "second"];
+            Self::with(directory, now, strategy, switching, names, key).await
+        }
+
+        async fn with<const COUNT: usize>(
+            directory: Arc<tempfile::TempDir>,
+            now: u64,
+            strategy: RelayStrategy,
+            switching: bool,
+            names: [&'static str; COUNT],
+            access: impl Fn(&'static str) -> SharedAccess,
+        ) -> Self {
             let now = Arc::new(AtomicU64::new(now));
             let answers = Arc::new(Mutex::new(
                 BTreeMap::<String, (u16, serde_json::Value)>::new(),
@@ -1357,7 +1376,7 @@ mod tests {
                 }
             };
             let origin = listen(Router::new().fallback(service)).await;
-            let keys = ["first", "second"].map(|name| (name.to_owned(), key(name)));
+            let keys = names.map(|name| (name.to_owned(), access(name)));
             let rests = Rests::open(directory.path().join("keys.json"));
             let choice = Choice {
                 strategy,
@@ -1601,6 +1620,39 @@ mod tests {
         assert_eq!(several.used(), ["first", "second"]);
         assert_eq!(several.look()[1]["state"], "used");
         assert_eq!(several.look()[0]["cooldown_until_unix"], NOW + 300);
+    }
+
+    #[tokio::test]
+    async fn a_key_that_cannot_be_read_now_leaves_the_request_to_another() {
+        struct Never;
+        impl Renewer for Never {
+            fn renew(&self, _refused: Option<String>) -> Renewal {
+                Box::pin(async { Err(crate::shared_access::RenewError::Unavailable) })
+            }
+        }
+        let access = |name| {
+            if name == "first" {
+                let unread = AccessToken {
+                    token: String::new(),
+                    expires_at: 0,
+                };
+                SharedAccess::new(unread, Never, || NOW)
+            } else {
+                key(name)
+            }
+        };
+        let directory = Arc::new(tempfile::tempdir().expect("directory"));
+        let names = ["first", "second"];
+        let failover = RelayStrategy::Failover;
+        let several = Several::with(directory, NOW, failover, true, names, access).await;
+        let token = several.token("vm-a").await;
+        assert_eq!(several.send(&token).await.0, StatusCode::OK);
+        assert_eq!(several.used(), ["second"]);
+        // It may be back in a moment, so nobody is told that there is no credit.
+        several.answer("second", credit());
+        let status = several.send(&token).await.0;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(several.look()[0]["state"], "used");
     }
 
     #[tokio::test]

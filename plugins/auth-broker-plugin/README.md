@@ -181,7 +181,8 @@ configuration gives and no part of the key.
   sign-in that expires is renewed ahead of time by the host, once for everyone, and stored before
   it is used. Clients meeting an expired or refused credential share that renewal. A sign-in that
   needs the owner is checked again every minute, so fixing it needs no restart. With several keys, one
-  that is missing rests like one that the API refuses.
+  that is missing rests like one that the API refuses, and one that cannot be read for the moment is
+  passed over.
 * **Usage.** The broker counts each machine's requests and tokens by UTC day, credential and model,
   from what the services report, and keeps two months in `usage.json` beside the machine list. It
   records no prompts, answers or keys. A daily token limit counts input and output but not cached
