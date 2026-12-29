@@ -202,6 +202,7 @@ fn provider(given: &Stage) -> Provider {
         .with_sign_in(&plugin)
         .with_care(&plugin)
         .with_sizes(&plugin)
+        .with_resize(&plugin)
         .with_room(&plugin)
         .with_attempts(&plugin)
         .with_kind(&plugin)
@@ -800,6 +801,31 @@ fn a_machine_that_is_there_starts_without_usage_data_when_the_user_agrees() {
     drop(account);
     let failure = given.oracle.start_after(OFF, true).err().expect("refused");
     assert_eq!(failure.refused, Some(Refused::Limit));
+}
+
+#[test]
+fn another_size_is_free_as_well_or_is_not_taken() {
+    let given = empty(Settings::default()).with_machines();
+    let told = given.oracle.sizes_for(OFF).expect("told");
+    assert_eq!(told.now.as_deref(), Some("small"));
+    assert_eq!(told.sizes, ["default"]);
+    assert!(told.why.is_some_and(|why| why.contains("paid = true")));
+    // One processor of the two runs already.
+    let refused = given.oracle.start_sized(OFF, "default", true);
+    assert_eq!(
+        refused.err().expect("refused").refused,
+        Some(Refused::Limit)
+    );
+    assert_eq!(given.fake.account().changes, [""; 0]);
+
+    // When only the last step fails, it starts later, with everything on its disk.
+    let given = empty(paid()).with_machines();
+    given.fake.account().broken = vec![("START".to_owned(), Failure::failed("no room"))];
+    let failed = given.oracle.start_sized(OFF, "default", false);
+    assert!(failed.is_err());
+    given.allow_all();
+    let machine = given.oracle.start(OFF).expect("started");
+    assert_eq!(machine.size.as_deref(), Some("default"));
 }
 
 #[test]

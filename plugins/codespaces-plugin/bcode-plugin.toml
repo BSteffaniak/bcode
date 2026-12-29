@@ -98,6 +98,12 @@ description  = "Whether machines are private and kept"
 interface_id = "machine-kind/v1"
 name         = "Codespaces Kind of Machines"
 
+[[services]]
+class        = "service"
+description  = "Another size for codespaces that are off"
+interface_id = "machine-resize/v1"
+name         = "Codespaces Resize"
+
 [concurrency]
 max  = 8
 type = "limited"

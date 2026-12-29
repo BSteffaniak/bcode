@@ -130,6 +130,7 @@ fn provider(plugin: &Arc<CodespacesPlugin>) -> Provider {
         .with_allowances(plugin)
         .with_care(plugin)
         .with_sizes(plugin)
+        .with_resize(plugin)
         .with_room(plugin)
         .with_attempts(plugin)
         .with_notices(plugin)
@@ -824,6 +825,28 @@ async fn one_that_is_still_stopping_starts_once_it_is_off() {
     let calls = fake.calls();
     let starts = calls.iter().filter(|call| call.contains("/start"));
     assert_eq!(starts.count(), 2);
+}
+
+#[tokio::test]
+async fn another_size_counts_with_its_own_hours() {
+    let fake = Fake::new();
+    let told = fake.codespaces().sizes_for("off-1").await.expect("told");
+    assert_eq!(told.now.as_deref(), Some("4-core"));
+    assert_eq!(told.sizes, ["2-core", "8-core"]);
+    // Enough for the size that it has, beside the one that runs.
+    fake.uses(120.0 - 90.0);
+    let refused = fake.codespaces().start_sized("off-1", "8-core").await;
+    assert_eq!(refused.expect_err("too little").code, NOT_PAID);
+    assert!(!fake.calls().iter().any(|call| call.contains("PATCH")));
+    let started = fake.codespaces().start_sized("off-1", "2-core").await;
+    let started = started.expect("started");
+    assert_eq!(started.size.as_deref(), Some("2-core"));
+    assert_eq!(started.name, "old");
+
+    fake.put("repository", BLANK);
+    let told = fake.codespaces().sizes_for("runs-1").await.expect("told");
+    assert_eq!(told.sizes, [""; 0]);
+    assert!(told.why.is_some_and(|why| why.contains("blank template")));
 }
 
 #[tokio::test]

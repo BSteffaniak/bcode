@@ -19,10 +19,10 @@ use bcode_machine_models::{
     AccountCheck, AttemptName, AttemptRequest, AttemptResult, KeptMachines, KindOfMachines,
     LogRequest, Machine, MachineCommand, MachineCommandRequest, MachineCreateRequest,
     MachineDeleted, MachineExtendRequest, MachineList, MachineLog, MachineProviderInfo,
-    MachineRequest, MachineUsage, Offers, ReclaimRule, RenameRequest, Room, RoomRequest,
-    SignInRequest, SignInState, SignedOut, SizeList, SizesRequest, StartRequest, StartResult,
-    account, attempts, care, contract, kind, offers as offering, reclaim, room, sign_in, sizes,
-    starting,
+    MachineRequest, MachineUsage, Offers, OtherSizes, ReclaimRule, RenameRequest, Room,
+    RoomRequest, SignInRequest, SignInState, SignedOut, SizeList, SizedResult, SizedStart,
+    SizesRequest, StartRequest, StartResult, account, attempts, care, contract, kind,
+    offers as offering, reclaim, resize, room, sign_in, sizes, starting,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use oracle::Started;
@@ -45,6 +45,7 @@ impl Plugin for OraclePlugin {
         d.provide::<dyn sign_in::v1::MachineSignIn>();
         d.provide::<dyn care::v1::MachineCare>();
         d.provide::<dyn sizes::v1::MachineSizes>();
+        d.provide::<dyn resize::v1::MachineResize>();
         d.provide::<dyn room::v1::MachineRoom>();
         d.provide::<dyn attempts::v1::MachineAttempts>();
         d.provide::<dyn kind::v1::MachineKind>();
@@ -269,6 +270,34 @@ impl starting::v1::MachineStart for OraclePlugin {
     }
 }
 
+impl resize::v1::MachineResize for OraclePlugin {
+    fn sizes_for(
+        &self,
+        _cx: &Call,
+        request: MachineRequest,
+    ) -> impl Future<Output = author::Result<OtherSizes>> + Send {
+        ready(answer(self.oracle.sizes_for(&request.id)))
+    }
+
+    fn start_sized(
+        &self,
+        _cx: &Call,
+        request: SizedStart,
+    ) -> impl Future<Output = author::Result<SizedResult>> + Send {
+        let started = (self.oracle).start_sized(&request.id, &request.size, request.agreed);
+        ready(answer(started.map(|started| match started {
+            Started::On(machine) => SizedResult {
+                started: Some(machine),
+                ask: None,
+            },
+            Started::Asks { why, .. } => SizedResult {
+                started: None,
+                ask: Some(why),
+            },
+        })))
+    }
+}
+
 impl reclaim::v1::MachineReclaim for OraclePlugin {
     fn rule(&self, _cx: &Call) -> impl Future<Output = author::Result<ReclaimRule>> + Send {
         ready(Ok(offers::reclaim()))
@@ -289,6 +318,10 @@ bcode_plugin_sdk::declared_plugin!(
     provides = [
         (
             contract::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            resize::SERVICE_DESCRIPTOR,
             bcode_machine_models::bpdl::SERVICE_PACKAGES
         ),
         (

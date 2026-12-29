@@ -10,10 +10,11 @@ use bcode_machine_models::{
     AccountCheck, ActionRequest, ActionResult, AttemptName, AttemptRequest, AttemptResult,
     KeptMachines, KindOfMachines, LogRequest, Machine, MachineAllowance, MachineCommand,
     MachineCommandRequest, MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList,
-    MachineLog, MachineProviderInfo, MachineRequest, MachineUsage, Offers, OtherSizes, RenameRequest, Room,
-    RoomRequest, SignInRequest, SignInState, SignedOut, SizeList, SizedResult, SizedStart, SizesRequest, Snapshot,
-    SnapshotCreateRequest, SnapshotList, SnapshotRequest, SnapshotSaveRequest, account, actions,
-    allowances, attempts, care, contract, kind, offers, resize, room, sign_in, sizes, snapshots,
+    MachineLog, MachineProviderInfo, MachineRequest, MachineUsage, Offers, OtherSizes,
+    RenameRequest, Room, RoomRequest, SignInRequest, SignInState, SignedOut, SizeList, SizedResult,
+    SizedStart, SizesRequest, Snapshot, SnapshotCreateRequest, SnapshotList, SnapshotRequest,
+    SnapshotSaveRequest, account, actions, allowances, attempts, care, contract, kind, offers,
+    resize, room, sign_in, sizes, snapshots,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::future::{Future, ready};
@@ -281,8 +282,7 @@ impl resize::v1::MachineResize for BoatPlugin {
         _cx: &Call,
         request: SizedStart,
     ) -> impl Future<Output = author::Result<SizedResult>> + Send {
-        let started =
-            (self.boat).start_sized(&request.id, &request.size, request.lifetime_seconds);
+        let started = (self.boat).start_sized(&request.id, &request.size, request.lifetime_seconds);
         ready(answer(started.map(|started| SizedResult {
             started: Some(started),
             ask: None,

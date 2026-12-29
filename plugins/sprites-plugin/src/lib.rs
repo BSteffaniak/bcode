@@ -15,9 +15,10 @@ mod token;
 use bcode_machine_models::{
     AccountCheck, KeptMachines, KindOfMachines, LogRequest, Machine, MachineCommand,
     MachineCommandRequest, MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList,
-    MachineLog, MachineProviderInfo, MachineRequest, MachineUsage, Offers, RenameRequest,
-    SignInRequest, SignInState, SignedOut, SizeList, SizesRequest, SleepingMachines, account,
-    bpdl::SERVICE_PACKAGES, care, contract, kind, offers as offers_api, sign_in, sizes, sleep,
+    MachineLog, MachineProviderInfo, MachineRequest, MachineUsage, Offers, OtherSizes,
+    RenameRequest, SignInRequest, SignInState, SignedOut, SizeList, SizedResult, SizedStart,
+    SizesRequest, SleepingMachines, account, bpdl::SERVICE_PACKAGES, care, contract, kind,
+    offers as offers_api, resize, sign_in, sizes, sleep,
 };
 use bcode_model_provider_runtime::RetainedRuntime;
 use bmux_plugin_sdk::author::{self, Call, Deactivation, Declarations, Plugin};
@@ -70,6 +71,7 @@ impl Plugin for SpritesPlugin {
         d.provide::<dyn sign_in::v1::MachineSignIn>();
         d.provide::<dyn care::v1::MachineCare>();
         d.provide::<dyn sizes::v1::MachineSizes>();
+        d.provide::<dyn resize::v1::MachineResize>();
     }
 
     async fn deactivate(&self, _cx: &mut Deactivation) -> author::Result<()> {
@@ -197,6 +199,24 @@ impl sign_in::v1::MachineSignIn for SpritesPlugin {
     }
 }
 
+impl resize::v1::MachineResize for SpritesPlugin {
+    async fn sizes_for(&self, _cx: &Call, request: MachineRequest) -> author::Result<OtherSizes> {
+        self.work(|it| async move { it.sizes_for(&request.id).await })
+            .await
+    }
+
+    async fn start_sized(&self, _cx: &Call, request: SizedStart) -> author::Result<SizedResult> {
+        let started = self.work(|it| async move {
+            it.start_sized(&request.id, &request.size, request.lifetime_seconds)
+                .await
+        });
+        Ok(SizedResult {
+            started: Some(started.await?),
+            ask: None,
+        })
+    }
+}
+
 impl care::v1::MachineCare for SpritesPlugin {
     fn rename(
         &self,
@@ -262,5 +282,6 @@ bcode_plugin_sdk::declared_plugin!(
         (sign_in::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (care::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (sizes::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
+        (resize::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
     ],
 );

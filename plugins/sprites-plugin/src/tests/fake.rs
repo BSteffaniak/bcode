@@ -227,6 +227,11 @@ impl World {
         }
         let last = match what {
             "start" => self.wake(name),
+            "stop" => {
+                assert_eq!(body["cold"], true, "its memory would stay");
+                self.sprites.get_mut(name).expect("sprite").status = "cold";
+                json!({ "type": "sprite_stopped", "status": "stopped", "reason": null })
+            }
             "suspend" => {
                 let reason = self.keeps_no_memory;
                 let (status, told) = match reason {
@@ -288,6 +293,14 @@ impl World {
                     }
                 }
                 (200, shown)
+            }
+            ("PUT", ["sprites", name]) => {
+                let sprite = self.sprites.get_mut(*name).expect("sprite");
+                for (what, value) in body["config"].as_object().expect("config") {
+                    sprite.config[what] = value.clone();
+                }
+                // Not told in the documentation, so nothing may depend on it.
+                (200, "{\"type\":\"something\"}\n".to_owned())
             }
             ("DELETE", ["sprites", name]) => {
                 let lingers = self.deletes_after;

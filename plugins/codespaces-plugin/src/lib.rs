@@ -19,11 +19,12 @@ use bcode_machine_models::{
     KeptMachines, KindOfMachines, LimitAnswer, LimitCheck, LimitRequest, LimitResult, LimitState,
     LogRequest, LookAnswer, Machine, MachineAllowance, MachineCommand, MachineCommandRequest,
     MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList, MachineLog,
-    MachineProviderInfo, MachineRequest, MachineUsage, NoticeRequest, Notices, Offers, ProjectList,
-    RenameRequest, Room, RoomRequest, SignInPage, SignInRequest, SignInState, SignedOut, SizeList,
-    SizesRequest, account as account_api, actions, allowances, attempts, bpdl::SERVICE_PACKAGES,
-    care, contract, kind, looks, notices as notices_api, offers as offers_api, projects, room,
-    sign_in, sign_in_page, sizes, spending_limit,
+    MachineProviderInfo, MachineRequest, MachineUsage, NoticeRequest, Notices, Offers, OtherSizes,
+    ProjectList, RenameRequest, Room, RoomRequest, SignInPage, SignInRequest, SignInState,
+    SignedOut, SizeList, SizedResult, SizedStart, SizesRequest, account as account_api, actions,
+    allowances, attempts, bpdl::SERVICE_PACKAGES, care, contract, kind, looks,
+    notices as notices_api, offers as offers_api, projects, resize, room, sign_in, sign_in_page,
+    sizes, spending_limit,
 };
 use bcode_model_provider_runtime::RetainedRuntime;
 use bmux_plugin_sdk::author::{self, Call, Deactivation, Declarations, Plugin};
@@ -73,6 +74,7 @@ impl Plugin for CodespacesPlugin {
         d.provide::<dyn allowances::v1::MachineAllowances>();
         d.provide::<dyn care::v1::MachineCare>();
         d.provide::<dyn sizes::v1::MachineSizes>();
+        d.provide::<dyn resize::v1::MachineResize>();
         d.provide::<dyn room::v1::MachineRoom>();
         d.provide::<dyn attempts::v1::MachineAttempts>();
         d.provide::<dyn notices_api::v1::MachineNotices>();
@@ -183,6 +185,22 @@ impl sign_in::v1::MachineSignIn for CodespacesPlugin {
 impl allowances::v1::MachineAllowances for CodespacesPlugin {
     async fn allowance(&self, _cx: &Call) -> author::Result<MachineAllowance> {
         self.work(|it| async move { it.allowance().await }).await
+    }
+}
+
+impl resize::v1::MachineResize for CodespacesPlugin {
+    async fn sizes_for(&self, _cx: &Call, request: MachineRequest) -> author::Result<OtherSizes> {
+        self.work(|it| async move { it.sizes_for(&request.id).await })
+            .await
+    }
+
+    async fn start_sized(&self, _cx: &Call, request: SizedStart) -> author::Result<SizedResult> {
+        let started =
+            self.work(|it| async move { it.start_sized(&request.id, &request.size).await });
+        Ok(SizedResult {
+            started: Some(started.await?),
+            ask: None,
+        })
     }
 }
 
@@ -339,6 +357,7 @@ bcode_plugin_sdk::declared_plugin!(
         (allowances::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (care::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (sizes::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
+        (resize::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (room::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (attempts::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (notices_api::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),

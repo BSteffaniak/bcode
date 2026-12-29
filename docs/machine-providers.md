@@ -239,11 +239,12 @@ plugin and `check` for each entry.
 abilities, or of the commands of `bcode machine`.
 
 | What a user needs | Before | boat | codespaces | github | ssh | bmux | sprites | oracle | minitap, e2b |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| --- | --- | ---
 | Sign in: `login` | with the service's tool | added | added | added | No: `ssh` uses your keys | No: `bmux connect --pair` adds a computer | added, with a token that makes a narrower one | added, in the browser, or by allowing the sign-in that `oci` has | added, with a key |
 | Sign out: `logout` | with the service's tool | added | No: other work uses the sign-in of `gh` too | No: other work uses the sign-in of `gh` too | No: there is none | No: `bmux remote forget` forgets one | added | No: it is the sign-in of `oci` | added |
 | Whether it works: `providers --check` | – | added | added | added, with each repository's workflow | added, asks every computer | added, asks every computer | added | added, with whether it is known what is free | added |
 | Create, with a size | present | present, sizes now listed | added, with what GitHub offers for the repository | present, sizes now listed | `add` instead | No: the list is that of bmux | present, sizes listed | added, sizes listed | present, a size is a template |
+| Another size, with the same disk: `size` | an action of boat | present, up and down | added, with what GitHub offers for the codespace. No for one of its blank template | No: a runner is made anew | No: the computer is what it is | No: it is not Bcode's | added, up and down. Its programs end | added, up and down on ARM | No: processors and memory belong to the template |
 | Create in a place: `--place` | as `--project` | No: the service has one | as `--project`, else the repository of the checkout, else GitHub's blank template | present, repositories now listed | – | – | No: the service has one | No: the home region, where it is free | No: the service has one |
 | State, and why it stopped | the state | the reason added | added | present | present | present, with why one cannot be used | present, with lost memory | present | present, the reason at minitap |
 | Name: `rename` | – | added | added | No: set when it is created | added | added, for paired ones | No: the service takes a name once | added | added; e2b: No, only when it is created |
@@ -324,7 +325,7 @@ no sprite. So Bcode stops there, and tries no other place.
 | `ssh`, `cp` | `shell`, `run`, `open`, `copy` |
 | `logs` | `logs` |
 | Idle timeout, retention period | `--hours`, and `keep_days` in the configuration |
-| `edit --machine` | Left out: create another with the size |
+| `edit --machine` | `size` |
 | `rebuild` | Left out: it deletes the home directory, where the work is |
 | `ports` | Left out: `gh codespace ports` works with the name that `status` shows |
 | `code`, `jupyter` | Left out: they are editors |
@@ -356,7 +357,7 @@ no sprite. So Bcode stops there, and tries no other place.
 | What the service offers | Here |
 | --- | --- |
 | Create, list, start, suspend, delete a sprite | `create`, `list`, `start`, `stop`, `delete` |
-| Stop a sprite | Left out: it ends all programs. `stop` suspends. |
+| Stop a sprite | Only for another `size`, as it ends all programs. `stop` suspends. |
 | SSH | `shell`, `run`, `open`, `copy`, with a key and a certificate of Bcode's own |
 | `fly sprites exec` | Left out: SSH does the same, and everybody has it |
 | Fork | `create --copy-of`, from a new checkpoint |
@@ -376,6 +377,6 @@ no sprite. So Bcode stops there, and tries no other place.
 | Files over HTTP | Left out: `copy` goes through a process, as at every other provider |
 | Network rules | `network` and `allow` in the settings, for new machines |
 | Limits for money | Left out: set them on [Minitap's](https://www.minitap.ai/docs/machines/account/billing) or [E2B's](https://e2b.dev/docs/billing) page. A reached one is shown |
-| Templates | `create --size`. Left out: building them, which the service's own tools do |
+| Templates | `create --size`. For a machine that exists, `size` moves its work to a new one. Left out: building them, which the service's own tools do |
 | Snapshots and forks | Left out: a template does it, and E2B's snapshots are not in all services |
 | Addresses of ports, volumes, webhooks, metrics | Left out: nothing here needs them |

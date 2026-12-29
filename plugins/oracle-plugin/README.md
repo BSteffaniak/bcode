@@ -55,6 +55,8 @@ Bcode reads the account and region from `~/.oci/config`, and never the key.
 | `large` | 4 | 24 GB | only with `paid = true` |
 | `xlarge` | 8 | 48 GB | only with `paid = true` |
 
+`bcode machine size` gives a machine that is off another of these sizes. Its disk and its address stay.
+
 With `paid = true` nothing is refused for money. Sizes then show Oracle's
 [list price](https://www.oracle.com/cloud/price-list/) with the disk, unless the whole machine is still free.
 

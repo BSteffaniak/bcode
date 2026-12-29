@@ -7,7 +7,7 @@ use crate::{
 };
 use bcode_machine_models::{
     AccountCheck, Machine, MachineAmount, MachineCommand, MachineCreateRequest,
-    MachineProviderInfo, MachineState, MachineUsage,
+    MachineProviderInfo, MachineState, MachineUsage, OtherSizes,
 };
 use chrono::{DateTime, FixedOffset, SecondsFormat};
 use rand::TryRngCore as _;
@@ -469,6 +469,57 @@ impl Sprites {
             end_after(&service, &sprite.name, seconds).await?;
         }
         Ok(find(&service, id).await?.machine())
+    }
+
+    /// The disk has the same size with all of them.
+    pub async fn sizes_for(&self, id: &str) -> Result<OtherSizes, Failure> {
+        let now = find(&self.service()?, id).await?.size();
+        let other = SIZES.iter().map(|size| size.0.to_owned());
+        Ok(OtherSizes {
+            sizes: other.filter(|size| Some(size) != now.as_ref()).collect(),
+            now,
+            why: None,
+        })
+    }
+
+    /// Start one that sleeps with another size. The service applies that only when it starts from
+    /// its disk, so what is kept of its memory is given up.
+    pub async fn start_sized(
+        &self,
+        id: &str,
+        size: &str,
+        seconds: u64,
+    ) -> Result<Machine, Failure> {
+        let service = self.service()?;
+        let sprite = find(&service, id).await?;
+        if sprite.is_spent() {
+            return Err(Failure::failed(SPENT));
+        }
+        if !sprite.is_asleep() {
+            return Err(Failure::failed(
+                "it is awake; its size changes only while it is off",
+            ));
+        }
+        let (_, processors, memory) = (SIZES.iter().find(|known| known.0 == size))
+            .ok_or_else(|| Failure::failed(format!("there is no size {size}")))?;
+        let path = format!("/sprites/{}", sprite.name);
+        // First, as a token that may not do it is told so before the memory is gone.
+        let config = json!({ "config": { "max_cpus": processors, "max_ram_gb": memory } });
+        service.change(&path, &config).await?;
+        if find(&service, id).await?.size().as_deref() != Some(size) {
+            return Err(Failure::failed("Fly.io did not change its size"));
+        }
+        if sprite.status != "cold" {
+            let stop = json!({ "cold": true });
+            (service.follow(
+                &format!("{path}/stop"),
+                &stop,
+                &["sprite_stopped"],
+                Repeat::Always,
+            ))
+            .await?;
+        }
+        self.start(id, seconds).await
     }
 
     /// Have agents keep it awake for so long from now, which wakes it.

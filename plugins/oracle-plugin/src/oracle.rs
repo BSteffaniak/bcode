@@ -10,9 +10,10 @@ use crate::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bcode_machine_models::{
     AccountCheck, Machine, MachineCommand, MachineCreateRequest, MachineList, MachineProviderInfo,
-    MachineState, Refused,
+    MachineState, OtherSizes, Refused,
 };
 use bcode_machine_ssh::{Access, Answer, HostKey, cloud_config};
+use serde_json::json;
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -741,6 +742,45 @@ impl Oracle {
     /// The same. When it cannot be told whether it is free, the user decides: what is on the machine
     /// must not be out of reach because of that. What is too much for certain stays refused.
     pub fn start_after(&self, id: &str, agreed: bool) -> Result<Started, Failure> {
+        self.start_as(id, None, agreed)
+    }
+
+    /// The sizes that it can start with instead of its own. Its disk stays as it is.
+    pub fn sizes_for(&self, id: &str) -> Result<OtherSizes, Failure> {
+        let (settings, cloud) = self.open()?;
+        let instance = self.instance(&cloud, id)?;
+        let now = self.machine(&cloud, &instance).size;
+        if instance.shape != SHAPE {
+            return Ok(OtherSizes {
+                now,
+                sizes: Vec::new(),
+                why: Some("only machines on Oracle's ARM processors change their size".to_owned()),
+            });
+        }
+        let has = free::need_of(&instance);
+        let is_now = |size: &Sized| {
+            has.is_some_and(|has| {
+                let need = size.need(&settings);
+                (need.processors, need.memory) == (has.processors, has.memory)
+            })
+        };
+        let other = SIZES.iter().filter(|size| !size.is_paid || settings.paid);
+        let sizes: Vec<_> = (other.filter(|size| !is_now(size)))
+            .map(|size| size.name.to_owned())
+            .collect();
+        let is_paid_missing = !settings.paid && SIZES.iter().any(|size| size.is_paid);
+        let why = (is_paid_missing || sizes.is_empty())
+            .then(|| "the other sizes cost money, which needs `paid = true`".to_owned());
+        Ok(OtherSizes { now, sizes, why })
+    }
+
+    /// Start one that is off with another size.
+    pub fn start_sized(&self, id: &str, size: &str, agreed: bool) -> Result<Started, Failure> {
+        let (settings, _) = self.open()?;
+        self.start_as(id, Some(Sized::of(Some(size), &settings)?), agreed)
+    }
+
+    fn start_as(&self, id: &str, other: Option<&Sized>, agreed: bool) -> Result<Started, Failure> {
         let (settings, cloud) = self.open()?;
         let _lock = self.locked()?;
         let instance = self.instance(&cloud, id)?;
@@ -751,10 +791,26 @@ impl Oracle {
                     "it is still stopping; start it in a minute",
                 ));
             }
+            _ if other.is_some() => {
+                return Err(Failure::failed(
+                    "it runs; its size changes only while it is off",
+                ));
+            }
             _ => return Ok(Started::On(self.machine(&cloud, &instance))),
         }
+        if other.is_some() && instance.shape != SHAPE {
+            return Err(Failure::failed(
+                "only machines on Oracle's ARM processors change their size",
+            )
+            .because(Refused::Impossible));
+        }
         if !settings.paid {
-            let need = free::need_of(&instance).ok_or_else(|| {
+            // Its disk is there already.
+            let need = other.map(|size| Need {
+                disk: None,
+                ..size.need(&settings)
+            });
+            let need = need.or_else(|| free::need_of(&instance)).ok_or_else(|| {
                 let message = "it is no longer of a kind that is free, which needs `paid = true`";
                 Failure::failed(message).because(Refused::Limit)
             })?;
@@ -775,6 +831,11 @@ impl Oracle {
                     });
                 }
             }
+        }
+        if let Some(size) = other {
+            let address = cloud.compute(&format!("instances/{}", encoded(id)));
+            let config = json!({ "ocpus": size.processors, "memoryInGBs": size.memory });
+            cloud.put(&address, json!({ "shapeConfig": config }))?;
         }
         self.act(&cloud, id, "START").map(Started::On)
     }

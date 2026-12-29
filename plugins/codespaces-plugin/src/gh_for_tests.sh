@@ -77,12 +77,25 @@ case "$method $path" in
 "GET user/codespaces/secrets/"*) echo '{"total_count":1,"repositories":[{"full_name":"me/other"}]}' ;;
 "GET repos/me/ready") echo '{"private":true}' ;;
 "GET repos/me/plain") echo '{"private":false}' ;;
+"GET user/codespaces/"*"/machines")
+    printf '{"machines":['
+    for cores in $(cat "$here/kinds" 2>/dev/null || echo 2 4); do
+        printf '{"name":"kind%s","cpus":%s,"memory_in_bytes":%s,"storage_in_bytes":34359738368},' "$cores" "$cores" $((cores * 4294967296))
+    done
+    printf '{"name":"kind8","cpus":8,"memory_in_bytes":34359738368,"storage_in_bytes":68719476736}]}' ;;
 "GET user/codespaces/"*) one "${path##*/}" ;;
 "PATCH user/codespaces/"*)
     name=${path##*/}
     one "$name" >/dev/null
-    IFS='|' read -r _ rest <"$here/spaces/$name"
-    echo "$(field display_name)|$rest" >"$here/spaces/$name"
+    IFS='|' read -r title state cores rest <"$here/spaces/$name"
+    kind=$(field machine)
+    if [ -n "$kind" ]; then
+        [ "$state" = Shutdown ] || fail "it is changed only while it is off"
+        cores=${kind#kind}
+    else
+        title=$(field display_name)
+    fi
+    echo "$title|$state|$cores|$rest" >"$here/spaces/$name"
     one "$name" ;;
 "DELETE user/codespaces/"*) rm "$here/spaces/${path##*/}" 2>/dev/null || missing; echo '{}' ;;
 "POST user/codespaces/"*/start)

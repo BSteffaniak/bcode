@@ -195,6 +195,13 @@ impl Service {
         serde_json::from_str(&text).map_err(|_| Failure::unexpected())
     }
 
+    /// Change something that exists. What the service answers is not looked at: whoever changes
+    /// something looks whether it is so.
+    pub async fn change(&self, path: &str, body: &Value) -> Result<(), Failure> {
+        let request = (Method::PUT, path, &[][..], Some(body));
+        self.send(request, Repeat::Always).await.map(drop)
+    }
+
     pub async fn remove(&self, path: &str) -> Result<(), Failure> {
         let request = (Method::DELETE, path, &[][..], None);
         self.send(request, Repeat::Always).await.map(drop)

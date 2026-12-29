@@ -102,6 +102,7 @@ async fn the_contract_is_kept() {
         .with_sign_in(&plugin)
         .with_care(&plugin)
         .with_sizes(&plugin)
+        .with_resize(&plugin)
         .with_sleep(&plugin);
     let given = Given {
         running: &running,
@@ -136,6 +137,26 @@ async fn a_new_machine_is_marked_and_has_the_size_that_was_asked_for() {
     assert!(taken.message.contains("already"), "{}", taken.message);
     // That one is not touched.
     assert_eq!(it.sprites.list().await.expect("listed"), [machine]);
+}
+
+#[tokio::test]
+async fn another_size_gives_up_the_memory_only_once_the_service_took_it() {
+    let it = setup();
+    let id = it.fake.world().add("bcode-web", "suspended");
+    let forbidden = Fault::Say(403, None, json!({ "error": "not with this token" }));
+    it.fake.fail("PUT /v1/sprites/", forbidden);
+    let refused = it.sprites.start_sized(&id, "large", 60).await;
+    refused.expect_err("the token may not");
+    assert_eq!(it.fake.world().get("bcode-web").status, "suspended");
+
+    let machine = it.sprites.start_sized(&id, "large", 60).await;
+    let machine = machine.expect("started");
+    assert_eq!(
+        (machine.state, machine.size.as_deref()),
+        (MachineState::Running, Some("large"))
+    );
+    let sprite = it.fake.world().get("bcode-web").clone();
+    assert_eq!(sprite.config["max_disk_gb"], 100);
 }
 
 #[tokio::test]

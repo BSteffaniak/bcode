@@ -193,12 +193,22 @@ impl Codespaces {
     /// The sizes that a repository's codespaces can have, the smallest first, one for each number
     /// of processors.
     pub async fn kinds(&self, repository: &str) -> Result<Vec<Kind>, Failure> {
+        self.kinds_at(&format!("repos/{repository}/codespaces/machines"))
+            .await
+    }
+
+    /// The same for one codespace, which can change to them.
+    pub async fn kinds_for(&self, id: &str) -> Result<Vec<Kind>, Failure> {
+        self.kinds_at(&format!("user/codespaces/{id}/machines"))
+            .await
+    }
+
+    async fn kinds_at(&self, path: &str) -> Result<Vec<Kind>, Failure> {
         #[derive(Deserialize)]
         struct Kinds {
             machines: Vec<Kind>,
         }
-        let path = format!("repos/{repository}/codespaces/machines");
-        let Kinds { mut machines } = self.gh.get(&path).await?;
+        let Kinds { mut machines } = self.gh.get(path).await?;
         machines.sort_by_key(|kind| (kind.cpus, kind.storage_in_bytes));
         machines.dedup_by_key(|kind| kind.cpus);
         Ok(machines)

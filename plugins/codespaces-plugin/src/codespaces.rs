@@ -8,7 +8,7 @@ use crate::{
 };
 use bcode_machine_models::{
     KeptMachine, Machine, MachineCommand, MachineCreateRequest, MachineProviderInfo, MachineState,
-    Project,
+    OtherSizes, Project,
 };
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -182,6 +182,9 @@ pub fn size_of(cores: u32) -> String {
     format!("{cores}-core")
 }
 
+const BLANK_STAYS: &str =
+    "GitHub does not change the size of a codespace that is made from its blank template";
+
 pub fn cores_of(size: &str) -> Option<u32> {
     size.strip_suffix("-core")?.parse().ok()
 }
@@ -264,6 +267,12 @@ impl Codespace {
 
     pub fn cores(&self) -> Option<u32> {
         self.machine.as_ref().map(|machine| machine.cpus)
+    }
+
+    /// Whether it is made from GitHub's blank template, and so of no repository.
+    fn is_blank(&self) -> bool {
+        let repository = self.repository.as_ref();
+        repository.is_none_or(|repository| repository.full_name.eq_ignore_ascii_case(BLANK))
     }
 
     pub fn idle_minutes(&self) -> u64 {
@@ -552,19 +561,82 @@ impl Codespaces {
         self.start_by(id, latest()).await
     }
 
+    /// The sizes that it can have at its next start, as GitHub tells them.
+    pub async fn sizes_for(&self, id: &str) -> Result<OtherSizes, Failure> {
+        let one = self.find(id).await?;
+        let now = one.cores();
+        let mut other = OtherSizes {
+            now: now.map(size_of),
+            sizes: Vec::new(),
+            why: None,
+        };
+        if one.is_blank() {
+            other.why = Some(BLANK_STAYS.to_owned());
+            return Ok(other);
+        }
+        let kinds = self.kinds_for(id).await?;
+        let kinds = kinds.iter().filter(|kind| Some(kind.cpus) != now);
+        other.sizes = kinds.map(|kind| size_of(kind.cpus)).collect();
+        if other.sizes.is_empty() {
+            other.why = Some("GitHub offers no other size for this codespace".to_owned());
+        }
+        Ok(other)
+    }
+
+    /// Start one that is off with another size.
+    pub async fn start_sized(&self, id: &str, size: &str) -> Result<Machine, Failure> {
+        let until = latest();
+        let one = in_time(until, self.find(id)).await?;
+        if one.is_blank() {
+            return Err(Failure::failed(BLANK_STAYS));
+        }
+        let kinds = in_time(until, self.kinds_for(id)).await?;
+        let kind = kinds
+            .into_iter()
+            .find(|kind| Some(kind.cpus) == cores_of(size))
+            .ok_or_else(|| Failure::failed(format!("GitHub does not offer {size} for it")))?;
+        self.start_as(id, Some(kind), until).await
+    }
+
     /// Start it, and ask GitHub for that until then at the latest.
     pub async fn start_by(&self, id: &str, until: Instant) -> Result<Machine, Failure> {
+        self.start_as(id, None, until).await
+    }
+
+    async fn start_as(
+        &self,
+        id: &str,
+        other: Option<Kind>,
+        until: Instant,
+    ) -> Result<Machine, Failure> {
         let _alone = self.alone(until).await?;
         let all = in_time(until, self.all()).await?;
-        let one = found(&all, id)?;
+        let mut one = found(&all, id)?.clone();
         let machine = one.machine();
         if matches!(
             machine.state,
             MachineState::Running | MachineState::Starting
         ) {
-            return Ok(machine);
+            return match other {
+                None => Ok(machine),
+                Some(_) => Err(Failure::failed(
+                    "it runs; its size changes only while it is off",
+                )),
+            };
         }
-        in_time(until, self.pays_if_own(one, Use::Start, &all)).await?;
+        let changes_to = other.as_ref().map(|kind| kind.name.clone());
+        if other.is_some() {
+            one.machine = other;
+        }
+        in_time(until, self.pays_if_own(&one, Use::Start, &all)).await?;
+        if let Some(kind) = changes_to {
+            // GitHub takes it at the next start.
+            let body = serde_json::json!({ "machine": kind });
+            let path = format!("user/codespaces/{id}");
+            self.gh
+                .call("PATCH", &path, Some(&body), answer(until))
+                .await?;
+        }
         // GitHub takes one that is stopping for one that runs, and answers 409.
         let mut machine = machine;
         loop {

@@ -89,6 +89,8 @@ terminal both have it, is used instead of the saved one, as it is.
 
 * Sizes are `small`, `default` and `large`; `bcode machine providers sprites` shows what they cost. Awake,
   you pay for the processors and memory in use, and about $0.07 an hour for a full disk of 100 GB. Asleep, you pay only for the disk, about $0.02 a month for each GB.
+* `bcode machine size` gives a sprite another size, larger or smaller. Fly.io applies that when the sprite starts
+  from its disk, so what was running on it ends. The disk keeps its size.
 * When Bcode [chooses the place](../machines-plugin/README.md#where-machines-run), it goes by the list prices of
   December 2026. A limit in money counts the most that a sprite can cost: everything busy, a full disk, and 20000
   requests an hour that write to the disk. Fly.io has no bound for these, so heavier writing can pass the limit.

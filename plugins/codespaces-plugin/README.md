@@ -21,6 +21,8 @@ bcode machine create web --provider codespaces --size 4-core --hours 4
   repository. The smallest is the usual one, and suits light work: a layer that built a large project took more
   than 25 minutes on its 2 processors, with 13 GB of disk free. Take `4-core` or more for such work, or bring the build
   along in a [pack](../machines-plugin/README.md#packed).
+* `bcode machine size` gives a codespace another of these at its next start, as far as GitHub offers it. With another
+  size of the disk, GitHub needs some minutes for that. One of GitHub's blank template keeps its size.
 * `bcode machine logs` shows how a machine was made, while it runs. A stop ends its programs and empties
   `/tmp`. Do not rebuild its container: GitHub then keeps only `/workspaces`, and sessions, sign-ins and
   Bcode itself are in the home directory.

@@ -68,6 +68,12 @@ description  = "Whether machines are private and kept"
 interface_id = "machine-kind/v1"
 name         = "Oracle Kind of Machines"
 
+[[services]]
+class        = "service"
+description  = "Another size for machines that are off"
+interface_id = "machine-resize/v1"
+name         = "Oracle Resize"
+
 [concurrency]
 max  = 8
 type = "limited"
