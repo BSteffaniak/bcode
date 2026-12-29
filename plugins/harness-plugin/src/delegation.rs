@@ -775,7 +775,7 @@ fn failure_output(session_id: Option<&str>, stage: &str, failure: &CallFailure) 
             "The child moved to a newer generation. Call harness.result before retrying."
         }
         CallFailure::Host(code) if code.ends_with("stale_owner") => {
-            "This session is not a delegated child of the current session, or its native transport is no longer owned by this daemon."
+            "This session is not a delegated child of the current session, or its agent ended when Bcode's daemon stopped. Start another child with harness.delegate instead."
         }
         CallFailure::Host(code) if code.ends_with("user_answers") => {
             "Nothing was approved: you may approve only what you could do yourself without asking the user. The request stays with the user; you may still decline it with a reason."
@@ -1160,6 +1160,8 @@ async fn result(host: &InvocationHostPort, input: &ResultInput) -> Outcome {
         for observation in &page.observations {
             summary.observe(observation);
         }
+        summary.gone =
+            page.status.connectivity == bcode_harness_models::HarnessConnectivity::Disconnected;
         let advanced = page.next_after.is_some() && page.next_after != cursor;
         if page.next_after.is_some() {
             cursor.clone_from(&page.next_after);
@@ -1187,6 +1189,8 @@ struct Summary {
     order: usize,
     status: Option<bcode_harness_models::HarnessExecutionStatus>,
     observations: usize,
+    /// The agent's process ended with the daemon that ran it.
+    gone: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1261,7 +1265,15 @@ impl Summary {
         }
     }
 
+    /// What the child does now. One whose agent is gone neither works nor waits for an answer.
     fn activity(&self) -> &'static str {
+        match self.last_activity() {
+            "running" | "needs_attention" | "no_new_activity" | "unknown" if self.gone => "stopped",
+            activity => activity,
+        }
+    }
+
+    fn last_activity(&self) -> &'static str {
         use bcode_harness_models::{HarnessActivity, HarnessAttention};
         if !self.pending.is_empty() {
             return "needs_attention";
@@ -1305,6 +1317,7 @@ impl Summary {
         let pending = self
             .pending
             .values()
+            .filter(|_| !self.gone)
             .map(|(_, interaction)| {
                 json!({
                     "request_id": interaction.request_id,
@@ -1326,6 +1339,9 @@ impl Summary {
         let hint = match self.activity() {
             "needs_attention" => {
                 "Answer each pending request with harness.respond (approve for approvals, answer for questions)."
+            }
+            "stopped" => {
+                "The agent ended when Bcode's daemon stopped, before its turn was over. Look at what it left, then start another child with harness.delegate. Only the user can bring this one back, with a message to it."
             }
             "running" | "no_new_activity" | "unknown" => {
                 "Poll harness.result again later, passing cursor as after to read only newer activity."
