@@ -507,6 +507,17 @@ pub fn is_stale_owner(error: &bcode_client::ClientError) -> bool {
     matches!(error, bcode_client::ClientError::Server { code, .. } if code == "managed_session_stale_owner")
 }
 
+/// A decision of the user on its way to the native agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedAnswer {
+    /// What it answers.
+    pub key: ManagedInteractionKey,
+    /// The identity under which the daemon takes it once.
+    pub response_id: String,
+    /// The decision.
+    pub value: bcode_harness_models::HarnessResponseValue,
+}
+
 /// Retained presentation and response identity state for managed native interactions.
 ///
 /// One response identity is minted per decision and reused while the outcome is uncertain,
@@ -515,7 +526,7 @@ pub fn is_stale_owner(error: &bcode_client::ClientError) -> bool {
 #[derive(Debug, Default)]
 pub struct ManagedInteractionTracker {
     response_ids: BTreeMap<ManagedInteractionKey, String>,
-    in_flight: BTreeSet<ManagedInteractionKey>,
+    in_flight: BTreeMap<ManagedInteractionKey, bcode_harness_models::HarnessResponseValue>,
     settled: BTreeSet<ManagedInteractionKey>,
     held: BTreeSet<ManagedInteractionKey>,
     presented: Option<ManagedInteractionKey>,
@@ -552,8 +563,12 @@ impl ManagedInteractionTracker {
     }
 
     /// Record that a decision for `key` was dispatched.
-    pub fn begin(&mut self, key: &ManagedInteractionKey) {
-        self.in_flight.insert(key.clone());
+    pub fn begin(
+        &mut self,
+        key: &ManagedInteractionKey,
+        value: bcode_harness_models::HarnessResponseValue,
+    ) {
+        self.in_flight.insert(key.clone(), value);
         if self.presented.as_ref() == Some(key) {
             self.presented = None;
         }
@@ -574,6 +589,26 @@ impl ManagedInteractionTracker {
                 self.held.insert(key.clone());
             }
         }
+    }
+
+    /// Take the decisions whose sending the end of the view breaks off.
+    pub fn take_unsettled(&mut self) -> Vec<ManagedAnswer> {
+        std::mem::take(&mut self.in_flight)
+            .into_iter()
+            .filter_map(|(key, value)| {
+                let response_id = self.response_ids.get(&key)?.clone();
+                Some(ManagedAnswer {
+                    key,
+                    response_id,
+                    value,
+                })
+            })
+            .collect()
+    }
+
+    /// The next decision on `key` has the identity that it had in an earlier view.
+    pub fn keep_response_id(&mut self, key: &ManagedInteractionKey, response_id: String) {
+        self.response_ids.insert(key.clone(), response_id);
     }
 
     /// The user dismissed the presentation without answering; do not reopen automatically.
@@ -608,7 +643,7 @@ impl ManagedInteractionTracker {
     /// Whether `key` currently has a dispatched, unsettled decision.
     #[must_use]
     pub fn is_in_flight(&self, key: &ManagedInteractionKey) -> bool {
-        self.in_flight.contains(key)
+        self.in_flight.contains_key(key)
     }
 
     /// Drop state for interactions no longer pending in the authoritative snapshot.
@@ -616,7 +651,7 @@ impl ManagedInteractionTracker {
     pub fn retain_pending(&mut self, pending: &[ExternalInteractionView]) -> bool {
         let live = pending.iter().map(interaction_key).collect::<BTreeSet<_>>();
         self.response_ids.retain(|key, _| live.contains(key));
-        self.in_flight.retain(|key| live.contains(key));
+        self.in_flight.retain(|key, _| live.contains(key));
         self.settled.retain(|key| live.contains(key));
         self.held.retain(|key| live.contains(key));
         if self
@@ -642,7 +677,7 @@ impl ManagedInteractionTracker {
         pending.iter().find(|view| {
             let key = interaction_key(view);
             view.response.enabled
-                && !self.in_flight.contains(&key)
+                && !self.in_flight.contains_key(&key)
                 && !self.settled.contains(&key)
                 && !self.held.contains(&key)
         })
@@ -655,6 +690,13 @@ mod tests {
     use bcode_session_view_models::external::{
         ExternalActionKind, ExternalActionView, ExternalChoiceView, ExternalProvenanceView,
     };
+
+    const fn approval() -> bcode_harness_models::HarnessResponseValue {
+        bcode_harness_models::HarnessResponseValue::Approval {
+            approved: true,
+            reason: None,
+        }
+    }
 
     fn view(kind: ExternalInteractionKind, request_id: &str) -> ExternalInteractionView {
         ExternalInteractionView {
@@ -977,7 +1019,7 @@ mod tests {
         tracker.present(key.clone());
         assert!(tracker.next_to_present(&pending).is_none());
         let response_id = tracker.response_id(&key);
-        tracker.begin(&key);
+        tracker.begin(&key, approval());
         assert!(tracker.is_in_flight(&key));
         tracker.finish(&key, ManagedResponseOutcome::Uncertain);
         // Held after an uncertain outcome: not auto-presented, identity retained for reuse.
@@ -985,14 +1027,14 @@ mod tests {
         assert_eq!(tracker.response_id(&key), response_id);
         tracker.review_again();
         assert_eq!(tracker.next_to_present(&pending).unwrap().request_id, "one");
-        tracker.begin(&key);
+        tracker.begin(&key, approval());
         tracker.finish(&key, ManagedResponseOutcome::Acknowledged);
         tracker.review_again();
         assert_eq!(tracker.next_to_present(&pending).unwrap().request_id, "two");
         // A refused decision may use a fresh identity.
         let second = interaction_key(&pending[1]);
         let refused_id = tracker.response_id(&second);
-        tracker.begin(&second);
+        tracker.begin(&second, approval());
         tracker.finish(&second, ManagedResponseOutcome::Refused);
         assert_ne!(tracker.response_id(&second), refused_id);
         // Interactions resolved elsewhere drop all retained state.

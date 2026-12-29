@@ -51,6 +51,16 @@ impl PendingSubmission {
         }
     }
 
+    /// The same message, which certainly nobody received, to be sent under an identity of its own.
+    #[must_use]
+    pub fn anew(&self) -> Self {
+        Self {
+            placement: self.placement,
+            queued_by_choice: self.queued_by_choice,
+            ..Self::waiting(self.text.clone())
+        }
+    }
+
     /// This one goes out as `placement`, which the user chose.
     pub(super) fn place(&mut self, placement: bcode_session_models::PromptPlacement) {
         self.placement = placement;

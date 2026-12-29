@@ -3581,22 +3581,64 @@ impl BcodeRuntimeModel {
         }
     }
 
-    /// Whether another view of the same conversation follows this one.
-    fn is_followed_by_another_view(&self) -> bool {
-        matches!(
-            self.chat.app.managed_exit_request(),
-            Some(
-                super::app::ManagedExitRequest::Reattach | super::app::ManagedExitRequest::Recover
-            )
-        )
+    /// Whether this view ends for another one, of this or another conversation.
+    const fn is_followed_by_another_view(&self) -> bool {
+        self.chat.app.managed_exit_request().is_some()
+            || self.loop_state.managed_open_requested()
+            || self.loop_state.execution_picker.is_some()
     }
 
-    /// End this view for the next one of the same conversation. What was typed belongs there, so the
-    /// runner first stops reading the terminal, and this ends when all of it was handled.
+    /// End this view for the next one. What is typed from now on belongs there, so the runner first
+    /// stops reading the terminal, and this ends when all that was read is kept for the next one.
     fn end_for_the_next_view(&self) {
         if self.is_followed_by_another_view() && !self.leaving() {
             self.loop_state.input_gate.ask_to_stop();
         }
+    }
+
+    /// Whether something in front of the composer takes the keys.
+    fn keys_go_elsewhere(&self) -> bool {
+        self.loop_state.modal_foreground() || self.loop_state.interactive_surface_holds_keys()
+    }
+
+    /// Keep a key or pasted text that this view does not handle now: another view follows, or older
+    /// ones come first. Returns every other event.
+    fn keep_for_later(
+        &self,
+        event: bmux_tui_runtime::RuntimeEvent<BcodeRuntimeMessage>,
+    ) -> Option<bmux_tui_runtime::RuntimeEvent<BcodeRuntimeMessage>> {
+        let (bmux_tui_runtime::RuntimeEvent::Terminal(input)
+        | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(input))) = &event
+        else {
+            return Some(event);
+        };
+        let interrupts = matches!(input, Event::Key(key)
+            if key.modifiers.ctrl && key.key == bmux_keyboard::KeyCode::Char('c'));
+        let later = if self.is_followed_by_another_view() {
+            !self.leaving()
+        } else {
+            !self.loop_state.typed_ahead.is_empty() && !interrupts
+        };
+        if !later || !matches!(input, Event::Key(_) | Event::Paste(_)) || self.keys_go_elsewhere() {
+            return Some(event);
+        }
+        self.loop_state.typed_ahead.push(input.clone());
+        None
+    }
+
+    /// The next of the keys that were typed ahead, once this view can handle it. They were meant for
+    /// the composer, so not while something asks the user, and not before a stored draft is there.
+    fn next_typed_ahead(&self) -> Option<Event> {
+        let asks = self.loop_state.foreground() == Some(super::foreground::Foreground::Permission)
+            || self.loop_state.interactive_surface_holds_keys();
+        if asks
+            || self.chat.opening_session_id().is_some()
+            || self.leaving()
+            || self.is_followed_by_another_view()
+        {
+            return None;
+        }
+        self.loop_state.typed_ahead.next()
     }
 
     /// Go over to the started agent once nothing else is open. The runner first stops reading the
@@ -3614,8 +3656,8 @@ impl BcodeRuntimeModel {
         }
     }
 
-    /// Everything that was typed is handled. If none of it led elsewhere, the conversation goes
-    /// over to the agent; otherwise the terminal is read again.
+    /// Everything that was typed is handled, or kept for the view that follows. If none of it led
+    /// elsewhere, the conversation goes over to the agent; otherwise the terminal is read again.
     fn input_stopped(&mut self) {
         self.loop_state.input_gate.stopped();
         if self.is_followed_by_another_view() {
@@ -3636,15 +3678,7 @@ impl BcodeRuntimeModel {
 
     /// Whether this root ends after the current update.
     fn leaving(&self) -> bool {
-        self.exit_requested
-            || self.chat.app.should_exit()
-            || matches!(
-                self.chat.app.managed_exit_request(),
-                Some(super::app::ManagedExitRequest::Navigate(_))
-            )
-            || self.loop_state.managed_open_requested()
-            || self.loop_state.execution_picker.is_some()
-            || self.loop_state.handed_over.is_some()
+        self.exit_requested || self.chat.app.should_exit() || self.loop_state.handed_over.is_some()
     }
 
     fn stage_root_submission(&mut self, placement: bcode_ipc::PromptPlacement) {
@@ -5526,11 +5560,28 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
         update
     }
 
-    #[allow(clippy::too_many_lines)]
     fn update(
         &mut self,
         event: bmux_tui_runtime::RuntimeEvent<Self::Message>,
     ) -> Result<bmux_tui_runtime::Update<Self::Message>, Self::Error> {
+        let mut update = match self.keep_for_later(event) {
+            Some(event) => self.handle(event)?,
+            None => bmux_tui_runtime::Update::none(),
+        };
+        while let Some(event) = self.next_typed_ahead() {
+            update = update.merge(self.handle(bmux_tui_runtime::RuntimeEvent::Terminal(event))?);
+        }
+        Ok(update)
+    }
+}
+
+impl BcodeRuntimeModel {
+    /// Handle one event.
+    #[allow(clippy::too_many_lines)]
+    fn handle(
+        &mut self,
+        event: bmux_tui_runtime::RuntimeEvent<BcodeRuntimeMessage>,
+    ) -> Result<bmux_tui_runtime::Update<BcodeRuntimeMessage>, TuiError> {
         if let bmux_tui_runtime::RuntimeEvent::Terminal(Event::Key(_) | Event::Paste(_))
         | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(
             Event::Key(_) | Event::Paste(_),

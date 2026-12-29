@@ -101,6 +101,18 @@ impl DraftAutosave {
         Some((self.scope(chat), text.into_owned()))
     }
 
+    /// Whether the composer or a waiting message differs from what the daemon has, as far as this
+    /// view knows. Another client may have written there since, which only a change may replace.
+    pub(super) fn is_changed(&self, chat: &ActiveChat) -> bool {
+        self.last_saved_text.as_deref() != Some(&*chat.app.unsent_text())
+    }
+
+    /// The text that this view begins with was not read from the daemon.
+    pub(super) fn begin_unsaved(&mut self) {
+        self.last_saved_text = None;
+        self.mark_dirty_now();
+    }
+
     pub(super) fn mark_dirty_now(&mut self) {
         self.dirty = true;
         self.save_at = Some(Instant::now());
@@ -430,6 +442,8 @@ pub struct ChatLoopState {
     pub(crate) handed_over: Option<crate::StartedAgent>,
     /// How the root has its runner stop and resume reading the terminal.
     pub(crate) input_gate: std::sync::Arc<super::root_program::InputGate>,
+    /// What was typed and not handled yet, by whichever view.
+    pub(crate) typed_ahead: super::between_views::TypedAhead,
     pub(crate) execution_picker: Option<crate::ExecutionPickerRequest>,
     viewport_input_task: Option<tokio::task::JoinHandle<()>>,
     viewport_input_connection:
@@ -562,6 +576,7 @@ impl ChatLoopState {
             command_running: false,
             handed_over: None,
             input_gate: std::sync::Arc::default(),
+            typed_ahead: super::between_views::TypedAhead::default(),
             execution_picker: None,
             foreground_client,
             passive_client: passive_client.cloned(),
