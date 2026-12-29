@@ -83,16 +83,28 @@ own file and explicit files of startup in that directory may be such links too, 
 the directory itself. A new generation of Nix or Home Manager points them elsewhere, and the
 daemon then reads them there, as it does shared pools in that directory. Everything else
 stays pinned to startup: which user layers there are, the targets of project files and of
-files outside that directory, context and profile selectors, the remaining shared-pool
-targets, and the plugin selection. Inline overrides that change configuration
-have no verifiable source and are rejected.
+files outside that directory, the remaining shared-pool targets, and the plugin selection.
+Inline overrides that change configuration have no verifiable source and are rejected.
+
+What a command selects by name (`--context`, `--profile`, `--model`, `--account`) may differ
+from startup, so one daemon serves such commands beside its other sessions. A name only picks
+an entry of the files or a model: the daemon applies it itself while it reads the files, and
+the result must equal the client's configuration. A selection therefore cannot bring in a file,
+other permission rules or any other setting, and it holds for that client's work only; the
+startup configuration and the sessions of others keep theirs. `--model` and `--account` are not
+part of a recovery reference: a turn that was started with them has none, as with inline
+overrides.
+
+A program that stays open sends the settings that it read at its start. After its files changed
+the daemon refuses them, because it cannot tell an old file from invented settings. The program
+has to start again; its sessions stay.
 
 Admission failures keep the stable `managed_configuration_unavailable` code and name the
 failed check in the message. Background daemons log each rejection at warn under
 `bcode_server::config_admission` with a fixed reason identifier and the secret-free recovery
 error, never configuration contents. Launch provenance records the raw process directory and
 runtime contexts the canonical one; they correlate when both canonicalize to the same directory.
-Typed context and profile selections are verifiable sources. Inline overrides confined to
+Typed context, profile, model and account selections are verifiable. Inline overrides confined to
 sections excluded from the execution fingerprint (`tui`, `client`, `daemon`, `onboarding`,
 `observability`, `metrics`), such as `--request-timeout-secs`, cannot change what replay must
 reproduce and stay verifiable; any other inline layer is rejected as unverifiable. Retained configuration views are bounded; views no longer held by

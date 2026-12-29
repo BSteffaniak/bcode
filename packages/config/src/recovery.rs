@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
+pub use crate::invocation_selection::Invocation as InvocationSelection;
 use crate::{BcodeConfig, ConfigLoadOverrides};
 
 /// Compatibility boundary of configuration recovery references.
@@ -56,9 +57,26 @@ pub struct ConfigRecoverySources {
     /// authority, and applies during replay only where declarative layers select no model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_selection: Option<crate::startup::StartupSelection>,
+    /// Model and account that the command line chose for this launch alone. A running daemon
+    /// verifies them; they are not kept for recovery, which reports them as unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation: Option<InvocationSelection>,
 }
 
 impl ConfigRecoverySources {
+    /// The names the launch selected by value.
+    fn selected_names(&self) -> impl Iterator<Item = &String> {
+        let invocation = self.invocation.iter();
+        [&self.active_context, &self.model_profile]
+            .into_iter()
+            .flatten()
+            .chain(invocation.flat_map(|chosen| {
+                [&chosen.model_id, &chosen.auth_profile]
+                    .into_iter()
+                    .flatten()
+            }))
+    }
+
     /// The file and selector provenance that read authority pins, without remembered state.
     fn read_provenance(&self) -> Self {
         Self {
@@ -324,12 +342,16 @@ impl ConfigSourceAuthority {
     /// canonical workspace root. A substituted explicit file layer (exclusive, base,
     /// environment or command-line) is read only inside the explicit source root (see
     /// [`Self::with_explicit_source_root`]). Supplied paths never select files outside those
-    /// rules. User layers and context/profile selectors stay pinned, and the
-    /// supplied configuration must match what the host replays.
+    /// rules. User layers stay pinned, and the supplied configuration must match what the host
+    /// replays.
+    ///
+    /// The context, model profile, model and account that the client selected may differ from
+    /// startup. They only name an entry of these files or a model, and the host applies them
+    /// itself while it replays the files, so they add no source and no other setting.
     ///
     /// # Errors
-    /// Rejects substituted user layers or selectors, layers outside their authorized roots,
-    /// changed targets, and contents inconsistent with the supplied configuration.
+    /// Rejects substituted user layers, layers outside their authorized roots, changed
+    /// targets, and contents inconsistent with the supplied configuration.
     pub fn verify_workspace(
         &self,
         config: &BcodeConfig,
@@ -342,13 +364,6 @@ impl ConfigSourceAuthority {
             return Err(ConfigRecoveryError::SourceBounds);
         }
         authority_paths(sources)?;
-        // Selectors are applied by value during replay and are not file sources.
-        if sources.active_context != self.sources.active_context
-            || sources.model_profile != self.sources.model_profile
-            || sources.inline_overrides != self.sources.inline_overrides
-        {
-            return Err(ConfigRecoveryError::Changed);
-        }
         let targets = self.client_targets(sources)?;
         let mut normalized = sources.clone();
         normalized.cwd.clone_from(&self.sources.cwd);
@@ -423,7 +438,9 @@ impl ConfigSourceAuthority {
 
     /// Target of a substituted explicit file layer inside the explicit source root.
     fn explicit_target(&self, path: &Path) -> Result<PathBuf, ConfigRecoveryError> {
-        let root = self.current_root().ok_or(ConfigRecoveryError::Changed)?;
+        let root = self
+            .current_root()
+            .ok_or(ConfigRecoveryError::SourceBounds)?;
         if !path.is_absolute() || !inside_root(path, &root) {
             return Err(ConfigRecoveryError::SourceBounds);
         }
@@ -516,9 +533,8 @@ fn authority_paths(
             .chain(sources.env_config_path.iter())
             .chain(sources.cli_config_path.iter())
             .any(|path| path.as_os_str().len() > 4096)
-        || [&sources.active_context, &sources.model_profile]
-            .into_iter()
-            .flatten()
+        || sources
+            .selected_names()
             .any(|selected| selected.len() > 256)
     {
         return Err(ConfigRecoveryError::SourceBounds);
@@ -876,6 +892,9 @@ fn replay(
     sources: &ConfigRecoverySources,
     roots: &RecoveryRoots,
 ) -> Result<(BcodeConfig, Vec<bool>), ConfigRecoveryError> {
+    if sources.invocation.is_some() {
+        return Err(ConfigRecoveryError::Unavailable);
+    }
     replay_inner(sources, roots, None, None)
 }
 
@@ -910,9 +929,8 @@ fn replay_inner(
     }
     if sources.cwd.as_os_str().len() > 4096
         || paths.iter().any(|(path, _)| path.as_os_str().len() > 4096)
-        || [&sources.active_context, &sources.model_profile]
-            .into_iter()
-            .flatten()
+        || sources
+            .selected_names()
             .any(|selected| selected.len() > 256)
     {
         return Err(ConfigRecoveryError::SourceBounds);
@@ -1032,6 +1050,12 @@ fn resolve_replayed_config(
             )])),
         );
     }
+    if let Some(invocation) = &sources.invocation {
+        patch.insert(
+            "invocation_selection".to_owned(),
+            toml::Value::try_from(invocation).map_err(|_| ConfigRecoveryError::InvalidSource)?,
+        );
+    }
     let overrides = ConfigLoadOverrides {
         cli_config_toml: Some(
             toml::to_string(&patch).map_err(|_| ConfigRecoveryError::InvalidSource)?,
@@ -1042,6 +1066,8 @@ fn resolve_replayed_config(
     let (mut resolved, _) = crate::resolve_composed_config_value(&merged)
         .map_err(|_| ConfigRecoveryError::InvalidSource)?;
     crate::contexts::apply_profile_override(&mut resolved, &overrides)
+        .map_err(|_| ConfigRecoveryError::InvalidSource)?;
+    crate::invocation_selection::apply(&mut resolved, &overrides)
         .map_err(|_| ConfigRecoveryError::InvalidSource)?;
     let mut config = crate::validate_config_value(resolved, "recovery")
         .map_err(|_| ConfigRecoveryError::InvalidSource)?;
@@ -1117,14 +1143,14 @@ pub fn load_config_with_recovery_context(
             .chain(sources.cli_config_path.iter())
             .cloned()
             .collect(),
-        inline_overrides: sources.inline_overrides,
+        inline_overrides: sources.inline_overrides || sources.invocation.is_some(),
         provider_config_directory: crate::default_config_dir().join("providers"),
         recovery_sources: Some(sources),
     };
     Ok((config, launch))
 }
 
-/// Retain load-time sources and recognize only typed context/profile patches.
+/// Retain load-time sources and recognize only typed context, profile, model and account patches.
 ///
 /// Other inline keys, except execution-neutral tables, mark inline overrides as present
 /// and therefore unavailable; their values are discarded.
@@ -1150,22 +1176,29 @@ pub fn sources_from_overrides(
         cli_config_path: overrides.cli_config_path.as_ref().map(absolute),
         ..Default::default()
     };
-    for raw in [
-        overrides
-            .exclusive_config_path
-            .is_none()
-            .then_some(overrides.env_config_toml.as_deref())
-            .flatten(),
-        overrides.cli_config_toml.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
+    let environment = overrides
+        .exclusive_config_path
+        .is_none()
+        .then_some(overrides.env_config_toml.as_deref())
+        .flatten();
+    for (raw, from_command_line) in [
+        (environment, false),
+        (overrides.cli_config_toml.as_deref(), true),
+    ] {
+        let Some(raw) = raw else { continue };
         let Ok(toml::Value::Table(table)) = toml::from_str(raw) else {
             sources.inline_overrides = true;
             continue;
         };
         for (key, value) in table {
+            // Only the command line can choose these; the loader ignores them elsewhere.
+            if from_command_line
+                && key == "invocation_selection"
+                && let Ok(invocation) = value.clone().try_into()
+            {
+                sources.invocation = Some(invocation);
+                continue;
+            }
             let target = match key.as_str() {
                 "contexts" => Some(("active", &mut sources.active_context)),
                 "model" => Some(("profile", &mut sources.model_profile)),
@@ -1708,6 +1741,116 @@ mod tests {
     }
 
     #[test]
+    fn read_authority_applies_what_a_client_selected_from_verified_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        let declare = |fast: &str| {
+            let model = "provider_plugin_id = 'example.provider'\nmodel_id =";
+            let text = format!(
+                "[agent.build.tools]\nshell = false\n\
+                 [model]\n{model} 'plain'\n[model.profiles.fast]\n{model} '{fast}'\n\
+                 [contexts.entries.work.model]\n{model} 'work'\n\
+                 [auth.profiles.mine]\nbackend = 'sshenv'\nowner_plugin_id = 'example.provider'\n"
+            );
+            std::fs::write(&file, text).unwrap();
+        };
+        declare("fast");
+        let environment = crate::ConfigEnvironmentSnapshot::isolated(dir.path());
+        let launch = |inline: &str| {
+            let overrides = ConfigLoadOverrides {
+                exclusive_config_path: Some(file.clone()),
+                cli_config_toml: Some(inline.to_owned()),
+                ..Default::default()
+            };
+            let (config, launch) =
+                load_config_with_recovery_context(&environment, &overrides).unwrap();
+            (config, launch.recovery_sources.unwrap())
+        };
+        let (plain, startup) = launch("");
+        let authority = ConfigSourceAuthority::capture_read_only(&startup).unwrap();
+        let mut selected = Vec::new();
+        for (inline, model) in [
+            ("[model]\nprofile = 'fast'", "fast"),
+            ("[contexts]\nactive = 'work'", "work"),
+            ("[invocation_selection]\nmodel_id = 'other'", "other"),
+            (
+                "[model]\nprofile = 'fast'\n[invocation_selection]\n\
+                 model_id = 'other'\nauth_profile = 'mine'",
+                "other",
+            ),
+        ] {
+            let (config, sources) = launch(inline);
+            assert_eq!(
+                config.resolved_model_selection().model_id.as_deref(),
+                Some(model)
+            );
+            assert_eq!(authority.verify_workspace(&config, &sources), Ok(()));
+            // The other way round too: a daemon with a selection serves clients without one.
+            let other = ConfigSourceAuthority::capture_read_only(&sources).unwrap();
+            assert_eq!(other.verify_workspace(&plain, &startup), Ok(()));
+            // A selection vouches for nothing else, such as wider rules for tools.
+            let mut wider = config.clone();
+            wider.agent.clone_from(&BcodeConfig::default().agent);
+            assert_ne!(wider, config);
+            assert_eq!(
+                authority.verify_workspace(&wider, &sources),
+                Err(ConfigRecoveryError::Changed)
+            );
+            assert_eq!(
+                authority.verify_workspace(&config, &startup),
+                Err(ConfigRecoveryError::Changed)
+            );
+            selected.push((config, sources));
+        }
+        // The host reads what the files declare now, not what a client read earlier.
+        declare("faster");
+        let (config, sources) = &selected[0];
+        assert_eq!(
+            authority.verify_workspace(config, sources),
+            Err(ConfigRecoveryError::Changed)
+        );
+        // Settings beyond a selection still have no source.
+        let (config, sources) = launch("[agent.build.tools]\nshell = true");
+        assert_eq!(
+            authority.verify_workspace(&config, &sources),
+            Err(ConfigRecoveryError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn a_model_chosen_for_one_launch_is_not_kept_for_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(
+            &file,
+            "[model]\nprovider_plugin_id = 'example.provider'\nmodel_id = 'plain'\n",
+        )
+        .unwrap();
+        let choice = "[invocation_selection]\nmodel_id = 'other'\n".to_owned();
+        let from_command_line = ConfigLoadOverrides {
+            env_config_path: Some(file),
+            cli_config_toml: Some(choice.clone()),
+            ..Default::default()
+        };
+        let environment = crate::ConfigEnvironmentSnapshot::isolated(dir.path());
+        let (config, launch) =
+            load_config_with_recovery_context(&environment, &from_command_line).unwrap();
+        assert!(launch.inline_overrides);
+        assert_eq!(
+            super::capture(&config, Some(&launch)),
+            Err(ConfigRecoveryError::Unavailable)
+        );
+        // Only the command line can choose it.
+        let from_environment = ConfigLoadOverrides {
+            env_config_toml: Some(choice),
+            ..Default::default()
+        };
+        let sources = sources_from_overrides(dir.path(), &[], &from_environment);
+        assert_eq!(sources.invocation, None);
+        assert!(sources.inline_overrides);
+    }
+
+    #[test]
     fn read_authority_reads_present_layers_of_another_workspace() {
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("first");
@@ -1831,7 +1974,7 @@ mod tests {
         client.base_config_path = Some(substituted);
         assert_eq!(
             authority.verify_workspace(&effective, &client),
-            Err(ConfigRecoveryError::Changed)
+            Err(ConfigRecoveryError::SourceBounds)
         );
         client.base_config_path = None;
         client.model_profile = Some("substituted".into());
@@ -1939,7 +2082,7 @@ mod tests {
         // Without the root, explicit files stay pinned to startup.
         assert_eq!(
             pinned.verify_workspace(&client_effective, &client),
-            Err(ConfigRecoveryError::Changed)
+            Err(ConfigRecoveryError::SourceBounds)
         );
         // The host still reads the selected file; a configuration it does not produce fails.
         assert_eq!(
@@ -2129,7 +2272,7 @@ mod tests {
             ),
             Err(ConfigRecoveryError::SourceBounds)
         );
-        // User layers and selectors stay pinned.
+        // User layers stay pinned, and a selection must be what the client's settings have.
         let mut substituted = client.clone();
         substituted.discovered_paths[0] = providers.join("client.toml");
         assert_eq!(

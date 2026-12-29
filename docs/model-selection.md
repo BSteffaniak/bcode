@@ -8,7 +8,7 @@ Use `/model-status` in the terminal to check the current session, or the applica
 bcode --profile MODEL_PROFILE --model MODEL_ID_OR_ALIAS --account AUTH_PROFILE
 ```
 
-Replace the placeholders and omit flags you don't need. `--profile` selects a model preset. `--model` overrides the model for the selected provider; it doesn't select a different provider. `--account` names an auth profile declared in the selected context, not a credential. It disables pool fallback. These overrides don't edit the preset.
+Replace the placeholders and omit flags you don't need. `--profile` selects a model preset. `--model` overrides the model for the selected provider; it doesn't select a different provider. `--account` names an auth profile declared in the selected context, not a credential. It disables pool fallback. These overrides don't edit the preset. They also work while a Bcode server already runs: they count for this command, and the other sessions keep their settings.
 
 ## Change a conversation
 

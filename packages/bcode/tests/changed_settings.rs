@@ -73,6 +73,23 @@ mode = "off"
 [model.settings]
 fake_turn_delay_ms = "{}"
 
+[model.profiles.quick]
+provider_plugin_id = "bcode.fake-provider"
+model_id = "fake-echo"
+
+[model.profiles.quick.settings]
+fake_turn_delay_ms = "0"
+
+[contexts.entries.quick.model]
+provider_plugin_id = "bcode.fake-provider"
+model_id = "fake-echo"
+
+[contexts.entries.quick.model.prompt_cache]
+mode = "off"
+
+[contexts.entries.quick.model.settings]
+fake_turn_delay_ms = "0"
+
 [contexts.entries.other.model]
 provider_plugin_id = "other.provider"
 model_id = "other-model"
@@ -112,7 +129,11 @@ model_id = "other-model"
 
     /// Start a session as `bcode machine task` does.
     fn start_session(&self, message: &str) -> String {
-        let reply = self.run(&["session", "start", message, "--json"]);
+        self.start_session_with(&[], message)
+    }
+
+    fn start_session_with(&self, options: &[&str], message: &str) -> String {
+        let reply = self.run(&[options, &["session", "start", message, "--json"]].concat());
         assert!(reply.ok, "{}", reply.output);
         let started: Value = serde_json::from_str(&reply.stdout).unwrap();
         started["session_id"].as_str().unwrap().to_owned()
@@ -284,4 +305,27 @@ fn sessions_that_start_together_after_a_change_share_one_new_daemon() {
         fixture.await_answer(session);
     }
     assert_ne!(fixture.daemon(), outdated);
+}
+
+#[test]
+fn a_session_starts_with_a_chosen_model_beside_a_working_one() {
+    // Without a choice, a turn goes on until this test cancels it.
+    let fixture = Fixture::new(600_000);
+    let working = fixture.start_session("first");
+    let daemon = fixture.daemon();
+
+    for options in [
+        ["--profile", "quick"].as_slice(),
+        &["--context", "quick"],
+        &["--profile", "quick", "--model", "fake-echo"],
+    ] {
+        let chosen = fixture.start_session_with(options, "second");
+        fixture.await_answer(&chosen);
+    }
+    // They share the daemon, and the choice did not reach the session that was there before.
+    assert_eq!(fixture.daemon(), daemon);
+    let history: Value = serde_json::from_str(&fixture.history(&working)).unwrap();
+    assert_eq!(first_outcome(&history), None, "{history:#}");
+    let cancelled = fixture.run(&["cancel", &working]);
+    assert!(cancelled.ok, "{}", cancelled.output);
 }

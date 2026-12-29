@@ -2,14 +2,17 @@
 use crate::{
     BcodeConfig, ConfigEnvironment, ConfigEnvironmentSnapshot, ConfigError, ConfigLoadOverrides,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use toml::Value;
 
-#[derive(Deserialize)]
+/// The model and the account that one launch chose (`--model`, `--account`), by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Invocation {
-    model_id: Option<String>,
-    auth_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) auth_profile: Option<String>,
 }
 
 fn invalid(message: &str) -> ConfigError {
