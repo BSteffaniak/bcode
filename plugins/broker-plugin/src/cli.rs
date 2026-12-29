@@ -1066,7 +1066,12 @@ impl Engine {
         // If this ends here, `up` and `down` know what to delete.
         before.left = Some(next.placed.clone());
         self.store.save(&before)?;
-        if let Err(error) = self.prepare(&next, &wanted, &owner).await {
+        let ready = async {
+            self.prepare(&next, &wanted, &owner).await?;
+            let keys = self.at(&before.placed).state().await?.keys;
+            self.at(&next.placed).can_keep(&keys).await
+        };
+        if let Err(error) = ready.await {
             eprintln!(
                 "The move failed, so your broker stays on {}.",
                 before.placed.shown()
@@ -1162,6 +1167,9 @@ impl Engine {
         owner: &Device,
     ) -> Result<(), String> {
         let (old, new) = (self.at(&before.placed), self.at(&next.placed));
+        // One may have been added while the user signed in.
+        let had = old.state().await?.keys;
+        new.can_keep(&had).await?;
         // From here on, machines wait.
         keeper::end(&self.store)?;
         old.stop().await?;
@@ -1176,7 +1184,20 @@ impl Engine {
         // The keeper goes by the record, which has the present broker until this one works. So the
         // next one is brought here without it, and has to answer as it will for machines.
         let brought = keeper::bring(&self.store, next).await?;
-        let works = self.wait(next, owner).await;
+        let works = async {
+            self.wait(next, owner).await?;
+            let lacks = new.state().await?.lacks(&had);
+            if lacks.is_empty() {
+                return Ok(());
+            }
+            // The old one is deleted next, and nobody else has them.
+            Err(format!(
+                "{} did not take over these keys: {}",
+                next.placed.shown(),
+                names(lacks)
+            ))
+        }
+        .await;
         if let Some(brought) = brought {
             brought.end().await;
         }
@@ -1623,5 +1644,8 @@ mod tests {
         assert!(parse(&["sign-in", "anthropic", "--as", "work", "--key-stdin"]).is_ok());
         assert!(parse(&["sign-in", "--as", "work"]).is_err());
         assert!(parse(&["keys", "--order", "work"]).is_err());
+        // By this a move tells whether a Bcode knows several keys.
+        let asked = parse(&["at", "order", "--help"]).expect_err("help");
+        assert_eq!(asked.kind(), clap::error::ErrorKind::DisplayHelp);
     }
 }

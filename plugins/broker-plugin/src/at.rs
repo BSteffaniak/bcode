@@ -144,6 +144,24 @@ pub struct Told {
     pub refusals: BTreeSet<String>,
 }
 
+impl Told {
+    /// Which of the keys that another broker had this one lacks, as `SERVICE/KEY`.
+    pub fn lacks(&self, had: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+        let has = |service: &str, key: &String| {
+            // An older Bcode tells no names, and knows only the usual one.
+            self.keys.get(service).map_or_else(
+                || key == DEFAULT && self.signed_in.contains(service),
+                |keys| keys.contains(key),
+            )
+        };
+        (had.iter())
+            .flat_map(|(service, keys)| keys.iter().map(move |key| (service, key)))
+            .filter(|(service, key)| !has(service, key))
+            .map(|(service, key)| format!("{service}/{key}"))
+            .collect()
+    }
+}
+
 /// What one broker gives to the next. It holds keys, so it is only piped from one to the other.
 #[derive(Deserialize, Serialize)]
 struct Handed {
@@ -800,6 +818,22 @@ mod tests {
         assert_eq!(names(&files), ["work", "default"]);
         delete_keys(&files, "ai", None).expect("deleted");
         assert_eq!(names(&files), Vec::<String>::new());
+    }
+
+    #[test]
+    fn keys_that_a_move_would_lose_are_named() {
+        let keys = |names: &[&str]| {
+            let names = names.iter().map(|&name| name.to_owned()).collect();
+            BTreeMap::from([("ai".to_owned(), names)])
+        };
+        let mut told = Told::default();
+        assert_eq!(told.lacks(&keys(&["default"])), ["ai/default"]);
+        // As an older Bcode tells it.
+        told.signed_in.insert("ai".to_owned());
+        assert_eq!(told.lacks(&keys(&["default", "work"])), ["ai/work"]);
+        assert_eq!(told.lacks(&BTreeMap::new()), Vec::<String>::new());
+        told.keys = keys(&["work"]);
+        assert_eq!(told.lacks(&keys(&["default", "work"])), ["ai/default"]);
     }
 
     #[test]

@@ -134,6 +134,9 @@ first when there are several; `--yes` agrees.
 broker once the new one works. If it does not, the old one goes on. Sign-ins that are renewed, such
 as a ChatGPT plan, cannot be in two places, so you sign in again for the new one.
 
+With several keys for one service, the next place needs a Bcode that knows them. The move ends before
+the present broker is stopped when it does not, and the present one stays when a key did not arrive.
+
 Between places without a public address, machines go on as they are. To or from a public address,
 the broker's address changes; the command names the machines that need
 `bcode machine setup NAME` before you agree.

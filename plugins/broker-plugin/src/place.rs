@@ -5,6 +5,7 @@
 use crate::{
     at::{MARK, Told},
     keeper::last_line,
+    keys::DEFAULT,
     plugins::{Plugins, printable},
     record::Placed,
     settings::Wanted,
@@ -19,7 +20,7 @@ use bcode_machine_models::{
 };
 use bcode_machines_plugin::there::{login, quote, release_script};
 use serde_json::Value;
-use std::{process::Stdio, time::Duration};
+use std::{collections::BTreeMap, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     process::Command,
@@ -343,6 +344,30 @@ impl Place<'_> {
             .args(reach.arguments)
             .arg(login(&format!("sh -c {}", quote(&release_script()))));
         install(self.placed, command, UPDATE_LIMIT).await
+    }
+
+    /// Whether the Bcode there would keep these keys. One that is too old drops those with a name of
+    /// their own.
+    pub async fn can_keep(&self, keys: &BTreeMap<String, Vec<String>>) -> Result<(), String> {
+        let further: Vec<_> = (keys.iter())
+            .flat_map(|(service, keys)| keys.iter().map(move |key| (service, key)))
+            .filter(|(_, key)| *key != DEFAULT)
+            .map(|(service, key)| format!("{service}/{key}"))
+            .collect();
+        if further.is_empty() {
+            return Ok(());
+        }
+        self.run(&["order", "--help"], &[])
+            .await
+            .map(drop)
+            .map_err(|error| {
+                let further = further.join(", ");
+                format!(
+                    "{error}. The Bcode there seems too old to keep several keys for one service, so \
+                     these would be lost: {further}. Install version {} or later there first",
+                    env!("CARGO_PKG_VERSION")
+                )
+            })
     }
 
     pub async fn stop(&self) -> Result<(), String> {
