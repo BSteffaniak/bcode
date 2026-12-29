@@ -571,12 +571,16 @@ fn all_named_in(directory: &Path, named: Named<'_>) -> Result<Vec<(Known, Record
     Ok(found)
 }
 
+/// What else is noted of a machine is beside its record, and may be JSON too.
 fn records(directory: &Path) -> impl Iterator<Item = (PathBuf, Record)> {
     std::fs::read_dir(directory)
         .into_iter()
         .flatten()
         .filter_map(|entry| {
             let path = entry.ok()?.path();
+            if path.extension().is_none_or(|its| its != "json") {
+                return None;
+            }
             let record = read(&path)?;
             Some((path, record))
         })
@@ -1102,6 +1106,7 @@ mod tests {
                 "two-3.json",
                 r#"{"profile":"of an earlier version"}"#.to_owned(),
             ),
+            ("one-bx_c.idle", r#"{"since":1,"seen":1}"#.to_owned()),
             ("watch.log", "web".to_owned()),
         ] {
             std::fs::write(directory.path().join(file), text).expect("record");
