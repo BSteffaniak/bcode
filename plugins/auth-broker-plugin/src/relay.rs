@@ -392,6 +392,15 @@ impl Relay {
         while let Some(turn) = turns.next((self.clock)()) {
             match self.attempt(upstream, message, &turn.access).await? {
                 Attempt::Answered(answer) => {
+                    let status = answer.response.status();
+                    // Such as that the first key's workspace is unknown to this one. The refusal of the
+                    // key that was to be used tells more.
+                    if status.is_client_error()
+                        && status != StatusCode::TOO_MANY_REQUESTS
+                        && let Some(Ok(refusal)) = refusal
+                    {
+                        return Ok(refusal.pass(meter));
+                    }
                     if answer.response.status().is_success() {
                         keys.works(&turn);
                         for (turn, why) in doubtful {
@@ -1608,6 +1617,26 @@ mod tests {
         several.serve("second");
         several.ask(&token, "messages", headers()).await;
         assert_eq!(several.look()[0]["state"], "rests");
+    }
+
+    #[tokio::test]
+    async fn an_error_of_a_later_key_does_not_hide_that_one_is_used_up() {
+        let several = Several::new(RelayStrategy::Failover, true).await;
+        let error = |status: u16| (status, serde_json::json!({ "error": { "type": "other" } }));
+        let token = several.token("vm-a").await;
+        for (first, second, told) in [
+            (limit(), error(404), limit()),
+            (limit(), error(429), error(429)),
+            (limit(), error(500), error(500)),
+            // A key that is not accepted says nothing about the other one's answer.
+            ((401, serde_json::json!({})), error(404), error(404)),
+        ] {
+            several.answer("first", first);
+            several.answer("second", second);
+            let headers = HeaderMap::from_iter([(WORKSPACE, HeaderValue::from_static("one"))]);
+            let (status, body) = several.ask(&token, "messages", headers).await;
+            assert_eq!((status.as_u16(), body), told);
+        }
     }
 
     #[tokio::test]
