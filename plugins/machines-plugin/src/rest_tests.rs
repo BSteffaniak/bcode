@@ -451,7 +451,10 @@ async fn a_machine_with_work_that_cannot_be_saved_is_not_deleted() {
     assert!(error.contains("web is not deleted"), "{error}");
     assert_eq!(there.asked(), ["saved"]);
     assert!(!fakes.asked().iter().any(|asked| asked.ends_with("delete")));
-    assert_eq!(record(), expected);
+    let mut kept = record();
+    let shown = kept.refused.take().expect("the user can see why");
+    assert_eq!((shown.tries, shown.why), (0, error));
+    assert_eq!(kept, expected);
 
     // Once everything can be saved it is as ever.
     there.write("unsaved", "");

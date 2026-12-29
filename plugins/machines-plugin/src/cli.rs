@@ -4805,33 +4805,13 @@ async fn list(providers: &Providers<'_>, settings: &Settings, json: bool) -> Res
             );
         }
         for (work, record) in left {
-            let (moves, resting) = (record.moving.is_some(), record.resting);
             let next = ledger.next_of(&work.provider, &work.machine);
-            let name = &work.name;
-            if let Some(resting) = resting.filter(|resting| moves && now() < resting.until) {
-                println!(
-                    "{name}\t{}\tended, goes on at {} after a usage limit",
-                    work.provider,
-                    work::local_time(resting.until)
-                );
-            } else if moves
-                && matches!(next, Next::Waits(_) | Next::Unclear(_) | Next::NeedsUser(_))
-            {
-                println!(
-                    "{name}\t{}\tended, and its work waits for a new machine",
-                    work.provider
-                );
-            } else if moves {
-                println!(
-                    "{name}\t{}\tended, moving on to a new machine",
-                    work.provider
-                );
-            } else {
-                println!(
-                    "{name}\t{}\tended, go on with `bcode machine continue {name}`",
-                    work.provider
-                );
-            }
+            println!(
+                "{}\t{}\tended, {}",
+                work.name,
+                work.provider,
+                after_end(&work, record, &next)
+            );
         }
         let waiting = queue::shown(&queue::view(&ledger, now()), false);
         if !waiting.is_empty() {
@@ -4839,6 +4819,27 @@ async fn list(providers: &Providers<'_>, settings: &Settings, json: bool) -> Res
         }
     }
     whole
+}
+
+/// What comes after a machine that ended with saved work.
+fn after_end(work: &Work, record: Record, next: &Next) -> String {
+    let moves = record.moving.is_some();
+    let resting = record.resting.filter(|it| moves && now() < it.until);
+    if let Some(left) = record.left.filter(|left| !left.is_over) {
+        format!("its work went on at {}", left.provider)
+    } else if let Some(resting) = resting {
+        let until = work::local_time(resting.until);
+        format!("goes on at {until} after a usage limit")
+    } else if !moves {
+        format!("go on with `bcode machine continue {}`", work.name)
+    } else if matches!(next, Next::Waits(_) | Next::Unclear(_) | Next::NeedsUser(_)) {
+        "and its work waits for a new machine".to_owned()
+    } else {
+        let why = record.refused.map_or_else(String::new, |refused| {
+            format!(", which fails so far: {}", printable(&refused.why))
+        });
+        format!("moving on to a new machine{why}")
+    }
 }
 
 /// How the list calls a machine that this start made, and why it is still there if no work moves on to

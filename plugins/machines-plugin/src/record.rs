@@ -26,10 +26,6 @@ use std::{
 pub struct TookOver {
     pub provider: String,
     pub machine: String,
-    /// The sessions that are still to be told to go on, until that worked.
-    pub untold: Vec<SessionId>,
-    /// Why some were not told yet.
-    pub stuck: Option<Stuck>,
     /// Checkouts that could not be put back, so that what was saved is kept.
     pub lacks: Vec<String>,
 }
@@ -38,6 +34,49 @@ impl TookOver {
     fn is_of(&self, provider: &str, id: &str) -> bool {
         self.provider == provider && self.machine == id
     }
+}
+
+/// The work of a machine is on another one, so that only its own end is left. Nothing leads back from
+/// here: whatever becomes of the other one, no new machine is made for this work by itself.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Left {
+    pub provider: String,
+    pub machine: String,
+    pub plugin: Option<String>,
+    /// Since when, in UNIX seconds.
+    pub since: u64,
+    /// Why it is still there.
+    pub stuck: Option<String>,
+    /// It is gone, and what it saved is kept.
+    pub is_over: bool,
+}
+
+/// What agents of a machine still have to hear after their work moved, or was to move.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Tells {
+    /// A name that no other has, so that each hears it once.
+    pub id: String,
+    pub texts: Vec<(SessionId, String)>,
+    /// Others wait for a usage limit, and go on once Bcode runs there.
+    pub starts: bool,
+    /// Why that did not work yet.
+    pub stuck: Option<Stuck>,
+}
+
+/// How far the work of a machine is on its way to another one. What is recorded of the machine alone
+/// decides that.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stage {
+    /// It stays, or nobody moves it by itself any more.
+    Stays,
+    /// It is to move on once a new machine is ready. Everything goes on until then.
+    Prepares,
+    /// Its agents were interrupted for that, and all of it is saved.
+    Leaves,
+    /// The other machine has it.
+    Left,
 }
 
 /// How far the access of a machine at the broker is.
@@ -115,6 +154,10 @@ pub struct Record {
     pub refused: Option<Refused>,
     /// Its work is moving on, with these sessions.
     pub moving: Option<InUse>,
+    /// Its work went on elsewhere.
+    pub left: Option<Box<Left>>,
+    /// Its agents have to be told something.
+    pub tells: Option<Box<Tells>>,
     /// Checkouts of which not everything could be saved the last time. It is not deleted for as long.
     pub unsaved: Vec<String>,
     /// Session to show on the machine that work moved on to.
@@ -440,9 +483,52 @@ pub fn is_known(provider: &str, id: &str) -> bool {
 pub fn moves_on(provider: &str, id: &str) -> bool {
     let mut all = with_work().into_iter();
     all.any(|(work, record)| {
-        let moves = record.moves_on || record.sizing.moves().is_some();
-        moves && work.provider == provider && work.machine == id
+        record.stage() != Stage::Stays && work.provider == provider && work.machine == id
     })
+}
+
+impl Record {
+    pub fn stage(&self) -> Stage {
+        let moves = self.moves_on || self.sizing.moves().is_some();
+        match (&self.left, &self.moving) {
+            (Some(left), _) if left.is_over => Stage::Stays,
+            (Some(_), _) => Stage::Left,
+            (None, Some(_)) if moves => Stage::Leaves,
+            (None, None) if moves => Stage::Prepares,
+            (None, _) => Stage::Stays,
+        }
+    }
+
+    /// Its work is on this machine now.
+    fn leaves_for(&mut self, there: &Known, now: u64) {
+        self.moves_on = false;
+        self.moving = None;
+        self.resting = None;
+        self.refused = None;
+        self.tells = None;
+        *self.sizing = Sizing::default();
+        self.left = Some(Box::new(Left {
+            provider: there.provider.clone(),
+            machine: there.id.clone(),
+            plugin: there.plugin.clone(),
+            since: now,
+            ..Left::default()
+        }));
+    }
+}
+
+/// The machine `there` has the work of the one that its record names. From here on that one only ends.
+/// Returns what is recorded of it.
+pub fn has_left(there: &Known, before: &TookOver, now: u64) -> Result<Option<Record>, String> {
+    let is_it = |(work, _): &(Work, Record)| before.is_of(&work.provider, &work.machine);
+    let Some((work, mut record)) = with_work().into_iter().find(is_it) else {
+        return Ok(None);
+    };
+    if record.left.is_none() {
+        record.leaves_for(there, now);
+        save_for(&work, &record)?;
+    }
+    Ok(Some(record))
 }
 
 /// The machine that took over the work of this one, with its record.
@@ -487,10 +573,11 @@ impl Called {
             machine.name.clone_from(called);
         }
         // The other one has its name from the moment that it has the work.
-        let is_over = own.moving.is_some()
-            && (self.records.iter())
-                .filter_map(|(_, record)| record.took_over.as_ref())
-                .any(|before| before.is_of(&self.provider, &machine.id));
+        let is_over = own.left.is_some()
+            || own.moving.is_some()
+                && (self.records.iter())
+                    .filter_map(|(_, record)| record.took_over.as_ref())
+                    .any(|before| before.is_of(&self.provider, &machine.id));
         if is_over {
             machine.name.push_str("-before");
         }
@@ -673,6 +760,14 @@ pub fn with_work() -> Vec<(Work, Record)> {
 }
 
 pub fn forget(provider: &str, id: &str) -> Result<(), String> {
+    // With this record goes what tells that it has the work of another machine, which must not move on
+    // once more for that.
+    let known = known_all().into_iter();
+    for (it, record) in known.filter(|(it, _)| it.provider == safe(provider) && it.id == id) {
+        if let Some(before) = &record.took_over {
+            has_left(&it, before, crate::cli::now())?;
+        }
+    }
     crate::look::forget(provider, id);
     // Whoever holds it keeps it.
     let _ = std::fs::remove_file(use_file(provider, id));

@@ -218,11 +218,8 @@ pub fn noted(
             None => noted,
         });
     }
-    if let Some(stuck) = record.took_over.as_ref().and_then(|it| it.stuck.as_ref()) {
-        return Some(format!(
-            "it has the work of another machine; not all is done yet, and is tried again: {}",
-            stuck.why
-        ));
+    if let Some(noted) = moves_noted(record) {
+        return Some(noted);
     }
     let told = short.told(now).filter(|_| !off);
     if let Some(asked) = &sizing.asks {
@@ -245,6 +242,29 @@ pub fn noted(
         // Also what was typed by hand and did not work.
         (None, problem) => problem.clone().filter(|_| is_quiet && !off),
     }
+}
+
+/// What the user should know of work that moves, or moved, to another machine.
+fn moves_noted(record: &Record) -> Option<String> {
+    if let Some(left) = &record.left {
+        let why = left.stuck.as_deref().map_or_else(String::new, |why| {
+            format!("; that did not work yet, and is tried again: {why}")
+        });
+        return Some(format!(
+            "its work is on another machine, and this one is deleted{why}"
+        ));
+    }
+    if let Some(stuck) = record.tells.as_ref().and_then(|it| it.stuck.as_ref()) {
+        return Some(format!(
+            "not all of its agents go on yet, which is tried again: {}",
+            stuck.why
+        ));
+    }
+    let refused = record.refused.as_ref()?;
+    let why = printable(&refused.why);
+    Some(format!(
+        "its work could not move on to a new machine so far: {why}"
+    ))
 }
 
 /// The same for a machine by its record here.
@@ -1653,24 +1673,16 @@ pub async fn moves(
                 // Nobody is told or interrupted for a machine that is not right for the work.
                 let is_time = if doing.was_right || is_right {
                     sizer.turn(machine, |doing| doing.was_right = true)?;
-                    sizer.is_time(machine, now).await
+                    sizer.is_time(machine, now).await?
                 } else {
-                    Ok(Some(InUse::default()))
+                    Some(InUse::default())
                 };
-                let looked = match is_time {
-                    Ok(None) => return Ok(Look::Over),
-                    Ok(Some(in_use)) if is_right => Ok(in_use),
-                    Ok(Some(_)) => Err(moving.check(there, &record, &next, now).await),
-                    Err(error) => Err(Err(moving.not_yet(&record, error, now)?)),
+                let Some(in_use) = is_time else {
+                    return Ok(Look::Over);
                 };
-                let in_use = match looked {
-                    Ok(in_use) => in_use,
-                    // Nobody pays for two machines without an end.
-                    Err(Err(error)) if moving.is_refused() => {
-                        return stays(moving, there, &error, now).await.map(|()| Look::Over);
-                    }
-                    Err(checked) => return checked,
-                };
+                if !is_right {
+                    return moving.check(there, &record, &next, now).await;
+                }
                 let cut = sizer.runs_there(machine).await;
                 let doing = sizer.turn(machine, |doing| doing.note(&in_use, cut))?;
                 record.sizing.doing = Some(doing.clone());

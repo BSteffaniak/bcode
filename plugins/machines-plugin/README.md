@@ -1356,8 +1356,9 @@ that fails, it is tried again for a day, and the disk is there. `list`, `status`
 Where the provider cannot change a machine, as with E2B, the work [moves on](#machines-that-run-out-of-time) to a new,
 larger one with the same provider, which gets ready meanwhile. That needs a store, and what Git ignores does not move, so
 you are always asked. Until the new one is ready the old one is like any other: it stops when nobody uses it, and its work is
-saved before it ends. Its agents are told only once the new one is right for the work, and when that fails, only one of
-the two is left.
+saved before it ends. Its agents are told only once the new one is right for the work. When that fails, `list`, `status`
+and the panel say why, and after ten times the new one is deleted. It stays when somebody used it, or when it does not
+answer, so that nobody can tell: then its provider ends it, and you are told how to delete it.
 The old machine is deleted once the new one has everything. The computers you `add` keep their size.
 
 ## Configuration

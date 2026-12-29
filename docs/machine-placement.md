@@ -531,6 +531,24 @@ new one is made under a free name such as `web-m2`, and the record says that it 
 * The new one has the name and the work before the old one is deleted. Should that fail, the old one is `web-before`.
 * A move that is repeated deletes or goes on with only the machine that its own record names. Today it goes by the name.
 
+**Only the record of the old machine tells how far a move is**, and one place reads it. Whatever ended in the middle,
+the next look goes on from there:
+
+| State | What is recorded | Who may end what | What you see | What ends the state |
+| --- | --- | --- | --- | --- |
+| It stays | Neither of the two below | You, the old one. Bcode, a new one that nobody used | What is short, or why a move was given up | The machine is to end while its agents work, or a larger size is only to be had elsewhere |
+| It prepares | It is to move on, and the ledger has the new machine | The same. Both run, and the old one is like any other | That a new machine gets ready, and what fails | The new one is ready and up to date; or it failed ten times, and the work stays |
+| It leaves | Which agents were interrupted, and all work is saved | The same | That it moves, and what fails | The new one has the work; or it failed, and the agents go on where they were or the work waits for `continue` |
+| It left | Where the work is now | Bcode, the old one, at once. Nobody but you, the new one | Why the old one is still there | The old one is gone and the new one saved its work; or after a day, and what the old one saved is kept |
+
+**The work arrives in one moment:** the record of the new machine names the old one. Then the old record loses all that
+could make another machine, so that nothing leads back, also when you delete the new one a moment later. The old one ends
+first, as both cost. What agents still have to hear is noted at the machine where they are, apart from the move. Each
+message has a name there, so that an agent hears it once though its answer was lost.
+
+A new machine that does not answer when it is to be deleted may have been used by somebody. It stays until its provider
+ends it, and Bcode says how to delete it.
+
 **What a person typed with `--on`, `--target` or `--provider` binds the successor too**, such as `--on runners`: it
 waits for that target and goes nowhere else. Nobody types anything at that time, so it obeys the limits. Without these
 the rules decide again, also from free to paid, within the limits. The message says it: "web moves on from github
@@ -636,8 +654,9 @@ Where its provider cannot do that, its work moves on as above, with the size nam
 new one is made only at the target, or else the provider, of the old one, and the start waits when the chosen size costs
 more than was agreed to. Nothing is taken from the old one until the new one is ready and up to date. When it cannot be
 made, or cannot be reached or brought up to date ten times in a row, the work stays and says why, so that nobody pays for
-two without an end. The new one is deleted then, unless somebody used it. Agents that cannot be told on the new one are
-told later, for an hour, and then you are. When the old one ends first, its work moves on without the wish for that size.
+two without an end. The same holds when the old one does not answer. The new one is deleted then, unless somebody used
+it. Agents that cannot be told on the new one are told later, for an hour, and then you are. When the old one ends first,
+its work moves on without the wish for that size.
 
 ## What is stored
 

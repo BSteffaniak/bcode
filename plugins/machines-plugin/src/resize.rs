@@ -206,12 +206,7 @@ pub async fn change(
     if (record.sizing.doing.as_ref()).is_some_and(|doing| !doing.is_off) {
         return Err(format!("{name} gets another size already"));
     }
-    if record.moving.is_some()
-        || record
-            .took_over
-            .as_ref()
-            .is_some_and(|it| !it.untold.is_empty())
-    {
+    if record.moving.is_some() || record.left.is_some() || record.tells.is_some() {
         return Err(format!("the work of {name} moves on, so its size stays"));
     }
     start_if_stopping(provider, &machine).await?;

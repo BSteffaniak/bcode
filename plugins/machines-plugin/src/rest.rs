@@ -92,10 +92,10 @@ fn grows_now(record: &Record) -> bool {
 
 /// Whether the process that waits has to look at this machine. Work that moves on is not for this.
 pub fn is_watched(record: &Record, now: u64) -> bool {
-    if record.moving.is_some() || record.plugin.is_none() {
+    if record.moving.is_some() || record.left.is_some() || record.plugin.is_none() {
         return false;
     }
-    if grows_now(record) {
+    if grows_now(record) || record.tells.is_some() {
         return true;
     }
     let end = (record.resting.as_ref()).map(|resting| resting.until + LATE);
@@ -104,7 +104,7 @@ pub fn is_watched(record: &Record, now: u64) -> bool {
 
 /// When to look at it next, after it was looked at at `last`.
 pub fn due(record: &Record, last: Option<u64>) -> u64 {
-    let pause = if grows_now(record) {
+    let pause = if grows_now(record) || record.tells.is_some() {
         sizing::AGAIN
     } else {
         LOOK
@@ -453,6 +453,9 @@ pub async fn look(
     let Some(machine) = provider.look_up(id).await? else {
         return gone(&known, &record);
     };
+    if record.tells.is_some() {
+        return Box::pin(crate::next::tell_all(provider, &machine, now)).await;
+    }
     // What waits for the next start of a machine does not start it.
     let waited = (record.sizing.doing.as_ref()).is_some_and(|doing| doing.is_off);
     if grows_now(&record) || waited && !is_off(&machine) {

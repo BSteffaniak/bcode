@@ -14,7 +14,7 @@ use crate::{
         starts::{Next, Starts},
     },
     providers::{Provider, Providers},
-    record::{self, Named, Record},
+    record::{self, Named, Record, Stage},
     rest,
     sign_ins::rules::Way,
     stores,
@@ -487,7 +487,7 @@ pub fn allowed_copies(record: &Record) -> BTreeSet<String> {
 /// Whether work waits that moves on by itself.
 fn is_waiting(work: &Work, record: &Record, next: &Next, now: u64) -> bool {
     let end = (record.resting.as_ref()).map_or(work.ends, |resting| resting.until.max(work.ends));
-    if record.sizing.moves().is_some() {
+    if record.sizing.moves().is_some() || record.stage() == Stage::Left {
         return true;
     }
     // One that waits for its machine goes on however long that takes.
@@ -623,11 +623,11 @@ pub async fn watch() -> Result<(), String> {
 }
 
 /// A command for one machine: what it does, and the words that name the machine.
-type Task = [String; 3];
+pub type Task = [String; 3];
 
 /// What there is to do for machines, now or later, with when. `looked` is when each running one was
 /// last looked at for usage limits.
-fn tasks(looked: &BTreeMap<String, u64>, clock: u64) -> Vec<(u64, Task)> {
+pub fn tasks(looked: &BTreeMap<String, u64>, clock: u64) -> Vec<(u64, Task)> {
     let ledger = Starts::here().read();
     let hand_over = |provider: String, machine: String| ["hand-over".to_owned(), provider, machine];
     let mut tasks = Vec::new();

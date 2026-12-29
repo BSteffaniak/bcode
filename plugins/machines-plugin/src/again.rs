@@ -231,7 +231,7 @@ impl There<'_, '_> {
         if (self.record.sizing.doing.as_ref()).is_some_and(|doing| !doing.is_off) {
             return Err("it gets another size".into());
         }
-        if self.record.moving.is_some() || is_prepared {
+        if self.record.moving.is_some() || self.record.left.is_some() || is_prepared {
             return Err("its work moves on".into());
         }
         // What one task was given stays with its machine. Without a record nobody knows what it was

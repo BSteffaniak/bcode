@@ -16,14 +16,18 @@ const WORKS: &str = "6e1d0c1a-0a55-4a52-8a3c-0d9f6f3b7a10";
 
 /// Its sessions are the lines of `~/states`, and it notes what it is told.
 const BCODE: &str = r#"#!/bin/sh
+[ ! -e "$HOME/broken" ] || exit 1
 case "$1 $2" in
+"session limits") cat "$HOME/limits" 2>/dev/null ;;
+"server "*) echo "$2" >>"$HOME/server" ;;
 "session list")
     while read -r id state; do
         printf '{"parent_id":null,"id":"%s","updated_at_ms":1000}\n' "$id"
     done <"$HOME/states" ;;
 "session activity") sed -n "s/^$3 \(.*\)/$3\t[\"\1\"]/p" "$HOME/states" ;;
 "cancel "*) sed -i "/^$2 /d" "$HOME/states" ;;
-"send "*) [ ! -e "$HOME/mute" ] || exit 1; cat >/dev/null; echo "$2" >>"$HOME/sent" ;;
+"send "*) [ ! -e "$HOME/mute" ] || exit 1
+    text=$(cat); echo "$2" >>"$HOME/sent"; echo "$2 $text" >>"$HOME/said" ;;
 esac
 "#;
 
@@ -129,8 +133,30 @@ impl There {
         Box::pin(done).await
     }
 
+    /// The background looks at the new machine, which is at `one`.
+    async fn looks_at_new(&self, at: u64) -> Result<(), String> {
+        self.sees_to("rest", "plugin.one", "web-m2", at).await
+    }
+
+    /// What the background does for one of its tasks.
+    async fn sees_to(&self, kind: &str, of: &str, id: &str, at: u64) -> Result<(), String> {
+        let client = BcodeClient::default_endpoint_without_runtime_context();
+        let providers = self.fakes.providers();
+        let settings = &self.settings;
+        if kind == "hand-over" {
+            let done = hand_over(&client, &providers, settings, of, id, None, at);
+            return Box::pin(done).await;
+        }
+        Box::pin(rest::look(&client, &providers, settings, of, id, at)).await
+    }
+
     /// The background looks. Here the machine is left as its provider made it.
     async fn settles(&self) {
+        Self::is_left_as_made();
+        looks(&self.settings, &self.fakes).await;
+    }
+
+    fn is_left_as_made() {
         for start in Starts::here().read().starts {
             if start.moves.is_some() && start.wanted.is_some() {
                 change(&start.name, |start| {
@@ -139,7 +165,6 @@ impl There {
                 });
             }
         }
-        looks(&self.settings, &self.fakes).await;
     }
 
     async fn does(&self, words: &[&str]) -> Result<(), String> {
@@ -1146,16 +1171,17 @@ fn is_noted_of_the_new_one(at: u64) -> Option<String> {
 async fn agents_on_a_new_machine_are_told_once_it_answers() {
     let there = grows("");
     let (at, done) = has_moved(&there).await;
-    assert!(done.expect_err("later").contains("could not tell session"));
+    assert_eq!(done, Ok(()), "that is seen to where the agents are");
     // Nobody pays for the old one meanwhile.
     assert_eq!(there.fakes.changes(), ["delete a"]);
     assert_eq!(there.means("web").await.as_deref(), Some("web-m2"));
     let noted = is_noted_of_the_new_one(at).expect("noted");
     assert!(noted.contains("is tried again: could not tell"), "{noted}");
     let late = at + 30 * 60;
-    assert!(there.hands_over(late).await.is_err());
+    let error = there.looks_at_new(late).await.expect_err("still not");
+    assert!(error.contains("could not tell session"), "{error}");
     std::fs::remove_file(there.fleet.home("web-m2").join("mute")).expect("there");
-    assert_eq!(there.hands_over(late + 60).await, Ok(()));
+    assert_eq!(there.looks_at_new(late + 60).await, Ok(()));
     assert_eq!(there.sent("web-m2"), format!("{WORKS}\n"));
     assert_eq!(is_noted_of_the_new_one(late + 60), None);
     assert!(!record::is_known("one", "a"));
@@ -1165,12 +1191,12 @@ async fn agents_on_a_new_machine_are_told_once_it_answers() {
 async fn agents_on_a_new_machine_that_cannot_be_told_are_shown_to_the_user() {
     let there = grows("");
     let (at, done) = has_moved(&there).await;
-    assert!(done.is_err());
+    assert_eq!(done, Ok(()));
     let late = at + 60 * 60;
-    assert_eq!(there.hands_over(late).await, Ok(()));
+    assert_eq!(there.looks_at_new(late).await, Ok(()));
     let noted = is_noted_of_the_new_one(late).expect("noted");
     assert!(
-        noted.contains("not all is done: could not tell session"),
+        noted.contains("not all of its agents go on: could not tell session"),
         "{noted}"
     );
     assert!(!record::is_known("one", "a"));
