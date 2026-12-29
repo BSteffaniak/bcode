@@ -606,6 +606,59 @@ async fn native_bash_approvals_follow_command_layers_behind_an_assignment() {
     }
 }
 
+/// What a parent may approve for its child: only what its own rules allow for certain.
+#[tokio::test]
+async fn rules_allow_the_call_of_another_session_only_for_certain() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let sessions = bcode_session::SessionManager::persistent(root.path()).expect("session manager");
+    let parent = sessions
+        .create_session(None, root.path().to_path_buf())
+        .await
+        .expect("create session")
+        .id;
+    let mut state = bundled_cross_harness_server(sessions, &[]);
+    Arc::get_mut(&mut state)
+        .expect("unique server state during setup")
+        .startup_config = toml::from_str(
+        "[agent.build.permission]\ncommand = { \"*\" = \"ask\", \"make *\" = \"allow\", \
+         \"halt *\" = \"deny\" }\n",
+    )
+    .expect("command rules");
+    let whole = |command: &str| Some(serde_json::json!({ "command": command }).to_string());
+    for (tool, input, allowed) in [
+        ("Bash", whole("make all"), true),
+        ("Bash", whole("curl example.com"), false),
+        ("Bash", whole("halt now"), false),
+        // A shortened preview and a tool that no rule covers cannot be judged.
+        ("Bash", Some(r#"{"command": "make a"#.into()), false),
+        ("Unheard", whole("make all"), false),
+    ] {
+        let request = HarnessInteraction {
+            request_id: "req".into(),
+            session_id: SessionId::new().to_string(),
+            generation: 1,
+            kind: HarnessInteractionKind::Approval,
+            prompt: "Allow it?".into(),
+            scope: String::new(),
+            choices: Vec::new(),
+            tool_name: Some(tool.into()),
+            input_preview: input,
+        };
+        assert_eq!(
+            crate::harness::native_policy::allows_without_asking(
+                &state,
+                parent,
+                CLAUDE_PLUGIN_ID,
+                &request
+            )
+            .await,
+            allowed,
+            "{request:?}"
+        );
+    }
+    drop(state);
+}
+
 #[tokio::test]
 async fn disabling_one_harness_plugin_preserves_tool_bridging_on_other_harnesses() {
     for disabled_plugin in ALL_HARNESS_PLUGIN_IDS {
