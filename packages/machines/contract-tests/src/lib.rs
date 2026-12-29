@@ -302,7 +302,6 @@ pub async fn check(provider: &Provider, given: Given<'_>) {
         assert_ne!(told.after_seconds, Some(0));
     }
     start_works(provider, offered, given).await;
-    resize_works(provider, offered, given).await;
     sleep_works(provider).await;
     placing::sizes_are_told(provider, &told).await;
     placing::room_is_told(provider, &told).await;
@@ -338,6 +337,8 @@ pub async fn check(provider: &Provider, given: Given<'_>) {
             }
         }
     }
+    // After the others, as a larger machine leaves less of an account for them.
+    resize_works(provider, offered, given).await;
     // The last one, because it signs out.
     account_works(provider, offered).await;
 }
@@ -775,6 +776,8 @@ async fn resize_works(provider: &Provider, offered: Offered<'_>, given: Given<'_
     let Some(stopped) = given.stopped else {
         return;
     };
+    let stop = provider.machines.stop(request(stopped)).await;
+    stop.expect("stopped");
     let odd = client.start_sized(wanted(stopped, "--no-such-size")).await;
     odd.expect_err("started with a size that there is not");
     let told = client.sizes_for(request(stopped)).await.expect("told");
@@ -783,6 +786,14 @@ async fn resize_works(provider: &Provider, offered: Offered<'_>, given: Given<'_
     };
     let gone = client.start_sized(wanted(given.gone, size)).await;
     gone.expect_err("started one that is gone");
+    let found = provider.machines.get(request(given.running)).await;
+    if found.expect("found").state == MachineState::Stopped {
+        let on = provider.machines.start(MachineExtendRequest {
+            id: given.running.to_owned(),
+            lifetime_seconds: 3600,
+        });
+        on.await.expect("started");
+    }
     let running = client.start_sized(wanted(given.running, size)).await;
     running.expect_err("one that runs got another size");
     let started = client.start_sized(wanted(stopped, size)).await;
