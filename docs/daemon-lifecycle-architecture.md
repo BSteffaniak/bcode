@@ -93,6 +93,7 @@ the result must equal the client's configuration. A selection therefore cannot b
 other permission rules or any other setting, and it holds for that client's work only; the
 startup configuration and the sessions of others keep theirs. The checks of the loader hold for
 the daemon too, such as that an account belongs to the selected provider.
+An account that the user's saved startup choice pins counts as one of `--account`.
 
 `bcode run` marks its launch as one-shot in the same way. The mark has no value: which retries it
 turns off is defined once, beside the selection, for the client and the daemon, so a client cannot
