@@ -1198,7 +1198,8 @@ async fn agents_on_a_new_machine_that_cannot_be_told_are_shown_to_the_user() {
     let there = grows("");
     let (at, done) = has_moved(&there).await;
     assert_eq!(done, Ok(()));
-    let late = at + 60 * 60;
+    // Since the first try, which was a little after that.
+    let late = at + sizing::TOLD + 5 * 60;
     assert_eq!(there.looks_at_new(late).await, Ok(()));
     let noted = is_noted_of_the_new_one(late).expect("noted");
     assert!(
