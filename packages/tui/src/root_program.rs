@@ -8071,6 +8071,38 @@ mod tests {
 
     // Keep the failure/recovery matrix and its ordered wire assertions in one scenario.
 
+    /// The whole chat is drawn beside an installed frontend, with messages that can be copied.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_chat_is_drawn_bundled_and_installed() {
+        use bmux_tui::geometry::Rect;
+        use bmux_tui_runtime::Presenter as _;
+        let session = bcode_session_models::SessionId::new();
+        for installed in [false, true] {
+            let mut model = root_test_model_with_history(session, &[]);
+            model.transcript_host = Box::new(
+                super::super::transcript_v2_host::test_fixtures::attached_with_events(
+                    session,
+                    super::super::transcript_v2_host::test_fixtures::conversation(session, 2),
+                    std::time::Instant::now(),
+                ),
+            );
+            let presentation = super::super::plugin_tui::tests::cards::git(installed);
+            model
+                .chat
+                .app
+                .set_plugin_presentation(std::sync::Arc::new(presentation));
+            let mut bytes = Vec::new();
+            let mut terminal =
+                bmux_tui::terminal::Terminal::new(&mut bytes, Rect::new(0, 0, 80, 24));
+            super::bcode_runtime_presenter(&mut terminal)
+                .present(&mut model)
+                .expect("the frame is drawn");
+            let hits = terminal.selection().fragments().len();
+            assert!(hits > 0, "messages can be selected");
+            drop(model);
+        }
+    }
+
     /// A root model showing one running `shell.run` request whose terminal has shown `output`,
     /// through the bundled shell plugin.
     fn shell_terminal_model(output: &str) -> super::BcodeRuntimeModel {

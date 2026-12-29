@@ -31,6 +31,7 @@ filter = '''
     (package(bcode) & binary(embedded_scoped_plugin))
     | (package(bcode_cli) & test(plugin_host_tests::))
     | (package(bcode_tui) & test(plugin_tui::tests::))
+    | (package(bcode_tui) & test(_bundled_and_installed))
     | (package(bcode_plugin) & test(dynamic))
     | (package(bcode_plugin_config) & test(discovered_native_artifact))
     | (package(bcode) & binary(cli_process))

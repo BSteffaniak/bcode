@@ -52,7 +52,8 @@ fn plugin(plugin: StaticBundledPlugin, artifact: &str, installed: bool) -> Plugi
     .expect("the packaged frontend")
 }
 
-fn git(installed: bool) -> PluginTuiPresentation {
+/// The git plugin's own frontend, from its dynamic library if `installed`.
+pub fn git(installed: bool) -> PluginTuiPresentation {
     let bundled = StaticBundledPlugin::from_definition(
         include_str!("../../../../../plugins/git-plugin/bcode-plugin.toml"),
         bcode_git_plugin::plugin_definition,

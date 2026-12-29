@@ -639,9 +639,15 @@ impl PluginTuiPresentation {
                 .map_err(std::io::Error::other)?;
         }
         drop(frontends);
-        prepared
-            .set_selection_text(text)
-            .map_err(|_| std::io::Error::other("invalid composed selection sources"))?;
+        // A frame has the text of all its selection sources or of none. The transcript keeps the
+        // text of its own, so a frame that shows one has none. Copying does not need it: the
+        // transcript copies its text and `retained_selection_text` that of a frontend.
+        let mut sources = prepared.selection().fragments().iter();
+        if sources.all(|fragment| text.contains_key(&fragment.content_id)) {
+            prepared
+                .set_selection_text(text)
+                .map_err(|_| std::io::Error::other("invalid composed selection sources"))?;
+        }
         if !prepared.set_modal_scopes(&scopes) {
             return Err(std::io::Error::other("invalid composed modal scopes"));
         }
@@ -3555,7 +3561,7 @@ library = "libcomposer_fixture.dylib"
     }
 
     /// What a frontend registers besides surfaces does the same bundled and installed.
-    mod cards;
+    pub(crate) mod cards;
     mod slots;
 
     const HELLO: &str = "example.hello";
