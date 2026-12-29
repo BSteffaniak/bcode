@@ -349,9 +349,9 @@ impl Engine {
         }
     }
 
-    /// Every service that plugins know, once, in the order of their plugin.
-    async fn offers(&self) -> Vec<BrokerOffer> {
-        let mut found = Vec::<BrokerOffer>::new();
+    /// Every service that plugins know, once, in the order of their plugin, with that plugin.
+    async fn offers(&self) -> Vec<(String, BrokerOffer)> {
+        let mut found = Vec::<(String, BrokerOffer)>::new();
         for plugin_id in self.plugins.serving(offers::INTERFACE_ID_STR) {
             let answer = self
                 .plugins
@@ -363,9 +363,9 @@ impl Engine {
                         if let Some(used_by) = self.own.uses.get(&offer.name) {
                             offer.used_by.clone_from(used_by);
                         }
-                        let is_new = !found.iter().any(|one| one.name == offer.name);
+                        let is_new = !found.iter().any(|(_, one)| one.name == offer.name);
                         if is_new && settings::is_name(&offer.name) {
-                            found.push(offer);
+                            found.push((plugin_id.to_owned(), offer));
                         }
                     }
                 }
@@ -375,8 +375,9 @@ impl Engine {
         found
     }
 
-    /// What services say about a key when they refuse a request, by offer. A plugin need not know.
-    async fn refusals(&self) -> BTreeMap<String, Vec<Refusal>> {
+    /// What services say about a key when they refuse a request, by offer. A plugin need not know, and
+    /// is only asked about its own offers.
+    async fn refusals(&self, offers: &[(String, BrokerOffer)]) -> BTreeMap<String, Vec<Refusal>> {
         let mut found = BTreeMap::new();
         for plugin_id in self.plugins.serving(refusals::INTERFACE_ID_STR) {
             let answer = self
@@ -385,9 +386,12 @@ impl Engine {
                 .await;
             match answer {
                 Ok(list) => {
-                    for one in list.offers {
-                        found.entry(one.offer).or_insert(one.refusals);
-                    }
+                    let is_own = |name: &str| {
+                        (offers.iter())
+                            .any(|(owner, offer)| *owner == plugin_id && offer.name == name)
+                    };
+                    let own = list.offers.into_iter().filter(|one| is_own(&one.offer));
+                    found.extend(own.map(|one| (one.offer, one.refusals)));
                 }
                 Err(error) => eprintln!("{plugin_id}: {}", printable(&error.message)),
             }
@@ -402,14 +406,15 @@ impl Engine {
         listen: &str,
         owner: &Device,
     ) -> Result<(Wanted, BTreeMap<String, Known>), String> {
+        let offers = self.offers().await;
         let wanted = Wanted {
             version: settings::VERSION,
             origin: origin.to_owned(),
             listen: listen.to_owned(),
             owners: BTreeMap::from([(OWNER.to_owned(), owner.public_key()?)]),
-            offers: self.offers().await,
             extra: self.own.extra()?,
-            refusals: self.refusals().await,
+            refusals: self.refusals(&offers).await,
+            offers: offers.into_iter().map(|(_, offer)| offer).collect(),
             pools: self.own.pools.clone(),
         };
         // This also finds mistakes in the user's own settings before anything is made.
@@ -834,7 +839,7 @@ impl Engine {
                 }
             }
         }
-        let known = self.refusals().await;
+        let known = self.refusals(&self.offers().await).await;
         let is_older = |(service, keys): (&String, &Vec<KeyLook>)| {
             keys.len() > 1 && known.contains_key(service) && !told.refusals.contains(service)
         };
