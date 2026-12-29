@@ -1998,6 +1998,33 @@ async fn bcode_can_be_closed_while_a_view_ends_for_the_next_one() {
 }
 
 #[tokio::test]
+async fn nothing_goes_out_after_the_choice_of_another_agent() {
+    use bcode_harness_models::HarnessDeliveryState::NativeAccepted;
+    let mut model = started(&[]);
+    send(&mut model, "one");
+    let request = prepared(&mut model, "");
+    let id = request.submission_id.clone();
+    dispatch(&mut model, request);
+    send(&mut model, "two");
+    let _ = submissions(&mut model.chat);
+    model.loop_state.execution_picker = Some(crate::ExecutionPickerRequest {
+        session_id: model.chat.attached_session_id(),
+        unstarted: None,
+        draft: "two".into(),
+        working_directory: "/workspace".into(),
+        current: crate::model_switcher::inventory::CurrentChoice::default(),
+        current_effort: None,
+        pending: None,
+    });
+    answer(&mut model, &id, "one", receipt(&id, NativeAccepted));
+    assert_eq!(submissions(&mut model.chat), NOTHING);
+    input_stopped(&mut model);
+    let request = model.loop_state.execution_picker.take().unwrap();
+    assert_eq!(request.draft, "two");
+    drop(model);
+}
+
+#[tokio::test]
 async fn what_the_agent_asks_comes_before_what_was_typed_ahead() {
     use bcode_harness_models::HarnessInteractionKind::{Approval, Question};
     for kind in [Approval, Question] {

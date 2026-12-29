@@ -3689,6 +3689,10 @@ impl BcodeRuntimeModel {
     fn input_stopped(&mut self) {
         self.loop_state.input_gate.stopped();
         if self.is_followed_by_another_view() {
+            // A message that only was prepared at the choice may be on its way since.
+            if let Some(request) = &mut self.loop_state.execution_picker {
+                request.draft = self.chat.app.unsent_text().into_owned();
+            }
             self.exit_requested = true;
             return;
         }
@@ -6521,12 +6525,15 @@ impl BcodeRuntimeModel {
         }
         self.hand_over_to_started_agent();
         self.end_for_the_next_view();
-        if super::composer_flow::release_waiting_message(
-            self.settings.launch_working_directory(),
-            self.settings.launch_options(),
-            &mut self.chat,
-            self.loop_state.managed_configure_in_flight.is_some(),
-        ) {
+        // The next view takes over what waits, or tells it.
+        if !self.is_followed_by_another_view()
+            && super::composer_flow::release_waiting_message(
+                self.settings.launch_working_directory(),
+                self.settings.launch_options(),
+                &mut self.chat,
+                self.loop_state.managed_configure_in_flight.is_some(),
+            )
+        {
             self.invalidation = self
                 .invalidation
                 .merge(super::invalidation::UiInvalidation::Structural);
