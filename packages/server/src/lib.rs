@@ -31760,9 +31760,9 @@ struct ServerAuthorizationCoordinator<'a> {
     /// Where approvals surface when the session has no Bcode turn of its own carrying a route:
     /// a managed harness child's bridged tools ask in the delegating parent's view.
     interaction_route: Option<&'a bcode_session_models::ExecutionInteractionRoute>,
-    /// Receives why a call was refused when nobody attends the agent, for a caller that cannot
-    /// pass on the reason of a denial otherwise.
-    unasked_refusal: Option<&'a std::sync::OnceLock<String>>,
+    /// Receives why a call was refused, for a caller that does not see the result the runtime
+    /// makes of a denial.
+    refusal: Option<&'a std::sync::OnceLock<String>>,
 }
 
 impl<'a> ServerAuthorizationCoordinator<'a> {
@@ -31786,17 +31786,22 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
             agent_id,
             pre_approved_tools: &[],
             interaction_route: None,
-            unasked_refusal: None,
+            refusal: None,
         }
     }
 
-    /// Refuse a call of an agent whose permissions say that nobody answers.
-    /// `reason` is the refusal the agent sees.
-    fn refuse_unasked(self, reason: String) -> ToolAuthorizationDecision {
-        if let Some(refusal) = self.unasked_refusal {
+    /// Decide about one call, and keep the reason of a refusal for who asked for it.
+    async fn authorize(
+        self,
+        request: &ToolAuthorizationRequest,
+        batch: Option<PermissionBatchCorrelation>,
+    ) -> ToolAuthorizationDecision {
+        let decision = self.authorize_one(request, batch).await;
+        if let (Some(refusal), ToolAuthorizationDecision::Deny(reason)) = (self.refusal, &decision)
+        {
             let _ = refusal.set(reason.clone());
         }
-        ToolAuthorizationDecision::Deny(reason)
+        decision
     }
 
     /// Whether a prompt the agent policy asked for, on its own, is answered by the turn's
@@ -31947,11 +31952,7 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
             let reason = agent_decision
                 .reason
                 .unwrap_or_else(|| "tool denied by active agent policy".to_string());
-            return if agent_decision.never_asks {
-                self.refuse_unasked(reason)
-            } else {
-                ToolAuthorizationDecision::Deny(reason)
-            };
+            return ToolAuthorizationDecision::Deny(reason);
         }
 
         let skill_requests_permission =
@@ -32058,7 +32059,7 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
                 .unwrap_or_else(|| {
                     "this turn asks before every call that needs permission".to_owned()
                 });
-            return self.refuse_unasked(bcode_agent_profile::refusal_without_asking(
+            return ToolAuthorizationDecision::Deny(bcode_agent_profile::refusal_without_asking(
                 &why,
                 bcode_agent_profile::UnaskedCall::Unavailable,
             ));
@@ -32095,9 +32096,7 @@ impl ToolAuthorizationCoordinator for ServerAuthorizationCoordinator<'_> {
             self.cancel_state.round.check(requests);
             if self.bypasses() {
                 let decisions = futures::future::join_all(
-                    requests
-                        .iter()
-                        .map(|request| self.authorize_one(request, None)),
+                    requests.iter().map(|request| self.authorize(request, None)),
                 )
                 .await;
                 return Ok(decisions);
@@ -32109,7 +32108,7 @@ impl ToolAuthorizationCoordinator for ServerAuthorizationCoordinator<'_> {
                 )
                 .await;
             let decisions = futures::future::join_all(requests.iter().map(|request| {
-                self.authorize_one(
+                self.authorize(
                     request,
                     Some(PermissionBatchCorrelation {
                         batch_id: batch_id.clone(),

@@ -1015,7 +1015,7 @@ fn managed_tool_bridge_end_to_end_handshake_bound_call_revoke_and_resume() {
     let obs = observe_until(&harness, &instance, &binding, &mut after, is_terminal);
     assert!(obs.iter().any(|o| matches!(
         &o.kind,
-        HarnessObservationKind::Text { text, .. } if text == "MCP_ERROR:Host tool grant revoked"
+        HarnessObservationKind::Text { text, .. } if *text == format!("MCP_ERROR:{}", bcode_harness_models::managed_tools_ended(false))
     )));
 
     // 5. Close generation 1 and resume generation 2 with bridged tools.
