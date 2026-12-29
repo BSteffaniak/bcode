@@ -1456,9 +1456,18 @@ pub async fn wait_behind_the_conversation<T, W: std::io::Write>(
     typed: &TypedAhead,
     future: impl Future<Output = Result<T, TuiError>>,
 ) -> Result<Option<T>, TuiError> {
-    let mut input = TerminalWaitInput::start();
+    wait_reading(terminal, &mut TerminalWaitInput::start(), typed, future).await
+}
+
+/// [`wait_behind_the_conversation`] with the terminal events of `input`.
+pub async fn wait_reading<T, W: std::io::Write>(
+    terminal: &mut Terminal<&mut W>,
+    input: &mut impl WaitInput,
+    typed: &TypedAhead,
+    future: impl Future<Output = Result<T, TuiError>>,
+) -> Result<Option<T>, TuiError> {
     let screen = WaitScreen::Conversation;
-    let (result, stop, error) = wait_operation(terminal, &mut input, typed, screen, future).await;
+    let (result, stop, error) = wait_operation(terminal, input, typed, screen, future).await;
     match error {
         Some(error) => Err(error),
         None if stop => Ok(None),

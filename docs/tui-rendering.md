@@ -235,13 +235,16 @@ Views, the picker and the screens in between read the terminal through `run_with
 reader finishes: it passes on all that it has read before the next screen reads (`TerminalWaitInput`
 for the screens in between).
 
-An agent that ended is resumed in the same way behind its open conversation: the request to resume it
-does not end the view, which takes text until the agent is there. What the view leaves behind then
-(`Carried`) includes a message on its way. Attaching again afterwards keeps the conversation on the
-screen, and Ctrl-C closes Bcode meanwhile. Each start has an identity, so that an agent which is ready
-after the user left its conversation does not take over another one that waits for its own. If the
-daemon refuses a message because the agent of the session is starting, perhaps for another window, the
-message waits; if the agent is gone, the text comes back and Bcode asks for a model.
+An agent that ended is resumed in the same way behind its open conversation: the request to resume
+it does not end the view, which takes text until the agent is there. What the view leaves behind
+then (`Carried`) includes a message on its way. Attaching again afterwards keeps the conversation on
+the screen, and Ctrl-C closes Bcode meanwhile. The same holds while it is looked up whether the
+session is free after a failure. If it is not, a view without a session follows and tells the text
+in a notice, because its composer belongs to the draft of the launch directory. Each start has an
+identity, so that an agent which is ready after the user left its conversation does not take over
+another one that waits for its own. If the daemon refuses a message because the agent of the session
+is starting, perhaps for another window, the message waits; if the agent is gone, the text comes
+back and Bcode asks for a model.
 
 Recent and favorite choices are runtime state (`model-choices.toml`), keyed by nonsecret route,
 model, and connection identity. Remembered provider choices do not require optional catalog

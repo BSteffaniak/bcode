@@ -1911,29 +1911,24 @@ async fn run_root<W: Write + Send>(
             }
             ManagedJourneyEnd::Navigate(target) => target,
             ManagedJourneyEnd::Failed(message) => {
-                // Without an agent the session opens as an ordinary one, with its history.
-                let is_free = matches!(
-                    BcodeClient::default_endpoint()
-                        .settled_managed_session_binding(session_id)
-                        .await,
-                    Ok(None)
-                );
+                let is_free = async {
+                    let client = BcodeClient::default_endpoint();
+                    let binding = client.settled_managed_session_binding(session_id).await;
+                    matches!(binding, Ok(None))
+                };
+                let mut input = crate::wait_input::TerminalWaitInput::start();
+                let next = after_failure(terminal, &mut input, &between, message, is_free);
+                let Some(next) = Box::pin(next).await? else {
+                    return Ok(ChatEnd::Closed);
+                };
+                drop(input);
                 initialized = initialize_tui(
                     terminal.area(),
-                    is_free.then_some(session_id),
+                    next.is_free.then_some(session_id),
                     &static_plugins,
                     launch_options,
                 );
-                // It was meant for an agent that does not run.
-                between.typed.do_not_send();
-                let (text, doubtful) = text_and_doubt(between.carried.take());
-                let message = doubtful
-                    .map_or_else(|| message.clone(), |doubt| format!("{message}\n\n{doubt}"));
-                initialized.chat.app.set_status(message.clone());
-                initialized.chat.app.push_ephemeral_system_plain(message);
-                if let Some(text) = text {
-                    initialized.chat.app.replace_composer_with(&text);
-                }
+                next.begin(&mut initialized.chat.app);
                 continue;
             }
         };
@@ -1944,6 +1939,64 @@ async fn run_root<W: Write + Send>(
             launch_options,
         );
     }
+}
+
+/// What follows a conversation whose agent does not run.
+#[derive(Debug)]
+pub struct AfterFailure {
+    /// No agent has the session, so it opens as an ordinary one, with its history. Otherwise the view
+    /// that follows has no session.
+    pub is_free: bool,
+    /// What is told there.
+    pub message: String,
+    /// What its composer begins with.
+    pub text: Option<String>,
+}
+
+impl AfterFailure {
+    fn begin(self, app: &mut BmuxApp) {
+        app.set_status(self.message.clone());
+        app.push_ephemeral_system_plain(self.message);
+        if let Some(text) = self.text {
+            app.replace_composer_with(&text);
+        }
+    }
+}
+
+/// Find out what follows a conversation that ended because of `message`, and what becomes of the text
+/// in `between`. `input` is read until `is_free` is known, which may take as long as the daemon needs
+/// to start. `None` when the user closed Bcode meanwhile; `between` then still holds the text.
+pub async fn after_failure<W: Write>(
+    terminal: &mut Terminal<&mut W>,
+    input: &mut impl crate::wait_input::WaitInput,
+    between: &BetweenViews,
+    message: String,
+    is_free: impl Future<Output = bool>,
+) -> Result<Option<AfterFailure>, TuiError> {
+    let is_free = async { Ok(is_free.await) };
+    let found = crate::terminal_shell::wait_reading(terminal, input, &between.typed, is_free);
+    let Some(is_free) = found.await? else {
+        return Ok(None);
+    };
+    if !is_free {
+        // The composer that follows is that of the launch directory, with a draft of its own.
+        return Ok(Some(AfterFailure {
+            is_free,
+            message: between.told_in(message),
+            text: None,
+        }));
+    }
+    // It was meant for an agent that does not run.
+    between.typed.do_not_send();
+    let (text, doubtful) = text_and_doubt(between.carried.take());
+    Ok(Some(AfterFailure {
+        is_free,
+        message: match doubtful {
+            Some(doubtful) => format!("{message}\n\n{doubtful}"),
+            None => message,
+        },
+        text,
+    }))
 }
 
 /// What a view that sends nothing by itself makes of `left`: the text for its composer, and in words

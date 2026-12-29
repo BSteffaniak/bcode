@@ -198,3 +198,98 @@ fn what_a_view_without_an_agent_begins_with_is_all_in_its_composer() {
     let nothing = LeftBehind::written(Vec::new(), Some(" ".into()));
     assert_eq!(crate::runtime::text_and_doubt(nothing), (None, None));
 }
+
+/// A terminal that is read until somebody asks to stop. What nobody took stays for who reads next.
+struct Keys(std::collections::VecDeque<Event>, bool);
+
+impl crate::wait_input::WaitInput for Keys {
+    async fn recv(&mut self) -> Option<std::io::Result<Event>> {
+        match self.0.pop_front() {
+            Some(event) => Some(Ok(event)),
+            None if self.1 => None,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn finish(&mut self) {
+        self.1 = true;
+    }
+}
+
+/// It takes a while to find out whether another agent has the session. What is typed meanwhile was
+/// meant for the agent that does not run.
+#[tokio::test(start_paused = true)]
+async fn enter_while_it_is_looked_up_what_follows_a_failure_sends_nothing() {
+    for is_free in [true, false] {
+        let between = BetweenViews::default();
+        let written = LeftBehind::written(Vec::new(), Some("written".into()));
+        between.carried.put(written);
+        let mut keys = Keys([Event::Paste(" more".into()), enter()].into(), false);
+        let mut bytes = Vec::new();
+        let mut terminal = Terminal::new(&mut bytes, Rect::new(0, 0, 80, 24));
+        let lookup = async {
+            tokio::time::sleep(SLOW).await;
+            is_free
+        };
+        let next = crate::runtime::after_failure(
+            &mut terminal,
+            &mut keys,
+            &between,
+            "The agent does not run.".into(),
+            lookup,
+        );
+        let next = next.await.unwrap().expect("nobody closed it");
+        assert_eq!(next.is_free, is_free);
+
+        let mut model = own_agent(is_free.then(SessionId::new));
+        model.loop_state.typed_ahead = between.typed.clone();
+        if let Some(text) = &next.text {
+            model.chat.app.replace_composer_with(text);
+        }
+        nothing_happens(&mut model);
+        for event in keys.0 {
+            model.update(RuntimeEvent::Terminal(event)).unwrap();
+        }
+        assert_eq!(submissions(&mut model.chat), NOBODY);
+        let composer = model.chat.app.composer().text();
+        if is_free {
+            assert_eq!(composer.trim_end(), "written more");
+            assert_eq!(next.message, "The agent does not run.");
+        } else {
+            // The draft of the launch directory still has its place there.
+            assert_eq!(composer, "");
+            assert_eq!(next.text, None);
+            for part in ["The agent does not run.", "written", "more"] {
+                assert!(next.message.contains(part), "{}", next.message);
+            }
+        }
+        drop(model);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ctrl_c_while_it_is_looked_up_what_follows_a_failure_closes_bcode() {
+    let between = BetweenViews::default();
+    let written = LeftBehind::written(Vec::new(), Some("written".into()));
+    between.carried.put(written);
+    let ctrl_c = Event::Key(KeyStroke {
+        key: KeyCode::Char('c'),
+        modifiers: bmux_keyboard::Modifiers {
+            ctrl: true,
+            ..bmux_keyboard::Modifiers::NONE
+        },
+    });
+    let mut keys = Keys([ctrl_c].into(), false);
+    let mut bytes = Vec::new();
+    let mut terminal = Terminal::new(&mut bytes, Rect::new(0, 0, 80, 24));
+    let lookup = async {
+        tokio::time::sleep(SLOW).await;
+        true
+    };
+    let message = String::new();
+    let next =
+        crate::runtime::after_failure(&mut terminal, &mut keys, &between, message, lookup).await;
+    assert!(next.unwrap().is_none());
+    let told = between.take_untold().expect("the text is still told");
+    assert!(told.contains("written"), "{told}");
+}
