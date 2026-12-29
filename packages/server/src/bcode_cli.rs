@@ -63,7 +63,7 @@ pub fn prompt_guidance(cli: Option<&ServerBcodeCli>) -> String {
         "in shell commands its path is BCODE_EXECUTABLE, with"
     };
     format!(
-        "* For other operational Bcode CLI actions, use the canonical executable from the latest Bcode runtime snapshot; {resolution} BCODE_STATE_DIR, BCODE_SESSION_ID and (when reproducible) BCODE_CONFIG exported. Preserve the intended state root and configuration context. Do not silently substitute PATH, install, or mutable build paths; if the canonical executable is unavailable or fails verification, report the problem rather than falling back.\n"
+        "* For other operational Bcode CLI actions, use the canonical executable from the latest Bcode runtime snapshot; {resolution} BCODE_STATE_DIR, BCODE_SESSION_ID and (when the session was started with one file) BCODE_CONFIG exported. Preserve the intended state root and configuration context. Do not silently substitute PATH, install, or mutable build paths; if the canonical executable is unavailable or fails verification, report the problem rather than falling back.\n"
     )
 }
 
@@ -76,15 +76,20 @@ pub fn host_context_entry(
     cli: Option<&ServerBcodeCli>,
     state_root: &Path,
     session_store: Option<PathBuf>,
-    config_file: Option<&Path>,
+    launch: Option<&bcode_config::ConfigLaunchContext>,
     session_id: SessionId,
 ) -> bcode_tool::ToolHostContextEntry {
+    let selected = launch
+        .filter(|launch| !has_unnamed_settings(launch))
+        .and_then(|launch| launch.recovery_sources.as_ref());
     let context = bcode_tool::ToolBcodeRuntimeContext {
         executable: cli.map(|cli| cli.executable.clone()),
         cli_directory: cli.and_then(|cli| cli.cli_directory.clone()),
         state_root: state_root.to_path_buf(),
         session_store,
-        config_file: config_file.map(Path::to_path_buf),
+        config_file: launch.and_then(session_config_file).map(Path::to_path_buf),
+        config_context: selected.and_then(|sources| sources.active_context.clone()),
+        model_profile: selected.and_then(|sources| sources.model_profile.clone()),
         session_id: session_id.to_string(),
     };
     bcode_tool::ToolHostContextEntry {
@@ -94,14 +99,22 @@ pub fn host_context_entry(
     }
 }
 
-/// The configuration file a command can pass to reproduce `launch` exactly, if any.
+/// Whether the client had settings that are neither in a file nor a choice by name.
+fn has_unnamed_settings(launch: &bcode_config::ConfigLaunchContext) -> bool {
+    launch
+        .recovery_sources
+        .as_ref()
+        .map_or(launch.inline_overrides, |sources| sources.inline_overrides)
+}
+
+/// The configuration file that commands of a session started with `launch` use, if any.
 ///
-/// Only a single explicit file without inline overrides reproduces a session's
-/// configuration; anything else is left to the command to resolve explicitly.
-#[must_use]
-pub fn reproducible_config_file(launch: &bcode_config::ConfigLaunchContext) -> Option<&Path> {
+/// That is the single explicit file, also when the client made a choice beside it: without the
+/// file a command would fall back to the default configuration and its rules for tools. Several
+/// files or unnamed inline settings are left to the command to resolve explicitly.
+fn session_config_file(launch: &bcode_config::ConfigLaunchContext) -> Option<&Path> {
     match launch.config_files.as_slice() {
-        [file] if !launch.inline_overrides && file.is_absolute() => Some(file.as_path()),
+        [file] if !has_unnamed_settings(launch) && file.is_absolute() => Some(file.as_path()),
         _ => None,
     }
 }
@@ -199,11 +212,21 @@ mod tests {
         let cli = ServerBcodeCli::publish(&executable, "abc123", root.path());
         let session_id = SessionId::new();
         let config = root.path().join("bcode.toml");
+        let mut launch = bcode_config::ConfigLaunchContext {
+            config_files: vec![config.clone()],
+            inline_overrides: true,
+            provider_config_directory: PathBuf::from("/providers"),
+            recovery_sources: Some(bcode_config::recovery::ConfigRecoverySources {
+                active_context: Some("work".into()),
+                model_profile: Some("fast".into()),
+                ..Default::default()
+            }),
+        };
         let entry = host_context_entry(
             Some(&cli),
             root.path(),
             Some(root.path().join("store")),
-            Some(&config),
+            Some(&launch),
             session_id,
         );
         assert_eq!(entry.schema, bcode_tool::TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA);
@@ -212,7 +235,18 @@ mod tests {
         assert_eq!(decoded.executable, Some(executable));
         assert_eq!(decoded.session_store, Some(root.path().join("store")));
         assert_eq!(decoded.config_file, Some(config));
+        assert_eq!(decoded.config_context.as_deref(), Some("work"));
+        assert_eq!(decoded.model_profile.as_deref(), Some("fast"));
         assert_eq!(decoded.session_id, session_id.to_string());
+
+        // The names say nothing without the other settings that the client had.
+        launch.recovery_sources.as_mut().unwrap().inline_overrides = true;
+        let entry = host_context_entry(None, root.path(), None, Some(&launch), session_id);
+        let decoded: bcode_tool::ToolBcodeRuntimeContext =
+            serde_json::from_value(entry.payload).unwrap();
+        assert_eq!(decoded.config_file, None);
+        assert_eq!(decoded.config_context, None);
+        assert_eq!(decoded.model_profile, None);
 
         let entry = host_context_entry(None, root.path(), None, None, session_id);
         let decoded: bcode_tool::ToolBcodeRuntimeContext =
@@ -225,13 +259,15 @@ mod tests {
                 state_root: root.path().to_path_buf(),
                 session_store: None,
                 config_file: None,
+                config_context: None,
+                model_profile: None,
                 session_id: session_id.to_string(),
             }
         );
     }
 
     #[test]
-    fn only_a_single_override_free_file_reproduces_configuration() {
+    fn commands_get_only_a_single_absolute_file() {
         let launch = |files: &[&str], inline_overrides| bcode_config::ConfigLaunchContext {
             config_files: files.iter().map(PathBuf::from).collect(),
             inline_overrides,
@@ -239,14 +275,14 @@ mod tests {
             recovery_sources: None,
         };
         assert_eq!(
-            reproducible_config_file(&launch(&["/a.toml"], false)),
+            session_config_file(&launch(&["/a.toml"], false)),
             Some(Path::new("/a.toml"))
         );
-        assert_eq!(reproducible_config_file(&launch(&["/a.toml"], true)), None);
+        assert_eq!(session_config_file(&launch(&["/a.toml"], true)), None);
         assert_eq!(
-            reproducible_config_file(&launch(&["/a.toml", "/b.toml"], false)),
+            session_config_file(&launch(&["/a.toml", "/b.toml"], false)),
             None
         );
-        assert_eq!(reproducible_config_file(&launch(&["a.toml"], false)), None);
+        assert_eq!(session_config_file(&launch(&["a.toml"], false)), None);
     }
 }

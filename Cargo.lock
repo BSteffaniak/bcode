@@ -2399,6 +2399,7 @@ name = "bcode_codex_harness_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
  "base64 0.22.1",
+ "bcode_config_layers",
  "bcode_harness_models",
  "bcode_machine_models",
  "bcode_model_provider_runtime",

@@ -68,10 +68,16 @@ pub struct ToolBcodeRuntimeContext {
     /// `None` when its sessions are not stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_store: Option<std::path::PathBuf>,
-    /// Single explicit configuration file that faithfully reproduces the session's
-    /// configuration, when one exists.
+    /// The one configuration file that the session's client was started with, when there is one.
+    /// The client may have made choices beside it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_file: Option<std::path::PathBuf>,
+    /// Configuration context that the client chose by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_context: Option<String>,
+    /// Model profile that the client chose by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_profile: Option<String>,
     /// Session that owns the invocation.
     pub session_id: String,
 }

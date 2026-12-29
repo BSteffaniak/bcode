@@ -422,10 +422,13 @@ removes too:
 * `ACTIONS_ID_TOKEN_REQUEST_TOKEN` and `ACTIONS_ID_TOKEN_REQUEST_URL`
 * `BCODE_IPC_ENDPOINT`, `BCODE_IPC_ENDPOINT_NAMESPACE`, `BCODE_DAEMON_LOG` and
   `BCODE_EXECUTABLE_DIGEST`
+* `BCODE_CONFIG`, `BCODE_CONFIG_TOML`, `BCODE_MODEL_PROFILE`, `BCODE_MODEL_PROVIDER`,
+  `BCODE_PROVIDER` and `BCODE_AUTH_PROFILE`, which chose the settings of whatever command started the
+  server; a `bcode` in a step uses your ordinary configuration, or the file that `env` names
 * those that an application which hosts Bcode registers
 * those in the configured `tools.shell.remove_env`
 
-A step that needs one of the first three groups names it in `inherit_env`; the value comes from the
+A step that needs one of the first four groups names it in `inherit_env`; the value comes from the
 environment and appears neither in the workflow nor in its run:
 
 ```toml

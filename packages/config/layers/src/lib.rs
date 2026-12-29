@@ -50,6 +50,19 @@ pub const BCODE_CONFIG_TOML_ENV: &str = "BCODE_CONFIG_TOML";
 /// text already has a `[model]` table.
 pub const BCODE_MODEL_PROFILE_ENV: &str = "BCODE_MODEL_PROFILE";
 
+/// The variables that choose configuration, a model or an account for one Bcode program.
+///
+/// A daemon has those of the client that started it, and serves others too. What it starts for a
+/// session must not inherit them, or a `bcode` in there would use the choice of another client.
+pub const SELECTION_VARIABLES: [&str; 6] = [
+    BCODE_CONFIG_ENV,
+    BCODE_CONFIG_TOML_ENV,
+    BCODE_MODEL_PROFILE_ENV,
+    "BCODE_MODEL_PROVIDER",
+    "BCODE_PROVIDER",
+    "BCODE_AUTH_PROFILE",
+];
+
 /// Source of environment-dependent config inputs.
 pub trait ConfigEnvironment {
     /// Return an environment variable value as UTF-8 text.

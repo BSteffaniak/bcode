@@ -853,13 +853,8 @@ fn config_override_from_matches(
             .expect("writing to string should not fail");
     }
     if let Some(context) = context {
-        use std::fmt::Write as _;
-        writeln!(
-            override_toml,
-            "\n[contexts]\nactive = {}",
-            toml::Value::String(context.clone())
-        )
-        .expect("writing to string should not fail");
+        override_toml.push('\n');
+        override_toml.push_str(&bcode_config::context_override_toml(context));
     }
     let mut overrides =
         bcode_config::ConfigLoadOverrides::from_env_with_cli(None, Some(override_toml));

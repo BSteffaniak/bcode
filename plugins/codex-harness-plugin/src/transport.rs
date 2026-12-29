@@ -94,6 +94,9 @@ impl Launch {
             .env_remove("CODEX_API_KEY")
             .env_remove("OPENAI_BASE_URL")
             .current_dir(&self.working_directory);
+        for name in bcode_config_layers::SELECTION_VARIABLES {
+            command.env_remove(name);
+        }
         command
     }
 }
@@ -797,6 +800,23 @@ fn read_frame(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>, CodexError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn codex_does_not_get_the_choices_of_whoever_started_the_daemon() {
+        let command = Launch {
+            executable: "/usr/bin/codex".into(),
+            codex_home: "/codex".into(),
+            working_directory: "/".into(),
+            ephemeral_credentials: false,
+            timeout: Duration::from_secs(1),
+            developer_instructions: None,
+        }
+        .command();
+        for name in ["BCODE_CONFIG", "BCODE_CONFIG_TOML", "BCODE_MODEL_PROFILE"] {
+            let removed =
+                |(key, value): (&std::ffi::OsStr, Option<_>)| key == name && value.is_none();
+            assert!(command.get_envs().any(removed), "{name}");
+        }
+    }
     #[test]
     fn frame_bounds_and_truncated_eof_are_not_success() {
         assert!(read_frame(&mut &b"{}\n"[..]).unwrap().is_some());

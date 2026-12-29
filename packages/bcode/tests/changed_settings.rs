@@ -85,6 +85,10 @@ mode = "off"
 
 [model.settings]
 fake_turn_delay_ms = "{}"
+fake_prompt_tool_directives = "true"
+
+[agent.build.permission.command]
+"*" = "allow"
 
 [model.profiles.quick]
 provider_plugin_id = "bcode.fake-provider"
@@ -92,6 +96,7 @@ model_id = "fake-echo"
 
 [model.profiles.quick.settings]
 fake_turn_delay_ms = "0"
+fake_prompt_tool_directives = "true"
 
 [model.profiles.ci]
 provider_plugin_id = "bcode.fake-provider"
@@ -133,6 +138,7 @@ mode = "off"
 
 [contexts.entries.quick.model.settings]
 fake_turn_delay_ms = "0"
+fake_prompt_tool_directives = "true"
 
 [contexts.entries.other.model]
 provider_plugin_id = "other.provider"
@@ -482,7 +488,7 @@ fn a_single_run_reports_a_failure_instead_of_trying_again() {
     let options = ["--profile", "overloaded"];
     let trying = fixture.start_session_with(&options, "first");
     let deadline = Instant::now() + PATIENCE;
-    while !fixture.history(&trying).contains("matched retry policy") {
+    while !fixture.history(&trying).contains("Retrying automatically") {
         assert!(Instant::now() < deadline, "{}", fixture.history(&trying));
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -542,4 +548,70 @@ fn the_github_action_gets_an_answer() {
     assert!(output.status.success(), "{result}{diagnostics}");
     let result: Value = serde_json::from_str(&result).unwrap();
     assert_eq!(result["outcome"], "completed", "{result}{diagnostics}");
+}
+
+/// One daemon serves clients of different files, and has the variables of the one that started it.
+#[test]
+fn commands_of_a_session_get_the_settings_of_its_own_client() {
+    let mut fixture = Fixture::new(0);
+    fixture.write_settings(r#", "bcode.shell""#);
+    let first = fixture.config.clone();
+    let directory = fixture.root.path().join("config/bcode");
+    std::fs::create_dir_all(&directory).unwrap();
+    let second = directory.join("second.toml");
+    let mut other = std::fs::read_to_string(&first).unwrap();
+    other.push_str("\n[agent.build.tools]\nquestion = false\n");
+    std::fs::write(&second, other).unwrap();
+
+    let show = r#"printf 'seen=%s|%s|%s.\n' "${BCODE_CONFIG##*/}" "$BCODE_MODEL_PROFILE" "${BCODE_CONFIG_TOML:+context}"; bcode session create && echo nested-$((40 + 2))"#;
+    let message = format!(
+        "tool-call shell.run {}",
+        serde_json::json!({ "command": show })
+    );
+    // The first of them starts the daemon.
+    for (config, inherited, options, expected) in [
+        (&first, Some("quick"), [].as_slice(), "bcode.toml|quick|."),
+        (&second, None, &[], "second.toml||."),
+        (
+            &second,
+            None,
+            &["--profile", "quick"],
+            "second.toml|quick|.",
+        ),
+        (
+            &second,
+            None,
+            &["--context", "quick"],
+            "second.toml||context.",
+        ),
+        (
+            &first,
+            None,
+            &[
+                "--config-only",
+                second.to_str().unwrap(),
+                "--profile",
+                "quick",
+            ],
+            "second.toml|quick|.",
+        ),
+    ] {
+        fixture.config.clone_from(config);
+        let mut command = fixture.command();
+        if let Some(profile) = inherited {
+            command.env("BCODE_MODEL_PROFILE", profile);
+        }
+        command
+            .args(options)
+            .args(["session", "start", &message, "--json"]);
+        let reply = reply_of(&command.output().unwrap());
+        assert!(reply.ok, "{options:?}: {}", reply.output);
+        let started: Value = serde_json::from_str(&reply.stdout).unwrap();
+        let session = started["session_id"].as_str().unwrap();
+        fixture.await_answer(session);
+        let history = fixture.history(session);
+        assert!(history.contains(&format!("seen={expected}")), "{history}");
+        // A `bcode` in there is served, so the daemon could check what it was given.
+        assert!(history.contains("nested-42"), "{history}");
+    }
 }

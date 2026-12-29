@@ -19,9 +19,10 @@ use thiserror::Error;
 pub use bcode_config_layers::{
     BCODE_CONFIG_ENV, BCODE_CONFIG_TOML_ENV, BCODE_MODEL_PROFILE_ENV, CompositionResolution,
     ConfigEnvironment, ConfigLoadOverrides, DEFAULT_CONFIG_FILE_NAME, ProcessConfigEnvironment,
-    default_config_paths, default_config_paths_from, default_config_paths_from_with_environment,
-    default_config_paths_with_environment, merge_config_values, model_profile_override_toml,
-    user_config_paths, user_state::SavedTuiAppearance,
+    SELECTION_VARIABLES, default_config_paths, default_config_paths_from,
+    default_config_paths_from_with_environment, default_config_paths_with_environment,
+    merge_config_values, model_profile_override_toml, user_config_paths,
+    user_state::SavedTuiAppearance,
 };
 pub mod shell_presentation;
 pub use shell_presentation::{
@@ -1094,6 +1095,15 @@ pub fn config_launch_context(cwd: &Path) -> ConfigLaunchContext {
             || overrides.cli_config_toml.is_some(),
         provider_config_directory: default_config_dir().join("providers"),
     }
+}
+
+/// Build a TOML override that selects a configuration context.
+#[must_use]
+pub fn context_override_toml(context: &str) -> String {
+    format!(
+        "[contexts]\nactive = {}\n",
+        toml::Value::String(context.to_owned())
+    )
 }
 
 /// Build a TOML override for worktree base ref.

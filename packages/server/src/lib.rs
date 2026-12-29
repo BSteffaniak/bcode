@@ -30120,9 +30120,7 @@ async fn invocation_service_host_context_with(
                 .sessions
                 .session_store_root()
                 .and_then(|root| std::path::absolute(root).ok()),
-            launch
-                .as_ref()
-                .and_then(bcode_cli::reproducible_config_file),
+            launch.as_ref(),
             session_id,
         ));
     }
@@ -52784,6 +52782,8 @@ library = "test"
                 state_root: root.path().join("state"),
                 session_store: state.sessions.session_store_root(),
                 config_file: None,
+                config_context: None,
+                model_profile: None,
                 session_id: session_id.to_string(),
             })
         );
