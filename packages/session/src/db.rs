@@ -83,7 +83,11 @@ use switchy::{
         Database, DatabaseError, DatabaseValue,
         query::{FilterableQuery, SortDirection},
     },
-    schema::{MigrationError, migration::MigrationSource, runner::MigrationRunner},
+    schema::{
+        MigrationError,
+        migration::MigrationSource,
+        runner::{ExecutionStrategy, MigrationRunner},
+    },
 };
 use thiserror::Error;
 
@@ -793,6 +797,22 @@ impl GlobalSessionDb {
                 reason: "global catalog is missing required table sessions".to_owned(),
             });
         }
+        Ok(catalog)
+    }
+
+    /// Open an existing catalog only to look at it. One of an earlier version is not migrated, but
+    /// must be able to be: the next ordinary open does that.
+    ///
+    /// # Errors
+    ///
+    /// * The catalog does not exist, cannot be opened, or has no sessions table
+    /// * An ordinary open could not migrate it, as when a migration was left in progress
+    pub(crate) async fn open_turso_for_diagnosis(path: &Path) -> SessionDbResult<Self> {
+        let catalog = Self::open_retired_turso_without_catalog_lock(path).await?;
+        global_migration_runner()
+            .with_strategy(ExecutionStrategy::DryRun)
+            .run(&**catalog.db)
+            .await?;
         Ok(catalog)
     }
 
@@ -6051,8 +6071,7 @@ async fn storage_writer_epoch_for(db: &dyn Database) -> SessionDbResult<u64> {
 /// Run the pending migrations of the catalog in one transaction, so that an interruption leaves it
 /// as it was. A catalog without any is not written.
 async fn run_global_migrations(db: &dyn Database) -> Result<(), MigrationError> {
-    let runner = MigrationRunner::new(Box::new(global_migrations()))
-        .with_table_name(GLOBAL_MIGRATIONS_TABLE.to_string());
+    let runner = global_migration_runner();
     if runner.plan(db).await?.is_empty() {
         return Ok(());
     }
@@ -6062,6 +6081,11 @@ async fn run_global_migrations(db: &dyn Database) -> Result<(), MigrationError> 
         return Err(error);
     }
     Ok(tx.commit().await?)
+}
+
+fn global_migration_runner() -> MigrationRunner<'static> {
+    MigrationRunner::new(Box::new(global_migrations()))
+        .with_table_name(GLOBAL_MIGRATIONS_TABLE.to_string())
 }
 
 /// Run the pending migrations of a session in `db`, which has to be a transaction: the runner makes

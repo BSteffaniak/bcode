@@ -239,7 +239,7 @@ pub async fn repair_catalog(
         Some(lease::acquire_catalog_lock(root)?)
     };
 
-    let initial_error = match validate_catalog_db(root).await {
+    let initial_error = match validate_catalog_db(root, options).await {
         Ok(()) => {
             report.status = RepairStatus::Ok;
             return Ok(report);
@@ -252,7 +252,7 @@ pub async fn repair_catalog(
         &db_path,
         &mut report,
         options,
-        || validate_catalog_db(root),
+        || validate_catalog_db(root, options),
         None,
         &initial_error,
     )
@@ -377,10 +377,17 @@ async fn validate_session_db(root: &Path, session_id: SessionId) -> Result<(), d
     Ok(())
 }
 
-async fn validate_catalog_db(root: &Path) -> Result<(), db::SessionDbError> {
-    let catalog =
-        db::GlobalSessionDb::open_turso_without_catalog_lock(&db::global_catalog_db_path(root))
-            .await?;
+async fn validate_catalog_db(
+    root: &Path,
+    options: RepairOptions,
+) -> Result<(), db::SessionDbError> {
+    let path = db::global_catalog_db_path(root);
+    // A dry run has no lock and changes nothing, so it does not migrate.
+    let catalog = if options.dry_run {
+        db::GlobalSessionDb::open_turso_for_diagnosis(&path).await?
+    } else {
+        db::GlobalSessionDb::open_turso_without_catalog_lock(&path).await?
+    };
     let _ = catalog.list_sessions().await?;
     Ok(())
 }

@@ -8,6 +8,8 @@ use switchy::database::{
     schema::{Column, DataType, alter_table, create_table, drop_index, drop_table},
 };
 
+use crate::repair::RepairStatus;
+
 use super::{GlobalSessionDb, SessionDb, SessionStorageCompatibility, global_catalog_db_path};
 
 const CATALOG_RECORDS: &str = "__bcode_global_migrations";
@@ -155,6 +157,51 @@ async fn an_earlier_catalog_gets_all_pending_migrations_or_none() {
     let lock = format!("{CATALOG_RECORDS}_lock");
     assert!(!db.table_exists(&lock).await.unwrap());
     assert_eq!(record_count(db).await, count);
+}
+
+#[tokio::test]
+async fn the_doctor_changes_nothing_in_an_earlier_catalog() {
+    let root = tempfile::tempdir().unwrap();
+    let path = global_catalog_db_path(root.path());
+    let files = || {
+        let mut names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        (names, bytes(&path))
+    };
+    let catalog = GlobalSessionDb::open_turso_in_root(root.path())
+        .await
+        .unwrap();
+    to_earlier_catalog(catalog.database()).await;
+    drop(catalog);
+    let before = files();
+
+    let report = crate::repair::doctor_catalog(root.path()).await.unwrap();
+    assert_eq!(report.status, RepairStatus::Ok, "{report:?}");
+    let is_unchanged = files() == before;
+    assert!(is_unchanged);
+
+    // An open can't go on from a migration that was left in progress, which the doctor tells.
+    let catalog = GlobalSessionDb::open_turso_without_catalog_lock(&path)
+        .await
+        .unwrap();
+    let db = catalog.database();
+    db.update(CATALOG_RECORDS)
+        .value("status", "in_progress")
+        .where_eq("id", LATER_CATALOG_MIGRATIONS[2])
+        .execute(db)
+        .await
+        .unwrap();
+    drop(catalog);
+    let before = files();
+    let report = crate::repair::doctor_catalog(root.path()).await.unwrap();
+    assert_eq!(report.status, RepairStatus::ManualRequired);
+    let error = report.final_error.unwrap();
+    assert!(error.contains(LATER_CATALOG_MIGRATIONS[2]), "{error}");
+    let is_unchanged = files() == before;
+    assert!(is_unchanged);
 }
 
 #[tokio::test]
