@@ -379,12 +379,41 @@ impl Keys {
 }
 
 /// A key that one request gets.
+///
+/// Others leave a key alone that rested and is tried again. When that ends without telling anything
+/// about the key, also as the machine goes away, the next request may try it.
 pub struct Turn {
     /// The credential.
     pub access: SharedAccess,
     name: String,
     refusals: u32,
     was_resting: bool,
+    trial: Option<Trial>,
+}
+
+struct Trial {
+    keys: Keys,
+    begun: u64,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let Some(Trial { keys, begun }) = &self.trial else {
+            return;
+        };
+        let mut resting = keys.inner.choice.rests.lock();
+        if let Some(rest) = (resting.get_mut(&keys.inner.api))
+            .and_then(|of_api| of_api.get_mut(&self.name))
+            // Otherwise it was refused since, or another request tries it.
+            .filter(|rest| {
+                rest.refusals == self.refusals
+                    && rest.cooldown_until_unix == begun.saturating_add(TRIAL_SECONDS)
+            })
+        {
+            rest.cooldown_until_unix = *begun;
+        }
+        drop(resting);
+    }
 }
 
 /// The keys for one request.
@@ -419,10 +448,15 @@ impl Turns<'_> {
         self.tried.insert(index);
         let (name, access) = &usable[index];
         let mut refusals = 0;
+        let mut trial = None;
         if let Some(rest) = of_api.get_mut(name) {
             refusals = rest.refusals;
             if free.is_some() {
                 rest.cooldown_until_unix = now.saturating_add(TRIAL_SECONDS);
+                trial = Some(Trial {
+                    keys: self.keys.clone(),
+                    begun: now,
+                });
             }
         }
         drop(resting);
@@ -431,6 +465,7 @@ impl Turns<'_> {
             name: name.clone(),
             refusals,
             was_resting: free.is_none(),
+            trial,
         })
     }
 }
@@ -478,6 +513,43 @@ mod tests {
         assert!(!until(day("2027-01-01T00:00:00Z")).is_over(now));
         assert!(until(day("2027-02-01T00:00:00Z")).is_over(now));
         assert!(until(now).is_over(now));
+    }
+
+    #[test]
+    fn a_trial_that_tells_nothing_ends_at_once() {
+        struct Unused;
+        impl crate::shared_access::Renewer for Unused {
+            fn renew(&self, _refused: Option<String>) -> crate::shared_access::Renewal {
+                Box::pin(async { Err(crate::shared_access::RenewError::Unavailable) })
+            }
+        }
+        let key = |name: &str| {
+            let access = crate::shared_access::AccessToken {
+                token: String::new(),
+                expires_at: 0,
+            };
+            (name.to_owned(), SharedAccess::new(access, Unused, || 0))
+        };
+        let keys = Keys::new("ai".into(), ["a", "b"].map(key).into(), Choice::default());
+        let next = |now| keys.turns().next(now).expect("a key");
+        keys.rest(&next(1000), Refused::key_ended("refused"), 1000);
+        assert_eq!(next(1299).name, "b");
+        let trial = next(1300);
+        assert_eq!(trial.name, "a");
+        // Others wait for what it tells.
+        assert_eq!(next(1301).name, "b");
+        drop(trial);
+        let trial = next(1302);
+        assert_eq!(trial.name, "a");
+        // One that takes long does not end the trial of another.
+        let later = next(1362);
+        assert_eq!(later.name, "a");
+        drop(trial);
+        assert_eq!(next(1363).name, "b");
+        keys.rest(&later, Refused::key_ended("refused"), 1364);
+        drop(later);
+        assert_eq!(next(1365).name, "b");
+        assert_eq!(next(1364 + 600).name, "a");
     }
 
     #[test]
