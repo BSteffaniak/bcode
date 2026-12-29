@@ -26,6 +26,8 @@ const LONGEST_PAUSE_SECONDS: u64 = 6 * 60 * 60;
 const TRIAL_SECONDS: u64 = 60;
 /// A limit that is said to end with the month may still be there just after it.
 const MONTH_BEGINS_SECONDS: u64 = 60 * 60;
+/// No rest is longer, so one that seems to be comes from a clock that was wrong.
+const LONGEST_REST_SECONDS: u64 = 32 * 24 * 60 * 60;
 
 /// Why a key is not used now.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -36,6 +38,12 @@ struct Rest {
     ended: bool,
     /// How often in a row it was refused.
     refusals: u32,
+}
+
+impl Rest {
+    const fn is_over(&self, now: u64) -> bool {
+        self.cooldown_until_unix <= now || self.cooldown_until_unix - now > LONGEST_REST_SECONDS
+    }
 }
 
 type ByKey = BTreeMap<String, Rest>;
@@ -326,8 +334,7 @@ impl Keys {
         let usable = self.usable().len();
         let mut is_first = true;
         let look = |(index, (name, _)): (usize, &(String, SharedAccess))| {
-            let rest = (of_api.and_then(|keys| keys.get(name)))
-                .filter(|rest| rest.cooldown_until_unix > now);
+            let rest = (of_api.and_then(|keys| keys.get(name))).filter(|rest| !rest.is_over(now));
             let state = if index >= usable {
                 KeyState::Off
             } else if rest.is_some() {
@@ -386,8 +393,7 @@ impl Turns<'_> {
         let mut resting = inner.choice.rests.lock();
         let of_api = resting.entry(inner.api.clone()).or_default();
         let rest = |index: usize| of_api.get(&usable[index].0);
-        let is_free =
-            |index: &usize| rest(*index).is_none_or(|rest| rest.cooldown_until_unix <= now);
+        let is_free = |index: &usize| rest(*index).is_none_or(|rest| rest.is_over(now));
         let free = left.iter().copied().find(is_free);
         self.is_over = free.is_none();
         let index = free
@@ -444,6 +450,20 @@ mod tests {
     fn pauses_grow_up_to_a_limit() {
         assert_eq!([0, 1, 2].map(pause), [300, 600, 1200]);
         assert_eq!([7, 100, u32::MAX].map(pause), [LONGEST_PAUSE_SECONDS; 3]);
+    }
+
+    #[test]
+    fn a_rest_from_a_clock_that_was_wrong_is_over() {
+        let now = day("2026-12-01T00:00:00Z");
+        let until = |cooldown_until_unix| Rest {
+            cooldown_until_unix,
+            reason: String::new(),
+            ended: false,
+            refusals: 1,
+        };
+        assert!(!until(day("2027-01-01T00:00:00Z")).is_over(now));
+        assert!(until(day("2027-02-01T00:00:00Z")).is_over(now));
+        assert!(until(now).is_over(now));
     }
 
     #[test]
