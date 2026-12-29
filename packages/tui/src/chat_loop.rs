@@ -6216,6 +6216,19 @@ pub fn resend_retained_native(
     true
 }
 
+/// Whether `error` shows that this view of an agent's conversation has no daemon any more, or no
+/// longer the right one. The stream of events tells the same, sooner or later: the conversation is
+/// attached again either way.
+fn lost_the_daemon(chat: &mut ActiveChat, error: &ClientError) -> bool {
+    use super::app::ManagedExitRequest::{Reattach, Recover};
+    if super::managed_controls::is_stale_owner(error) {
+        chat.app.request_managed_exit(Recover);
+    } else if error.is_daemon_unavailable() || error.is_daemon_stopped() {
+        chat.app.request_managed_exit(Reattach);
+    }
+    matches!(chat.app.managed_exit_request(), Some(Reattach | Recover))
+}
+
 /// Automatic resends of one native submission whose delivery could not be confirmed.
 const MAX_NATIVE_RESENDS: u8 = 3;
 
@@ -6318,6 +6331,11 @@ fn apply_submit_message_result(
                 ),
             }
             ensure_session_stream_after_foreground_wake(chat);
+        }
+        Err(error) if chat.app.awaits(submission_id) && lost_the_daemon(chat, &error) => {
+            // It stays the one on its way, with the later ones behind it. The next view finds out
+            // what became of it.
+            tracing::warn!(target: "bcode_tui", submission_id = %submission_id.0, %error, "the daemon was lost while a message was sent");
         }
         Err(error) => {
             // An error can follow durable acceptance: retain identity and do not stage a duplicate.
