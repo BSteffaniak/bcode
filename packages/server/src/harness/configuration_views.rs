@@ -292,9 +292,10 @@ pub enum ConfigurationRefusal {
          shows them"
     )]
     Changed,
-    /// A layer lies where this daemon does not read for others.
+    /// A layer or a shared pool file lies where this daemon does not read for others.
     #[error(
-        "a configuration file of this command lies outside your Bcode configuration directory, or \
+        "a configuration file of this command, or a file with shared account pools that it names, \
+         lies outside your Bcode configuration directory, or \
          links out of its project. The running Bcode server reads such files only if it was \
          started with them. Move the file into that directory, or end the server once it has no \
          work with `bcode server stop-if-idle` and repeat the command. A server of its own beside \
@@ -314,13 +315,14 @@ pub enum ConfigurationRefusal {
          configuration directory and name it in BCODE_CONFIG"
     )]
     Inline,
-    /// This daemon has no sources of its own to compare with.
+    /// This daemon has no sources of its own to compare with, for whatever reason.
     #[error(
-        "the running Bcode server was started with settings that are in no file, such as those in \
-         BCODE_CONFIG_TOML, and serves no others. End it once it has no work with `bcode server \
-         stop-if-idle`, and repeat the command"
+        "the running Bcode server serves only the settings that it was started with: it could not \
+         trace them to files then, for example because some came from BCODE_CONFIG_TOML or a file \
+         could not be read. End it once it has no work with `bcode server stop-if-idle`, and \
+         repeat the command"
     )]
-    ServerInline,
+    NoServerSources,
     /// The settings select other plugins than this daemon loaded.
     #[error(
         "the settings of this command select other plugins than the running Bcode server has \
@@ -428,7 +430,7 @@ fn verify_changed_config(
         .ok_or_else(|| {
             rejected(
                 "daemon_source_authority_unavailable",
-                ConfigurationRefusal::ServerInline.into(),
+                ConfigurationRefusal::NoServerSources.into(),
             )
         })?
         .verify_workspace(config, sources)
