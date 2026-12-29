@@ -17,6 +17,7 @@ use super::invalidation::{InvalidationKey, TemporalRegistry};
 use super::session_flow::ActiveChat;
 use bcode_page_models::contract::client::ServeEndpoint as PageServeEndpoint;
 use bcode_plugin_sdk::tui::portable::VisualEventOutcome;
+use bcode_tui_transcript::units::UnitKey;
 
 /// Told when an agent has started that the user no longer waits for.
 const LEFT_AGENT_READY: &str = "The agent that you chose is ready. Open it from Sessions.";
@@ -322,6 +323,10 @@ pub struct BcodeRuntimeModel {
     /// Last successfully committed logical content-selection scene.
     pub committed_selection: bmux_tui::selection::SelectionScene,
     committed_visual_targets: Vec<(bmux_tui::geometry::Rect, String)>,
+    /// The unit that shows each committed target.
+    visual_units: Vec<(String, UnitKey)>,
+    /// What is shown now in place of the content that has the focus or that input is still for.
+    replaced_visuals: BTreeMap<String, String>,
     /// Canonical plain-text export for the current logical selection.
     pub selected_plain_text: Option<String>,
     /// Last successfully committed terminal frame area.
@@ -1284,6 +1289,42 @@ impl BcodeRuntimeModel {
         Some(super::invalidation::UiInvalidation::Structural)
     }
 
+    /// Keep the focus on the content that has it while its card is on the screen. The rows of a
+    /// running command get new identities with each output, also with the echo of what is typed.
+    fn follow_focused_visual(&mut self) {
+        let units = self.transcript_host.committed_visual_units();
+        let before = std::mem::replace(&mut self.visual_units, units);
+        let units = &self.visual_units;
+        let find = |units: &[(String, UnitKey)], identity: &String| {
+            let mut units = units.iter();
+            units.find(|(known, _)| known == identity).cloned()
+        };
+        let asked = self.visual_input.asked.values();
+        // An answer may come later, for content that was replaced several times by then.
+        let referenced = asked
+            .flat_map(|asked| std::iter::once(&asked.identity).chain(&asked.focus))
+            .chain(&self.focused_visual);
+        self.replaced_visuals = referenced
+            .filter_map(|identity| {
+                let last = self.replaced_visuals.get(identity).unwrap_or(identity);
+                let now = find(units, last).or_else(|| {
+                    // What is new in the same unit took its place.
+                    let (_, unit) = find(&before, last)?;
+                    let mut shown = units.iter().filter(|(_, shown)| *shown == unit);
+                    let new = shown.find(|(shown, _)| find(&before, shown).is_none());
+                    new.cloned()
+                });
+                Some((identity.clone(), now?.0))
+            })
+            .collect();
+        self.focused_visual = self.focused_visual.take().and_then(|focused| {
+            let now = self.replaced_visuals.get(&focused)?;
+            let mut targets = self.committed_visual_targets.iter();
+            let visible = targets.any(|(_, identity)| identity == now);
+            visible.then(|| now.clone())
+        });
+    }
+
     /// Whether the host has a use of its own for `event`, unless it is typed into an invocation.
     fn is_visual_input_only(&self, event: &Event) -> bool {
         match event {
@@ -1628,6 +1669,8 @@ impl BcodeRuntimeModel {
             monitor_click: None,
             committed_selection: bmux_tui::selection::SelectionScene::new(),
             committed_visual_targets: Vec::new(),
+            visual_units: Vec::new(),
+            replaced_visuals: BTreeMap::new(),
             selected_plain_text: None,
             committed_area: bmux_tui::geometry::Rect::new(0, 0, 0, 0),
             focused_input_owner: None,
@@ -5384,14 +5427,7 @@ fn commit_root_presentation<W: std::io::Write>(
     if let Some(presentation) = program.chat.app.plugin_presentation() {
         program.transcript_host.sync_content_positions(presentation);
     }
-    if program.focused_visual.as_ref().is_some_and(|focused| {
-        !program
-            .committed_visual_targets
-            .iter()
-            .any(|(_, identity)| identity == focused)
-    }) {
-        program.focused_visual = None;
-    }
+    program.follow_focused_visual();
     program.committed_area = terminal.area();
     if matches!(
         program.focused_input_owner,
@@ -8861,6 +8897,54 @@ mod tests {
             let _ = ready.take();
             let event = RuntimeEvent::Message(super::BcodeRuntimeMessage::FrontendReady);
             Program::update(model, event).expect("update");
+        }
+    }
+
+    /// A command that shows what is typed into it, and asks for more, keeps the focus.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_command_that_shows_more_keeps_the_focus_bundled_and_installed() {
+        use bmux_tui_runtime::{Presenter, Program, RuntimeEvent, TimerId};
+        for installed in [false, true] {
+            let mut daemon = super::super::chat_loop::typed_input_tests::typed_input_daemon(3);
+            let (mut model, [_, (_, first)]) = two_typed_into(
+                &daemon.client,
+                super::super::plugin_tui::tests::cards::shell(installed),
+            )
+            .await;
+            let outputs = ["city? ", "a", "\r\nstreet? "];
+            let recording =
+                super::super::plugin_tui::tests::cards::recording_of("second-call", &outputs);
+            let mut bytes = Vec::new();
+            let area = bmux_tui::geometry::Rect::new(0, 0, 60, 40);
+            let mut terminal = bmux_tui::terminal::Terminal::new(&mut bytes, area);
+            for (key, shown) in [("a", 1), ("enter", 2)] {
+                press(&mut model, key);
+                settle_cards(&mut model).await;
+                deliver_recording(&model, &recording[shown]);
+                for _ in 0..3 {
+                    let timer = RuntimeEvent::Timer(TimerId::new("bcode.transcript_v2"));
+                    Program::update(&mut model, timer).unwrap();
+                    settle_cards(&mut model).await;
+                    model.presentation_damage = bmux_tui::damage::Damage::Full;
+                    let report = super::bcode_runtime_presenter(&mut terminal)
+                        .present(&mut model)
+                        .unwrap();
+                    let _ = model.presentation_committed(report);
+                }
+                let targets = &model.committed_visual_targets;
+                assert!(
+                    targets.iter().all(|(_, identity)| *identity != first),
+                    "new output has new rows"
+                );
+                let focused = model.focused_visual.as_ref().expect("still typed into");
+                assert!(targets.iter().any(|(_, identity)| identity == focused));
+            }
+            press(&mut model, "b");
+            settle_cards(&mut model).await;
+            assert_eq!(daemon.texts().await, ["a", "\r", "b"]);
+            assert_eq!(model.chat.app.composer().text(), "");
+            drop(model);
         }
     }
 

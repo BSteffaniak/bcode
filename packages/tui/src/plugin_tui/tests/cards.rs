@@ -388,15 +388,21 @@ async fn git_cards_look_the_same_bundled_and_installed() {
 
 /// The recording of a command that shows `output` and ends, in two parts.
 pub fn recording(call: &str, output: &str) -> [PluginTuiArtifactChunk; 2] {
+    let [started, ended] = <[_; 2]>::try_from(recording_of(call, &[output])).unwrap();
+    [started, ended]
+}
+
+/// The recording of a command that shows `outputs` one after the other and ends: a part for each,
+/// and one for the end.
+pub fn recording_of(call: &str, outputs: &[&str]) -> Vec<PluginTuiArtifactChunk> {
     let root = tempfile::tempdir().unwrap();
-    // The bytes of a finished recording, and how many there were at its start.
-    let recorded = |output: &[u8]| {
+    let recorded = |outputs: &[&str]| {
         let path = root.path().join("command.bcsr");
         let mut writer =
             bcode_shell_plugin::recording::ShellRecordingWriter::create(&path, 80, 24).unwrap();
         let start = std::fs::metadata(path.with_extension("shell-recording.partial"));
-        if !output.is_empty() {
-            writer.write_replay_output(1, output).unwrap();
+        for output in outputs.iter().filter(|output| !output.is_empty()) {
+            writer.write_replay_output(1, output.as_bytes()).unwrap();
         }
         writer.finish(2, Some(0), None, false, false).unwrap();
         (
@@ -404,12 +410,15 @@ pub fn recording(call: &str, output: &str) -> [PluginTuiArtifactChunk; 2] {
             usize::try_from(start.unwrap().len()).unwrap(),
         )
     };
-    let (empty, start) = recorded(b"");
-    let (bytes, _) = recorded(output.as_bytes());
-    let split = bytes.len() - (empty.len() - start);
-    let running = u64::try_from(split).unwrap();
-    [(0, &bytes[..split]), (running, &bytes[split..])].map(|(offset, part)| {
-        let total_bytes = offset + u64::try_from(part.len()).unwrap();
+    let (empty, start) = recorded(&[]);
+    let (bytes, _) = recorded(outputs);
+    let ends = (1..=outputs.len())
+        .map(|shown| recorded(&outputs[..shown]).0.len() - (empty.len() - start))
+        .chain([bytes.len()]);
+    let mut from = 0;
+    ends.map(|end| {
+        let offset = std::mem::replace(&mut from, end);
+        let total_bytes = u64::try_from(end).unwrap();
         PluginTuiArtifactChunk {
             tool_call_id: call.to_owned(),
             artifact_id: "recording".to_owned(),
@@ -418,13 +427,14 @@ pub fn recording(call: &str, output: &str) -> [PluginTuiArtifactChunk; 2] {
             schema: "bcode.tool.request.shell.run".to_owned(),
             schema_version: 1,
             content_type: Some("application/x-bcode-shell-recording; version=3".to_owned()),
-            offset,
+            offset: u64::try_from(offset).unwrap(),
             total_bytes,
             revision: total_bytes,
-            finalized: offset > 0,
-            bytes: part.to_vec(),
+            finalized: end == bytes.len(),
+            bytes: bytes[offset..end].to_vec(),
         }
     })
+    .collect()
 }
 
 fn command(text: &str) -> serde_json::Value {

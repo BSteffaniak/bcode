@@ -288,6 +288,18 @@ impl TranscriptV2Host {
             .collect()
     }
 
+    /// The identities of [`Self::committed_visual_targets`], each with the unit that shows it, from
+    /// top to bottom. An identity may name one state of the content; the unit stays the same.
+    pub fn committed_visual_units(&self) -> Vec<(String, UnitKey)> {
+        self.presented_content_targets()
+            .into_iter()
+            .filter_map(|target| match target.kind {
+                ContentTargetKind::PluginVisual { identity } => Some((identity, target.unit)),
+                ContentTargetKind::ShellScreen { .. } => None,
+            })
+            .collect()
+    }
+
     /// Hand the presented frame's reading position to the plugin presentation (E3): retain the
     /// plugin content position the reader is anchored on across reflow, or clear every request
     /// while following the latest content. A request is sent only when it changed.
