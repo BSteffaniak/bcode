@@ -60,6 +60,17 @@ impl LogReader for TestReader {
 const HEAD: &str =
     "{\"at\":\"2026-05-22T20:57:13.970Z\",\"cwd\":\"/tmp/a\"}\n{\"say\":\"hello\"}\n";
 
+/// What an importer that was just loaded finds.
+fn discover_all(
+    settings: &Settings,
+    request: &DiscoverImportableSessionsRequest,
+) -> Result<
+    bcode_session_import::DiscoverImportableSessionsResponse,
+    bcode_session_import::ImportFailure,
+> {
+    Discovery::default().discover::<TestLog>(settings, request, || false)
+}
+
 struct Logs {
     directory: tempfile::TempDir,
 }
@@ -91,7 +102,7 @@ impl Logs {
     }
 
     fn found(&self) -> Vec<bcode_session_import::ImportableSessionSummary> {
-        discover::<TestLog>(
+        discover_all(
             &self.settings(),
             &DiscoverImportableSessionsRequest::default(),
         )
@@ -298,10 +309,7 @@ fn a_disabled_or_missing_source_has_no_sessions() {
         include_diagnostics: true,
         ..Default::default()
     };
-    assert_eq!(
-        discover::<TestLog>(&settings, &request).unwrap().sessions,
-        []
-    );
+    assert_eq!(discover_all(&settings, &request).unwrap().sessions, []);
     let refused = load::<TestLog>(
         &settings,
         &LoadImportableSessionRequest {
@@ -315,12 +323,12 @@ fn a_disabled_or_missing_source_has_no_sessions() {
     settings.enabled = true;
     settings.roots = vec![logs.directory.path().join("missing")];
     assert_eq!(
-        discover::<TestLog>(&settings, &DiscoverImportableSessionsRequest::default())
+        discover_all(&settings, &DiscoverImportableSessionsRequest::default())
             .unwrap()
             .sessions,
         []
     );
-    let rows = discover::<TestLog>(&settings, &request).unwrap().sessions;
+    let rows = discover_all(&settings, &request).unwrap().sessions;
     assert_eq!(rows[0].status, ImportableSessionStatus::Diagnostic);
     assert_eq!(rows[0].warnings[0].code, "missing_path");
 }
@@ -335,14 +343,14 @@ fn an_unreadable_root_is_reported_and_the_others_are_read() {
     let mut settings = logs.settings();
     settings.roots.insert(0, broken.clone());
     let request = DiscoverImportableSessionsRequest::default();
-    let found = discover::<TestLog>(&settings, &request).unwrap().sessions;
+    let found = discover_all(&settings, &request).unwrap().sessions;
     assert_eq!(found.len(), 2);
     assert_eq!(found[0].external_session_id, "a");
     assert_eq!(found[1].status, ImportableSessionStatus::Unavailable);
     assert_eq!(found[1].warnings[0].code, "scan_failed");
 
     settings.roots = vec![broken];
-    let failure = discover::<TestLog>(&settings, &request).unwrap_err();
+    let failure = discover_all(&settings, &request).unwrap_err();
     assert_eq!(failure.code, "discover_failed");
 }
 
@@ -357,10 +365,89 @@ fn discovery_filters_by_directory_and_leaves_out_logs_without_conversation() {
         working_directory: Some("/tmp/b".to_owned()),
         ..Default::default()
     };
-    let found = discover::<TestLog>(&logs.settings(), &request)
-        .unwrap()
-        .sessions;
+    let found = discover_all(&logs.settings(), &request).unwrap().sessions;
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].external_session_id, "b");
     assert_eq!(logs.found().len(), 2);
+}
+
+/// The titles that `discovery` finds in `/tmp/a`, newest first.
+fn titles(discovery: &Discovery, logs: &Logs) -> Vec<String> {
+    let request = DiscoverImportableSessionsRequest {
+        working_directory: Some("/tmp/a".to_owned()),
+        ..DiscoverImportableSessionsRequest::default()
+    };
+    let found = discovery
+        .discover::<TestLog>(&logs.settings(), &request, || false)
+        .unwrap();
+    (found.sessions.into_iter())
+        .filter_map(|session| session.title)
+        .collect()
+}
+
+/// Give a log another title without changing its size, and set its time.
+fn rewrite(logs: &Logs, name: &str, title: &str, seconds: u64) {
+    let path = logs.write(name, format!("{HEAD}{{\"title\":\"{title}\"}}\n"));
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+    (fs::File::options().write(true).open(path).unwrap())
+        .set_modified(time)
+        .unwrap();
+}
+
+#[test]
+fn a_log_is_read_again_only_after_it_changed() {
+    let logs = Logs::new();
+    let discovery = Discovery::default();
+    rewrite(&logs, "one.jsonl", "aaa", 1_000);
+    assert_eq!(titles(&discovery, &logs), ["aaa"]);
+    // Nobody could tell this change from none, so what was read before shows that nothing was
+    // read again.
+    rewrite(&logs, "one.jsonl", "bbb", 1_000);
+    assert_eq!(titles(&discovery, &logs), ["aaa"]);
+    rewrite(&logs, "one.jsonl", "ccc", 1_001);
+    assert_eq!(titles(&discovery, &logs), ["ccc"]);
+    rewrite(&logs, "one.jsonl", "longer", 1_001);
+    assert_eq!(titles(&discovery, &logs), ["longer"]);
+    fs::remove_file(logs.root().join("project/one.jsonl")).unwrap();
+    assert_eq!(titles(&discovery, &logs), [] as [String; 0]);
+}
+
+#[test]
+fn a_list_reads_the_newest_logs_and_the_next_one_goes_on() {
+    let logs = Logs::new();
+    let count = MAX_NEW_LOGS + 3;
+    for index in 0..count {
+        let seconds = 1_000 + u64::try_from(index).unwrap();
+        rewrite(
+            &logs,
+            &format!("{index}.jsonl"),
+            &index.to_string(),
+            seconds,
+        );
+    }
+    let newest_first: Vec<_> = (0..count).rev().map(|index| index.to_string()).collect();
+    let discovery = Discovery::default();
+    assert_eq!(titles(&discovery, &logs), newest_first[..MAX_NEW_LOGS]);
+    assert_eq!(titles(&discovery, &logs), newest_first);
+    // Who asks for the sessions of all directories did not open a list.
+    assert_eq!(logs.found().len(), count);
+}
+
+#[test]
+fn a_list_that_nobody_waits_for_ends_and_leaves_what_it_read() {
+    let logs = Logs::new();
+    rewrite(&logs, "new.jsonl", "new", 2_000);
+    rewrite(&logs, "old.jsonl", "old", 1_000);
+    let discovery = Discovery::default();
+    let asked = std::cell::Cell::new(0);
+    let ended = discovery.discover::<TestLog>(
+        &logs.settings(),
+        &DiscoverImportableSessionsRequest::default(),
+        || asked.replace(asked.get() + 1) == 1,
+    );
+    assert_eq!(ended.unwrap_err().code, "cancelled");
+    rewrite(&logs, "new.jsonl", "NEW", 2_000);
+    rewrite(&logs, "old.jsonl", "OLD", 1_000);
+    // Only the newest was read before.
+    assert_eq!(titles(&discovery, &logs), ["new", "OLD"]);
 }
