@@ -19,7 +19,7 @@
 use bcode_harness_models::{
     MANAGED_TOOL_BRIDGE_VERSION, MAX_MANAGED_TOOL_MESSAGE_BYTES, MAX_MANAGED_TOOL_QUEUE,
     ManagedToolAdvertisement, ManagedToolNameMap, ManagedToolOperation, ManagedToolOutcome,
-    ManagedToolQueueScope, ManagedToolRequest, ManagedToolResponse,
+    ManagedToolQueueScope, ManagedToolRequest, ManagedToolResponse, managed_tools_ended,
 };
 use bcode_plugin_sdk::harness::{ToolQueueSignal, ToolQueueWait};
 use serde_json::{Value, json};
@@ -332,11 +332,11 @@ impl Queue {
                     }),
                 ));
             }
-            (_, _) => {
+            (_, outcome) => {
                 pending.waiter.resolve(json_rpc_error(
                     &pending.rpc_id,
                     -32000,
-                    "Host tool denied, cancelled or uncertain; do not replay",
+                    outcome.without_result(),
                 ));
             }
         }
@@ -348,24 +348,27 @@ impl Queue {
         if self.scope.as_ref() != Some(scope) {
             return false;
         }
-        self.clear_bound_and_wake("Host tool grant revoked");
+        self.clear_bound_and_wake();
         true
     }
 
     /// Unconditionally unbind and wake every waiting request (used on session close/teardown).
     pub fn shutdown(&mut self) {
-        self.clear_bound_and_wake("Host tool grant revoked");
+        self.clear_bound_and_wake();
     }
 
-    fn clear_bound_and_wake(&mut self, message: &str) {
+    fn clear_bound_and_wake(&mut self) {
         self.scope = None;
         self.revoked = true;
         self.queued.clear();
         self.changed.notify();
         for pending in std::mem::take(&mut self.pending).into_values() {
-            pending
-                .waiter
-                .resolve(json_rpc_error(&pending.rpc_id, -32000, message));
+            let invoked = matches!(pending.operation, PendingOperation::Invoke { .. });
+            pending.waiter.resolve(json_rpc_error(
+                &pending.rpc_id,
+                -32000,
+                managed_tools_ended(invoked),
+            ));
         }
     }
 
@@ -591,7 +594,7 @@ impl Queue {
     fn enqueue_tools_call(&mut self, rpc_id: Value, params: &Value) -> EnqueueAction {
         let Some(scope) = self.scope.as_ref() else {
             let message = if self.revoked {
-                "Host tool grant revoked"
+                managed_tools_ended(false)
             } else {
                 "Host tool queue unavailable"
             };
@@ -1063,7 +1066,7 @@ fn dispatch_mcp_message(
                 return McpHttpReply::Json(json_rpc_error(
                     &rpc_id,
                     -32000,
-                    "Host tool grant revoked",
+                    managed_tools_ended(false),
                 ));
             }
             let action = {
@@ -1735,7 +1738,7 @@ mod tests {
         let (status, body) = client_thread.join().expect("join client");
         assert_eq!(status, 200);
         let resp: Value = serde_json::from_slice(&body).expect("json");
-        assert_eq!(resp["error"]["message"], "Host tool grant revoked");
+        assert_eq!(resp["error"]["message"], managed_tools_ended(false));
 
         // Dropping the server closes the loopback listener cleanly.
         drop(server);
@@ -2258,7 +2261,7 @@ mod tests {
             resp["error"]["message"]
                 .as_str()
                 .expect("error message")
-                .contains("denied")
+                .contains("Nothing was started")
         );
     }
 }

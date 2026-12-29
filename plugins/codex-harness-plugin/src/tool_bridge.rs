@@ -9,6 +9,7 @@ use bcode_harness_models::{
     MANAGED_TOOL_BRIDGE_VERSION, MAX_BRIDGED_TOOL_ADVERTISEMENTS, MAX_HARNESS_ID_BYTES,
     MAX_MANAGED_TOOL_QUEUE, ManagedToolAdvertisement, ManagedToolNameMap, ManagedToolOperation,
     ManagedToolOutcome, ManagedToolQueueScope, ManagedToolRequest, ManagedToolResponse,
+    managed_tools_ended,
 };
 use bcode_plugin_sdk::harness::{ToolQueueSignal, ToolQueueWait};
 use serde_json::{Value, json};
@@ -332,9 +333,9 @@ impl Queue {
             (_, ManagedToolOutcome::Failed { message }) => {
                 Ok(Some((pending.native_rpc_id, tool_result(&message, false))))
             }
-            (_, _) => Ok(Some((
+            (_, outcome) => Ok(Some((
                 pending.native_rpc_id,
-                tool_error("Host tool denied, cancelled or uncertain; do not replay"),
+                tool_error(outcome.without_result()),
             ))),
         }
     }
@@ -352,7 +353,13 @@ impl Queue {
         Some(
             std::mem::take(&mut self.pending)
                 .into_values()
-                .map(|pending| (pending.native_rpc_id, tool_error("Host tool grant revoked")))
+                .map(|pending| {
+                    let invoked = matches!(pending.operation, Operation::Invoke);
+                    (
+                        pending.native_rpc_id,
+                        tool_error(managed_tools_ended(invoked)),
+                    )
+                })
                 .collect(),
         )
     }
@@ -676,7 +683,7 @@ mod tests {
         assert_eq!(revoked.len(), MAX_MANAGED_TOOL_QUEUE);
         assert!(revoked.iter().all(|(_, value)| {
             value["success"] == false
-                && value["contentItems"][0]["text"] == "Host tool grant revoked"
+                && value["contentItems"][0]["text"] == managed_tools_ended(false)
         }));
         assert!(queue.scope().is_none());
         assert!(!queue.has_pending());

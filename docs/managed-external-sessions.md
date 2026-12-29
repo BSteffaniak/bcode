@@ -470,8 +470,17 @@ plugin direct execution authority, credentials, or synchronous daemon callbacks.
   (invalid arguments, an unknown delegation target) the host answers `Failed { message }` with
   the tool's own model-facing explanation, bounded like other reasons, and a tool the grant does
   not expose is named as unavailable. Each harness returns it as an ordinary error tool result,
-  so the agent can correct the call; nothing was approved, claimed or run. Policy denials,
-  stale scopes and uncertain outcomes still disclose nothing beyond their category.
+  so the agent can correct the call; nothing was approved, claimed or run. An unknown delegation
+  target is answered with the names that exist.
+* **How a call that has no result ended.** The agent reads which of these it was, and only the last
+  one may have had an effect:
+  * *Refused:* `Failed { message }` begins with "refused, and nothing was started" and gives the
+    reason that Bcode's own agent would read for the same call: the rule or setting, that a person
+    declined, or that [nobody is there to answer](permissions.md#agents-that-nobody-attends).
+    `Rejected` is a call that Bcode could not check, such as one with a stale scope. It says no more
+    than that, and that nothing was started.
+  * *Cancelled:* the turn or the session's access to the tools ended before the call began.
+  * *Uncertain:* the call may have taken effect, so the agent has to look before it repeats it.
 * **Delegated harness children.** When a parent session's tool call opens or continues its
   managed child (`harness.delegate`, `harness.continue`), the child's bridged tools are
   advertised and granted under the parent's *delegating authority*, a daemon-only caller
