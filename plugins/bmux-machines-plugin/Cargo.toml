@@ -15,14 +15,14 @@ crate-type = ["rlib"]
 
 [dependencies]
 bcode_machine_models = { workspace = true }
-bcode_plugin_sdk     = { workspace = true }
-bmux_plugin_sdk      = { workspace = true }
-clap                 = { workspace = true, features = ["derive", "std"] }
-serde                = { workspace = true, features = ["derive", "std"] }
-serde_json           = { workspace = true }
-sha2                 = { workspace = true }
-tempfile             = { workspace = true }
-tokio                = { workspace = true, features = [
+bcode_plugin_sdk = { workspace = true }
+bmux_plugin_sdk = { workspace = true }
+clap = { workspace = true, features = ["derive", "std"] }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = [
     "io-util",
     "macros",
     "process",
@@ -31,7 +31,7 @@ tokio                = { workspace = true, features = [
     "sync",
     "time",
 ] }
-uuid                 = { workspace = true, features = ["v4"] }
+uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix      = { workspace = true, features = ["process", "std", "termios"] }
