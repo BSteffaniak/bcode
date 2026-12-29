@@ -579,9 +579,15 @@ async fn native_catalog_config(
 }
 
 /// Whether `name` means the harness of `plugin_id`: its whole identity, or the readable end of it
-/// (`claude-code` for `bcode.claude-code`).
+/// (`claude-code` for `bcode.claude-code`), also without saying that it is a harness (`codex` for
+/// `bcode.codex-harness`).
 fn names_harness(name: &str, plugin_id: &str) -> bool {
-    name == plugin_id || plugin_id.rsplit(['.', '/', ':']).next() == Some(name)
+    let end = plugin_id
+        .rsplit(['.', '/', ':'])
+        .next()
+        .unwrap_or(plugin_id);
+    !name.is_empty()
+        && (name == plugin_id || name == end || end.strip_suffix("-harness") == Some(name))
 }
 
 /// The one of `found` that somebody means with `name`, or nothing when there is none.
@@ -944,6 +950,10 @@ mod tests {
         assert!(names_harness("example.native", "example.native"));
         assert!(!names_harness("example", "example.native"));
         assert!(!names_harness("", "example.native"));
+        assert!(names_harness("codex", "bcode.codex-harness"));
+        assert!(names_harness("codex-harness", "bcode.codex-harness"));
+        assert!(!names_harness("harness", "bcode.codex-harness"));
+        assert!(!names_harness("", "example.-harness"));
 
         let one_of = |found: &[&str]| {
             only("native", found.to_vec(), |name| (*name).to_owned())
