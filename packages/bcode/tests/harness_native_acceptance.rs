@@ -97,6 +97,7 @@ impl LiveCli {
                 "managed_session_conflict",
                 "managed_session_storage_unavailable",
                 "managed_session_stale_owner",
+                "managed_configuration_unavailable",
             ]
             .into_iter()
             .find(|code| diagnostic.contains(code))

@@ -104,6 +104,7 @@ def cli_failure(data, stage):
         "managed_session_uncertain", "managed_session_unavailable",
         "managed_session_deadline", "managed_session_unsupported",
         "managed_session_scope_mismatch", "managed_session_sensitive_transport_required",
+        "managed_configuration_unavailable",
     }
     phases = set()
     allowed_phases = {

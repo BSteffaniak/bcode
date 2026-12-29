@@ -3276,6 +3276,7 @@ fn terminal_probe_error(error: &bcode_client::ClientError) {
                 "error:managed_session_sensitive_transport_required"
             }
             "managed_session_unsupported" => "error:managed_session_unsupported",
+            "managed_configuration_unavailable" => "error:managed_configuration_unavailable",
             "managed_session_continue_issue_uncertain" => "error:continue_issue_uncertain",
             "managed_session_continue_delivery_uncertain" => "error:continue_delivery_uncertain",
             "managed_session_ack_stale" => "error:ack_stale",
