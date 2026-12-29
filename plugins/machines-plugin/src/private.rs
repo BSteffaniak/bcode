@@ -16,6 +16,9 @@ use std::{
 struct Meant {
     /// What the computer that is private is known by.
     id: String,
+    /// What else the user said yes to. One computer may be reached in several ways, by the network that
+    /// this one is in.
+    also: BTreeSet<String>,
     /// Those of later ones that are not, as the user said.
     not: BTreeSet<String>,
 }
@@ -74,14 +77,16 @@ pub fn settle(
     let another = || {
         Is::Another(format!(
             "{name} is another computer than the one that was called so when you named it private, \
-             so it does not count as private. `bcode machine setup {provider}/{name}` in a terminal \
+             or is reached in another way, so it does not count as private. `bcode machine setup {provider}/{name}` in a terminal \
              asks whether it is"
         ))
     };
     let known = read()?;
     let meant = known.get(provider).and_then(|names| names.get(name));
     let word = match meant {
-        Some(meant) if meant.id == identity => return Ok(Is::Private),
+        Some(meant) if meant.id == identity || meant.also.contains(identity) => {
+            return Ok(Is::Private);
+        }
         Some(meant) if meant.not.contains(identity) => return Ok(another()),
         Some(_) => ask(&format!("{provider}/{name}")),
         None => Word::Yes,
@@ -91,7 +96,11 @@ pub fn settle(
         Word::Yes => {
             note(provider, name, |meant| {
                 meant.not.remove(identity);
-                identity.clone_into(&mut meant.id);
+                if meant.id.is_empty() {
+                    identity.clone_into(&mut meant.id);
+                } else if meant.id != identity {
+                    meant.also.insert(identity.to_owned());
+                }
             })?;
             Ok(Is::Private)
         }
@@ -132,8 +141,8 @@ pub fn ask(name: &str) -> Word {
         return Word::Nobody;
     }
     eprint!(
-        "Your settings call {name} private, but that was another computer. Can nobody but you get at \
-         this one either? Sign-ins may be copied there then. [y/N] "
+        "Your settings call {name} private, but that was another computer or another way to it. Can \
+         nobody but you get at this one either? Sign-ins may be copied there then. [y/N] "
     );
     let mut line = String::new();
     if std::io::stdin().read_line(&mut line).is_err() {
@@ -173,7 +182,10 @@ mod tests {
         // It is asked again when the user sets it up.
         ask_again("bmux", "desk", "friend").expect("forgotten");
         assert_eq!(is("friend", "desk", Some(Word::Yes)), Is::Private);
-        assert!(not(is("mine", "desk", Some(Word::Nobody))));
+        // The first one stays private, as the user said so of both. A third one is asked for.
+        assert_eq!(is("mine", "desk", None), Is::Private);
+        assert_eq!(is("friend", "desk", None), Is::Private);
+        assert!(not(is("third", "desk", Some(Word::Nobody))));
         // The same name at another provider is one more computer.
         let ssh = settle(&named, "ssh", ("desk", "x"), |_| Word::Nobody);
         assert_eq!(ssh, Ok(Is::Private));

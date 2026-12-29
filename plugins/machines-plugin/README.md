@@ -1013,7 +1013,8 @@ private = ["desk"]
   later, such as a friend's that you paired as `desk`, you are asked whether that one is private too. Without a terminal,
   and until you say yes, it is not. BMUX knows a paired computer by its host key; one that a plugin of BMUX names
   without a key is known by its name alone. Over SSH a computer is known by where its name leads: the address, port,
-  account and way there that `ssh -G` tells. So you are asked again when you change one of these.
+  account and way there that `ssh -G` tells. So you are asked again when one of these changes,
+  also by a `Match exec` in `~/.ssh/config`. Each that you say yes to stays private, so you are asked once for each.
 * Before the first copy of each sign-in you are asked as usual. Claude Code keeps what it signs in with there by itself,
   unless you choose something for it, with `--claude` or in `providers.NAME`: a `/login`, also in the keychain of a Mac, or
   a token, an API key or an `apiKeyHelper` in its settings or the environment. When somebody signs in there later, what
