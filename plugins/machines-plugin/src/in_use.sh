@@ -62,8 +62,8 @@ terminals() {
 # Prints the sessions that are in use, as "STATE SHOWN ID": an agent is "working", or they are
 # just "shown", in as many terminals as the number says. One that waits for a usage limit is
 # "limited", with the time from `limits` at the end, or 0. A session works while one that it began
-# does, and those go on with it. Where Bcode cannot tell what one does, that is "unknown". Looks at the
-# newest $1 sessions, or 50.
+# does, and those go on with it. After one that only waits for somebody's answer comes "waits ID".
+# Where Bcode cannot tell what one does, that is "unknown". Looks at the newest $1 sessions, or 50.
 in_use() {
     limited=$(limits)
     parents=$(parents)
@@ -84,6 +84,9 @@ in_use() {
             esac
             if printf '%s\n' "$all" | active >/dev/null; then
                 echo "working $shown $id"
+                # Nobody answered its question yet, and nothing that it began does anything.
+                printf '%s\n' "$all" | active | grep -v -e '"permission_wait"' -e '"input_wait"' >/dev/null ||
+                    echo "waits $id"
                 continue
             fi
             case $own in

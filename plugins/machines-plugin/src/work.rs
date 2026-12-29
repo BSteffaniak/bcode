@@ -252,6 +252,8 @@ pub const MOST_SESSIONS: usize = 400;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LookedOver {
     pub in_use: InUse,
+    /// Those of the sessions that work which only wait until somebody answers a question.
+    pub waiting: Vec<SessionId>,
     /// Somebody has a terminal open there.
     pub has_terminal: bool,
     /// Bcode there told what every session does.
@@ -283,6 +285,7 @@ impl LookedOver {
                 "terminal" => found.has_terminal = true,
                 "known" => found.is_known = true,
                 "unknown" => is_unsure = true,
+                "waits" => found.waiting.extend(number.parse::<SessionId>()),
                 "changed" => found.changed = number.parse().unwrap_or_default(),
                 "worked" => worked.push(number.parse::<u64>().ok()),
                 _ => {}

@@ -1341,7 +1341,8 @@ asks you first then, also with `--yes`. It cannot approve that either.
 This is what happens then:
 
 1. Agents that work are told that the machine stops soon, and to bring what they do to a point from which it can go on.
-   It stops once none works and nobody has it open, after 15 minutes at the latest. Right before that it is looked at
+   It stops once none works and nobody has it open, after 15 minutes at the latest. When all that work only wait for
+   somebody's answer, it stops after two minutes, and they ask again afterwards. Right before that it is looked at
    again: one that somebody has open stays on, and you are asked, unless you agreed already. Then its terminals end too.
    Only your own word counts for that: what an agent types closes no terminal, also with `--now`.
 2. Work is saved, where that is set up, and what the agents still run is written down.

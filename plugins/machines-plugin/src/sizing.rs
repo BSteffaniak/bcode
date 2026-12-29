@@ -42,6 +42,9 @@ use std::fmt::Write as _;
 pub const ASK: &str = "size-up";
 /// How long agents may bring what they do to an end, in seconds.
 pub const NOTICE: u64 = 15 * 60;
+/// For how many seconds a question waits for somebody's answer before the machine stops all the same. Whoever
+/// asked it brings nothing to an end meanwhile, and asks again afterwards.
+pub const ANSWERED: u64 = 2 * 60;
 /// Seconds between two looks while they do.
 pub const AGAIN: u64 = 30;
 /// How long nobody is asked again after a refusal or a failure, in seconds.
@@ -155,6 +158,8 @@ pub struct Doing {
     pub was_right: bool,
     /// Since when whoever is busy there has time to bring that to an end.
     pub notice: Option<u64>,
+    /// Since when all that work there only wait until somebody answers them.
+    pub waited: Option<u64>,
     /// Since when it is off for this.
     pub off_since: Option<u64>,
     pub stuck: Option<Stuck>,
@@ -993,8 +998,15 @@ impl Sizer<'_, '_> {
         let looked = work::look_over(self.provider, machine, None).await?;
         let doing = self.record(machine).sizing.doing.unwrap_or_default();
         let working = &looked.in_use.working;
-        let is_quiet =
-            working.is_empty() && looked.is_known && self.open_there(machine, &looked).is_ok();
+        // Whoever has it open may be about to answer.
+        let is_alone = looked.is_known && self.open_there(machine, &looked).is_ok();
+        let only_wait = !working.is_empty() && working.iter().all(|id| looked.waiting.contains(id));
+        let waited = only_wait.then(|| doing.waited.unwrap_or(now));
+        if waited != doing.waited {
+            self.turn(machine, |doing| doing.waited = waited)?;
+        }
+        let nobody_answers = waited.is_some_and(|since| now >= since + ANSWERED);
+        let is_quiet = is_alone && (working.is_empty() || nobody_answers);
         // Nobody may have seen to this for long, and they get their time all the same.
         let is_over = doing.notice.is_some_and(|since| now >= since + NOTICE);
         if doing.at_once || is_quiet || is_over {

@@ -305,6 +305,59 @@ async fn agents_get_their_time_however_late_that_begins() {
 }
 
 #[tokio::test]
+async fn nobody_waits_long_for_an_agent_whose_question_nobody_answers() {
+    let begins = async || {
+        let sized = Sized::new(0.3);
+        assert_eq!(sized.is_short(NOBODY_IDLE).await, NOTHING);
+        assert!(sized.answers(true, NOW + LOOK).is_ok());
+        sized
+    };
+    let asks = |sized: &Sized, other: &str| {
+        let states = format!("{WAITS} permission_wait\n{OTHER} {other}\n");
+        sized.there.write("states", &states);
+    };
+    let soon = NOW + 2 * LOOK;
+    let late = soon + sizing::ANSWERED;
+    let grown = ["stop a", "start a as large"].map(str::to_owned).to_vec();
+
+    let sized = begins().await;
+    asks(&sized, "input_wait");
+    assert_eq!(sized.looks("", soon).await, Ok(vec![]));
+    assert_eq!(sized.looks("", late - 1).await, Ok(vec![]));
+    assert_eq!(sized.looks("", late).await, Ok(grown.clone()));
+    assert!(sized.sent().contains("has the size large now"));
+
+    // Something else works, or somebody is there who may answer.
+    for (other, programs) in [("running", "?\n"), ("idle", "?\npts/0\n")] {
+        let sized = begins().await;
+        asks(&sized, other);
+        sized.there.write("programs", programs);
+        assert_eq!(sized.looks("", soon).await, Ok(vec![]));
+        assert_eq!(sized.looks("", late).await, Ok(vec![]), "{other}");
+        // From here on it only waits.
+        asks(&sized, "idle");
+        sized.there.write("programs", "?\n");
+        let after = if other == "idle" {
+            late + 1
+        } else {
+            late + 30 + sizing::ANSWERED
+        };
+        assert!(after < soon + sizing::NOTICE);
+        if other == "running" {
+            assert_eq!(sized.looks("", late + 30).await, Ok(vec![]));
+        }
+        assert_eq!(sized.looks("", after).await, Ok(grown.clone()));
+    }
+
+    // It was answered meanwhile, so that it works.
+    let sized = begins().await;
+    asks(&sized, "idle");
+    assert_eq!(sized.looks("", soon).await, Ok(vec![]));
+    sized.works();
+    assert_eq!(sized.looks("", late).await, Ok(vec![]));
+}
+
+#[tokio::test]
 async fn a_size_that_costs_no_more_needs_no_question() {
     let sized = Sized::new(0.1);
     // Somebody has a terminal open.
