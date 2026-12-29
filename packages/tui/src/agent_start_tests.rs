@@ -1482,6 +1482,49 @@ async fn text_typed_for_an_agent_that_does_not_run_is_not_sent() {
 }
 
 #[tokio::test]
+async fn messages_stay_separate_if_sending_fails_before_the_lost_daemon_is_noticed() {
+    use crate::app::ManagedExitRequest::{Reattach, Recover};
+    let gone = || {
+        bcode_client::ClientError::Transport(bcode_ipc::IpcTransportError::Io(
+            std::io::ErrorKind::ConnectionRefused.into(),
+        ))
+    };
+    let stale = || bcode_client::ClientError::Server {
+        code: "managed_session_stale_owner".into(),
+        message: String::new(),
+    };
+    for (given, error, expected) in [
+        (false, gone(), Reattach),
+        (true, gone(), Reattach),
+        (true, stale(), Recover),
+    ] {
+        let mut model = started(&[]);
+        let session_id = model.chat.attached_session_id().unwrap();
+        send(&mut model, "one");
+        let request = prepared(&mut model, "");
+        let id = request.submission_id.clone();
+        if given {
+            dispatch(&mut model, request);
+        }
+        send(&mut model, "two");
+        settle(&mut model, &id, "one", Err(error));
+        assert_eq!(model.chat.app.managed_exit_request(), Some(expected));
+        assert!(stopping(&model));
+        assert_eq!(model.chat.app.composer().text(), "");
+        let between = BetweenViews::default();
+        end(&mut model, &between);
+        drop(model);
+        let mut left = between.carried.take();
+        left.settle_by_the_record(&[], &recorded(session_id, Vec::new(), 0));
+        between.carried.put(left);
+        let mut model = next_view(session_id, &between, Vec::new(), GENERATION + 1);
+        assert_eq!(waiting(&model), ["two"]);
+        assert_eq!(submissions(&mut model.chat), ["one"]);
+        drop(model);
+    }
+}
+
+#[tokio::test]
 async fn closing_bcode_right_after_sending_has_nothing_to_tell() {
     let mut model = started(&[]);
     send(&mut model, "one");
