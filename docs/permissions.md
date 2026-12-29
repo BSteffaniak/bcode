@@ -119,6 +119,7 @@ their effect, and only `ask` changes, to a refusal. To let such an agent do more
 * **What the agent is told.** Which rule asks or what could not be judged. When the question was about
   a command, path or address, it also learns that another form may be allowed. When no other form can
   help, as for a tool that asks as a whole, it is told to go on without the call.
+  A call that a rule for the whole tool denies names that rule, with this setting or without it.
 * **Where it holds.** For Bcode's own agent, for what the native agents of the harnesses ask to
   approve, for the Bcode tools that those use, and for delegated agents. Two harnesses have
   [limits](#limits-of-codex-and-antigravity).

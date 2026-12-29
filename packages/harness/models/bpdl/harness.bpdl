@@ -1032,15 +1032,15 @@ interface harness-tool-queue {
         uncertain,
         missing,
         cancel_requested,
-        /// Policy/approval refused before dispatch, without a canonical execution claim.
+        /// Policy/approval refused before dispatch, without a canonical execution claim, and gave
+        /// no reason. With one it is `failed`.
         denied,
         /// Invalid/stale/conflicting/unavailable requests disclose no internal error material.
         rejected,
-        /// The tool itself refused the call while preparing it, before any approval, claim or
-        /// execution: for example invalid arguments or an unknown target. `message` is the
-        /// tool's own model-facing explanation, bounded like other reasons, the same text a
-        /// Bcode turn would show the model. Nothing ran, so a corrected call may follow. Also
-        /// what an agent that refuses instead of asking is told where a call would ask.
+        /// The call ended before any claim or execution, and `message` tells the agent why,
+        /// bounded like other reasons: the tool refused it while preparing it (invalid arguments,
+        /// an unknown target), a permission rule or a person refused it, or it was cancelled. The
+        /// reason is the same that a Bcode turn would show the model. Nothing ran.
         failed { message: string },
     }
 

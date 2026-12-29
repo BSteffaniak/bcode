@@ -477,9 +477,11 @@ async fn ordinary_approval_denial_never_claims_or_dispatches() {
         state: Arc::clone(&state),
         grant: Arc::clone(&bridge.grant),
     };
-    assert_eq!(
-        runner.invoke(Arc::clone(&retained)).await.unwrap(),
-        ManagedToolOutcome::Denied
+    let outcome = runner.invoke(Arc::clone(&retained)).await.unwrap();
+    assert!(
+        matches!(&outcome, ManagedToolOutcome::Failed { message }
+            if message.contains("read-only inspection policy")),
+        "{outcome:?}"
     );
     drop(runner);
     assert!(
@@ -648,15 +650,17 @@ async fn explicit_execution_profile_is_not_replaced_by_session_agent_changes() {
         .unwrap();
     assert!(bridge.grant.check(&state).await.is_ok());
     let retained = pinned(&bridge.grant);
-    assert_eq!(
-        InvocationRunner {
-            state: Arc::clone(&state),
-            grant: Arc::clone(&bridge.grant),
-        }
-        .invoke(Arc::clone(&retained))
-        .await
-        .unwrap(),
-        ManagedToolOutcome::Denied
+    let outcome = InvocationRunner {
+        state: Arc::clone(&state),
+        grant: Arc::clone(&bridge.grant),
+    }
+    .invoke(Arc::clone(&retained))
+    .await
+    .unwrap();
+    assert!(
+        matches!(&outcome, ManagedToolOutcome::Failed { message }
+            if message.contains("nothing was started")),
+        "{outcome:?}"
     );
     assert!(
         state
@@ -1438,7 +1442,18 @@ async fn session_scoped_bypass_allows_client_tool_calls_and_narrows_immediately(
     // Revoking bypass narrows the SAME running grant before its next tool call.
     cancellation.revoke_bypass();
     let second = prepare_and_invoke_write(&mut bridge, "bypass-2", "second.txt", "blocked").await;
-    assert_eq!(second, ManagedToolOutcome::Denied);
+    let ManagedToolOutcome::Failed { message } = second else {
+        panic!("expected the refusal, got {second:?}");
+    };
+    assert!(message.starts_with("refused, and nothing was started: "));
+    // The rule that stands in the way, and what the agent can do about it.
+    for part in [
+        "\"filesystem.write\" = \"deny\"",
+        "build agent",
+        "tell the user",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
     assert!(!root.path().join("second.txt").exists());
 }
 

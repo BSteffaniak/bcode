@@ -714,23 +714,19 @@ impl ManagedToolBridge {
         id: String,
         hash: &str,
     ) -> BridgeResult<ManagedToolOutcome> {
-        let claim = self
+        let Ok(claim) = self
             .state
             .sessions
             .inspect_managed_tool(&self.grant.durable_owner, id)
             .await
-            .map_err(|_| ())?
-            .ok_or(())?;
+        else {
+            return Ok(ManagedToolOutcome::Uncertain);
+        };
+        let claim = claim.ok_or(())?;
         if claim.identity.grant_id != self.grant.id || claim.identity.preparation_sha256 != hash {
             return Err(());
         }
-        claim_outcome(
-            self.state
-                .sessions
-                .claim_managed_tool(claim.identity)
-                .await
-                .map_err(|_| ())?,
-        )
+        Ok(claimed_outcome(&self.state, claim.identity).await)
     }
 
     async fn handle(&mut self, request: ManagedToolRequest) -> BridgeResult<ManagedToolOutcome> {
@@ -806,13 +802,7 @@ impl ManagedToolBridge {
                 if claim.identity.grant_id != self.grant.id {
                     return Err(());
                 }
-                claim_outcome(
-                    self.state
-                        .sessions
-                        .claim_managed_tool(claim.identity)
-                        .await
-                        .map_err(|_| ())?,
-                )
+                Ok(claimed_outcome(&self.state, claim.identity).await)
             }
             ManagedToolOperation::Cancel { invocation_id } => {
                 self.retained
@@ -1009,30 +999,20 @@ struct InvocationRunner {
     grant: Arc<Grant>,
 }
 impl InvocationRunner {
-    async fn retained_outcome(
-        &self,
-        retained: &RetainedPreparation,
-    ) -> BridgeResult<Option<ManagedToolOutcome>> {
-        let Some(claim) = self
+    async fn retained_outcome(&self, retained: &RetainedPreparation) -> Option<ManagedToolOutcome> {
+        let claim = self
             .state
             .sessions
             .inspect_managed_tool(&self.grant.durable_owner, retained.call.id.clone())
-            .await
-            .map_err(|_| ())?
-        else {
-            return Ok(None);
-        };
-        if claim.identity != retained.identity {
-            return Err(());
+            .await;
+        match claim {
+            Ok(None) => None,
+            Ok(Some(claim)) if claim.identity == retained.identity => {
+                Some(claimed_outcome(&self.state, claim.identity).await)
+            }
+            // The call may have run already.
+            Ok(Some(_)) | Err(_) => Some(ManagedToolOutcome::Uncertain),
         }
-        claim_outcome(
-            self.state
-                .sessions
-                .claim_managed_tool(retained.identity.clone())
-                .await
-                .map_err(|_| ())?,
-        )
-        .map(Some)
     }
 
     fn effective_permission_mode(
@@ -1093,19 +1073,19 @@ impl InvocationRunner {
         }
         // Read exact canonical evidence before asking permission again. A retry never reexecutes.
         bridge_stage("invoke_retained_start");
-        if let Some(outcome) = self.retained_outcome(&retained).await? {
+        if let Some(outcome) = self.retained_outcome(&retained).await {
             return Ok(outcome);
         }
         bridge_stage("invoke_retained_done");
         if retained.cancellation.is_cancelled() {
-            return Err(());
+            return Ok(cancelled_call());
         }
         let effective_permission_mode = self.effective_permission_mode(&retained);
         let mut catalog = UnifiedToolCatalog::new();
         catalog.insert(retained.tool.clone());
         let host_context = self.invoke_host_context().await?;
         let outcome = Mutex::new(None);
-        let (unasked_refusal, claimed) = (std::sync::OnceLock::new(), std::sync::OnceLock::new());
+        let (refused, claimed) = (std::sync::OnceLock::new(), std::sync::OnceLock::new());
         {
             let invoker = PinnedInvoker {
                 state: &self.state,
@@ -1134,7 +1114,7 @@ impl InvocationRunner {
                             &ServerAuthorizationCoordinator {
                                 allow_user_questions: self.grant.ceiling.allow_user_questions,
                                 interaction_route: self.grant.ceiling.interaction_route.as_ref(),
-                                unasked_refusal: Some(&unasked_refusal),
+                                refusal: Some(&refused),
                                 ..ServerAuthorizationCoordinator::new(
                                     &self.state,
                                     self.grant.owner.session_id,
@@ -1175,12 +1155,12 @@ impl InvocationRunner {
             self.close_exchanges(&retained.call.id).await;
         }
         bridge_stage("invoke_runtime_done");
-        Ok(outcome
-            .lock()
-            .await
-            .take()
-            .or_else(|| unasked_refusal.get().map(|reason| tool_refusal(reason)))
-            .unwrap_or(ManagedToolOutcome::Denied))
+        let outcome = outcome.lock().await.take();
+        Ok(attempt_outcome(
+            outcome,
+            refused.get(),
+            retained.cancellation.is_cancelled(),
+        ))
     }
 }
 
@@ -1190,6 +1170,32 @@ fn unavailable_tool(name: &str) -> ManagedToolOutcome {
     tool_refusal(&format!(
         "Tool `{name}` is not available in this session; use a tool from the current list."
     ))
+}
+
+/// What becomes of an attempt that ended with `outcome`, where `refused` is the reason of a denial.
+fn attempt_outcome(
+    outcome: Option<ManagedToolOutcome>,
+    refused: Option<&String>,
+    cancelled: bool,
+) -> ManagedToolOutcome {
+    match (outcome, refused) {
+        // `Rejected` is a call that was allowed and then not claimed.
+        (None | Some(ManagedToolOutcome::Rejected), _) if cancelled => cancelled_call(),
+        (Some(outcome), _) => outcome,
+        (None, Some(reason)) => policy_refusal(reason),
+        (None, None) => ManagedToolOutcome::Denied,
+    }
+}
+
+/// The refusal of a call that the permissions of the agent, or who was asked, do not allow. `reason`
+/// is what a Bcode turn shows the model.
+fn policy_refusal(reason: &str) -> ManagedToolOutcome {
+    tool_refusal(&format!("refused, and nothing was started: {reason}"))
+}
+
+/// The answer to a call that was cancelled while it waited for its turn or for an approval.
+fn cancelled_call() -> ManagedToolOutcome {
+    tool_refusal("cancelled before it began: nothing was started")
 }
 
 /// A tool's own preparation refusal, bounded to the contract's reason size at a character
@@ -1237,13 +1243,21 @@ fn prepared_outcome(retained: &RetainedPreparation) -> ManagedToolOutcome {
         preparation_sha256: retained.identity.preparation_sha256.clone(),
     }
 }
-fn claim_outcome(outcome: ManagedToolClaimOutcome) -> BridgeResult<ManagedToolOutcome> {
+/// What became of a call that was claimed before. When that cannot be read, it may have run.
+async fn claimed_outcome(state: &ServerState, identity: ManagedToolIdentity) -> ManagedToolOutcome {
+    let claim = state.sessions.claim_managed_tool(identity).await;
+    claim.map_or(ManagedToolOutcome::Uncertain, claim_outcome)
+}
+
+fn claim_outcome(outcome: ManagedToolClaimOutcome) -> ManagedToolOutcome {
     match outcome {
-        ManagedToolClaimOutcome::Recorded { result, .. } => Ok(ManagedToolOutcome::Recorded {
-            result: serde_json::to_value(result).map_err(|_| ())?,
-        }),
-        ManagedToolClaimOutcome::Uncertain(_) => Ok(ManagedToolOutcome::Uncertain),
-        ManagedToolClaimOutcome::New(_) => Err(()),
+        ManagedToolClaimOutcome::Recorded { result, .. } => serde_json::to_value(result)
+            .map_or(ManagedToolOutcome::Uncertain, |result| {
+                ManagedToolOutcome::Recorded { result }
+            }),
+        ManagedToolClaimOutcome::Uncertain(_) | ManagedToolClaimOutcome::New(_) => {
+            ManagedToolOutcome::Uncertain
+        }
     }
 }
 
@@ -1340,7 +1354,7 @@ impl ToolInvoker for PinnedInvoker<'_> {
             let claim = match claimed {
                 ManagedToolClaimOutcome::New(claim) => claim,
                 other => {
-                    *self.outcome.lock().await = claim_outcome(other).ok();
+                    *self.outcome.lock().await = Some(claim_outcome(other));
                     return Err(RuntimeError::Cancelled);
                 }
             };
