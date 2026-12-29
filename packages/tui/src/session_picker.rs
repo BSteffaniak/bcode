@@ -53,12 +53,6 @@ enum CatalogScope {
     AllDirectories,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CatalogSelection {
-    FollowTop,
-    PreserveIdentity,
-}
-
 /// A session in another place, and the plugin that told of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Elsewhere {
@@ -103,8 +97,8 @@ pub struct SessionPickerApp {
     filter: TextInputState,
     rename: TextInputState,
     list: FilteredListState,
-    // Automatic discovery follows the first row until explicit session navigation.
-    catalog_selection: CatalogSelection,
+    /// The session of which a copy is being made, which opens when it is ready.
+    copying: Option<SessionId>,
     list_area: Option<bmux_tui::geometry::Rect>,
     status: String,
     /// Why the list is open, when the user asked for something else.
@@ -136,7 +130,7 @@ impl SessionPickerApp {
             filter: super::text_input_flow::empty_state(),
             rename: super::text_input_flow::empty_state(),
             list,
-            catalog_selection: CatalogSelection::FollowTop,
+            copying: None,
             status: "Select a session or press Ctrl-N to create one".to_owned(),
             reason: None,
             catalog_status: None,
@@ -325,27 +319,12 @@ impl SessionPickerApp {
             .clone_into(&mut self.empty_message);
     }
 
-    /// Replace the sessions of this computer, following the first row until the user navigates or
-    /// starts an action.
+    /// Replace the sessions of this computer.
+    ///
+    /// The selection stays at its session wherever that is now, also when the user has not moved it
+    /// yet: Enter opens what was selected when the user looked.
     pub fn replace_sessions(&mut self, sessions: Vec<SessionSummary>) {
-        let preserve_selection = self.catalog_selection == CatalogSelection::PreserveIdentity
-            || matches!(
-                self.mode,
-                SessionPickerMode::Rename | SessionPickerMode::DeleteConfirm
-            );
-        let selected = self
-            .list
-            .selected_source_index()
-            .and_then(|index| self.sessions.get(index))
-            .map(|session| {
-                (
-                    session.id,
-                    session
-                        .location
-                        .as_ref()
-                        .map(|location| location.location_id.clone()),
-                )
-            });
+        let selected = self.selected_key();
         self.sessions = sessions;
         self.sessions.extend(
             (self.elsewhere.values())
@@ -358,33 +337,34 @@ impl SessionPickerApp {
             return;
         }
         self.refresh_filter();
-        if !preserve_selection {
-            self.list.select_visible(0);
-            return;
-        }
-        let selected_row = selected.and_then(|selected| {
-            self.list.indices().iter().position(|index| {
-                let session = &self.sessions[*index];
-                session.id == selected.0
-                    && session
-                        .location
-                        .as_ref()
-                        .map(|location| location.location_id.as_str())
-                        == selected.1.as_deref()
-            })
-        });
-        if let Some(row) = selected_row {
-            self.list.select_visible(row);
-        } else if matches!(
-            self.mode,
-            SessionPickerMode::Rename | SessionPickerMode::DeleteConfirm
-        ) {
+        if !self.select_key(selected.as_ref())
+            && matches!(
+                self.mode,
+                SessionPickerMode::Rename | SessionPickerMode::DeleteConfirm
+            )
+        {
             // Never transfer an in-progress mutation to the row that happens to
             // replace a removed/filtered target in the live catalog.
             self.mode = SessionPickerMode::Filter;
             self.rename = super::text_input_flow::empty_state();
             "Selected session is no longer available; action canceled".clone_into(&mut self.status);
         }
+    }
+
+    /// The selected session, wherever it is in the list.
+    fn selected_key(&self) -> Option<SessionNavigationKey> {
+        let selected = self.sessions.get(self.list.selected_source_index()?)?;
+        Some(SessionNavigationKey::from_summary(selected))
+    }
+
+    /// Select a session again. When it is gone, the selection stays at its place in the list.
+    fn select_key(&mut self, key: Option<&SessionNavigationKey>) -> bool {
+        let row = key.and_then(|key| {
+            (self.list.indices().iter()).position(|index| {
+                SessionNavigationKey::from_summary(&self.sessions[*index]) == *key
+            })
+        });
+        row.is_some_and(|row| self.list.select_visible(row))
     }
 
     fn is_elsewhere(&self, session: &SessionSummary) -> bool {
@@ -978,9 +958,6 @@ impl SessionPickerApp {
     /// Select a visible row by zero-based index.
     pub fn select_visible(&mut self, row: usize) -> bool {
         let selected = self.list.select_visible(row);
-        if selected && self.mode != SessionPickerMode::TranscriptSearch {
-            self.catalog_selection = CatalogSelection::PreserveIdentity;
-        }
         if selected && self.mode == SessionPickerMode::TranscriptSearch {
             self.refresh_search_preview();
         }
@@ -1011,6 +988,10 @@ impl SessionPickerApp {
 
     /// The selected session, when a copy of it can be made here. Otherwise the status tells why not.
     pub fn start_copy(&mut self) -> Option<SessionId> {
+        if self.copying.is_some() {
+            "The copy is being made and opens when it is ready".clone_into(&mut self.status);
+            return None;
+        }
         if self.refuse_elsewhere("copy") {
             return None;
         }
@@ -1019,6 +1000,7 @@ impl SessionPickerApp {
             return None;
         }
         let selected = self.selected_session_id();
+        self.copying = selected;
         if selected.is_some() {
             "Making a copy…"
         } else {
@@ -1026,6 +1008,11 @@ impl SessionPickerApp {
         }
         .clone_into(&mut self.status);
         selected
+    }
+
+    /// Record that the copy could not be made, so that another can be tried.
+    pub const fn end_copy(&mut self) {
+        self.copying = None;
     }
 
     /// Enter delete confirmation mode for the selected session.
@@ -1223,12 +1210,9 @@ impl SessionPickerApp {
 
     /// Show what matches now, and stay at the selected session while it is among it.
     fn refresh_keeping_selection(&mut self) {
-        let selected = (self.list.selected_source_index())
-            .filter(|_| self.catalog_selection == CatalogSelection::PreserveIdentity);
+        let selected = self.selected_key();
         self.refresh_filter();
-        let row = selected
-            .and_then(|selected| (self.list.indices().iter()).position(|index| *index == selected));
-        self.list.select_visible(row.unwrap_or(0));
+        self.select_key(selected.as_ref());
     }
 
     /// Recompute filtered sessions after filter edits.
@@ -1274,9 +1258,6 @@ impl SessionPickerApp {
 
     /// Move selection down.
     pub fn select_next(&mut self) {
-        if self.mode != SessionPickerMode::TranscriptSearch && !self.list.indices().is_empty() {
-            self.catalog_selection = CatalogSelection::PreserveIdentity;
-        }
         self.list.select_next();
         if self.mode == SessionPickerMode::TranscriptSearch {
             self.refresh_search_preview();
@@ -1285,9 +1266,6 @@ impl SessionPickerApp {
 
     /// Move selection up.
     pub fn select_previous(&mut self) {
-        if self.mode != SessionPickerMode::TranscriptSearch && !self.list.indices().is_empty() {
-            self.catalog_selection = CatalogSelection::PreserveIdentity;
-        }
         self.list.select_previous();
         if self.mode == SessionPickerMode::TranscriptSearch {
             self.refresh_search_preview();
@@ -1674,6 +1652,34 @@ mod tests {
         app.replace_sessions(vec![session.clone()]);
         assert!(!app.row_texts()[0].contains("opens as a copy"));
         assert_eq!(app.start_copy(), Some(session.id));
+        // The same key again would make a second copy.
+        assert_eq!(app.start_copy(), None);
+        assert!(app.status().contains("being made"), "{}", app.status());
+        app.end_copy();
+        assert_eq!(app.start_copy(), Some(session.id));
+    }
+
+    #[test]
+    fn enter_opens_the_session_that_was_shown_when_a_newer_one_arrives_from_a_machine() {
+        let shown = at("shown", "/work/web", 1);
+        let mut app = list_in_web(vec![shown.clone()]);
+        app.add(told(vec![on_machine(SessionId::new(), "there", true, 9)]));
+        assert!(app.row_texts()[0].contains("there"), "the newest is first");
+        assert_eq!(app.selected_session_id(), Some(shown.id));
+        assert!(app.selected_elsewhere().is_none());
+        // What a session does arrives later too, and may change what a search finds.
+        let _ = crate::text_input_flow::handle_paste(app.filter_mut(), "e");
+        app.refresh_filter();
+        let selected = app.selected_session_id();
+        app.add(SessionListAddition::Details(BTreeMap::from([(
+            shown.id,
+            SessionListDetails {
+                agent: "Example".to_owned(),
+                ..SessionListDetails::default()
+            },
+        )])));
+        assert_eq!(app.list.indices().len(), 2);
+        assert_eq!(app.selected_session_id(), selected);
     }
 
     #[test]
@@ -1775,7 +1781,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_loading_follows_top_until_manual_navigation() {
+    fn the_selection_never_moves_by_itself() {
         for scope in [CatalogScope::Directory, CatalogScope::AllDirectories] {
             let oldest = summary("oldest", "/tmp/workspace");
             let newer = summary("newer", "/tmp/workspace");
@@ -1785,10 +1791,10 @@ mod tests {
             app.project = Project::of(std::path::Path::new("/tmp/workspace"));
             app.replace_sessions(vec![oldest.clone()]);
             app.replace_sessions(vec![newer.clone(), oldest.clone()]);
-            assert_eq!(app.selected_session_id(), Some(newer.id));
+            assert_eq!(app.selected_session_id(), Some(oldest.id));
             app.replace_sessions(vec![newest.clone(), newer.clone(), oldest.clone()]);
-            assert_eq!(app.selected_session_id(), Some(newest.id));
-            app.select_next();
+            assert_eq!(app.selected_session_id(), Some(oldest.id));
+            app.select_previous();
             app.replace_sessions(vec![oldest, newest, newer.clone()]);
             assert_eq!(app.selected_session_id(), Some(newer.id));
         }
