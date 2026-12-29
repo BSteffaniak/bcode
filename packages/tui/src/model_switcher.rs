@@ -236,6 +236,12 @@ impl ModelSwitcher {
         self.in_conversation = open;
     }
 
+    /// Whether a conversation is open behind the switcher.
+    #[must_use]
+    pub const fn is_in_conversation(&self) -> bool {
+        self.in_conversation
+    }
+
     /// Whether using `entry` leaves the open conversation for a new one: a conversation stays
     /// with the agent that it began with.
     #[must_use]

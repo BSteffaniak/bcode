@@ -6632,7 +6632,7 @@ pub struct InputGate {
 
 impl InputGate {
     /// Have the reading stopped, unless that was asked for already.
-    fn ask_to_stop(&self) {
+    pub fn ask_to_stop(&self) {
         if !self
             .stopping
             .swap(true, std::sync::atomic::Ordering::AcqRel)
@@ -6649,10 +6649,10 @@ impl InputGate {
 }
 
 /// What follows the last key once the reading has stopped.
-const INPUT_STOPPED: &str = "bcode.input_stopped";
+pub const INPUT_STOPPED: &str = "bcode.input_stopped";
 
 /// Something that reads the terminal for a root until it is stopped.
-trait TerminalReader {
+pub trait TerminalReader {
     /// Stop, after everything that was read is with the root.
     fn stop(&mut self) -> impl std::future::Future<Output = ()> + Send;
 }
@@ -6665,9 +6665,9 @@ impl TerminalReader for bmux_tui_runtime::TerminalInput {
 
 /// Run `runtime` to its end while the terminal is read by `read`. When the root asks for it, the
 /// reading stops and the root is told that nothing more comes; it may have it resumed.
-async fn run_with_input<T, I: TerminalReader>(
+pub async fn run_with_input<T, M: Send + 'static, I: TerminalReader>(
     mut runtime: impl std::future::Future<Output = T> + Unpin,
-    handle: &bmux_tui_runtime::RuntimeHandle<BcodeRuntimeMessage>,
+    handle: &bmux_tui_runtime::RuntimeHandle<M>,
     gate: &InputGate,
     read: impl Fn() -> I,
 ) -> T {

@@ -12,6 +12,7 @@ use bmux_tui_runtime::{
 use crate::TuiError;
 use crate::model_switcher::inventory::{CurrentChoice, SourceUpdate};
 use crate::model_switcher::{Choice, ModelSwitcher, Notice, Outcome};
+use crate::root_program::{INPUT_STOPPED, InputGate, run_with_input};
 
 /// How the user left the switcher.
 #[derive(Debug)]
@@ -33,6 +34,10 @@ struct SwitcherScreen {
     exit: SwitcherExit,
     /// Discovery starts once, after the first frame is on screen.
     started: bool,
+    /// A conversation follows, for which everything typed from now on is.
+    leaving: bool,
+    typed: crate::between_views::TypedAhead,
+    input_gate: std::sync::Arc<InputGate>,
 }
 
 enum Message {
@@ -74,10 +79,19 @@ fn animation() -> Subscription<Message> {
 }
 
 impl SwitcherScreen {
+    /// End once the reading of the terminal has stopped, so that nothing is lost that is typed for
+    /// the conversation that follows.
+    fn leave_for_a_conversation(&mut self) -> Update<Message> {
+        self.leaving = true;
+        self.input_gate.ask_to_stop();
+        Update::none()
+    }
+
     fn act(&mut self, outcome: Outcome) -> Update<Message> {
         match outcome {
             Outcome::Ignored => Update::none(),
             Outcome::Redraw => Update::redraw(),
+            Outcome::Close if self.switcher.is_in_conversation() => self.leave_for_a_conversation(),
             Outcome::Close => Update::exit(),
             Outcome::Setup => {
                 self.exit = SwitcherExit::Setup;
@@ -90,7 +104,7 @@ impl SwitcherScreen {
                     self.switcher.inventory().chosen_listing(&choice.entry.key),
                 );
                 self.exit = SwitcherExit::Chose(choice);
-                Update::exit()
+                self.leave_for_a_conversation()
             }
             Outcome::Connect(candidate) => {
                 self.switcher.notify(Notice {
@@ -191,6 +205,13 @@ impl Program for SwitcherScreen {
                 }
             }
             RuntimeEvent::Message(Message::InputFailed(error)) => return Err(error.into()),
+            RuntimeEvent::Terminal(Event::User(tag)) if self.leaving && tag == INPUT_STOPPED => {
+                Update::exit()
+            }
+            RuntimeEvent::Terminal(event) if self.leaving => {
+                self.typed.push(event);
+                Update::none()
+            }
             RuntimeEvent::Terminal(Event::Key(key)) => {
                 let outcome = self.switcher.key(key);
                 self.act(outcome)
@@ -265,6 +286,9 @@ pub async fn run_model_switcher(
         theme: crate::model_switcher::SwitcherTheme::from_presented(&theme),
         exit: SwitcherExit::Close,
         started: false,
+        leaving: false,
+        typed: shell.typed_ahead(),
+        input_gate: std::sync::Arc::default(),
     };
     run(shell, program).await
 }
@@ -274,6 +298,7 @@ async fn run(
     program: SwitcherScreen,
 ) -> Result<SwitcherExit, TuiError> {
     let mut terminal = shell.terminal()?;
+    let input_gate = std::sync::Arc::clone(&program.input_gate);
     let (runtime, handle) = bmux_tui_runtime::Runtime::new(
         program,
         bmux_tui_runtime::terminal_presenter::BorrowedTerminalPresenter::new(
@@ -282,10 +307,19 @@ async fn run(
         ),
         bmux_tui_runtime::RuntimeConfig::default(),
     );
-    let mut input =
-        bmux_tui_runtime::TerminalInput::start::<SwitcherScreen>(handle, Message::InputFailed);
-    let result = Box::pin(runtime.run()).await;
-    input.shutdown().await;
+    let read = || {
+        bmux_tui_runtime::TerminalInput::start::<SwitcherScreen>(
+            handle.clone(),
+            Message::InputFailed,
+        )
+    };
+    let result = Box::pin(run_with_input(
+        Box::pin(runtime.run()),
+        &handle,
+        &input_gate,
+        read,
+    ))
+    .await;
     let result = match result {
         Ok(output) => Ok(output.program.exit),
         Err(bmux_tui_runtime::RuntimeError::Program {
@@ -324,6 +358,9 @@ mod tests {
             ),
             exit: SwitcherExit::Close,
             started: false,
+            leaving: false,
+            typed: crate::between_views::TypedAhead::default(),
+            input_gate: std::sync::Arc::default(),
         }
     }
 
@@ -354,6 +391,26 @@ mod tests {
             assert_eq!(update.lifecycle, Lifecycle::Exit);
             assert_eq!(matches!(program.exit, SwitcherExit::Setup), setup);
         }
+    }
+
+    #[test]
+    fn what_is_typed_while_the_switcher_closes_is_kept_for_the_conversation() {
+        let mut program = program();
+        program.switcher.set_in_conversation(true);
+        let mut press = |event| program.update(RuntimeEvent::Terminal(event)).unwrap();
+        let key = |code| Event::Key(KeyStroke::simple(code));
+        let typed = [
+            key(KeyCode::Char('a')),
+            Event::Paste("b".into()),
+            key(KeyCode::Enter),
+        ];
+        let mut lifecycles = vec![press(key(KeyCode::Escape)).lifecycle];
+        lifecycles.extend(typed.clone().map(|event| press(event).lifecycle));
+        assert_eq!(lifecycles, [Lifecycle::Continue; 4]);
+        let stopped = press(Event::User(INPUT_STOPPED.to_owned()));
+        assert_eq!(stopped.lifecycle, Lifecycle::Exit);
+        let kept: Vec<_> = std::iter::from_fn(|| program.typed.next()).collect();
+        assert_eq!(kept, typed);
     }
 
     #[test]
