@@ -116,6 +116,7 @@ look() {
     agents
     if [ -z "$agents_only" ]; then
         resources
+        marks | sed 's/^/--- /'
         [ -n "$no_checkouts" ] || look_at_checkouts
     fi
     tell end

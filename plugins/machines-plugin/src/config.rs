@@ -101,6 +101,9 @@ pub struct MachinesConfig {
     /// Minutes without use after which a machine stops, or 0 for never. It starts again when it is
     /// used.
     pub idle_minutes: Option<u64>,
+    /// Minutes after which a command that still runs on a machine does not count as use any more. It
+    /// always does without this, or with 0.
+    pub command_minutes: Option<u64>,
     /// Whether a new task may use a machine of its project that is there already and idle. It does
     /// without this.
     pub reuse: Option<bool>,

@@ -145,6 +145,39 @@ fn unused_limit(provider: &Provider<'_>, record: &Record, config: &MachinesConfi
     (minutes != 0).then(|| minutes.saturating_mul(60))
 }
 
+/// Seconds for which a command that runs there counts as use, if not for as long as it runs.
+fn command_limit(config: &MachinesConfig) -> Option<u64> {
+    let minutes = config.command_minutes.filter(|minutes| *minutes != 0)?;
+    Some(minutes.saturating_mul(60))
+}
+
+/// Which commands keep a machine from being stopped for want of use, and for how long, if any do.
+pub fn kept_on(provider: &Provider<'_>, machine: &Machine, commands: &[u64]) -> Option<String> {
+    let longest = commands.iter().max()?;
+    let (record, config) = settings_of(&Settings::load().ok()?, provider, machine).ok()?;
+    unused_limit(provider, &record?, &config).filter(|_| is_harmless(provider))?;
+    kept_by(commands, *longest, command_limit(&config))
+}
+
+fn kept_by(commands: &[u64], longest: u64, limit: Option<u64>) -> Option<String> {
+    let span = |seconds: u64| crate::overview::span(seconds.saturating_mul(1000));
+    let until = match limit {
+        None => "until its hours are over".to_owned(),
+        Some(limit) => {
+            let left = commands
+                .iter()
+                .map(|ran| limit.saturating_sub(*ran))
+                .max()?;
+            (left > 0).then(|| format!("for {} more at most", span(left)))?
+        }
+    };
+    let ran = span(longest);
+    Some(match commands.len() {
+        1 => format!("a command that has run for {ran} keeps it on {until}"),
+        count => format!("{count} commands, the first for {ran}, keep it on {until}"),
+    })
+}
+
 /// Whether nothing is lost when a machine is off and on again without anybody being asked.
 fn is_harmless(provider: &Provider<'_>) -> bool {
     let harmless =
@@ -504,12 +537,14 @@ pub async fn look(
         return Ok(());
     }
     let does = async {
-        let looked = work::look_over(provider, &machine, None).await?;
+        let mut looked = work::look_over(provider, &machine, None).await?;
+        let counts = command_limit(&config);
+        looked.forget_commands(counts);
         if rests && may_rest(&looked, now) {
             return stop_for_limit(client, providers, settings, provider, &machine, now).await;
         }
         if let Some(limit) = limit
-            && stop_unused(provider, &machine, &looked, limit, now).await?
+            && stop_unused(provider, &machine, &looked, (limit, counts), now).await?
         {
             return Ok(());
         }
@@ -526,13 +561,13 @@ pub async fn look(
     done
 }
 
-/// Note what a look told, and stop the machine if nobody has used it for so many seconds. Returns
-/// whether it did.
+/// Note what a look told, and stop the machine if nobody has used it for so many seconds. Commands count as
+/// use for as long as the second number says. Returns whether it did.
 async fn stop_unused(
     provider: &Provider<'_>,
     machine: &Machine,
     looked: &LookedOver,
-    limit: u64,
+    (limit, counts): (u64, Option<u64>),
     now: u64,
 ) -> Result<bool, String> {
     let (on, id) = (&provider.info.provider_id, &machine.id);
@@ -551,7 +586,8 @@ async fn stop_unused(
         return Ok(false);
     };
     // Somebody may have come since, also from another computer.
-    let looked = work::look_over(provider, machine, Some(PAUSE)).await?;
+    let mut looked = work::look_over(provider, machine, Some(PAUSE)).await?;
+    looked.forget_commands(counts);
     if !idle.goes_on(&looked, PAUSE) || used_at(on, id) != used {
         return Ok(false);
     }
@@ -677,7 +713,7 @@ fn gone(known: &Known, record: &Record) -> Result<(), String> {
 
 /// Whether all that happens on a machine waits for a usage limit, and nobody uses it either.
 fn may_rest(looked: &LookedOver, now: u64) -> bool {
-    !looked.has_terminal && rest_of(&looked.in_use, now).is_some()
+    !looked.has_terminal && looked.commands.is_empty() && rest_of(&looked.in_use, now).is_some()
 }
 
 async fn rest(

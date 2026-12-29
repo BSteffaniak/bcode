@@ -440,6 +440,7 @@ fn status_of(
         asleep: provider.is_asleep(machine),
         kept_until: None,
         short: sizing::noted_of(provider, machine),
+        kept_on: (look.as_ref()).and_then(|look| rest::kept_on(provider, machine, &look.commands)),
         look,
         problem,
     }
@@ -465,6 +466,7 @@ pub fn remember(provider: &Provider<'_>, machine: &Machine, mut look: MachineLoo
     }
     // The age stays that of the agents. The rest is newer than it says.
     before.resources = look.resources;
+    before.commands.clone_from(&look.commands);
     if !look.checkouts_unknown {
         before.checkouts.clone_from(&look.checkouts);
         before.checkouts_unknown = false;
@@ -792,6 +794,7 @@ fn rows_of(machine: &MachineStatus, now: u64) -> Vec<Row> {
             MachineState::Failed => "failed",
         };
         let what = (machine.short.as_deref().map(printable).into_iter())
+            .chain(machine.kept_on.clone().filter(|_| runs))
             .chain([branch_of(look, agents.first().copied())])
             .chain(machine.machine.detail.as_deref().map(clipped))
             .chain(kept(machine, now))
@@ -841,6 +844,7 @@ fn rows_of(machine: &MachineStatus, now: u64) -> Vec<Row> {
         if is_first {
             // It may be why an agent gets nowhere.
             what.splice(0..0, short.clone());
+            what.extend(machine.kept_on.clone());
         }
         if let Some(ends) = machine.machine.stops_at
             && agent.state == AgentState::Working

@@ -229,6 +229,7 @@ mod tests {
             asleep: false,
             kept_until: None,
             short: None,
+            kept_on: None,
             look: Some(MachineLook {
                 version: MACHINE_STATUS_VERSION,
                 observed_at_ms: current_unix_timestamp_ms(),
@@ -245,6 +246,7 @@ mod tests {
                 checkouts_unknown: false,
                 agents,
                 agents_unknown: false,
+                commands: Vec::new(),
                 problems: Vec::new(),
             }),
             problem: None,

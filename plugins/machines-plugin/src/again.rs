@@ -31,15 +31,22 @@ const LOOK_LIMIT: Duration = Duration::from_secs(45);
 /// So much less than the hours that are needed still counts as enough, in seconds.
 const ABOUT: u64 = 60;
 
-/// Prints the commands of `bcode machine run` that still run there. Their marks go with them.
-const MARKS: &str = r#"
-marks() {
-    for mark in "$HOME"/.local/state/bcode/uses/*; do
-        [ -e "$mark" ] || continue
-        if kill -0 "${mark##*/}" 2>/dev/null; then tell command; else rm -f "$mark"; fi
-    done
+/// Tells the process with this number from every other one that has or had it, also before the machine
+/// started again: by when it began. It prints nothing where nobody can tell. There are no single quotes in it.
+const WHICH_ONE: &str = r#"
+which_one() {
+    if [ -r "/proc/$1/stat" ]; then
+        echo "$(cat /proc/sys/kernel/random/boot_id) $(sed "s/.*) //" "/proc/$1/stat" | cut -d " " -f 20)"
+    else
+        echo $(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1")
+    fi 2>/dev/null
 }
 "#;
+
+/// The script that defines `marks`, which prints the commands of `bcode machine run` that still run there.
+pub fn marks() -> String {
+    format!("{WHICH_ONE}{}", include_str!("marks.sh"))
+}
 
 /// Tells which programs run there that somebody may still need.
 const PROGRAMS: &str = include_str!("programs.sh");
@@ -60,18 +67,21 @@ pub async fn note_programs(provider: &Provider<'_>, machine: &Machine) {
 /// The user's command line in the machine's login shell, which leaves a mark there for as long as it
 /// runs, by its process. What it prints as errors ends as [`setup::login_shell_after`] says.
 pub fn marked(command: &str) -> String {
-    let mark = "uses=\"$HOME/.local/state/bcode/uses\"; mkdir -p \"$uses\" 2>/dev/null && \
-                : >\"$uses/$$\"; ";
-    setup::login_shell_after(mark, command)
+    let mark = format!(
+        "{WHICH_ONE}uses=\"$HOME/.local/state/bcode/uses\"; mkdir -p \"$uses\" 2>/dev/null && \
+         echo \"$(date +%s) $(which_one $$)\" >\"$uses/$$\"; "
+    );
+    setup::login_shell_after(&mark, command)
 }
 
 /// The script that tells whether a machine can be used again.
 pub fn script() -> String {
     format!(
-        "{}\n{IN_USE}\n{MARKS}\n{PROGRAMS}\ncd || exit\nbegan=$(date +%s)\nno_requests=1\nelsewhere=all\n\
+        "{}\n{IN_USE}\n{}\n{PROGRAMS}\ncd || exit\nbegan=$(date +%s)\nno_requests=1\nelsewhere=all\n\
          in_use {MOST_SESSIONS}\nterminals\nsessions {MOST_SESSIONS}\nmarks\nprograms\n\
          look_at_checkouts\ntell end",
-        look::SCRIPT
+        look::SCRIPT,
+        marks()
     )
 }
 
@@ -101,7 +111,7 @@ impl From<&str> for Against {
 /// What a look told against it, if anything.
 fn judged(output: &str) -> Result<(), Against> {
     let told = LookedOver::read(output);
-    let (mut is_whole, mut has_command) = (false, false);
+    let mut is_whole = false;
     let mut program = None;
     let mut left = Vec::new();
     for line in output.lines() {
@@ -111,7 +121,6 @@ fn judged(output: &str) -> Result<(), Against> {
         let (what, rest) = line.split_once(' ').unwrap_or((line, ""));
         match what {
             "end" => is_whole = true,
-            "command" => has_command = true,
             "program" => program = Some(format!("a program runs there: {}", printable(rest))),
             "programs" => {
                 program = program.or_else(|| Some("nobody knows which programs run there".into()));
@@ -137,7 +146,7 @@ fn judged(output: &str) -> Result<(), Against> {
     if told.has_terminal {
         return Err("a terminal is open there".into());
     }
-    if has_command {
+    if !told.commands.is_empty() {
         return Err("a command runs there".into());
     }
     if let Some(program) = program {

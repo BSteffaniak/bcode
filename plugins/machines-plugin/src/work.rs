@@ -1,6 +1,7 @@
 //! Work on machines that run out of time. Such a machine saves what is only on it to a store, by
 //! itself, so that another one can go on with it even when this computer was off meanwhile.
 use crate::{
+    again,
     cli::printable,
     placement::used,
     providers::Provider,
@@ -256,6 +257,8 @@ pub struct LookedOver {
     pub waiting: Vec<SessionId>,
     /// Somebody has a terminal open there.
     pub has_terminal: bool,
+    /// For how many seconds each command of `bcode machine run` has run that still does.
+    pub commands: Vec<u64>,
     /// Bcode there told what every session does.
     pub is_known: bool,
     /// UNIX-seconds time by the machine's clock at which a session last changed, or 0.
@@ -283,6 +286,7 @@ impl LookedOver {
                 .unwrap_or_else(|| (line.trim(), ""));
             match word {
                 "terminal" => found.has_terminal = true,
+                "command" => found.commands.push(number.parse().unwrap_or_default()),
                 "known" => found.is_known = true,
                 "unknown" => is_unsure = true,
                 "waits" => found.waiting.extend(number.parse::<SessionId>()),
@@ -299,6 +303,12 @@ impl LookedOver {
         }
         found
     }
+
+    /// Leave out the commands that have run for so many seconds.
+    pub fn forget_commands(&mut self, limit: Option<u64>) {
+        self.commands
+            .retain(|ran| limit.is_none_or(|limit| *ran < limit));
+    }
 }
 
 /// Look at how a running machine is used. With a pause, the look first waits there for so many seconds.
@@ -309,9 +319,10 @@ pub async fn look_over(
 ) -> Result<LookedOver, String> {
     let pause = pause.map_or_else(String::new, |pause| format!("worked; sleep {pause}; "));
     let command = login(&format!(
-        "{IN_USE}\n{}\n{pause}worked; in_use {MOST_SESSIONS}; terminals; sessions {MOST_SESSIONS}; used; \
-         worked",
-        used::SCRIPT
+        "{IN_USE}\n{}\n{}\n{pause}worked; in_use {MOST_SESSIONS}; terminals; marks; \
+         sessions {MOST_SESSIONS}; used; worked",
+        used::SCRIPT,
+        again::marks()
     ));
     let output = remote(provider, machine, &command, &[]).await?;
     provider.note_use(&machine.id, &output);

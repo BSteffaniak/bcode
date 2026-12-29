@@ -26,7 +26,7 @@ pub const LIMIT: Duration = Duration::from_secs(30);
 /// build may well take some minutes.
 pub const SILENT_AFTER: u64 = 15 * 60 * 1000;
 
-/// The script, which defines `look`.
+/// The script, which defines `look`. It needs [`crate::again::marks`].
 pub const SCRIPT: &str = concat!(
     include_str!("checkouts.sh"),
     include_str!("used.sh"),
@@ -52,8 +52,9 @@ pub fn script(at: At) -> String {
         At::Agents => ("1", ""),
     };
     format!(
-        "agents_only={only}\nno_checkouts={without}\nearlier_sessions() {{\n{}\n}}\n{SCRIPT}\nlook",
-        work::list_sessions()
+        "agents_only={only}\nno_checkouts={without}\nearlier_sessions() {{\n{}\n}}\n{}\n{SCRIPT}\nlook",
+        work::list_sessions(),
+        crate::again::marks()
     )
 }
 
@@ -90,6 +91,7 @@ pub fn read(output: &str, at: At, cut: Option<String>) -> Result<MachineLook, St
         checkouts_unknown: false,
         agents: Vec::new(),
         agents_unknown: false,
+        commands: Vec::new(),
         problems: Vec::new(),
     };
     // Whether its agents were told of, and whether the script came to its end.
@@ -116,6 +118,7 @@ pub fn read(output: &str, at: At, cut: Option<String>) -> Result<MachineLook, St
             "processors" => {
                 resources.processors = next().and_then(|count| u32::try_from(count).ok());
             }
+            "command" => look.commands.extend(next()),
             "checkout" => match checkout(rest) {
                 Some(checkout) => look.checkouts.push(checkout),
                 None => look.checkouts_unknown = true,

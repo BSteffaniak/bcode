@@ -58,6 +58,10 @@ pub struct MachineStatus {
     /// can be done about that, in one sentence. Also while it gets another size.
     #[serde(default)]
     pub short: Option<String>,
+    /// Which commands keep it from being stopped while nobody uses it, and for how long, in one
+    /// sentence.
+    #[serde(default)]
+    pub kept_on: Option<String>,
     /// The last look at what is on it. It may be old: see [`MachineLook::observed_at_ms`]. Absent
     /// when nobody has looked yet.
     #[serde(default)]
@@ -90,6 +94,9 @@ pub struct MachineLook {
     /// understood here. A machine without Bcode has none.
     #[serde(default)]
     pub agents_unknown: bool,
+    /// For how many seconds each command of `bcode machine run` has run that still does.
+    #[serde(default)]
+    pub commands: Vec<u64>,
     /// What could not be found out, one line for each. Empty when the look is whole.
     #[serde(default)]
     pub problems: Vec<String>,

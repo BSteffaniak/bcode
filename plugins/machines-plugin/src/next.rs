@@ -185,6 +185,9 @@ async fn in_the_way(
         if looked.has_terminal {
             return Ok(Some("somebody has a terminal open there"));
         }
+        if !looked.commands.is_empty() {
+            return Ok(Some("a command runs there"));
+        }
         if !looked.is_known {
             return Err("Bcode there does not tell its sessions".to_owned());
         }

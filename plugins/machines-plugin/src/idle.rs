@@ -82,9 +82,12 @@ impl Idle {
     }
 }
 
-/// Whether nobody uses a machine at this moment, as far as its sessions and terminals tell.
+/// Whether nobody uses a machine at this moment, as far as its sessions, terminals and commands tell.
 fn is_unused(looked: &LookedOver) -> bool {
-    looked.is_known && !looked.has_terminal && looked.in_use == InUse::default()
+    looked.is_known
+        && !looked.has_terminal
+        && looked.commands.is_empty()
+        && looked.in_use == InUse::default()
 }
 
 #[cfg(test)]
@@ -152,6 +155,10 @@ mod tests {
             has_terminal: true,
             ..calm.clone()
         };
+        let command = LookedOver {
+            commands: vec![9],
+            ..calm.clone()
+        };
         let unknown = LookedOver {
             is_known: false,
             ..calm.clone()
@@ -160,7 +167,7 @@ mod tests {
             worked_before: None,
             ..calm
         };
-        for used in [works, shown, limited, terminal, unknown, uncounted] {
+        for used in [works, shown, limited, terminal, command, unknown, uncounted] {
             assert_eq!(since(&used, 0, LOOK), now, "{used:?}");
         }
     }

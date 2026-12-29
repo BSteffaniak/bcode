@@ -1370,7 +1370,8 @@ These count as use, and begin the 30 minutes again:
 
 * an agent that works, waits for you or waits for a usage limit, and a session that changed
 * an open terminal, also a detached one of `tmux`
-* a command of this computer that is connected, such as `bcode machine run`
+* a command of this computer that is connected, such as `bcode machine copy`
+* a command of `bcode machine run`, from any computer, for as long as it runs, also when its connection broke
 * a program that keeps a quarter of a processor or more busy, such as a build
 * anything that cannot be told, such as when Bcode there does not answer, or does not know what a session does
 
@@ -1381,6 +1382,10 @@ a terminal. For those, and for longer pauses:
 bcode machine create web --stay-on               # this one stays on, until its hours are over
 bcode machine extend web --hours 8 --stay-on     # one that runs; `--stay-on=false` takes it back
 ```
+
+A command that never ends, such as a server that you began with `bcode machine run`, keeps its machine on until its
+hours are over. `bcode machine status` shows that, and for how long. `command_minutes = 180` ends that after three hours:
+the command goes on then, but does not count as use any more.
 
 `idle_minutes = 60` in the [configuration](#configuration) or a profile changes the time, and `0` turns it
 off. It works with every provider that can stop and start a machine without losing anything. Machines that
@@ -1497,6 +1502,7 @@ save_work = true      # or `false`; by default for machines that can go for good
 reuse = true          # a task may use an idle machine of its project again; see above
 auto_continue = true  # work in progress there moves on to a new machine by itself
 stop_for_limits = true   # off while every agent there waits for a usage limit; see above
+command_minutes = 0   # a command there counts as use for so long; 0 for as long as it runs; see above
 idle_minutes = 30     # without use, then it stops until you use it again; 0 for never; see above
 size_up = "ask"       # or "automatic" or "off": a larger size when memory or disk is short; see above
 size_up_memory_gb = 32   # with "automatic": no more memory than this without a question

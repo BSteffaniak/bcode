@@ -383,7 +383,7 @@ async fn a_command_that_runs_there_keeps_other_tasks_away() {
     };
     let (ran, told) = tokio::join!(runs, looks);
     assert_eq!(ran, Ok(()));
-    assert!(told.contains("--- command"), "{told}");
+    assert!(told.contains("\ncommand "), "{told}");
     let next = gets("", &fakes, &[]).await.expect("next");
     assert_eq!(next.again(), Some("web-1"), "its mark went with it");
 }

@@ -647,6 +647,7 @@ impl Sizer<'_, '_> {
         if is_allowed && !moves && losses.is_empty() {
             // Somebody who has it open, or their own broker on it, is not interrupted unasked.
             let is_open = looked.has_terminal
+                || !looked.commands.is_empty()
                 || looked.in_use.shown.is_some()
                 || rest::unused(self.id(), &machine.id).is_none();
             if is_open || self.provider.has_no_broker(&machine.id).await.is_err() {
@@ -1046,6 +1047,9 @@ impl Sizer<'_, '_> {
     ) -> Result<rest::Used, &'static str> {
         if looked.has_terminal {
             return Err("somebody has a terminal open there");
+        }
+        if !looked.commands.is_empty() {
+            return Err("a command runs there");
         }
         if looked.in_use.shown.is_some() {
             return Err("somebody looks at a session there");

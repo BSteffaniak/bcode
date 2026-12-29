@@ -57,6 +57,15 @@ esac
 "#;
 
 /// The home directory of a machine, and what this computer remembers.
+struct Runs(std::process::Child);
+
+impl Drop for Runs {
+    fn drop(&mut self) {
+        self.0.kill().expect("ended");
+        self.0.wait().expect("ended");
+    }
+}
+
 struct There {
     directory: tempfile::TempDir,
 }
@@ -120,6 +129,40 @@ impl There {
         // Every system that Bcode runs on counts 100 in a second.
         let text = format!("cpu {seconds}00 0 0 999 0 0 0 0 0 0\ncpu0 1 1 1 1 1 1 1 1 1 1\n");
         self.write("proc/stat", &text);
+    }
+
+    /// Something that a shell there prints.
+    fn told(&self, script: &str) -> String {
+        let output = std::process::Command::new("sh")
+            .args(["-c", &format!("{}\n{script}", crate::again::marks())])
+            .env("HOME", self.home())
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.home().join("bin").display()),
+            )
+            .output()
+            .expect("shell");
+        String::from_utf8(output.stdout).expect("text")
+    }
+
+    /// For how long the commands of `bcode machine run` there have run.
+    fn commands(&self) -> Vec<u64> {
+        LookedOver::read(&self.told("marks")).commands
+    }
+
+    /// One that began so many seconds ago, for as long as this lives.
+    fn runs(&self, ago: u64) -> Runs {
+        let child = std::process::Command::new("sleep").arg("600").spawn();
+        let child = Runs(child.expect("sleep"));
+        let who = self.told(&format!("which_one {}", child.0.id()));
+        assert_ne!(who.trim(), "");
+        let began = crate::cli::now() - ago;
+        self.mark(child.0.id(), &format!("{began} {who}"));
+        child
+    }
+
+    fn mark(&self, process: u32, text: &str) {
+        self.write(&format!(".local/state/bcode/uses/{process}"), text);
     }
 
     /// What Bcode there was asked since the last time, apart from what it only tells.
@@ -694,6 +737,47 @@ async fn a_machine_is_left_alone_when_its_provider_says_so() {
     assert_eq!(done, [(30 * 60, "plugin.one stop".to_owned())]);
 }
 
+#[test]
+fn a_command_that_ended_leaves_nothing_that_counts() {
+    let there = There::new();
+    let command = there.runs(HOUR);
+    assert!((HOUR..HOUR + 60).contains(&there.commands()[0]));
+    let process = command.0.id();
+    let mark = there
+        .home()
+        .join(format!(".local/state/bcode/uses/{process}"));
+    let known = std::fs::read_to_string(&mark).expect("mark");
+    // Another process has its number, or the machine started again meanwhile.
+    there.mark(process, &format!("{} another", crate::cli::now()));
+    assert_eq!(there.commands(), Vec::<u64>::new());
+    assert!(!mark.exists());
+    // One of an older Bcode says nothing of itself, and counts for a day.
+    there.mark(process, "");
+    assert_eq!(there.commands(), [0]);
+    there.told(&format!("touch -t 202001010000 '{}'", mark.display()));
+    assert_eq!(there.commands(), Vec::<u64>::new());
+    there.mark(process, &known);
+    drop(command);
+    assert_eq!(there.commands(), Vec::<u64>::new());
+}
+
+#[test]
+fn it_is_told_for_how_long_commands_keep_a_machine_on() {
+    let told = |commands: &[u64], limit| {
+        let longest = commands.iter().max().expect("one");
+        kept_by(commands, *longest, limit)
+    };
+    assert_eq!(
+        told(&[2 * HOUR], None).as_deref(),
+        Some("a command that has run for 2h00m keeps it on until its hours are over")
+    );
+    assert_eq!(
+        told(&[2 * HOUR, HOUR], Some(3 * HOUR)).as_deref(),
+        Some("2 commands, the first for 2h00m, keep it on for 2h00m more at most")
+    );
+    assert_eq!(told(&[2 * HOUR], Some(HOUR)), None);
+}
+
 /// What tells that a machine may be used, and how that begins.
 type Sign = (&'static str, fn(&There));
 
@@ -748,6 +832,23 @@ async fn a_machine_that_is_used_stays_on() {
     drop(used);
     let done = look_until(&fakes, &settings, NOW + HOUR, NOW + 2 * HOUR).await;
     assert_eq!(done, [(30 * 60, "plugin.one stop".to_owned())]);
+
+    // One that lost its connection, or is of another computer, for as long as it runs.
+    let brief = Settings::of("command_minutes = 180");
+    for (settings, ran, stops) in [
+        (&settings, 9 * HOUR, None),
+        (&brief, HOUR, None),
+        (&brief, 4 * HOUR, Some(30 * 60)),
+    ] {
+        let there = There::new();
+        let fakes = there.fakes(false);
+        calm(&there, &fakes, settings, &Record::default()).await;
+        let command = there.runs(ran);
+        let done = look_until(&fakes, settings, NOW, NOW + 40 * 60).await;
+        assert_eq!(done.first().map(|done| done.0), stops);
+        drop(command);
+        assert_eq!(there.commands(), Vec::<u64>::new(), "it ended");
+    }
 
     // A build that no agent waits for.
     let there = There::new();
