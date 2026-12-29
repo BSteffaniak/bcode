@@ -79,17 +79,12 @@ pub fn host_context_entry(
     launch: Option<&bcode_config::ConfigLaunchContext>,
     session_id: SessionId,
 ) -> bcode_tool::ToolHostContextEntry {
-    let selected = launch
-        .filter(|launch| !has_unnamed_settings(launch))
-        .and_then(|launch| launch.recovery_sources.as_ref());
     let context = bcode_tool::ToolBcodeRuntimeContext {
         executable: cli.map(|cli| cli.executable.clone()),
         cli_directory: cli.and_then(|cli| cli.cli_directory.clone()),
         state_root: state_root.to_path_buf(),
         session_store,
         config_file: launch.and_then(session_config_file).map(Path::to_path_buf),
-        config_context: selected.and_then(|sources| sources.active_context.clone()),
-        model_profile: selected.and_then(|sources| sources.model_profile.clone()),
         session_id: session_id.to_string(),
     };
     bcode_tool::ToolHostContextEntry {
@@ -99,24 +94,44 @@ pub fn host_context_entry(
     }
 }
 
-/// Whether the client had settings that are neither in a file nor a choice by name.
-fn has_unnamed_settings(launch: &bcode_config::ConfigLaunchContext) -> bool {
-    launch
-        .recovery_sources
-        .as_ref()
-        .map_or(launch.inline_overrides, |sources| sources.inline_overrides)
-}
-
 /// The configuration file that commands of a session started with `launch` use, if any.
 ///
-/// That is the single explicit file, also when the client made a choice beside it: without the
-/// file a command would fall back to the default configuration and its rules for tools. Several
-/// files or unnamed inline settings are left to the command to resolve explicitly.
+/// That is the single explicit file, also when the client made a choice by name beside it:
+/// without the file a command would fall back to the default configuration and its rules for
+/// tools. Several files or other inline settings are left to the command to resolve explicitly.
 fn session_config_file(launch: &bcode_config::ConfigLaunchContext) -> Option<&Path> {
-    match launch.config_files.as_slice() {
-        [file] if !has_unnamed_settings(launch) && file.is_absolute() => Some(file.as_path()),
+    // A launch that was recovered has only the sources, which also tell a choice by name from
+    // other inline settings.
+    let (files, inline) = launch.recovery_sources.as_ref().map_or_else(
+        || {
+            (
+                launch.config_files.iter().collect(),
+                launch.inline_overrides,
+            )
+        },
+        |sources| (explicit_files(sources), sources.inline_overrides),
+    );
+    match files.as_slice() {
+        [file] if !inline && file.is_absolute() => Some(file.as_path()),
         _ => None,
     }
+}
+
+/// The files that the client named and that count: an exclusive one replaces all others.
+fn explicit_files(sources: &bcode_config::recovery::ConfigRecoverySources) -> Vec<&PathBuf> {
+    sources.exclusive_config_path.as_ref().map_or_else(
+        || {
+            [
+                &sources.base_config_path,
+                &sources.env_config_path,
+                &sources.cli_config_path,
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
+        },
+        |exclusive| vec![exclusive],
+    )
 }
 
 fn cli_directory_path(state_root: &Path, digest: &str) -> PathBuf {
@@ -219,6 +234,7 @@ mod tests {
             recovery_sources: Some(bcode_config::recovery::ConfigRecoverySources {
                 active_context: Some("work".into()),
                 model_profile: Some("fast".into()),
+                env_config_path: Some(config.clone()),
                 ..Default::default()
             }),
         };
@@ -235,18 +251,14 @@ mod tests {
         assert_eq!(decoded.executable, Some(executable));
         assert_eq!(decoded.session_store, Some(root.path().join("store")));
         assert_eq!(decoded.config_file, Some(config));
-        assert_eq!(decoded.config_context.as_deref(), Some("work"));
-        assert_eq!(decoded.model_profile.as_deref(), Some("fast"));
         assert_eq!(decoded.session_id, session_id.to_string());
 
-        // The names say nothing without the other settings that the client had.
+        // The file is not all that the client had.
         launch.recovery_sources.as_mut().unwrap().inline_overrides = true;
         let entry = host_context_entry(None, root.path(), None, Some(&launch), session_id);
         let decoded: bcode_tool::ToolBcodeRuntimeContext =
             serde_json::from_value(entry.payload).unwrap();
         assert_eq!(decoded.config_file, None);
-        assert_eq!(decoded.config_context, None);
-        assert_eq!(decoded.model_profile, None);
 
         let entry = host_context_entry(None, root.path(), None, None, session_id);
         let decoded: bcode_tool::ToolBcodeRuntimeContext =
@@ -259,8 +271,6 @@ mod tests {
                 state_root: root.path().to_path_buf(),
                 session_store: None,
                 config_file: None,
-                config_context: None,
-                model_profile: None,
                 session_id: session_id.to_string(),
             }
         );
@@ -284,5 +294,47 @@ mod tests {
             None
         );
         assert_eq!(session_config_file(&launch(&["a.toml"], false)), None);
+    }
+
+    #[test]
+    fn a_recovered_launch_names_its_file_by_its_sources() {
+        use bcode_config::recovery::ConfigRecoverySources;
+        let file = |sources: ConfigRecoverySources| {
+            session_config_file(&bcode_config::ConfigLaunchContext {
+                recovery_sources: Some(sources),
+                ..Default::default()
+            })
+            .map(Path::to_path_buf)
+        };
+        let (a, b) = (PathBuf::from("/a.toml"), PathBuf::from("/b.toml"));
+        for sources in [
+            ConfigRecoverySources {
+                base_config_path: Some(a.clone()),
+                ..Default::default()
+            },
+            ConfigRecoverySources {
+                env_config_path: Some(a.clone()),
+                ..Default::default()
+            },
+            ConfigRecoverySources {
+                cli_config_path: Some(a.clone()),
+                ..Default::default()
+            },
+            // Alone, whatever else is named.
+            ConfigRecoverySources {
+                exclusive_config_path: Some(a.clone()),
+                env_config_path: Some(b.clone()),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(file(sources), Some(a.clone()));
+        }
+        let several = ConfigRecoverySources {
+            env_config_path: Some(a),
+            cli_config_path: Some(b),
+            ..Default::default()
+        };
+        assert_eq!(file(several), None);
+        assert_eq!(file(ConfigRecoverySources::default()), None);
     }
 }

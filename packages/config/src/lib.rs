@@ -1097,15 +1097,6 @@ pub fn config_launch_context(cwd: &Path) -> ConfigLaunchContext {
     }
 }
 
-/// Build a TOML override that selects a configuration context.
-#[must_use]
-pub fn context_override_toml(context: &str) -> String {
-    format!(
-        "[contexts]\nactive = {}\n",
-        toml::Value::String(context.to_owned())
-    )
-}
-
 /// Build a TOML override for worktree base ref.
 #[must_use]
 pub fn worktree_base_ref_override_toml(base_ref: WorktreeBaseRefConfig) -> String {

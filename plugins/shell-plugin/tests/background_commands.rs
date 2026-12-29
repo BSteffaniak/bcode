@@ -118,8 +118,6 @@ impl Session {
                     state_root: self.dir.path().join("state"),
                     session_store: None,
                     config_file: None,
-                    config_context: None,
-                    model_profile: None,
                     session_id: self.id.to_owned(),
                 })
                 .unwrap(),

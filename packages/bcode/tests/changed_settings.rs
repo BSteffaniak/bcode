@@ -550,50 +550,74 @@ fn the_github_action_gets_an_answer() {
     assert_eq!(result["outcome"], "completed", "{result}{diagnostics}");
 }
 
+/// Ask the agent to run a `bcode` that starts a session with `message`.
+fn nested_start(message: &str) -> String {
+    let command = format!(
+        r#"printf 'seen=%s|%s|%s.\n' "${{BCODE_CONFIG##*/}}" "$BCODE_MODEL_PROFILE" "${{BCODE_CONFIG_TOML:+text}}"; printf 'nested=%s.\n' "$(bcode session start '{message}')""#
+    );
+    format!(
+        "tool-call shell.run {}",
+        serde_json::json!({ "command": command })
+    )
+}
+
+/// The session that [`nested_start`] started, once its first turn ended.
+fn nested_session(fixture: &Fixture, session: &str) -> String {
+    fixture.await_answer(session);
+    let history = fixture.history(session);
+    let nested = history
+        .split("nested=")
+        .skip(1)
+        .find_map(|rest| {
+            let id = rest.split('.').next()?;
+            (id.len() == 36 && !id.contains('%')).then(|| id.to_owned())
+        })
+        .unwrap_or_else(|| panic!("no nested session: {history}"));
+    fixture.await_answer(&nested);
+    nested
+}
+
 /// One daemon serves clients of different files, and has the variables of the one that started it.
 #[test]
-fn commands_of_a_session_get_the_settings_of_its_own_client() {
+fn commands_of_a_session_get_the_file_of_its_own_client() {
     let mut fixture = Fixture::new(0);
     fixture.write_settings(r#", "bcode.shell""#);
     let first = fixture.config.clone();
     let directory = fixture.root.path().join("config/bcode");
     std::fs::create_dir_all(&directory).unwrap();
     let second = directory.join("second.toml");
-    let mut other = std::fs::read_to_string(&first).unwrap();
-    other.push_str("\n[agent.build.tools]\nquestion = false\n");
-    std::fs::write(&second, other).unwrap();
-
-    let show = r#"printf 'seen=%s|%s|%s.\n' "${BCODE_CONFIG##*/}" "$BCODE_MODEL_PROFILE" "${BCODE_CONFIG_TOML:+context}"; bcode session create && echo nested-$((40 + 2))"#;
-    let message = format!(
-        "tool-call shell.run {}",
-        serde_json::json!({ "command": show })
+    let stricter = std::fs::read_to_string(&first).unwrap().replace(
+        "\"*\" = \"allow\"\n",
+        "\"*\" = \"allow\"\n\"echo *\" = \"deny\"\n",
     );
-    // The first of them starts the daemon.
-    for (config, inherited, options, expected) in [
-        (&first, Some("quick"), [].as_slice(), "bcode.toml|quick|."),
-        (&second, None, &[], "second.toml||."),
+    std::fs::write(&second, stricter).unwrap();
+
+    let message = nested_start(r#"tool-call shell.run {"command":"echo ran-$((40 + 2))"}"#);
+    let only_second = ["--config-only", second.to_str().unwrap()];
+    // The first of them starts the daemon, whose rules allow what those of the other file deny.
+    for (config, inherited, options, file, allowed) in [
+        (&first, Some("quick"), vec![], "bcode.toml", true),
+        (&second, None, vec![], "second.toml", false),
         (
             &second,
             None,
-            &["--profile", "quick"],
-            "second.toml|quick|.",
+            vec!["--profile", "quick"],
+            "second.toml",
+            false,
         ),
         (
             &second,
             None,
-            &["--context", "quick"],
-            "second.toml||context.",
+            vec!["--context", "quick"],
+            "second.toml",
+            false,
         ),
         (
             &first,
             None,
-            &[
-                "--config-only",
-                second.to_str().unwrap(),
-                "--profile",
-                "quick",
-            ],
-            "second.toml|quick|.",
+            [&only_second[..], &["--profile", "quick"]].concat(),
+            "second.toml",
+            false,
         ),
     ] {
         fixture.config.clone_from(config);
@@ -602,16 +626,116 @@ fn commands_of_a_session_get_the_settings_of_its_own_client() {
             command.env("BCODE_MODEL_PROFILE", profile);
         }
         command
-            .args(options)
+            .args(&options)
             .args(["session", "start", &message, "--json"]);
         let reply = reply_of(&command.output().unwrap());
         assert!(reply.ok, "{options:?}: {}", reply.output);
         let started: Value = serde_json::from_str(&reply.stdout).unwrap();
         let session = started["session_id"].as_str().unwrap();
-        fixture.await_answer(session);
+        let nested = fixture.history(&nested_session(&fixture, session));
         let history = fixture.history(session);
-        assert!(history.contains(&format!("seen={expected}")), "{history}");
-        // A `bcode` in there is served, so the daemon could check what it was given.
-        assert!(history.contains("nested-42"), "{history}");
+        assert!(
+            history.contains(&format!("seen={file}||.")),
+            "{options:?}: {history}"
+        );
+        assert_eq!(nested.contains("ran-42"), allowed, "{options:?}: {nested}");
+    }
+}
+
+/// Save `choice` as the user does with a slash command in the TUI.
+fn save_startup_choice(directory: &std::path::Path, choice: bcode_config::preferences::Preference) {
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    let preferences = bcode_config::preferences::SelectionPreferences {
+        fixed: Some(choice),
+        ..Default::default()
+    };
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(directory.join("preferences.json"))
+        .unwrap()
+        .write_all(
+            serde_json::json!({ "version": 1, "preferences": preferences })
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+}
+
+/// The user's saved choice pins an account, and the model profile alone would use the pool.
+#[test]
+fn a_bcode_in_a_command_uses_the_account_that_the_user_pinned() {
+    let fixture = Fixture::new(0);
+    fixture.write_settings(r#", "bcode.shell""#);
+    let settings = std::fs::read_to_string(&fixture.config).unwrap();
+    let selection = "provider_plugin_id = \"bcode.fake-provider\"\nmodel_id = \"fake-echo\"\n";
+    let own_settings =
+        "[model.settings]\nfake_turn_delay_ms = \"0\"\nfake_prompt_tool_directives = \"true\"\n";
+    // The file selects nothing itself, so that the saved choice counts.
+    let mut settings = settings
+        .replacen(selection, "", 1)
+        .replacen(own_settings, "", 1);
+    settings.push_str(
+        r#"
+[model.profiles.pooled]
+provider_plugin_id = "bcode.fake-provider"
+model_id = "fake-echo"
+auth_pool = "all"
+
+[model.profiles.pooled.settings]
+fake_turn_delay_ms = "0"
+fake_prompt_tool_directives = "true"
+fake_expected_access_token = "pinned-token"
+
+[auth.pools.all]
+provider_plugin_id = "bcode.fake-provider"
+profiles = ["paid", "pinned"]
+
+[auth.profiles.paid]
+backend = "env"
+owner_plugin_id = "bcode.fake-provider"
+
+[auth.profiles.paid.map]
+access_token = { env = "PAID_TOKEN" }
+
+[auth.profiles.paid.settings]
+"env.PAID_TOKEN" = "paid-token"
+"env.FAKE_ACCESS_TOKEN" = "paid-token"
+
+[auth.profiles.pinned]
+backend = "env"
+owner_plugin_id = "bcode.fake-provider"
+
+[auth.profiles.pinned.map]
+access_token = { env = "PINNED_TOKEN" }
+
+[auth.profiles.pinned.settings]
+"env.PINNED_TOKEN" = "pinned-token"
+"env.FAKE_ACCESS_TOKEN" = "pinned-token"
+"#,
+    );
+    std::fs::write(&fixture.config, settings).unwrap();
+    let config =
+        bcode_config::load_config_from_paths(std::slice::from_ref(&fixture.config)).unwrap();
+    let pin = bcode_config::preferences::Preference::account(&config, "pooled", "pinned").unwrap();
+    save_startup_choice(&fixture.root.path().join("state/selection"), pin);
+
+    // The provider answers a turn only with the pinned account.
+    let session = fixture.start_session(&nested_start("hello"));
+    let nested = nested_session(&fixture, &session);
+    assert_ne!(nested, session);
+
+    let pooled = fixture.start_session_with(&["--profile", "pooled"], "hello");
+    let deadline = Instant::now() + PATIENCE;
+    while !fixture.history(&pooled).contains("unexpected credentials") {
+        assert!(Instant::now() < deadline, "{}", fixture.history(&pooled));
+        std::thread::sleep(Duration::from_millis(100));
     }
 }

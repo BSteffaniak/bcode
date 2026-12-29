@@ -52782,8 +52782,6 @@ library = "test"
                 state_root: root.path().join("state"),
                 session_store: state.sessions.session_store_root(),
                 config_file: None,
-                config_context: None,
-                model_profile: None,
                 session_id: session_id.to_string(),
             })
         );

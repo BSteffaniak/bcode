@@ -452,14 +452,18 @@ Commands started by the shell tool reach the same Bcode even when they run `bcod
 daemon publishes `<state root>/runtime/cli/<artifact>/bcode`, linking to its pinned executable,
 and the shell tool places that directory first on `PATH`. It also exports `BCODE_EXECUTABLE`,
 `BCODE_STATE_DIR`, `BCODE_SESSION_STORE_DIR`, `BCODE_SESSION_ID` and, when the session's client was
-started with a single explicit configuration file, `BCODE_CONFIG`. A context or model profile that the
-client chose by name goes along as `BCODE_CONFIG_TOML` or `BCODE_MODEL_PROFILE`; a model or account of
-`--model` and `--account` does not, and with other inline settings none of these is set. The daemon's
-own values of these variables, and of `BCODE_MODEL_PROVIDER`, `BCODE_PROVIDER` and
-`BCODE_AUTH_PROFILE`, belong to the client that started it: commands, background jobs, `shell.exec`
-workflow steps and Codex never inherit them. A workflow step can name one in `inherit_env`. In-process hosts have no
-verified Bcode executable: they publish no directory and export no `BCODE_EXECUTABLE`, but the other
-variables.
+started with a single explicit configuration file, `BCODE_CONFIG`. A `bcode` in a command does not
+inherit what the client chose by name (`--context`, `--profile`, `--model`, `--account`): it uses the
+defaults of that file and the user's saved startup choice, and has to name another choice itself. With
+several files or other inline settings, `BCODE_CONFIG` is not set.
+
+The daemon's own values of the variables that choose configuration, a model or an account belong to
+the client that started it. Commands, background jobs, `shell.exec` workflow steps, `postSetup`
+commands of worktrees and Codex never inherit them; [workflows](workflows.md) lists their names. A
+workflow step can name one in `inherit_env`.
+
+In-process hosts have no verified Bcode executable: they publish no directory and export no
+`BCODE_EXECUTABLE`, but the other variables.
 
 ## Persistence
 

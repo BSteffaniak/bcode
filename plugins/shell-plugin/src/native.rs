@@ -377,18 +377,6 @@ fn bcode_runtime_environment(
             config_file.clone().into_os_string(),
         ));
     }
-    if let Some(context) = &runtime.config_context {
-        environment.push((
-            bcode_config::BCODE_CONFIG_TOML_ENV,
-            bcode_config::context_override_toml(context).into(),
-        ));
-    }
-    if let Some(profile) = &runtime.model_profile {
-        environment.push((
-            bcode_config::BCODE_MODEL_PROFILE_ENV,
-            profile.clone().into(),
-        ));
-    }
     if let Some(cli_directory) = &runtime.cli_directory {
         let inherited = inherited_path.unwrap_or_default();
         let path = std::env::join_paths(
@@ -4160,8 +4148,6 @@ mod tests {
             state_root: root.path().join("state"),
             session_store: None,
             config_file: Some(root.path().join("bcode.toml")),
-            config_context: None,
-            model_profile: None,
             session_id: "session-under-test".into(),
         };
 
@@ -4218,8 +4204,6 @@ mod tests {
             state_root: PathBuf::from("/state"),
             session_store: None,
             config_file: None,
-            config_context: None,
-            model_profile: None,
             session_id: "s".into(),
         };
         let inherited = std::env::join_paths(["/usr/bin", "/bin"]).unwrap();
@@ -4254,8 +4238,6 @@ mod tests {
             state_root: PathBuf::from("/state"),
             session_store: Some(PathBuf::from("/store")),
             config_file: None,
-            config_context: None,
-            model_profile: None,
             session_id: "s".into(),
         };
         assert_eq!(
@@ -4392,8 +4374,6 @@ mod tests {
                 state_root: PathBuf::from("/state"),
                 session_store: None,
                 config_file: None,
-                config_context: None,
-                model_profile: None,
                 session_id: "session".to_owned(),
             }),
             timeout_ms: MAX_FOREGROUND_TIMEOUT_MS + 1,

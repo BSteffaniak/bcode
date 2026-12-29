@@ -232,6 +232,7 @@ fn verified_recipe_reconstructs_original_config_not_daemon_defaults() {
             .unwrap(),
         config
     );
+    assert_eq!(file_for_commands(&restored).as_ref(), Some(&path));
     std::fs::write(
         path,
         "[model]\nprovider_plugin_id='different'\nmodel_id='changed'\n",
@@ -304,6 +305,7 @@ fn a_remembered_choice_is_recovered_without_reading_state() {
     let recovered = recover(&descriptor).unwrap();
     assert_eq!(recovered.selected_model_id.as_deref(), Some("fake-echo"));
     assert_eq!(recovered.provider_context.settings["region"], "eu-west-1");
+    assert_eq!(file_for_commands(&recovered), Some(path));
     // A build that does not know the field drops it, and refuses instead of guessing.
     let older = bcode_session_models::SubmissionExecutionDescriptor {
         startup_selection: None,
@@ -313,6 +315,20 @@ fn a_remembered_choice_is_recovered_without_reading_state() {
         recover(&older),
         Err(bcode_session_models::SubmissionContextIssue::Incompatible)
     ));
+}
+
+/// The configuration file that commands get in a session with this context.
+fn file_for_commands(context: &ClientRuntimeContext) -> Option<std::path::PathBuf> {
+    let entry = crate::bcode_cli::host_context_entry(
+        None,
+        Path::new("/state"),
+        None,
+        context.config_launch.as_deref(),
+        bcode_session_models::SessionId::new(),
+    );
+    serde_json::from_value::<bcode_tool::ToolBcodeRuntimeContext>(entry.payload)
+        .unwrap()
+        .config_file
 }
 
 fn recovery_fixture(
