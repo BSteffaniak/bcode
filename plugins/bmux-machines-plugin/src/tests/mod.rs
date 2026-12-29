@@ -28,7 +28,7 @@ fn host(name: &str, different: &str) -> String {
     let mut host = serde_json::json!({
         "name": name, "source": "saved", "how": "direct", "last_path": null, "online": true,
         "system": "linux", "processor": "x86_64", "version": "1", "may_run": true, "known_at": 1,
-        "host_key": format!("key-{name}"), "role": "full", "problem": null,
+        "terminal": true, "host_key": format!("key-{name}"), "role": "full", "problem": null,
     });
     let different: serde_json::Value =
         serde_json::from_str(&format!("{{{different}}}")).expect("fields");
@@ -275,7 +275,8 @@ fn a_name_that_another_computer_has_now_reaches_nobody() {
     let friend = bmux.machines()[0].id.clone();
     assert_ne!(friend, mine);
     let reached = bmux.reach(&friend, false).expect("a command");
-    assert_eq!(reached.args, cli::reach("desk"));
+    let words = "bmux-machines reach --key key-friend desk --";
+    assert_eq!(reached.args.join(" "), words);
 }
 
 #[test]
@@ -465,19 +466,98 @@ fn one_computer_is_asked_alone() {
     let gone = bmux.get(&away).expect("told");
     assert_eq!(gone.state, MachineState::Stopped);
     assert_eq!(gone.detail.as_deref(), Some("could not reach away"));
-    assert!(!fake.read("log").contains("--check"));
+    let log = fake.read("log");
+    assert!(!log.contains("--check"));
+    assert!(log.contains("remote result --key key-away away "), "{log}");
 }
 
 #[test]
-fn a_command_is_run_by_this_program_and_gets_no_terminal() {
-    let fake = Fake::new(&[host("desk", "")]);
+fn a_command_is_run_by_this_program_on_the_computer_with_that_key() {
+    let web = host("web", r#""source":"cloud","host_key":null"#);
+    // Whether it can give a terminal is not known of it yet.
+    let lap = host("lap", r#""terminal":null"#);
+    let fake = Fake::new(&[host("desk", ""), lap, web]);
+    let bmux = fake.bmux();
+    let machines = bmux.machines();
+    for (name, place) in [
+        ("desk", "--key key-desk desk"),
+        ("lap", "--key key-lap lap"),
+        // Of this one `bmux` knows no key.
+        ("web", "web"),
+    ] {
+        let id = &named(&machines, name).id;
+        for (terminal, with) in [(false, ""), (true, "--terminal ")] {
+            let command = bmux.reach(id, terminal).expect("a command");
+            assert_eq!(command.program, "/bin/bcode");
+            let words = format!("bmux-machines reach {with}{place} --");
+            assert_eq!(command.args.join(" "), words);
+        }
+    }
+    assert!(!fake.read("log").contains("--check"), "nobody waited");
+}
+
+/// The same computer, as a `bmux` from before terminals and keys tells of it.
+fn before_terminals(host: &str) -> String {
+    let before = host.replace(r#""terminal":true"#, r#""older":true"#);
+    assert_ne!(before, host);
+    before
+}
+
+#[test]
+fn what_is_in_the_way_of_a_terminal_is_said_in_a_sentence() {
+    let web = host("web", r#""source":"cloud","host_key":null"#);
+    let fake = Fake::new(&[
+        host("old", r#""terminal":false"#),
+        host("closed", r#""may_run":false"#),
+        host("guest", r#""may_run":false,"role":"view-only""#),
+        before_terminals(&web),
+    ]);
+    let bmux = fake.bmux();
+    let machines = bmux.machines();
+    for (name, says) in [
+        ("old", "the bmux on old is too old"),
+        ("closed", "no commands"),
+        ("guest", "only look"),
+        ("web", "the bmux here is too old"),
+    ] {
+        let failure = bmux.reach(&named(&machines, name).id, true);
+        let failure = failure.expect_err("no terminal").message;
+        assert!(failure.contains(says), "{failure}");
+        let helps = format!("`bmux connect {name}`");
+        assert!(failure.contains(&helps), "{failure}");
+        assert!(!failure.contains('\n'), "{failure}");
+    }
+    for name in ["old", "web"] {
+        let command = bmux.reach(&named(&machines, name).id, false);
+        command.expect("commands without a terminal still run");
+    }
+}
+
+#[test]
+fn a_computer_that_was_updated_meanwhile_gets_its_terminal() {
+    let fake = Fake::new(&[host("desk", r#""terminal":false"#)]);
+    fake.write("learned.json", &all(&[host("desk", "")]));
     let bmux = fake.bmux();
     let id = bmux.machines()[0].id.clone();
-    let command = bmux.reach(&id, false).expect("a command");
-    assert_eq!(command.program, "/bin/bcode");
-    assert_eq!(command.args, cli::reach("desk"));
-    let failure = bmux.reach(&id, true).expect_err("no terminal");
-    assert!(failure.message.contains("bmux connect"), "{failure:?}");
+    bmux.reach(&id, true).expect("a terminal");
+}
+
+#[test]
+fn a_bmux_that_knows_no_keys_is_asked_nothing_of_a_computer_that_has_one() {
+    let desk = before_terminals(&host("desk", r#""online":null"#));
+    let fake = Fake::new(&[desk]);
+    let bmux = fake.bmux();
+    let machine = bmux.machines().remove(0);
+    let seen = bmux.get(&machine.id).expect("told");
+    assert_eq!(seen.state, MachineState::Failed);
+    let detail = seen.detail.expect("why");
+    assert!(detail.contains("the bmux here is too old"), "{detail}");
+    assert!(detail.contains("`bmux connect desk`"), "{detail}");
+    for terminal in [false, true] {
+        let failure = bmux.reach(&machine.id, terminal).expect_err("too old");
+        assert_eq!(failure.message, detail);
+    }
+    assert!(!fake.read("log").contains("remote result"));
 }
 
 fn wait_for(what: &str, is_so: impl Fn() -> bool) {

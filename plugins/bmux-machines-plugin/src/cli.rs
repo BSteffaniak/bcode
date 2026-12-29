@@ -1,5 +1,5 @@
 //! `bcode bmux-machines`, which `bcode machine` runs to reach a computer.
-use crate::reach;
+use crate::{bmux::Place, reach};
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
@@ -17,8 +17,15 @@ struct Cli {
 enum Operation {
     /// Run a command on a computer, and find out how it ended when the connection is lost.
     ///
-    /// Without a command, a shell there reads the standard input. `bcode machine run` uses this.
+    /// Without a command, it is a shell there, which reads the standard input. `bcode machine` uses
+    /// this.
     Reach {
+        /// Give it a terminal there, which has the size of this one and what is typed here.
+        #[arg(long)]
+        terminal: bool,
+        /// The key that the computer must have. Any other one gets nothing.
+        #[arg(long)]
+        key: Option<String>,
         /// What bmux calls the computer.
         host: String,
         /// A shell command line.
@@ -28,10 +35,13 @@ enum Operation {
 }
 
 /// The arguments that reach a computer, to which a command may be added.
-pub fn reach(host: &str) -> Vec<String> {
-    // After the last one, nothing in the command is taken for an option.
-    let words = ["bmux-machines", "reach", host, "--"];
-    words.map(str::to_owned).into()
+pub fn reach(place: &Place, terminal: bool) -> Vec<String> {
+    let mut words = vec!["bmux-machines", "reach"];
+    words.extend(terminal.then_some("--terminal"));
+    words.extend(place.words());
+    // After it, nothing in the command is taken for an option.
+    words.push("--");
+    words.into_iter().map(str::to_owned).collect()
 }
 
 /// The command contribution for statically linked hosts.
@@ -48,8 +58,13 @@ pub fn registration() -> StaticCliRegistration {
 fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
     Box::pin(async move {
         let cli = Cli::from_arg_matches(&matches).map_err(|error| error.to_string())?;
-        let Operation::Reach { host, command } = cli.command;
-        let exit_code = reach::Reach::new("bmux", &host)
+        let Operation::Reach {
+            terminal,
+            key,
+            host: name,
+            command,
+        } = cli.command;
+        let exit_code = reach::Reach::new("bmux", Place { name, key }, terminal)
             .run(command.as_deref())
             .await;
         Ok(StaticCliOutcome {
@@ -65,16 +80,24 @@ mod tests {
 
     #[test]
     fn a_command_is_taken_as_it_is() {
-        for text in ["-la", "--help", "", "a b; c"] {
-            let mut words = reach("desk");
-            words.push(text.to_owned());
-            let Operation::Reach { host, command } =
-                Cli::try_parse_from(words).expect("arguments").command;
-            assert_eq!((&*host, command.as_deref()), ("desk", Some(text)));
+        let texts = ["-la", "--help", "--terminal", "", "a b; c"].map(Some);
+        for text in texts.into_iter().chain([None]) {
+            for (with, wanted_key) in [(false, None), (true, Some("key-desk"))] {
+                let place = Place {
+                    name: "desk".to_owned(),
+                    key: wanted_key.map(str::to_owned),
+                };
+                let mut words = reach(&place, with);
+                words.extend(text.map(str::to_owned));
+                let Operation::Reach {
+                    terminal,
+                    key,
+                    host,
+                    command,
+                } = Cli::try_parse_from(words).expect("arguments").command;
+                assert_eq!((terminal, key.as_deref()), (with, wanted_key));
+                assert_eq!((&*host, command.as_deref()), ("desk", text));
+            }
         }
-        let Operation::Reach { command, .. } = Cli::try_parse_from(reach("desk"))
-            .expect("arguments")
-            .command;
-        assert_eq!(command, None);
     }
 }

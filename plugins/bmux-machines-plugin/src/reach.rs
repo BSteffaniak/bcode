@@ -2,6 +2,9 @@
 //!
 //! Each command has an identifier of its own, which `bmux` runs at most once. When the connection is
 //! lost, the computer is asked by it what became of the command. Nothing is ever started again here.
+//!
+//! A terminal ends with its connection, so that nobody waits in front of one for that answer.
+use crate::bmux::Place;
 use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
@@ -39,10 +42,25 @@ enum State {
     Other,
 }
 
+/// What `bmux` writes when a command has ended, or did not run.
+#[derive(Debug, Deserialize)]
+struct Told {
+    #[serde(flatten)]
+    state: State,
+    /// Why it did not run.
+    #[serde(default)]
+    why: Option<String>,
+}
+
+/// For what reasons a computer that runs no command may still show its panes.
+const STILL_CONNECTS: [&str; 3] = ["too-old", "not-allowed", "turned-off"];
+
 /// A computer, with the `bmux` that reaches it.
 pub struct Reach {
     program: PathBuf,
-    host: String,
+    place: Place,
+    /// Whether a command has the terminal of this process.
+    terminal: bool,
     /// How long the computer is asked what became of a command. It ends one within a minute after the
     /// connection is lost.
     pub asks_for: Duration,
@@ -51,10 +69,11 @@ pub struct Reach {
 }
 
 impl Reach {
-    pub fn new(program: impl Into<PathBuf>, host: &str) -> Self {
+    pub fn new(program: impl Into<PathBuf>, place: Place, terminal: bool) -> Self {
         Self {
             program: program.into(),
-            host: host.to_owned(),
+            place,
+            terminal,
             asks_for: Duration::from_secs(90),
             pause: Duration::from_secs(2),
         }
@@ -76,9 +95,12 @@ impl Reach {
         // Before there is a command that they could miss.
         let mut asked_to_end = signals::Signals::new();
         let mut bmux = Command::new(&self.program);
-        bmux.args(["remote", "exec", "--id", &id, "--result"])
+        bmux.args(["remote", "exec"])
+            .args(self.terminal.then_some("--terminal"))
+            .args(["--id", &id, "--result"])
             .arg(&result)
-            .args([&self.host, "--", "sh", "-c", command.unwrap_or(SHELL)]);
+            .args(self.place.words())
+            .args(["--", "sh", "-c", command.unwrap_or(SHELL)]);
         asked_to_end.set_apart(&mut bmux);
         let mut child = bmux
             .spawn()
@@ -100,22 +122,29 @@ impl Reach {
         let status = status.map_err(|error| format!("could not wait for bmux: {error}"))?;
         let code = status.code().and_then(|code| u8::try_from(code).ok());
         let told = std::fs::read(&result).ok();
-        let told = told.and_then(|text| serde_json::from_slice(&text).ok());
-        if !matches!(told, None | Some(State::Lost)) {
+        let told = told.and_then(|text| serde_json::from_slice::<Told>(&text).ok());
+        let host = &self.place.name;
+        if let Some(told) = told.filter(|told| told.state != State::Lost) {
             // `bmux` said on standard error what there is to say.
+            let why = told.why.filter(|_| self.terminal);
+            if why.is_some_and(|why| STILL_CONNECTS.contains(&&*why)) {
+                eprintln!("bcode: `bmux connect {host}` still works");
+            }
             return Ok(code.unwrap_or(OWN_FAILURE));
         }
         if is_ended {
             return Err(format!(
-                "the connection to {} was lost while the command was to end; it is ended there \
-                 within a minute",
-                self.host
+                "the connection to {host} was lost while the command was to end; it is ended there \
+                 within a minute"
             ));
         }
-        eprintln!(
-            "bcode: the connection to {} was lost; asking what became of the command",
-            self.host
-        );
+        if self.terminal {
+            return Err(format!(
+                "the connection to {host} was lost; what had this terminal there ends within a \
+                 minute, and agents work on"
+            ));
+        }
+        eprintln!("bcode: the connection to {host} was lost; asking what became of the command");
         tokio::select! {
             became = self.ask(&id) => self.after_a_loss(became.as_ref(), &id),
             _ = asked_to_end.next() => Err("nobody waits for the answer any more".to_owned()),
@@ -126,7 +155,7 @@ impl Reach {
     async fn ask(&self, id: &str) -> Option<State> {
         let until = Instant::now() + self.asks_for;
         loop {
-            let state = timeout_at(until, result(&self.program, &self.host, id)).await;
+            let state = timeout_at(until, result(&self.program, &self.place, id)).await;
             match state.ok().flatten() {
                 None | Some(State::Running | State::Lost) => {}
                 state => return state,
@@ -139,7 +168,7 @@ impl Reach {
     }
 
     fn after_a_loss(&self, became: Option<&State>, id: &str) -> Result<u8, String> {
-        let host = &self.host;
+        let host = &self.place.name;
         match became {
             // The end of its output may be missing, which must not pass for all of it.
             Some(State::Exited { code: 0 }) => Err(format!(
@@ -163,9 +192,11 @@ impl Reach {
 }
 
 /// How the computer says that a command is, if it answers.
-async fn result(program: &Path, host: &str, id: &str) -> Option<State> {
+async fn result(program: &Path, place: &Place, id: &str) -> Option<State> {
     let output = Command::new(program)
-        .args(["remote", "result", host, id, "--json"])
+        .args(["remote", "result"])
+        .args(place.words())
+        .args([id, "--json"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)

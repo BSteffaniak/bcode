@@ -260,7 +260,7 @@ abilities, or of the commands of `bcode machine`.
 | Keep it longer | – | `start` it, or `snapshot save` | `start` it | `continue` its work | – | – | – | – | `start` it |
 | Copy a machine: `create --copy-of` | present | present | No | No | No | No | added, in the size of its source | No: a copy needs more disk than is free | No: make a template |
 | Snapshots: `snapshot`, `create --snapshot` | – | added | No | No | No | No | No: a copy does it | No: few are free | No: make a template |
-| Commands, a shell: `run`, `shell`, `open` | present | present | added | present | present | `run`; no terminal yet, so neither `shell` nor `open` | present | present | present, through the service |
+| Commands, a shell: `run`, `shell`, `open` | present | present | added | present | present | present; `shell` and `open` with a bmux that gives commands a terminal, here and there | present | present | present, through the service |
 | Copy files: `copy` | – | added | added | added | added | added | added | added | added |
 | Logs: `logs` | – | added, commands of 24 hours | added, how it was made | added, the run's steps and log | No: `run` shows its own | No: `run` shows its own | No: `run` shows its own | No: Oracle keeps none | No: the service keeps none |
 | Delete | present | present | added | present | takes it off the list | No: the list is that of bmux | present | present | present |

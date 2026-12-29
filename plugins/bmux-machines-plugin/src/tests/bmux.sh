@@ -3,6 +3,12 @@
 here=${0%/*}
 printf '%s\n' "$*" >>"$here/log"
 [ ! -e "$here/broken" ] || { cat "$here/broken" >&2; exit 2; }
+# Whether no computer that it knows has this key and this name.
+is_another() {
+    tr '{' '\n' <"$here/hosts.json" | grep -F "\"host_key\":\"$1\"" |
+        grep -qF "\"name\":\"$2\"" && return 1
+    echo "bmux: $2 is not the computer with that key; nothing was sent to it" >&2
+}
 case "$1 $2" in
 'remote hosts')
     file=$here/hosts.json waits=$here/slow
@@ -14,9 +20,12 @@ case "$1 $2" in
         file=$here/later.json
     fi
     cat "$file"
+    # What a computer says then is in every later list.
+    [ "$4" != --check ] || [ ! -e "$here/learned.json" ] || mv "$here/learned.json" "$here/hosts.json"
     ;;
 'remote result')
     shift 2
+    [ "$1" != --key ] || { ! is_another "$2" "$3" || exit 255; shift 2; }
     host=$1 id=$2
     [ ! -e "$here/slow-result" ] || exec sleep "$(cat "$here/slow-result")"
     [ "$host" != away ] || { echo 'bmux: could not reach away' >&2; exit 255; }
@@ -34,14 +43,31 @@ case "$1 $2" in
     ;;
 'remote exec')
     shift 2
+    key='' terminal=''
     while [ "$1" != -- ]; do
         case "$1" in
         --id) id=$2; shift 2 ;;
         --result) result=$2; shift 2 ;;
+        --key) key=$2; shift 2 ;;
+        --terminal) terminal=1; shift ;;
         *) host=$1; shift ;;
         esac
     done
     shift
+    if [ -n "$key" ] && is_another "$key" "$host"; then
+        echo '{"state":"unreachable","why":"other-host"}' >"$result"
+        exit 255
+    fi
+    if [ -n "$terminal" ]; then
+        why=
+        [ -t 0 ] && [ -t 1 ] || why=no-terminal
+        [ "$host" != aged ] || why=too-old
+        if [ -n "$why" ]; then
+            echo "bmux: $why" >&2
+            echo "{\"state\":\"not-started\",\"why\":\"$why\"}" >"$result"
+            exit 255
+        fi
+    fi
     echo "$id" >>"$here/ids"
     case "$host" in
     # The command ran, and nobody heard how it ended.

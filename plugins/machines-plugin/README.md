@@ -982,7 +982,7 @@ that computer, with `--harness` or in `providers.ssh`. `open`, `run`, `shell` an
 
 **Computers that your [BMUX](../bmux-machines-plugin/README.md) is connected to** are there without `add`, and the
 same holds for them. The first `task` sets one up, and says so. Their list is that of BMUX, so `delete` refuses them.
-`open` and `shell` do not work there yet, as BMUX gives commands no terminal: use the panel, or `bmux connect`.
+`open` and `shell` need a BMUX that knows `bmux remote exec --terminal`, here and there. Where one is older, they say so.
 
 Bcode never stops, resizes or deletes a computer that you already had, sets no time limit there, and uses it only
 where you name it, also for tasks. It never counts as [idle](#machines-that-nobody-uses).

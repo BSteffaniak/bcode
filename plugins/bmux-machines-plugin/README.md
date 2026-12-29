@@ -8,11 +8,15 @@ bmux connect --pair                    # once for each computer, as for BMUX its
 bcode machine list                     # they are there
 bcode machine run desk uname -a
 bcode machine task desk "Fix the tabs."
+bcode machine open desk                # Bcode there, on this terminal
+bcode machine shell desk               # a shell there
 bcode machine                          # the panel, with what agents there do and say
 ```
 
 It needs a `bmux` in your `PATH` that knows `bmux remote exec`, here and there. `bcode machine providers` says in one line
-when it is missing, too old, or connected to nothing. No other command mentions that.
+when it is missing, too old, or connected to nothing. No other command mentions that. The one here also has to know
+`--key`, or no paired computer can be used, which `list` says of each. For `open` and `shell` both have to know
+`--terminal`.
 
 * **What you see:** a computer that is off, lets this device run no commands, has an older BMUX, or has Windows is in the
   list with that reason.
@@ -30,8 +34,14 @@ when it is missing, too old, or connected to nothing. No other command mentions 
   unknown for a minute and a half, the message says so and how to ask later.
 * **Cancelling** a command, or killing Bcode, ends it there. As with BMUX, a second Ctrl-C kills it. Agents are not part
   of a command: they work on without the connection, and without this computer.
-* **`open` and `shell` do not work yet**, because BMUX gives commands no terminal. The panel shows and answers agents, and
-  `bmux connect desk` opens a terminal there.
+* **`open` and `shell`**, also from the panel, give the program there your terminal, by `bmux remote exec --terminal`: its
+  size follows yours, and Ctrl-C is for the program there. Such a terminal ends with its connection. You are told so, and
+  what had it is ended there within a minute, while agents work on: `open` shows them again. When the BMUX there gives
+  commands no terminal, or lets this device run none, one sentence says that and what helps. `bmux connect desk` works
+  all the same, and its terminals outlive the connection.
+* **Only the computer that you mean** gets anything. Whatever is sent names a paired computer by its host key too, which
+  BMUX checks before it sends. So another one that has the name meanwhile hears nothing. One that a plugin of BMUX adds,
+  such as over SSH, has no key in BMUX and is known by its name alone.
 * **They are not Bcode's.** Nothing here stops, resizes or deletes one, sets a time limit, or chooses one by itself.
   See [Computers you already have](../machines-plugin/README.md#computers-you-already-have), also for what is
   put there, for sign-ins, and for a computer that you reach over SSH as well.

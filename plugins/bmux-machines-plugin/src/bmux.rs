@@ -78,6 +78,44 @@ impl From<Silent> for Failure {
     }
 }
 
+/// Which computer `bmux` is to use.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Place {
+    /// What `bmux` calls it.
+    pub name: String,
+    /// The key that it must have, where `bmux` knows one: it then asks and tells no other computer
+    /// anything, whoever has the name by now.
+    pub key: Option<String>,
+}
+
+impl Place {
+    /// The same for `bmux remote exec` and `bmux remote result`.
+    pub fn words(&self) -> Vec<&str> {
+        let key = self.key.as_deref().into_iter();
+        let key = key.flat_map(|key| ["--key", key]);
+        key.chain([&*self.name]).collect()
+    }
+}
+
+/// Whether a command on a computer can have a terminal.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Terminal {
+    /// The `bmux` here says nothing of it, as it is older than that. Nor does it know `--key`, which
+    /// came with it.
+    #[default]
+    Unheard,
+    /// The computer has not said yet.
+    Unknown,
+    Said(bool),
+}
+
+impl<'de> Deserialize<'de> for Terminal {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        let said = Option::<bool>::deserialize(from)?;
+        Ok(said.map_or(Self::Unknown, Self::Said))
+    }
+}
+
 /// A computer, as `bmux remote hosts --json` tells of it. What is absent is not known.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(default)]
@@ -90,6 +128,7 @@ pub struct Host {
     online: Option<bool>,
     system: Option<String>,
     may_run: Option<bool>,
+    terminal: Terminal,
     role: Option<String>,
     problem: Option<String>,
 }
@@ -159,20 +198,58 @@ impl Host {
         id
     }
 
+    fn place(&self) -> Place {
+        Place {
+            name: self.name.clone(),
+            key: self.key.clone(),
+        }
+    }
+
+    /// Whether it has a key that the `bmux` here cannot be told to look for.
+    fn cannot_be_made_sure_of(&self) -> bool {
+        self.key.is_some() && self.terminal == Terminal::Unheard
+    }
+
     /// Why it cannot be used however well it answers.
     fn refusal(&self) -> Option<String> {
+        let name = &self.name;
+        if self.cannot_be_made_sure_of() {
+            return Some(format!(
+                "the bmux here is too old to make sure that this is still the same computer; \
+                 update it here (`bmux connect {name}` still works)"
+            ));
+        }
         if self.may_run == Some(false) {
             return Some(if self.role.as_deref() == Some("view-only") {
-                "this device may only look there; on it, `bmux remote role DEVICE full` changes that"
-                    .to_owned()
+                format!(
+                    "this device may only look there, with `bmux connect {name}`; on it, `bmux \
+                     remote role DEVICE full` changes that"
+                )
             } else {
-                "it lets this device run no commands (`remote.commands` or the role of the device \
-                 there)"
-                    .to_owned()
+                format!(
+                    "it lets this device run no commands (`remote.commands` or the role of the \
+                     device there); `bmux connect {name}` still works"
+                )
             });
         }
         (self.system.as_deref() == Some("windows"))
             .then(|| "it has Windows, on which Bcode cannot be a machine's".to_owned())
+    }
+
+    /// Why no command on it gets a terminal, as far as it said.
+    fn no_terminal(&self) -> Option<String> {
+        let name = &self.name;
+        let too_old = |whose: &str, there: &str| {
+            format!(
+                "{whose} is too old to give commands a terminal; update it {there} (`bmux connect \
+                 {name}` still works)"
+            )
+        };
+        self.refusal().or_else(|| match self.terminal {
+            Terminal::Unheard => Some(too_old("the bmux here", "here")),
+            Terminal::Said(false) => Some(too_old(&format!("the bmux on {name}"), "there")),
+            Terminal::Unknown | Terminal::Said(true) => None,
+        })
     }
 
     fn machine(&self) -> Machine {
@@ -396,9 +473,14 @@ impl Bmux {
     /// One of them, without waiting for any other.
     pub fn get(&self, id: &str) -> Result<Machine, Failure> {
         let mut host = self.find(id)?;
-        if !host.is_online() {
-            let words = ["remote", "result", &host.name, NO_COMMAND, "--json"];
-            let ran = self.run(&words);
+        if !host.is_online() && !host.cannot_be_made_sure_of() {
+            let place = host.place();
+            let words = [
+                &["remote", "result"],
+                &*place.words(),
+                &[NO_COMMAND, "--json"],
+            ];
+            let ran = self.run(&words.concat());
             let ran = ran.map_err(|error| Failure::new(format!("could not run bmux: {error}")))?;
             // It says 1 for a command that it does not know, which is an answer.
             let answers = ran
@@ -469,24 +551,33 @@ impl Bmux {
     }
 
     pub fn reach(&self, id: &str, terminal: bool) -> Result<MachineCommand, Failure> {
-        let host = self.find(id)?;
-        if terminal {
-            return Err(Failure::new(NO_TERMINAL));
+        let mut host = self.find(id)?;
+        let is_told = host.terminal != Terminal::Unheard;
+        if terminal && is_told && host.no_terminal().is_some() {
+            // It said so the last time that it was asked, and may have a newer `bmux` by now. Without
+            // an answer, that is still what is known.
+            let _ = self.known.check(&self.program);
+            host = self.find(id)?;
+        }
+        let refusal = if terminal {
+            host.no_terminal()
+        } else {
+            host.refusal().filter(|_| host.cannot_be_made_sure_of())
+        };
+        if let Some(why) = refusal {
+            return Err(Failure::new(why));
         }
         let program = self.bcode.as_ref();
         let program = program.ok_or_else(|| Failure::new("could not find bcode"))?;
         Ok(MachineCommand {
             program: program.display().to_string(),
-            args: crate::cli::reach(&host.name),
+            args: crate::cli::reach(&host.place(), terminal),
         })
     }
 }
 
-const NO_TERMINAL: &str = "bmux gives a command there no terminal yet; the panel `bcode machine` \
-                           shows what agents there do, and `bmux connect NAME` opens a terminal";
-
 pub fn offers() -> Offers {
-    existing_offers(&[
+    let mut offers = existing_offers(&[
         (Ability::Check, None),
         (Ability::Rename, None),
         (
@@ -496,7 +587,7 @@ pub fn offers() -> Offers {
                  `bmux remote forget NAME` takes one off",
             ),
         ),
-        (Ability::Terminal, Some(NO_TERMINAL)),
+        (Ability::Terminal, None),
         (
             Ability::SignIn,
             Some("bmux signs in to its computers itself; `bmux connect --pair` adds one"),
@@ -505,5 +596,11 @@ pub fn offers() -> Offers {
             Ability::SignOut,
             Some("there is no sign-in; `bmux remote forget NAME` forgets a computer"),
         ),
-    ])
+    ]);
+    if let Some(told) = offers.abilities.get_mut(Ability::Terminal.id()) {
+        told.limit = Some(
+            "it takes a bmux that knows `bmux remote exec --terminal`, here and there".to_owned(),
+        );
+    }
+    offers
 }

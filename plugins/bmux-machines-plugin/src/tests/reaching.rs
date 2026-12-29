@@ -1,6 +1,6 @@
 //! Commands that run there, each in a process of its own as `bcode` starts it.
 use super::*;
-use crate::reach::Reach;
+use crate::{bmux::Place, reach::Reach};
 use std::{
     os::unix::process::CommandExt as _,
     process::{Child, Output},
@@ -10,6 +10,10 @@ use std::{
 const PROGRAM: &str = "BCODE_TEST_BMUX";
 const HOST: &str = "BCODE_TEST_HOST";
 const LINE: &str = "BCODE_TEST_LINE";
+/// The key that the computer must have, if any.
+const KEY: &str = "BCODE_TEST_KEY";
+/// Set where the command is to have a terminal.
+const TERMINAL: &str = "BCODE_TEST_TERMINAL";
 
 /// Not a test but `bcode bmux-machines reach`, when the tests below start it.
 #[tokio::test]
@@ -17,7 +21,11 @@ async fn stands_for_the_program() {
     let Some(program) = std::env::var_os(PROGRAM) else {
         return;
     };
-    let mut reach = Reach::new(program, &std::env::var(HOST).expect("host"));
+    let place = Place {
+        name: std::env::var(HOST).expect("host"),
+        key: std::env::var(KEY).ok(),
+    };
+    let mut reach = Reach::new(program, place, std::env::var_os(TERMINAL).is_some());
     reach.asks_for = Duration::from_secs(1);
     reach.pause = Duration::from_millis(50);
     let line = std::env::var(LINE).expect("command");
@@ -25,8 +33,9 @@ async fn stands_for_the_program() {
     std::process::exit(code.into());
 }
 
-fn start(fake: &Fake, host: &str, line: &str) -> Child {
-    Command::new(std::env::current_exe().expect("this program"))
+fn program(fake: &Fake, host: &str, line: &str) -> Command {
+    let mut program = Command::new(std::env::current_exe().expect("this program"));
+    program
         .args(["--exact", "tests::reaching::stands_for_the_program"])
         .args(["--nocapture", "--quiet"])
         .env(PROGRAM, fake.program())
@@ -36,9 +45,12 @@ fn start(fake: &Fake, host: &str, line: &str) -> Child {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // Not in the foreground, wherever the tests are run.
-        .process_group(0)
-        .spawn()
-        .expect("started")
+        .process_group(0);
+    program
+}
+
+fn start(fake: &Fake, host: &str, line: &str) -> Child {
+    program(fake, host, line).spawn().expect("started")
 }
 
 fn run(fake: &Fake, host: &str, line: &str, input: &str) -> Output {
@@ -158,7 +170,122 @@ fn whoever_cancels_ends_the_command_there() {
     }
 }
 
-/// `script` gives it a terminal, in the foreground of which it runs with all that it starts.
+/// `script` gives it a terminal, in the foreground of which it runs with all that it starts. `first`
+/// is done there before.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn in_a_terminal(fake: &Fake, host: &str, line: &str, first: &str) -> Command {
+    let start = format!(
+        "{first}; exec '{}' --exact tests::reaching::stands_for_the_program --nocapture --quiet",
+        std::env::current_exe().expect("this program").display()
+    );
+    let mut terminal = if cfg!(target_os = "macos") {
+        let mut script = Command::new("/usr/bin/script");
+        script.args(["-q", "/dev/null", "sh", "-c", &start]);
+        script
+    } else {
+        let mut script = Command::new("script");
+        script.args(["-qec", &start, "/dev/null"]);
+        script
+    };
+    terminal
+        .env(PROGRAM, fake.program())
+        .env(HOST, host)
+        .env(LINE, line)
+        .stdin(Stdio::piped());
+    terminal
+}
+
+/// The same for a command that has the terminal too. Returns what was on it, and the exit code.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn with_the_terminal(fake: &Fake, host: &str, line: &str) -> (String, Option<i32>) {
+    let mut terminal = in_a_terminal(fake, host, line, "stty cols 71 rows 23")
+        .env(TERMINAL, "1")
+        .env(KEY, format!("key-{host}"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("script");
+    // It ends when its input does.
+    let keys = terminal.stdin.take();
+    let output = terminal.stdout.take().expect("output");
+    let shown = std::io::read_to_string(output).expect("shown");
+    drop(keys);
+    (shown, terminal.wait().expect("ended").code())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_shell_has_the_terminal_and_its_exit_code() {
+    let fake = Fake::new(&[host("desk", "")]);
+    let (shown, code) = with_the_terminal(&fake, "desk", "stty size; exit 7");
+    assert!(shown.contains("23 71"), "{shown}");
+    assert_eq!(code, Some(7), "{shown}");
+    let log = fake.read("log");
+    assert!(log.contains("remote exec --terminal --id bcode-"), "{log}");
+    assert!(
+        log.contains(" --key key-desk desk -- sh -c stty size"),
+        "{log}"
+    );
+}
+
+/// A shell is over then, and whoever sits there does not wait to hear how it ended.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_lost_terminal_is_told_at_once() {
+    for name in ["lost", "killed"] {
+        let fake = Fake::new(&[host(name, "")]);
+        let (shown, code) = with_the_terminal(&fake, name, "true");
+        assert_eq!(code, Some(255), "{shown}");
+        let says = format!("the connection to {name} was lost");
+        assert!(shown.contains(&says), "{shown}");
+        assert_eq!(starts(&fake), 1);
+        assert!(!exists(&fake.path("asked")), "{shown}");
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_computer_that_turns_out_to_be_too_old_still_connects() {
+    let fake = Fake::new(&[host("aged", "")]);
+    let (shown, code) = with_the_terminal(&fake, "aged", "true");
+    assert_eq!(code, Some(255), "{shown}");
+    assert!(shown.contains("`bmux connect aged` still works"), "{shown}");
+    assert_eq!(starts(&fake), 0);
+}
+
+#[test]
+fn another_computer_by_that_name_gets_nothing() {
+    let fake = Fake::new(&[host("desk", r#""host_key":"key-friend""#)]);
+    let line = format!("cat >'{}'", fake.path("given").display());
+    let mut child = program(&fake, "desk", &line)
+        .env(KEY, "key-desk")
+        .spawn()
+        .expect("started");
+    // It does not wait for its input.
+    let input = child.stdin.take();
+    let output = child.wait_with_output().expect("ended");
+    drop(input);
+    assert_eq!(output.status.code(), Some(255));
+    let errors = errors(&output);
+    assert!(
+        errors.contains("not the computer with that key"),
+        "{errors}"
+    );
+    assert_eq!(starts(&fake), 0);
+    assert!(!exists(&fake.path("asked")), "it never ran");
+}
+
+#[test]
+fn what_became_of_a_command_is_asked_of_the_same_computer() {
+    let fake = Fake::new(&[host("lost", "")]);
+    fake.write("became.json", r#"{"state":"exited","code":3}"#);
+    let mut lost = program(&fake, "lost", "true");
+    let output = lost.env(KEY, "key-lost").output().expect("ended");
+    assert_eq!(output.status.code(), Some(3), "{}", errors(&output));
+    let id = fake.read("ids");
+    let asked = format!("remote result --key key-lost lost {} --json", id.trim());
+    assert!(fake.read("log").contains(&asked));
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn an_interrupt_in_a_terminal_reaches_the_command_once() {
@@ -170,26 +297,8 @@ fn an_interrupt_in_a_terminal_reaches_the_command_once() {
     };
     for &is_key in ways {
         let fake = Fake::new(&[]);
-        let line = format!(
-            "echo $$ >'{}'; exec '{}' --exact tests::reaching::stands_for_the_program --nocapture --quiet",
-            fake.path("pid").display(),
-            std::env::current_exe().expect("this program").display()
-        );
-        let mut terminal = Command::new(if cfg!(target_os = "macos") {
-            "/usr/bin/script"
-        } else {
-            "script"
-        });
-        if cfg!(target_os = "macos") {
-            terminal.args(["-q", "/dev/null", "sh", "-c", &line]);
-        } else {
-            terminal.args(["-qec", &line, "/dev/null"]);
-        }
-        let mut terminal = terminal
-            .env(PROGRAM, fake.program())
-            .env(HOST, "desk")
-            .env(LINE, long(&fake))
-            .stdin(Stdio::piped())
+        let first = format!("echo $$ >'{}'", fake.path("pid").display());
+        let mut terminal = in_a_terminal(&fake, "desk", &long(&fake), &first)
             .stdout(Stdio::null())
             .spawn()
             .expect("script");
@@ -214,7 +323,11 @@ async fn nobody_waits_longer_for_one_answer_than_for_all() {
     let fake = Fake::new(&[]);
     // The second answer is still to come when the time is over.
     fake.write("slow-result", "1.5");
-    let mut reach = Reach::new(fake.program(), "lost");
+    let place = Place {
+        name: "lost".to_owned(),
+        key: None,
+    };
+    let mut reach = Reach::new(fake.program(), place, false);
     reach.asks_for = Duration::from_secs(2);
     reach.pause = Duration::from_millis(50);
     let began = Instant::now();
