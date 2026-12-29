@@ -88,6 +88,160 @@ async fn a_command_goes_on_when_its_connection_breaks_and_runs_once() {
     assert_eq!(ran.expect("ran"), "ran\n");
 }
 
+/// Have something happen on a machine whenever it is reached.
+fn first(fleet: &mut Fleet, does: &str) {
+    let last = fleet.fake.reach.last_mut().expect("command");
+    *last = last.replace(
+        "[ ! -e unreachable ]",
+        &format!("{does}; [ ! -e unreachable ]"),
+    );
+}
+
+/// Gives this, and then nothing for ever.
+struct Open(&'static [u8]);
+
+impl std::io::Read for Open {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        if self.0.is_empty() {
+            std::thread::park_timeout(Duration::from_mins(5));
+        }
+        self.0.read(to)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_gets_signals_as_from_a_terminal() {
+    let fleet = Fleet::new(["web"]);
+    for signal in ["INT", "QUIT"] {
+        let command = format!("trap 'echo caught; exit 5' {signal}; kill -{signal} $$; echo not");
+        let done = ran(&fleet, &command, b"").await;
+        assert_eq!(done, (Ok(5), b"caught\n".to_vec(), Vec::new()), "{signal}");
+    }
+}
+
+#[test]
+fn whoever_reads_slowly_gets_the_end_too() {
+    let home = tempfile::tempdir().expect("directory");
+    let print = "dd if=/dev/zero bs=65536 count=512 2>/dev/null; sleep 0.5; head -c 5000 /dev/zero";
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", &script("begin_run one ''; follow_run one 0 0")])
+        .env("HOME", home.path())
+        .env("BCODE_RUN_KEEPS", "1000000")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("shell");
+    let mut stdin = child.stdin.take().expect("input");
+    write!(stdin, "{print}\nend").expect("written");
+    drop(stdin);
+    let mut output = std::io::BufReader::new(child.stdout.take().expect("output"));
+    let (mut size, mut line) = (0, Vec::new());
+    loop {
+        line.clear();
+        std::io::BufRead::read_until(&mut output, b'\n', &mut line).expect("read");
+        match read(&line).expect("told") {
+            Told::Printed(Stream::Output, part) => {
+                // Longer than what the output of something that goes on gets.
+                if size < 2_000_000 {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                size += part.len();
+            }
+            Told::Nothing => {}
+            told => {
+                assert_eq!(told, Told::Ended(0));
+                break;
+            }
+        }
+    }
+    child.wait().expect("ended");
+    assert_eq!(size, 512 * 65536 + 5000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn printing_line_by_line_takes_no_program_for_each() {
+    let mut fleet = Fleet::new(["web"]);
+    for program in ["dd", "wc", "tail"] {
+        let count = format!(
+            "#!/bin/sh\necho >>\"$HOME/started\"\nPATH=${{PATH#*:}} exec {program} \"$@\"\n"
+        );
+        fleet.program("web", program, &count);
+    }
+    first(&mut fleet, "PATH=$HOME/bin:$PATH");
+    let command = "i=0; while [ $i -lt 100000 ]; do echo line; i=$((i + 1)); done";
+    let (done, output, _) = ran(&fleet, command, b"").await;
+    assert_eq!((done, output.len()), (Ok(0), 500_000));
+    let started = std::fs::read(fleet.home("web").join("started")).expect("started");
+    assert!(started.len() < 400, "{}", started.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn input_is_sent_again_until_the_first_of_it_arrived() {
+    let mut fleet = Fleet::new(["web"]);
+    let breaks = "case $0 in *'feed_run '*-*-*) [ -e tried ] || { : >tried; exit 255; };; esac";
+    first(&mut fleet, breaks);
+    let done = ran(&fleet, "cat", b"all of it").await;
+    assert_eq!(done, (Ok(0), b"all of it".to_vec(), Vec::new()));
+    assert!(fleet.home("web").join("tried").exists());
+
+    // After that, nobody knows how much arrived.
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.all().await[0];
+    let output = Seen::default();
+    let shown = Shown::to(output.clone(), std::io::sink());
+    let command = "read -r line; echo \"$line\"; pkill -f \"feed_run $(ls ~/.local/state/bcode/runs)\"; sleep 60";
+    let done = run(
+        provider,
+        &web(&providers).await,
+        command,
+        Open(b"first\n"),
+        shown,
+    )
+    .await;
+    let error = done.expect_err("broke off");
+    assert!(error.contains("its input broke off"), "{error}");
+    // What was there before is shown.
+    assert_eq!(output.all(), b"first\n");
+}
+
+#[test]
+fn what_is_left_of_a_command_goes_after_a_week() {
+    let home = tempfile::tempdir().expect("directory");
+    let runs = home.path().join(".local/state/bcode/runs");
+    let does = |what: &str| {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", &script(what)])
+            .env("HOME", home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("shell");
+        let mut stdin = child.stdin.take().expect("input");
+        let _ = write!(stdin, "sleep 30\nend");
+        drop(stdin);
+        assert!(child.wait().expect("ended").success());
+    };
+    does("begin_run quiet ''; while [ ! -e \"$runs/quiet/pid\" ]; do sleep 0.1; done");
+    // As after a restart in the middle.
+    std::fs::create_dir(runs.join("lost")).expect("directory");
+    std::fs::write(runs.join("lost/command"), "secret").expect("written");
+    std::fs::write(runs.join("lost/pid"), "1 somebody else\n").expect("written");
+    let old = std::process::Command::new("touch")
+        .args(["-t", "202001010000"])
+        .args([runs.join("quiet"), runs.join("lost")])
+        .status();
+    assert!(old.expect("touch").success());
+    does("begin_run new ''");
+    let mut left = files(runs);
+    left.sort();
+    let left: Vec<_> = left.iter().filter_map(|path| path.file_name()).collect();
+    assert_eq!(left, ["new", "quiet"]);
+    let command = home.path().join(".local/state/bcode/runs/quiet/command");
+    assert_eq!(std::fs::read(command).expect("command"), b"");
+    does("end_run new; end_run quiet");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_is_the_users_alone_and_ends_with_all_that_it_started() {
     let fleet = Fleet::new(["web"]);

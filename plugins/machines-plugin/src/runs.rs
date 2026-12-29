@@ -13,18 +13,33 @@ use crate::{
 };
 use base64::Engine as _;
 use bcode_machine_models::{Machine, MachineState};
-use std::{io::Write, process::Stdio, time::Duration};
-use tokio::{io::AsyncWriteExt as _, sync::mpsc};
+use std::{
+    io::Write,
+    process::Stdio,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+    process::Child,
+    sync::mpsc,
+};
 
 const SCRIPT: &str = include_str!("runs.sh");
-/// The machine says every ten seconds that it is there.
+/// The machine says every ten seconds that it is there, unless it sends something that is large.
 const SILENCE: Duration = Duration::from_secs(40);
+/// How long it may take to reach it again. The first time has no limit, as somebody may have to sign in.
+const REACHED: Duration = Duration::from_mins(3);
+/// A connection that lasted so long was a good one.
+const LASTED: Duration = Duration::from_mins(1);
 /// How often a machine that did not answer yet is tried.
 const FIRST_TRIES: u32 = 3;
 /// Longest pause between attempts to reach it again.
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
-/// How long ending a command may take with a connection that begins for that.
-const CANCEL_LIMIT: Duration = Duration::from_secs(30);
+/// How long ending a command may take with a connection that begins for that. The command gets ten seconds
+/// to end by itself.
+const CANCEL_LIMIT: Duration = Duration::from_mins(1);
+/// How long the last output of a command that was ended may take.
+const LAST_OUTPUT: Duration = Duration::from_secs(5);
 /// The exit status when Bcode fails, and not the command. OpenSSH has the same.
 pub const FAILED: u8 = 255;
 /// The exit status when nobody reads what a command prints any more, as if that signal had ended it.
@@ -101,44 +116,48 @@ impl Input {
     }
 
     /// Give it to the command, over a connection of its own once there is any or its end. Goes on for ever
-    /// when that went well.
+    /// when that went well. Until the first of it was sent, another connection does as well.
     async fn give(mut self, run: &Run<'_>) -> String {
-        let first = match self.1.take() {
+        let mut next = match self.1.take() {
             Some(first) => Some(first),
             None => self.0.recv().await,
         };
-        let given = async {
-            let reach = run.provider.reach(&run.machine.id, false).await?;
-            let mut child = tokio::process::Command::new(&reach.program)
-                .args(&reach.args)
-                .arg(format!(
-                    "sh -c {}",
-                    quote(&script(&format!("feed_run {}", run.id)))
-                ))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|error| format!("could not run {}: {error}", reach.program))?;
-            let mut to = child.stdin.take();
-            let mut next = first;
-            while let (Some(part), Some(to)) = (&next, &mut to) {
-                if to.write_all(part).await.is_err() {
-                    break;
+        let mut failures = 0;
+        let mut feeder = loop {
+            match run.feeder().await {
+                Ok(Some(feeder)) => break feeder,
+                // It ended, or reads nothing.
+                Ok(None) => std::future::pending().await,
+                Err(_) => {
+                    failures += 1;
+                    tokio::time::sleep(pause(failures)).await;
                 }
-                next = self.0.recv().await;
             }
-            drop(to);
-            let status = child.wait().await.map_err(|error| error.to_string())?;
-            // It succeeds also when the command does not want all of it.
-            (status.success().then_some(())).ok_or_else(|| "the connection broke".to_owned())
         };
-        match given.await {
-            Ok(()) => std::future::pending().await,
-            Err(problem) => problem,
+        let mut to = feeder.stdin.take();
+        while let (Some(part), Some(to)) = (&next, &mut to) {
+            if to.write_all(part).await.is_err() {
+                break;
+            }
+            next = tokio::select! {
+                next = self.0.recv() => next,
+                // The command would take what it has for all of it.
+                _ = feeder.wait() => break,
+            };
+        }
+        drop(to);
+        match feeder.wait().await {
+            // It succeeds also when the command does not want all of it.
+            Ok(status) if status.success() => std::future::pending().await,
+            Ok(_) => "the connection broke, and nobody knows how much of it arrived".to_owned(),
+            Err(error) => error.to_string(),
         }
     }
+}
+
+/// How long to wait after so many failures.
+fn pause(failures: u32) -> Duration {
+    LONGEST_PAUSE.min(Duration::from_secs(1 << failures.min(6)) / 2)
 }
 
 /// What a machine tells of a command.
@@ -194,6 +213,8 @@ enum Broke {
     Connection(Option<String>),
     /// Going on is of no use.
     ForGood(String),
+    /// The machine does not know how it ended.
+    Lost,
 }
 
 impl Run<'_> {
@@ -209,21 +230,67 @@ impl Run<'_> {
         }
     }
 
+    /// A connection whose input the command gets. None when it does not want any.
+    async fn feeder(&self) -> Result<Option<Child>, String> {
+        let reach = self.provider.reach(&self.machine.id, false).await?;
+        let failed = |error: std::io::Error| format!("could not run {}: {error}", reach.program);
+        let feeds = script(&format!("feed_run {}", self.id));
+        let mut child = tokio::process::Command::new(&reach.program)
+            .args(&reach.args)
+            .arg(format!("sh -c {}", quote(&feeds)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(failed)?;
+        let mut told = String::new();
+        if let Some(output) = child.stdout.take() {
+            let mut output = BufReader::new(output);
+            // Whoever signs in may say something before.
+            let is_ready = async {
+                while !told.ends_with("ready\n") {
+                    told.clear();
+                    if output.read_line(&mut told).await.map_err(failed)? == 0 {
+                        return Ok(false);
+                    }
+                }
+                Ok::<_, String>(true)
+            };
+            let is_ready = tokio::time::timeout(REACHED, is_ready).await;
+            if is_ready.map_err(|_| "it does not answer".to_owned())?? {
+                return Ok(Some(child));
+            }
+        }
+        let status = child.wait().await.map_err(failed)?;
+        (status.success().then_some(None)).ok_or_else(|| "the connection broke".to_owned())
+    }
+
     /// Start it unless it was, and show what it prints until it ends. Returns its exit status.
     async fn follow(&self, has_input: bool, shown: &Shown) -> Result<u8, String> {
         let mut at = [0, 0];
         let (mut failures, mut was_there) = (0, false);
         loop {
             let mut is_there = false;
+            let (before, began) = (at, Instant::now());
             let broke = match self
                 .follow_once((has_input, was_there), shown, &mut at, &mut is_there)
                 .await
             {
                 Ok(status) => return Ok(status),
                 Err(Broke::ForGood(problem)) => return Err(problem),
+                Err(Broke::Lost) => {
+                    // All that is left of it was shown.
+                    self.does("forget_run").await;
+                    return Err(format!(
+                        "{}: the command is not there any more, as after a restart, and nobody knows how it \
+                         ended",
+                        self.machine.name
+                    ));
+                }
                 Err(Broke::Connection(why)) => why,
             };
-            if is_there {
+            if at != before || is_there && began.elapsed() >= LASTED {
                 failures = 0;
             }
             was_there |= is_there;
@@ -240,8 +307,7 @@ impl Run<'_> {
                     "the connection broke{why}. The command goes on there; trying to reach it again"
                 ));
             }
-            tokio::time::sleep(LONGEST_PAUSE.min(Duration::from_secs(1 << failures.min(6)) / 2))
-                .await;
+            tokio::time::sleep(pause(failures)).await;
             self.is_worth_it().await?;
         }
     }
@@ -286,10 +352,14 @@ impl Run<'_> {
         let mut found = None;
         if channel.begin(&does, command.as_bytes()).await.is_some() {
             loop {
-                let line = tokio::time::timeout(SILENCE, channel.line()).await;
-                let line = match line {
-                    Ok(Some(Line::Printed(line))) => line,
-                    Ok(Some(Line::Ended(_))) if found.is_some() => {
+                let silence = match (*is_there, has_begun) {
+                    (true, _) => Some(SILENCE),
+                    (false, true) => Some(REACHED),
+                    (false, false) => None,
+                };
+                let line = match channel.line_within(silence).await {
+                    Some(Line::Printed(line)) => line,
+                    Some(Line::Ended(_)) if found.is_some() => {
                         self.provider.channels.put(&self.machine.id, channel);
                         return found.unwrap_or(Err(Broke::Connection(None)));
                     }
@@ -311,11 +381,7 @@ impl Run<'_> {
                         continue;
                     }
                     Told::Lost => {
-                        found = Some(Err(Broke::ForGood(format!(
-                            "{}: the command is not there any more, as after a restart, and nobody \
-                             knows how it ended",
-                            self.machine.name
-                        ))));
+                        found = Some(Err(Broke::Lost));
                         continue;
                     }
                     Told::Refused(why) => {
@@ -352,8 +418,28 @@ impl Run<'_> {
 
     /// End it with all that it started, and say so when it may still run.
     async fn cancel(&self) {
-        let ended = self.does("end_run").await;
-        if ended.is_some_and(|told| told.contains("ended")) {
+        self.cancel_after(std::future::ready(())).await;
+    }
+
+    /// The same, and show what it prints until then, which `rest` does.
+    async fn cancel_after(&self, rest: impl Future<Output = ()>) {
+        let ends = async {
+            let ended = self.does("end_run").await;
+            ended.is_some_and(|told| told.contains("ended"))
+        };
+        let mut rest = std::pin::pin!(rest);
+        let mut is_shown = false;
+        let mut ends = std::pin::pin!(ends);
+        let ended = loop {
+            tokio::select! {
+                ended = &mut ends => break ended,
+                () = &mut rest, if !is_shown => is_shown = true,
+            }
+        };
+        if ended {
+            if !is_shown {
+                let _ = tokio::time::timeout(LAST_OUTPUT, rest).await;
+            }
             self.does("forget_run").await;
         } else {
             self.note("the command may still run there, as it could not be ended");
@@ -414,26 +500,35 @@ async fn run(
             None => std::future::pending().await,
         }
     };
+    let mut is_stopped = false;
+    let mut follows = Box::pin(run.follow(has_input, &shown));
     let ended = tokio::select! {
         biased;
         status = stopped() => {
             run.note("ending the command there");
             tokio::select! {
-                () = run.cancel() => {}
+                () = run.cancel_after(async { drop((&mut follows).await) }) => {}
                 _ = stopped() => run.note("the command may still run there"),
             }
-            return Ok(status);
+            is_stopped = true;
+            Ok(status)
         }
-        ended = run.follow(has_input, &shown) => ended,
+        ended = &mut follows => ended,
         problem = gives => {
-            run.cancel().await;
+            run.cancel_after(async { drop((&mut follows).await) }).await;
             Err(format!("the command was ended, as its input broke off: {problem}"))
         }
         // It goes on when the machine does.
-        why = until_its_end(provider, &machine, &used, false) => return Err(why),
+        why = until_its_end(provider, &machine, &used, false) => Err(why),
     };
+    drop(follows);
+    if is_stopped {
+        // Whoever reads it may have stopped as well.
+        let _ = tokio::time::timeout(Duration::from_secs(2), shown.finish()).await;
+        return ended;
+    }
+    shown.finish().await;
     if ended.is_ok() {
-        shown.finish().await;
         run.does("forget_run").await;
     }
     ended

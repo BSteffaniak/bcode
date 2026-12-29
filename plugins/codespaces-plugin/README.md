@@ -179,7 +179,7 @@ bcode machine create try --provider codespaces --hours 1  # which secrets it get
 bcode machine limit codespaces                          # whether the page has these choices; also over SSH
 bcode machine status                                    # core-hours that are left; compare github.com/settings/billing
 bcode machine run try -- 'uname -a; id; echo "$HOME"'
-bcode machine run try -- 'ls -l ~; exit 3'              # a link to /workspaces; only that the command failed
+bcode machine run try -- 'ls -l ~; exit 3'              # a link to /workspaces; `echo $?` tells 3
 bcode machine copy README.md try:                       # and back
 bcode machine logs try
 bcode machine rename try tried

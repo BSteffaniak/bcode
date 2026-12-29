@@ -309,9 +309,27 @@ impl Channel {
 
     /// The next line that the command printed, or its end, before which comes an additional line break.
     pub async fn line(&mut self) -> Option<Line> {
+        self.line_within(None).await
+    }
+
+    /// The same, unless nothing at all arrives for so long. A long line may take longer.
+    pub async fn line_within(&mut self, silence: Option<Duration>) -> Option<Line> {
         let mut line = Vec::new();
-        if self.stdout.read_until(b'\n', &mut line).await.ok()? == 0 {
-            return None;
+        while line.last() != Some(&b'\n') {
+            let arrives = self.stdout.fill_buf();
+            let part = match silence {
+                Some(limit) => tokio::time::timeout(limit, arrives).await.ok()?,
+                None => arrives.await,
+            }
+            .ok()?;
+            if part.is_empty() {
+                // What is not a whole line may be a part of one.
+                return None;
+            }
+            let end = part.iter().position(|byte| *byte == b'\n');
+            let size = end.map_or(part.len(), |end| end + 1);
+            line.extend_from_slice(&part[..size]);
+            self.stdout.consume(size);
         }
         let Some(status) = line.strip_prefix(END.as_bytes()) else {
             return Some(Line::Printed(line));

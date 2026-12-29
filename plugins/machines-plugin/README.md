@@ -349,14 +349,21 @@ meanwhile. Ctrl-C ends the command there, with all that it started. When only th
 its machine stays on for it; see [below](#machines-that-nobody-uses). Commands on several machines, or with
 `--timeout`, end with their connection as far as their machine sees to that.
 
-Until such a command has ended and you have seen its end, the machine keeps what it is and prints in
-`~/.local/state/bcode/runs`, of its output the last 64 MB or so. Only your user there can read that. It goes away right
-after the command ended, and after a week when nobody came back for it, with the next command that begins there. To
-remove it at once:
+One thing ends it with the connection: input that it got from here, even one line. Nobody can tell how much of that
+arrived, so Bcode ends the command and says so, rather than leaving something out. This does not matter once all of the
+input was sent, as with a file. Without any input, use `</dev/null` where something could be typed by accident.
+
+Until such a command has ended and you have seen its end, the machine keeps what it prints in
+`~/.local/state/bcode/runs`, the last 64 MB or so. Only your user there can read that. The command line is only there until
+it begins. All of it goes away right after the command ended. When nobody came back for it, or the machine restarted, it
+goes once it is a week old and another command begins there. To remove it at once:
 
 ```sh
 bcode machine shell work    # and there: rm -r ~/.local/state/bcode/runs
 ```
+
+The machine needs `setsid` or `perl`. With neither `perl` nor an `env` that knows `--default-signal`, as on a plain Alpine,
+commands ignore the signals INT and QUIT, so that `timeout -s INT` has no effect there. Ctrl-C here ends them all the same.
 
 ### Before something is lost
 

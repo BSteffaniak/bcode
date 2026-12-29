@@ -1017,7 +1017,8 @@ pub struct StaticCliOutcome {
     pub host_action: Option<StaticCliHostAction>,
     /// Process exit status of a command that worked and reports a result other than success.
     ///
-    /// The command prints its own explanation. One that could not do its work returns an error.
+    /// The command prints its own explanation, and Bcode adds nothing to it: it also passes on the status
+    /// of another program. One that could not do its work returns an error, which Bcode prints.
     #[serde(default)]
     pub exit_code: u8,
 }
