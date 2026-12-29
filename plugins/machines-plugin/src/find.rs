@@ -36,8 +36,17 @@ impl<'b, 'a> Answers<'b, 'a> {
     fn failures(&self) -> impl Iterator<Item = (&'b Provider<'a>, &str)> {
         self.failed
             .iter()
-            .filter(|(provider, _)| !provider.info.not_set_up)
+            .filter(|(provider, _)| !provider.info.not_set_up && !is_beside(provider))
             .map(|(provider, problem)| (*provider, &**problem))
+    }
+
+    /// The problems of providers that nobody set up here: they show what another program knows. Most
+    /// people have that program for something else, so its failure is told and is none of a command's.
+    fn beside(&self) -> impl Iterator<Item = &str> {
+        let failed = self.failed.iter();
+        failed
+            .filter(|(provider, _)| !provider.info.not_set_up && is_beside(provider))
+            .map(|(_, problem)| &**problem)
     }
 
     /// Fails when machines may be missing, for after those that were found were shown.
@@ -52,7 +61,7 @@ impl<'b, 'a> Answers<'b, 'a> {
     }
 
     fn tell(&self) {
-        for problem in self.problems() {
+        for problem in self.problems().chain(self.beside()) {
             eprintln!("{problem}");
         }
         self.tell_not_set_up();
@@ -62,7 +71,8 @@ impl<'b, 'a> Answers<'b, 'a> {
     pub fn tell_not_set_up(&self) {
         if self.machines.is_empty() {
             for (_, problem) in &self.failed {
-                if !self.problems().any(|told| told == problem) {
+                let mut told = self.problems().chain(self.beside());
+                if !told.any(|told| told == problem) {
                     eprintln!("{problem}");
                 }
             }
@@ -83,6 +93,11 @@ impl<'b, 'a> Answers<'b, 'a> {
             }
         }
     }
+}
+
+/// Whether a provider only shows the list of another program.
+fn is_beside(provider: &Provider<'_>) -> bool {
+    provider.lists_itself().is_some()
 }
 
 /// What a machine is looked up for.
@@ -135,6 +150,7 @@ pub async fn missing(name: &str, answers: &Answers<'_, '_>) -> String {
     }
     let problems: String = answers
         .problems()
+        .chain(answers.beside())
         .chain(answers.remembered.iter().map(|told| &**told))
         .flat_map(|problem| ["\n", problem])
         .collect();

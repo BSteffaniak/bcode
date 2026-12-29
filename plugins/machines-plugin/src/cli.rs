@@ -4514,7 +4514,10 @@ async fn unused_anywhere(providers: &Providers<'_>, name: &str) -> Result<(), St
     let known = record::all_named(Named::new(name));
     let may_have = |provider: &Provider<'_>| {
         !provider.info.not_set_up
-            && (known.as_ref()).map_or(true, |all| all.iter().any(|(one, _)| one.is_of(provider)))
+            && (known.as_ref()).map_or_else(
+                |_| provider.lists_itself().is_none(),
+                |all| all.iter().any(|(one, _)| one.is_of(provider)),
+            )
     };
     let mut failed = answers.failed.iter();
     if let Some((owner, problem)) = failed.find(|(owner, _)| may_have(owner)) {

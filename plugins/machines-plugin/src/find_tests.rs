@@ -51,6 +51,8 @@ pub struct Fake {
     pub fails_for: Option<&'static str>,
     /// It says that it was never set up, or no longer is.
     pub not_set_up: bool,
+    /// Why nothing works there, which it can still tell.
+    pub broken: Option<&'static str>,
     /// Nobody is signed in until this file is there, and whether its sign-in then makes it.
     pub signed_out: Option<(PathBuf, bool)>,
     /// Why its list is not whole.
@@ -116,7 +118,8 @@ impl Fake {
             display_name: id.to_uppercase(),
             problem: match &self.signed_out {
                 Some(_) => (self.is_signed_out()).then(|| "nobody is there".to_owned()),
-                None => self.not_set_up.then(|| "install it".to_owned()),
+                None if self.not_set_up => Some("install it".to_owned()),
+                None => self.broken.map(str::to_owned),
             },
             not_set_up: self.not_set_up && (self.signed_out.is_none() || self.is_signed_out()),
             existing: matches!(self.access, Access::Own | Access::OwnShared),
@@ -946,4 +949,38 @@ async fn a_provider_that_does_not_answer_hides_no_other_machine() {
     assert_eq!(answers.machines.len(), 1);
     let problems: Vec<_> = answers.problems().collect();
     assert_eq!(problems, ["ONE: did not answer within 20 seconds"]);
+}
+
+#[tokio::test]
+async fn a_program_that_most_have_for_something_else_costs_nobody_anything() {
+    let mut broken = Fake {
+        access: Access::Own,
+        broken: Some("it does not work"),
+        ..Fake::default()
+    }
+    .offering(&Ability::ALL);
+    broken.told(Ability::Add).missing = Some("the list is its own".to_owned());
+    let fakes = Fakes::new([("bmux", broken), ("two", with(&[("b", "web")]))]);
+    for purpose in [Purpose::Use, Purpose::Delete] {
+        let found = looked_for(&fakes, "web", purpose, &[]).await;
+        assert_eq!(found.as_deref(), Ok("two b"));
+    }
+    let providers = fakes.providers();
+    let answers = asked(&providers).await;
+    assert_eq!(answers.check_whole(), Ok(()));
+    assert_eq!(answers.problems().next(), None);
+    // It is told once, also to whoever looks for a machine that may be there.
+    assert_eq!(
+        answers.beside().collect::<Vec<_>>(),
+        ["BMUX: it does not work"]
+    );
+    let told = looked_for(&fakes, "api", Purpose::Use, &[]).await;
+    assert_eq!(
+        told.as_deref(),
+        Ok("no machine is called api\nBMUX: it does not work")
+    );
+    // Whoever used a machine of that name there may mean that one.
+    let known = [Known::new("bmux", "a", true)];
+    let error = looked_for(&fakes, "web", Purpose::Delete, &known).await;
+    assert!(error.expect_err("refused").contains("BMUX"));
 }
