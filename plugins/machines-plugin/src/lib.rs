@@ -25,6 +25,11 @@ mod find;
 #[cfg(test)]
 #[path = "fleet_tests.rs"]
 mod fleet;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "commands that begin with a folder come next")
+)]
+mod folder;
 mod github;
 mod held;
 mod idle;

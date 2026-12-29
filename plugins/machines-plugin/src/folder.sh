@@ -1,0 +1,76 @@
+# The state of a folder of another computer, in a directory of its own here: "git" holds the states, "tree"
+# is a link to the working copy, which has the folder's name. Every byte is as there, so nothing in the
+# folder or in the user's settings changes what Git does with it. Only the user can read any of this.
+folders="$HOME/.local/state/bcode/folders"
+
+# Git for the states of the folder in $at.
+states() {
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_AUTHOR_NAME=folder GIT_AUTHOR_EMAIL=folder@localhost \
+        GIT_AUTHOR_DATE='946684800 +0000' GIT_COMMITTER_NAME=folder GIT_COMMITTER_EMAIL=folder@localhost \
+        GIT_COMMITTER_DATE='946684800 +0000' git --git-dir="$at/git" --work-tree="$at/tree/." \
+        -c core.bare=false -c core.autocrlf=false -c core.safecrlf=false -c core.logAllRefUpdates=false \
+        -c gc.auto=0 "$@"
+}
+
+# Has the folder $1, called $2 there, in the state $3. The input begins with a line that says how many bytes
+# of ignore rules follow, and the rest is a pack with what the state $4 lacks, or with everything. $5 is the
+# commit that is checked out there, and $6 the name of its branch. Prints "at DIRECTORY", or "needs" when
+# the state $4 is not here.
+put_state() {
+    at=$folders/$1
+    umask 077
+    command -v git >/dev/null 2>&1 || {
+        echo "refused there is no git, which it takes to have the folder there"
+        return 1
+    }
+    if [ -n "$4" ] && ! states cat-file -e "$4^{tree}" 2>/dev/null; then
+        echo needs
+        return 1
+    fi
+    if [ -z "$4" ]; then
+        # The files stay, as what was built from them is of use.
+        rm -rf "$at/git" && mkdir -p "$at/$2" && ln -sfn "$2" "$at/tree" &&
+            git init -q --bare "$at/git" && mkdir -p "$at/git/info" || return 1
+        echo '* -text -filter -ident -eol -working-tree-encoding' >"$at/git/info/attributes"
+    fi
+    IFS= read -r size || return 1
+    { [ "$size" = 0 ] || dd bs=1 count="$size" 2>/dev/null; } >"$at/git/info/exclude"
+    [ -z "$5" ] || [ "$(cat "$at/git/shallow" 2>/dev/null)" = "$5" ] || echo "$5" >"$at/git/shallow.new"
+    # What was sent may have a parent that is not here. It is known as the first one before anybody asks.
+    [ ! -e "$at/git/shallow.new" ] || mv "$at/git/shallow.new" "$at/git/shallow"
+    states index-pack --stdin --fix-thin >/dev/null || return 1
+    # Only what differs is written, so that what was built stays newer than its sources.
+    states reset -q --hard "$3" && states clean -fdq || return 1
+    [ -z "$5" ] || head_of "$5" "$6" || return 1
+    states update-ref refs/states/now "$3" && echo "at $at/$2"
+}
+
+# Has the working copy look like a checkout of the commit $1 on the branch $2 for whoever asks Git there.
+head_of() (
+    cd "$at/tree/." || exit
+    [ -e .git ] || git init -q . || exit
+    [ "$(git rev-parse -q --verify HEAD 2>/dev/null) $(git symbolic-ref -q --short HEAD)" != "$1 $2" ] || exit 0
+    echo "$at/git/objects" >.git/objects/info/alternates
+    cp "$at/git/shallow" .git/shallow || exit
+    if [ -n "$2" ]; then git symbolic-ref HEAD "refs/heads/$2"; else git update-ref --no-deref HEAD "$1"; fi &&
+        { [ -z "$2" ] || git update-ref "refs/heads/$2" "$1"; } && git read-tree "$1"
+)
+
+# Notes the folder $1 as it is now, after the state $2 was put there, under the name $3. Prints the state,
+# and then what differs, as Git tells it, in base64.
+note_state() {
+    at=$folders/$1
+    umask 077
+    states add -A && tree=$(states write-tree) && state=$(states commit-tree "$tree" -m folder </dev/null) &&
+        states update-ref "refs/states/after-$3" "$state" || return 1
+    echo "state $state"
+    printf 'changed '
+    states diff-tree -r -z --no-renames "$2" "$state" | base64 | tr -d '\n'
+    echo
+}
+
+# Prints a pack with what the state $3 of the folder $1 has and $2 does not.
+pack_state() {
+    at=$folders/$1
+    printf '%s\n^%s^{tree}\n' "$3" "$2" | states pack-objects -q --revs --thin --stdout
+}
