@@ -279,7 +279,15 @@ impl Fakes {
             return said(&AttemptResult::refused(reason, "it says no"));
         }
         let new = wanted.request.machine;
-        let mut machine = machine(&new.name, &new.name);
+        // No machine gets the identifier of one that was there before.
+        let states = self.states.lock().expect("states");
+        let was_there = matches!(states.get(&new.name), Some(None));
+        drop(states);
+        let id = match new.name.strip_suffix('2').filter(|_| was_there) {
+            Some(name) => format!("{name}3"),
+            None => new.name.clone(),
+        };
+        let mut machine = machine(&id, &new.name);
         machine.state = fake.stays.unwrap_or(machine.state);
         self.appear(fake.id, &wanted.request.attempt, machine.clone());
         let mut changes = self.changes.lock().expect("changes");
@@ -402,15 +410,60 @@ impl Fakes {
     }
 
     fn answer(&self, plugin: &str, request: &ServiceRequest) -> ServiceResponse {
+        use crate::setup::breaks::{Fault, asks};
+        let failed = || ServiceResponse::error("failed", "the service is down".to_owned());
+        let is_there = |id: &str| {
+            let mut all = self.plugins.values().flat_map(|fake| self.machines(fake));
+            all.any(|machine| machine.id == id)
+        };
+        match asks(&request.operation, is_there) {
+            Some(Fault::Refused) => return failed(),
+            Some(Fault::Silent) => {
+                self.answers(plugin, request);
+                return failed();
+            }
+            Some(Fault::Gone(id)) => {
+                self.set_gone(id);
+                crate::setup::breaks::is_gone(id);
+            }
+            _ => {}
+        }
+        self.answers(plugin, request)
+    }
+
+    /// Whether this is to change a machine that is gone.
+    fn is_too_late(&self, fake: &Fake, operation: &str, body: &[u8]) -> bool {
+        let id = match operation {
+            "stop" => decode_service_message::<api::StopRequest>(body).map(|it| it.request.id),
+            "start" => decode_service_message::<api::StartRequest>(body).map(|it| it.request.id),
+            "delete" => decode_service_message::<api::DeleteRequest>(body).map(|it| it.request.id),
+            "extend" => decode_service_message::<api::ExtendRequest>(body).map(|it| it.request.id),
+            _ => return false,
+        };
+        let id = id.expect("machine");
+        !self.machines(fake).iter().any(|one| one.id == id)
+    }
+
+    fn fails(&self, fake: &Fake, request: &ServiceRequest, body: &[u8]) -> Option<ServiceResponse> {
+        let failed = |why: &str| Some(ServiceResponse::error("failed", why.to_owned()));
+        if let Some(reason) = fake.fails {
+            return failed(reason);
+        }
+        if request.operation == "describe" && self.fails_now(fake.id, fake.fails_at_first) {
+            return failed("not yet");
+        }
+        let is_own = request.interface_id == contract::INTERFACE_ID_STR;
+        (is_own && self.is_too_late(fake, &request.operation, body))
+            .then(|| ServiceResponse::error("machine_not_found", "gone".to_owned()))
+    }
+
+    fn answers(&self, plugin: &str, request: &ServiceRequest) -> ServiceResponse {
         let id = plugin.strip_prefix("plugin.").expect("plugin");
         let fake = &self.plugins[id];
-        if let Some(reason) = fake.fails {
-            return ServiceResponse::error("failed", reason.to_owned());
-        }
-        if request.operation == "describe" && self.fails_now(id, fake.fails_at_first) {
-            return ServiceResponse::error("failed", "not yet".to_owned());
-        }
         let body = body(request);
+        if let Some(failed) = self.fails(fake, request, body) {
+            return failed;
+        }
         if request.interface_id == spending_limit::INTERFACE_ID_STR {
             return self.answer_limit(fake, &request.operation, body);
         }

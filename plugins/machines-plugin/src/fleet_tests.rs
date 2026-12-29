@@ -43,15 +43,30 @@ esac
 "#;
 
 pub struct Fleet {
-    directory: tempfile::TempDir,
+    directory: Homes,
     pub fake: Fake,
+}
+
+/// The machines, each of which is a directory. What still runs on them ends with them.
+struct Homes(tempfile::TempDir);
+
+impl Drop for Homes {
+    fn drop(&mut self) {
+        let ends = "for its in $(pgrep -f \"$0/\"); do pkill -P \"$its\"; kill \"$its\"; done";
+        let _ = std::process::Command::new("sh")
+            .args(["-c", ends])
+            .arg(self.0.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
 }
 
 impl Fleet {
     /// Running machines of these names, whose identifiers are their names too.
     pub fn new<'n>(names: impl IntoIterator<Item = &'n str>) -> Self {
-        let directory = tempfile::tempdir().expect("directory");
-        let homes = directory.path().display();
+        let directory = Homes(tempfile::tempdir().expect("directory"));
+        let homes = directory.0.path().display();
         let reach = vec![
             "-c".to_owned(),
             format!(
@@ -79,7 +94,7 @@ impl Fleet {
     }
 
     pub fn home(&self, name: &str) -> PathBuf {
-        self.directory.path().join(name)
+        self.directory.0.path().join(name)
     }
 
     pub fn write(&self, name: &str, file: &str, text: &str) {

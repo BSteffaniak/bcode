@@ -12,6 +12,9 @@ use crate::{
     stores::tests::Files,
 };
 
+#[path = "moves_tests.rs"]
+mod moves_tests;
+
 const WORKS: &str = "6e1d0c1a-0a55-4a52-8a3c-0d9f6f3b7a10";
 
 /// Its sessions are the lines of `~/states`, and it notes what it is told.

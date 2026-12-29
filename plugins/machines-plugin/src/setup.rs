@@ -113,6 +113,159 @@ pub async fn remote(
     command: &str,
     input: &[u8],
 ) -> Result<String, String> {
+    #[cfg(test)]
+    breaks::begins(&machine.id)?;
+    let done = remote_now(provider, machine, command, input).await;
+    #[cfg(test)]
+    breaks::ends(&machine.id)?;
+    done
+}
+
+/// What a test has go wrong, at the step of its choice: a command on a machine, or a question to a
+/// provider.
+#[cfg(test)]
+pub mod breaks {
+    use std::{cell::RefCell, path::PathBuf};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum Fault {
+        /// The connection ends before the command arrives, or before its answer does.
+        Unsent,
+        Unanswered,
+        /// Bcode there fails.
+        Bcode,
+        /// The provider fails before it does something, or after that.
+        Refused,
+        Silent,
+        /// The machine is gone all at once.
+        Gone(&'static str),
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct Breaks {
+        pub fault: Option<Fault>,
+        /// Which step, from 0 on, and how many of those after it.
+        pub at: usize,
+        pub lasts: usize,
+        /// The machine alone, where it is one.
+        pub on: Option<&'static str>,
+        pub steps: usize,
+        pub homes: PathBuf,
+        /// Machines that no command reaches any more.
+        pub gone: Vec<String>,
+        /// What went wrong.
+        pub did: Vec<String>,
+    }
+
+    /// What changes something at a provider.
+    const CHANGES: [&str; 5] = ["create-once", "start", "stop", "extend", "delete"];
+
+    thread_local! {
+        pub static NOW: RefCell<Option<Breaks>> = const { RefCell::new(None) };
+    }
+
+    impl Breaks {
+        fn is_now(&self) -> bool {
+            // This step was counted already.
+            let step = self.steps - 1;
+            (self.at..=self.at + self.lasts).contains(&step)
+        }
+    }
+
+    fn with(on: &str, faults: &[Fault], what: impl FnOnce(&mut Breaks) -> bool) -> bool {
+        NOW.with_borrow_mut(|breaks| {
+            breaks.as_mut().is_some_and(|breaks| {
+                let is_meant = breaks.fault.is_some_and(|fault| faults.contains(&fault))
+                    && breaks.on.is_none_or(|it| it == on);
+                what(breaks) && is_meant && breaks.is_now()
+            })
+        })
+    }
+
+    fn note(what: String) {
+        NOW.with_borrow_mut(|breaks| breaks.as_mut().expect("breaks").did.push(what));
+    }
+
+    pub fn begins(id: &str) -> Result<(), String> {
+        let counts = |breaks: &mut Breaks| {
+            let fault = breaks.fault;
+            let is_remote = matches!(
+                fault,
+                None | Some(Fault::Unsent | Fault::Unanswered | Fault::Bcode)
+            );
+            breaks.steps += usize::from(is_remote && breaks.on.is_none_or(|it| it == id));
+            is_remote && breaks.steps > 0
+        };
+        let is_gone = NOW.with_borrow(|it| {
+            it.as_ref()
+                .is_some_and(|breaks| breaks.gone.iter().any(|gone| gone == id))
+        });
+        if is_gone {
+            return Err("the connection ended".to_owned());
+        }
+        if with(id, &[Fault::Unsent, Fault::Bcode], counts) {
+            let homes = NOW.with_borrow(|it| {
+                let breaks = it.as_ref().expect("breaks");
+                (breaks.fault == Some(Fault::Bcode)).then(|| breaks.homes.clone())
+            });
+            note(format!("command on {id}"));
+            let Some(homes) = homes else {
+                return Err("the connection ended".to_owned());
+            };
+            std::fs::write(homes.join(id).join("broken"), "").expect("written");
+        }
+        Ok(())
+    }
+
+    pub fn ends(id: &str) -> Result<(), String> {
+        if with(id, &[Fault::Bcode], |breaks| breaks.steps > 0) {
+            let homes = NOW.with_borrow(|it| it.as_ref().expect("breaks").homes.clone());
+            let _ = std::fs::remove_file(homes.join(id).join("broken"));
+        }
+        if with(id, &[Fault::Unanswered], |breaks| breaks.steps > 0) {
+            note(format!("answer of {id}"));
+            return Err("the connection ended before it answered".to_owned());
+        }
+        Ok(())
+    }
+
+    /// No command reaches this machine any more.
+    pub fn is_gone(id: &str) {
+        NOW.with_borrow_mut(|it| {
+            it.as_mut().expect("breaks").gone.push(id.to_owned());
+        });
+    }
+
+    /// The same for a question to a provider. Returns what goes wrong with it.
+    /// Steps at which it would be the same as another fault, or none, are not counted.
+    pub fn asks(operation: &str, is_there: impl Fn(&str) -> bool) -> Option<Fault> {
+        NOW.with_borrow_mut(|breaks| {
+            let breaks = breaks.as_mut()?;
+            let fault = breaks.fault?;
+            let is_meant = match fault {
+                Fault::Refused => true,
+                Fault::Silent => CHANGES.contains(&operation),
+                Fault::Gone(id) => is_there(id),
+                Fault::Unsent | Fault::Unanswered | Fault::Bcode => false,
+            };
+            if !is_meant {
+                return None;
+            }
+            breaks.steps += 1;
+            breaks.is_now().then(|| {
+                breaks.did.push(operation.to_owned());
+                fault
+            })
+        })
+    }
+}
+
+async fn remote_now(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    command: &str,
+    input: &[u8],
+) -> Result<String, String> {
     if input.len() > MOST_INPUT {
         return remote_alone(provider, machine, command, input).await;
     }
