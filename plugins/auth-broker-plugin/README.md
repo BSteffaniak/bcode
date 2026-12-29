@@ -151,7 +151,12 @@ A refusal matches when everything that is given is so: `equals` for whole values
 texts begin, each by its place in the JSON answer. The first match counts. `ends = "next_month"` says
 when a limit ends. A 401 that nothing matches means `key_ended`.
 
-When every key rests, each is tried once.
+A machine can cause a 401 with a good key, so such a key rests only when another one then serves the same
+request. The same goes for each refusal of a request that names a workspace in
+`anthropic-workspace-id`, as the limit may be that workspace's. When every key rests, each is tried once.
+
+The headers `origin`, `openai-organization` and `openai-project` are not passed on: the credential
+decides whose account it is.
 
 A request is repeated only after such a refusal, so the API did nothing for it. Other failures, such as
 a lost connection, are never repeated. The broker holds each request until its answer begins, up to 64

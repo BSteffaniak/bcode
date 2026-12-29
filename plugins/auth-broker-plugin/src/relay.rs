@@ -44,6 +44,17 @@ const CONNECTION_HEADERS: [&str; 10] = [
     "upgrade",
 ];
 
+/// With these a machine would choose whose account pays, or say that a browser asks. The credential
+/// decides that.
+const ACCOUNT_HEADERS: [HeaderName; 3] = [
+    header::ORIGIN,
+    HeaderName::from_static("openai-organization"),
+    HeaderName::from_static("openai-project"),
+];
+/// Anthropic needs this one beside a key for several workspaces, so it is passed on. What is then
+/// refused may be true of that workspace only.
+const WORKSPACE: HeaderName = HeaderName::from_static("anthropic-workspace-id");
+
 /// How an upstream expects its credential.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CredentialHeader {
@@ -374,17 +385,27 @@ impl Relay {
     ) -> Result<Response, Response> {
         let keys = &upstream.keys;
         let mut turns = keys.turns();
+        // Refusals that the message itself may have caused, until another key serves it.
+        let mut doubtful = Vec::new();
         let mut refusal: Option<Result<Answer, Response>> = None;
         while let Some(turn) = turns.next((self.clock)()) {
             match self.attempt(upstream, message, &turn.access).await? {
                 Attempt::Answered(answer) => {
                     if answer.response.status().is_success() {
                         keys.works(&turn);
+                        for (turn, why) in doubtful {
+                            keys.rest(&turn, why, (self.clock)());
+                        }
                     }
                     return Ok(answer.pass(meter));
                 }
                 Attempt::Refused(why, answer) => {
-                    keys.rest(&turn, why, (self.clock)());
+                    // A machine can cause a 401 at will, such as by a path that takes other keys.
+                    if answer.is_err() || message.headers.contains_key(WORKSPACE) {
+                        doubtful.push((turn, why));
+                    } else {
+                        keys.rest(&turn, why, (self.clock)());
+                    }
                     // What the service says about an account tells more than that a key is refused.
                     if refusal
                         .as_ref()
@@ -751,10 +772,14 @@ async fn relay(
     let Ok(body) = axum::body::to_bytes(body, MAXIMUM_REQUEST_BYTES).await else {
         return failure(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
     };
+    let mut headers = forwarded_headers(&parts.headers);
+    for name in ACCOUNT_HEADERS {
+        headers.remove(name);
+    }
     let message = Message {
         method: parts.method,
         url,
-        headers: forwarded_headers(&parts.headers),
+        headers,
         body,
     };
     let meter = |events| Meter::new(relay.usage.clone(), machine, credential, now, events);
@@ -874,6 +899,10 @@ mod tests {
             .header("anthropic-beta", "feature")
             .header("cookie", "session=1")
             .header("x-forwarded-for", "192.0.2.1")
+            .header("origin", "https://example.com")
+            .header("openai-organization", "another")
+            .header("openai-project", "another")
+            .header("anthropic-workspace-id", "one")
             .body("question")
             .send()
             .await
@@ -884,7 +913,15 @@ mod tests {
         assert_eq!(seen["body"], "question");
         assert_eq!(seen["headers"]["x-api-key"], "real-key");
         assert_eq!(seen["headers"]["anthropic-beta"], "feature");
-        for name in ["authorization", "cookie", "x-forwarded-for"] {
+        assert_eq!(seen["headers"]["anthropic-workspace-id"], "one");
+        for name in [
+            "authorization",
+            "cookie",
+            "x-forwarded-for",
+            "origin",
+            "openai-organization",
+            "openai-project",
+        ] {
             assert!(seen["headers"][name].is_null(), "{name}");
         }
         assert!(!seen.to_string().contains(&token));
@@ -1306,9 +1343,13 @@ mod tests {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let service = {
                 let (answers, seen) = (Arc::clone(&answers), Arc::clone(&seen));
-                move |headers: HeaderMap, body: String| {
+                move |uri: axum::http::Uri, headers: HeaderMap, body: String| {
                     let key = headers["x-api-key"].to_str().expect("key").to_owned();
                     let answer = answers.lock().expect("answers").get(&key).cloned();
+                    // What takes other keys refuses each of these.
+                    let answer = (uri.path().starts_with("/v1/admin"))
+                        .then(|| (401, serde_json::json!({})))
+                        .or(answer);
                     seen.lock().expect("seen").push((key, body));
                     let (status, body) = answer
                         .unwrap_or_else(|| (200, serde_json::from_str(SERVED).expect("json")));
@@ -1373,8 +1414,18 @@ mod tests {
         }
 
         async fn send(&self, token: &str) -> (StatusCode, serde_json::Value) {
+            self.ask(token, "messages", HeaderMap::new()).await
+        }
+
+        async fn ask(
+            &self,
+            token: &str,
+            path: &str,
+            headers: HeaderMap,
+        ) -> (StatusCode, serde_json::Value) {
             let request = reqwest::Client::new()
-                .post(format!("{}/v1/relay/ai/v1/messages", self.broker))
+                .post(format!("{}/v1/relay/ai/v1/{path}", self.broker))
+                .headers(headers)
                 .bearer_auth(token)
                 .body("question");
             let answer = request.send().await.expect("answer");
@@ -1486,12 +1537,54 @@ mod tests {
             let (status, body) = several.send(&token).await;
             assert_eq!((status.as_u16(), body), credit());
         }
-        // One that was only used up is asked first, as its owner may have paid meanwhile.
-        assert_eq!(several.used(), ["first", "second", "first", "second"]);
+        // The second is not known to be at fault. The first is asked again, as its owner may have paid.
+        assert_eq!(several.used(), ["first", "second", "second", "first"]);
         several.serve("first");
         assert_eq!(several.send(&token).await.0, StatusCode::OK);
         assert_eq!(several.look()[0]["state"], "used");
         assert_eq!(several.look()[1]["state"], "rests");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_every_key_refuses_has_none_rest() {
+        let several = Several::new(RelayStrategy::Failover, true).await;
+        several.answer("first", credit());
+        let token = several.token("vm-a").await;
+        several.send(&token).await;
+        for _ in 0..3 {
+            let answer = several.ask(&token, "admin/keys", HeaderMap::new()).await;
+            assert_eq!(answer.0, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(several.look()[1]["state"], "used");
+        several.used();
+        assert_eq!(several.send(&token).await.0, StatusCode::OK);
+        assert_eq!(several.used(), ["second"]);
+
+        // One that another key makes up for does not count any more.
+        several.serve("first");
+        several.answer("first", (401, serde_json::json!({})));
+        several.now.store(NOW + 300, Ordering::SeqCst);
+        let token = several.token("vm-a").await;
+        assert_eq!(several.send(&token).await.0, StatusCode::OK);
+        let look = several.look();
+        assert_eq!(look[0]["state"], "rests");
+        assert_eq!(look[0]["reason"], "the service refuses it");
+    }
+
+    #[tokio::test]
+    async fn a_limit_of_a_workspace_that_the_machine_named_is_not_the_keys() {
+        let several = Several::new(RelayStrategy::Failover, true).await;
+        for key in ["first", "second"] {
+            several.answer(key, limit());
+        }
+        let token = several.token("vm-a").await;
+        let headers = || HeaderMap::from_iter([(WORKSPACE, HeaderValue::from_static("one"))]);
+        let (status, body) = several.ask(&token, "messages", headers()).await;
+        assert_eq!((status.as_u16(), body), limit());
+        assert_eq!(several.look()[0]["state"], "used");
+        several.serve("second");
+        several.ask(&token, "messages", headers()).await;
+        assert_eq!(several.look()[0]["state"], "rests");
     }
 
     #[tokio::test]

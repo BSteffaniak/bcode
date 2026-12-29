@@ -95,6 +95,9 @@ whichever key that is.
   does every other change of the keys.
 * **When all rest**, machines get what the service answers, as with one key. Each request still tries
   every key once, so a payment for any of them counts at once.
+* **A request that no key may make has none rest.** A machine can cause an error 401 with good keys, such
+  as by asking for what takes an administrator's key. So a key that is not accepted rests only when
+  another one then serves the same request.
 * **A rate limit or an overloaded service changes no key.** Both pass within minutes, and the prompt
   cache belongs to the organization of a key: another one pays for the whole conversation again. The
   same happens once whenever the broker does change the key. An organization that Anthropic put on hold
