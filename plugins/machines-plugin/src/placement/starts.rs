@@ -1574,16 +1574,16 @@ impl Starts {
     }
 
     /// Those whose machine is gone from here though its work was to move on to them, and those that
-    /// were made although it does not move on any more.
+    /// were made although it does not move on any more, whether they are still there or not.
     pub fn orphans(&self) -> Vec<Moves> {
         let starts = self.read().starts.into_iter();
         starts
             .filter(|start| !matches!(start.state, State::Refused | State::Cancelled))
             .filter_map(|start| {
-                let is_ready = matches!(start.next(), Next::Ready(_));
+                let was_made = matches!(start.next(), Next::Ready(_) | Next::Gone);
                 let moves = start.moves?;
                 let (provider, id) = (&moves.provider, &moves.machine);
-                let is_needless = is_ready && !crate::record::moves_on(provider, id);
+                let is_needless = was_made && !crate::record::moves_on(provider, id);
                 (is_needless || !crate::record::is_known(provider, id)).then_some(moves)
             })
             .collect()

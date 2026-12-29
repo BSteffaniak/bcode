@@ -208,7 +208,8 @@ pub fn stay_on(
     record::save(provider, machine, &record)
 }
 
-const fn is_off(machine: &Machine) -> bool {
+/// Whether a machine is stopped, or soon is.
+pub const fn is_off(machine: &Machine) -> bool {
     matches!(
         machine.state,
         MachineState::Stopped | MachineState::Stopping

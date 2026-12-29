@@ -240,9 +240,7 @@ async fn delete_unless_used(
     let owner = providers.named(&ready.commitment.provider).await?;
     let id = ready.machine.as_deref().unwrap_or_default();
     let machine = owner.look_up(id).await?;
-    let is_off = |machine: &&Machine| {
-        rest::unused_since(owner, machine).is_some() || owner.is_asleep(machine)
-    };
+    let is_off = |machine: &&Machine| rest::is_off(machine) || owner.is_asleep(machine);
     let Some(machine) = machine.as_ref().filter(is_off) else {
         return delete_if_unused(client, settings, owner, ready, false).await;
     };
@@ -258,7 +256,9 @@ async fn delete_unless_used(
         );
         return stays(ready, name, &why);
     }
-    if ready.woken.is_some() {
+    // Its provider ended one that is off for another reason, and it did not answer before that.
+    let was_ended = rest::unused_since(owner, machine).is_none() && !owner.is_asleep(machine);
+    if ready.woken.is_some() || was_ended {
         let why = format!(
             "it is off, and nobody could tell whether it is used. `bcode machine delete {name}` \
              deletes it"
