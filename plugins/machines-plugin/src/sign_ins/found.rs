@@ -171,19 +171,23 @@ impl Program {
 
 impl Found {
     /// The command that tells on a machine whether somebody is signed in there, if its plugin has one.
-    pub async fn check(&self, provider: &Provider<'_>) -> Option<String> {
-        if !provider.has_checks(&self.plugin) {
-            return None;
+    ///
+    /// # Errors
+    /// When the plugin does not say.
+    pub async fn check(&self, provider: &Provider<'_>) -> Result<Option<String>, String> {
+        let plugin = &self.plugin;
+        if !provider.has_checks(plugin) {
+            return Ok(None);
         }
         let host = provider.sign_ins().0;
-        let told = call::<check_api::ChecksEndpoint>(host, &self.plugin, &());
-        let told = tokio::time::timeout(DESCRIBE_LIMIT, told)
-            .await
-            .ok()?
-            .ok()?;
+        let told = call::<check_api::ChecksEndpoint>(host, plugin, &());
+        let told = tokio::time::timeout(DESCRIBE_LIMIT, told).await;
+        let told = told
+            .map_err(|_| format!("{plugin} did not answer"))?
+            .map_err(|error| format!("{plugin}: {}", printable_lines(&error.message)))?;
         let mut each = told.checks.into_iter();
-        each.find(|one| one.name == self.told.name)
-            .map(|one| one.check)
+        let own = each.find(|one| one.name == self.told.name);
+        Ok(own.map(|one| one.check))
     }
 
     /// Have the plugin write what a machine needs.

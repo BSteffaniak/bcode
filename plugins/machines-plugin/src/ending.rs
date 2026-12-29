@@ -191,14 +191,14 @@ pub fn confirm(question: &str) -> Result<bool, String> {
 /// When it cannot be asked.
 pub fn confirm_usual(question: &str) -> Result<bool, String> {
     #[cfg(test)]
-    if let Some(answer) = tests::ANSWER.get() {
-        return Ok(answer);
+    if let Some(typed) = tests::ANSWER.get() {
+        return says_yes_or_no(question, &mut typed.as_bytes(), &mut std::io::sink());
     }
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
-        return Ok(false);
+        return Err("there is no terminal to ask in".to_owned());
     }
-    says_yes_or_nothing(question, &mut stdin.lock(), &mut std::io::stderr())
+    says_yes_or_no(question, &mut stdin.lock(), &mut std::io::stderr())
 }
 
 fn says_yes(
@@ -210,16 +210,22 @@ fn says_yes(
     Ok(matches!(&*line.trim().to_lowercase(), "y" | "yes"))
 }
 
-/// Whether the answer is yes, as it also is when only the key for a new line is pressed. The end of the
-/// input is no answer.
-fn says_yes_or_nothing(
+/// Whether the answer is yes, as it also is when only the key for a new line is pressed. Anything but
+/// yes and no is asked again, and the end of the input is neither.
+fn says_yes_or_no(
     question: &str,
     input: &mut impl BufRead,
     output: &mut impl Write,
 ) -> Result<bool, String> {
-    let line = answer(&format!("{question} [Y/n] "), input, output)?;
-    let word = line.trim().to_lowercase();
-    Ok(!line.is_empty() && matches!(&*word, "" | "y" | "yes"))
+    loop {
+        let line = answer(&format!("{question} [Y/n] "), input, output)?;
+        match &*line.trim().to_lowercase() {
+            "" if line.is_empty() => return Err("cancelled".to_owned()),
+            "" | "y" | "yes" => return Ok(true),
+            "n" | "no" => return Ok(false),
+            _ => {}
+        }
+    }
 }
 
 fn answer(
@@ -284,8 +290,9 @@ pub mod tests {
     use super::*;
 
     thread_local! {
-        /// What the user of a test says to [`confirm_usual`].
-        pub static ANSWER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        /// What the user of a test types at [`confirm_usual`].
+        pub static ANSWER: std::cell::Cell<Option<&'static str>> =
+            const { std::cell::Cell::new(None) };
     }
 
     fn asked(lost: &[Lost], yes: bool, typed: Option<&str>) -> (Result<(), String>, String) {
@@ -334,19 +341,23 @@ pub mod tests {
 
     #[test]
     fn a_question_whose_usual_answer_is_yes_needs_an_answer() {
-        for (typed, expected) in [
-            ("\n", true),
-            ("Y\n", true),
-            ("yes\n", true),
-            ("n\n", false),
-            ("what\n", false),
-            // The input ended.
-            ("", false),
+        let cancelled = || Err("cancelled".to_owned());
+        for (typed, expected, asked) in [
+            ("\n", Ok(true), 1),
+            ("Y\n", Ok(true), 1),
+            ("yes\n", Ok(true), 1),
+            ("n\n", Ok(false), 1),
+            ("No\n", Ok(false), 1),
+            // Neither yes nor no.
+            ("yep\nn\n", Ok(false), 2),
+            ("what\n\n", Ok(true), 2),
+            ("", cancelled(), 1),
+            ("yep\n", cancelled(), 2),
         ] {
             let mut output = Vec::new();
-            let answer = says_yes_or_nothing("Now?", &mut typed.as_bytes(), &mut output);
-            assert_eq!(answer, Ok(expected), "{typed:?}");
-            assert_eq!(output, b"Now? [Y/n] ");
+            let answer = says_yes_or_no("Now?", &mut typed.as_bytes(), &mut output);
+            assert_eq!(answer, expected, "{typed:?}");
+            assert_eq!(output, b"Now? [Y/n] ".repeat(asked));
         }
     }
 

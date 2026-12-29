@@ -6,12 +6,14 @@ use crate::{
     ending::tests::ANSWER,
     fleet::Fleet,
     record::Record,
-    sign_ins::place::tests::{Agent, Both},
+    sign_ins::place::tests::{Agent, Both, NOT_TOLD},
 };
 use bcode_session_models::SessionId;
 
 /// Signs in as a program does that shows something and reads nothing here.
 const SIGNS_IN: &str = "echo 'Open https://example.com' && echo x >>~/.agent-signed-in";
+const YES: Option<&str> = Some("\n");
+const NO: Option<&str> = Some("n\n");
 const CHECK: &str = "echo a@example.com; [ -e ~/.agent-signed-in ]";
 
 /// A machine that was set up from here, whose Bcode starts sessions.
@@ -35,12 +37,16 @@ async fn web(both: &Both<'_>, fleet: &Fleet) {
     .expect("saved");
 }
 
-/// Give the agent a task, as at a terminal where the user answers so.
-async fn task(both: &Both<'_>, answer: Option<bool>) -> Result<(), String> {
+/// Give the agent a task, as at a terminal where the user types this.
+async fn task(both: &Both<'_>, answer: Option<&'static str>) -> Result<(), String> {
     task_for(both, "agent", answer).await
 }
 
-async fn task_for(both: &Both<'_>, harness: &str, answer: Option<bool>) -> Result<(), String> {
+async fn task_for(
+    both: &Both<'_>,
+    harness: &str,
+    answer: Option<&'static str>,
+) -> Result<(), String> {
     let mut providers = both.providers();
     providers.offers_there = answer.is_some();
     ANSWER.set(answer);
@@ -81,13 +87,13 @@ async fn a_sign_in_is_made_there_before_the_task_and_only_once() {
     let fleet = Fleet::new(["web"]);
     let both = Both::new(&agent, &fleet);
     web(&both, &fleet).await;
-    assert_eq!(task(&both, Some(true)).await, Ok(()));
+    assert_eq!(task(&both, YES).await, Ok(()));
     assert_eq!((signed_in(&fleet), begun(&fleet)), (1, 1));
     // Nothing is noted of it, as it is not Bcode's to take back.
     let note = record::load("one", &crate::find::tests::machine("web", "web")).expect("record");
     assert!(!note.sign_ins.contains_key("agent-key"));
     assert!(!note.may_copy.contains("agent-key"));
-    assert_eq!(task(&both, Some(true)).await, Ok(()));
+    assert_eq!(task(&both, YES).await, Ok(()));
     assert_eq!((signed_in(&fleet), begun(&fleet)), (1, 2));
 }
 
@@ -101,7 +107,7 @@ async fn a_task_is_not_given_when_the_sign_in_fails() {
         let agent = Agent::made_there(command, Some(CHECK));
         let both = Both::new(&agent, &fleet);
         web(&both, &fleet).await;
-        let error = task(&both, Some(true)).await.expect_err("nobody");
+        let error = task(&both, YES).await.expect_err("nobody");
         for part in [
             "web: nobody was signed in (Key of Agent)",
             "`bcode machine sign-in web agent-key`",
@@ -126,12 +132,55 @@ async fn who_says_no_or_has_no_terminal_gets_the_task_begun_all_the_same() {
     assert_eq!(task(&both, None).await, Ok(()));
     assert!(!has_said_no());
     // Another agent has no use for it.
-    assert_eq!(task_for(&both, "other", Some(true)).await, Ok(()));
-    assert_eq!(task(&both, Some(false)).await, Ok(()));
+    assert_eq!(task_for(&both, "other", YES).await, Ok(()));
+    assert_eq!(task(&both, NO).await, Ok(()));
     assert!(has_said_no());
     // They are not asked again until the machine is set up.
-    assert_eq!(task(&both, Some(true)).await, Ok(()));
+    assert_eq!(task(&both, YES).await, Ok(()));
     assert_eq!((signed_in(&fleet), begun(&fleet)), (0, 4));
+}
+
+#[tokio::test]
+async fn who_ends_the_question_gives_no_task_and_is_asked_again() {
+    let directory = tempfile::tempdir().expect("directory");
+    record::use_directory(directory.path().join("machines"));
+    let agent = Agent::made_there(SIGNS_IN, Some(CHECK));
+    let fleet = Fleet::new(["web"]);
+    let both = Both::new(&agent, &fleet);
+    web(&both, &fleet).await;
+    let error = task(&both, Some("")).await.expect_err("cancelled");
+    assert!(error.contains("No agent has the task"), "{error}");
+    assert!(!has_said_no());
+    assert_eq!((signed_in(&fleet), begun(&fleet)), (0, 0));
+}
+
+#[tokio::test]
+async fn only_the_user_signs_in() {
+    let agent = Agent::made_there(SIGNS_IN, Some(CHECK));
+    let fleet = Fleet::new(["web"]);
+    let both = Both::new(&agent, &fleet);
+    let mut providers = both.providers();
+    let error = run(&providers, "web", "agent").await.expect_err("an agent");
+    assert!(error.contains("terminal of your own"), "{error}");
+    assert_eq!(signed_in(&fleet), 0);
+    providers.lets_sign_in = true;
+    assert_eq!(run(&providers, "web", "agent").await, Ok(()));
+    assert_eq!(signed_in(&fleet), 1);
+    // Once is enough.
+    assert_eq!(run(&providers, "web", "agent").await, Ok(()));
+    assert_eq!(signed_in(&fleet), 1);
+}
+
+#[tokio::test]
+async fn a_plugin_that_does_not_answer_is_no_sign_that_nobody_is_in() {
+    let agent = Agent::made_there(SIGNS_IN, Some(NOT_TOLD));
+    let fleet = Fleet::new(["web"]);
+    let both = Both::new(&agent, &fleet);
+    let providers = both.providers();
+    let provider = providers.wanted("one").await.expect("provider");
+    let web = crate::find::tests::machine("web", "web");
+    let error = none_is_in(provider, &web).await.expect_err("not known");
+    assert!(error.contains("no checks today"), "{error}");
 }
 
 #[tokio::test]
@@ -144,7 +193,7 @@ async fn without_an_answer_of_the_machine_only_the_command_is_told() {
         let agent = Agent::made_there(SIGNS_IN, check);
         let both = Both::new(&agent, &fleet);
         web(&both, &fleet).await;
-        assert_eq!(task(&both, Some(true)).await, Ok(()));
+        assert_eq!(task(&both, YES).await, Ok(()));
         assert_eq!(signed_in(&fleet), 0);
     }
     assert_eq!(begun(&fleet), 2);

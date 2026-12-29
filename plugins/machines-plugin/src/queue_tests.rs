@@ -3,12 +3,17 @@ use super::place_tests::{full, seller, size};
 use super::several_tests::{does_with, exits_with};
 use super::*;
 use crate::{
+    ending::tests::ANSWER,
     find::tests::{Attempts, Fake, Fakes, machine},
     fleet::Fleet,
     placement::{
         limits::Commitment,
         limits::Later,
         starts::{Clock, State},
+    },
+    sign_ins::{
+        found,
+        place::tests::{Agent, Both},
     },
 };
 use bcode_machine_models::{QueuedState, Refused};
@@ -121,6 +126,53 @@ async fn a_start_whose_command_ended_is_finished_and_its_task_given_once() {
     assert_eq!(start("chosen").state, State::Refused);
     assert_eq!(fakes.changes(), Vec::<String>::new());
     assert!(!Starts::here().need_care(now()));
+}
+
+#[tokio::test]
+async fn a_command_that_ends_while_somebody_signs_in_leaves_no_task_to_the_background() {
+    let agent = Agent::made_there("touch ~/.agent-asks && sleep 5", Some("[ -e ~/.agent-in ]"));
+    let fleet = Fleet::new(["web"]);
+    fleet.program("web", "bcode", BCODE);
+    let both = Both::new(&agent, &fleet);
+    let mut providers = both.providers();
+    providers.offers_there = true;
+    let provider = providers.wanted("one").await.expect("provider");
+    let machine = machine("web", "web");
+    left("web", State::Made, |_| {});
+    let (host, plugins) = providers.sign_ins();
+    let found = found::ask(host, plugins).await.sign_ins.remove(0);
+    let lacks = String::new();
+    provider.offer_later("web", there::ToOffer { found, lacks });
+    let mut made = Made {
+        provider,
+        machine,
+        claim: None,
+        is_again: false,
+        keeps: false,
+        held: Starts::here().left("web"),
+    };
+    assert!(made.held.is_some());
+    let settings = Settings::default();
+    ANSWER.set(Some("\n"));
+    let asks = async {
+        while !fleet.home("web").join(".agent-asks").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        given = made.give(&settings, AgentConfig::default(), "Do it.", None) => {
+            panic!("it ended: {given:?}");
+        }
+        () = asks => {}
+    }
+    ANSWER.set(None);
+    drop(made);
+    let client = BcodeClient::default_endpoint_without_runtime_context();
+    queue::look(&client, &providers, &settings).await;
+    assert_eq!(tasks(&fleet, "web"), "");
+    assert_eq!(start("web").state, State::Done);
+    let notes = Starts::here().notes();
+    assert!(notes[0].1.contains("no agent has the task"), "{notes:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

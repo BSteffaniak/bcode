@@ -22,6 +22,8 @@ use futures_util::future::{BoxFuture, ready};
 use std::{collections::BTreeSet, path::Path, sync::Mutex};
 
 pub const SECRET: &str = "a-secret-that-nobody-sees";
+/// The check of an agent whose plugin fails to tell it.
+pub const NOT_TOLD: &str = "not told";
 const PRIVATE: KindOfMachines = KindOfMachines {
     private: true,
     kept: true,
@@ -90,6 +92,10 @@ impl Host for Agent {
     fn invoke(&self, _: String, request: ServiceRequest) -> BoxFuture<'_, ServiceResponse> {
         if request.interface_id == agent_check::INTERFACE_ID_STR {
             let check = self.there.and_then(|(_, check)| check).expect("a check");
+            if check == NOT_TOLD {
+                let failed = ServiceResponse::error("failed", "no checks today".to_owned());
+                return Box::pin(ready(failed));
+            }
             let one = SignInCheck {
                 name: "agent-key".to_owned(),
                 check: check.to_owned(),
@@ -135,9 +141,11 @@ impl Host for Agent {
                     key.reason = Some("it cannot be moved".to_owned());
                     key.sign_in_there = Some(command.to_owned());
                 }
-                said(&FoundSignIns {
-                    sign_ins: vec![key, told("../bad", "x")],
-                })
+                let mut sign_ins = vec![key];
+                if self.there.is_none() {
+                    sign_ins.push(told("../bad", "x"));
+                }
+                said(&FoundSignIns { sign_ins })
             }
             "pack" if self.has_none => ServiceResponse::error("failed", "none".to_owned()),
             "pack" => {

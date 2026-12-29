@@ -545,6 +545,14 @@ impl Provider<'_> {
         all.entry(machine.to_owned()).or_default().insert(name, one);
     }
 
+    /// Whether something is to be offered for this machine.
+    pub fn has_to_offer(&self, machine: &str) -> bool {
+        self.to_offer.as_ref().is_some_and(|all| {
+            let all = all.lock().unwrap_or_else(PoisonError::into_inner);
+            all.contains_key(machine)
+        })
+    }
+
     /// What is to be offered for this machine, once.
     pub fn take_to_offer(&self, machine: &str) -> BTreeMap<String, ToOffer> {
         let all = self.to_offer.as_ref();

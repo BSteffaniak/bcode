@@ -18,7 +18,7 @@ use crate::{
     setup::{login, remote_within},
 };
 use bcode_machine_models::Machine;
-use std::{io::IsTerminal as _, process::Stdio, time::Duration};
+use std::{process::Stdio, time::Duration};
 
 /// Separates an answer from what a login shell prints first.
 const MARK: &str = "--- signed in: ";
@@ -30,7 +30,7 @@ const LIMIT: Duration = Duration::from_secs(20);
 pub enum Signed {
     In,
     Out,
-    /// Its plugin has no check, or the program is not there.
+    /// Its plugin has no check, or the program there does not say, as one that is missing.
     Unknown,
 }
 
@@ -50,13 +50,13 @@ pub fn command(machine: &str, sign_in: &str) -> String {
 /// Ask the machine whether somebody is signed in there.
 ///
 /// # Errors
-/// When it does not answer.
+/// When it or the plugin does not answer.
 pub async fn signed(
     provider: &Provider<'_>,
     machine: &Machine,
     found: &Found,
 ) -> Result<Signed, String> {
-    let Some(check) = found.check(provider).await else {
+    let Some(check) = found.check(provider).await? else {
         return Ok(Signed::Unknown);
     };
     let command = format!("(\n{check}\n) >/dev/null 2>&1 </dev/null; echo '{MARK}'\"$?\"");
@@ -112,7 +112,7 @@ async fn sign_in(provider: &Provider<'_>, machine: &Machine, found: &Found) -> R
 /// offers them has any.
 ///
 /// # Errors
-/// When the user wanted to sign in and nobody is signed in now, or when they cannot be asked.
+/// When the user wanted to sign in and nobody is signed in now, or when they did not say.
 pub async fn offer(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
     let name = &machine.name;
     for ToOffer { found, lacks } in provider.take_to_offer(&machine.id).into_values() {
@@ -129,7 +129,10 @@ pub async fn offer(provider: &Provider<'_>, machine: &Machine) -> Result<(), Str
         }
         if let Some(mut record) = record::load(&provider.info.provider_id, machine) {
             record.not_there.insert(told.name.clone());
-            record::save(provider, machine, &record)?;
+            // They are only asked again then.
+            if let Err(error) = record::save(provider, machine, &record) {
+                eprintln!("{name}: {error}");
+            }
         }
         eprintln!(
             "{name}: nobody is signed in there. `{}` does that later",
@@ -149,18 +152,19 @@ pub async fn offer_beside(provider: &Provider<'_>, machine: &Machine) {
 /// `bcode machine sign-in`: sign in on one machine, for an agent or by the name of the sign-in.
 ///
 /// # Errors
-/// When there is no such sign-in or no terminal, or when nobody is signed in afterwards.
+/// When there is no such sign-in or no user, or when nobody is signed in afterwards.
 pub async fn run(providers: &Providers<'_>, name: &str, which: &str) -> Result<(), String> {
+    // An agent's commands have a terminal too, and it would read the code.
+    if !providers.lets_sign_in {
+        return Err(format!(
+            "only you can sign in there, so run `{}` in a terminal of your own",
+            command(name, which)
+        ));
+    }
     let (provider, machine) = find(providers, name).await?;
     let (host, plugins) = providers.sign_ins();
     let all = found::ask(host, plugins).await;
     let found = all.made_there(which)?;
-    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
-        return Err(format!(
-            "signing in there needs a terminal, so run `{}` in one",
-            command(&machine.name, &found.told.name)
-        ));
-    }
     provider.gives_terminals()?;
     rest::start_if_stopping(provider, &machine).await?;
     let (_used, machine) = keep_running(provider, &machine, For::Moment).await?;
@@ -168,7 +172,8 @@ pub async fn run(providers: &Providers<'_>, name: &str, which: &str) -> Result<(
     for program in harnesses.filter_map(|harness| all.program(harness)) {
         install(provider, &machine, program).await?;
     }
-    if signed(provider, &machine, found).await? == Signed::In {
+    // A machine that does not say so is no reason not to sign in.
+    if signed(provider, &machine, found).await == Ok(Signed::In) {
         let there = found.told.sign_in_there.as_deref().unwrap_or_default();
         println!(
             "{0}: somebody is signed in there already ({1}). For another account, run `{there}` in \
@@ -183,14 +188,28 @@ pub async fn run(providers: &Providers<'_>, name: &str, which: &str) -> Result<(
 /// Make sure that nobody is signed in on a machine that others are copied from.
 ///
 /// # Errors
-/// When somebody is, or the machine does not say so.
+/// When somebody is, or when a plugin or the machine does not answer. Of what else cannot be told, the
+/// user is.
 pub async fn none_is_in(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
     let (host, plugins) = provider.sign_ins();
-    let mut still = Vec::new();
-    for found in found::ask(host, plugins).await.sign_ins {
-        if signed(provider, machine, &found).await? == Signed::In {
-            still.push(found.told.title);
+    let all = found::ask(host, plugins).await;
+    if !all.problems.is_empty() {
+        return Err(all.problems.join("; "));
+    }
+    let (mut still, mut untold) = (Vec::new(), Vec::new());
+    for found in all.sign_ins {
+        match signed(provider, machine, &found).await? {
+            Signed::In => still.push(found.told.title),
+            Signed::Out => {}
+            Signed::Unknown => untold.push(found.told.title),
         }
+    }
+    if !untold.is_empty() {
+        eprintln!(
+            "{}: it could not be told whether somebody signed in there: {}. Whoever did has to sign out",
+            machine.name,
+            untold.join(", ")
+        );
     }
     if still.is_empty() {
         return Ok(());

@@ -2997,8 +2997,8 @@ async fn prepare(
     }
     let signed_out = match signed_out {
         // Bcode takes back what it brought. What somebody made there would go to every copy.
-        Ok(()) if !owner.info.disposable => there::none_is_in(owner, &machine).await,
-        signed_out => signed_out,
+        Ok(()) => there::none_is_in(owner, &machine).await,
+        failed @ Err(_) => failed,
     };
     signed_out
         .map_err(|error| format!("{name} may still be signed in, so do not copy it: {error}"))?;
@@ -3609,19 +3609,8 @@ impl Made<'_, '_> {
         })
     }
 
-    /// Have an agent there begin with the task, which is sent once whatever happens.
-    async fn give(
-        &mut self,
-        settings: &Settings,
-        agent: AgentConfig,
-        task: &str,
-        file: Option<&Path>,
-    ) -> Result<(), String> {
-        let ready = sign_in_before(self.provider, &self.machine, &agent, file).await;
-        if let Err(error) = ready {
-            self.finish()?;
-            return Err(error);
-        }
+    /// Note that the task is about to be given, unless the user gave the start up.
+    async fn gives(&mut self) -> Result<(), String> {
         if let Some(held) = &mut self.held
             && let Err(error) = held.gives()
         {
@@ -3630,6 +3619,42 @@ impl Made<'_, '_> {
             }
             return Err(format!("{}: {error}", self.machine.name));
         }
+        Ok(())
+    }
+
+    /// Offer what an agent has to be signed in with there. Whoever ends this command meanwhile wants no
+    /// agent to begin, so that nothing is left for the background before that is asked.
+    async fn sign_in(&mut self, agent: &AgentConfig, file: Option<&Path>) -> Result<(), String> {
+        self.gives().await?;
+        if let Some(held) = &mut self.held {
+            held.start.note = Some(format!(
+                "its command ended before somebody signed in there, so no agent has the task. Give it \
+                 with `{}`",
+                task_command(&self.machine.name, agent.harness(), file)
+            ));
+            held.finish()?;
+        }
+        let ready = sign_in_before(self.provider, &self.machine, agent, file).await;
+        // The user is there, and is told what became of it.
+        if let Some(held) = &mut self.held {
+            held.start.note = None;
+            held.save()?;
+        }
+        ready
+    }
+
+    /// Have an agent there begin with the task, which is sent once whatever happens.
+    async fn give(
+        &mut self,
+        settings: &Settings,
+        agent: AgentConfig,
+        task: &str,
+        file: Option<&Path>,
+    ) -> Result<(), String> {
+        if self.provider.has_to_offer(&self.machine.id) {
+            self.sign_in(&agent, file).await?;
+        }
+        self.gives().await?;
         let given = start_task(settings, self.provider, &self.machine, agent, task, file).await;
         self.finish()?;
         given.map_err(|error| format!("{} is ready. {}", self.machine.name, error.text))
@@ -4478,24 +4503,24 @@ async fn sign_in_before(
     let offered = there::offer(provider, machine).await;
     offered.map_err(|error| {
         // A machine that is new knows its agent.
-        let harness = chosen
-            .harness()
-            .map(|harness| format!(" --harness {harness}"));
         format!(
-            "{error}\nNo agent has the task. Give it then with `{}{}`.",
-            task_command(&machine.name, file),
-            harness.unwrap_or_default()
+            "{error}\nNo agent has the task. Give it then with `{}`.",
+            task_command(&machine.name, chosen.harness(), file)
         )
     })
 }
 
 /// The command that gives a task to an agent of a machine. `file` is where its text came from.
-fn task_command(name: &str, file: Option<&Path>) -> String {
+fn task_command(name: &str, harness: Option<&str>, file: Option<&Path>) -> String {
     let text = file.map_or_else(
         || "\"TASK\"".to_owned(),
         |file| format!("--file {}", file.display()),
     );
-    format!("bcode machine task {name} {text}")
+    let harness = harness.map(|harness| format!(" --harness {harness}"));
+    format!(
+        "bcode machine task {name} {text}{}",
+        harness.unwrap_or_default()
+    )
 }
 
 /// Have an agent begin with a task, and say how to look at it.
@@ -4553,7 +4578,7 @@ fn not_given(
     file: Option<&Path>,
     has_build: bool,
 ) -> String {
-    let again = task_command(name, file);
+    let again = task_command(name, None, file);
     // What Bcode there advises to run is meant for the machine, not for this computer.
     let there = |reason: &str| {
         reason.replace(

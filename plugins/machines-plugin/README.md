@@ -625,16 +625,20 @@ web: sign in there now? That is needed once for this machine, and runs `agy logi
 
 The agent's own program then shows its address in this terminal and takes the code that you paste. Bcode does not
 read either. The agent gets the task after that. When nobody is signed in then, no agent gets it, and you are told
-how to go on. After a no, the task goes to the agent as it is, and that machine asks again only after
-`bcode machine setup`. Without a terminal nothing is asked, and the command is told:
+how to go on. That is also so when you end the command at the question or while you sign in. After a no, the task goes to
+the agent as it is, and that machine asks again only after `bcode machine setup`. Without a terminal, or when an
+agent runs the command, nothing is asked, and the command for you is told. A start that waits in the queue does not
+ask either, also not with `bcode machine queue start`: its task goes to the agent as it is, so sign in
+there and give it again:
 
 ```sh
 bcode machine sign-in web antigravity   # an agent, or a sign-in as `bcode accounts` shows it
 ```
 
 Such a sign-in is yours: Bcode neither replaces it nor takes it back, and `bcode accounts` does not list it. It is on
-the machine's disk, so it is also in snapshots and copies of that machine. `prepare` refuses to finish a machine on
-which somebody is signed in.
+the machine's disk, so it is also in snapshots and copies of that machine. `prepare` neither packs nor finishes a
+machine on which somebody is signed in, or whose plugin does not answer. Of sign-ins that cannot be looked for
+there it tells you.
 
 Of an agent's settings, machines only get what is known to hold no secret, such as its model. What is set on
 the machine stays.
@@ -1157,7 +1161,7 @@ keeps nothing once it is off, such as a GitHub runner, is deleted after packing.
 it is left alone needs neither a start nor a stop. The machine is signed
 in as any machine while the layers run, and signed out afterwards. Sign-ins that a layer or you made
 there by other means stay, so do not make any. Where the agent's plugin can tell that there is one, `prepare` fails
-and names it.
+before anything is packed, and names it. It also names those of which nobody can tell.
 
 A layer that follows a branch does not run again when the branch moves: use `prepare --again` to run
 all of them once more, on top of what is there. New machines bring their checkouts up to date
