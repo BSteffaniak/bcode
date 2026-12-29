@@ -17,8 +17,11 @@ use bcode_machine_models::{
     agent_share::{self, SignInShare, SignInShares},
 };
 use bmux_plugin_sdk::author::{self, Call};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
+    collections::BTreeMap,
     future::{Future, ready},
     io::ErrorKind,
     path::Path,
@@ -33,6 +36,9 @@ const SETTINGS: &str = ".gemini/antigravity-cli/settings.json";
 const TOKEN: &str = "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified";
 /// How many bytes that may have. It has less than one KiB in version 1.6.5.
 const MOST: u64 = 16 * 1024;
+/// The least length of a token. Those of version 1.6.5 have more than a hundred letters. A short one could
+/// be a part of a file that is somebody's own.
+const SHORTEST: usize = 40;
 /// Whether somebody is signed in on a machine, as the program itself tells.
 const CHECK: &str = "agy login --status";
 /// How long the program may take to say whether somebody is signed in.
@@ -79,6 +85,45 @@ fn found(state: SignInState) -> FoundSignIn {
     }
 }
 
+/// All that `agy` writes. Text that has to be the same as in the file is borrowed from it, which one with
+/// an escape in it cannot be. A name that is there twice is refused.
+#[derive(Deserialize, Serialize)]
+struct SignIn<'a> {
+    #[serde(borrow)]
+    token: Secrets<'a>,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    auth_method: Option<Plain<'a>>,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    unified: Option<Plain<'a>>,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    id_token_email: Option<Plain<'a>>,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    tier_display_name: Option<Plain<'a>>,
+    /// What a newer version writes too.
+    #[serde(flatten, skip_serializing)]
+    more: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Secrets<'a> {
+    access_token: &'a str,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token_type: Option<&'a str>,
+    refresh_token: &'a str,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expiry: Option<&'a str>,
+    #[serde(flatten, skip_serializing)]
+    more: BTreeMap<String, Value>,
+}
+
+/// What is no secret.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Plain<'a> {
+    Is(bool),
+    Text(#[serde(borrow)] Cow<'a, str>),
+}
+
 /// Have a machine use the sign-in that was made on another one, which is in the file `shared`. That
 /// came from a machine, so that it is only taken when it is what `agy` writes.
 fn shared_sign_in(directory: &Path) -> author::Result<PackedSignIn> {
@@ -88,13 +133,22 @@ fn shared_sign_in(directory: &Path) -> author::Result<PackedSignIn> {
     if text.len() as u64 > MOST {
         return Err(unknown());
     }
-    let whole: Value = serde_json::from_str(&text).map_err(|_| unknown())?;
-    let part = |name: &str| whole["token"][name].as_str().filter(|part| is_token(part));
-    let (Some(_), Some(refresh)) = (part("access_token"), part("refresh_token")) else {
+    let sign_in: SignIn<'_> = serde_json::from_str(&text).map_err(|_| unknown())?;
+    let token = &sign_in.token;
+    if !is_token(token.access_token) || !is_token(token.refresh_token) {
         return Err(unknown());
-    };
+    }
+    if !sign_in.more.is_empty() || !token.more.is_empty() {
+        return Err(failed(
+            "Antigravity there writes more into its sign-in than this Bcode knows, so it is not used on \
+             other machines. A newer Bcode may know it",
+        ));
+    }
+    // Only what was read goes to other machines.
+    let text = serde_json::to_string(&sign_in).map_err(|_| unknown())?;
+    std::fs::write(directory.join("shared"), &text).map_err(failed)?;
     // It stays the same when the rest is renewed.
-    std::fs::write(directory.join("refresh"), refresh).map_err(failed)?;
+    std::fs::write(directory.join("refresh"), token.refresh_token).map_err(failed)?;
     let file = PlacedFile {
         name: "shared",
         target: TOKEN,
@@ -121,7 +175,7 @@ fn shared_sign_in(directory: &Path) -> author::Result<PackedSignIn> {
 /// Whether this can be part of a token. Nothing else is searched for or written there.
 fn is_token(text: &str) -> bool {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte);
-    !text.is_empty() && text.bytes().all(plain)
+    text.len() >= SHORTEST && text.bytes().all(plain)
 }
 
 /// Write the model, which is all that machines get of the settings.
@@ -251,7 +305,7 @@ mod tests {
         assert!(told.ways.is_empty() && told.sign_in_there.is_some());
     }
 
-    const SIGN_IN: &str = r#"{"token":{"access_token":"ya29.a-1_b","refresh_token":"1//0c-d_e","expiry":"2026-01-01T00:00:00Z"}}"#;
+    const SIGN_IN: &str = r#"{"token":{"access_token":"ya29.a-1_b0123456789012345678901234567890123456789","token_type":"Bearer","refresh_token":"1//0c-d_e0123456789012345678901234567890123456789","expiry":"2026-01-01T00:00:00Z"},"auth_method":"consumer","unified":true,"id_token_email":"a@example.com","tier_display_name":"One & more"}"#;
 
     /// Run one of the scripts as a machine does.
     fn run(home: &Path, pack: &Path, script: &str) {
@@ -320,14 +374,34 @@ mod tests {
             r#"{"token":"secret-text"}"#,
             r#"{"token":{"access_token":"secret-text"}}"#,
             r#"{"token":{"access_token":"secret-text","refresh_token":""}}"#,
+            // A short one could be in any file.
+            &SIGN_IN.replace(
+                "1//0c-d_e0123456789012345678901234567890123456789",
+                "1//0c-d_e",
+            ),
             &quoted,
             &large,
+            // Others may read the first, the last, or another name.
+            &SIGN_IN.replace("\"expiry\"", "\"refresh_token\""),
+            &SIGN_IN.replace("\"unified\"", "\"token\""),
+            &SIGN_IN.replace("1//0c", "1\\/\\/0c"),
+            &SIGN_IN.replace("ya29", "\\u0079a29"),
         ] {
             std::fs::write(pack.path().join("shared"), text).expect("shared");
             let error = shared_sign_in(pack.path()).expect_err("refused");
             assert!(!format!("{error:?}").contains("secret-text"));
         }
         assert!(!pack.path().join("refresh").exists());
+        for text in [
+            SIGN_IN.replace("{\"token\"", "{\"new\":[1],\"token\""),
+            SIGN_IN.replace("{\"access", "{\"new\":\"secret-text\",\"access"),
+        ] {
+            std::fs::write(pack.path().join("shared"), text).expect("shared");
+            let error = shared_sign_in(pack.path()).expect_err("newer");
+            let error = format!("{error:?}");
+            assert!(error.contains("than this Bcode knows"), "{error}");
+            assert!(!error.contains("secret-text"));
+        }
     }
 
     #[test]
