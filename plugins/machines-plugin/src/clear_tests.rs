@@ -1039,3 +1039,6 @@ async fn what_leads_to_the_broker_goes_and_the_owners_settings_stay() {
     desk.write(".gitconfig", "[user]\n\tname = Bo\n");
     assert_eq!(desk.all(), before);
 }
+
+#[path = "breaks_tests.rs"]
+mod breaks;
