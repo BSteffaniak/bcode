@@ -211,6 +211,54 @@ async fn a_computer_keeps_the_claude_sign_in_that_it_had() {
     assert_eq!(sign_ins(&home).1, Some(claude_token()));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn what_somebody_signed_in_with_at_a_computer_is_not_overridden() {
+    let directory = tempfile::tempdir().expect("directory");
+    record::use_directory(directory.path().join("machines"));
+    claude::write_private(&Slot::Claude.file(), &claude_token()).expect("saved");
+    let private = "providers.one.private = [\"desk\"]";
+    let login = r#"{"mcpOAuth":{"x":{"accessToken":"b"}},"claudeAiOauth":{"accessToken":"a","scopes":["x"]}}"#;
+    let logged_out = r#"{"claudeAiOauth":{"accessToken":""},"mcpOAuth":{"x":{"accessToken":"b"}}}"#;
+    let settings = ".claude/settings.json";
+    for (file, text, is_own) in [
+        (".claude/.credentials.json", login, true),
+        (".claude/.credentials.json", logged_out, false),
+        (".claude.json", r#"{"primaryApiKey": "sk"}"#, true),
+        (".claude.json", r#"{"theme": "dark"}"#, false),
+        (settings, r#"{"apiKeyHelper":"mine"}"#, true),
+        (settings, r#"{"env":{"ANTHROPIC_API_KEY":"sk"}}"#, true),
+        (settings, r#"{"env":{"EDITOR":"vi"}}"#, false),
+        (
+            ".profile",
+            "export ANTHROPIC_API_KEY=sk PATH=\"$HOME/bin:$PATH\"\n",
+            true,
+        ),
+    ] {
+        let mut fleet = own(["desk"]);
+        fleet.fake.against = Some(Ok(None));
+        let home = fleet.home("desk");
+        std::fs::create_dir_all(home.join(".claude")).expect("directory");
+        fleet.write("desk", file, text);
+        let _ = std::fs::remove_dir_all(record::directory());
+        set_up(&fleet, private).await;
+        let token = (!is_own).then(claude_token);
+        assert_eq!(sign_ins(&home).1, token, "{file} {text}");
+        if file != ".profile" && file != settings {
+            assert_eq!(
+                std::fs::read_to_string(home.join(file)).expect("kept"),
+                text
+            );
+        }
+        // Whoever chooses one for this computer wants it instead.
+        set_up(&fleet, "providers.one.claude = \"subscription\"").await;
+        assert_eq!(sign_ins(&home).1, Some(claude_token()), "{file} {text}");
+        // One that somebody made there since takes the place of what came from here.
+        fleet.write("desk", ".claude/.credentials.json", login);
+        set_up(&fleet, private).await;
+        assert_eq!(sign_ins(&home).1, None, "{file} {text}");
+    }
+}
+
 #[test]
 fn only_a_provider_has_names_of_private_computers() {
     for elsewhere in ["private = [\"desk\"]", "profiles.web.private = [\"desk\"]"] {

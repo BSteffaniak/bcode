@@ -1005,8 +1005,10 @@ private = ["desk"]
   and until you say yes, it is not. BMUX knows a paired computer by its host key; one that a plugin of BMUX names
   without a key is known by its name alone. Over SSH a computer is known by where its name leads: the address, port,
   account and way there that `ssh -G` tells. So you are asked again when you change one of these.
-* Before the first copy of each sign-in you are asked as usual. Claude Code keeps a sign-in that somebody made on that
-  computer, unless you choose one for it, with `--claude` or in `providers.NAME`.
+* Before the first copy of each sign-in you are asked as usual. Claude Code keeps what it signs in with there by itself,
+  unless you choose something for it, with `--claude` or in `providers.NAME`: a `/login`, also in the keychain of a Mac, or
+  a token, an API key or an `apiKeyHelper` in its settings or the environment. When somebody signs in there later, what
+  came from here goes with the next `setup` or `sync`.
 * Once you take a name out, what came from here goes with the next `setup`, `sync` or task, and it gets no renewed
   credential.
 * `inherit = false` or `claude = "none"` and the like hold here too. Computers that you `add` over SSH work in the same

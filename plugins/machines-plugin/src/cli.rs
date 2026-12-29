@@ -1879,6 +1879,9 @@ impl Wares {
     ) -> Result<(), String> {
         let before = self.record.clone();
         self.complete(provider).await?;
+        if self.sign_in == Some(SignIn::Broker) {
+            self.leave_claude(provider, machine, false).await?;
+        }
         let access = self.settle_access(provider, machine, used).await;
         let brought = self.bring(provider, machine, false).await;
         if self.record != before {
@@ -2070,6 +2073,31 @@ impl Wares {
         self.sign_in.as_ref().map(|sign_in| (sign_in, is_chosen))
     }
 
+    /// Bring no sign-in to Claude Code on a computer that has one of its own, unless it was chosen: what
+    /// comes from here would go over that. One that came from here before goes away again. `tells` says so.
+    async fn leave_claude(
+        &mut self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+        tells: bool,
+    ) -> Result<(), String> {
+        if !provider.info.existing
+            || !matches!(self.claude(), Some((sign_in, false)) if *sign_in != SignIn::None)
+            || !claude::has_own(provider, machine).await?
+        {
+            return Ok(());
+        }
+        if tells && !provider.channels.are_quiet() {
+            eprintln!(
+                "{0}: Claude Code keeps its own sign-in there. `bcode machine setup {0} --claude \
+                 subscription` or `--claude broker` replaces it",
+                machine.name
+            );
+        }
+        self.sign_in = Some(SignIn::None);
+        Ok(())
+    }
+
     /// Nothing is taken off a machine only because its provider had no answer this time.
     fn may_replace(&self) -> Result<(), String> {
         if self.may_be_sent {
@@ -2120,6 +2148,7 @@ impl Wares {
 
     async fn set_up(mut self, provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
         self.complete(provider).await?;
+        self.leave_claude(provider, machine, true).await?;
         let uses = setup::Uses::of(&self.config, self.sign_in.as_ref(), self.sign_ins.as_ref());
         self.note_access(provider, machine, &uses.all)?;
         self.giving(provider, machine)?;
@@ -2183,6 +2212,7 @@ impl Wares {
     ) -> Result<bool, String> {
         self.may_replace()?;
         self.complete(provider).await?;
+        self.leave_claude(provider, machine, true).await?;
         let shares = self.shares(provider, machine);
         self.giving(provider, machine)?;
         let whole = !shares || self.share.send(provider, machine, agreed).await?;

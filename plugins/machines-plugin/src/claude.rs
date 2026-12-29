@@ -14,6 +14,12 @@ use std::{io::Write as _, path::PathBuf};
 const TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 /// Separates the settings from what a login shell prints first.
 pub const MARK: &str = "--- claude settings ---";
+/// Prints that and the settings.
+const READ: &str = "echo '--- claude settings ---'; if [ -e \"$file\" ]; then cat \"$file\"; fi";
+/// Comes before what Claude Code has of its own.
+const OWN: &str = "--- claude sign-ins ---";
+/// What it signs in with before it looks for a token.
+const KEYS: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
 
 /// What Claude Code uses on a machine.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
@@ -127,13 +133,6 @@ pub async fn apply_over(
         && let Some(own) = token_in(settings)?
         && !credentials::is_from_here(Slot::Claude, &own)?
     {
-        if *sign_in != SignIn::None && !provider.channels.are_quiet() {
-            eprintln!(
-                "{0}: Claude Code keeps its own sign-in there. `bcode machine setup {0} --claude \
-                 subscription` or `--claude broker` replaces it",
-                machine.name
-            );
-        }
         return Ok(());
     }
     let Some(settings) = updated(settings, sign_in)? else {
@@ -149,10 +148,70 @@ pub async fn apply_over(
     .map(drop)
 }
 
+/// Whether Claude Code signs in with something of its own there: what `/login` keeps, or a token, a key
+/// or a program that gives one, which Bcode did not put there. A sign-in from here would go over it.
+///
+/// # Errors
+/// When the machine does not tell.
+pub async fn has_own(provider: &Provider<'_>, machine: &Machine) -> Result<bool, String> {
+    let output = remote(provider, machine, &login(&own_command()), &[]).await?;
+    let told = output.rsplit_once(MARK).and_then(|(before, settings)| {
+        let (_, found) = before.rsplit_once(OWN)?;
+        Some((found, settings))
+    });
+    let (found, settings) = told.ok_or("unexpected output from the machine")?;
+    if !found.trim().is_empty() || names_own(settings)? {
+        return Ok(true);
+    }
+    token_in(settings)?.map_or(Ok(false), |token| {
+        credentials::is_from_here(Slot::Claude, &token).map(|is_from_here| !is_from_here)
+    })
+}
+
+/// Whether Claude Code's settings name a key, or a program that gives one, which is not the broker's.
+fn names_own(settings: &str) -> Result<bool, String> {
+    let settings = parsed(settings)?;
+    let has = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .is_some_and(|it| !it.is_empty())
+    };
+    let variables = settings.get("env");
+    let names_key = (KEYS.iter()).any(|name| has(variables.and_then(|all| all.get(name))));
+    Ok(names_key || (has(settings.get("apiKeyHelper")) && !is_brokered(&settings)))
+}
+
+/// Print a line for each sign-in of its own that Claude Code has there beside its settings, and then
+/// these. No secret is printed that is not in the settings.
+fn own_command() -> String {
+    // What Bcode put into the environment is not the computer's own.
+    let variables = [&KEYS[..], &[TOKEN]].concat().join(" ");
+    let look = format!(
+        r#"echo '{OWN}'
+ours="$HOME/.config/bcode/machine/environment"
+tr -d '
+' 2>/dev/null <"${{file%/*}}/.credentials.json" |
+    grep -q '"claudeAiOauth" *: *{{[^}}]*"accessToken" *: *"[^"]' && echo login
+grep -q '"primaryApiKey" *: *"[^"]' "${{CLAUDE_CONFIG_DIR:-$HOME}}/.claude.json" 2>/dev/null && echo key
+for name in {variables}; do
+    eval "value=\${{$name:-}}"
+    [ -z "$value" ] || grep -q "^export $name=" "$ours" 2>/dev/null || echo "$name"
+done
+if [ "$(uname)" = Darwin ]; then
+    of=""
+    [ -z "${{CLAUDE_CONFIG_DIR:-}}" ] ||
+        of="-$(printf %s "$CLAUDE_CONFIG_DIR" | shasum -a 256 | cut -c1-8)"
+    for name in "Claude Code-credentials$of" "Claude Code$of"; do
+        security find-generic-password -s "$name" >/dev/null 2>&1 && echo keychain
+    done
+fi
+"#
+    );
+    shell(&format!("{{ {look}}} 2>/dev/null; {READ}"))
+}
+
 pub fn read_command() -> String {
-    shell(&format!(
-        "echo '{MARK}'; if [ -e \"$file\" ]; then cat \"$file\"; fi"
-    ))
+    shell(READ)
 }
 
 fn write_command() -> String {
@@ -163,12 +222,23 @@ fn write_command() -> String {
 
 /// The token in Claude Code's settings.
 pub fn token_in(settings: &str) -> Result<Option<String>, String> {
+    let settings = parsed(settings)?;
+    let token = settings.get("env").and_then(|all| all.get(TOKEN));
+    Ok(token.and_then(Value::as_str).map(str::to_owned))
+}
+
+fn parsed(settings: &str) -> Result<Map<String, Value>, String> {
     if settings.trim().is_empty() {
-        return Ok(None);
+        return Ok(Map::new());
     }
-    let settings: Value = serde_json::from_str(settings)
-        .map_err(|_| "Claude Code's settings on the machine are not valid".to_owned())?;
-    Ok(settings["env"][TOKEN].as_str().map(str::to_owned))
+    serde_json::from_str(settings)
+        .map_err(|_| "Claude Code's settings on the machine are not valid".to_owned())
+}
+
+/// Whether the program that gives a key is that of the broker, which Bcode put there.
+fn is_brokered(settings: &Map<String, Value>) -> bool {
+    let helper = settings.get("apiKeyHelper").and_then(Value::as_str);
+    helper.is_some_and(|helper| helper.contains("'auth-broker' 'token'"))
 }
 
 fn shell(script: &str) -> String {
@@ -179,12 +249,7 @@ fn shell(script: &str) -> String {
 /// The settings with this sign-in and none of the others made here, or nothing when they are
 /// right already.
 fn updated(settings: &str, sign_in: &SignIn) -> Result<Option<String>, String> {
-    let before: Map<String, Value> = if settings.trim().is_empty() {
-        Map::new()
-    } else {
-        serde_json::from_str(settings)
-            .map_err(|_| "Claude Code's settings on the machine are not valid".to_owned())?
-    };
+    let before = parsed(settings)?;
     let mut after = before.clone();
     let mut variables = match after.remove("env") {
         None => Map::new(),
@@ -193,11 +258,7 @@ fn updated(settings: &str, sign_in: &SignIn) -> Result<Option<String>, String> {
     };
     variables.remove(TOKEN);
     // A key helper outranks the token.
-    let brokered = after
-        .get("apiKeyHelper")
-        .and_then(Value::as_str)
-        .is_some_and(|helper| helper.contains("'auth-broker' 'token'"));
-    if brokered && *sign_in != SignIn::Broker {
+    if is_brokered(&after) && *sign_in != SignIn::Broker {
         after.remove("apiKeyHelper");
         variables.remove("ANTHROPIC_BASE_URL");
     }
