@@ -267,8 +267,11 @@ fn find(accounts: Option<&Accounts>, in_file: bool) -> FoundSignIns {
 const CHECK: &str = "command -v opencode >/dev/null || exit 3\n\
                      opencode auth list >/dev/null 2>&1\n";
 
-/// Where a machine has it.
-const THERE: &str = "d=\"${XDG_DATA_HOME:-$HOME/.local/share}/opencode\"\n";
+/// Where a machine has it. Placing notes that, as the variable may change until the sign-in is taken back.
+const THERE: &str = "d=\"${XDG_DATA_HOME:-$HOME/.local/share}/opencode\"\n\
+                     if [ -s \"$SIGN_IN_DIRECTORY/data\" ]; then\n\
+                     d=$(cat \"$SIGN_IN_DIRECTORY/data\")\nexport XDG_DATA_HOME=\"${d%/*}\"\nfi\n";
+const NOTE_THERE: &str = "printf '%s\\n' \"$d\" >\"$SIGN_IN_DIRECTORY/data\" || exit 1\n";
 
 /// Signs out of the database there what came from here, by one command for each integration, and
 /// nothing that the user connected. It fails when one may still be in it.
@@ -316,7 +319,8 @@ async fn pack(here: &Here, request: &PackRequest) -> author::Result<PackedSignIn
 
 /// The accounts of a database, moved as `OpenCode` documents it.
 async fn exported(here: &Here, names: &[String], directory: &Path) -> author::Result<PackedSignIn> {
-    let mut place = format!("set -e\ncommand -v opencode >/dev/null\n{ACCOUNTS_THERE}\n");
+    let mut place =
+        format!("set -e\ncommand -v opencode >/dev/null\n{THERE}{NOTE_THERE}{ACCOUNTS_THERE}\n");
     for name in names {
         let account = here.ask(&["auth", "export", name]).await?;
         std::fs::write(directory.join(format!("{name}.json")), account).map_err(failed)?;
@@ -357,7 +361,7 @@ fn filed(here: &Here, names: &[String], directory: &Path) -> author::Result<Pack
     let place = format!(
         "{THERE}if [ -e \"$d/opencode.db\" ]; then\n\
          echo 'OpenCode there has a database, and the one here has none; update the one here' >&2\n\
-         exit 1\nfi\n{}",
+         exit 1\nfi\n{NOTE_THERE}{}",
         file.place()
     );
     let mut commands = Vec::new();

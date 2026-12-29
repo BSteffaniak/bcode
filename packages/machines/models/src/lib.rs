@@ -153,7 +153,7 @@ pub mod accounts_bpdl {
 pub use accounts_bpdl::accounts;
 
 mod placed_files;
-pub use placed_files::{PlacedFile, REPLACE};
+pub use placed_files::{NOTED_AT, PlacedFile, REPLACE};
 
 #[cfg(test)]
 mod tests {

@@ -6,7 +6,7 @@
 use crate::CodexHarnessPlugin;
 use base64::Engine as _;
 use bcode_machine_models::{
-    PlacedFile, REPLACE,
+    NOTED_AT, PlacedFile, REPLACE,
     agent::{
         self, AgentDescription, AgentProgram, FoundSignIn, FoundSignIns, PackRequest,
         PackedSettings, PackedSignIn, SettingsRequest, SignInOffer, SignInState, SignInWay,
@@ -174,12 +174,15 @@ fn relayed(credential: &str) -> author::Result<PackedSignIn> {
     }
     Ok(PackedSignIn {
         place: format!(
-            "[ -e \"${{CODEX_HOME:-$HOME/.codex}}/config.toml\" ] || : >\"$SIGN_IN_DIRECTORY/made\"\n\
+            "t=\"${{CODEX_HOME:-$HOME/.codex}}/config.toml\"\n\
+             printf '%s\\n' \"$t\" >\"$SIGN_IN_DIRECTORY/placed\" || exit 1\n\
+             [ -e \"$t\" ] || : >\"$SIGN_IN_DIRECTORY/made\"\n\
              bcode auth-broker connect --device \"$BROKER_DEVICE\" --codex '{credential}'\n"
         ),
         // The lines that connecting adds, with the empty one after them. What else is there stays.
         remove: format!(
-            r#"{REPLACE}t="${{CODEX_HOME:-$HOME/.codex}}/config.toml"
+            r#"{REPLACE}{NOTED_AT}t="${{CODEX_HOME:-$HOME/.codex}}/config.toml"
+noted_at "$SIGN_IN_DIRECTORY/placed"
 ours='^(model_provider = "bcode-broker"|model_providers\.bcode-broker\.)'
 grep -qE "$ours" "$t" 2>/dev/null || exit 0
 umask 077
@@ -246,12 +249,12 @@ fn shared_settings(home: &Path, directory: &Path) -> author::Result<PackedSettin
                 "set -e\n{REPLACE}f=\"$SIGN_IN_DIRECTORY/config.toml\"\n\
                  t=\"${{CODEX_HOME:-$HOME/.codex}}/config.toml\"\n\
                  if grep -qE '^({names})[ =]' \"$t\" 2>/dev/null; then exit 0; fi\n\
-                 umask 077\nmkdir -p \"${{t%/*}}\"\n[ -e \"$t\" ] || : >\"$f.made\"\n: >\"$f.placed\"\n\
+                 umask 077\nmkdir -p \"${{t%/*}}\"\n[ -e \"$t\" ] || : >\"$f.made\"\nprintf '%s\\n' \"$t\" >\"$f.placed\"\n\
                  {{ cat \"$f\"; [ ! -e \"$t\" ] || cat \"$t\"; }} | replace \"$t\"\n"
             ),
             remove: format!(
-                "{REPLACE}f=\"$SIGN_IN_DIRECTORY/config.toml\"\n\
-                 t=\"${{CODEX_HOME:-$HOME/.codex}}/config.toml\"\n\
+                "{REPLACE}{NOTED_AT}f=\"$SIGN_IN_DIRECTORY/config.toml\"\n\
+                 t=\"${{CODEX_HOME:-$HOME/.codex}}/config.toml\"\nnoted_at \"$f.placed\"\n\
                  [ -e \"$f.placed\" ] && [ -e \"$t\" ] || exit 0\numask 077\n\
                  {{ grep -vxF -f \"$f\" \"$t\" || :; }} | replace \"$t\" || exit 1\n\
                  [ ! -e \"$f.made\" ] || [ -s \"$t\" ] || rm -f \"$t\"\n\
@@ -326,10 +329,16 @@ mod tests {
 
     /// Run a script as on a machine.
     fn there(home: &Path, pack: &Path, script: &str) -> bool {
+        there_with(home, pack, None, script)
+    }
+
+    /// The same with another directory of Codex.
+    fn there_with(home: &Path, pack: &Path, codex: Option<&Path>, script: &str) -> bool {
         let status = std::process::Command::new("sh")
             .args(["-c", script])
             .env("HOME", home)
             .env_remove("CODEX_HOME")
+            .envs(codex.map(|codex| ("CODEX_HOME", codex)))
             .env("SIGN_IN_DIRECTORY", pack)
             .status();
         status.expect("shell").success()
@@ -426,6 +435,40 @@ mod tests {
         std::fs::write(&config, "model = \"small\"\n").expect("settings");
         assert!(there(&packed.place) && there(&packed.remove));
         assert_eq!(read(), "model = \"small\"\n");
+    }
+
+    #[test]
+    fn all_is_taken_back_from_where_codex_was_then() {
+        let machine = tempfile::tempdir().expect("directory");
+        let here = tempfile::tempdir().expect("directory");
+        std::fs::write(here.path().join("auth.json"), chatgpt("secret-one")).expect("sign-in");
+        std::fs::write(here.path().join("config.toml"), "model = \"large\"\n").expect("settings");
+        let codex = machine.path().join("elsewhere");
+        let config = codex.join("config.toml");
+        let there = |pack: &Path, codex: Option<&Path>, script: &str| {
+            assert!(there_with(machine.path(), pack, codex, script), "{script}");
+        };
+        let pack = || tempfile::tempdir().expect("directory");
+
+        let (one, two, three) = (pack(), pack(), pack());
+        let auth = copied(here.path(), one.path()).expect("packed");
+        let settings = shared_settings(here.path(), two.path()).expect("packed");
+        let settings = settings.packed.expect("settings");
+        there(one.path(), Some(&codex), &auth.place);
+        there(two.path(), Some(&codex), &settings.place);
+        assert!(codex.join("auth.json").exists() && config.exists());
+        there(one.path(), None, &auth.remove);
+        there(two.path(), None, &settings.remove);
+        assert!(!codex.join("auth.json").exists() && !config.exists());
+
+        // Without the program that connects it, only where it would is noted.
+        std::fs::create_dir_all(&codex).expect("directory");
+        let relayed = relayed("chat").expect("packed");
+        let place = relayed.place.replace("bcode auth-broker", ": auth-broker");
+        there(three.path(), Some(&codex), &place);
+        std::fs::write(&config, "model_provider = \"bcode-broker\"\n").expect("settings");
+        there(three.path(), None, &relayed.remove);
+        assert!(!config.exists());
     }
 
     #[test]

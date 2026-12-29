@@ -15,8 +15,8 @@ pub struct PlacedFile<'a> {
 
 /// Defines `replace FILE` for a shell, which has the file contain what is on standard input.
 ///
-/// All of it is written beside the file first, so that nothing is lost when that fails. The file keeps its mode, and stays where
-/// a link leads to it.
+/// All of it is written beside the file first, so that nothing is lost when that fails. The file keeps its
+/// mode, and stays where a link leads to it.
 pub const REPLACE: &str = r#"replace() {
     r=$1
     while [ -L "$r" ]; do
@@ -27,6 +27,13 @@ pub const REPLACE: &str = r#"replace() {
     if [ -e "$r" ]; then cp -p "$r" "$r.bcode-new" || return 1; fi
     cat >"$r.bcode-new" && mv -f "$r.bcode-new" "$r"
 }
+"#;
+
+/// Defines `noted_at FILE` for a shell, which sets `t` to the path in that file.
+///
+/// Scripts that place something note where, as the variables that the path is made of may change until it
+/// is taken back. An earlier version did not, and then `t` stays as it is.
+pub const NOTED_AT: &str = r#"noted_at() { if [ -s "$1" ]; then t=$(cat "$1"); fi; }
 "#;
 
 impl PlacedFile<'_> {
@@ -51,13 +58,14 @@ impl PlacedFile<'_> {
         format!(
             r#"set -e
 umask 077
-f="$SIGN_IN_DIRECTORY/{name}"
+{NOTED_AT}f="$SIGN_IN_DIRECTORY/{name}"
 t="{target}"
+noted_at "$f.placed"
 if [ -e "$t" ] || [ -L "$t" ]; then
     if [ ! -e "$f.placed" ] || ! {is_same}; then exit 0; fi
 fi
 [ -d "${{t%/*}}" ] || : >"$f.made"
-: >"$f.placed"
+printf '%s\n' "$t" >"$f.placed"
 mkdir -p "${{t%/*}}"
 cp "$f" "$t.bcode-new"
 mv -f "$t.bcode-new" "$t"
@@ -66,19 +74,24 @@ mv -f "$t.bcode-new" "$t"
     }
 
     /// Takes it back, unless something else took its place. The path of what stays then is added to
-    /// `$SIGN_IN_DIRECTORY/kept`, as it may still have something of the sign-in in it.
+    /// `$SIGN_IN_DIRECTORY/kept`, as it may still have something of the sign-in in it, and that of a newer
+    /// sign-in of the same account, which goes, to `$SIGN_IN_DIRECTORY/gone`.
     #[must_use]
     pub fn remove(&self) -> String {
         let Self { name, target, .. } = self;
         let is_same = self.is_same();
         format!(
-            r#"f="$SIGN_IN_DIRECTORY/{name}"
+            r#"{NOTED_AT}f="$SIGN_IN_DIRECTORY/{name}"
 t="{target}"
+noted_at "$f.placed"
 if [ -e "$f.placed" ]; then
     rm -f "$t.bcode-new" || exit 1
     if [ -e "$t" ] && ! {is_same}; then
         printf '%s\n' "$t" >>"$SIGN_IN_DIRECTORY/kept"
     else
+        if [ -e "$t" ] && ! cmp -s "$f" "$t"; then
+            printf '%s\n' "$t" >>"$SIGN_IN_DIRECTORY/gone" || exit 1
+        fi
         rm -f "$t" || exit 1
         if [ -e "$f.made" ]; then rmdir "${{t%/*}}" 2>/dev/null || :; fi
         rm -f "$f.placed" "$f.made"
@@ -95,9 +108,14 @@ mod tests {
     use std::path::Path;
 
     fn run(home: &Path, script: &str) {
+        run_with(home, None, script);
+    }
+
+    fn run_with(home: &Path, agent: Option<&Path>, script: &str) {
         let status = std::process::Command::new("sh")
             .args(["-c", script])
             .env("HOME", home)
+            .envs(agent.map(|agent| ("AGENT_HOME", agent)))
             .env("SIGN_IN_DIRECTORY", home.join("pack"))
             .status();
         assert!(status.expect("shell").success(), "{script}");
@@ -160,9 +178,37 @@ mod tests {
         std::fs::write(&target, "newer secret of account-1").expect("renewed");
         run(home, &renewed.remove());
         assert_eq!(read(), None);
+        // It may have been the user who signed in, so that is told.
+        let gone = std::fs::read_to_string(home.join("pack/gone")).expect("told");
+        assert_eq!(gone, format!("{}\n", target.display()));
         run(home, &renewed.place());
         std::fs::write(&target, "secret of account-2").expect("another");
         run(home, &renewed.remove());
         assert_eq!(read().as_deref(), Some("secret of account-2"));
+    }
+
+    #[test]
+    fn a_file_is_taken_back_from_where_it_was_placed() {
+        let home = tempfile::tempdir().expect("directory");
+        let home = home.path();
+        std::fs::create_dir(home.join("pack")).expect("pack");
+        std::fs::write(home.join("pack/key"), "secret").expect("key");
+        let file = PlacedFile {
+            name: "key",
+            target: "${AGENT_HOME:-$HOME/.agent}/key",
+            identity: None,
+        };
+        let (one, two) = (home.join("one"), home.join("two"));
+        for later in [None, Some(&*two)] {
+            run_with(home, Some(&one), &file.place());
+            assert!(one.join("key").exists());
+            run_with(home, later, &file.remove());
+            assert!(!one.exists());
+        }
+        // An earlier version only noted that it placed it.
+        run_with(home, Some(&one), &file.place());
+        std::fs::write(home.join("pack/key.placed"), "").expect("noted");
+        run_with(home, Some(&one), &file.remove());
+        assert!(!one.join("key").exists());
     }
 }
