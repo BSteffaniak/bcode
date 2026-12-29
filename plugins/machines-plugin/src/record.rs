@@ -399,6 +399,14 @@ pub fn save(provider: &Provider<'_>, machine: &Machine, record: &Record) -> Resu
     write(&provider.info.provider_id, &machine.id, &record)
 }
 
+/// The machine's record, or a new one that only has its name.
+pub fn load_or_new(provider: &str, machine: &Machine) -> Record {
+    load(provider, machine).unwrap_or_else(|| Record {
+        name: Some(machine.name.clone()),
+        ..Record::default()
+    })
+}
+
 /// Whether there is a record of the machine.
 pub fn is_known(provider: &str, id: &str) -> bool {
     file(provider, id).exists()

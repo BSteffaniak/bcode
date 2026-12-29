@@ -75,6 +75,12 @@ impl Limits {
         })
     }
 
+    /// The same for one machine, by its name here. The user may have said that nobody else gets at it.
+    pub fn on(mut self, machine: Option<&str>) -> Self {
+        self.kind.private |= machine.is_some_and(|name| self.named.private.contains(name));
+        self
+    }
+
     /// Those of machines of this kind, against which nothing speaks.
     pub fn open(kind: KindOfMachines) -> Self {
         Self {

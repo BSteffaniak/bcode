@@ -111,6 +111,7 @@ Clients use `Offered` of `bcode_machine_models`, which joins the description and
 
 * `private`: nobody but the user can get at what is on the machines, apart from the service itself. Say `false` when
   others can run code there or share the access.
+  Say `false` as well when you cannot know. The user then names the private ones in `private` of the provider's settings.
 * `kept`: what is on them outlives a stop.
 * `against_credentials`: the terms or the nature of the service speak against any credential there, also one that was
   made for machines alone. `why` is one sentence for the user, and `link` the page that says so. The user's

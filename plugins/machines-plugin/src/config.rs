@@ -99,6 +99,9 @@ pub struct MachinesConfig {
     /// Whether a new task may use a machine of its project that is there already and idle. It does
     /// without this.
     pub reuse: Option<bool>,
+    /// The names of the computers of a provider that nobody but the user can get at, where the provider
+    /// cannot tell. Only the settings of a provider have these.
+    pub private: BTreeSet<String>,
     /// Whether a machine that keeps nothing once it is off is deleted meanwhile, after its work was
     /// saved. They are not without this, since not everything on them is saved.
     pub delete_for_limits: Option<bool>,
@@ -398,7 +401,19 @@ impl Settings {
             }
             settings.need.check()
         };
+        // A name is one computer only at one provider.
+        let names_none = |settings: &Table| {
+            if settings.contains_key("private") {
+                return Err(
+                    "`private` names computers of one provider, so it belongs into \
+                            `providers.NAME`"
+                        .to_owned(),
+                );
+            }
+            Ok(())
+        };
         check(&general)?;
+        names_none(&general)?;
         for (name, settings) in &providers {
             if settings.contains_key("target") {
                 return Err(format!("the provider {name}: it cannot have a `target`"));
@@ -406,7 +421,9 @@ impl Settings {
             check(settings).map_err(|error| format!("the provider {name}: {error}"))?;
         }
         for (name, profile) in &profiles {
-            check(&profile.settings).map_err(|error| format!("the profile {name}: {error}"))?;
+            check(&profile.settings)
+                .and_then(|()| names_none(&profile.settings))
+                .map_err(|error| format!("the profile {name}: {error}"))?;
         }
         Ok(Self {
             general,

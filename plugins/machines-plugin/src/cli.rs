@@ -1203,7 +1203,7 @@ async fn set_up_again(
 ) -> Result<(), String> {
     let (provider, machine) = find(providers, &options.name).await?;
     let (_used, machine) = rest::keep_running(provider, &machine, For::Moment).await?;
-    let mut record = record::load(&provider.info.provider_id, &machine).unwrap_or_default();
+    let mut record = record::load_or_new(&provider.info.provider_id, &machine);
     if options.profile.is_some() {
         record.profile = settings.profile(options.profile.as_deref())?;
     }
@@ -1966,7 +1966,7 @@ impl Wares {
         if config.broker.is_none() {
             config.broker = provider.own_broker().await?;
         }
-        let limits = Limits::of(settings, provider)?;
+        let limits = Limits::of(settings, provider)?.on(record.its_name());
         let (copies, next) = older::apply(&mut config, &record, &limits)?;
         // Last, so that no rule sends what has to stay here.
         let ruled = (copies, next);
@@ -2280,7 +2280,7 @@ pub(crate) async fn replaced_by_sync(
     as_given: bool,
 ) -> Result<Vec<String>, String> {
     let machine = provider.usable(rest::awaited(provider, machine).await?)?;
-    let mut record = record::load(&provider.info.provider_id, &machine).unwrap_or_default();
+    let mut record = record::load_or_new(&provider.info.provider_id, &machine);
     if as_given {
         keep_given(settings, provider, &mut record, false)?;
     }
@@ -4332,6 +4332,7 @@ async fn add(providers: &Providers<'_>, settings: &Settings, arguments: Add) -> 
     let provider = providers::choose(providers, provider.as_deref(), true).await?;
     unused(provider, &name).await?;
     let record = Record {
+        name: Some(name.clone()),
         claude,
         ..Record::default()
     };
