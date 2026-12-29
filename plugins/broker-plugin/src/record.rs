@@ -276,7 +276,7 @@ impl Store {
             match file.try_lock() {
                 Ok(()) => {
                     self.settle_renamed()?;
-                    return Ok(Locked { _file: file });
+                    return Ok(Locked { file });
                 }
                 Err(std::fs::TryLockError::WouldBlock) if begun.elapsed() < limit => {
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -329,7 +329,14 @@ impl Store {
 /// Whoever has this may change the broker. Others wait until it is dropped.
 #[derive(Debug)]
 pub struct Locked {
-    _file: File,
+    file: File,
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        // Closing it alone may end the lock later: a program that is just being started has the file too.
+        let _ = self.file.unlock();
+    }
 }
 
 impl Broker {
