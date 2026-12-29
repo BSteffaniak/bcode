@@ -1069,7 +1069,7 @@ impl Engine {
         let ready = async {
             self.prepare(&next, &wanted, &owner).await?;
             let keys = self.at(&before.placed).state().await?.keys;
-            self.at(&next.placed).can_keep(&keys).await
+            self.can_keep(&next, &keys).await
         };
         if let Err(error) = ready.await {
             eprintln!(
@@ -1114,6 +1114,19 @@ impl Engine {
         self.settle(&locked).await;
         self.clean_up(&mut next).await;
         Ok(next)
+    }
+
+    /// Whether the next broker will take over these keys, as far as that is known before.
+    async fn can_keep(&self, next: &Broker, keys: &KeyNames) -> Result<(), String> {
+        let unknown = without_offer(keys, &next.offers);
+        if !unknown.is_empty() {
+            return Err(format!(
+                "no plugin that is enabled takes keys for these now: {}. Enable the plugin again, or \
+                 delete the keys with `bcode broker sign-out NAME`",
+                names(unknown)
+            ));
+        }
+        self.at(&next.placed).can_keep(keys).await
     }
 
     /// Have everything ready in the next place that somebody needs to sign in there.
@@ -1169,7 +1182,7 @@ impl Engine {
         let (old, new) = (self.at(&before.placed), self.at(&next.placed));
         // One may have been added while the user signed in.
         let had = old.state().await?.keys;
-        new.can_keep(&had).await?;
+        self.can_keep(next, &had).await?;
         // From here on, machines wait.
         keeper::end(&self.store)?;
         old.stop().await?;
@@ -1186,16 +1199,10 @@ impl Engine {
         let brought = keeper::bring(&self.store, next).await?;
         let works = async {
             self.wait(next, owner).await?;
-            let lacks = new.state().await?.lacks(&had);
-            if lacks.is_empty() {
-                return Ok(());
-            }
             // The old one is deleted next, and nobody else has them.
-            Err(format!(
-                "{} did not take over these keys: {}",
-                next.placed.shown(),
-                names(lacks)
-            ))
+            arrived(START_LIMIT, &had, || new.state())
+                .await
+                .map_err(|error| format!("{}: {error}", next.placed.shown()))
         }
         .await;
         if let Some(brought) = brought {
@@ -1468,6 +1475,43 @@ fn key_state(key: &KeyLook) -> String {
     }
 }
 
+/// The services with keys that a broker with these offers would not take.
+fn without_offer<'a>(keys: &'a KeyNames, offers: &BTreeMap<String, Known>) -> Vec<&'a String> {
+    let is_taken =
+        |service: &String| (offers.get(service)).is_some_and(|known| known.given == Given::Key);
+    keys.keys().filter(|service| !is_taken(service)).collect()
+}
+
+/// Wait until a broker has these keys. One that ran before they were handed over only takes them as it
+/// starts again, and may not answer meanwhile.
+async fn arrived<Asked>(
+    limit: Duration,
+    keys: &KeyNames,
+    state: impl Fn() -> Asked + Send + Sync,
+) -> Result<(), String>
+where
+    Asked: Future<Output = Result<Told, String>> + Send,
+{
+    let begun = tokio::time::Instant::now();
+    loop {
+        let why = match state().await {
+            Ok(told) if !told.running => "it does not run".to_owned(),
+            Ok(told) => {
+                let lacks = told.lacks(keys);
+                if lacks.is_empty() {
+                    return Ok(());
+                }
+                format!("it did not take over these keys: {}", names(lacks))
+            }
+            Err(error) => error,
+        };
+        if begun.elapsed() > limit {
+            return Err(why);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// What `status` tells.
 #[derive(Serialize)]
 struct Look<'a> {
@@ -1614,6 +1658,52 @@ mod tests {
             cost(Some(&known)),
             "It costs up to 3.50 USD a month. Without traffic."
         );
+    }
+
+    #[tokio::test]
+    async fn a_move_waits_for_the_keys() {
+        let keys = BTreeMap::from([(
+            "ai".to_owned(),
+            vec!["default".to_owned(), "work".to_owned()],
+        )]);
+        let told = |running, keys: &KeyNames| {
+            Ok(Told {
+                running,
+                keys: keys.clone(),
+                ..Told::default()
+            })
+        };
+        // It runs without them, starts again, cannot be asked, and then has them.
+        let answers = std::sync::Mutex::new(vec![
+            told(true, &keys),
+            Err("it does not answer".to_owned()),
+            told(false, &keys),
+            told(true, &BTreeMap::new()),
+        ]);
+        let next = || std::future::ready(answers.lock().expect("answers").pop().expect("answer"));
+        let limit = Duration::from_mins(1);
+        assert_eq!(arrived(limit, &keys, next).await, Ok(()));
+        let never = || std::future::ready(told(true, &BTreeMap::new()));
+        let error = (arrived(Duration::ZERO, &keys, never).await).expect_err("missing");
+        assert!(error.contains("ai/work"), "{error}");
+    }
+
+    #[test]
+    fn keys_that_nobody_takes_now_are_known_before_a_move() {
+        let known = |given| Known {
+            title: String::new(),
+            used_by: String::new(),
+            given,
+            note: None,
+            order: 0,
+        };
+        let key = |name: &str| (name.to_owned(), vec!["default".to_owned()]);
+        let keys = BTreeMap::from(["ai", "gone", "own"].map(key));
+        let offers = BTreeMap::from([
+            ("ai".to_owned(), known(Given::Key)),
+            ("own".to_owned(), known(Given::Settings)),
+        ]);
+        assert_eq!(without_offer(&keys, &offers), ["gone", "own"]);
     }
 
     #[test]
