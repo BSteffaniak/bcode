@@ -2,12 +2,15 @@
 
 pub mod composer;
 pub mod dynamic;
+mod failures;
 #[cfg(test)]
 pub(crate) mod fixture;
 mod host;
 pub mod retained;
 pub mod status;
 pub mod visuals;
+
+pub use failures::FrontendFailure;
 
 use bcode_plugin::{PluginHost, PluginLoadError, PluginRuntimeHost, StaticBundledPlugin};
 use bcode_plugin_sdk::tui::{
@@ -120,11 +123,14 @@ pub struct PluginTuiPresentation {
     backend: PresentationPluginBackend,
     visual_adapter_config: bcode_config::TuiVisualAdapterConfig,
     frontend_instances: Mutex<Vec<bcode_plugin::LoadedPlugin>>,
-    retained_frontends: Mutex<Vec<Arc<retained::RetainedFrontend>>>,
+    /// The views of loaded frontends, with the plugins that own them.
+    retained_frontends: Mutex<dynamic::PluginViews>,
     selected_frontends: BTreeMap<String, bcode_plugin_sdk::definition::SelectedProductFrontend>,
     /// What the dynamically loaded ones of them answer beside their registries.
     remote_frontends: dynamic::RemoteFrontends,
     left_out_frontends: Vec<bcode_plugin_sdk::definition::LeftOutFrontend>,
+    /// What the user was told about frontends that failed since, or parts of them.
+    frontend_failures: Mutex<Vec<FrontendFailure>>,
     configuration_failures: Mutex<BTreeSet<String>>,
     configuration: Mutex<bcode_plugin_sdk::tui::PluginTuiPresentationConfiguration>,
     registries: Mutex<BTreeMap<String, Arc<PluginTuiRegistry>>>,
@@ -347,7 +353,7 @@ impl PluginTuiPresentation {
                 continue;
             }
             presentation
-                .retain_frontend(view)
+                .retain_frontend(&plugin_id, view)
                 .map_err(|_| PluginLoadError::TuiSurfaceOpen {
                     plugin_id: "<frontend>".to_owned(),
                     message: "dynamic frontend retention failed".to_owned(),
@@ -561,13 +567,102 @@ impl PluginTuiPresentation {
 
     /// The error of using a frontend this presentation does not have.
     fn frontend_unavailable(&self, plugin_id: &str) -> PluginLoadError {
-        self.left_out_frontend(plugin_id).map_or_else(
-            || PluginLoadError::PluginNotLoaded(plugin_id.to_owned()),
-            |left_out| PluginLoadError::TuiSurfaceOpen {
-                plugin_id: plugin_id.to_owned(),
-                message: left_out.to_string(),
-            },
-        )
+        self.stopped_frontend(plugin_id)
+            .map(|stopped| stopped.to_string())
+            .or_else(|| Some(self.left_out_frontend(plugin_id)?.to_string()))
+            .map_or_else(
+                || PluginLoadError::PluginNotLoaded(plugin_id.to_owned()),
+                |message| PluginLoadError::TuiSurfaceOpen {
+                    plugin_id: plugin_id.to_owned(),
+                    message,
+                },
+            )
+    }
+
+    /// The failure of opening a surface of `plugin_id`: why its frontend stopped, if it did.
+    fn surface_unavailable(
+        &self,
+        plugin_id: &str,
+        error: &dyn std::fmt::Display,
+    ) -> PluginLoadError {
+        PluginLoadError::TuiSurfaceOpen {
+            plugin_id: plugin_id.to_owned(),
+            message: self
+                .stopped_frontend(plugin_id)
+                .map_or_else(|| error.to_string(), |stopped| stopped.to_string()),
+        }
+    }
+
+    /// Why the frontend of `plugin_id` ended while the terminal runs, if it did.
+    #[must_use]
+    pub fn stopped_frontend(&self, plugin_id: &str) -> Option<FrontendFailure> {
+        let owner = self.selected_frontends.get(plugin_id)?.owner();
+        if owner.ensure_active().is_ok() || self.frontend_closed.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(FrontendFailure {
+            plugin_id: plugin_id.to_owned(),
+            reason: owner.failure().map_or_else(
+                || "it is not active any more".to_owned(),
+                |reason| failures::one_line(&reason),
+            ),
+            stopped: true,
+        })
+    }
+
+    /// The first failure of the frontend of `plugin_id` that [`Self::take_frontend_failures`]
+    /// returned.
+    #[must_use]
+    pub fn frontend_failure(&self, plugin_id: &str) -> Option<FrontendFailure> {
+        let told = self.frontend_failures.lock().ok()?;
+        told.iter()
+            .find(|failure| failure.plugin_id == plugin_id)
+            .cloned()
+    }
+
+    /// The frontends that stopped, and parts of frontends that failed, since the last call. What
+    /// a stopped one showed is closed.
+    pub fn take_frontend_failures(&self) -> Vec<FrontendFailure> {
+        let reported = self.remote_frontends.take_failures();
+        if self.frontend_closed.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let Ok(mut told) = self.frontend_failures.lock() else {
+            return Vec::new();
+        };
+        let stopped = self
+            .selected_frontends
+            .keys()
+            .filter_map(|plugin_id| self.stopped_frontend(plugin_id))
+            .collect::<Vec<_>>();
+        let parts = reported
+            .into_iter()
+            .map(|(plugin_id, reason)| FrontendFailure {
+                plugin_id,
+                reason,
+                stopped: false,
+            });
+        let mut failures = Vec::new();
+        for failure in stopped.into_iter().chain(parts) {
+            let known = told.iter().any(|known| {
+                known.plugin_id == failure.plugin_id
+                    && (known.stopped || !failure.stopped && known.reason == failure.reason)
+            });
+            if known {
+                continue;
+            }
+            tracing::warn!("{failure}");
+            if failure.stopped {
+                self.remote_frontends
+                    .stop(&failure.plugin_id, &failure.reason);
+                // Another adapter shows what its cards showed.
+                self.full_generation.fetch_add(1, Ordering::Relaxed);
+            }
+            told.push(failure.clone());
+            failures.push(failure);
+        }
+        drop(told);
+        failures
     }
 
     /// Retain an admitted rich frontend alongside the presentation and its display lifecycle.
@@ -575,7 +670,11 @@ impl PluginTuiPresentation {
     ///
     /// # Errors
     /// Rejects a closed presentation, resource limit or unavailable registry state.
-    pub fn retain_frontend(&self, frontend: Arc<retained::RetainedFrontend>) -> Result<(), String> {
+    pub fn retain_frontend(
+        &self,
+        plugin_id: &str,
+        frontend: Arc<retained::RetainedFrontend>,
+    ) -> Result<(), String> {
         let mut frontends = self
             .retained_frontends
             .lock()
@@ -586,9 +685,9 @@ impl PluginTuiPresentation {
         }
         if !frontends
             .iter()
-            .any(|existing| Arc::ptr_eq(existing, &frontend))
+            .any(|(_, existing)| Arc::ptr_eq(existing, &frontend))
         {
-            frontends.push(frontend);
+            frontends.push((plugin_id.to_owned(), frontend));
         }
         drop(frontends);
         Ok(())
@@ -606,7 +705,7 @@ impl PluginTuiPresentation {
         let frontends = self.retained_frontends.lock().ok()?;
         frontends
             .iter()
-            .find_map(|frontend| frontend.selection_text(content))
+            .find_map(|(_, frontend)| frontend.selection_text(content))
     }
 
     /// Rich resources require replay of complete frame metadata, not a cells-only temporal pass.
@@ -619,7 +718,7 @@ impl PluginTuiPresentation {
     /// Begin a root terminal output attempt, discarding receipts from an abandoned attempt.
     pub(crate) fn begin_retained_display(&self) {
         if let Ok(frontends) = self.retained_frontends.lock() {
-            for frontend in frontends.iter() {
+            for (_, frontend) in frontends.iter() {
                 frontend.begin_display();
             }
         }
@@ -627,8 +726,11 @@ impl PluginTuiPresentation {
 
     /// Configure the authoritative BMUX prepared frame before output or focus reconciliation.
     ///
+    /// A frontend that stopped, or whose declarations do not fit the frame, adds nothing and gets
+    /// no input for it. It is reported instead ([`Self::take_frontend_failures`]).
+    ///
     /// # Errors
-    /// Rejects source conflicts, unavailable owners or invalid modal/source declarations.
+    /// Fails if a frame without the declarations of any frontend is invalid.
     pub(crate) fn configure_retained_prepared(
         &self,
         prepared: &mut bmux_tui::presentation::PreparedPresentation,
@@ -642,10 +744,16 @@ impl PluginTuiPresentation {
         }
         let mut text = prepared.selection_text().clone();
         let mut scopes = prepared.modal_scopes().cloned().collect::<Vec<_>>();
-        for frontend in frontends.iter() {
-            frontend
-                .merge_prepared(&mut text, &mut scopes)
-                .map_err(std::io::Error::other)?;
+        for (plugin_id, frontend) in frontends.iter() {
+            let (mut merged_text, mut merged_scopes) = (text.clone(), scopes.clone());
+            let merged = frontend.merge_prepared(&mut merged_text, &mut merged_scopes);
+            match merged {
+                Ok(()) => (text, scopes) = (merged_text, merged_scopes),
+                Err(error) => {
+                    frontend.display_failed();
+                    self.remote_frontends.report(plugin_id, &error);
+                }
+            }
         }
         drop(frontends);
         // A frame has the text of all its selection sources or of none. The transcript keeps the
@@ -670,7 +778,7 @@ impl PluginTuiPresentation {
         selection: &bmux_tui::selection::SelectionScene,
     ) {
         if let Ok(frontends) = self.retained_frontends.lock() {
-            for frontend in frontends.iter() {
+            for (_, frontend) in frontends.iter() {
                 if frontend.display_succeeded(hits, selection).is_err() {
                     frontend.display_failed();
                 }
@@ -681,7 +789,7 @@ impl PluginTuiPresentation {
     /// Failed output suspends every rich frontend until a fresh successful display.
     pub(crate) fn fail_retained_display(&self) {
         if let Ok(frontends) = self.retained_frontends.lock() {
-            for frontend in frontends.iter() {
+            for (_, frontend) in frontends.iter() {
                 frontend.display_failed();
             }
         }
@@ -761,10 +869,7 @@ impl PluginTuiPresentation {
             .open(surface_kind, request)
             .await
             .map(super::plugin_page_surface::PageSurfaceView::boxed)
-            .map_err(|error| PluginLoadError::TuiSurfaceOpen {
-                plugin_id: plugin_id.to_owned(),
-                message: error.to_string(),
-            })
+            .map_err(|error| self.surface_unavailable(plugin_id, &error))
     }
 
     /// Open a surface by its declared kind without consulting bundled plugin discovery.
@@ -803,7 +908,7 @@ impl PluginTuiPresentation {
         registry
             .open_canonical(&route.interaction_kind, view.snapshot.snapshot.clone())
             .await
-            .map_err(|error| failed(error.to_string()))
+            .map_err(|error| self.surface_unavailable(&route.producer_id, &error))
     }
 
     /// The plugin that serves `surface_kind` when `plugin_id` asks for it: `plugin_id` itself
@@ -882,6 +987,7 @@ impl PluginTuiPresentation {
             selected_frontends: BTreeMap::new(),
             remote_frontends: dynamic::RemoteFrontends::default(),
             left_out_frontends: Vec::new(),
+            frontend_failures: Mutex::new(Vec::new()),
             configuration_failures: Mutex::new(BTreeSet::new()),
             configuration: Mutex::new(
                 bcode_plugin_sdk::tui::PluginTuiPresentationConfiguration::default(),
@@ -1246,11 +1352,10 @@ impl PluginTuiPresentation {
             }
         }
         for (plugin_id, selected) in &self.selected_frontends {
-            if selected
-                .registry()
-                .map_err(|_| ())
-                .and_then(|registry| registry.configure(&configuration).map_err(|_| ()))
-                .is_err()
+            // One that stopped has nothing to configure.
+            if let Ok(registry) = selected.registry()
+                && registry.configure(&configuration).is_err()
+                && selected.owner().ensure_active().is_ok()
             {
                 failures.insert(plugin_id.clone());
             }
@@ -1368,9 +1473,10 @@ impl PluginTuiPresentation {
         }
         drop(registries);
         for selected in self.selected_frontends.values() {
-            let registry = selected
-                .registry()
-                .map_err(|_| "selected frontend unavailable".to_owned())?;
+            // What is left of one that stopped, the user is told as its failure.
+            let Ok(registry) = selected.registry() else {
+                continue;
+            };
             output.extend(registry.drain_frontend_text()?);
         }
         Ok(output)
@@ -1395,9 +1501,10 @@ impl PluginTuiPresentation {
         }
         drop(registries);
         for selected in self.selected_frontends.values() {
-            let registry = selected
-                .registry()
-                .map_err(|_| "selected frontend unavailable".to_owned())?;
+            // What is left of one that stopped, the user is told as its failure.
+            let Ok(registry) = selected.registry() else {
+                continue;
+            };
             output.extend(registry.drain_frontend_text_completions()?);
         }
         Ok(output)
@@ -1429,7 +1536,7 @@ impl PluginTuiPresentation {
         }
         self.fail_retained_display();
         if let Ok(frontends) = self.retained_frontends.lock() {
-            for frontend in frontends.iter() {
+            for (_, frontend) in frontends.iter() {
                 frontend.close();
             }
         }

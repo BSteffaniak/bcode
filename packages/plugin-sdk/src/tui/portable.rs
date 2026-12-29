@@ -11,7 +11,8 @@ use super::{
 };
 use crate::composer::{ComposerActivation, ComposerDocument};
 use crate::definition::{
-    PluginCallContext, PluginCreateContext, PluginFuture, PluginResult, ProductComponentExtension,
+    FRONTEND_ENDED, PluginCallContext, PluginCreateContext, PluginFuture, PluginResult,
+    ProductComponentExtension,
 };
 use crate::keymap;
 use bcode_session_models::SessionId;
@@ -424,6 +425,18 @@ impl Surface {
         Ok(Response::Applied)
     }
 }
+/// Why a frontend that panicked with `payload` ended.
+fn panic_reason(what: &str, payload: &(dyn std::any::Any + Send)) -> String {
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    message.map_or_else(
+        || format!("{what} panicked"),
+        |message| format!("{what} panicked: {message}"),
+    )
+}
+
 /// Leave out the oldest messages over the bound.
 fn keep_latest(messages: &mut Vec<String>) {
     messages.drain(..messages.len().saturating_sub(MAX_MESSAGES));
@@ -440,6 +453,8 @@ struct State {
 pub(super) struct AuthorTasks {
     handles: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     failed: AtomicBool,
+    /// Why the first task that panicked did.
+    panicked: std::sync::OnceLock<String>,
     closing: AtomicBool,
     context: Option<Arc<settlement::ResponseContext>>,
 }
@@ -453,6 +468,7 @@ impl AuthorTasks {
         Self {
             handles: std::sync::Mutex::new(Vec::new()),
             failed: AtomicBool::new(false),
+            panicked: std::sync::OnceLock::new(),
             closing: AtomicBool::new(false),
             context: None,
         }
@@ -482,11 +498,24 @@ impl AuthorTasks {
             }
         }
         drop(handles);
-        if outcomes.iter().any(Result::is_err) {
+        if let Some(error) = outcomes.into_iter().find_map(Result::err) {
+            if let Ok(payload) = error.try_into_panic() {
+                let _ = self
+                    .panicked
+                    .set(panic_reason("a task of it", payload.as_ref()));
+            }
             self.failed.store(true, Ordering::Release);
-            return Err(failure("frontend author task failed; cleanup required"));
+            return Err(failure("a task of the frontend panicked"));
         }
         Ok(())
+    }
+    /// Why the frontend cannot go on, if a task of it panicked or could not start.
+    fn ended(&self) -> Option<String> {
+        if self.reap().is_ok() && !self.failed.load(Ordering::Acquire) {
+            return None;
+        }
+        let panicked = self.panicked.get().cloned();
+        Some(panicked.unwrap_or_else(|| "a task of it could not start".to_owned()))
     }
     pub(super) fn spawn(&self, handle: &tokio::runtime::Handle, task: super::PluginTask) {
         if self.reap().is_err() || self.closing.load(Ordering::Acquire) {
@@ -614,6 +643,8 @@ pub struct AuthorFrontend {
     /// Counts the changes of what the visual adapters keep.
     visual_revision: AtomicU64,
     closed: AtomicBool,
+    /// Why it cannot go on, once an operation panicked.
+    panicked: std::sync::OnceLock<String>,
     executor: RetainedExecutor,
     tasks: Arc<AuthorTasks>,
     retained_session:
@@ -737,6 +768,7 @@ fn author(factory: PluginTuiRegistryFactory, context: PluginCreateContext) -> Ar
         state: tokio::sync::Mutex::new(State::default()),
         visual_revision: AtomicU64::new(1),
         closed: AtomicBool::new(context.role != crate::definition::ComponentRole::Frontend),
+        panicked: std::sync::OnceLock::new(),
         context,
     })
 }
@@ -827,6 +859,30 @@ fn failure(message: &str) -> PluginCommandError {
 }
 
 impl AuthorFrontend {
+    /// Refuse an operation once something of the frontend panicked: what that left half done must
+    /// not be used.
+    fn ensure_running(&self) -> PluginResult<()> {
+        self.panicked
+            .get()
+            .cloned()
+            .or_else(|| self.tasks.ended())
+            .map_or(Ok(()), |reason| {
+                Err(PluginCommandError::new(FRONTEND_ENDED, reason))
+            })
+    }
+
+    /// Poll author work. If it panics, the frontend ends, and the operation says why.
+    fn end_if_it_panics<T>(
+        &self,
+        poll: impl FnOnce() -> std::task::Poll<PluginResult<T>>,
+    ) -> std::task::Poll<PluginResult<T>> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(poll)).unwrap_or_else(|payload| {
+            let reason = panic_reason("it", payload.as_ref());
+            let reason = self.panicked.get_or_init(|| reason).clone();
+            std::task::Poll::Ready(Err(PluginCommandError::new(FRONTEND_ENDED, reason)))
+        })
+    }
+
     /// Capture the actual independent recovery-V2 capability while this origin is live.
     /// This is separate from ordinary `tui-frontend`'s retained-V1 session; neither substitutes
     /// for the other. Publish the recovery owner before any negotiation await.
@@ -1477,9 +1533,7 @@ impl ProductComponentExtension for AuthorFrontend {
             if payload.len() > crate::MAX_SERVICE_REQUEST_BYTES {
                 return Err(failure("frontend request exceeds budget"));
             }
-            if self.tasks.failed.load(Ordering::Acquire) {
-                return Err(failure("frontend task admission failed; close activation"));
-            }
+            self.ensure_running()?;
             let request = Request::decode_call(&payload)
                 .ok_or_else(|| failure("invalid frontend operation"))?;
             let operation = request.operation();
@@ -1495,7 +1549,7 @@ impl ProductComponentExtension for AuthorFrontend {
                     return std::task::Poll::Ready(Err(failure("frontend operation cancelled")));
                 }
                 let _entered = executor.context.enter();
-                std::future::Future::poll(execution.as_mut(), cx)
+                self.end_if_it_panics(|| std::future::Future::poll(execution.as_mut(), cx))
             })
             .await?;
             let bytes = response.frame(operation.as_str())?;

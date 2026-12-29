@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use super::failures::FailureReporter;
 use bcode_plugin_sdk::composer::{
     ComposerActivation, ComposerDocument, PluginOwnedComposerContribution,
 };
@@ -53,7 +54,7 @@ impl RemoteComposer {
     /// answer.
     pub(super) fn start(
         owner: ProductExtensions,
-        plugin_id: String,
+        failures: FailureReporter,
         kinds: BTreeSet<String>,
         ready: InvalidationSignal,
         runtime: &tokio::runtime::Handle,
@@ -70,15 +71,15 @@ impl RemoteComposer {
                 let Ok(mut answer) = answered.lock() else {
                     break;
                 };
-                answer.failed = activations.is_none();
+                let failure = activations.as_ref().err().cloned();
+                answer.failed |= failure.is_some();
                 answer.activations = activations.unwrap_or_default();
                 answer.document = Some(document);
-                let failed = answer.failed;
                 drop(answer);
                 ready.request();
-                if failed {
+                if let Some(error) = failure {
                     // A failed operation is not replayed.
-                    tracing::warn!("the frontend of plugin '{plugin_id}' completes no more");
+                    failures.report(&format!("it completes no more: {error}"));
                     break;
                 }
             }
@@ -87,6 +88,13 @@ impl RemoteComposer {
             kinds,
             wanted,
             answer,
+        }
+    }
+
+    /// The frontend ended: its contributors take nothing from now on.
+    pub(super) fn stop(&self) {
+        if let Ok(mut answer) = self.answer.lock() {
+            answer.failed = true;
         }
     }
 
@@ -127,16 +135,17 @@ impl RemoteComposer {
     }
 }
 
-/// The activations of `document` by contributor kind, or `None` if the frontend failed.
+/// The activations of `document` by contributor kind.
 async fn activate(
     owner: &ProductExtensions,
     document: &Arc<ComposerDocument>,
-) -> Option<BTreeMap<String, ComposerActivation>> {
+) -> Result<BTreeMap<String, ComposerActivation>, String> {
     let request = wire::Request::ActivateComposer {
         document: Arc::clone(document),
     };
     match super::dynamic::invoke(owner, request).await {
-        Ok(wire::Response::ComposerActivations(activations)) => Some(activations),
-        Ok(_) | Err(_) => None,
+        Ok(wire::Response::ComposerActivations(activations)) => Ok(activations),
+        Ok(_) => Err("the answer does not fit".to_owned()),
+        Err(error) => Err(error),
     }
 }

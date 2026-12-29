@@ -1,5 +1,6 @@
 //! Thin selected-execution frontend proxies. All author work runs on a bounded worker;
 //! the terminal frame loop only replays an embedded surface prepared by that worker.
+use super::failures::{FailureReporter, FailureReports};
 use super::retained::RetainedFrontend;
 use bcode_plugin_sdk::{
     definition::{PortableFrontendAdapter, ProductExtensionDescriptor, ProductExtensions},
@@ -41,11 +42,43 @@ pub struct RemoteFrontends {
     visuals: Arc<Mutex<std::collections::BTreeMap<String, Arc<super::visuals::RemoteVisuals>>>>,
     /// Counts the answers for cards.
     visual_answers: tokio::sync::watch::Sender<u64>,
+    /// Why parts of the frontends ended.
+    failures: FailureReports,
 }
 impl RemoteFrontends {
     /// Requested whenever an answer waits for the frame loop.
     pub(super) const fn ready(&self) -> &InvalidationSignal {
         &self.ready
+    }
+
+    /// Report why something of `plugin` ended.
+    pub(super) fn report(&self, plugin: &str, reason: &str) {
+        self.reporter(plugin).report(reason);
+    }
+
+    fn reporter(&self, plugin: &str) -> FailureReporter {
+        self.failures.of(plugin, self.ready.clone())
+    }
+
+    /// What was reported since the last call, as plugin and reason.
+    pub(super) fn take_failures(&self) -> Vec<(String, String)> {
+        self.failures.take()
+    }
+
+    /// End what the frontend of `plugin` shows beside its screens, which end by themselves.
+    pub(super) fn stop(&self, plugin: &str, reason: &str) {
+        if let Some(cards) = self.visuals(plugin) {
+            cards.stop(reason);
+        }
+        if let Some(contributors) = self.composer(plugin) {
+            contributors.stop();
+        }
+        if let Ok(status) = self.status.lock()
+            && let Some(reporter) = status.get(plugin)
+        {
+            reporter.stop();
+        }
+        self.ready.request();
     }
 
     /// Set up what the frontend of `plugin` declares.
@@ -59,7 +92,7 @@ impl RemoteFrontends {
         if declaration.reports_status {
             let reporter = super::status::RemoteStatus::start(
                 owner.clone(),
-                plugin.to_owned(),
+                self.reporter(plugin),
                 self.ready.clone(),
                 runtime,
             );
@@ -71,7 +104,7 @@ impl RemoteFrontends {
         if !declaration.composer.is_empty() {
             let contributors = super::composer::RemoteComposer::start(
                 owner.clone(),
-                plugin.to_owned(),
+                self.reporter(plugin),
                 declaration.composer.iter().cloned().collect(),
                 self.ready.clone(),
                 runtime,
@@ -85,7 +118,7 @@ impl RemoteFrontends {
             let (ready, answers) = (self.ready.clone(), self.visual_answers.clone());
             let cards = super::visuals::RemoteVisuals::start(
                 owner.clone(),
-                plugin.to_owned(),
+                self.reporter(plugin),
                 declaration.visuals.clone(),
                 declaration.actions.clone(),
                 move || {
@@ -402,7 +435,7 @@ pub(super) async fn invoke(
     let response = owner
         .invoke(wire::TUI_FRONTEND_CONTRACT, bytes)
         .await
-        .map_err(|_| "selected frontend operation failed; do not replay".to_owned())?;
+        .map_err(|error| super::failures::one_line(&error.message))?;
     wire::Response::decode(operation.as_str(), &response)
         .map_err(|_| "invalid selected frontend response".to_owned())
 }
@@ -538,6 +571,7 @@ impl PortableFrontendAdapter for DynamicFrontendAdapter {
                 owner.clone(),
                 &self.runtime,
                 correlated.clone(),
+                self.remote.reporter(&descriptor.plugin_id),
             ));
             for id in declaration.commands {
                 registry.register_frontend_command(
@@ -563,6 +597,7 @@ impl PortableFrontendAdapter for DynamicFrontendAdapter {
                 registry.register_factory(Box::new(Factory {
                     interaction: interactions.remove(&kind),
                     ready: self.remote.ready.clone(),
+                    failures: self.remote.reporter(&descriptor.plugin_id),
                     kind,
                     owner: owner.clone(),
                     runtime: self.runtime.clone(),
@@ -627,6 +662,7 @@ struct Factory {
     view: Arc<RetainedFrontend>,
     actions: Vec<keymap::KeymapAction>,
     ready: InvalidationSignal,
+    failures: FailureReporter,
 }
 impl PluginTuiSurfaceFactory for Factory {
     fn surface_kind(&self) -> &str {
@@ -657,6 +693,7 @@ impl Factory {
     ) -> PluginTuiSurfaceFuture {
         let owner = self.owner.clone();
         let ready = self.ready.clone();
+        let failures = self.failures.clone();
         let view = Arc::clone(&self.view);
         let runtime = self.runtime.clone();
         let actions = self.actions.clone();
@@ -712,6 +749,7 @@ impl Factory {
                     view: Arc::clone(&view),
                     stopped: Arc::clone(&stopped),
                     ready,
+                    failures,
                 },
                 receive,
                 completed,
@@ -1514,6 +1552,23 @@ struct SurfaceExecution {
     view: Arc<RetainedFrontend>,
     stopped: Arc<AtomicBool>,
     ready: InvalidationSignal,
+    failures: FailureReporter,
+}
+
+/// Tell why a surface closes. One that is gone already failed nobody.
+fn report_closed(failures: &FailureReporter, stopped: &AtomicBool, result: &WorkerResult) {
+    if let Err(error) = result
+        && !stopped.load(Ordering::Acquire)
+    {
+        failures.report(&format!("a screen closed: {error}"));
+    }
+}
+
+/// The answer to an edit of a revision that is not displayed.
+const fn stale_edit() -> wire::Response {
+    wire::Response::Edit(PluginTuiFocusedTextFieldEditResult::rejected(
+        bcode_plugin_sdk::composer::ComposerValidationError::Stale,
+    ))
 }
 
 async fn worker(
@@ -1529,6 +1584,7 @@ async fn worker(
         view,
         stopped,
         ready,
+        failures,
     } = execution;
     let mut viewport = None;
     let mut bindings = wire::Bindings::default();
@@ -1569,6 +1625,7 @@ async fn worker(
             };
             let (result, effects) = deliver_input(&display, request, &mut executor).await;
             let failed = result.is_err();
+            report_closed(&failures, &stopped, &result);
             completion.deliver_correlated(result, effects, 0).await;
             if failed {
                 break;
@@ -1583,13 +1640,7 @@ async fn worker(
                 .validate_displayed(local, 1, *expected_revision)
                 .is_err()
         {
-            completion
-                .deliver(Ok(wire::Response::Edit(
-                    PluginTuiFocusedTextFieldEditResult::rejected(
-                        bcode_plugin_sdk::composer::ComposerValidationError::Stale,
-                    ),
-                )))
-                .await;
+            completion.deliver(Ok(stale_edit())).await;
             continue;
         }
         let (mut result, effects) = execute(&owner, correlated.as_deref(), request).await;
@@ -1608,6 +1659,7 @@ async fn worker(
             continue;
         }
         let failed = result.is_err();
+        report_closed(&failures, &stopped, &result);
         completion
             .deliver_correlated(result, effects, logical_row_offset)
             .await;
@@ -2650,6 +2702,7 @@ impl Commands {
         owner: ProductExtensions,
         runtime: &tokio::runtime::Handle,
         correlated: Option<Arc<CorrelatedFrontend>>,
+        failures: FailureReporter,
     ) -> Self {
         let (jobs, mut receive) = mpsc::channel::<CommandWork>(32);
         let pending = Arc::new(Mutex::new(VecDeque::new()));
@@ -2689,7 +2742,15 @@ impl Commands {
                     told.drain(..excess);
                 }
                 let output = command_text_completions(result, record);
-                let failed = output.iter().any(Result::is_err);
+                let failure = output
+                    .iter()
+                    .find_map(|output| output.as_ref().err().cloned());
+                let failed = failure.is_some();
+                if let Some(error) = failure
+                    && !stop.load(Ordering::Acquire)
+                {
+                    failures.report(&format!("its commands ended: {error}"));
+                }
                 if let Ok(mut pending) = completed.lock() {
                     if pending.len().saturating_add(output.len()) > 128 {
                         pending.extend(output);
@@ -3656,6 +3717,7 @@ mod input_replay_tests {
             let surface = Factory {
                 interaction: None,
                 ready: super::InvalidationSignal::default(),
+                failures: super::FailureReporter::unheard(),
                 correlated: None,
                 binding: None,
                 kind: "recording".to_owned(),

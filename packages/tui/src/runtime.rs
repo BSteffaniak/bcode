@@ -67,6 +67,13 @@ pub async fn run_prepared_plugin_surface<W: Write>(
         .take_plugin_surface_result()
         .filter(|(closed_plugin_id, _)| closed_plugin_id == &plugin_id)
         .and_then(|(_, outcome)| outcome);
+    let failed = bcode_plugin_sdk::tui::portable::SurfaceFailure::from_outcome(outcome.as_ref());
+    if failed.is_some() {
+        return Err(TuiError::PluginService {
+            code: "frontend_failed".to_owned(),
+            message: model.frontend_failure(&plugin_id),
+        });
+    }
     drop(model);
     Ok(outcome)
 }

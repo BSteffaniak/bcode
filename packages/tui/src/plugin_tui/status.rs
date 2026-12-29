@@ -7,6 +7,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use super::failures::FailureReporter;
 use bcode_plugin_sdk::definition::ProductExtensions;
 use bcode_plugin_sdk::tui::{
     PluginTuiSessionState, PluginTuiSessionStatus, PluginTuiStatusReporter, portable as wire,
@@ -82,7 +83,7 @@ impl RemoteStatus {
     /// Start the worker. `ready` tells the frame loop of each answer.
     pub(super) fn start(
         owner: ProductExtensions,
-        plugin_id: String,
+        failures: FailureReporter,
         ready: InvalidationSignal,
         runtime: &tokio::runtime::Handle,
     ) -> Self {
@@ -98,9 +99,16 @@ impl RemoteStatus {
                     super::dynamic::invoke(&owner, wire::Request::ReportStatus { status }).await;
                 // A failed operation is not replayed. The last report stays, and leaving still
                 // takes it back.
-                let Ok(wire::Response::StatusReport { output, leave }) = answer else {
-                    tracing::warn!("the frontend of plugin '{plugin_id}' reports no more");
-                    break;
+                let (output, leave) = match answer {
+                    Ok(wire::Response::StatusReport { output, leave }) => (output, leave),
+                    Ok(_) => {
+                        failures.report("it reports no more status: the answer does not fit");
+                        break;
+                    }
+                    Err(error) => {
+                        failures.report(&format!("it reports no more status: {error}"));
+                        break;
+                    }
                 };
                 let Ok(mut answers) = answered.lock() else {
                     break;
@@ -121,6 +129,19 @@ impl RemoteStatus {
             return;
         };
         self.wanted.send_replace(Some((stay, bounded(status))));
+    }
+
+    /// The frontend ended: take back what it reported.
+    pub(super) fn stop(&self) {
+        if let Ok(mut answers) = self.answers.lock() {
+            // No answer that is on its way counts any more.
+            answers.stay += 1;
+            answers.output = if std::mem::take(&mut answers.shown) {
+                std::mem::take(&mut answers.leave)
+            } else {
+                Vec::new()
+            };
+        }
     }
 
     fn take_answer(&self) -> Vec<u8> {

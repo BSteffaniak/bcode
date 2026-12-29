@@ -13,11 +13,13 @@ pub mod invocation_services;
 mod manifest;
 pub mod nested_service;
 pub use activation_resources::{ActivationResource, ActivationResources};
+pub use extensions::{
+    FRONTEND_ENDED, ProductExtensionDescriptor, ProductExtensionPort, ProductExtensions,
+};
 #[cfg(feature = "tui")]
 pub use extensions::{
     FrontendLeftOutReason, LeftOutFrontend, PortableFrontendAdapter, SelectedProductFrontend,
 };
-pub use extensions::{ProductExtensionDescriptor, ProductExtensionPort, ProductExtensions};
 pub use invocation_services::{InvocationHost, InvocationHostPort};
 #[cfg(test)]
 mod tests;

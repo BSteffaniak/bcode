@@ -24,6 +24,7 @@ use std::hash::{Hash as _, Hasher as _};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use super::failures::FailureReporter;
 use bcode_plugin_sdk::definition::ProductExtensions;
 use bcode_plugin_sdk::tui::portable::{
     self as wire, ContentPositions, RenderedVisual, VisualEvent, VisualEventOutcome, VisualRequest,
@@ -86,7 +87,7 @@ impl RemoteVisuals {
     /// Fails if the thread cannot start.
     pub(super) fn start(
         owner: ProductExtensions,
-        plugin_id: String,
+        failures: FailureReporter,
         adapters: BTreeMap<String, Vec<PluginTuiArtifactReferences>>,
         actions: Vec<KeymapAction>,
         ready: impl Fn() + Send + 'static,
@@ -97,8 +98,13 @@ impl RemoteVisuals {
         Ok(Self {
             adapters,
             actions,
-            cards: Cards::start(plugin_id, RENDER_LIMIT, call, ready, runtime)?,
+            cards: Cards::start(failures, RENDER_LIMIT, call, ready, runtime)?,
         })
+    }
+
+    /// The frontend ended, for `reason`: other routes show its cards from now on.
+    pub(super) fn stop(&self, reason: &str) {
+        self.cards.stop(reason);
     }
 
     /// Whether the frontend has the adapter and still renders.
@@ -412,7 +418,7 @@ impl Cards {
     /// Give the frontend what waits with `call`, one at a time, on a thread of its own. Each may
     /// take `limit`.
     fn start(
-        plugin_id: String,
+        failures: FailureReporter,
         limit: Duration,
         call: impl Fn(wire::Request) -> Answer + Send + 'static,
         ready: impl Fn() + Send + 'static,
@@ -438,9 +444,9 @@ impl Cards {
                 let (answer, answered) = oneshot::channel();
                 let sent = work.send((request, answer)).is_ok();
                 match tokio::time::timeout(limit, answered).await {
-                    Ok(Ok(answer)) if sent => serving.answer(&plugin_id, answer),
-                    Ok(_) => serving.stop(&plugin_id, "its thread ended"),
-                    Err(_) => serving.stop(&plugin_id, "it took too long"),
+                    Ok(Ok(answer)) if sent => serving.answer(&failures, answer),
+                    Ok(_) => serving.fail(&failures, "its thread ended"),
+                    Err(_) => serving.fail(&failures, "it took too long"),
                 }
                 ready();
             }
@@ -534,7 +540,7 @@ impl Cards {
     }
 
     /// Take the answer to what is with the frontend.
-    fn answer(&self, plugin_id: &str, answer: Answer) {
+    fn answer(&self, failures: &FailureReporter, answer: Answer) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
@@ -558,24 +564,32 @@ impl Cards {
             }
             None => None,
         };
-        let failures = state.failures;
+        let repeatedly = state.failures >= MAX_FAILURES;
         drop(state);
-        if failures >= MAX_FAILURES {
-            self.stop(plugin_id, "it failed repeatedly");
+        if repeatedly {
+            self.fail(failures, "it failed repeatedly");
         } else if let Some(error) = error
             && !warned
         {
-            tracing::warn!("the frontend of plugin '{plugin_id}' failed on a card: {error}");
+            let plugin = failures.plugin();
+            tracing::warn!("the frontend of plugin '{plugin}' failed on a card: {error}");
         }
     }
 
-    /// Render no more, and say why.
-    fn stop(&self, plugin_id: &str, reason: &str) {
+    /// Render no more, and tell why.
+    fn fail(&self, failures: &FailureReporter, reason: &str) {
+        if self.stop(reason) {
+            failures.report(&format!("it shows no more cards: {reason}"));
+        }
+    }
+
+    /// Render no more, for `reason`. Returns whether it did until now.
+    fn stop(&self, reason: &str) -> bool {
         let Ok(mut state) = self.state.lock() else {
-            return;
+            return false;
         };
         if std::mem::replace(&mut state.stopped, true) {
-            return;
+            return false;
         }
         let state = &mut *state;
         let first = std::mem::take(&mut state.first);
@@ -595,7 +609,7 @@ impl Cards {
             .answered
             .extend(cards.into_values().map(|card| card.invocation));
         state.waiting.clear();
-        tracing::warn!("the frontend of plugin '{plugin_id}' shows no more cards: {reason}");
+        true
     }
 
     fn take_answered(&self) -> BTreeSet<String> {

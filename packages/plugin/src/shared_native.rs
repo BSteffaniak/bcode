@@ -387,6 +387,7 @@ impl SharedNative {
     /// Settle an operation from an asynchronous caller without blocking its
     /// thread. The settlement runs to acknowledgement on the selected reactor,
     /// so dropping this observer never strands an unacknowledged outcome.
+    /// An error of the plugin is an outcome like any other.
     async fn settle_async(
         &self,
         id: u64,
@@ -404,7 +405,7 @@ impl SharedNative {
                     "native settlement task did not complete".to_owned(),
                 ))
             });
-        self.settled(plugin_id, settled)
+        settled.map_err(|failure| self.settle_failure(plugin_id, &failure))
     }
 
     fn settled(
@@ -485,6 +486,16 @@ impl SharedNative {
             ledger.failed(stage, details);
         }
         error(plugin_id, stage)
+    }
+
+    /// The plugin's error for an extension operation. A terminal frontend can say that it ended.
+    fn extension_error(&self, code: i32, message: String) -> bmux_plugin_sdk::PluginCommandError {
+        if code == bcode_plugin_sdk::definition::FRONTEND_ENDED
+            && self.role() == bmux_plugin_sdk::definition::ComponentRole::Frontend
+        {
+            self.record_failure(&self.host.native.plugin_id, "frontend_ended", &message);
+        }
+        bmux_plugin_sdk::PluginCommandError::new(code, message)
     }
 
     /// How many of the next attempts to start the worker that forwards cancellations fail.
@@ -1137,6 +1148,7 @@ impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedNative {
                 )
             })? {
                 NativeOutcome::Bytes(bytes) => Ok(bytes),
+                NativeOutcome::Error { code, message } => Err(self.extension_error(code, message)),
                 _ => Err(bmux_plugin_sdk::PluginCommandError::failed(
                     "unexpected selected extension outcome",
                 )),
@@ -1153,6 +1165,13 @@ impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedNative {
     ) -> bmux_plugin_sdk::definition::PluginResult<bcode_plugin_sdk::definition::ActivationResources>
     {
         self.active_resources()
+    }
+    fn failure(&self) -> Option<String> {
+        let failure = {
+            let ledger = self.lifecycle.lock().ok()?;
+            (ledger.phase == Phase::CleanupRequired).then(|| ledger.failures.first().cloned())??
+        };
+        Some(super::failure_reason(&failure))
     }
     fn ensure_active(&self) -> bmux_plugin_sdk::definition::PluginResult<()> {
         let ledger = self.lifecycle.lock().map_err(|_| {
@@ -1218,6 +1237,7 @@ impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedNative {
                     )
                 })? {
                 NativeOutcome::Bytes(bytes) => Ok(bytes),
+                NativeOutcome::Error { code, message } => Err(self.extension_error(code, message)),
                 _ => Err(bmux_plugin_sdk::PluginCommandError::failed(
                     "unexpected native extension outcome",
                 )),

@@ -1313,6 +1313,13 @@ impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedInstance {
         drop(state);
         Ok(resources)
     }
+    fn failure(&self) -> Option<String> {
+        let failure = {
+            let state = self.state.lock().ok()?;
+            (state.phase == Phase::CleanupRequired).then(|| state.failures.first().cloned())??
+        };
+        Some(super::failure_reason(&failure))
+    }
     fn ensure_active(&self) -> bmux_plugin_sdk::definition::PluginResult<()> {
         let state = self.state.lock().map_err(|_| {
             bmux_plugin_sdk::PluginCommandError::unavailable("selected owner state poisoned")

@@ -277,6 +277,16 @@ impl OrderedPresentationQueue {
     }
 }
 
+/// What the terminal shows, as far as the presenter knows.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum TerminalContents {
+    /// The last presented frame.
+    #[default]
+    Presented,
+    /// Anything: something else than the presenter may have written on it.
+    Unknown,
+}
+
 ///
 /// Presentation caches and nested screen state remain Bcode-owned. This model deliberately does
 /// not expose Bcode types through BMUX contracts.
@@ -307,6 +317,8 @@ pub struct BcodeRuntimeModel {
     pub invalidation: super::invalidation::UiInvalidation,
     /// Generic terminal-space damage selected by Bcode for the next presentation.
     presentation_damage: bmux_tui::damage::Damage,
+    /// What the terminal shows now, as far as the presenter knows.
+    terminal_contents: TerminalContents,
     /// A composer edit since the last presentation repaints the composer region alone
     /// (F5, D6). Kept until a frame presents it, so later updates cannot drop the region.
     composer_damage: ComposerDamage,
@@ -1662,6 +1674,7 @@ impl BcodeRuntimeModel {
             ordered_notes: OrderedPresentationQueue::default(),
             invalidation: super::invalidation::UiInvalidation::Full,
             presentation_damage: bmux_tui::damage::Damage::Full,
+            terminal_contents: TerminalContents::Presented,
             committed_hits: bmux_tui::hit::HitMap::default(),
             monitor_press: None,
             panel_hover_redraw: false,
@@ -1806,6 +1819,18 @@ impl BcodeRuntimeModel {
     ) {
         self.queue_plugin_surface(plugin_id, surface);
         self.exit_after_plugin_surface = true;
+    }
+
+    /// Why the frontend of `plugin_id` failed, of all that the user was told.
+    pub fn frontend_failure(&self, plugin_id: &str) -> String {
+        self.chat
+            .app
+            .plugin_presentation()
+            .and_then(|plugins| plugins.frontend_failure(plugin_id))
+            .map_or_else(
+                || format!("the terminal frontend of plugin '{plugin_id}' failed"),
+                |failure| failure.to_string(),
+            )
     }
 
     /// Take the close result produced by a standalone plugin surface.
@@ -4770,6 +4795,29 @@ impl BcodeRuntimeModel {
         })
     }
 
+    /// Say which plugin's frontend failed, and why. The chat goes on without it.
+    fn tell_frontend_failures(&mut self) {
+        // The view of a session that is still opening may be discarded, with its notices.
+        if self.chat.opening_session_id().is_some() {
+            return;
+        }
+        let Some(plugins) = self.chat.app.shared_plugin_presentation() else {
+            return;
+        };
+        for failure in plugins.take_frontend_failures() {
+            self.chat
+                .app
+                .push_ephemeral_system_plain(failure.to_string());
+            // What it showed may be anywhere, and a library writes why it panicked to standard
+            // error, over the screen.
+            self.terminal_contents = TerminalContents::Unknown;
+            self.invalidation = self
+                .invalidation
+                .merge(super::invalidation::UiInvalidation::Structural);
+            self.presentation_damage = bmux_tui::damage::Damage::Full;
+        }
+    }
+
     /// Let what waits for a dynamically loaded frontend take its answers. The composer and the
     /// status report take theirs with each update. Returns what the open question made of its
     /// own, and an event that it was given and turned out to ignore.
@@ -5346,7 +5394,8 @@ fn present_root_frame<W: std::io::Write>(
         let _ = terminal.write_control(bmux_tui::capabilities::TerminalColorReport::QUERY);
     }
     let depth = super::theme::terminal_color_depth(program.chat.app.tui_config().color_depth);
-    if terminal.color_depth() != depth {
+    let overwritten = std::mem::take(&mut program.terminal_contents) == TerminalContents::Unknown;
+    if terminal.color_depth() != depth || overwritten {
         // A backend reset invalidates retained display exactly like a presenter reset.
         if let Some(presentation) = program.chat.app.plugin_presentation() {
             presentation.fail_retained_display();
@@ -6993,6 +7042,7 @@ impl BcodeRuntimeModel {
                 .invalidation
                 .merge(super::invalidation::UiInvalidation::Structural);
         }
+        self.tell_frontend_failures();
         let transcript_invalidation = self.flush_transcript();
         self.invalidation = self.invalidation.merge(transcript_invalidation);
         let agent = self.transcript_host.engine().external_agent();

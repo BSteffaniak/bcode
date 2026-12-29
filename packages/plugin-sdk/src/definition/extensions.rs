@@ -89,6 +89,10 @@ pub struct ProductExtensionDescriptor {
     pub native_frontend: bool,
 }
 
+/// The error code of every operation of a frontend that cannot go on, such as after a panic. The
+/// host then ends the frontend, and tells the user the message.
+pub const FRONTEND_ENDED: i32 = 70;
+
 /// A plugin's terminal frontend that a host must not run, and why.
 #[cfg(feature = "tui")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,6 +320,10 @@ pub trait ProductExtensionPort: Send + Sync {
     /// # Errors
     /// Returns an error for inactive, closing, stale or incompatible components.
     fn ensure_active(&self) -> PluginResult<()>;
+    /// Why the component ended by itself, such as with a panic, if it did.
+    fn failure(&self) -> Option<String> {
+        None
+    }
     /// Obtain a separately negotiated retained product host session capability.
     ///
     /// # Errors
@@ -443,6 +451,11 @@ impl ProductExtensions {
     /// Returns owner admission failure; no bundled substitute is selected.
     pub fn ensure_active(&self) -> PluginResult<()> {
         self.port.ensure_active()
+    }
+    /// Why the selected component ended by itself, such as with a panic, if it did.
+    #[must_use]
+    pub fn failure(&self) -> Option<String> {
+        self.port.failure()
     }
     /// Inspect exact contracts on the selected instance without activating another.
     ///

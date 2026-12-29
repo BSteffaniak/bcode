@@ -776,6 +776,7 @@ fn author(factory: fn() -> PluginTuiRegistry) -> AuthorFrontend {
         closed: AtomicBool::new(false),
         executor: RetainedExecutor::starting_with(AuthorExecutor::new),
         tasks: Arc::new(AuthorTasks::new()),
+        panicked: std::sync::OnceLock::new(),
         retained_session: std::sync::Mutex::new(None),
         callbacks: std::sync::Mutex::new(None),
         recovery_session: std::sync::Mutex::new(None),

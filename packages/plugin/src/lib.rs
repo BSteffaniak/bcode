@@ -6728,6 +6728,19 @@ mod invocation_service_tests;
 #[cfg(test)]
 mod service_config_view_tests;
 
+/// The reason in a recorded failure `stage: details`, for the user.
+fn failure_reason(failure: &str) -> String {
+    let details = failure
+        .split_once(": ")
+        .map_or(failure, |(_, details)| details);
+    // The library's boundary tells of a panic only with a status.
+    if details.ends_with(&format!("status {}", bmux_plugin_sdk::abi::PANICKED)) {
+        "it panicked".to_owned()
+    } else {
+        details.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

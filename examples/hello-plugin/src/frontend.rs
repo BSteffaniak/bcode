@@ -36,6 +36,7 @@ pub fn registry() -> PluginTuiRegistry {
     let mut registry = PluginTuiRegistry::default();
     registry.register_factory(Box::new(ProbeFactory));
     registry.register_factory(Box::new(DaemonFactory));
+    registry.register_factory(Box::new(FailingFactory));
     registry.register_visual_adapter(
         ["hello-shell-request-card", "hello-shell-card"],
         Box::new(ShellCard),
@@ -268,6 +269,50 @@ impl PluginTuiSurface for DaemonAnswer {
     }
     fn handle_event(&mut self, _event: &Event, _host: &dyn PluginTuiHost) -> PluginTuiAction {
         PluginTuiAction::None
+    }
+}
+
+/// A screen that panics where its options say: in `open`, or once it is open with the key `!` in
+/// the `event` or in a `task`.
+struct FailingFactory;
+impl PluginTuiSurfaceFactory for FailingFactory {
+    fn surface_kind(&self) -> &'static str {
+        "hello-failing"
+    }
+    fn open(&self, request: PluginTuiSurfaceOpenRequest) -> PluginTuiSurfaceFuture {
+        Box::pin(async move {
+            let place = request.options.as_str().unwrap_or_default().to_owned();
+            assert_ne!(place, "open", "hello fails to open");
+            Ok(Box::new(Failing(place)) as BoxedPluginTuiSurface)
+        })
+    }
+}
+struct Failing(String);
+impl PluginTuiSurface for Failing {
+    fn id(&self) -> &'static str {
+        "hello-failing"
+    }
+    fn title(&self) -> &'static str {
+        "Hello failing"
+    }
+    fn preferred_height(&mut self, _width: u16) -> u16 {
+        1
+    }
+    fn render(&mut self, area: Rect, frame: &mut PaintCx<'_, '_>) {
+        let row = LocalRect::new(i32::from(area.x), i64::from(area.y), area.width, 1);
+        frame.write_line(row, &Line::from("press ! to fail"));
+    }
+    fn handle_event(&mut self, event: &Event, host: &dyn PluginTuiHost) -> PluginTuiAction {
+        let Event::Key(KeyStroke {
+            key: KeyCode::Char('!'),
+            ..
+        }) = event
+        else {
+            return PluginTuiAction::None;
+        };
+        assert_ne!(self.0, "event", "hello fails on a key");
+        host.spawn(Box::pin(async { panic!("hello fails in a task") }));
+        PluginTuiAction::Redraw
     }
 }
 

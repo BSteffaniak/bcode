@@ -46,13 +46,14 @@ impl AuthorFrontend {
         Box::pin(async move {
             let request = settlement::Request::decode_call(&payload)
                 .map_err(|_| failure("invalid optional frontend settlement call"))?;
+            self.ensure_running()?;
             let retained = self.capture_settlement_session(&call)?;
             let executor = self.executor.get().map_err(|message| failure(&message))?;
             let execution = self.dispatch_settlement(request, retained);
             tokio::pin!(execution);
             let response = std::future::poll_fn(|cx| {
                 let _entered = executor.context.enter();
-                std::future::Future::poll(execution.as_mut(), cx)
+                self.end_if_it_panics(|| std::future::Future::poll(execution.as_mut(), cx))
             })
             .await?;
             let bytes = response.frame()?;

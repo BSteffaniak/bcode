@@ -633,3 +633,177 @@ mod connections {
         }
     }
 }
+
+mod failures {
+    use super::*;
+    use crate::root_program::{BcodeRuntimeMessage, BcodeRuntimeModel, review_test_model};
+    use crate::status_report::tests::{Listener, frame};
+    use bcode_plugin_sdk::composer::ComposerDocument;
+    use bmux_tui::terminal::Terminal;
+    use bmux_tui_runtime::Program as _;
+    use std::time::Duration;
+
+    struct Chat<'a> {
+        model: BcodeRuntimeModel,
+        terminal: Terminal<&'a mut Listener>,
+        written: String,
+    }
+
+    impl<'a> Chat<'a> {
+        fn new(listener: &'a mut Listener, presentation: &Arc<PluginTuiPresentation>) -> Self {
+            let mut model = review_test_model(bcode_session_models::SessionId::new(), &[]);
+            model
+                .chat
+                .app
+                .set_plugin_presentation(Arc::clone(presentation));
+            let area = bmux_tui::geometry::Rect::new(0, 0, 160, 40);
+            Self {
+                model,
+                terminal: Terminal::new(listener, area),
+                written: String::new(),
+            }
+        }
+
+        fn update(&mut self, message: BcodeRuntimeMessage) {
+            self.model
+                .update(bmux_tui_runtime::RuntimeEvent::Message(message))
+                .expect("the chat goes on");
+        }
+
+        fn key(&mut self, key: &str) {
+            let stroke = bmux_keyboard::parse_key_stroke(key).unwrap();
+            self.model
+                .update(bmux_tui_runtime::RuntimeEvent::Terminal(
+                    bmux_tui::event::Event::Key(stroke),
+                ))
+                .expect("the chat goes on");
+        }
+
+        /// Run the chat until `done`.
+        async fn until(&mut self, what: &str, done: fn(&Self) -> bool) {
+            let run = async {
+                loop {
+                    self.update(BcodeRuntimeMessage::FrontendReady);
+                    self.update(BcodeRuntimeMessage::PluginSurfaceInvalidated);
+                    let output = frame(&mut self.model, &mut self.terminal);
+                    self.written.push_str(&output);
+                    if done(self) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let finished = tokio::time::timeout(Duration::from_secs(20), run).await;
+            assert!(finished.is_ok(), "{what}; told: {:?}", self.told());
+        }
+
+        fn shows(&self, text: &str) -> bool {
+            let buffer = self.terminal.retained_buffer();
+            buffer.is_some_and(|buffer| {
+                let cells = buffer.cells().iter();
+                let cells = cells.map(|cell| cell.symbol.as_str()).collect::<String>();
+                cells.contains(text)
+            })
+        }
+
+        fn told(&self) -> Vec<String> {
+            self.model
+                .chat
+                .app
+                .ephemeral_notices()
+                .map(|notice| notice.text().to_owned())
+                .collect()
+        }
+    }
+
+    fn failing(place: &str) -> PluginTuiSurfaceOpenRequest {
+        PluginTuiSurfaceOpenRequest {
+            options: serde_json::json!(place),
+            ..probe_request()
+        }
+    }
+
+    /// Whatever a frontend panics in, the chat closes what the plugin shows, says why, and goes
+    /// on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_frontend_that_panics_costs_the_chat_its_screens_only() {
+        for (place, why) in [
+            (
+                "open",
+                "it panicked: assertion `left != right` failed: hello fails to open",
+            ),
+            (
+                "event",
+                "it panicked: assertion `left != right` failed: hello fails on a key",
+            ),
+            ("task", "a task of it panicked: hello fails in a task"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let presentation = Arc::new(hello(true, root.path()).await);
+            let mut listener = Listener::default();
+            let mut chat = Chat::new(&mut listener, &presentation);
+            chat.until("the status is reported", |chat| {
+                chat.written.contains("7770;hello;idle")
+            })
+            .await;
+
+            let opened = presentation
+                .open_surface_kind("hello-failing", failing(place))
+                .await;
+            if place == "open" {
+                let error = opened.map(|_| ()).unwrap_err().to_string();
+                assert!(error.contains(why), "{error}");
+            } else {
+                chat.model
+                    .loop_state
+                    .queue_root_plugin_surface_over_session(HELLO, opened.unwrap(), None);
+                chat.until("the screen opens", |chat| chat.shows("press ! to fail"))
+                    .await;
+                chat.key("!");
+            }
+            chat.until("the user is told", |chat| {
+                !chat.told().is_empty() && !chat.model.loop_state.has_root_plugin_surface()
+            })
+            .await;
+            let [told] = chat.told().try_into().unwrap();
+            assert!(
+                told.starts_with(&format!(
+                    "the terminal frontend of plugin '{HELLO}' stopped: {why}"
+                )),
+                "{told}"
+            );
+
+            // Nothing of the plugin is left: its status, its contributor and its screens.
+            chat.until("the status is taken back", |chat| {
+                chat.written.contains("7770;hello;left")
+            })
+            .await;
+            assert_eq!(
+                presentation.activate_composer(&ComposerDocument {
+                    document_id: "draft".to_owned(),
+                    revision: 0,
+                    text: "%he".to_owned(),
+                    cursor: 3,
+                    selection: None,
+                }),
+                super::super::super::composer::ComposerActivationState::None
+            );
+            let again = presentation
+                .open_surface_kind("hello-failing", failing("later"))
+                .await;
+            let again = again.map(|_| ()).unwrap_err().to_string();
+            assert!(again.contains(why), "{again}");
+
+            // The chat takes what is typed, and tells nothing twice.
+            for key in ["h", "i"] {
+                chat.key(key);
+            }
+            chat.until("the chat shows what is typed", |chat| chat.shows("hi"))
+                .await;
+            assert_eq!(chat.model.chat.app.composer().text(), "hi");
+            assert_eq!(chat.told().len(), 1);
+            drop(chat);
+            drop(presentation);
+        }
+    }
+}

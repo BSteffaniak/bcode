@@ -358,7 +358,9 @@ fn retained_image_frame_uses_authoritative_configure_path() {
     let (view, _) = frontend();
     let resource = publish(&view);
     let presentation = crate::plugin_tui::fixture::presentation(&[]);
-    presentation.retain_frontend(Arc::clone(&view)).unwrap();
+    presentation
+        .retain_frontend("test.frontend", Arc::clone(&view))
+        .unwrap();
     presentation.begin_retained_display();
     let host = bmux_tui::presentation::PresentationState::new(Rect::new(0, 0, 12, 6));
     let mut prepared = host

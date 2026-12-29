@@ -68,6 +68,11 @@ The TUI takes a plugin's frontend from where its backend comes from: a bundled p
 
 A frontend that does not load or does not fit is never run. The TUI leaves out only that frontend, while the plugin's backend and all other frontends work on, and the TUI says once which one it is and why.
 
+A frontend that panics, in an operation or in a task that it gave the host, runs no more. Its screens
+close, its cards and status show as they would without the plugin, and a notice names the plugin and
+the reason. The chat and all other frontends go on. The frontend is loaded again when Bcode starts
+again.
+
 ## Live terminal viewport control
 
 Native TUI visual adapters may propose invocation input through `viewport_input`.

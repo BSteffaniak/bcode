@@ -2,6 +2,7 @@
 
 use super::effects::TuiEffect;
 use super::session_flow::ActiveChat;
+use bcode_plugin_sdk::tui::portable::SurfaceFailure;
 
 fn insert_surface_session_id(
     map: &mut serde_json::Map<String, serde_json::Value>,
@@ -73,6 +74,20 @@ pub fn apply_plugin_surface_outcome(
     let Some(outcome) = outcome else {
         return;
     };
+    if let Some(failure) = SurfaceFailure::from_outcome(Some(&outcome)) {
+        let reason = match failure {
+            // A notice says why.
+            SurfaceFailure::FrontendUnavailable => "its terminal frontend failed",
+            SurfaceFailure::FrontendInputReplayExhausted { .. }
+            | SurfaceFailure::FrontendInputBacklogExceeded { .. } => {
+                "it was too slow for the input"
+            }
+        };
+        chat.app.set_status(format!(
+            "the screen of plugin '{plugin_id}' closed: {reason}"
+        ));
+        return;
+    }
     let Ok(outcome) =
         serde_json::from_value::<bcode_plugin_sdk::tui::PluginTuiSurfaceOutcome>(outcome)
     else {

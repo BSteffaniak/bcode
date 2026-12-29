@@ -1,3 +1,4 @@
+use super::super::failures::FailureReports;
 use super::*;
 use bcode_plugin_sdk::tui::{
     PluginTuiDiffLayout, PluginTuiSelectionCell, PluginTuiSelectionRow, PluginTuiVisualProjection,
@@ -10,6 +11,8 @@ struct Frontend {
     asked: tokio::sync::mpsc::UnboundedReceiver<String>,
     answers: mpsc::Sender<Answer>,
     ready: Arc<Notify>,
+    /// What the user is told.
+    failures: FailureReports,
 }
 
 impl Frontend {
@@ -18,6 +21,7 @@ impl Frontend {
         let (answers, answer) = mpsc::channel::<Answer>();
         let ready = Arc::new(Notify::new());
         let told = Arc::clone(&ready);
+        let failures = FailureReports::default();
         let call = move |request: wire::Request| {
             let _ = asking.send(match request {
                 wire::Request::RenderVisual(card) => {
@@ -31,7 +35,10 @@ impl Frontend {
             answer.recv().unwrap_or_else(|_| Err("gone".to_owned()))
         };
         let cards = Cards::start(
-            "test.cards".to_owned(),
+            failures.of(
+                "test.cards",
+                bmux_tui_runtime::InvalidationSignal::default(),
+            ),
             limit,
             call,
             move || told.notify_one(),
@@ -43,6 +50,7 @@ impl Frontend {
             asked,
             answers,
             ready,
+            failures,
         }
     }
 
@@ -242,9 +250,13 @@ async fn a_frontend_that_only_fails_stops_and_says_so_once() {
     assert!(answered(&frontend.cards).contains(&"shown".to_owned()));
     assert_eq!(frontend.show("shown", "shown", 20), "declined");
     let warnings = std::mem::take(&mut *warnings.lock().unwrap());
-    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("test.cards") && warnings[0].contains("stopped"));
-    assert!(warnings[1].contains("no more cards"));
+    let told = (
+        "test.cards".to_owned(),
+        "it shows no more cards: it failed repeatedly".to_owned(),
+    );
+    assert_eq!(frontend.failures.take(), [told]);
 }
 
 #[tokio::test]
