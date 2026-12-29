@@ -189,6 +189,8 @@ pub struct Record {
     /// The sign-ins of which the user allowed this machine a copy, and those of which they did not.
     pub may_copy: BTreeSet<String>,
     pub no_copy: BTreeSet<String>,
+    /// The sign-ins that the user did not want to make on the machine itself when they were asked.
+    pub not_there: BTreeSet<String>,
     /// The sign-ins that only setting it up would bring, which the user was told once.
     pub told_to_set_up: BTreeSet<String>,
     /// It is off until a usage limit is reset.

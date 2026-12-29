@@ -2,6 +2,7 @@
 use super::{
     found::{All, Found},
     rules::{Choice, Rule, Way, choose, gives_nothing, settle},
+    there,
 };
 use crate::{
     config::MachinesConfig,
@@ -25,7 +26,7 @@ pub struct Planned {
 pub enum Fix {
     /// Run a command on this computer.
     Here(String),
-    /// Run a command on the machine.
+    /// Sign in on the machine itself, by the name of the sign-in.
     There(String),
     /// Take a copy, though copies of it end each other. Only the user can want that.
     Copy(String),
@@ -36,8 +37,7 @@ impl Fix {
     pub fn command(&self, machine: &str) -> String {
         match self {
             Self::Here(command) => command.clone(),
-            // It has a terminal there.
-            Self::There(command) => format!("bcode machine run {machine} {command}"),
+            Self::There(name) => there::command(machine, name),
             Self::Copy(name) => format!("bcode machine setup {machine} --sign-in {name}=copy"),
         }
     }
@@ -160,8 +160,8 @@ fn fix_of(
     here: Option<String>,
     may_copy: bool,
 ) -> Option<Fix> {
-    if let Some(there) = &told.sign_in_there {
-        return Some(Fix::There(there.clone()));
+    if told.sign_in_there.is_some() {
+        return Some(Fix::There(told.name.clone()));
     }
     if told.state != SignInState::SignedIn {
         return told.sign_in.clone().or(here).map(Fix::Here);

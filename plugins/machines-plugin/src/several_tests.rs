@@ -15,13 +15,20 @@ pub async fn does_with(settings: &Settings, fakes: &Fakes, words: &[&str]) -> Re
 
 /// The exit status.
 pub async fn exits_with(settings: &Settings, fakes: &Fakes, words: &[&str]) -> Result<u8, String> {
+    exits_on(&fakes.providers(), settings, words).await
+}
+
+pub async fn exits_on(
+    providers: &Providers<'_>,
+    settings: &Settings,
+    words: &[&str],
+) -> Result<u8, String> {
     let words = std::iter::once("machine").chain(words.iter().copied());
     let cli = Cli::try_parse_from(words).expect("command");
     let client = BcodeClient::default_endpoint_without_runtime_context();
-    let providers = fakes.providers();
     providers.mean_only(cli.machine_id);
     let command = cli.command.expect("command");
-    run_with(&client, &providers, settings, command).await
+    run_with(&client, providers, settings, command).await
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -10,6 +10,7 @@ use crate::{
     },
     record::Called,
     service, short,
+    sign_ins::there::ToOffer,
 };
 use bcode_broker_models::{
     BrokerEndRequest, BrokerGrantRequest, BrokerRenamedRequest, BrokerRoute, BrokerView,
@@ -25,10 +26,10 @@ use bcode_machine_models::{
     RenameRequest, Room, RoomRequest, SignInPage, SignInRequest, SizeList, SizedResult, SizedStart,
     SizesRequest, Snapshot, SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest,
     StartRequest, StartResult, account::client as account_api, actions::client as actions_api,
-    agent, allowances, attempts, care::client as care_api, contract, contract::client as api,
-    credential, entries, identity, kind, looks, notices, offers, offers::client as offers_api,
-    projects, reclaim, resize, room, sign_in, sign_in_page, sizes, sleep,
-    snapshots::client as snapshots_api, spending_limit, starting,
+    agent, agent_check, allowances, attempts, care::client as care_api, contract,
+    contract::client as api, credential, entries, identity, kind, looks, notices, offers,
+    offers::client as offers_api, projects, reclaim, resize, room, sign_in, sign_in_page, sizes,
+    sleep, snapshots::client as snapshots_api, spending_limit, starting,
 };
 use bcode_plugin_sdk::{ServiceError, ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::TypedServiceEndpoint;
@@ -109,6 +110,8 @@ pub struct Providers<'a> {
     broker: Option<String>,
     /// The plugins that have sign-ins of agents.
     sign_ins: Vec<String>,
+    /// Those that know whether somebody is signed in on a machine itself.
+    checks: Vec<String>,
     /// How long one may take to list its machines.
     pub list_limit: Duration,
     /// By plugin, those of providers that were asked before or may be asked.
@@ -117,6 +120,8 @@ pub struct Providers<'a> {
     only: Mutex<Option<String>>,
     /// Whether somebody is there who can sign in when only that is missing, or answer a question.
     pub lets_sign_in: bool,
+    /// Whether the command offers the sign-ins of agents that are made on a machine itself.
+    pub offers_there: bool,
     /// Why a sign-in failed, by plugin. It is tried once, and one at a time has the terminal.
     failed: tokio::sync::Mutex<BTreeMap<String, String>>,
 }
@@ -145,7 +150,7 @@ type Plugin = (String, BTreeSet<String>);
 impl<'a> Providers<'a> {
     pub fn new(host: &'a dyn Host, plugins: impl IntoIterator<Item = Plugin>) -> Self {
         let (mut of_machines, mut credentials, mut sign_ins) = (Vec::new(), Vec::new(), Vec::new());
-        let mut broker = None;
+        let (mut broker, mut checks) = (None, Vec::new());
         for (plugin_id, serves) in plugins {
             if serves.contains(credential::INTERFACE_ID_STR) {
                 credentials.push(plugin_id.clone());
@@ -157,6 +162,9 @@ impl<'a> Providers<'a> {
             if serves.contains(agent::INTERFACE_ID_STR) {
                 sign_ins.push(plugin_id.clone());
             }
+            if serves.contains(agent_check::INTERFACE_ID_STR) {
+                checks.push(plugin_id.clone());
+            }
             if serves.contains(contract::INTERFACE_ID_STR) {
                 of_machines.push(((plugin_id, serves), Asked::default()));
             }
@@ -167,10 +175,12 @@ impl<'a> Providers<'a> {
             credentials,
             broker,
             sign_ins,
+            checks,
             list_limit: LIST_LIMIT,
             channels: BTreeMap::new(),
             only: Mutex::default(),
             lets_sign_in: false,
+            offers_there: false,
             failed: tokio::sync::Mutex::default(),
         }
     }
@@ -183,6 +193,7 @@ impl<'a> Providers<'a> {
             credentials: self.credentials.clone(),
             broker: self.broker.clone(),
             sign_ins: self.sign_ins.clone(),
+            checks: self.checks.clone(),
             ..Self::new(self.host, plugins)
         }
     }
@@ -344,6 +355,8 @@ impl<'a> Providers<'a> {
                 is_described: info.is_ok(),
                 host: self.host,
                 sign_ins: self.sign_ins.clone(),
+                checks: self.checks.clone(),
+                to_offer: self.offers_there.then(Mutex::default),
                 plugin_id: plugin_id.to_owned(),
                 // One that cannot even say this must not stop the others.
                 info: info.map_or_else(
@@ -462,6 +475,11 @@ pub struct Provider<'a> {
     host: &'a dyn Host,
     /// The plugins that have sign-ins of agents, for its machines.
     sign_ins: Vec<String>,
+    /// Those of them that know whether somebody is signed in on a machine itself.
+    checks: Vec<String>,
+    /// By the identifier of a machine and their names, the sign-ins that nobody made there yet and
+    /// that are offered once it is up to date. Absent when the command offers none.
+    to_offer: Option<Mutex<BTreeMap<String, BTreeMap<String, ToOffer>>>>,
     plugin_id: String,
     /// The plugin that knows the user's own broker.
     broker: Option<String>,
@@ -504,6 +522,35 @@ impl Provider<'_> {
     /// The plugins that have sign-ins of agents, with what reaches them.
     pub fn sign_ins(&self) -> (&dyn Host, &[String]) {
         (self.host, &self.sign_ins)
+    }
+
+    /// Whether this plugin knows if somebody is signed in on a machine itself.
+    pub fn has_checks(&self, plugin_id: &str) -> bool {
+        self.checks.iter().any(|one| one == plugin_id)
+    }
+
+    /// Whether sign-ins that are made on its machines are offered now: somebody is there, and the
+    /// machines can show them a terminal.
+    pub fn offers_there(&self) -> bool {
+        self.to_offer.is_some() && self.gives_terminals().is_ok()
+    }
+
+    /// Have a sign-in offered once this machine is up to date.
+    pub fn offer_later(&self, machine: &str, one: ToOffer) {
+        let Some(all) = &self.to_offer else {
+            return;
+        };
+        let name = one.found.told.name.clone();
+        let mut all = all.lock().unwrap_or_else(PoisonError::into_inner);
+        all.entry(machine.to_owned()).or_default().insert(name, one);
+    }
+
+    /// What is to be offered for this machine, once.
+    pub fn take_to_offer(&self, machine: &str) -> BTreeMap<String, ToOffer> {
+        let all = self.to_offer.as_ref();
+        let all = all.map(|all| all.lock().unwrap_or_else(PoisonError::into_inner));
+        all.and_then(|mut all| all.remove(machine))
+            .unwrap_or_default()
     }
 
     pub fn plugin_id(&self) -> &str {

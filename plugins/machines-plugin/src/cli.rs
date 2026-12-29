@@ -41,6 +41,7 @@ use crate::{
         bring::{Bringing, where_to},
         consent, found, older,
         rules::{self, ChosenWays, Way, chosen_ways, gives_nothing},
+        there,
     },
     sizing::{self, Sizer},
     stores, talk,
@@ -63,6 +64,7 @@ use std::{
     fmt::Write as _,
     io::IsTerminal as _,
     path::{Path, PathBuf},
+    process::Stdio,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::oneshot;
@@ -269,6 +271,15 @@ enum Operation {
         /// Do not ask, should the provider say that something is lost with it.
         #[arg(long, short)]
         yes: bool,
+    },
+    /// Sign in with an agent on a machine itself, in this terminal.
+    ///
+    /// For the few sign-ins that cannot be brought there, once for each machine. `create`, `task`,
+    /// `open` and `setup` offer it by themselves.
+    SignIn {
+        name: String,
+        /// The agent, such as `codex`, or the sign-in as `bcode accounts` shows it.
+        agent: String,
     },
     /// Let a provider's service stop by itself what would cost money, where it can.
     ///
@@ -916,6 +927,7 @@ async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> 
         std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
         placement::is_agent(),
     );
+    providers.offers_there = providers.lets_sign_in && offers_there(&command);
     if let Operation::Queue(QueueOptions {
         command: Some(Queue::Release { name }),
         ..
@@ -943,6 +955,14 @@ async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> 
 /// terminal, but nobody asked for that sign-in, which may make lasting tokens.
 const fn may_sign_in(has_terminal: bool, is_agent: bool) -> bool {
     has_terminal && !is_agent
+}
+
+/// Whether a command ends with [`there::offer`] for the machine that it brings up to date.
+const fn offers_there(command: &Operation) -> bool {
+    matches!(
+        command,
+        Operation::Create(_) | Operation::Task(_) | Operation::Open(_) | Operation::Setup(_)
+    )
 }
 
 /// The settings for a command. One that uses none also goes on when they cannot be used, and says so:
@@ -986,6 +1006,7 @@ const fn uses_settings(command: &Operation) -> bool {
         | Operation::Copy(_)
         | Operation::Providers(_)
         | Operation::Login { .. }
+        | Operation::SignIn { .. }
         | Operation::Limit(_)
         | Operation::Logout { .. }
         | Operation::Credentials(_)
@@ -1109,6 +1130,7 @@ async fn do_with(
         Operation::Copy(options) => copy::copy(providers, &options).await,
         Operation::Providers(options) => service::show(providers, options).await,
         Operation::Login { provider, yes } => service::sign_in(providers, &provider, yes).await,
+        Operation::SignIn { name, agent } => Box::pin(there::run(providers, &name, &agent)).await,
         Operation::Limit(options) => crate::limit::set(providers, options).await,
         Operation::Logout { provider, yes } => service::sign_out(providers, &provider, yes).await,
         Operation::Action(options) => service::act(client, providers, settings, options).await,
@@ -1263,6 +1285,7 @@ async fn set_up_again(
     }
     // What was refused is asked again, as the user may want it now.
     record.no_copy.clear();
+    record.not_there.clear();
     record.ways.extend(ways);
     let identity = (Limits::of(settings, provider)?)
         .identity(provider, &machine)
@@ -1273,7 +1296,9 @@ async fn set_up_again(
     wares.agree(provider, &machine, SET_UP, options.yes).await?;
     Box::pin(wares.set_up(provider, &machine)).await?;
     tell_kept(provider, &machine);
-    setup::use_new_settings(provider, &machine).await
+    setup::use_new_settings(provider, &machine).await?;
+    there::offer_beside(provider, &machine).await;
+    Ok(())
 }
 
 async fn extend(
@@ -1933,9 +1958,20 @@ impl Wares {
         let bringing = self.sign_ins.take().unwrap_or_default();
         let record = &mut self.record;
         let brought = Box::pin(bringing.bring(provider, machine, record, again)).await;
-        if again || !self.harnesses.is_empty() {
-            for text in bringing.lacks(&machine.name) {
-                eprintln!("{}: {}", machine.name, printable_lines(&text));
+        let tells = again || !self.harnesses.is_empty();
+        let offers = provider.offers_there();
+        if tells || offers {
+            for lacking in Box::pin(bringing.lacking(provider, machine, tells)).await {
+                // Setting it up is for all agents there.
+                let offers = offers && (again || lacking.is_wanted);
+                match lacking.there.filter(|_| offers) {
+                    // Whoever said no is told again, and not asked.
+                    Some(one) if !self.record.not_there.contains(&one.found.told.name) => {
+                        provider.offer_later(&machine.id, one);
+                    }
+                    None if !tells => {}
+                    _ => eprintln!("{}: {}", machine.name, printable_lines(&lacking.text)),
+                }
             }
         }
         brought
@@ -2959,6 +2995,11 @@ async fn prepare(
             "{name} is not ready to copy: {error}\n{state}Continue with the same command."
         ));
     }
+    let signed_out = match signed_out {
+        // Bcode takes back what it brought. What somebody made there would go to every copy.
+        Ok(()) if !owner.info.disposable => there::none_is_in(owner, &machine).await,
+        signed_out => signed_out,
+    };
     signed_out
         .map_err(|error| format!("{name} may still be signed in, so do not copy it: {error}"))?;
     finish(owner, &machine, packs.as_mut(), &layers).await?;
@@ -3357,6 +3398,8 @@ pub(crate) async fn create(
     if let Some(task) = task {
         let chosen = AgentConfig::default();
         made.give(settings, chosen, &task, file.as_deref()).await?;
+    } else {
+        there::offer_beside(made.provider, &made.machine).await;
     }
     made.finish().map(|()| 0)
 }
@@ -3574,6 +3617,11 @@ impl Made<'_, '_> {
         task: &str,
         file: Option<&Path>,
     ) -> Result<(), String> {
+        let ready = sign_in_before(self.provider, &self.machine, &agent, file).await;
+        if let Err(error) = ready {
+            self.finish()?;
+            return Err(error);
+        }
         if let Some(held) = &mut self.held
             && let Err(error) = held.gives()
         {
@@ -4299,6 +4347,7 @@ pub(crate) async fn give_task(
     if !Box::pin(first_use(settings, provider, &machine)).await? {
         refresh(client, providers, settings, &name, fresh.agent.harness()).await?;
     }
+    sign_in_before(provider, &machine, &fresh.agent, file.as_deref()).await?;
     start_task(
         settings,
         provider,
@@ -4380,6 +4429,7 @@ async fn open_on(
         if !is_new {
             refresh(client, providers, settings, &name, fresh.agent.harness()).await?;
         }
+        there::offer_beside(provider, &machine).await;
         return open(providers, &name, at, session).await;
     }
     let new = Create {
@@ -4393,6 +4443,7 @@ async fn open_on(
     begun.made.finish()?;
     let (provider, machine) = (begun.made.provider, &begun.made.machine);
     let name = format!("{}/{}", provider.info.provider_id, machine.name);
+    there::offer_beside(provider, machine).await;
     timing::tell();
     // It is claimed for as long as it is open.
     open(providers, &name, at.or(begun.agent.directory), None).await
@@ -4412,6 +4463,39 @@ impl From<String> for Untaken {
             text,
         }
     }
+}
+
+/// Offer what an agent has to be signed in with on the machine itself, before it gets a task.
+///
+/// # Errors
+/// When that failed. Then no agent gets the task, which could only fail too.
+async fn sign_in_before(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    chosen: &AgentConfig,
+    file: Option<&Path>,
+) -> Result<(), String> {
+    let offered = there::offer(provider, machine).await;
+    offered.map_err(|error| {
+        // A machine that is new knows its agent.
+        let harness = chosen
+            .harness()
+            .map(|harness| format!(" --harness {harness}"));
+        format!(
+            "{error}\nNo agent has the task. Give it then with `{}{}`.",
+            task_command(&machine.name, file),
+            harness.unwrap_or_default()
+        )
+    })
+}
+
+/// The command that gives a task to an agent of a machine. `file` is where its text came from.
+fn task_command(name: &str, file: Option<&Path>) -> String {
+    let text = file.map_or_else(
+        || "\"TASK\"".to_owned(),
+        |file| format!("--file {}", file.display()),
+    );
+    format!("bcode machine task {name} {text}")
 }
 
 /// Have an agent begin with a task, and say how to look at it.
@@ -4469,11 +4553,7 @@ fn not_given(
     file: Option<&Path>,
     has_build: bool,
 ) -> String {
-    let text = file.map_or_else(
-        || "\"TASK\"".to_owned(),
-        |file| format!("--file {}", file.display()),
-    );
-    let again = format!("bcode machine task {name} {text}");
+    let again = task_command(name, file);
     // What Bcode there advises to run is meant for the machine, not for this computer.
     let there = |reason: &str| {
         reason.replace(
@@ -5039,6 +5119,19 @@ async fn connect(
     command: Option<&str>,
     reached_for: For,
 ) -> Result<(), String> {
+    let output = Stdio::inherit();
+    connect_with(provider, machine, terminal, command, reached_for, output).await
+}
+
+/// The same, with another place for what the command prints.
+pub(crate) async fn connect_with(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    terminal: bool,
+    command: Option<&str>,
+    reached_for: For,
+    output: Stdio,
+) -> Result<(), String> {
     let name = &machine.name;
     if terminal {
         provider.gives_terminals()?;
@@ -5047,7 +5140,7 @@ async fn connect(
     let (used, machine) = rest::keep_running(provider, machine, reached_for).await?;
     let reach = provider.reach(&machine.id, terminal).await?;
     let status = tokio::select! {
-        status = run::attached(&reach, command, terminal) => status?,
+        status = run::attached(&reach, command, terminal, output) => status?,
         // Its programs go on when it does.
         why = until_its_end(provider, &machine, &used, terminal) => return Err(why),
     };

@@ -1,11 +1,14 @@
 //! What the enabled plugins have sign-ins for, and which of them this computer has.
 use crate::{
     cli::{printable, printable_lines},
-    providers::{DESCRIBE_LIMIT, Host, call},
+    providers::{DESCRIBE_LIMIT, Host, Provider, call},
 };
-use bcode_machine_models::agent::{
-    AgentProgram, FoundSignIn, PackRequest, PackedSettings, PackedSignIn, SettingsRequest,
-    client as api,
+use bcode_machine_models::{
+    agent::{
+        AgentProgram, FoundSignIn, PackRequest, PackedSettings, PackedSignIn, SettingsRequest,
+        client as api,
+    },
+    agent_check::client as check_api,
 };
 use futures_util::future::{join, join_all};
 use std::collections::BTreeSet;
@@ -123,6 +126,30 @@ impl All {
     pub fn sign_in(&self, name: &str) -> Option<&Found> {
         self.sign_ins.iter().find(|found| found.told.name == name)
     }
+
+    /// The sign-in that is made on a machine itself, by its own name or by the harness that uses it.
+    ///
+    /// # Errors
+    /// When there is none, with those that there are.
+    pub fn made_there(&self, which: &str) -> Result<&Found, String> {
+        let made = || (self.sign_ins.iter()).filter(|found| found.told.sign_in_there.is_some());
+        let by_name = made().find(|found| found.told.name == which);
+        let by_agent = || made().find(|found| found.told.harnesses.iter().any(|one| one == which));
+        by_name.or_else(by_agent).ok_or_else(|| {
+            let names: Vec<_> = made().map(|found| &*found.told.name).collect();
+            let mut text = format!(
+                "nothing is signed in to on a machine itself as {}. There are: {}. `bcode accounts` \
+                 shows how machines get the others",
+                printable(which),
+                names.join(", ")
+            );
+            for problem in &self.problems {
+                text.push('\n');
+                text.push_str(problem);
+            }
+            text
+        })
+    }
 }
 
 impl Program {
@@ -143,6 +170,22 @@ impl Program {
 }
 
 impl Found {
+    /// The command that tells on a machine whether somebody is signed in there, if its plugin has one.
+    pub async fn check(&self, provider: &Provider<'_>) -> Option<String> {
+        if !provider.has_checks(&self.plugin) {
+            return None;
+        }
+        let host = provider.sign_ins().0;
+        let told = call::<check_api::ChecksEndpoint>(host, &self.plugin, &());
+        let told = tokio::time::timeout(DESCRIBE_LIMIT, told)
+            .await
+            .ok()?
+            .ok()?;
+        let mut each = told.checks.into_iter();
+        each.find(|one| one.name == self.told.name)
+            .map(|one| one.check)
+    }
+
     /// Have the plugin write what a machine needs.
     pub async fn pack(
         &self,

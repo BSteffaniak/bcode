@@ -79,12 +79,14 @@ pub async fn attached(
     reach: &MachineCommand,
     command: Option<&str>,
     terminal: bool,
+    output: Stdio,
 ) -> Result<std::process::ExitStatus, String> {
     let failed = |error| format!("could not run {}: {error}", reach.program);
     let mut program = tokio::process::Command::new(&reach.program);
     program
         .args(&reach.args)
         .args(command)
+        .stdout(output)
         // Whoever stops waiting ends the connection.
         .kill_on_drop(true);
     if terminal {
@@ -211,7 +213,13 @@ mod tests {
             error,
             "oops\nsend disconnect: Broken pipe\n\nthe command failed"
         );
-        let status = attached(&connection("exit $s"), Some(&command("exit 3")), false).await;
+        let status = attached(
+            &connection("exit $s"),
+            Some(&command("exit 3")),
+            false,
+            Stdio::inherit(),
+        )
+        .await;
         assert_eq!(status.expect("run").code(), Some(3));
     }
 

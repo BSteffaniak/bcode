@@ -5,6 +5,7 @@ use super::{
     place::{self, Works},
     plan::{Fix, Left, Plan, plan, rules_for},
     rules::{Rule, Way, settle},
+    there::{Signed, ToOffer, signed},
 };
 use crate::{
     cli::now,
@@ -32,6 +33,8 @@ pub struct Bringing {
     plan: Plan,
     /// The harnesses whose agents work there.
     harnesses: BTreeSet<String>,
+    /// Those of the agents that are about to be used there.
+    wanted: BTreeSet<String>,
     /// What may go there, where that was asked.
     limits: Option<Limits>,
     /// Whether the machine is new, so that it has nothing that it could keep.
@@ -40,6 +43,17 @@ pub struct Bringing {
     rules: Option<(BTreeMap<String, Rule>, bool)>,
     /// Whether it gets the settings of its agents from this computer.
     shares_settings: bool,
+}
+
+/// Something that a machine lacks.
+#[derive(Debug)]
+pub struct Lacking {
+    /// What it is, with the one command that changes it.
+    pub text: String,
+    /// The same, where the machine says that nobody made it there yet, which it has to be.
+    pub there: Option<ToOffer>,
+    /// Whether an agent that is about to be used there needs it.
+    pub is_wanted: bool,
 }
 
 /// The agent that works there, unless it is only the general one and this is a computer that the user
@@ -74,12 +88,11 @@ impl Bringing {
                 ..Self::default()
             });
         }
-        let mut harnesses = record.harnesses.clone();
-        let mut chosen = chosen.into_iter().map(str::to_owned).peekable();
-        if chosen.peek().is_none() {
-            harnesses.extend(agent_of(config, record).harness().map(str::to_owned));
+        let mut wanted: BTreeSet<_> = chosen.into_iter().map(str::to_owned).collect();
+        if wanted.is_empty() {
+            wanted.extend(agent_of(config, record).harness().map(str::to_owned));
         }
-        harnesses.extend(chosen);
+        let harnesses = record.harnesses.union(&wanted).cloned().collect();
         let all = found::ask(host, plugins).await;
         let mut plan = plan(&all, config, &record.ways, asked, &harnesses);
         let has = |name: &str| {
@@ -118,6 +131,7 @@ impl Bringing {
             all,
             plan,
             harnesses,
+            wanted,
             limits,
             is_new: false,
             rules,
@@ -351,6 +365,47 @@ impl Bringing {
     pub fn told_of_held(&self) -> Option<String> {
         let held: Vec<_> = self.plan.held.values().cloned().collect();
         self.limits.as_ref()?.told(&held)
+    }
+
+    /// What the machine lacks once all was brought: of `all` its agents, or only the sign-ins that those
+    /// that are about to be used need to be made there. One that is there already is not lacking.
+    pub async fn lacking(
+        &self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+        all: bool,
+    ) -> Vec<Lacking> {
+        let mut lacking = Vec::new();
+        for (left, text) in self.plan.left.iter().zip(self.lacks(&machine.name)) {
+            let there = matches!(left.fix, Some(Fix::There(_)));
+            let found = self.all.sign_in(&left.name).filter(|_| there);
+            let is_wanted = found.is_some_and(|found| {
+                let mut harnesses = found.told.harnesses.iter();
+                harnesses.any(|one| self.wanted.contains(one))
+            });
+            if !(all || is_wanted) {
+                continue;
+            }
+            let mut to_offer = None;
+            if let Some(found) = found {
+                match signed(provider, machine, found).await {
+                    Ok(Signed::In) => continue,
+                    Ok(Signed::Out) => {
+                        to_offer = Some(ToOffer {
+                            found: found.clone(),
+                            lacks: format!("{}: {}", left.title, left.why),
+                        });
+                    }
+                    Ok(Signed::Unknown) | Err(_) => {}
+                }
+            }
+            lacking.push(Lacking {
+                text,
+                there: to_offer,
+                is_wanted,
+            });
+        }
+        lacking
     }
 
     /// What the machine lacks, with the one command that changes it.

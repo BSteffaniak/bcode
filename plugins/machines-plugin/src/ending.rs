@@ -185,17 +185,54 @@ pub fn confirm(question: &str) -> Result<bool, String> {
     says_yes(question, &mut stdin.lock(), &mut std::io::stderr())
 }
 
+/// The same for a question whose usual answer is yes. Without a terminal, the answer is still no.
+///
+/// # Errors
+/// When it cannot be asked.
+pub fn confirm_usual(question: &str) -> Result<bool, String> {
+    #[cfg(test)]
+    if let Some(answer) = tests::ANSWER.get() {
+        return Ok(answer);
+    }
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        return Ok(false);
+    }
+    says_yes_or_nothing(question, &mut stdin.lock(), &mut std::io::stderr())
+}
+
 fn says_yes(
     question: &str,
     input: &mut impl BufRead,
     output: &mut impl Write,
 ) -> Result<bool, String> {
+    let line = answer(&format!("{question} [y/N] "), input, output)?;
+    Ok(matches!(&*line.trim().to_lowercase(), "y" | "yes"))
+}
+
+/// Whether the answer is yes, as it also is when only the key for a new line is pressed. The end of the
+/// input is no answer.
+fn says_yes_or_nothing(
+    question: &str,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<bool, String> {
+    let line = answer(&format!("{question} [Y/n] "), input, output)?;
+    let word = line.trim().to_lowercase();
+    Ok(!line.is_empty() && matches!(&*word, "" | "y" | "yes"))
+}
+
+fn answer(
+    question: &str,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<String, String> {
     let mut line = String::new();
-    write!(output, "{question} [y/N] ")
+    write!(output, "{question}")
         .and_then(|()| output.flush())
         .and_then(|()| input.read_line(&mut line))
         .map_err(|error| error.to_string())?;
-    Ok(matches!(&*line.trim().to_lowercase(), "y" | "yes"))
+    Ok(line)
 }
 
 fn ask(
@@ -243,8 +280,13 @@ fn ask(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    thread_local! {
+        /// What the user of a test says to [`confirm_usual`].
+        pub static ANSWER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
 
     fn asked(lost: &[Lost], yes: bool, typed: Option<&str>) -> (Result<(), String>, String) {
         let mut output = Vec::new();
@@ -288,6 +330,24 @@ mod tests {
         // No question where there is nothing to ask.
         assert_eq!(asked(&web, true, None), (Ok(()), String::new()));
         assert_eq!(asked(&[], false, None), (Ok(()), String::new()));
+    }
+
+    #[test]
+    fn a_question_whose_usual_answer_is_yes_needs_an_answer() {
+        for (typed, expected) in [
+            ("\n", true),
+            ("Y\n", true),
+            ("yes\n", true),
+            ("n\n", false),
+            ("what\n", false),
+            // The input ended.
+            ("", false),
+        ] {
+            let mut output = Vec::new();
+            let answer = says_yes_or_nothing("Now?", &mut typed.as_bytes(), &mut output);
+            assert_eq!(answer, Ok(expected), "{typed:?}");
+            assert_eq!(output, b"Now? [Y/n] ");
+        }
     }
 
     #[test]

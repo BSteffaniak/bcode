@@ -27,6 +27,17 @@ credential, this one finds, places and removes what an agent signs in with.
   answer, argument or log.
 * `settings` packs the settings of an agent in the same way, only those known to hold no secret.
 
+Where a sign-in can only be made on a machine, `find` also tells the command for that. A second interface,
+`agent-sign-in-check/v1`, tells for such a sign-in how a machine finds out whether somebody is signed in: a command
+that exits with 0, or with 1 when nobody is. It is apart because a new field would change the identity of
+`agent-sign-in/v1`, which locks out plugins that were built before.
+
+* A plugin without it goes on to work. Nobody can tell then, so the command is only named, and not offered.
+* The answer of the machine is all that counts. Bcode notes no such sign-in, as it is the user's.
+* `create`, `task`, `open` and `setup` offer it in a terminal, once the machine is up to date and before an agent gets a
+  task. The program there has the terminal, and nothing reads what it shows. That is why Bcode does not open the
+  printed address in a browser either: it would have to stand between the two.
+
 | Way | What the machine has | Ended by |
 | --- | --- | --- |
 | `relay` | its own access to the user's broker, and no secret of the service | removing the machine at the broker, which also happens when it uses nothing of it any more |

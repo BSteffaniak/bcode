@@ -36,6 +36,7 @@ bcode machine continue work          # go on with the work of one that ended
 
 bcode machine providers              # what each service can do and what not, sizes and places
 bcode machine login boat             # sign in to a service; see below
+bcode machine sign-in work codex     # sign in with an agent on a machine itself; see below
 bcode machine rename work web
 bcode machine recover work           # bring back one that does not answer
 bcode machine logs work              # what the service wrote down about it
@@ -552,7 +553,7 @@ $ bcode accounts
 codex  ChatGPT sign-in of Codex
   here      signed in, me@example.com
   missing   relay: no broker has it; copy: copies of it end each other
-  run       bcode machine run MACHINE codex login --device-auth
+  run       bcode machine sign-in MACHINE codex
 bcode-openrouter  OpenRouter key of Bcode
   here      signed in
   on        web (copy)
@@ -604,12 +605,36 @@ none, but for those that the same command names. It is for sign-ins: what `crede
 
 | Sign-in | On machines |
 | --- | --- |
-| Codex with ChatGPT | through the broker. Codex renews it with its use, so that copies can sign each other out, and OpenAI [advises against them](https://learn.chatgpt.com/docs/auth/ci-cd-auth). Without a broker, sign in once on the machine as shown, without a browser there. A copy is made only when a rule or `--sign-in` names `codex` |
+| Codex with ChatGPT | through the broker. Codex renews it with its use, so that copies can sign each other out, and OpenAI [advises against them](https://learn.chatgpt.com/docs/auth/ci-cd-auth). Without a broker, [sign in once on the machine](#signing-in-on-a-machine-itself), without a browser there. A copy is made only when a rule or `--sign-in` names `codex` |
 | Codex with an API key | a copy |
 | OpenCode | a copy of its keys, also of OpenCode Go. Other accounts are renewed where they are used and are copied only when you name `opencode-accounts` |
 | Keys of Bcode's own providers | a copy in the vault there |
-| Antigravity | sign in once on each machine: `bcode machine run web agy login --no-browser`. Google has no way to move a sign-in, and its [terms](https://antigravity.google/terms) forbid using it outside its own program |
+| Antigravity | [sign in once on each machine](#signing-in-on-a-machine-itself). Google has no way to move a sign-in, and its [terms](https://antigravity.google/terms) forbid using it outside its own program |
 | Claude Code and GitHub | see below |
+
+#### Signing in on a machine itself
+
+A sign-in that cannot be brought to a machine is made there, once for each machine. `create`, `task`, `open`
+and `setup` ask the machine whether somebody is signed in, and offer it where nobody is:
+
+```text
+$ bcode machine task web "Fix the tests" --harness antigravity
+web: Google sign-in of Antigravity: Antigravity has no way to move it to a machine, and …
+web: sign in there now? That is needed once for this machine, and runs `agy login --no-browser` there, in this terminal [Y/n]
+```
+
+The agent's own program then shows its address in this terminal and takes the code that you paste. Bcode does not
+read either. The agent gets the task after that. When nobody is signed in then, no agent gets it, and you are told
+how to go on. After a no, the task goes to the agent as it is, and that machine asks again only after
+`bcode machine setup`. Without a terminal nothing is asked, and the command is told:
+
+```sh
+bcode machine sign-in web antigravity   # an agent, or a sign-in as `bcode accounts` shows it
+```
+
+Such a sign-in is yours: Bcode neither replaces it nor takes it back, and `bcode accounts` does not list it. It is on
+the machine's disk, so it is also in snapshots and copies of that machine. `prepare` refuses to finish a machine on
+which somebody is signed in.
 
 Of an agent's settings, machines only get what is known to hold no secret, such as its model. What is set on
 the machine stays.
@@ -1131,7 +1156,8 @@ This creates `base`, or starts it again, adds the layers it does not have, and s
 keeps nothing once it is off, such as a GitHub runner, is deleted after packing. One that sleeps when
 it is left alone needs neither a start nor a stop. The machine is signed
 in as any machine while the layers run, and signed out afterwards. Sign-ins that a layer or you made
-there by other means stay; do not make any.
+there by other means stay, so do not make any. Where the agent's plugin can tell that there is one, `prepare` fails
+and names it.
 
 A layer that follows a branch does not run again when the branch moves: use `prepare --again` to run
 all of them once more, on top of what is there. New machines bring their checkouts up to date

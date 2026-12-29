@@ -5,12 +5,7 @@ use crate::{
     fleet::Fleet,
     held::Limits,
     providers::{Host, Providers},
-    sign_ins::{
-        bring::Bringing,
-        consent::Word,
-        found,
-        plan::{Fix, plan},
-    },
+    sign_ins::{bring::Bringing, consent::Word, found, plan::plan},
 };
 use bcode_machine_models::{
     CredentialsConcern, KindOfMachines,
@@ -18,6 +13,7 @@ use bcode_machine_models::{
         self, AgentDescription, AgentProgram, FoundSignIn, FoundSignIns, PackedSettings,
         PackedSignIn, SignInOffer, SignInState, client as agent_api,
     },
+    agent_check::{self, SignInCheck, SignInChecks},
     identity, kind,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
@@ -44,7 +40,19 @@ pub struct Agent {
     here: Option<(SignInState, &'static str)>,
     /// It cannot be packed.
     has_none: bool,
+    /// It has to be made on a machine, by this command, with what tells there whether it is.
+    there: Option<(&'static str, Option<&'static str>)>,
     directories: Mutex<Vec<String>>,
+}
+
+impl Agent {
+    /// One whose sign-in is made on a machine by this command.
+    pub fn made_there(command: &'static str, check: Option<&'static str>) -> Self {
+        Self {
+            there: Some((command, check)),
+            ..Self::default()
+        }
+    }
 }
 
 fn told(name: &str, fingerprint: &str) -> FoundSignIn {
@@ -80,6 +88,14 @@ fn said<T: serde::Serialize>(answer: &T) -> ServiceResponse {
 
 impl Host for Agent {
     fn invoke(&self, _: String, request: ServiceRequest) -> BoxFuture<'_, ServiceResponse> {
+        if request.interface_id == agent_check::INTERFACE_ID_STR {
+            let check = self.there.and_then(|(_, check)| check).expect("a check");
+            let one = SignInCheck {
+                name: "agent-key".to_owned(),
+                check: check.to_owned(),
+            };
+            return Box::pin(ready(said(&SignInChecks { checks: vec![one] })));
+        }
         let body = service_contract::decode_for(
             agent::INTERFACE_ID_STR,
             agent::SERVICE_CONTRACT,
@@ -113,6 +129,11 @@ impl Host for Agent {
                     let mut relay = key.ways[0].clone();
                     relay.way = SignInWay::Relay;
                     key.ways.push(relay);
+                }
+                if let Some((command, _)) = self.there {
+                    key.ways.clear();
+                    key.reason = Some("it cannot be moved".to_owned());
+                    key.sign_in_there = Some(command.to_owned());
                 }
                 said(&FoundSignIns {
                     sign_ins: vec![key, told("../bad", "x")],
@@ -165,11 +186,15 @@ impl<'a> Both<'a> {
         if self.1.plugins["one"].address.is_some() {
             one.insert(identity::INTERFACE_ID_STR.to_owned());
         }
+        let mut agent = serves(agent::INTERFACE_ID_STR);
+        if self.0.there.is_some_and(|(_, check)| check.is_some()) {
+            agent.insert(agent_check::INTERFACE_ID_STR.to_owned());
+        }
         Providers::new(
             self,
             [
                 ("plugin.one".to_owned(), one),
-                ("plugin.agent".to_owned(), serves(agent::INTERFACE_ID_STR)),
+                ("plugin.agent".to_owned(), agent),
             ],
         )
     }
@@ -415,10 +440,7 @@ async fn what_ends_other_copies_is_only_offered_as_a_command() {
     assert_eq!(fix(&all), copy);
     // To sign in there harms nothing, so it comes first.
     all.sign_ins[0].told.sign_in_there = Some("agent login".to_owned());
-    assert_eq!(
-        fix(&all),
-        Fix::There("agent login".to_owned()).command("web")
-    );
+    assert_eq!(fix(&all), "bcode machine sign-in web agent-key");
 }
 
 /// Bring the machine what these settings say, and tell what it has and what was said.
