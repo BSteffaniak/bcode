@@ -68,6 +68,21 @@ type ByName<T> = BTreeMap<String, T>;
 /// By UTC date, machine, credential and model.
 pub type Usage = ByName<ByName<ByName<ByName<Used>>>>;
 
+/// How the broker uses one of several keys for a service.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyLook {
+    /// What the owner calls it.
+    pub name: String,
+    /// `used` now, `ready` when others are used up, `rests`, or `off` when switching is.
+    pub state: String,
+    /// Why it rests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Until when it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_until_unix: Option<u64>,
+}
+
 /// A registration as the broker's administration endpoint takes it.
 #[derive(Serialize)]
 pub struct Registration {
@@ -325,6 +340,23 @@ impl Device {
         let body = self.administer(Method::GET, "usage", None).await?;
         serde_json::from_slice::<Report>(&body)
             .map(|report| report.days)
+            .map_err(|_| "broker_response_invalid")
+    }
+
+    /// How the keys for each service are, the preferred one first. Never any part of a key.
+    ///
+    /// # Errors
+    /// * The broker is unreachable, too old, or this device is not an owner
+    /// * No broker token can be obtained (see [`Self::token`])
+    /// * The broker's answer is another failure, invalid or too large
+    pub async fn keys(&self) -> Result<BTreeMap<String, Vec<KeyLook>>, Failure> {
+        #[derive(Deserialize)]
+        struct Report {
+            keys: BTreeMap<String, Vec<KeyLook>>,
+        }
+        let body = self.administer(Method::GET, "keys", None).await?;
+        serde_json::from_slice::<Report>(&body)
+            .map(|report| report.keys)
             .map_err(|_| "broker_response_invalid")
     }
 

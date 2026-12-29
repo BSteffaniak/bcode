@@ -34,6 +34,57 @@ interface auth-broker {
         api_key,
     }
 
+    /// One of several keys for the same API.
+    @strict
+    record relay-key {
+        /// What the owner calls it.
+        name: string,
+        /// The `credential_grants` entry the host reads.
+        grant: string,
+    }
+
+    /// Which key a request gets, in the words of an auth pool.
+    enum relay-strategy {
+        /// The first that is not used up.
+        failover,
+        /// Each in turn. Prompt caches of the API usually belong to one key's account, so this costs
+        /// more.
+        round_robin,
+    }
+
+    /// What a refusal is about.
+    enum relay-refusal-meaning {
+        /// The key's account is used up for now. The request is repeated with another key.
+        used_up,
+        /// The key does not count any more. The request is repeated with another key.
+        key_ended,
+        /// The request, or something that passes soon. The machine gets the refusal.
+        request,
+    }
+
+    /// When a key that is used up can be used again.
+    enum relay-refusal-end {
+        /// At 00:00 UTC on the first day of the next month.
+        next_month,
+    }
+
+    /// A refusal of the API, by what is in it. Everything that is given has to be so.
+    @strict
+    record relay-refusal {
+        /// Its HTTP status.
+        status: u32,
+        /// Values in its JSON, by where they are, such as `error.type`.
+        @default equals: map<string, string>,
+        /// How texts in its JSON begin, by where they are, such as `error.message`.
+        @default begins: map<string, string>,
+        /// What it is about.
+        meaning: relay-refusal-meaning,
+        /// Why the key cannot be used, in a few words for the owner.
+        @default reason: string?,
+        /// When it ends. The broker tries again after growing pauses otherwise.
+        @default ends: relay-refusal-end?,
+    }
+
     /// One API machines can reach through the relay.
     @strict
     record relay-credential {
@@ -47,6 +98,16 @@ interface auth-broker {
         /// below `base_url` in which `*` is any one part and `{machine}` the machine's own name.
         /// Empty allows every request.
         @default routes: list<string>,
+        /// Several keys, the first one preferred. Empty means one, granted as `name`.
+        @default keys: list<relay-key>,
+        /// Which one a request gets. `failover` when absent.
+        @default strategy: relay-strategy?,
+        /// Whether a request goes on with another key when one is refused. Without it, only the first
+        /// key is used.
+        @default(true) switching: bool,
+        /// What refusals say about a key. The first that matches counts. A 401 that none matches
+        /// means that the key does not count any more.
+        @default refusals: list<relay-refusal>,
     }
 
     /// A GitHub App the owner installed. Machines get its installation tokens, which last an hour

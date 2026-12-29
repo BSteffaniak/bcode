@@ -8,6 +8,7 @@ mod config;
 mod github;
 mod grants;
 mod http;
+pub mod keys;
 mod leases;
 pub mod machines;
 mod oidc;

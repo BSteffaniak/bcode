@@ -121,6 +121,44 @@ routes = ["GET /sandboxes/{machine}", "PATCH /sandboxes/{machine}"]
 `{machine}` stands for the name the machine is registered under. `bcode machine` registers each one
 under its provider's identifier.
 
+### Several keys for one API
+
+Grant each key, and name them in the order of preference. `bcode broker sign-in NAME --as KEY` does this
+for you.
+
+```toml
+[plugins.config."bcode.auth-broker".credential_grants.work]
+env = "WORK_API_KEY"
+[plugins.config."bcode.auth-broker".credential_grants.home]
+env = "HOME_API_KEY"
+
+[[plugins.config."bcode.auth-broker".serve.relay.credentials]]
+name = "service"
+base_url = "https://api.example"
+header = "bearer"
+keys = [{ name = "work", grant = "work" }, { name = "home", grant = "home" }]
+strategy = "failover"  # or "round_robin"
+switching = true       # false uses only the first
+
+[[plugins.config."bcode.auth-broker".serve.relay.credentials.refusals]]
+status = 402
+equals = { "error.type" = "billing_error" }
+meaning = "used_up"    # "key_ended", or "request" to pass it on
+reason = "out of credit"
+```
+
+A refusal matches when everything that is given is so: `equals` for whole values and `begins` for how
+texts begin, each by its place in the JSON answer. The first match counts. `ends = "next_month"` says
+when a limit ends. A 401 that nothing matches means `key_ended`.
+
+A request is repeated only after such a refusal, so the API did nothing for it. Other failures, such as
+a lost connection, are never repeated. The broker holds each request until its answer begins, up to 64
+MiB. A larger one gets the error 413 `request_too_large`, whether or not there are several keys.
+Refusals over 64 KiB are passed on unread.
+
+A key that rests is noted in `keys.json` beside the machine list, by name, with the reason that the
+configuration gives and no part of the key.
+
 ### How it behaves
 
 * **Machines.** The owner registers a machine's Ed25519 public key and the credentials it may use.
@@ -135,7 +173,8 @@ under its provider's identifier.
   in a file or saved in an auth profile is read again after 20 minutes and as soon as the API refuses it. A
   sign-in that expires is renewed ahead of time by the host, once for everyone, and stored before
   it is used. Clients meeting an expired or refused credential share that renewal. A sign-in that
-  needs the owner is checked again every minute, so fixing it needs no restart.
+  needs the owner is checked again every minute, so fixing it needs no restart. With several keys, one
+  that cannot be read rests like one that the API refuses.
 * **Usage.** The broker counts each machine's requests and tokens by UTC day, credential and model,
   from what the services report, and keeps two months in `usage.json` beside the machine list. It
   records no prompts, answers or keys. A daily token limit counts input and output but not cached
@@ -144,7 +183,8 @@ under its provider's identifier.
 * **Requests** pass through unchanged except for authentication, cookies, forwarding headers and the
   offer to compress the answer.
   Responses stream. Redirects are not followed, paths cannot leave the API's prefix, and a request
-  is repeated only when the API refused its credential.
+  is repeated only when the API refused its credential, with the renewed one or
+  [another key](#several-keys-for-one-api).
 
 | Route | Who | |
 | --- | --- | --- |
@@ -157,6 +197,7 @@ under its provider's identifier.
 | `PUT`, `DELETE /v1/machines/{id}` | owner | register or remove one |
 | `PUT /v1/machines/{id}/credentials/{credential}` | owner | grant one more credential |
 | `GET /v1/usage` | owner | requests and tokens by day |
+| `GET /v1/keys` | owner | the keys by name, which is used, and why others rest |
 
 The rest of this document describes the model gateway.
 

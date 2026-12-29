@@ -1,5 +1,6 @@
 //! Forwards a machine's API requests, adding a credential the machine never sees.
 use crate::{
+    keys::{Keys, Refused},
     machines::{Denied, Machine, Machines},
     shared_access::{AccessError, SharedAccess},
     usage::{Meter, Usage, until_tomorrow},
@@ -12,6 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, get, post, put},
 };
+use futures_util::StreamExt as _;
 use reqwest::Url;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,7 +22,10 @@ use std::{
 };
 
 /// Large enough for long conversations that carry images.
+/// Each request is held until its answer begins, so that it can be repeated.
 const MAXIMUM_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+/// A refusal about a key is short. A longer one passes unread.
+const MAXIMUM_REFUSAL_BYTES: usize = 64 * 1024;
 const RELAY_PREFIX: &str = "/v1/relay/";
 const API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 
@@ -106,7 +111,7 @@ impl Route {
 pub struct Upstream {
     base: Url,
     header: CredentialHeader,
-    credential: SharedAccess,
+    keys: Keys,
     routes: Vec<Route>,
 }
 
@@ -119,7 +124,7 @@ impl Upstream {
     pub fn new(
         base: &str,
         header: CredentialHeader,
-        credential: SharedAccess,
+        keys: impl Into<Keys>,
     ) -> Result<Self, &'static str> {
         let base = Url::parse(base).map_err(|_| "invalid_upstream")?;
         let loopback = matches!(base.host_str(), Some("127.0.0.1" | "[::1]"));
@@ -134,7 +139,7 @@ impl Upstream {
         Ok(Self {
             base,
             header,
-            credential,
+            keys: keys.into(),
             routes: Vec::new(),
         })
     }
@@ -326,6 +331,7 @@ impl Relay {
             .route("/v1/machines/{id}", put(register).delete(remove))
             .route("/v1/machines/{id}/credentials/{credential}", put(allow))
             .route("/v1/usage", get(usage))
+            .route("/v1/keys", get(keys))
             .route("/v1/token", post(sign_in))
             .route("/v1/relay/{credential}/{*path}", any(relay))
             .layer(DefaultBodyLimit::max(MAXIMUM_REQUEST_BYTES))
@@ -358,36 +364,142 @@ impl Relay {
             .map_err(|_| failure(StatusCode::BAD_GATEWAY, "upstream_unavailable"))
     }
 
+    /// Send `message` with the first key that the service does not refuse. Refusals come before the
+    /// service did anything, so repeating the message cannot duplicate work.
     async fn forward(
         &self,
         upstream: &Upstream,
         message: &Message,
         meter: impl FnOnce(bool) -> Meter + Send,
     ) -> Result<Response, Response> {
-        let shared = &upstream.credential;
-        let access = shared.acquire().await.map_err(access_failure)?;
-        let mut response = self.send(upstream, message, &access.access.token).await?;
-        if response.status() == StatusCode::UNAUTHORIZED {
-            // The upstream refused the credential before doing any work, so repeating the request
-            // once with its replacement cannot duplicate that work.
-            let access = shared
-                .replace_rejected(access.generation)
-                .await
-                .map_err(access_failure)?;
-            response = self.send(upstream, message, &access.access.token).await?;
+        let keys = &upstream.keys;
+        let mut turns = keys.turns();
+        let mut refusal = None;
+        while let Some(turn) = turns.next((self.clock)()) {
+            match self.attempt(upstream, message, &turn.access).await? {
+                Attempt::Answered(answer) => {
+                    if answer.response.status().is_success() {
+                        keys.works(&turn);
+                    }
+                    return Ok(answer.pass(meter));
+                }
+                Attempt::Refused(why, answer) => {
+                    keys.rest(&turn, why, (self.clock)());
+                    // What the service says about an account tells more than that a key is refused.
+                    if answer.is_ok() || refusal.is_none() {
+                        refusal = Some(answer);
+                    }
+                }
+            }
         }
-        if response.status() == StatusCode::UNAUTHORIZED {
+        refusal
+            .unwrap_or_else(|| Err(access_failure(AccessError::SignInRequired)))
+            .map(|answer| answer.pass(meter))
+    }
+
+    /// Send `message` with one key, and once more when that was replaced meanwhile.
+    async fn attempt(
+        &self,
+        upstream: &Upstream,
+        message: &Message,
+        shared: &SharedAccess,
+    ) -> Result<Attempt, Response> {
+        let access = match shared.acquire().await {
+            Ok(access) => access,
+            Err(error) => return missing(error),
+        };
+        let first = self.send(upstream, message, &access.access.token).await?;
+        let first = Answer::read(first, &upstream.keys).await?;
+        if first.response.status() != StatusCode::UNAUTHORIZED {
+            return Ok(first.judged(&upstream.keys));
+        }
+        let access = match shared.replace_rejected(access.generation).await {
+            Ok(access) => access,
+            Err(error @ AccessError::Unavailable { .. }) => return Err(access_failure(error)),
+            Err(error) => {
+                return Ok(match first.judged(&upstream.keys) {
+                    Attempt::Refused(why, _) => Attempt::Refused(why, Err(access_failure(error))),
+                    answered @ Attempt::Answered(_) => answered,
+                });
+            }
+        };
+        let second = self.send(upstream, message, &access.access.token).await?;
+        let second = Answer::read(second, &upstream.keys).await?;
+        Ok(second.judged(&upstream.keys))
+    }
+}
+
+/// What became of a message with one key.
+enum Attempt {
+    /// For the machine.
+    Answered(Answer),
+    /// Another key may help. Otherwise the machine gets this.
+    Refused(Refused, Result<Answer, Response>),
+}
+
+/// The broker has no such key now.
+fn missing(error: AccessError) -> Result<Attempt, Response> {
+    let reason = match error {
+        AccessError::Unavailable { .. } => return Err(access_failure(error)),
+        AccessError::SignInRequired => "missing, or its owner has to sign in again",
+        AccessError::Refused => "the service refuses it",
+    };
+    Ok(Attempt::Refused(
+        Refused::key_ended(reason),
+        Err(access_failure(error)),
+    ))
+}
+
+/// An answer of which nothing has reached the machine.
+struct Answer {
+    response: reqwest::Response,
+    /// The beginning of its body, when that was needed.
+    begin: Vec<u8>,
+}
+
+impl Answer {
+    /// Read what may be a refusal of the key.
+    async fn read(mut response: reqwest::Response, keys: &Keys) -> Result<Self, Response> {
+        let mut begin = Vec::new();
+        if keys.may_refuse(response.status().as_u16()) {
+            while begin.len() <= MAXIMUM_REFUSAL_BYTES {
+                let chunk = (response.chunk().await)
+                    .map_err(|_| failure(StatusCode::BAD_GATEWAY, "upstream_interrupted"))?;
+                let Some(chunk) = chunk else { break };
+                begin.extend_from_slice(&chunk);
+            }
+        }
+        Ok(Self { response, begin })
+    }
+
+    fn judged(self, keys: &Keys) -> Attempt {
+        let status = self.response.status();
+        let refused = (keys.may_refuse(status.as_u16()))
+            .then(|| keys.refused(status.as_u16(), &self.begin))
+            .flatten();
+        match refused {
+            None => Attempt::Answered(self),
             // Passing this on would tell the machine that its own token is invalid.
-            return Err(failure(StatusCode::FORBIDDEN, "credential_refused"));
+            Some(why) if status == StatusCode::UNAUTHORIZED => {
+                Attempt::Refused(why, Err(access_failure(AccessError::Refused)))
+            }
+            Some(why) => Attempt::Refused(why, Ok(self)),
         }
+    }
+
+    fn pass(self, meter: impl FnOnce(bool) -> Meter) -> Response {
+        let Self { response, begin } = self;
         let status = response.status();
+        if status == StatusCode::UNAUTHORIZED {
+            return access_failure(AccessError::Refused);
+        }
         let headers = forwarded_headers(response.headers());
         let events = headers
             .get(header::CONTENT_TYPE)
             .is_some_and(|value| value.as_bytes().starts_with(b"text/event-stream"));
         // Dropped with the stream, however that ends.
         let meter = status.is_success().then(|| meter(events));
-        let chunks = futures_util::stream::unfold(Some((response, meter)), |state| async move {
+        let rest = futures_util::stream::unfold(Some((response, meter)), |state| async move {
             let (mut response, mut meter) = state?;
             match response.chunk().await {
                 Ok(Some(chunk)) => {
@@ -401,7 +513,9 @@ impl Relay {
                 Err(_) => Some((Err(std::io::Error::other("upstream_interrupted")), None)),
             }
         });
-        Ok((status, headers, Body::from_stream(chunks)).into_response())
+        let begin = (!begin.is_empty()).then(|| Ok(Bytes::from(begin)));
+        let chunks = futures_util::stream::iter(begin).chain(rest);
+        (status, headers, Body::from_stream(chunks)).into_response()
     }
 }
 
@@ -528,6 +642,20 @@ async fn usage(State(relay): State<Arc<Relay>>, headers: HeaderMap) -> Response 
     }
 }
 
+/// How the owner's keys are, by name.
+async fn keys(State(relay): State<Arc<Relay>>, headers: HeaderMap) -> Response {
+    match relay.owner(&headers) {
+        Ok(()) => {
+            let now = (relay.clock)();
+            let keys: BTreeMap<_, _> = (relay.upstreams.iter())
+                .map(|(name, upstream)| (name, upstream.keys.look(now)))
+                .collect();
+            Json(serde_json::json!({ "keys": keys })).into_response()
+        }
+        Err(error) => denied(error),
+    }
+}
+
 async fn list_machines(State(relay): State<Arc<Relay>>, headers: HeaderMap) -> Response {
     match relay.owner(&headers) {
         Ok(()) => Json(serde_json::json!({ "machines": relay.machines().list() })).into_response(),
@@ -637,10 +765,12 @@ async fn relay(
 mod tests {
     use super::*;
     use crate::{
+        contract::RelayStrategy,
+        keys::Rests,
         machines::tests::{AUDIENCE, assertion, machine, owned},
         shared_access::{AccessToken, Renewal, Renewer},
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use tokio::sync::Semaphore;
 
     const NOW: u64 = 10_000;
@@ -1117,5 +1247,326 @@ mod tests {
         ] {
             assert!(upstream.url(path, None).is_none(), "{path}");
         }
+    }
+
+    /// A service with several keys, and a broker in front of it whose time the test sets.
+    struct Several {
+        broker: String,
+        relay: Arc<Relay>,
+        now: Arc<AtomicU64>,
+        /// What the service answers to a key. It serves every other one.
+        answers: Arc<Mutex<BTreeMap<String, (u16, serde_json::Value)>>>,
+        /// The key and the body of each request that the service got.
+        seen: Arc<Mutex<Vec<(String, String)>>>,
+        directory: Arc<tempfile::TempDir>,
+    }
+
+    const SERVED: &str = r#"{"model":"m","usage":{"input_tokens":6,"output_tokens":5}}"#;
+
+    fn credit() -> (u16, serde_json::Value) {
+        let error = serde_json::json!({ "type": "invalid", "message": "No credit is left" });
+        (400, serde_json::json!({ "error": error }))
+    }
+
+    fn limit() -> (u16, serde_json::Value) {
+        let error = serde_json::json!({ "type": "limit", "code": "monthly" });
+        (429, serde_json::json!({ "error": error }))
+    }
+
+    fn refusals() -> Vec<crate::contract::RelayRefusal> {
+        serde_json::from_value(serde_json::json!([
+            { "status": 401, "begins": { "error.message": "No browser" }, "meaning": "request" },
+            { "status": 400, "begins": { "error.message": "No credit" }, "meaning": "used_up",
+              "reason": "out of credit" },
+            { "status": 429, "equals": { "error.code": "monthly" }, "meaning": "used_up",
+              "reason": "monthly limit", "ends": "next_month" },
+        ]))
+        .expect("refusals")
+    }
+
+    impl Several {
+        async fn new(strategy: RelayStrategy, switching: bool) -> Self {
+            let directory = Arc::new(tempfile::tempdir().expect("directory"));
+            Self::kept_in(directory, NOW, strategy, switching).await
+        }
+
+        async fn kept_in(
+            directory: Arc<tempfile::TempDir>,
+            now: u64,
+            strategy: RelayStrategy,
+            switching: bool,
+        ) -> Self {
+            let now = Arc::new(AtomicU64::new(now));
+            let answers = Arc::new(Mutex::new(
+                BTreeMap::<String, (u16, serde_json::Value)>::new(),
+            ));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let service = {
+                let (answers, seen) = (Arc::clone(&answers), Arc::clone(&seen));
+                move |headers: HeaderMap, body: String| {
+                    let key = headers["x-api-key"].to_str().expect("key").to_owned();
+                    let answer = answers.lock().expect("answers").get(&key).cloned();
+                    seen.lock().expect("seen").push((key, body));
+                    let (status, body) = answer
+                        .unwrap_or_else(|| (200, serde_json::from_str(SERVED).expect("json")));
+                    async move { (StatusCode::from_u16(status).expect("status"), Json(body)) }
+                }
+            };
+            let origin = listen(Router::new().fallback(service)).await;
+            let keys = ["first", "second"].map(|name| (name.to_owned(), key(name)));
+            let rests = Rests::open(directory.path().join("keys.json"));
+            let keys = Keys::new("ai".to_owned(), keys.into())
+                .with_strategy(strategy, switching)
+                .with_refusals(refusals(), rests);
+            let upstream =
+                Upstream::new(&origin, CredentialHeader::ApiKey, keys).expect("upstream");
+            let mut machines = owned(directory.path().join("machines.json"));
+            machines.register("vm-a", machine(&["ai"])).expect("vm");
+            let clock = Arc::clone(&now);
+            let relay = Relay::new(
+                machines,
+                BTreeMap::from([("ai".to_owned(), upstream)]),
+                BTreeMap::new(),
+                move || clock.load(Ordering::SeqCst),
+            );
+            let relay = Arc::new(relay.expect("relay"));
+            Self {
+                broker: listen(Arc::clone(&relay).router()).await,
+                relay,
+                now,
+                answers,
+                seen,
+                directory,
+            }
+        }
+
+        fn answer(&self, key: &str, answer: (u16, serde_json::Value)) {
+            let mut answers = self.answers.lock().expect("answers");
+            answers.insert(key.to_owned(), answer);
+        }
+
+        fn serve(&self, key: &str) {
+            self.answers.lock().expect("answers").remove(key);
+        }
+
+        /// The keys that the service got since the last look.
+        fn used(&self) -> Vec<String> {
+            let seen = std::mem::take(&mut *self.seen.lock().expect("seen"));
+            seen.into_iter().map(|(key, _)| key).collect()
+        }
+
+        async fn token(&self, id: &str) -> String {
+            let now = self.now.load(Ordering::SeqCst);
+            let request = reqwest::Client::new()
+                .post(format!("{}/v1/token", self.broker))
+                .bearer_auth(assertion(id, &format!("{now}-{id}"), now));
+            let answer = request.send().await.expect("sign in");
+            let answer = answer.json::<serde_json::Value>().await.expect("body");
+            answer["token"].as_str().expect("token").to_owned()
+        }
+
+        async fn send(&self, token: &str) -> (StatusCode, serde_json::Value) {
+            let request = reqwest::Client::new()
+                .post(format!("{}/v1/relay/ai/v1/messages", self.broker))
+                .bearer_auth(token)
+                .body("question");
+            let answer = request.send().await.expect("answer");
+            (answer.status(), answer.json().await.expect("body"))
+        }
+
+        fn look(&self) -> serde_json::Value {
+            let now = self.now.load(Ordering::SeqCst);
+            serde_json::to_value(self.relay.upstreams["ai"].keys.look(now)).expect("look")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_goes_on_with_the_next_key_and_the_machine_notices_nothing() {
+        let several = Several::new(RelayStrategy::Failover, true).await;
+        let token = several.token("vm-a").await;
+        assert_eq!(several.send(&token).await.0, StatusCode::OK);
+        assert_eq!(several.used(), ["first"]);
+
+        several.answer("first", credit());
+        let (status, body) = several.send(&token).await;
+        assert_eq!(
+            (status, body.to_string()),
+            (StatusCode::OK, {
+                let served: serde_json::Value = serde_json::from_str(SERVED).expect("json");
+                served.to_string()
+            })
+        );
+        let seen = several.seen.lock().expect("seen").clone();
+        let asked = ["first", "second"].map(|key| (key.to_owned(), "question".to_owned()));
+        assert_eq!(seen, asked);
+        several.used();
+
+        // The first one rests, so it is not asked each time.
+        several.send(&token).await;
+        assert_eq!(several.used(), ["second"]);
+        let look = several.look();
+        assert_eq!(look[0]["state"], "rests");
+        assert_eq!(look[0]["reason"], "out of credit");
+        assert_eq!(look[0]["cooldown_until_unix"], NOW + 300);
+        assert_eq!(look[1]["state"], "used");
+        // Requests that were served count once each, whatever it took.
+        while several.relay.usage.today("vm-a", NOW) < 33 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let report = several.relay.usage.report().expect("report").to_string();
+        assert!(report.contains(r#""requests":3"#), "{report}");
+    }
+
+    #[tokio::test]
+    async fn a_key_is_tried_again_after_growing_pauses_and_preferred_once_it_works() {
+        let several = Several::new(RelayStrategy::Failover, true).await;
+        several.answer("first", credit());
+        for (after, used) in [
+            (0, &["first", "second"][..]),
+            (299, &["second"]),
+            (300, &["first", "second"]),
+            (899, &["second"]),
+            (900, &["first", "second"]),
+        ] {
+            several.now.store(NOW + after, Ordering::SeqCst);
+            let token = several.token("vm-a").await;
+            assert_eq!(several.send(&token).await.0, StatusCode::OK);
+            assert_eq!(several.used(), used, "after {after}");
+        }
+        several.serve("first");
+        several.now.store(NOW + 900 + 1200, Ordering::SeqCst);
+        let token = several.token("vm-a").await;
+        for _ in 0..2 {
+            several.send(&token).await;
+        }
+        assert_eq!(several.used(), ["first", "first"]);
+        assert_eq!(several.look()[0]["state"], "used");
+        assert_eq!(several.look()[1]["state"], "ready");
+    }
+
+    #[tokio::test]
+    async fn what_rests_survives_a_restart_and_a_known_end_counts() {
+        // 2026-12-29 and 2027-01-01, at 00:00 UTC.
+        const DECEMBER: u64 = 1_798_502_400;
+        const JANUARY: u64 = 1_798_761_600;
+        let directory = Arc::new(tempfile::tempdir().expect("directory"));
+        let start =
+            |now| Several::kept_in(Arc::clone(&directory), now, RelayStrategy::Failover, true);
+        let several = start(DECEMBER).await;
+        several.answer("first", limit());
+        let token = several.token("vm-a").await;
+        several.send(&token).await;
+        assert_eq!(several.look()[0]["cooldown_until_unix"], JANUARY);
+
+        let again = start(JANUARY - 1).await;
+        let token = again.token("vm-a").await;
+        again.send(&token).await;
+        assert_eq!(again.used(), ["second"]);
+        again.now.store(JANUARY, Ordering::SeqCst);
+        again.send(&token).await;
+        assert_eq!(again.used(), ["first"]);
+        let kept = std::fs::read_to_string(again.directory.path().join("keys.json"));
+        assert_eq!(kept.expect("kept"), r#"{"ai":{}}"#);
+    }
+
+    #[tokio::test]
+    async fn when_all_are_used_up_the_machine_gets_what_the_service_says() {
+        let several = Several::new(RelayStrategy::Failover, true).await;
+        several.answer("first", credit());
+        several.answer("second", (401, serde_json::json!({})));
+        let token = several.token("vm-a").await;
+        for _ in 0..2 {
+            let (status, body) = several.send(&token).await;
+            assert_eq!((status.as_u16(), body), credit());
+        }
+        // One that was only used up is asked again, as its owner may have paid meanwhile.
+        assert_eq!(several.used(), ["first", "second", "first"]);
+        several.serve("first");
+        assert_eq!(several.send(&token).await.0, StatusCode::OK);
+        assert_eq!(several.look()[0]["state"], "used");
+        assert_eq!(several.look()[1]["state"], "rests");
+    }
+
+    #[tokio::test]
+    async fn what_passes_by_itself_or_is_the_requests_fault_moves_to_no_other_key() {
+        let several = Several::new(RelayStrategy::Failover, true).await;
+        let token = several.token("vm-a").await;
+        let error = |status: u16, message: &str| {
+            let error = serde_json::json!({ "type": "invalid", "message": message });
+            (status, serde_json::json!({ "error": error }))
+        };
+        for answer in [
+            error(429, "Too many requests"),
+            error(529, "Overloaded"),
+            error(400, "messages: this is wrong"),
+            error(403, "Not permitted"),
+            error(500, "No credit"),
+            error(400, &"x".repeat(200 * 1024)),
+        ] {
+            several.answer("first", answer.clone());
+            let (status, body) = several.send(&token).await;
+            assert_eq!((status.as_u16(), body), answer);
+            assert_eq!(several.used(), ["first"]);
+        }
+        // This one is about the request too, but must not look as if the machine's token was wrong.
+        several.answer("first", error(401, "No browser may ask"));
+        assert_eq!(several.send(&token).await.0, StatusCode::FORBIDDEN);
+        assert!(!several.used().contains(&"second".to_owned()));
+        assert_eq!(several.look()[0]["state"], "used");
+    }
+
+    #[tokio::test]
+    async fn without_switching_only_the_first_key_is_used() {
+        let several = Several::new(RelayStrategy::Failover, false).await;
+        several.answer("first", credit());
+        let token = several.token("vm-a").await;
+        for _ in 0..2 {
+            let (status, body) = several.send(&token).await;
+            assert_eq!((status.as_u16(), body), credit());
+        }
+        assert_eq!(several.used(), ["first", "first"]);
+        assert_eq!(several.look()[1]["state"], "off");
+    }
+
+    #[tokio::test]
+    async fn round_robin_takes_turns_among_keys_that_work() {
+        let several = Several::new(RelayStrategy::RoundRobin, true).await;
+        let token = several.token("vm-a").await;
+        for _ in 0..3 {
+            several.send(&token).await;
+        }
+        assert_eq!(several.used(), ["first", "second", "first"]);
+        several.answer("second", credit());
+        for _ in 0..3 {
+            assert_eq!(several.send(&token).await.0, StatusCode::OK);
+        }
+        assert_eq!(several.used(), ["second", "first", "first", "first"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn many_requests_that_are_refused_together_count_as_one() {
+        let several = Several::new(RelayStrategy::Failover, true).await;
+        several.answer("first", credit());
+        let token = several.token("vm-a").await;
+        let all = (0..20).map(|_| several.send(&token));
+        for (status, _) in futures_util::future::join_all(all).await {
+            assert_eq!(status, StatusCode::OK);
+        }
+        assert_eq!(several.look()[0]["cooldown_until_unix"], NOW + 300);
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_sees_how_the_keys_are() {
+        let several = Several::new(RelayStrategy::Failover, true).await;
+        let ask = async |token: String| {
+            let request = reqwest::Client::new().get(format!("{}/v1/keys", several.broker));
+            request.bearer_auth(token).send().await.expect("answer")
+        };
+        let machine = ask(several.token("vm-a").await).await;
+        assert_eq!(machine.status(), StatusCode::FORBIDDEN);
+        let owner = ask(several.token("laptop").await).await;
+        let look = owner.json::<serde_json::Value>().await.expect("body");
+        assert_eq!(look["keys"]["ai"][0]["name"], "first");
+        assert_eq!(look["keys"]["ai"][0]["state"], "used");
     }
 }

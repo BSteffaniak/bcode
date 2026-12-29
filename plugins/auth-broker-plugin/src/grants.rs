@@ -1,7 +1,8 @@
 //! Reads the owner's granted credentials from the host, and builds the relay that uses them.
 use crate::{
-    contract::{RelayConfig, RelayHeader},
+    contract::{RelayConfig, RelayHeader, RelayKey, RelayStrategy},
     github::InstallationTokens,
+    keys::{DEFAULT_KEY, Keys, Rests},
     machines::Machines,
     relay::{CredentialHeader, Relay, Route, Upstream},
     shared_access::{AccessToken, RenewError, Renewal, Renewer, SharedAccess},
@@ -62,7 +63,7 @@ impl Renewer for GrantedKey {
 ///
 /// # Errors
 /// * The origin, an owner, an API or the machine list is invalid
-/// * Two owners or two credentials share a name
+/// * Two owners, two credentials or two keys of one credential share a name
 pub fn relay(
     config: RelayConfig,
     host: &InvocationHostPort,
@@ -92,6 +93,7 @@ pub fn relay(
         .into_iter()
         .map(|owner| (owner.id, owner.public_key))
         .collect::<BTreeMap<_, _>>();
+    let rests = Rests::open(registry.with_file_name("keys.json"));
     let upstreams = config
         .credentials
         .into_iter()
@@ -105,8 +107,28 @@ pub fn relay(
                 .iter()
                 .map(|route| Route::parse(route))
                 .collect::<Result<_, _>>()?;
-            let access = SharedAccess::new(unread(), granted(&credential.name), clock);
-            Upstream::new(&credential.base_url, header, access)
+            let one = RelayKey {
+                name: DEFAULT_KEY.to_owned(),
+                grant: credential.name.clone(),
+            };
+            let keys = if credential.keys.is_empty() {
+                vec![one]
+            } else {
+                credential.keys
+            };
+            let named: BTreeSet<_> = keys.iter().map(|key| &key.name).collect();
+            if named.len() != keys.len() {
+                return Err("relay configuration repeats the name of a key");
+            }
+            let keys = keys.into_iter().map(|key| {
+                let access = SharedAccess::new(unread(), granted(&key.grant), clock);
+                (key.name, access)
+            });
+            let strategy = credential.strategy.unwrap_or(RelayStrategy::Failover);
+            let keys = Keys::new(credential.name.clone(), keys.collect())
+                .with_strategy(strategy, credential.switching)
+                .with_refusals(credential.refusals, rests.clone());
+            Upstream::new(&credential.base_url, header, keys)
                 .map(|upstream| (credential.name, upstream.with_routes(routes)))
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
