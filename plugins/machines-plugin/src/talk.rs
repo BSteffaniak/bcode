@@ -528,7 +528,7 @@ async fn list(providers: &Providers<'_>, which: &Which, json: bool) -> Result<()
             println!("{}", line(ask));
         }
         if asked.asks.is_empty() && asked.problems.is_empty() {
-            eprintln!("no agent asks anything");
+            eprintln!("nothing is asked");
         }
     }
     if asked.problems.is_empty() {
@@ -540,7 +540,9 @@ async fn list(providers: &Providers<'_>, which: &Which, json: bool) -> Result<()
 
 /// A request for people.
 fn line(asked: &MachineAsk) -> String {
-    let (machine, session) = (printable(&asked.machine), asked.session_id);
+    let machine = printable(&asked.machine);
+    // Bcode itself asks about the machine.
+    let session = (asked.session_id).map_or_else(|| "-".to_owned(), |id| id.to_string());
     let Some(ask) = &asked.ask else {
         return format!(
             "{machine}\t-\tin its window\t{session}\tonly its own window can answer: \
@@ -555,13 +557,26 @@ fn line(asked: &MachineAsk) -> String {
     format!("{machine}\t{id}\t{kind}\t{session}\t{text}")
 }
 
-/// What all agents on these machines ask.
+/// What all agents on these machines ask, and what is asked about the machines, also while they are off.
 async fn all_asked(providers: &Providers<'_>, which: &Which) -> Result<MachinesAsks, String> {
-    let chosen = choose(providers, which)
-        .await
-        .found()?
-        .in_state(which, &[MachineState::Running])
-        .await;
+    let mut chosen = choose(providers, which).await.found()?;
+    let mut all = Vec::new();
+    chosen.machines.retain(|one| {
+        let (provider, machine) = (&one.provider.info.provider_id, &one.machine);
+        let record = record::load(provider, machine).unwrap_or_default();
+        let Some(ask) = sizing::ask_of(&record) else {
+            return true;
+        };
+        all.push(MachineAsk {
+            machine: machine.name.clone(),
+            provider: provider.clone(),
+            session_id: None,
+            ask: Some(ask),
+        });
+        // No agent asks anything while it is off.
+        machine.state != MachineState::Stopped || one.provider.is_asleep(machine)
+    });
+    let chosen = chosen.in_state(which, &[MachineState::Running]).await;
     let mut problems = chosen.problems;
     let mut looks: Vec<BoxFuture<'_, _>> = Vec::new();
     for One {
@@ -574,28 +589,16 @@ async fn all_asked(providers: &Providers<'_>, which: &Which) -> Result<MachinesA
                 Ok(machine) => look::look(provider, &machine, At::Agents, look::LIMIT).await,
                 Err(error) => Err(error),
             };
-            let id = &provider.info.provider_id;
-            let record = record::load(id, &machine).unwrap_or_default();
-            let size = sizing::ask_of(&record);
-            (id.clone(), machine.name, look, size)
+            (provider.info.provider_id.clone(), machine.name, look)
         }));
     }
     let looks = at_once(LOOKS_AT_ONCE, looks).await;
-    let mut all = Vec::new();
-    for (provider, machine, look, size) in looks {
+    for (provider, machine, look) in looks {
         match look {
             Ok(look) => {
                 if look.agents_unknown {
                     problems.push(format!("{machine}: {}", look.problems.join("; ")));
                 }
-                // Nobody there asked, but an answer names an agent as well as its machine.
-                let first = look.agents.first().map(|agent| agent.session_id);
-                all.extend(first.zip(size).map(|(session_id, ask)| MachineAsk {
-                    machine: machine.clone(),
-                    provider: provider.clone(),
-                    session_id,
-                    ask: Some(ask),
-                }));
                 for agent in look.agents {
                     let AgentState::NeedsAnswer { asks } = agent.state else {
                         continue;
@@ -605,7 +608,7 @@ async fn all_asked(providers: &Providers<'_>, which: &Which) -> Result<MachinesA
                     all.extend(asks.map(|ask| MachineAsk {
                         machine: machine.clone(),
                         provider: provider.clone(),
-                        session_id: agent.session_id,
+                        session_id: Some(agent.session_id),
                         ask,
                     }));
                 }

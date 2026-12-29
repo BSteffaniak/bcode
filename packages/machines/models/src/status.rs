@@ -342,7 +342,7 @@ pub struct MachineEvent {
     pub problem: Option<String>,
 }
 
-/// What agents ask: the output of `bcode machine answer --json`.
+/// What agents ask, and Bcode of their machines: the output of `bcode machine answer --json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachinesAsks {
     /// [`MACHINE_STATUS_VERSION`].
@@ -356,16 +356,18 @@ pub struct MachinesAsks {
     pub problems: Vec<String>,
 }
 
-/// Something that an agent asked, with where.
+/// Something that is asked, with where.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineAsk {
     /// Name of the machine.
     pub machine: String,
     /// Short name of its provider.
     pub provider: String,
-    /// The session whose agent asked.
-    pub session_id: SessionId,
-    /// What it asked. Absent when only the agent's own window can show and answer it: open the
+    /// The session whose agent asked. Absent when Bcode asks about the machine itself, as for another
+    /// size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// What is asked. Absent when only the agent's own window can show and answer it: open the
     /// session there.
     #[serde(default)]
     pub ask: Option<AgentAsk>,

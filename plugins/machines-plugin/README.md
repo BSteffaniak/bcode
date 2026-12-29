@@ -299,7 +299,7 @@ bcode machine wait 'bm*' --timeout 60 # minutes
 bcode machine send web "Also update the docs."
 bcode machine send web/SESSION --file more.md
 bcode machine send web --now "Stop, use the other API."
-bcode machine answer                  # list what agents ask
+bcode machine answer                  # list what agents ask, and what is asked about machines, also of one that is off
 bcode machine answer web ID           # all of one request
 bcode machine answer web ID --approve # or --deny, or --payload answer.json for a question
 bcode machine answer web size-up-3f9a21c0 --approve # a larger size, for which Bcode itself asks; see below

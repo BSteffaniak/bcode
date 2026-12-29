@@ -314,6 +314,47 @@ async fn each_session_of_a_machine_is_told_with_its_result() {
 }
 
 #[tokio::test]
+async fn what_is_asked_of_a_machine_is_listed_without_an_agent_and_while_it_is_off() {
+    let fleet = Fleet::new(["web", "off", "gone"]);
+    fleet.agents("web", &[]);
+    fleet.write("gone", "unreachable", "");
+    let mut fakes = fleet.fakes();
+    for fake in fakes.plugins.values_mut() {
+        for machine in &mut fake.machines {
+            if machine.name == "off" {
+                machine.state = MachineState::Stopped;
+            }
+        }
+    }
+    let providers = fakes.providers();
+    let all = choose(&providers, &Which::new(&[], true)).await;
+    for one in all.found().expect("machines").machines {
+        let name = &one.machine.name;
+        let mut record = record::Record::default();
+        record.sizing.asks = Some(sizing::Asked {
+            id: format!("size-up-{name}"),
+            text: format!("Give {name} the size large?"),
+            ..sizing::Asked::default()
+        });
+        record::save(one.provider, &one.machine, &record).expect("noted");
+    }
+    for names in [vec![], words(&["web", "off", "gone"])] {
+        let which = Which::new(&names, names.is_empty());
+        let asked = all_asked(&providers, &which).await.expect("asked");
+        let mut lines: Vec<_> = asked.asks.iter().map(line).collect();
+        lines.sort();
+        let expected = ["gone", "off", "web"].map(|name| {
+            format!("{name}\tsize-up-{name}\tpermission\t-\tGive {name} the size large?")
+        });
+        assert_eq!(lines, expected);
+        assert_eq!(asked.problems.len(), 1, "{:?}", asked.problems);
+        let text = serde_json::to_string(&asked).expect("json");
+        let read: MachinesAsks = serde_json::from_str(&text).expect("asks");
+        assert_eq!(read, asked);
+    }
+}
+
+#[tokio::test]
 async fn one_that_only_its_window_can_answer_is_no_silence() {
     let fleet = Fleet::new(["web", "gone"]);
     let mut hidden = asking("Tabs", "p1", "Run ls");
@@ -331,7 +372,7 @@ async fn one_that_only_its_window_can_answer_is_no_silence() {
     };
     assert_eq!(
         (ask.session_id, &ask.ask),
-        (hidden.glance.session_id, &None)
+        (Some(hidden.glance.session_id), &None)
     );
     assert!(line(ask).contains("only its own window can answer"));
     assert_eq!(asked.problems.len(), 1);
