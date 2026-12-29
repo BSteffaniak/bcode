@@ -1423,8 +1423,7 @@ impl BcodeRuntimeModel {
             .chat
             .app
             .plugin_presentation()
-            .map(super::plugin_tui::PluginTuiPresentation::take_content_answers)
-            .unwrap_or_default();
+            .map_or_default(super::plugin_tui::PluginTuiPresentation::take_content_answers);
         for (id, answer) in answers {
             #[cfg(test)]
             {
