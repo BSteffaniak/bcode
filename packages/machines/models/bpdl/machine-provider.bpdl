@@ -950,6 +950,53 @@ interface machine-reclaim {
     command rule() -> reclaim-rule;
 }
 
+/// Giving a machine that is off another size. Everything on its disk stays, and so does its identifier.
+///
+/// A provider serves it only where its service does that. Clients move the work to another machine
+/// otherwise.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-resize {
+    record other-sizes {
+        /// The size that it has now, by its name in `machine-sizes`. Absent when that is not known.
+        @default now: string?,
+        /// The sizes that it can be started with instead, by the same names. Smaller ones are among them
+        /// only where the service makes a machine smaller too.
+        sizes: list<string>,
+        /// Why there are none, or why some are missing, in one sentence for the user. Such as that a
+        /// disk only grows.
+        @default why: string?,
+    }
+
+    @strict
+    record sized-start {
+        /// The provider's own identifier.
+        id: string,
+        /// One of the names that `sizes-for` tells.
+        size: string,
+        /// Seconds from now until it stops by itself, as for `start`.
+        lifetime_seconds: u64,
+        /// Whether the user agreed to start it whatever there is to know, as in `machine-start`.
+        @default agreed: bool,
+    }
+
+    /// Exactly one of them.
+    record sized-result {
+        /// The machine, which is on or about to be, never `stopped`.
+        @default started: machine-provider.machine?,
+        /// What the user has to know first, in one sentence. Nothing was changed.
+        @default ask: string?,
+    }
+
+    /// The sizes that a machine can be started with once it is off. It may be asked while it runs. It
+    /// changes nothing and wakes none.
+    command sizes-for(request: machine-provider.machine-request) -> other-sizes;
+
+    /// Start a machine that is off, or asleep, with another size. After an error the machine still has
+    /// its disk, and `start` works. It may then have either size. One that runs is refused.
+    command start-sized(request: sized-start) -> sized-result;
+}
+
 /// Several providers in one plugin, such as one for each address of the same protocol. Each is shown
 /// as a provider of its own.
 ///

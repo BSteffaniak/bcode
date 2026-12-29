@@ -60,6 +60,7 @@ pub use bpdl::machine_provider::{
     MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, MachineState,
 };
 pub use bpdl::machine_reclaim::ReclaimRule;
+pub use bpdl::machine_resize::{OtherSizes, SizedResult, SizedStart};
 pub use bpdl::machine_room::{OtherUse, Pool, Room, RoomRequest};
 pub use bpdl::machine_sign_in::SignInState;
 pub use bpdl::machine_sign_in_page::SignInPage;
@@ -78,10 +79,10 @@ pub use bpdl::{
     machine_attempts as attempts, machine_care as care, machine_entries as entries,
     machine_identity as identity, machine_kind as kind, machine_looks as looks,
     machine_notices as notices, machine_offers as offers, machine_projects as projects,
-    machine_reclaim as reclaim, machine_room as room, machine_sign_in as sign_in,
-    machine_sign_in_page as sign_in_page, machine_sizes as sizes, machine_sleep as sleep,
-    machine_snapshots as snapshots, machine_spending_limit as spending_limit,
-    machine_start as starting,
+    machine_reclaim as reclaim, machine_resize as resize, machine_room as room,
+    machine_sign_in as sign_in, machine_sign_in_page as sign_in_page, machine_sizes as sizes,
+    machine_sleep as sleep, machine_snapshots as snapshots,
+    machine_spending_limit as spending_limit, machine_start as starting,
 };
 
 /// The contract of services that keep files for machines, generated from `bpdl/file-store.bpdl`.
@@ -264,6 +265,11 @@ mod tests {
             "machine-reclaim",
             crate::reclaim::SERVICE_CONTRACT,
             "87edf8884597de40a388f439743a25affe57239b1a8ef20b8042f54c84df7b58",
+        ),
+        (
+            "machine-resize",
+            crate::resize::SERVICE_CONTRACT,
+            "269e70db60508002a63e1385fde2d515b05f897f9c26b355ef845e3ba7ffbcbb",
         ),
         (
             "machine-entries",

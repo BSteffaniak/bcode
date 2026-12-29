@@ -12,10 +12,10 @@ use bcode_machine_models::{
     Ability, ActionRequest, EntryRequest, LimitAnswer, LimitFound, LimitRequest, LogRequest,
     Machine, MachineChoice, MachineCommandRequest, MachineCreateRequest, MachineExtendRequest,
     MachineProviderInfo, MachineRequest, MachineState, NoticeRequest, Offered, Offers,
-    RenameRequest, SignInRequest, SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest,
-    StartRequest, account, actions, allowances, attempts, care, contract, credential, entries,
-    identity, kind, looks, notices, offers, projects, reclaim, room, sign_in, sign_in_page, sizes,
-    sleep, snapshots, spending_limit, starting,
+    RenameRequest, SignInRequest, SizedStart, SizesRequest, SnapshotCreateRequest, SnapshotRequest,
+    SnapshotSaveRequest, StartRequest, account, actions, allowances, attempts, care, contract,
+    credential, entries, identity, kind, looks, notices, offers, projects, reclaim, resize, room,
+    sign_in, sign_in_page, sizes, sleep, snapshots, spending_limit, starting,
 };
 use bmux_plugin_sdk::author::Error;
 use std::{collections::BTreeSet, fmt::Debug, sync::Arc};
@@ -48,6 +48,7 @@ pub struct Provider {
     projects: Option<projects::v1::Client>,
     reclaim: Option<reclaim::v1::Client>,
     start: Option<starting::v1::Client>,
+    resize: Option<resize::v1::Client>,
     manifest: String,
 }
 
@@ -77,6 +78,7 @@ impl Provider {
             projects: None,
             reclaim: None,
             start: None,
+            resize: None,
             manifest: manifest.to_owned(),
         }
     }
@@ -223,6 +225,13 @@ impl Provider {
         self
     }
 
+    /// Its machines can get another size.
+    #[must_use]
+    pub fn with_resize<P: resize::v1::MachineResize>(mut self, plugin: &Arc<P>) -> Self {
+        self.resize = Some(resize::v1::Client::direct(plugin.clone()));
+        self
+    }
+
     /// Its service takes back machines that do too little.
     #[must_use]
     pub fn with_reclaim<P: reclaim::v1::MachineReclaim>(mut self, plugin: &Arc<P>) -> Self {
@@ -293,6 +302,7 @@ pub async fn check(provider: &Provider, given: Given<'_>) {
         assert_ne!(told.after_seconds, Some(0));
     }
     start_works(provider, offered, given).await;
+    resize_works(provider, offered, given).await;
     sleep_works(provider).await;
     placing::sizes_are_told(provider, &told).await;
     placing::room_is_told(provider, &told).await;
@@ -414,6 +424,7 @@ fn interfaces(provider: &Provider, offered: Offered<'_>) {
         (projects::INTERFACE_ID_STR, provider.projects.is_some()),
         (reclaim::INTERFACE_ID_STR, provider.reclaim.is_some()),
         (starting::INTERFACE_ID_STR, provider.start.is_some()),
+        (resize::INTERFACE_ID_STR, provider.resize.is_some()),
     ];
     let served = served.into_iter().filter(|(_, serves)| *serves);
     assert_eq!(named, served.map(|(id, _)| id).collect::<BTreeSet<_>>());
@@ -723,6 +734,65 @@ async fn start_works(provider: &Provider, offered: Offered<'_>, given: Given<'_>
         .stop(request(stopped))
         .await
         .expect("stopped");
+}
+
+/// A machine that is off gets each size that it is said to get, and nothing else does.
+async fn resize_works(provider: &Provider, offered: Offered<'_>, given: Given<'_>) {
+    let Some(client) = &provider.resize else {
+        return;
+    };
+    assert!(offered.can(Ability::Start), "nothing can be started");
+    let wanted = |id: &str, size: &str| SizedStart {
+        id: id.to_owned(),
+        size: size.to_owned(),
+        lifetime_seconds: 3600,
+        agreed: true,
+    };
+    let gone = client.sizes_for(request(given.gone)).await;
+    gone.expect_err("told the sizes of one that is gone");
+    for id in std::iter::once(given.running).chain(given.stopped) {
+        let told = client.sizes_for(request(id)).await.expect("told the sizes");
+        let sizes: BTreeSet<_> = told.sizes.iter().collect();
+        assert_eq!(sizes.len(), told.sizes.len(), "a size is there twice");
+        assert!(
+            !told
+                .sizes
+                .iter()
+                .any(|size| told.now.as_ref() == Some(size))
+        );
+        assert!(
+            !told.sizes.is_empty() || told.why.is_some(),
+            "nobody knows why"
+        );
+        let texts = told.now.iter().chain(&told.sizes).chain(&told.why);
+        texts.for_each(|text| is_line(text));
+        if let Some(sizes) = &provider.sizes {
+            let known = sizes.sizes(SizesRequest::default()).await.expect("sizes");
+            let is_known = |size: &String| known.sizes.iter().any(|one| one.value == *size);
+            assert!(told.sizes.iter().all(is_known), "nobody knows its price");
+        }
+    }
+    let Some(stopped) = given.stopped else {
+        return;
+    };
+    let odd = client.start_sized(wanted(stopped, "--no-such-size")).await;
+    odd.expect_err("started with a size that there is not");
+    let told = client.sizes_for(request(stopped)).await.expect("told");
+    let Some(size) = told.sizes.first() else {
+        return;
+    };
+    let gone = client.start_sized(wanted(given.gone, size)).await;
+    gone.expect_err("started one that is gone");
+    let running = client.start_sized(wanted(given.running, size)).await;
+    running.expect_err("one that runs got another size");
+    let started = client.start_sized(wanted(stopped, size)).await;
+    let machine = started.expect("started").started;
+    let machine = machine.expect("nothing more to ask");
+    is_machine(&machine);
+    assert_eq!(machine.id, stopped);
+    assert_ne!(machine.state, MachineState::Stopped);
+    let stop = provider.machines.stop(request(stopped)).await;
+    stop.expect("stopped");
 }
 
 /// Reading leaves those that sleep asleep.

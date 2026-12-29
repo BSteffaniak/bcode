@@ -32,6 +32,7 @@ bundled ones do.
 | `machine-projects/v1` | The projects that the service itself puts on a machine, with their directories, so that nobody clones them again. |
 | `machine-spending-limit/v1` | A limit at the service itself, which stops what would cost money: a question that leads the user to it, and a look whether it is set. |
 | `machine-start/v1` | Start a machine of which the user may have to know something first, such as that it might cost money. |
+| `machine-resize/v1` | The sizes that one machine can be started with instead of its own, and a start with one of them. Its disk stays. |
 | `machine-reclaim/v1` | The service may take back machines that do too little. |
 | `machine-entries/v1` | Several providers in one plugin. |
 
@@ -77,7 +78,7 @@ always asks, and stopping then asks too and says that the losses are not known.
 Some things are told by serving their interface alone and have no ability: `machine-allowances/v1`,
 `machine-sign-in/v1`, `machine-sleep/v1`, `machine-sizes/v1`, `machine-room/v1`, `machine-attempts/v1`,
 `machine-notices/v1`, `machine-looks/v1`, `machine-identity/v1`, `machine-projects/v1`, `machine-sign-in-page/v1`,
-`machine-spending-limit/v1`, `machine-start/v1` and `machine-reclaim/v1`.
+`machine-spending-limit/v1`, `machine-start/v1`, `machine-resize/v1` and `machine-reclaim/v1`.
 Where the service does not tell something, leave it out rather than guess: what is absent is not known.
 
 `loses` holds for every machine and is declared without asking the service. A provider that only finds out at a start
@@ -172,6 +173,10 @@ a name that the service keeps with the machine, such as a label, and `find-attem
 * A page that the user has to open may be needed on another computer. Tell the page of a sign-in in
   `machine-sign-in-page/v1`. Bcode always prints the address on a line of its own, and opens a browser only where the
   user sees one. `show_web_page` of `bcode_desktop_open` does both, for any command.
+* Serve `machine-resize/v1` only where the service gives a machine that is off another size and keeps its disk. Tell
+  smaller sizes only where it makes a machine smaller too, and in `why` what limits it, such as a disk that only
+  grows. The names are those of `machine-sizes/v1`, which tells what they have and cost. Bcode decides when and
+  whether; where the interface is not served, it moves the work to a new machine.
 * Return promptly. A machine may be `starting`; it is asked for with `get` until it is ready.
 * A service that puts a project on its machines tells that in `machine-projects/v1`. Bcode links to it from the home
   directory, where layers, tasks and saved work look for projects. When nothing is there after all, it is cloned.
