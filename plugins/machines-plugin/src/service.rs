@@ -156,7 +156,11 @@ fn told<'a>(provider: &'a Provider<'_>, check: Option<Result<AccountCheck, Strin
 fn is_shown(provider: &Provider<'_>, ability: Ability) -> bool {
     match ability {
         Ability::Add => provider.info.existing,
-        Ability::Terminal => !provider.offered().can(ability),
+        Ability::Terminal => {
+            let offered = provider.offered();
+            let told = offered.told(ability);
+            !offered.can(ability) || told.is_some_and(|told| told.limit.is_some())
+        }
         _ => true,
     }
 }
@@ -568,4 +572,46 @@ fn checked(action: &MachineAction, words: &[&String]) -> Result<BTreeMap<String,
         return Err(format!("{} is missing. Write: {usage}", parameter.id));
     }
     Ok(arguments)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::fleet::Fleet;
+
+    #[tokio::test]
+    async fn a_terminal_is_told_of_where_there_is_something_to_say() {
+        let mut fleet = Fleet::new(["web"]);
+        fleet.fake = fleet.fake.offering(&Ability::ALL);
+        let mut says = Vec::new();
+        for (limit, missing) in [
+            (None, None),
+            (Some("with a new one"), None),
+            (None, Some("there is none")),
+        ] {
+            let told = fleet.fake.told(Ability::Terminal);
+            told.limit = limit.map(str::to_owned);
+            told.missing = missing.map(str::to_owned);
+            let fakes = fleet.fakes();
+            let providers = fakes.providers();
+            let provider = providers.named("one").await.expect("provider");
+            let text = described(provider, None);
+            let line = text.lines().find(|line| line.contains("open Bcode"));
+            says.push(line.map(|line| line.trim().to_owned()));
+        }
+        let [none, can, cannot] = &says[..] else {
+            panic!("{says:?}");
+        };
+        assert_eq!(none, &None, "it goes without saying");
+        let can = can.as_deref();
+        assert_eq!(
+            can,
+            Some("can open Bcode or a shell on machines: with a new one")
+        );
+        let cannot = cannot.as_deref();
+        assert_eq!(
+            cannot,
+            Some("cannot open Bcode or a shell on machines: there is none")
+        );
+    }
 }
