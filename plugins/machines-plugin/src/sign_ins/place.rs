@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     providers::Provider,
-    put::{Here, Put, begins},
+    put::{Here, Put},
     setup::{archive, login, remote},
 };
 use bcode_machine_models::{
@@ -187,11 +187,15 @@ impl Packing {
         }
         let name = &self.name;
         let archive = archive(self.directory.path(), &[name]).await?;
-        let command = format!(
-            "{}set -e; umask 077; {DIRECTORY}; n={name}; {SCRIPT}; mkdir -p \"$d\"; {TAKE_BACK}; \
-             tar -xf - -C \"$d\"; if ! run place; then if run remove; then rm -rf \"$d/$n\"; fi; exit 1; fi; \
-             echo '{mark}' >\"$d/$n/mark\"",
-            begins(put.as_ref())
+        let command = put.map_or_else(
+            || {
+                format!(
+                    "set -e; umask 077; {DIRECTORY}; n={name}; {SCRIPT}; mkdir -p \"$d\"; {TAKE_BACK}; \
+                     tar -xf - -C \"$d\"; if ! run place; then if run remove; then rm -rf \"$d/$n\"; fi; exit 1; fi; \
+                     echo '{mark}' >\"$d/$n/mark\""
+                )
+            },
+            |put| format!("{}place_sign_in {name} '{mark}'", put.begins()),
         );
         remote(provider, machine, &login(&command), &archive)
             .await
@@ -226,6 +230,21 @@ pub async fn place(
         mark,
         renew_by: packed.renew_by,
     })
+}
+
+/// Place a sign-in of this name, whose only file `key` has this text.
+#[cfg(test)]
+pub async fn place_packed(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    (name, key): (&str, &str),
+    packed: &PackedSignIn,
+) -> Result<(), String> {
+    let packing = Packing::new(name)?;
+    std::fs::write(packing.files().join("key"), key).map_err(failed)?;
+    packing
+        .send(provider, machine, packed, None, "copy-one-")
+        .await
 }
 
 /// The name under which the settings of an agent are placed.
@@ -284,9 +303,10 @@ pub async fn remove(provider: &Provider<'_>, machine: &Machine, name: &str) -> R
     if !is_name(name) {
         return Err("unexpected name of a sign-in".to_owned());
     }
-    let own = own(provider)?;
-    let command =
-        format!("set -e; {DIRECTORY}; n={name}; {SCRIPT}; {own}; if is_own; then {TAKE_BACK}; fi");
+    let command = Put::on(provider, machine)?.map_or_else(
+        || format!("set -e; {DIRECTORY}; n={name}; {SCRIPT}; {TAKE_BACK}"),
+        |put| format!("{}undo_sign_in {name}", put.begins()),
+    );
     remote(provider, machine, &login(&command), &[])
         .await
         .map(drop)

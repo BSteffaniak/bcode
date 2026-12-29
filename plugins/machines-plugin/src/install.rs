@@ -117,8 +117,17 @@ pub async fn ensure(
         None => (download(RELEASES), Vec::new()),
     };
     noted("begin_program").await?;
-    let aside = if put.is_some() { SET_ASIDE } else { "" };
-    let script = format!("sh -c {}", quote(&install_script(&source, aside)));
+    let script = put.as_ref().map_or_else(
+        || install_script(&source, PLACE),
+        |put| {
+            let into = format!(
+                "{}new=$(mktemp -d \"$lib.$me.XXXXXX\")\nscrap=$new\n",
+                put.library()
+            );
+            install_script(&source, PLACE_WITH_RECORD).replace(TEMPORARY, &into)
+        },
+    );
+    let script = format!("sh -c {}", quote(&script));
     remote(provider, machine, &login(&script), &input)
         .await
         .map_err(|_| format!("Bcode could not be installed on {}", machine.name))?;
@@ -161,21 +170,27 @@ async fn there(provider: &Provider<'_>, machine: &Machine) -> Result<There, Stri
     })
 }
 
-/// Keeps the Bcode of the owner of a computer that has a record, which then says that there was one.
-const SET_ASIDE: &str = r#"put="$HOME/.config/bcode/machine/put/program"
-if [ -e "$put/had-lib" ] && [ ! -e "$put/lib" ]; then mv "$HOME/.local/lib/bcode" "$put/lib"; fi
+/// Where it is until it has run.
+const TEMPORARY: &str = r#"new=$(mktemp -d "$HOME/.local/lib/bcode.XXXXXX")
+trap 'rm -rf "$new"' EXIT
 "#;
+/// Puts `$new/bcode` in place.
+const PLACE: &str = r#"rm -rf "$HOME/.local/lib/bcode"
+mv "$new/bcode" "$HOME/.local/lib/bcode"
+ln -sf ../lib/bcode/bcode "$HOME/.local/bin/bcode"
+"#;
+/// The same on a computer that keeps a record, also of the Bcode that its owner had. What it is made of
+/// is on its way here for long, and others need not wait for that.
+const PLACE_WITH_RECORD: &str = "set +u\nopen_record\nplace_program \"$new/bcode\"\n";
 
-/// Take `$new/archive` as a release or as the program itself, and put it in place only once it
-/// has run. A release keeps its other files beside the program. `aside` runs before what is there goes.
-fn install_script(source: &str, aside: &str) -> String {
+/// Take `$new/archive` as a release or as the program itself, and have `place` put it in place only once
+/// it has run. A release keeps its other files beside the program.
+fn install_script(source: &str, place: &str) -> String {
     format!(
         r#"set -eu
 umask 022
 mkdir -p "$HOME/.local/bin" "$HOME/.local/lib"
-new=$(mktemp -d "$HOME/.local/lib/bcode.XXXXXX")
-trap 'rm -rf "$new"' EXIT
-{source}
+{TEMPORARY}{source}
 mkdir "$new/bcode"
 if tar -xf "$new/archive" -C "$new/bcode" 2>/dev/null; then
     rm "$new/archive"
@@ -190,10 +205,7 @@ if ! version=$("$new/bcode/bcode" --version); then
     echo "this Bcode does not run on $(uname -s) $(uname -m) here" >&2
     exit 1
 fi
-{aside}rm -rf "$HOME/.local/lib/bcode"
-mv "$new/bcode" "$HOME/.local/lib/bcode"
-ln -sf ../lib/bcode/bcode "$HOME/.local/bin/bcode"
-echo "installed $version" >&2
+{place}echo "installed $version" >&2
 "#
     )
 }
@@ -202,7 +214,7 @@ echo "installed $version" >&2
 /// for the user who runs it.
 #[must_use]
 pub fn release_script() -> String {
-    install_script(&download(RELEASES), "")
+    install_script(&download(RELEASES), PLACE)
 }
 
 const RECEIVE: &str = r#"cat >"$new/archive""#;
@@ -286,7 +298,7 @@ mod tests {
         let script = format!(
             "uname() {{ case $1 in -s) echo Linux ;; -m) echo {processor} ;; esac; }}\n\
              {}",
-            install_script(source, "")
+            install_script(source, PLACE)
         );
         let mut child = Command::new("sh")
             .args(["-c", &script])

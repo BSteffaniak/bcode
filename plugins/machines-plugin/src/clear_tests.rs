@@ -147,6 +147,17 @@ impl Desk {
         sessions: bool,
         yes: impl Fn(&str) -> bool + Sync,
     ) -> (Result<(), String>, Vec<String>) {
+        let (done, asked, _) = self.clears_telling(settings, sessions, yes).await;
+        (done.map(drop), asked)
+    }
+
+    /// The same, with the last line and all others that were told.
+    async fn clears_telling(
+        &self,
+        settings: &str,
+        sessions: bool,
+        yes: impl Fn(&str) -> bool + Sync,
+    ) -> (Result<Option<String>, String>, Vec<String>, String) {
         let agent = Agent::default();
         let both = Both::new(&agent, &self.fleet);
         let client = BcodeClient::default_endpoint_without_runtime_context();
@@ -161,8 +172,16 @@ impl Desk {
             Ok(yes(question))
         };
         let settings = Settings::of(settings);
-        let done = clear::clear_with(&client, &both.providers(), &settings, options, ask).await;
-        (done, asked.into_inner().expect("asked"))
+        let told = Mutex::new(String::new());
+        let tell = |line: &str| {
+            let mut told = told.lock().expect("told");
+            told.push_str(line);
+            told.push('\n');
+        };
+        let providers = both.providers();
+        let done = clear::clear_with(&client, &providers, &settings, options, (ask, tell)).await;
+        let asked = asked.into_inner().expect("asked");
+        (done, asked, told.into_inner().expect("told"))
     }
 
     async fn is_cleared(&self, settings: &str) {
@@ -287,8 +306,15 @@ async fn what_the_owner_changed_since_stays() {
     );
     let profile = desk.read(".profile").expect("profile");
     desk.write(".profile", &format!("{profile}export OWN=1\n"));
-    let done = desk.clears(&settings, false, |_| false).await;
-    assert_eq!(done, (Ok(()), Vec::new()));
+    let (done, _, told) = desk.clears_telling(&settings, false, |_| false).await;
+    // The credential is still in what the owner made of its file.
+    assert_eq!(done, Ok(None));
+    let holds = "still with a credential from here";
+    assert!(
+        told.lines()
+            .any(|line| line.contains(holds) && line.contains("/.npm/token")),
+        "{told}"
+    );
     let read = |file: &str| desk.read(file).unwrap_or_default();
     assert_eq!(read(".npm/token"), "npm-secret and more");
     assert_eq!(read(".npm/token.before-bcode"), "another one\n");
@@ -301,6 +327,18 @@ async fn what_the_owner_changed_since_stays() {
         read(".profile"),
         "PATH=\"$HOME/bin:/usr/bin:/bin\"; export PATH\nexport OWN=1\n"
     );
+    let there = desk.all();
+    assert!(
+        !there.contains_key(".config/bcode/machine/credentials"),
+        "{there:#?}"
+    );
+    let (done, _, told) = desk.clears_telling(&settings, false, |_| false).await;
+    assert_eq!(done, Ok(None));
+    assert!(told.contains(holds), "{told}");
+    assert_eq!(desk.all(), there);
+    desk.write(".npm/token", "another one\nand more\n");
+    let (done, ..) = desk.clears_telling(&settings, false, |_| false).await;
+    assert!(done.is_ok_and(|last| last.is_some()));
     assert!(!desk.has(".config/bcode/machine"));
 }
 
@@ -694,4 +732,310 @@ async fn a_rented_machine_keeps_no_record_and_is_not_cleared() {
             .expect_err("refused")
             .contains("bcode machine delete desk")
     );
+}
+
+/// The computer keeps Git's settings elsewhere, with a link to them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_a_link_leads_to_is_changed_where_it_is() {
+    let desk = Desk::new();
+    desk.write("dotfiles/git", "[user]\n\tname = Bo");
+    std::os::unix::fs::symlink("dotfiles/git", desk.home().join(".gitconfig")).expect("link");
+    let settings = settings(&desk);
+    let before = desk.all();
+    desk.set_up(&settings).await;
+    let git = desk.read("dotfiles/git").expect("settings");
+    // The last line had no end, and is still one of its own.
+    assert!(git.starts_with("[user]\n\tname = Bo\n[include]\n"), "{git}");
+    assert!(desk.all()[".gitconfig"].starts_with("-> "));
+    desk.write("dotfiles/git", &format!("{git}[core]\n\tpager = cat\n"));
+    desk.is_cleared(&settings).await;
+    let mut after = desk.all();
+    let git = after.insert("dotfiles/git".to_owned(), before["dotfiles/git"].clone());
+    let expected = "[user]\n\tname = Bo\n[core]\n\tpager = cat\n";
+    assert!(git.is_some_and(|text| text.ends_with(expected)));
+    assert_eq!(after, before);
+}
+
+/// Claude Code there may have its settings elsewhere since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_is_taken_out_of_the_settings_that_got_it() {
+    let desk = Desk::new();
+    let token = format!("sk-ant-oat01-{}", "m".repeat(95));
+    claude::write_private(&Slot::Claude.file(), &token).expect("saved");
+    let settings = "providers.one.claude = \"subscription\"";
+    let before = desk.all();
+    let profile = desk.read(".profile").expect("profile");
+    let moves = |to: &str| {
+        let line = format!("export CLAUDE_CONFIG_DIR=\"$HOME/{to}\"\n");
+        desk.write(".profile", &format!("{profile}{line}"));
+    };
+    let has = |file: &str| desk.read(file).is_some_and(|text| text.contains(&token));
+    desk.set_up(settings).await;
+    assert!(has(".claude/settings.json"));
+    // With the next setup only the new one has it.
+    moves("one");
+    desk.set_up(settings).await;
+    assert!(has("one/settings.json") && !has(".claude/settings.json"));
+    moves("two");
+    desk.is_cleared(settings).await;
+    desk.write(".profile", &profile);
+    assert_eq!(desk.all(), before);
+}
+
+/// What an earlier version kept of the owner's own instructions.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owners_instructions_come_back_from_an_earlier_version() {
+    let file = ".config/bcode/AGENTS.md";
+    // Yes to each, or only to what is not said to be theirs.
+    for says_all in [true, false] {
+        let desk = Desk::new();
+        desk.write(file, "own words\n\nsent\n");
+        desk.write(".config/bcode/machine/AGENTS.md", "own words\n");
+        desk.write(".config/bcode/machine/config-files", "AGENTS.md\n");
+        desk.write(".config/bcode/machine/config-sums", "1 2 ./AGENTS.md\n");
+        let (_, asked) = desk
+            .clears("", false, |it| says_all || !it.contains("Put back"))
+            .await;
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked[0].contains("Put back the instructions"), "{asked:?}");
+        assert!(!desk.has(".config/bcode/machine"));
+        let kept = if says_all {
+            file.to_owned()
+        } else {
+            format!("{file}.before-bcode")
+        };
+        assert_eq!(desk.read(&kept).as_deref(), Some("own words\n"));
+    }
+}
+
+/// They stay in front of those that are sent, and what the owner made of both comes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn instructions_that_were_edited_there_come_back() {
+    let desk = Desk::new();
+    let file = ".config/bcode/AGENTS.md";
+    desk.write(file, "own words\n");
+    let sent = tempfile::tempdir().expect("directory");
+    let puts = async |text: &str| {
+        std::fs::write(sent.path().join("AGENTS.md"), text).expect("file");
+        let archive = setup::archive(sent.path(), &["AGENTS.md"]).await;
+        desk.library("put_configuration 1", &archive.expect("archive"))
+            .await;
+    };
+    puts("sent\n").await;
+    assert_eq!(desk.read(file).as_deref(), Some("own words\n\nsent\n"));
+    desk.write(file, "own words\n\nsent\nedited\n");
+    for text in ["sent again\n", "and again\n"] {
+        puts(text).await;
+        let expected = format!("own words\n\n{text}");
+        assert_eq!(desk.read(file), Some(expected));
+    }
+    let (done, _, told) = desk.clears_telling("", false, |_| false).await;
+    assert!(done.is_ok_and(|last| last.is_some()));
+    assert!(told.contains("AGENTS.md.before-bcode"), "{told}");
+    let edited = "own words\n\nsent\nedited\n";
+    assert_eq!(desk.read(file).as_deref(), Some(edited));
+    let first = desk.read(&format!("{file}.before-bcode"));
+    assert_eq!(first.as_deref(), Some("own words\n"));
+    assert!(!desk.has(".config/bcode/machine"));
+}
+
+/// Somebody signs another account in to `gh` beside the one from here.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_is_told_that_a_changed_file_still_has_a_credential() {
+    let desk = Desk::new();
+    let settings = "[providers.one]\ngithub = \"machine\"\n";
+    let hosts = ".config/gh/hosts.yml";
+    let sent = "github.com:\n    oauth_token: gho_mine\n";
+    let signs_in = format!(
+        "begin_credentials\nprintf '{}' | sign_gh_in\nprintf gho_mine | \
+         put_here \"$d/credentials/github\" credentials\nend_credentials",
+        sent.replace('\n', "\\n")
+    );
+    desk.library(&signs_in, &[]).await;
+    assert_eq!(desk.read(hosts).as_deref(), Some(sent));
+    // `gh` writes the same in another way.
+    desk.write(hosts, &format!("# gh\n{sent}"));
+    desk.is_cleared(settings).await;
+    assert!(!desk.has(".config"));
+
+    desk.library(&signs_in, &[]).await;
+    let other = "work.example:\n    oauth_token: gho_other\n";
+    desk.write(hosts, &format!("{sent}{other}"));
+    // Neither is it lost when Bcode puts its own there once more.
+    desk.library(&signs_in, &[]).await;
+    for _ in 0..2 {
+        let (done, _, told) = desk.clears_telling(settings, false, |_| false).await;
+        assert_eq!(done, Ok(None), "{told}");
+        assert!(told.contains("still with a credential"), "{told}");
+        assert!(told.contains("hosts.yml"), "{told}");
+        assert!(!desk.has(".config/bcode/machine/credentials"));
+        let now = desk.read(hosts);
+        assert_eq!(now, Some(format!("{sent}{other}")));
+    }
+    desk.write(hosts, other);
+    let (done, ..) = desk.clears_telling(settings, false, |_| false).await;
+    assert!(done.is_ok_and(|last| last.is_some()));
+    assert_eq!(desk.read(hosts).as_deref(), Some(other));
+    assert!(!desk.has(".config/bcode"));
+}
+
+/// The secrets of several computers are none of the owner's, also when they send the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_of_another_computer_is_not_the_owners() {
+    let desk = Desk::new();
+    let settings = settings(&desk);
+    let others = settings.replace("npm-secret", "npm-other");
+    let last = async |computer: &str, settings: &str| {
+        desk.from(computer);
+        let (done, _, told) = desk.clears_telling(settings, false, |_| false).await;
+        done.expect(&told).is_some()
+    };
+    let has_secret = || {
+        let mut all = desk.all().into_iter();
+        all.find(|(_, text)| text.contains("npm-secret"))
+    };
+    let set_up = async |computer: &str, settings: &str| {
+        desk.from(computer);
+        desk.set_up(settings).await;
+    };
+    let before = desk.all();
+
+    // Nothing of the first one stays in what is noted of the other one.
+    set_up("mine", &settings).await;
+    set_up("other", &others).await;
+    assert!(last("mine", &settings).await);
+    assert_eq!(has_secret(), None);
+    assert!(last("other", &others).await);
+    assert_eq!(desk.all(), before);
+
+    // Both send the same, and the owner takes that into their own.
+    set_up("mine", &settings).await;
+    set_up("other", &settings).await;
+    desk.write(".npm/token", "npm-secret\nand more\n");
+    assert!(last("mine", &settings).await);
+    assert!(!last("other", &settings).await);
+    desk.write(".npm/token", "and more\n");
+    assert!(last("other", &settings).await);
+
+    // What they made of the first one's lies under that of the other one.
+    set_up("mine", &settings).await;
+    let edited = "npm-secret\nand more\n";
+    desk.write(".npm/token", edited);
+    set_up("mine", &settings).await;
+    set_up("other", &others).await;
+    assert!(!last("mine", &settings).await);
+    assert!(last("other", &others).await);
+    assert_eq!(desk.read(".npm/token").as_deref(), Some(edited));
+    assert!(!last("mine", &settings).await);
+    desk.write(".npm/token", "and more\n");
+    assert!(last("mine", &settings).await);
+    assert_eq!(has_secret(), None);
+    assert!(!desk.has(".config/bcode"));
+}
+
+/// Somebody else on this computer puts something there while it is cleared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_that_still_has_something_is_not_closed() {
+    let desk = Desk::new();
+    let settings = settings(&desk);
+    let before = desk.all();
+    desk.set_up(&settings).await;
+    let there = desk.all();
+    desk.library("leave", &[]).await;
+    assert_eq!(desk.all(), there);
+    // A Bcode that began once more keeps its program.
+    desk.library("begin_program", &[]).await;
+    let daemon = format!("{{\"pid\":{},\"later\":[]}}", std::process::id());
+    let note = ".local/state/bcode/daemons/one.json";
+    let name = std::env::current_exe().expect("program");
+    assert!(name.display().to_string().contains("bcode"));
+    desk.write(note, &daemon);
+    let there = desk.all();
+    desk.library("undo_program", &[]).await;
+    assert_eq!(desk.all(), there);
+    std::fs::remove_file(desk.home().join(note)).expect("ended");
+    for above in Path::new(note).ancestors().skip(1).take(2) {
+        std::fs::remove_dir(desk.home().join(above)).expect("empty");
+    }
+    desk.is_cleared(&settings).await;
+    assert_eq!(desk.all(), before);
+}
+
+/// One that was killed is not waited for, whatever it left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_that_nobody_holds_is_taken_over() {
+    let desk = Desk::new();
+    let settings = settings(&desk);
+    let before = desk.all();
+    // The number of a process that ended, and of one that is no shell.
+    let mut ended = std::process::Command::new("true").spawn().expect("process");
+    let number = ended.id();
+    ended.wait().expect("ended");
+    let lock = desk.home().join(".bcode-machine-lock");
+    for holder in [number, std::process::id()] {
+        std::os::unix::fs::symlink(holder.to_string(), &lock).expect("lock");
+        let began = std::time::Instant::now();
+        desk.set_up(&settings).await;
+        assert!(began.elapsed() < std::time::Duration::from_secs(20));
+    }
+    desk.is_cleared(&settings).await;
+    assert_eq!(desk.all(), before);
+}
+
+/// The owner has a directory now where a file was put.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_that_took_the_place_of_a_file_stays() {
+    let desk = Desk::new();
+    let settings = settings(&desk);
+    desk.write(".npm/token", "another one\n");
+    desk.set_up(&settings).await;
+    std::fs::remove_file(desk.home().join(".npm/token")).expect("removed");
+    desk.write(".npm/token/theirs", "own");
+    let there = desk.does(&settings, &["setup", "desk", "--yes"]).await;
+    assert!(there.is_err());
+    let (done, _, told) = desk.clears_telling(&settings, false, |_| false).await;
+    assert!(done.is_ok_and(|last| last.is_some()), "{told}");
+    assert_eq!(desk.read(".npm/token/theirs").as_deref(), Some("own"));
+    let files = std::fs::read_dir(desk.home().join(".npm/token")).expect("directory");
+    assert_eq!(files.count(), 1);
+    let beside = desk.read(".npm/token.before-bcode");
+    assert_eq!(beside.as_deref(), Some("another one\n"));
+    assert!(!desk.has(".config/bcode/machine"));
+}
+
+/// What `bcode auth-broker connect` writes is known before it is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_leads_to_the_broker_goes_and_the_owners_settings_stay() {
+    let desk = Desk::new();
+    let owner = Owner::new();
+    // As the real one does, with the settings that it is told of.
+    let connects = r#""auth-broker connect")
+    git config --global --add credential.https://github.com.helper "!'bcode' 'auth-broker' git-credential"
+    echo "{\"model\":\"opus\",\"apiKeyHelper\":\"'bcode' 'auth-broker' 'token' '--device' 'x'\"}" >"$CLAUDE_CONFIG_DIR/settings.json" ;;
+"auth-broker connect")"#;
+    let does = BCODE.replace("AUTH*) echo '{}' ;;\n", IDENTIFIES);
+    let does = does.replace("\"auth-broker connect\")", connects);
+    desk.fleet.program("desk", "bcode", &does);
+    let settings = format!(
+        "providers.one.github = \"broker\"\nproviders.one.claude = \"broker\"\n{}",
+        (owner.settings()).replace("claude = \"team\"", "github = \"team\"\nclaude = \"team\"")
+    );
+    desk.write(".gitconfig", "[user]\n\tname = Bo\n");
+    desk.write(".claude/settings.json", "{\"model\":\"opus\"}");
+    let before = desk.all();
+    for _ in 0..2 {
+        desk.set_up(&settings).await;
+        let git = desk.read(".gitconfig").unwrap_or_default();
+        assert_eq!(git.matches("git-credential").count(), 1, "{git}");
+        let claude = desk.read(".claude/settings.json").unwrap_or_default();
+        assert!(claude.contains("apiKeyHelper"), "{claude}");
+    }
+    let git = desk.read(".gitconfig").unwrap_or_default();
+    desk.write(".gitconfig", &format!("{git}[core]\n\tpager = cat\n"));
+    desk.is_cleared(&settings).await;
+    let git = desk.read(".gitconfig");
+    let expected = "[user]\n\tname = Bo\n[core]\n\tpager = cat\n";
+    assert_eq!(git.as_deref(), Some(expected));
+    desk.write(".gitconfig", "[user]\n\tname = Bo\n");
+    assert_eq!(desk.all(), before);
 }

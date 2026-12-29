@@ -39,6 +39,8 @@ pub struct Clear {
 
 /// Separates an answer from what a login shell prints first.
 const MARK: &str = "--- record ---";
+/// What the record calls the settings of Claude Code there, of whatever path.
+const CLAUDE: &str = "the settings of Claude Code";
 /// How many sessions are deleted at most, with those that their agents started.
 const MOST_SESSIONS: usize = 10_000;
 
@@ -48,17 +50,33 @@ pub async fn clear(
     settings: &Settings,
     options: Clear,
 ) -> Result<(), String> {
-    clear_with(client, providers, settings, options, ending::confirm).await
+    let tell = |line: &str| eprintln!("{line}");
+    let last = clear_with(
+        client,
+        providers,
+        settings,
+        options,
+        (ending::confirm, tell),
+    )
+    .await?;
+    if let Some(last) = last {
+        println!("{last}");
+    }
+    Ok(())
 }
 
-/// The same, with `ask` for a question that is answered with yes or no.
+/// The same, with what asks a question that is answered with yes or no, and what tells a line. Returns the
+/// last line, unless something from here is left there.
 pub async fn clear_with(
     client: &BcodeClient,
     providers: &Providers<'_>,
     settings: &Settings,
     options: Clear,
-    ask: impl Fn(&str) -> Result<bool, String>,
-) -> Result<(), String> {
+    (ask, tell): (
+        impl Fn(&str) -> Result<bool, String> + Send + Sync,
+        impl Fn(&str) + Send + Sync,
+    ),
+) -> Result<Option<String>, String> {
     let name = &options.name;
     let (provider, machine) = find(providers, name).await?;
     if !provider.info.existing {
@@ -101,28 +119,32 @@ pub async fn clear_with(
                     .push(format!("the session {session} stays: {error}"));
             }
         }
-        if let Err(error) = there.stop_daemons().await {
-            done.failed.push(error);
-        }
+    }
+    // One may have begun since, and would lose its program.
+    if let Err(error) = there.stop_daemons().await {
+        done.failed.push(error);
     }
     if done.failed.is_empty() {
         // Until then it may be needed to undo the rest.
         done.of(there.script("undo_program").await);
     }
-    let left = there.ask_for_older(ask, &mut done).await?;
-    if done.failed.is_empty() && is_mine {
-        done.of(there.script("leave").await);
+    let left = there.ask_for_older((ask, &tell), &mut done).await?;
+    if done.failed.is_empty() {
+        there.close(&mut done).await;
     }
-    done.tell(name);
+    done.tell(name, &tell);
     if !options.sessions && !sessions.is_empty() {
-        eprintln!(
+        tell(&format!(
             "{} sessions that were started from here stay in ~/.local/state/bcode there.",
             sessions.len()
-        );
+        ));
     }
     let notes: Vec<_> = of(&told, "notes").map(printable).collect();
     if !notes.is_empty() {
-        eprintln!("Nobody can tell what this did there: {}.", notes.join("; "));
+        tell(&format!(
+            "Nobody can tell what this did there: {}.",
+            notes.join("; ")
+        ));
     }
     if !done.failed.is_empty() {
         return Err(format!(
@@ -132,7 +154,7 @@ pub async fn clear_with(
     }
     if left > 0 {
         return if is_mine {
-            Ok(())
+            Ok(None)
         } else {
             Err(format!(
                 "nothing else is known to be from this computer on {name}"
@@ -144,8 +166,7 @@ pub async fn clear_with(
         Some(work) => forget_work(client, settings, &work).await?,
         None => record::forget(id, &machine.id)?,
     }
-    println!("{name}: what Bcode put there from here is gone");
-    Ok(())
+    Ok(done.last(name))
 }
 
 /// What the kinds of things begin with that were put there before there was a record.
@@ -170,33 +191,58 @@ impl Done {
     fn of(&mut self, step: Result<Told, String>) {
         match step {
             Ok(told) => {
-                let failed = of(&told, "failed");
-                let failed = failed.map(|name| format!("the sign-in {} stays", printable(name)));
-                self.failed.extend(failed);
+                for (kind, what) in &told {
+                    let what = printable(what);
+                    self.failed.extend(match &**kind {
+                        "failed" => Some(format!("{what} could not be put back as it was")),
+                        "failed-sign-in" => Some(format!("the sign-in {what} stays")),
+                        "running" => Some(format!("Bcode runs there again, so {what} stays")),
+                        _ => None,
+                    });
+                }
                 self.told.extend(told);
             }
             Err(error) => self.failed.push(error),
         }
     }
 
-    fn tell(&self, name: &str) {
+    /// What is said in the end, unless something from here is left there.
+    fn last(&self, name: &str) -> Option<String> {
+        let has = |kind| of(&self.told, kind).next().is_some();
+        if has("holds") {
+            None
+        } else if has("changed") {
+            Some(format!(
+                "{name}: everything else that Bcode put there from here is gone"
+            ))
+        } else {
+            Some(format!("{name}: what Bcode put there from here is gone"))
+        }
+    }
+
+    fn tell(&self, name: &str, tell: &impl Fn(&str)) {
         for (kind, words) in [
             ("back", "as they were before again"),
+            ("changed", "changed there, so they stay"),
             (
                 "beside",
-                "changed there, so they stay; what was there before is beside them, as `.before-bcode`",
+                "what was there before Bcode came, for you to compare",
             ),
-            ("changed", "changed there, so they stay"),
+            (
+                "holds",
+                "changed there, and still with a credential from here; take that out, and the same \
+                 command looks again",
+            ),
             ("shared", "still used by another computer, so they stay"),
         ] {
             let paths: BTreeSet<_> = of(&self.told, kind).map(printable).collect();
             if !paths.is_empty() {
                 let paths: Vec<_> = paths.into_iter().collect();
-                eprintln!("{name}: {words}: {}", paths.join(", "));
+                tell(&format!("{name}: {words}: {}", paths.join(", ")));
             }
         }
         for note in &self.notes {
-            eprintln!("{name}: {note}");
+            tell(&format!("{name}: {note}"));
         }
     }
 }
@@ -253,17 +299,15 @@ impl There<'_> {
         // What signs in goes first, so that nothing that fails later leaves the computer signed in.
         done.of(self.script("undo_sign_ins").await);
         match claude::undo(&self.put, self.provider, self.machine).await {
-            Ok(true) => done
-                .told
-                .push(("lines".to_owned(), "Claude Code's settings".to_owned())),
-            Ok(false) => {}
+            Ok(told) => {
+                if of(&told, "holds").next().is_some() {
+                    done.told.push(("held".to_owned(), CLAUDE.to_owned()));
+                }
+                done.told.extend(told);
+            }
             Err(error) => done.failed.push(error),
         }
-        done.of(self.script("each_of credentials undo").await);
-        done.of(self.script("undo_identity").await);
-        done.of(self.script("undo_texts").await);
-        done.of(self.script("each_of config undo").await);
-        done.of(self.script("each_of files undo").await);
+        done.of(self.script("undo_files").await);
         let record = record::load(&self.provider.info.provider_id, self.machine);
         if record.is_some_and(|record| record.broker.is_some()) {
             // The copies are gone by now, whether or not the broker answers.
@@ -278,6 +322,22 @@ impl There<'_> {
                 )),
             }
         }
+    }
+
+    /// Close the record. Whether nothing is left is looked at there, as somebody may have put something
+    /// there meanwhile.
+    async fn close(&self, done: &mut Done) {
+        let library = self.put.library();
+        let closed = self.answer(&format!("{library}alone\nleave")).await;
+        if let Ok(told) = &closed {
+            let is_held = |what: &str| of(&done.told, "held").any(|held| held == what);
+            let left: Vec<_> = of(told, "left")
+                .filter(|what| !is_held(what))
+                .map(|what| format!("{} is there again or still", printable(what)))
+                .collect();
+            done.failed.extend(left);
+        }
+        done.of(closed);
     }
 
     /// Stop every Bcode there that has nothing to do.
@@ -367,7 +427,10 @@ done"#;
     /// to. Returns how much of it is left.
     async fn ask_for_older(
         &self,
-        ask: impl Fn(&str) -> Result<bool, String>,
+        (ask, tell): (
+            impl Fn(&str) -> Result<bool, String> + Send + Sync,
+            impl Fn(&str) + Send + Sync,
+        ),
         done: &mut Done,
     ) -> Result<usize, String> {
         let name = &self.machine.name;
@@ -383,10 +446,16 @@ done"#;
         for (kind, path) in &all {
             let _ = write!(text, "\n  {}", described(kind, path));
         }
-        eprintln!("{text}\nNothing of that is deleted without your yes.");
+        tell(&format!(
+            "{text}\nNothing of that is deleted without your yes."
+        ));
         let mut left = 0;
         for (kind, path) in &all {
-            if !ask(&format!("Delete {}?", described(kind, path)))? {
+            let does = match kind.strip_prefix(OLDER) {
+                Some("instructions") => "Put back",
+                _ => "Delete",
+            };
+            if !ask(&format!("{does} {}?", described(kind, path)))? {
                 left += 1;
                 continue;
             }
@@ -394,8 +463,10 @@ done"#;
             let deleted = if kind == "claude" {
                 claude::forget_older(&self.put, self.provider, self.machine).await
             } else {
-                let script = format!("{library}forget_older {kind} {}", quote(path));
-                self.run(&script).await.map(drop)
+                let script = format!("{library}alone\nforget_older {kind} {}", quote(path));
+                self.answer(&script)
+                    .await
+                    .map(|told| done.told.extend(told))
             };
             if let Err(error) = deleted {
                 left += 1;
@@ -405,9 +476,9 @@ done"#;
         }
         done.of(self.script("renew_older").await);
         if left > 0 {
-            eprintln!(
+            tell(&format!(
                 "{name}: what you did not say yes to stays. `bcode machine clear` in a terminal asks again."
-            );
+            ));
         }
         Ok(left)
     }
@@ -421,6 +492,7 @@ fn described(kind: &str, path: &str) -> String {
         "sign-in" => format!("the sign-in of an agent, noted in {path}"),
         "claude" => format!("the sign-in of Claude Code in {path}"),
         "program" => format!("Bcode itself, in {path}"),
+        "instructions" => format!("the instructions in {path} as they were before Bcode came"),
         "notes" => format!("credentials and notes in {path}"),
         _ => format!("the file {path}"),
     }

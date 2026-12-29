@@ -508,35 +508,42 @@ pub async fn settle_access(
     };
     let name = record::new_broker_name(provider, machine);
     let put = Put::on(provider, machine)?;
-    let before = put.as_ref().map_or_else(String::new, |put| {
-        format!("{}begin_identity\n", put.begins())
-    });
-    let init = login(&format!("{before}{}", init_command(&settings.url, &name)));
+    let new = put.as_ref().map_or_else(
+        || NEW_IDENTITY.to_owned(),
+        |put| format!("\"$P/device-{}\"", put.here.id),
+    );
+    let init = init_command(&new, &settings.url, &name);
+    let init = login(&format!("{}{init}", begins(put.as_ref())));
     let output = remote(provider, machine, &init, &[]).await?;
     // A login shell may print greetings first.
     let key = output.lines().next_back().unwrap_or_default();
     let credentials: Vec<_> = uses.all.iter().collect();
     admit(provider, machine, settings, &name, key, &credentials).await?;
-    let mut command = format!("{}mv -f {NEW_IDENTITY} {IDENTITY}", begins(put.as_ref()));
-    if put.is_some() {
-        command.push_str(" && end_identity && begin_text \"$HOME/.gitconfig\" broker");
-    }
     // Other agents are pointed at it by what brings their sign-ins.
-    if uses.claude.is_some() || uses.github.is_some() {
-        if uses.claude.is_some() {
-            claude::before_connecting(provider, machine).await?;
+    let connects = uses.claude.is_some() || uses.github.is_some();
+    let connect = connect_command(uses.claude.as_ref(), uses.github.as_ref());
+    let Some(put) = put else {
+        let mut command = format!("mv -f {NEW_IDENTITY} {IDENTITY}");
+        if connects {
+            let _ = write!(command, " && {connect}");
         }
-        let connect = connect_command(uses.claude.as_ref(), uses.github.as_ref());
-        let _ = write!(command, " && {connect}");
-    }
-    if put.is_some() {
-        command.push_str(" && end_text \"$HOME/.gitconfig\" broker");
-    }
-    remote(provider, machine, &login(&command), &[]).await?;
+        return remote(provider, machine, &login(&command), &[])
+            .await
+            .map(drop);
+    };
+    let use_it = format!("{}use_identity\n", put.begins());
     if uses.claude.is_some() {
-        claude::after_connecting(provider, machine).await?;
+        remote(provider, machine, &login(&use_it), &[]).await?;
+        return claude::connect(&put, provider, machine, &connect).await;
     }
-    Ok(())
+    let command = if connects {
+        format!("{use_it}: | on_copies {connect}")
+    } else {
+        format!("{use_it}undo_texts broker >\"$T/said\"\naloud")
+    };
+    remote(provider, machine, &login(&command), &[])
+        .await
+        .map(drop)
 }
 
 /// Separates an answer from what a login shell prints first.
@@ -559,9 +566,15 @@ async fn leave_broker(
         }
         (true, None) => return Ok(()),
     };
+    let put = Put::on(provider, machine)?;
+    let pending = put.as_ref().map_or_else(String::new, |put| {
+        let id = &put.here.id;
+        format!("\"$HOME/.config/bcode/machine/put/device-{id}\"")
+    });
     let each = |does: &str| {
         login(&format!(
-            "for one in {IDENTITY} {NEW_IDENTITY}; do if [ -e \"$one\" ]{is_ours}; then {does}; fi; done"
+            "for one in {IDENTITY} {NEW_IDENTITY} {pending}; do \
+             if [ -e \"$one\" ]{is_ours}; then {does}; fi; done"
         ))
     };
     let look = each(&format!("echo '{HAS_IDENTITY}'"));
@@ -573,9 +586,16 @@ async fn leave_broker(
         eprintln!("{}: {note}", machine.name);
     }
     // What was there before comes back. One from before there was a record goes by its name.
-    if let Some(put) = Put::on(provider, machine)? {
-        let undo = login(&format!("{}undo_identity >/dev/null", put.begins()));
-        remote(provider, machine, &undo, &[]).await?;
+    if let Some(put) = put {
+        let undo = format!(
+            "{}undo_identity >\"$T/said\"\naloud\n\
+             for one in {IDENTITY} {NEW_IDENTITY}; do\n\
+             if [ -e \"$one\" ]{is_ours} && ! is_put \"$one\"; then rm -f \"$one\"; fi\ndone",
+            put.begins()
+        );
+        return remote(provider, machine, &login(&undo), &[])
+            .await
+            .map(drop);
     }
     let forget = each("rm -f \"$one\"");
     remote(provider, machine, &forget, &[]).await.map(drop)
@@ -813,10 +833,11 @@ fn unpack_command(files: &[&str]) -> String {
     format!("cd && {{ {writable} 2>/dev/null; tar -xf - && {writable} && {note}; }}")
 }
 
-fn init_command(url: &str, name: &str) -> String {
+/// Makes an identity in the file `new`.
+fn init_command(new: &str, url: &str, name: &str) -> String {
     format!(
-        "umask 077 && mkdir -p \"$HOME/.config/bcode\" && rm -f {NEW_IDENTITY} && \
-         bcode auth-broker init --device {NEW_IDENTITY} --broker-url {} --name {}",
+        "umask 077 && mkdir -p \"$HOME/.config/bcode\" && rm -f {new} && \
+         bcode auth-broker init --device {new} --broker-url {} --name {}",
         quote(url),
         quote(name)
     )

@@ -458,48 +458,15 @@ impl Share {
         Ok(names)
     }
 
-    /// What the record of a computer that has one is told before any of this is written, and after.
-    fn recorded(&self, put: &Put) -> Result<(String, String), String> {
-        let names = self.credentials.iter().map(|one| &*one.name);
-        let github = self.github.is_some().then_some("github");
-        let names: Vec<_> = names.chain(github).collect();
-        let mut before = format!("{}begin_credentials {}\n", put.begins(), names.join(" "));
-        if github.is_some() {
-            before.push_str("parents \"$hosts\"\n");
-        }
-        let files = self.credentials.iter().filter_map(|one| {
-            let file = one.config.to.file.as_ref()?;
-            Some(home_paths("credentials", std::slice::from_ref(file)))
-        });
-        for file in files.collect::<Result<Vec<_>, _>>()?.concat() {
-            let _ = writeln!(before, "begin_target \"$HOME\"/{}", quote(file));
-        }
-        let has_git = self.name.is_some()
-            || self.email.is_some()
-            || github.is_some()
-            || (self.credentials.iter()).any(|one| one.config.to.git.is_some());
-        let has_environment = (self.credentials.iter()).any(|one| one.config.to.env.is_some());
-        let mut after = String::new();
-        for (is_used, lines) in [(has_git, "include"), (has_environment, "environment")] {
-            if is_used {
-                let _ = writeln!(before, "begin_{lines}");
-                let _ = writeln!(after, "end_{lines}");
-            }
-        }
-        after.push_str("end_credentials\n");
-        Ok((before, after))
-    }
-
     /// The commands that put credentials and Git's settings in place of the earlier ones. With `put`,
     /// the computer keeps a record of it.
     fn script(&self, put: Option<&Put>) -> Result<String, String> {
-        let (before, after) = match put {
-            Some(put) => self.recorded(put)?,
-            None => ("is_put() { false; }\n".to_owned(), String::new()),
-        };
-        let mut script = format!("{before}{DIRECTORY}\n{SIGN_GH_OUT}{REMOVE}");
-        let mut git = String::new();
-        let mut environment = false;
+        let mut script = put.map_or_else(
+            || format!("{DIRECTORY}\n{SIGN_GH_OUT}{REMOVE}{WITHOUT_RECORD}"),
+            |put| format!("{}begin_credentials\n", put.begins()),
+        );
+        let [mut git, mut targets] = [const { String::new() }; 2];
+        let [mut variables, mut fish_variables, mut files] = [const { String::new() }; 3];
         if self.name.is_some() || self.email.is_some() {
             git.push_str("[user]\n");
             for (key, value) in [("name", &self.name), ("email", &self.email)] {
@@ -529,20 +496,18 @@ impl Share {
                 .ok_or_else(|| format!("the credential {name} was not read"))?;
             write_credential(&mut script, name, value);
             if let Some(variable) = &config.to.env {
-                environment = true;
+                let file = format!("\"$HOME/.config/bcode/machine/credentials/{name}\"");
+                let _ = writeln!(variables, "export {variable}=\"$(cat {file})\"");
                 let _ = writeln!(
-                    script,
-                    "echo 'export {variable}=\"$(cat \"$HOME/.config/bcode/machine/credentials/{name}\")\"' >>\"$d/environment\"\n\
-                     echo 'set -gx {variable} (cat \"$HOME/.config/bcode/machine/credentials/{name}\" | string collect)' >>\"$d/environment.fish\""
+                    fish_variables,
+                    "set -gx {variable} (cat {file} | string collect)"
                 );
             }
             if let Some(file) = &config.to.file {
                 for file in home_paths("credentials", std::slice::from_ref(file))? {
-                    let file = quote(file);
-                    let _ = writeln!(
-                        script,
-                        "f=\"$HOME\"/{file}\nmkdir -p \"${{f%/*}}\" && rm -f \"$f\" && cp \"$d/credentials/{name}\" \"$f\" && printf '%s\\n' {file} >>\"$d/files\""
-                    );
+                    let _ = writeln!(files, "{file}");
+                    let file = format!("\"$HOME\"/{}", quote(file));
+                    write_file(&mut targets, &file, value, SECRET);
                 }
             }
             if let Some(host) = &config.to.git {
@@ -550,17 +515,28 @@ impl Share {
                 git_host(&mut git, host, name, user);
             }
         }
-        if !git.is_empty() {
-            let git = base64::engine::general_purpose::STANDARD.encode(git);
-            let _ = write!(
-                script,
-                "printf %s '{git}' | base64 -d >\"$d/gitconfig\"\n{INCLUDE}"
-            );
+        for (file, text) in [
+            // Before them, so that they are taken back though this breaks off.
+            ("files", &files),
+            ("gitconfig", &git),
+            ("environment", &variables),
+            ("environment.fish", &fish_variables),
+        ] {
+            if !text.is_empty() {
+                let file = format!("\"$d/{file}\"");
+                write_file(&mut script, &file, text.as_bytes(), "");
+            }
         }
-        if environment {
+        script.push_str(&targets);
+        if !git.is_empty() {
+            script.push_str(INCLUDE);
+        }
+        if !variables.is_empty() {
             script.push_str(ENVIRONMENT);
         }
-        script.push_str(&after);
+        if put.is_some() {
+            script.push_str("end_credentials\n");
+        }
         Ok(script)
     }
 }
@@ -582,20 +558,19 @@ pub async fn swap_github(
     new: Option<&Github>,
 ) -> Result<(), String> {
     let put = Put::on(provider, machine)?;
-    let mut script = put
-        .as_ref()
-        .map_or_else(String::new, |put| format!("{}begin_github\n", put.begins()));
-    let _ = write!(
-        script,
-        "{DIRECTORY}\n{SIGN_GH_OUT}rm -f \"$d/gh\" \"$d/credentials/github\"\n"
+    let mut script = put.as_ref().map_or_else(
+        || {
+            format!(
+                "{DIRECTORY}\n{SIGN_GH_OUT}rm -f \"$d/gh\" \"$d/credentials/github\"\n{WITHOUT_RECORD}"
+            )
+        },
+        Put::begins,
     );
     if let Some(Github { token, login }) = new {
-        script.push_str("mkdir -p \"$d/credentials\"\n");
         write_credential(&mut script, "github", token.as_bytes());
         script.push_str(&gh_command(token, login.as_deref()));
-    }
-    if put.is_some() {
-        script.push_str("end_github\n");
+    } else if put.is_some() {
+        script.push_str("undo_github\n");
     }
     remote(provider, machine, &login("sh -s"), script.as_bytes())
         .await
@@ -613,39 +588,55 @@ hosts="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml"
 if [ -e "$d/gh" ] && [ -s "$d/credentials/github" ] && grep -qF "$(cat "$d/credentials/github")" "$hosts" 2>/dev/null; then rm -f "$hosts"; fi
 "#;
 
-/// Takes back the other earlier credentials, wherever they went. The record of a computer that has one
-/// sees to its files.
-const REMOVE: &str = r#"if [ -e "$d/files" ]; then while IFS= read -r file; do is_put "$HOME/$file" || rm -f "$HOME/$file"; done <"$d/files"; fi
+/// Takes back the other earlier credentials, wherever they went.
+const REMOVE: &str = r#"if [ -e "$d/files" ]; then while IFS= read -r file; do rm -f "$HOME/$file"; done <"$d/files"; fi
 rm -rf "$d/gh" "$d/files" "$d/credentials" "$d/gitconfig" "$d/environment" "$d/environment.fish"
 mkdir "$d/credentials"
 "#;
 
+/// What the library of the record does otherwise, on a machine that needs none.
+const WITHOUT_RECORD: &str = r#"put_here() { mkdir -p "${1%/*}"; rm -f "$1"; cat >"$1"; }
+add_lines() {
+    if grep -qF "$3" "$1" 2>/dev/null; then return 0; fi
+    # Else the first of these would become a part of its last line.
+    if [ -s "$1" ] && [ -n "$(tail -c 1 "$1")" ]; then echo >>"$1"; fi
+    cat >>"$1"
+}
+sign_gh_in() { [ -s "$hosts" ] || { mkdir -p "${hosts%/*}"; cat >"$hosts"; : >"$d/gh"; }; }
+"#;
+/// Says to `put_here` that the file has a secret, outside of where only Bcode has files.
+const SECRET: &str = " secret";
+
 /// Git reads a missing file as an empty one, so this line can stay.
-const INCLUDE: &str = r#"cat >"$d/git-credential" <<'END'
+const INCLUDE: &str = r#"put_here "$d/git-credential" credentials <<'END'
 # Answers Git with the credential $1 and the user name $2.
 [ "$3" = get ] || exit 0
 printf 'username=%s\npassword=%s\n' "$2" "$(cat "${0%/*}/credentials/$1")"
 END
-grep -qF 'bcode/machine/gitconfig' "$HOME/.gitconfig" 2>/dev/null || printf '[include]\n\tpath = ~/.config/bcode/machine/gitconfig\n' >>"$HOME/.gitconfig"
+printf '[include]\n\tpath = ~/.config/bcode/machine/gitconfig\n' | add_lines "$HOME/.gitconfig" include bcode/machine/gitconfig
 "#;
 
 /// Login shells read these, and with them what an agent starts.
 const ENVIRONMENT: &str = r#"line='[ ! -r "$HOME/.config/bcode/machine/environment" ] || . "$HOME/.config/bcode/machine/environment"'
 for f in .profile .bash_profile .bash_login .zshenv; do
   case "$f" in .profile) ;; .zshenv) [ -e "$HOME/$f" ] || command -v zsh >/dev/null || continue ;; *) [ -e "$HOME/$f" ] || continue ;; esac
-  grep -qF 'bcode/machine/environment' "$HOME/$f" 2>/dev/null || printf '\n%s\n' "$line" >>"$HOME/$f"
+  printf '\n%s\n' "$line" | add_lines "$HOME/$f" environment bcode/machine/environment
 done
 if command -v fish >/dev/null; then
-  mkdir -p "$HOME/.config/fish/conf.d"
-  echo 'test -r "$HOME/.config/bcode/machine/environment.fish"; and source "$HOME/.config/bcode/machine/environment.fish"' >"$HOME/.config/fish/conf.d/bcode-machine.fish"
+  echo 'test -r "$HOME/.config/bcode/machine/environment.fish"; and source "$HOME/.config/bcode/machine/environment.fish"' | put_here "$HOME/.config/fish/conf.d/bcode-machine.fish" credentials
 fi
 "#;
 
 fn write_credential(script: &mut String, name: &str, value: &[u8]) {
-    let value = base64::engine::general_purpose::STANDARD.encode(value);
+    write_file(script, &format!("\"$d/credentials/{name}\""), value, "");
+}
+
+/// Write a file there, which a shell reads as `file`.
+fn write_file(script: &mut String, file: &str, text: &[u8], secret: &str) {
+    let text = base64::engine::general_purpose::STANDARD.encode(text);
     let _ = writeln!(
         script,
-        "printf %s '{value}' | base64 -d >\"$d/credentials/{name}\""
+        "printf %s '{text}' | base64 -d | put_here {file} credentials{secret}"
     );
 }
 
@@ -660,9 +651,7 @@ fn gh_command(token: &str, login: Option<&str>) -> String {
     }
     let _ = write!(hosts, "    git_protocol: https\n    oauth_token: {token}\n");
     let hosts = base64::engine::general_purpose::STANDARD.encode(hosts);
-    format!(
-        "if [ ! -s \"$hosts\" ]; then mkdir -p \"${{hosts%/*}}\" && printf %s '{hosts}' | base64 -d >\"$hosts\" && : >\"$d/gh\"; fi\n"
-    )
+    format!("printf %s '{hosts}' | base64 -d | sign_gh_in\n")
 }
 
 fn git_host(git: &mut String, host: &str, credential: &str, user: &str) {

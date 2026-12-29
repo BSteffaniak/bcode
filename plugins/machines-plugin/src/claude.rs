@@ -3,7 +3,7 @@ use crate::{
     credentials::{self, Slot},
     providers::Provider,
     put::Put,
-    setup::{login, remote},
+    setup::{login, quote, remote},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bcode_claude_code::parse_setup_token as parse_token;
@@ -11,7 +11,7 @@ use bcode_machine_models::Machine;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::{fmt::Write as _, io::Write as _, path::PathBuf};
+use std::{collections::BTreeMap, fmt::Write as _, io::Write as _, path::PathBuf};
 
 const TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 /// Separates the settings from what a login shell prints first.
@@ -126,38 +126,53 @@ pub async fn apply_over(
     sign_in: &SignIn,
     any: bool,
 ) -> Result<(), String> {
-    let put = Put::on(provider, machine)?;
-    let mut noted = Noted::read(provider, machine).await?;
-    let settings = noted.settings.clone().unwrap_or_default();
-    if put.is_some()
-        && !any
-        && let Some(own) = token_in(&settings)?
-        && !credentials::is_from_here(Slot::Claude, &own)?
-    {
-        return Ok(());
-    }
-    if let Some(put) = &put {
-        let me = &put.here.id;
-        if *sign_in == SignIn::None && !any && noted.has(me) {
-            noted.take_out(me)?;
-        } else if let Some(new) = updated(&settings, sign_in)? {
-            noted.put(me, Some(new));
-        } else {
+    let Some(put) = Put::on(provider, machine)? else {
+        let noted = Noted::read(provider, machine, None).await?;
+        let settings = noted.settings.unwrap_or_default();
+        let Some(settings) = updated(&settings, sign_in)? else {
+            return Ok(());
+        };
+        let write = login(&write_command());
+        let written = remote(provider, machine, &write, settings.as_bytes());
+        return written.await.map(drop);
+    };
+    let me = &put.here.id;
+    let mut elsewhere = None;
+    for _ in 0..TRIES {
+        let mut noted = Noted::read(provider, machine, None).await?;
+        // Claude Code there may have looked elsewhere when it got the one before.
+        let mut others = noted.all.iter().filter(|(path, _)| **path != noted.path);
+        let is_elsewhere = others.any(|(_, all)| all.iter().any(|layer| layer.who == *me));
+        let settings = noted.settings.clone().unwrap_or_default();
+        if !any
+            && let Some(own) = token_in(&settings)?
+            && !credentials::is_from_here(Slot::Claude, &own)?
+        {
             return Ok(());
         }
-        return noted.write(put, provider, machine).await;
+        let done = if *sign_in == SignIn::None && !any && noted.has(me) {
+            noted.take_out(me)?;
+            noted.write(&put, provider, machine, First::Settings).await
+        } else if let Some(new) = updated(&settings, sign_in)? {
+            noted.put(me, new);
+            noted.write(&put, provider, machine, First::Record).await
+        } else {
+            Ok(true)
+        };
+        if done? {
+            elsewhere = Some(is_elsewhere.then_some(noted.path));
+            break;
+        }
     }
-    let Some(settings) = updated(&settings, sign_in)? else {
+    let Some(path) = elsewhere.ok_or(BUSY)? else {
         return Ok(());
     };
-    remote(
-        provider,
-        machine,
-        &login(&write_command()),
-        settings.as_bytes(),
-    )
-    .await
-    .map(drop)
+    for (kind, what) in undo_where(&put, provider, machine, |it| it != path).await? {
+        if kind == "holds" {
+            eprintln!("{}: {what} still holds a token from here", machine.name);
+        }
+    }
+    Ok(())
 }
 
 /// Whether Claude Code signs in with something of its own there: what `/login` keeps, or a token, a key
@@ -228,18 +243,60 @@ fi
 }
 
 /// Take what this computer put into Claude Code's settings out again, on a computer that keeps a
-/// record. What was there before comes back. Returns whether there was anything.
+/// record. What was there before comes back. Tells what became of each file, as the scripts there do.
 ///
 /// # Errors
-/// When the settings there cannot be read any more, so that they stay as they are.
-pub async fn undo(put: &Put, provider: &Provider<'_>, machine: &Machine) -> Result<bool, String> {
-    let mut noted = Noted::read(provider, machine).await?;
-    if !noted.has(&put.here.id) {
-        return Ok(false);
+/// When settings there cannot be read any more, so that they stay as they are.
+pub async fn undo(
+    put: &Put,
+    provider: &Provider<'_>,
+    machine: &Machine,
+) -> Result<Vec<(String, String)>, String> {
+    undo_where(put, provider, machine, |_| true).await
+}
+
+/// The same with the files whose path is one of `these`. They are noted by it, as where Claude Code has
+/// its settings may change.
+async fn undo_where(
+    put: &Put,
+    provider: &Provider<'_>,
+    machine: &Machine,
+    these: impl Fn(&str) -> bool + Send + Sync,
+) -> Result<Vec<(String, String)>, String> {
+    let me = &put.here.id;
+    let first = Noted::read(provider, machine, None).await?;
+    let of_mine = first.all.iter().filter(|(path, layers)| {
+        these(path.as_str()) && layers.iter().any(|layer| layer.who == *me)
+    });
+    let paths: Vec<_> = of_mine.map(|(path, _)| path.clone()).collect();
+    let mut told = Vec::new();
+    for path in &paths {
+        let mut is_done = false;
+        for _ in 0..TRIES {
+            let mut noted = Noted::read(provider, machine, Some(path)).await?;
+            let mine = noted.layers().iter().find(|layer| layer.who == *me);
+            let Some(mine) = mine.cloned() else {
+                is_done = true;
+                break;
+            };
+            noted.take_out(me)?;
+            // The owner may have written it to where nobody looks for it.
+            if noted.is_top_gone && mine.is_held_in(noted.settings.as_deref())? {
+                told.push(("holds".to_owned(), path.clone()));
+                is_done = true;
+                break;
+            }
+            is_done = noted.write(put, provider, machine, First::Settings).await?;
+            if is_done {
+                told.push(("lines".to_owned(), path.clone()));
+                break;
+            }
+        }
+        if !is_done {
+            return Err(BUSY.to_owned());
+        }
     }
-    noted.take_out(&put.here.id)?;
-    noted.write(put, provider, machine).await?;
-    Ok(true)
+    Ok(told)
 }
 
 /// Take a sign-in away that nobody noted, once the user said that it came from here.
@@ -248,46 +305,66 @@ pub async fn forget_older(
     provider: &Provider<'_>,
     machine: &Machine,
 ) -> Result<(), String> {
-    let mut noted = Noted::read(provider, machine).await?;
-    let settings = noted.settings.clone().unwrap_or_default();
-    if let Some(new) = updated(&settings, &SignIn::None)? {
+    for _ in 0..TRIES {
+        let mut noted = Noted::read(provider, machine, None).await?;
+        let settings = noted.settings.clone().unwrap_or_default();
+        let Some(new) = updated(&settings, &SignIn::None)? else {
+            return Ok(());
+        };
         noted.settings = Some(new).filter(|new| new.trim() != "{}");
-        noted.write(put, provider, machine).await?;
+        if (noted.write(put, provider, machine, First::Settings)).await? {
+            return Ok(());
+        }
     }
-    Ok(())
+    Err(BUSY.to_owned())
 }
 
-/// Note that Bcode there is about to have Claude Code ask the broker.
-pub async fn before_connecting(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
-    let Some(put) = Put::on(provider, machine)? else {
-        return Ok(());
-    };
-    let mut noted = Noted::read(provider, machine).await?;
-    noted.put(&put.here.id, None);
-    noted.write(&put, provider, machine).await
-}
-
-/// Note what it wrote.
-pub async fn after_connecting(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
-    let Some(put) = Put::on(provider, machine)? else {
-        return Ok(());
-    };
-    let mut noted = Noted::read(provider, machine).await?;
-    let now = noted.settings.clone();
-    if let Some(layer) = noted.layers.last_mut().filter(|it| it.who == put.here.id) {
-        layer.put = now;
-        noted.tidy();
-        noted.write(&put, provider, machine).await?;
+/// Have Claude Code there ask the broker, as the program `command` sets it up. That gets a copy of the
+/// settings, as nobody can note before what it will write.
+pub async fn connect(
+    put: &Put,
+    provider: &Provider<'_>,
+    machine: &Machine,
+    command: &str,
+) -> Result<(), String> {
+    for _ in 0..TRIES {
+        let mut noted = Noted::read(provider, machine, None).await?;
+        let settings = noted.settings.clone().unwrap_or_default();
+        let script = format!(
+            "{}printf %s '{}' | base64 -d | on_copies {command}\necho '{MARK}'\n\
+             if [ -e \"$T/stage/claude/settings.json\" ]; then base64 <\"$T/stage/claude/settings.json\"; fi\n",
+            put.begins(),
+            STANDARD.encode(&settings)
+        );
+        let output = remote(provider, machine, &login("sh -s"), script.as_bytes()).await?;
+        let (_, new) = (output.rsplit_once(MARK)).ok_or("unexpected output from the machine")?;
+        let new: String = new.split_whitespace().collect();
+        let new = STANDARD.decode(new).map_err(|_| INVALID)?;
+        let new = String::from_utf8(new).map_err(|_| INVALID)?;
+        if new == settings {
+            return Ok(());
+        }
+        noted.put(&put.here.id, new);
+        if noted.write(put, provider, machine, First::Record).await? {
+            return Ok(());
+        }
     }
-    Ok(())
+    Err(BUSY.to_owned())
 }
 
-/// Prints the settings and what is noted of them, for [`Noted::told`].
+/// How often settings are read again that somebody changed since.
+const TRIES: usize = 5;
+const BUSY: &str = "Claude Code's settings on the machine change all the time";
+
+/// Prints where the settings are, and then them and what is noted of them, each with its sum, for
+/// [`Noted::told`].
+const READ_NOTED: &str = r#"echo "@$file"
+for one in "$file" "$HOME/.config/bcode/machine/put/claude.json"; do
+    if [ -e "$one" ]; then echo "+$(base64 <"$one" | tr -d '\n')"; echo "=$(cksum <"$one")"; else echo -; echo =none; fi
+done"#;
+
 fn read_noted() -> String {
-    format!(
-        "echo '{MARK}'; for one in \"$file\" \"$HOME/.config/bcode/machine/put/claude.json\"; do \
-         if [ -e \"$one\" ]; then echo \"+$(base64 <\"$one\" | tr -d '\\n')\"; else echo -; fi; done"
-    )
+    format!("echo '{MARK}'; {READ_NOTED}")
 }
 
 /// What one computer put into the settings of another one's Claude Code.
@@ -296,21 +373,47 @@ struct Layer {
     who: String,
     /// All of the settings as they were before, if there were any.
     before: Option<String>,
-    /// All of them as they were then. Absent while Bcode there writes them, to ask the broker.
-    put: Option<String>,
+    /// All of them as this computer put them. When there are several, the last one may not be there yet.
+    puts: Vec<String>,
+}
+
+/// Which of the two changes first there, so that the record never says less than what is there.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum First {
+    /// When something is put there.
+    Record,
+    /// When it is taken away.
+    Settings,
 }
 
 /// Claude Code's settings on a machine, with what is noted of them where there is a record.
 #[derive(Debug, Default)]
 struct Noted {
+    /// Where they are.
+    path: String,
     settings: Option<String>,
-    /// The last one is the one in use.
-    layers: Vec<Layer>,
+    /// What there is of these and any others, by their path. The last layer is the one in use.
+    all: BTreeMap<String, Vec<Layer>>,
+    /// The sums of both files, when they were read.
+    sums: [String; 2],
+    /// Whether what was in use was taken out.
+    is_top_gone: bool,
 }
 
 impl Noted {
-    async fn read(provider: &Provider<'_>, machine: &Machine) -> Result<Self, String> {
-        let command = shell(&read_noted());
+    /// The settings in use, or those at `path`.
+    async fn read(
+        provider: &Provider<'_>,
+        machine: &Machine,
+        path: Option<&str>,
+    ) -> Result<Self, String> {
+        let command = path.map_or_else(
+            || shell(&read_noted()),
+            |path| {
+                let script = format!("file={}\n{}", quote(path), read_noted());
+                format!("sh -c {}", quote(&script))
+            },
+        );
         let output = remote(provider, machine, &login(&command), &[]).await?;
         let (_, told) = (output.rsplit_once(MARK)).ok_or("unexpected output from the machine")?;
         Self::told(told)
@@ -319,107 +422,133 @@ impl Noted {
     /// The same from what the machine printed.
     fn told(told: &str) -> Result<Self, String> {
         let unexpected = || "unexpected output from the machine".to_owned();
-        let mut files = told
-            .trim()
-            .lines()
-            .map(|line| match line.strip_prefix('+') {
+        let mut lines = told.trim().lines();
+        let mut next = |begins: &str| lines.next()?.strip_prefix(begins);
+        let path = next("@").ok_or_else(unexpected)?.to_owned();
+        let mut file = || -> Result<(Option<String>, String), String> {
+            let line = next("").ok_or_else(unexpected)?;
+            let text = match line.strip_prefix('+') {
                 Some(text) => {
                     let text = STANDARD.decode(text.trim()).map_err(|_| unexpected())?;
-                    String::from_utf8(text)
-                        .map(Some)
-                        .map_err(|_| INVALID.to_owned())
+                    Some(String::from_utf8(text).map_err(|_| INVALID)?)
                 }
-                None => Ok(None),
-            });
-        let settings = files.next().ok_or_else(unexpected)??;
-        let layers = files.next().ok_or_else(unexpected)??;
-        let layers = layers.map_or_else(|| Ok(Vec::new()), |text| serde_json::from_str(&text));
+                None => None,
+            };
+            Ok((text, next("=").ok_or_else(unexpected)?.to_owned()))
+        };
+        let ((settings, sum), (all, sum_of_all)) = (file()?, file()?);
+        let all = all.map_or_else(|| Ok(BTreeMap::new()), |text| serde_json::from_str(&text));
         Ok(Self {
+            path,
             settings,
-            layers: layers
-                .map_err(|_| "the record of Claude Code's settings is damaged".to_owned())?,
+            all: all.map_err(|_| "the record of Claude Code's settings is damaged".to_owned())?,
+            sums: [sum, sum_of_all],
+            is_top_gone: false,
         })
     }
 
-    /// The record first, so that it never misses anything.
+    fn layers(&self) -> &[Layer] {
+        self.all.get(&self.path).map_or(&[], Vec::as_slice)
+    }
+
+    /// Replace both there, unless somebody changed one since it was read. Returns whether that was done.
     async fn write(
-        &self,
+        &mut self,
         put: &Put,
         provider: &Provider<'_>,
         machine: &Machine,
-    ) -> Result<(), String> {
-        let layers = serde_json::to_string(&self.layers).map_err(|error| error.to_string())?;
+        first: First,
+    ) -> Result<bool, String> {
+        self.all.retain(|_, layers| !layers.is_empty());
+        let record = |all: &BTreeMap<String, Vec<Layer>>| {
+            serde_json::to_string(all)
+                .map(|text| {
+                    let text = STANDARD.encode(text);
+                    format!("printf %s '{text}' | base64 -d | keep \"$P/claude.json\"\n")
+                })
+                .map_err(|error| error.to_string())
+        };
+        let [settings, noted] = &self.sums;
         let mut script = format!(
-            "{}{FILE}\nprintf %s '{}' | base64 -d >\"$P/claude.new\"\nmv \"$P/claude.new\" \"$P/claude.json\"\n",
+            "{}file={}\nsum() {{ if [ -e \"$1\" ]; then cksum <\"$1\"; else echo none; fi; }}\n\
+             if [ \"$(sum \"$file\")\" != {} ] || [ \"$(sum \"$P/claude.json\")\" != {} ]; then echo '{CHANGED}'; exit 0; fi\n\
+             rm -f \"$(real \"$file\").bcode-new\"\n",
             put.begins(),
-            STANDARD.encode(layers)
+            quote(&self.path),
+            quote(settings),
+            quote(noted),
         );
+        if first == First::Record {
+            script.push_str(&record(&self.all)?);
+        }
         match &self.settings {
             Some(settings) => {
                 let _ = write!(
                     script,
-                    "parents \"$file\"\n[ ! -e \"$file\" ] || cp -p \"$file\" \"$file.new\"\n\
-                     printf %s '{}' | base64 -d >\"$file.new\"\n\
-                     if [ -L \"$file\" ]; then cat \"$file.new\" >\"$file\"; rm -f \"$file.new\"; \
-                     else mv \"$file.new\" \"$file\"; fi\n",
+                    "printf %s '{}' | base64 -d >\"$T/settings\"\n\
+                     cmp -s \"$T/settings\" \"$file\" || replace \"$file\" \"$T/settings\"\n",
                     STANDARD.encode(settings)
                 );
             }
-            None => script.push_str("rm -f \"$file\"\n"),
+            None => script.push_str("rm -f \"$(real \"$file\")\"\n"),
         }
+        // Only what was put last is there now.
+        for layer in self.all.get_mut(&self.path).into_iter().flatten() {
+            if layer.who == put.here.id && layer.puts.len() > 1 {
+                layer.puts = layer.puts.split_off(layer.puts.len() - 1);
+            }
+        }
+        script.push_str(&record(&self.all)?);
         // On standard input, where no other user of that computer can see it.
-        remote(provider, machine, &login("sh -s"), script.as_bytes())
-            .await
-            .map(drop)
+        let output = remote(provider, machine, &login("sh -s"), script.as_bytes()).await?;
+        Ok(!output.lines().any(|line| line == CHANGED))
     }
 
     fn has(&self, who: &str) -> bool {
-        self.layers.iter().any(|layer| layer.who == who)
+        self.layers().iter().any(|layer| layer.who == who)
     }
 
-    /// Have the settings be these, or whatever Bcode there writes next, as put by this computer. What
-    /// their owner changed meanwhile is theirs.
-    fn put(&mut self, who: &str, new: Option<String>) {
-        let now = self.settings.clone();
-        if let Some(mine) = self.layers.last_mut().filter(|layer| layer.who == who) {
-            if now != mine.put {
-                let own = now.as_deref().map(|now| mine.undone(now));
-                if let Some(Ok(own)) = own {
-                    mine.before = own;
-                }
-            }
-            mine.put.clone_from(&new);
-        } else {
+    /// Have the settings be these, as put by this computer. What their owner changed meanwhile is theirs.
+    fn put(&mut self, who: &str, new: String) {
+        let now = self.settings.replace(new.clone());
+        let is_last = (self.layers().last()).is_some_and(|layer| layer.who == who);
+        if !is_last {
             self.splice(who);
-            self.layers.push(Layer {
+        }
+        let layers = self.all.entry(self.path.clone()).or_default();
+        if is_last && let Some(mine) = layers.last_mut() {
+            if now.as_ref() != mine.puts.last()
+                && let Some(Ok(own)) = now.as_deref().map(|now| mine.undone(now))
+            {
+                mine.before = own;
+            }
+            mine.puts.push(new);
+        } else {
+            layers.push(Layer {
                 who: who.to_owned(),
                 before: now,
-                put: new.clone(),
+                puts: vec![new],
             });
         }
-        if new.is_some() {
-            self.settings = new;
-            self.tidy();
-        }
-    }
-
-    /// Forget the only layer when it changed nothing.
-    fn tidy(&mut self) {
-        if let [one] = &self.layers[..]
-            && one.put.is_some()
-            && one.put == one.before
+        // The only one is needless when it changes nothing.
+        if let [one] = &layers[..]
+            && one.puts.len() == 1
+            && one.puts.last() == one.before.as_ref()
         {
-            self.layers.clear();
+            layers.clear();
         }
     }
 
     /// Take out a layer that is not the last: the next one came in its place.
     fn splice(&mut self, who: &str) {
-        let Some(at) = self.layers.iter().position(|layer| layer.who == who) else {
+        let Some(layers) = self.all.get_mut(&self.path) else {
             return;
         };
-        let mine = self.layers.remove(at);
-        if let Some(next) = self.layers.get_mut(at)
+        let Some(at) = layers.iter().position(|layer| layer.who == who) else {
+            return;
+        };
+        let mine = layers.remove(at);
+        if let Some(next) = layers.get_mut(at)
             && let Some(Ok(before)) = next.before.as_deref().map(|before| mine.undone(before))
         {
             next.before = before;
@@ -427,11 +556,13 @@ impl Noted {
     }
 
     fn take_out(&mut self, who: &str) -> Result<(), String> {
-        if let Some(mine) = self.layers.last().filter(|layer| layer.who == who) {
+        let last = self.layers().last().filter(|layer| layer.who == who);
+        if let Some(mine) = last.cloned() {
             if let Some(now) = &self.settings {
                 self.settings = mine.undone(now)?;
             }
-            self.layers.pop();
+            self.all.entry(self.path.clone()).or_default().pop();
+            self.is_top_gone = true;
         } else {
             self.splice(who);
         }
@@ -440,15 +571,33 @@ impl Noted {
 }
 
 impl Layer {
+    /// Whether a token that this layer put there, and nobody had there before, is in these settings.
+    fn is_held_in(&self, settings: Option<&str>) -> Result<bool, String> {
+        let Some(settings) = settings else {
+            return Ok(false);
+        };
+        let before = self.before.as_deref().unwrap_or_default();
+        for put in &self.puts {
+            if let Some(token) = token_in(put)?
+                && settings.contains(&token)
+                && !before.contains(&token)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// These settings without what this layer put in them. All else in them is their owner's.
     fn undone(&self, settings: &str) -> Result<Option<String>, String> {
-        if self.put.as_deref() == Some(settings) {
+        if self.puts.iter().any(|put| put == settings) {
             return Ok(self.before.clone());
         }
         let mut now = parsed(settings)?;
         let before = parsed(self.before.as_deref().unwrap_or_default())?;
-        let put = self.put.as_deref().map(parsed).transpose()?;
-        let is_brokered = is_brokered(&now);
+        let puts = self.puts.iter().map(|put| parsed(put));
+        let puts = puts.collect::<Result<Vec<_>, _>>()?;
+        let mut is_changed = false;
         for (table, name) in [
             (None, "apiKeyHelper"),
             (Some("env"), "ANTHROPIC_BASE_URL"),
@@ -458,12 +607,12 @@ impl Layer {
                 let from = table.map_or_else(|| all.get(name), |table| all.get(table)?.get(name));
                 from.cloned()
             };
-            let is_ours = put.as_ref().map_or(is_brokered && name != TOKEN, |put| {
-                of(put) == of(&now) && of(put) != of(&before)
-            });
-            if !is_ours {
+            let there = of(&now);
+            let is_put = there.is_some() && puts.iter().any(|put| of(put) == there);
+            if !is_put || there == of(&before) {
                 continue;
             }
+            is_changed = true;
             let inner = match table {
                 Some(table) => {
                     let inner = now.entry(table).or_insert_with(|| Map::new().into());
@@ -475,6 +624,10 @@ impl Layer {
                 Some(value) => drop(inner.insert(name.to_owned(), value)),
                 None => drop(inner.remove(name)),
             }
+        }
+        if !is_changed {
+            // Not even its form is anybody else's to change.
+            return Ok(Some(settings.to_owned()));
         }
         if !before.contains_key("env") && now.get("env") == Some(&Map::new().into()) {
             now.remove("env");
@@ -500,6 +653,8 @@ fn write_command() -> String {
 
 /// Where Claude Code has its settings.
 const FILE: &str = "file=\"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json\"";
+/// Says that somebody changed a file since it was read.
+const CHANGED: &str = "--- changed ---";
 const INVALID: &str = "Claude Code's settings on the machine are not valid";
 
 /// The token in Claude Code's settings.
@@ -524,7 +679,7 @@ fn is_brokered(settings: &Map<String, Value>) -> bool {
 
 fn shell(script: &str) -> String {
     let script = format!("{FILE}; {script}");
-    format!("sh -c {}", crate::setup::quote(&script))
+    format!("sh -c {}", quote(&script))
 }
 
 /// The settings with this sign-in and none of the others made here, or nothing when they are
@@ -595,7 +750,7 @@ mod tests {
         let layer = |before: Option<&Value>, put: Option<&Value>| Layer {
             who: "me".to_owned(),
             before: before.map(Value::to_string),
-            put: put.map(Value::to_string),
+            puts: put.iter().map(ToString::to_string).collect(),
         };
         let undone = |layer: &Layer, now: &Value| {
             let undone = layer.undone(&now.to_string()).expect("settings");
@@ -612,17 +767,20 @@ mod tests {
         assert_eq!(undone(&replaced, &now), Some(expected));
         now["env"][TOKEN] = json!("another");
         assert_eq!(undone(&replaced, &now), Some(now.clone()));
-        // Bcode there was cut off, so nobody noted what it wrote.
-        let cut_off = layer(Some(&own), None);
-        let mut now = own.clone();
-        now["apiKeyHelper"] = json!("'bcode' 'auth-broker' 'token' '--device' 'x'");
-        now["env"]["ANTHROPIC_BASE_URL"] = json!("https://broker");
-        assert_eq!(undone(&cut_off, &now), Some(own.clone()));
-        now["env"][TOKEN] = json!("another");
-        let mut expected = own.clone();
-        expected["env"][TOKEN] = json!("another");
-        assert_eq!(undone(&cut_off, &now), Some(expected));
-        assert_eq!(undone(&cut_off, &own), Some(own));
+        // Cut off before the second one was there, or before it was noted that the first one is gone.
+        let mut cut_off = replaced.clone();
+        let mut newer = own.clone();
+        newer["env"][TOKEN] = json!("newer");
+        cut_off.puts.push(newer.to_string());
+        for mut there in [replaced.puts[0].parse::<Value>().expect("JSON"), newer] {
+            there["model"] = json!("haiku");
+            let mut expected = own.clone();
+            expected["model"] = json!("haiku");
+            assert_eq!(undone(&cut_off, &there), Some(expected));
+        }
+        // What has nothing of it stays as it is written.
+        let text = "{ \"model\":  \"opus\" }";
+        assert_eq!(cut_off.undone(text), Ok(Some(text.to_owned())));
         assert!(replaced.undone("{").is_err());
     }
 

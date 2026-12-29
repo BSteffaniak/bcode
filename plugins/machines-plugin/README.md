@@ -1044,20 +1044,24 @@ bcode machine clear desk --sessions   # and the sessions that were started from 
 ```
 
 The computer keeps a record in `~/.config/bcode/machine/put` of each thing that Bcode puts there: what, from which
-computer, and what was there before. It is written before the thing itself, so a setup that breaks off can be cleared too.
-`clear` undoes that record and nothing else:
+computer, and what was there before. It is written before the thing itself and kept until that is gone, so whatever breaks
+off can be cleared too. `clear` undoes that record and nothing else:
 
 * **A file that was there before comes back**, also when you agreed to replace it. For that the record keeps a copy, which
   only you can read. A file that was the same as the one sent stays as it was. When you edited what Bcode put there
-  and agreed to replace that with `sync`, your edited version comes back.
-* **What you changed there since stays.** The file from before is then put beside it, as `NAME.before-bcode`. From files
-  such as `~/.gitconfig` and `~/.profile` only the lines of Bcode are taken.
+  and agreed to replace that with `sync`, your edited version comes back, with the one from before Bcode beside it.
+* **What you changed there since stays.** The file from before is then put beside it, as `NAME.before-bcode`, or
+  `NAME.before-bcode2` when there is one. From files such as `~/.gitconfig` and `~/.profile` only the lines of Bcode are
+  taken.
+* **A credential that is left is told.** When a file that you changed still has one from this computer in it, such as a
+  `hosts.yml` of `gh` to which you added an account, `clear` names the file and does not say that all is gone. Take the
+  credential out, or sign in with your own, and the same command looks again and closes the record.
 * **Several computers** may use one. Each takes away only its own, and the last one Bcode itself. An agent has room for
   only one sign-in of a kind there, that of the computer that came last. When that one goes, the other puts its own there
   with its next `sync` or task.
 * **It waits for nobody's work.** While any Bcode there is at work, or nobody can say whether it is, nothing is taken away.
 * **When something fails**, such as an auth broker that does not answer, all else goes, and the credentials do so first. The
-  record stays, and the same command goes on with the rest.
+  record stays, and the same command goes on with the rest. It does so too when somebody put something there meanwhile.
 * **Sessions stay** unless you pass `--sessions`, which asks first. It deletes those that a `task` from this computer started
   and those that their agents started. Do it before Bcode is gone from there: a later `clear` no longer knows them.
 * **What stays in any case:** agents that were installed there, checkouts, sessions that you began in a terminal there,
@@ -1065,7 +1069,8 @@ computer, and what was there before. It is written before the thing itself, so a
   names the scripts and agents that it knows of.
 
 **Set up by an earlier version?** There is no record of what it put there. `clear` says so, lists what probably came from
-it, and asks for each whether to delete it. Without a terminal it deletes none of that, nor with `--yes`.
+it, and asks for each whether to delete it. Your own `AGENTS.md`, of which earlier versions kept a copy, it offers to put
+back. Without a terminal it changes none of that, nor with `--yes`.
 
 `clear` refuses machines that Bcode made: `delete` ends those as a whole. For a computer that you added over SSH, `delete`
 only takes it off the list, so `clear` it first.

@@ -98,7 +98,8 @@ impl Put {
     /// The start of a script that uses the record without putting anything there.
     pub fn library(&self) -> String {
         format!(
-            "set -e\nme={}\nmy_name={}\nolder={}\n{LIBRARY}\n",
+            "{}set -e\nme={}\nmy_name={}\nolder={}\n{LIBRARY}\n",
+            before(),
             self.here.id,
             quote(&self.here.name),
             if self.is_older { "1" } else { "" },
@@ -109,6 +110,23 @@ impl Put {
     pub fn begins(&self) -> String {
         format!("{}open_record\n", self.library())
     }
+}
+
+/// What comes before all of these scripts.
+#[cfg(not(test))]
+const fn before() -> &'static str {
+    ""
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Where a script breaks off, for tests that have it do so.
+    pub static BREAKS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+#[cfg(test)]
+fn before() -> String {
+    BREAKS.with_borrow(Clone::clone)
 }
 
 /// The start of a script that puts something on a machine, wherever that is.
