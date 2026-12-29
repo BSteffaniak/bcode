@@ -241,6 +241,64 @@ interface broker-offers {
     command offers() -> broker-offer-list;
 }
 
+/// What a service says about a key when it refuses a request, for a broker that has several. It is
+/// beside `broker-offers`: without it, only a key that the service does not accept at all, which is
+/// the status 401, has the broker go on with the next one.
+@capability(BROKER)
+@interface-version(1)
+interface broker-refusals {
+    /// What a refusal is about.
+    enum refusal-meaning {
+        /// The account of the key is used up for now, such as without credit. Another key helps.
+        used_up,
+        /// The key does not count any more, such as one that was revoked. Another key helps.
+        key_ended,
+        /// The request, or something that passes soon. The same key goes on.
+        request,
+    }
+
+    /// When a service takes a key again that is used up.
+    enum refusal-end {
+        /// At 00:00 UTC on the first day of the next month.
+        next_month,
+    }
+
+    /// A refusal, by what is in it. Everything that is given has to be so.
+    record refusal {
+        /// Its HTTP status.
+        status: u32,
+        /// Values in its JSON, by where they are, such as `error.type`.
+        @default equals: map<string, string>,
+        /// How texts in its JSON begin, by where they are, such as `error.message`.
+        @default begins: map<string, string>,
+        /// What it is about.
+        meaning: refusal-meaning,
+        /// Why the key cannot be used, in a few words for the user, such as `out of credit`.
+        @default reason: string?,
+        /// When it ends, where the service says so. The broker tries again after growing pauses
+        /// otherwise.
+        @default ends: refusal-end?,
+    }
+
+    /// The refusals of one service.
+    record offer-refusals {
+        /// The name of the offer.
+        offer: string,
+        /// The first one that matches counts. The service has done nothing for the request by then, so
+        /// that it may be repeated with another key.
+        refusals: list<refusal>,
+    }
+
+    /// The refusals of every service.
+    record offer-refusal-list {
+        /// By service.
+        offers: list<offer-refusals>,
+    }
+
+    /// What this plugin knows. It asks no service.
+    command refusals() -> offer-refusal-list;
+}
+
 /// The user's broker, for whoever sets machines up. It says whether there is one and what it can do,
 /// and gives and ends the access of a machine. Whether to use it for a sign-in is up to the caller.
 @capability(BROKER)

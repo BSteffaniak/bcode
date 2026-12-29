@@ -6,6 +6,7 @@
 //!
 //! * [`place`]: a service where it can run
 //! * [`offers`]: a service whose sign-ins it can use for machines
+//! * [`refusals`]: what the refusals of such a service say about a key, which is optional
 //! * [`access`]: whether there is one, and which machine may use it
 
 /// The contracts generated from `bpdl/broker.bpdl`.
@@ -36,6 +37,11 @@ pub use bpdl::broker_place::{
     PlaceApplyRequest, PlaceCommand, PlaceCost, PlaceFile, PlaceInfo, PlaceLog, PlacePlan,
     PlacePlanRequest, PlaceReachRequest, PlaceRemoved, PlaceRequest, PlaceState, PlaceStatus,
 };
+/// Interface identity, operations and endpoints of `broker-refusals/v1`.
+pub use bpdl::broker_refusals as refusals;
+pub use bpdl::broker_refusals::{
+    OfferRefusalList, OfferRefusals, Refusal, RefusalEnd, RefusalMeaning,
+};
 
 #[cfg(test)]
 mod tests {
@@ -55,6 +61,11 @@ mod tests {
                 "broker-offers",
                 crate::offers::SERVICE_CONTRACT,
                 "28c285f31b7c525600c171dce59d164b7a11f9ad8b799b47f4d4143f157713ce",
+            ),
+            (
+                "broker-refusals",
+                crate::refusals::SERVICE_CONTRACT,
+                "2eebfef36b75a125e3b27be03157a4a163f0fc36a426e071b724214f8246d001",
             ),
             (
                 "broker-access",

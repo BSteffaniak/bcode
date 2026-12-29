@@ -545,6 +545,7 @@ impl Plugin for ClaudeCodePlugin {
             .provide::<dyn bcode_harness_models::recovery_contract::v1::HarnessRecovery>()
             .provide::<dyn bcode_machine_models::credential::v1::MachineCredential>()
             .provide::<dyn bcode_broker_models::offers::v1::BrokerOffers>()
+            .provide::<dyn bcode_broker_models::refusals::v1::BrokerRefusals>()
             .extend::<activation::point::Point>();
     }
 
@@ -2476,6 +2477,10 @@ bcode_plugin_sdk::declared_plugin!(
         ),
         (
             bcode_broker_models::offers::SERVICE_DESCRIPTOR,
+            bcode_broker_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_broker_models::refusals::SERVICE_DESCRIPTOR,
             bcode_broker_models::bpdl::SERVICE_PACKAGES
         ),
     ],

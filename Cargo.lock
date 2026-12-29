@@ -2045,6 +2045,7 @@ dependencies = [
 name = "bcode_claude_code_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_auth_broker_plugin",
  "bcode_broker_models",
  "bcode_claude_code",
  "bcode_harness_models",

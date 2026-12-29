@@ -35,12 +35,13 @@ tokio = { workspace = true, features = [
 tracing = { workspace = true }
 
 [dev-dependencies]
-bcode_metrics        = { workspace = true }
-bcode_plugin         = { workspace = true }
-bcode_session        = { workspace = true }
-bcode_session_models = { workspace = true }
-tokio                = { workspace = true, features = ["test-util"] }
-toml                 = { workspace = true }
+bcode_auth_broker_plugin = { workspace = true }
+bcode_metrics            = { workspace = true }
+bcode_plugin             = { workspace = true }
+bcode_session            = { workspace = true }
+bcode_session_models     = { workspace = true }
+tokio                    = { workspace = true, features = ["test-util"] }
+toml                     = { workspace = true }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one

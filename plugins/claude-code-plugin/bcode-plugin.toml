@@ -60,6 +60,12 @@ description  = "What an auth broker can use Claude Code with"
 interface_id = "broker-offers/v1"
 name         = "Claude Code for the auth broker"
 
+[[services]]
+class        = "service"
+description  = "When an auth broker goes on with another Anthropic key"
+interface_id = "broker-refusals/v1"
+name         = "Refusals of Anthropic keys"
+
 # Native tool rows show their main argument, as the native tool itself does.
 [[presentation.tools]]
 target_fields = ["file_path"]
