@@ -184,6 +184,19 @@ async fn input_is_sent_again_until_the_first_of_it_arrived() {
     assert_eq!(done, (Ok(0), b"all of it".to_vec(), Vec::new()));
     assert!(fleet.home("web").join("tried").exists());
 
+    // Also when it breaks right after the machine said that it is ready.
+    let mut fleet = Fleet::new(["web"]);
+    let breaks = "case $0 in *'feed_run '*-*-*) [ -e tried ] || { : >tried; PATH=$HOME/half:$PATH; export PATH; };; esac";
+    first(&mut fleet, breaks);
+    // The shell of the first feeder ends when it reads.
+    let half = fleet.home("web").join("half");
+    std::fs::create_dir(&half).expect("directory");
+    let shell = "#!/bin/sh\ncase $2 in *'feed_run '*-*-*) exec /bin/sh -c \"read() { exit 1; }\n$2\";; esac\nexec /bin/sh \"$@\"\n";
+    fleet.program("web", "../half/sh", shell);
+    let done = ran(&fleet, "cat", b"all of it").await;
+    assert_eq!(done, (Ok(0), b"all of it".to_vec(), Vec::new()));
+    assert!(fleet.home("web").join("tried").exists());
+
     // After that, nobody knows how much arrived.
     let fakes = fleet.fakes();
     let providers = fakes.providers();
