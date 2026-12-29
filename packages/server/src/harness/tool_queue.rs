@@ -158,7 +158,7 @@ impl ToolQueueHost {
     /// delegated child: the turn was admitted in bypass, its bypass has not been revoked, and
     /// the parent session is in bypass now. A managed parent's turn is its live tool grant; a
     /// Bcode parent's is its current turn.
-    async fn parent_turn_bypasses(&self, state: &ServerState, parent: SessionId) -> bool {
+    pub async fn parent_turn_bypasses(&self, state: &ServerState, parent: SessionId) -> bool {
         if crate::permission_mode::current(state, parent) != TurnPermissionMode::Bypass {
             return false;
         }

@@ -527,6 +527,11 @@ same canonical workspace, and every operation still passes tool permission polic
 ownership, generation and retained-target admission. Creation remains limited to the calling
 session as parent. Clients keep their own admission routes.
 
+A parent approves what its child's native agent asks for only when it could do the same now without
+asking anybody: its rules allow the call for certain, or its turn is in permission bypass. Anything
+else is refused as `managed_session_user_answers` and stays with the user, also a request that no rule
+can judge, such as an approval of Codex. Declining widens nothing and is always possible.
+
 Two invocation-only reads of `managed-session/v1` support delegation
 (`bcode_plugin_sdk::managed_session`): `delegated-binding` returns the child's exact retained instance and prepared/confirmed target (or none
 when no session with that identity exists yet), and `delegated-history` drains at most one bounded native
