@@ -1004,8 +1004,8 @@ fn resume_failure(error: &bcode_client::ClientError) -> String {
              It goes on here once that one has ended"
                 .to_owned()
         }
-        "managed_session_unauthorized" => {
-            "it is not signed in. Type /auth login to sign in".to_owned()
+        "managed_session_signed_out" => {
+            "it is not signed in. Sign in with its own program first".to_owned()
         }
         "managed_session_unsupported" => {
             "it cannot go on with a conversation that it ended".to_owned()
@@ -2117,13 +2117,18 @@ mod managed_reattach_tests {
     }
 
     #[test]
-    fn a_resume_blocked_by_another_daemon_says_so_plainly() {
+    fn a_failed_resume_says_plainly_why_and_what_helps() {
         let blocked = resume_failure(&bcode_client::ClientError::Server {
             code: "managed_session_conflict".into(),
             message: "conflicting managed harness mutation".into(),
         });
         assert!(blocked.contains("once that one has ended"), "{blocked}");
         assert!(!blocked.contains("managed_session_conflict"), "{blocked}");
+        let signed_out = resume_failure(&bcode_client::ClientError::Server {
+            code: "managed_session_signed_out".into(),
+            message: "the agent is not signed in".into(),
+        });
+        assert!(signed_out.contains("Sign in with"), "{signed_out}");
         let other = resume_failure(&bcode_client::ClientError::Server {
             code: "managed_session_storage_unavailable".into(),
             message: "storage".into(),
