@@ -6655,6 +6655,7 @@ impl BcodeRuntimeModel {
                 }
             }
             bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::FrontendReady) => {
+                self.loop_state.wake_root_plugin_surface();
                 if super::chat_loop::take_frontend_artifact_answers(
                     &self.chat,
                     &mut self.loop_state,

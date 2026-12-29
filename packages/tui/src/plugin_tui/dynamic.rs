@@ -765,6 +765,7 @@ impl Factory {
                 completions,
                 revision: None,
                 projection: None,
+                announced: None,
                 projection_offset: 0,
                 interaction,
                 sent_events: VecDeque::new(),
@@ -807,6 +808,8 @@ struct SurfaceProxy {
     completions: mpsc::Receiver<Completion>,
     revision: Option<u64>,
     projection: Option<wire::Projection>,
+    /// Revision that the host was last asked to draw.
+    announced: Option<u64>,
     /// First logical row that `projection` shows.
     projection_offset: u16,
     /// The durable interaction it presents.
@@ -2513,16 +2516,19 @@ impl PluginTuiSurface for SurfaceProxy {
             }
         }
         self.collect();
-        if let Some(action) = self.next_action() {
-            return action;
-        }
-        if self.stopped.load(Ordering::Acquire) {
+        let action = self.next_action();
+        if action.is_none() && self.stopped.load(Ordering::Acquire) {
             return unavailable();
         }
-        if self.projection.is_some() {
+        // An answer wakes the host once, but a poll hands over one action, and some only after
+        // the picture they came with was drawn. Without anything left the host rests.
+        let left = !self.pending.is_empty()
+            || !self.completions.is_empty()
+            || self.projection_completion.is_some();
+        if std::mem::replace(&mut self.announced, self.revision) != self.revision || left {
             host.request_redraw();
         }
-        self.next_action().unwrap_or(PluginTuiAction::None)
+        action.unwrap_or(PluginTuiAction::None)
     }
     fn drain_effects<'a>(
         &'a mut self,

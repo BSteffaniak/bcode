@@ -679,12 +679,47 @@ mod failures {
                 .expect("the chat goes on");
         }
 
+        /// Tell the chat what its commands wait for, and nothing else. Returns whether there was
+        /// anything.
+        fn wake(&mut self) -> bool {
+            let answered = self
+                .model
+                .chat
+                .app
+                .plugin_presentation()
+                .and_then(PluginTuiPresentation::frontend_ready)
+                .is_some_and(|ready| ready.is_pending());
+            if answered {
+                self.update(BcodeRuntimeMessage::FrontendReady);
+            }
+            let surface = self.model.loop_state.root_plugin_surface_invalidation();
+            let invalidated = surface.is_some_and(|surface| surface.is_pending());
+            if invalidated {
+                self.update(BcodeRuntimeMessage::PluginSurfaceInvalidated);
+            }
+            answered || invalidated
+        }
+
+        /// Run the chat until nothing wakes it for a while.
+        async fn rests(&mut self) {
+            let mut idle = 0;
+            for _ in 0..2000 {
+                idle = if self.wake() { 0 } else { idle + 1 };
+                let output = frame(&mut self.model, &mut self.terminal);
+                self.written.push_str(&output);
+                if idle == 60 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("an open screen keeps the chat busy");
+        }
+
         /// Run the chat until `done`.
         async fn until(&mut self, what: &str, done: fn(&Self) -> bool) {
             let run = async {
                 loop {
-                    self.update(BcodeRuntimeMessage::FrontendReady);
-                    self.update(BcodeRuntimeMessage::PluginSurfaceInvalidated);
+                    self.wake();
                     let output = frame(&mut self.model, &mut self.terminal);
                     self.written.push_str(&output);
                     if done(self) {
@@ -759,6 +794,7 @@ mod failures {
                     .queue_root_plugin_surface_over_session(HELLO, opened.unwrap(), None);
                 chat.until("the screen opens", |chat| chat.shows("press ! to fail"))
                     .await;
+                chat.rests().await;
                 chat.key("!");
             }
             chat.until("the user is told", |chat| {

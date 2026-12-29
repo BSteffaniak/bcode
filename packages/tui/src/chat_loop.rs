@@ -1914,6 +1914,13 @@ impl ChatLoopState {
             .map(|surface| surface.invalidation.clone())
     }
 
+    /// Let the root surface look for an answer of its frontend, if it has one beside this program.
+    pub fn wake_root_plugin_surface(&self) {
+        if let Some(surface) = &self.plugin_surface {
+            surface.invalidation.request();
+        }
+    }
+
     pub fn poll_root_plugin_surface(
         &mut self,
         client: &BcodeClient,
