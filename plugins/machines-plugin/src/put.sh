@@ -379,9 +379,11 @@ have_text() {
 # has `$T/text` be the file without them. It adds them again too.
 without_claude() { :; }
 
+# Lines that could not be undone and that only this computer needs, which `is_leaving`, stay out and noted.
 add_back() {
     for step in "$K"/text-*; do
         [ -e "$step/out" ] || continue
+        if [ -n "${is_leaving-}" ] && only_mine "$step"; then rm -f "$step/out"; continue; fi
         for version in "$step"/0*; do :; done
         size=0
         [ ! -e "$version/pre" ] || size=$(wc -c <"$version/pre" | tr -d ' ')
@@ -697,13 +699,21 @@ longer() {
     } >"$T/longer"
 }
 
+# Whether no other computer needs the step $1.
+only_mine() {
+    for one in "$1"/who/*; do
+        if [ -e "$one" ] && [ "$one" != "$1/who/$me" ]; then return 1; fi
+    done
+}
+
 # Take the lines of the step $2 out of the file $1, unless another computer needs them.
 undo_text() {
     [ -e "$2/who/$me" ] || return 0
     look_up "$1"
-    for one in "$2"/who/*; do
-        [ "$one" = "$2/who/$me" ] || { rm -f "$2/who/$me"; return 0; }
-    done
+    if ! only_mine "$2"; then
+        rm -f "$2/who/$me"
+        return 0
+    fi
     rm -f "$(real "$1").bcode-new"
     if [ -e "$1" ]; then
         take_lines "$1" "$2"
@@ -1035,6 +1045,7 @@ set_aside() {
 
 # Undo all but sign-ins, Claude Code's settings, sessions and Bcode itself. Secrets go first.
 undo_files() {
+    is_leaving=1
     each_of credentials undo
     undo_identity
     undo_texts
