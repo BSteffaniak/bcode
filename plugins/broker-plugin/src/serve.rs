@@ -125,7 +125,7 @@ pub async fn run(files: &Files) -> Result<(), String> {
     let (updated, end) = (updated(crate::at::program()?), asked_to_end());
     tokio::pin!(updated, end);
     let ended = loop {
-        absent(std::fs::remove_file(files.again())).map_err(|error| error.to_string())?;
+        files.begin_again()?;
         files.prepare()?;
         let mut server = child(files, &["server", "run"])?;
         let ended = tokio::select! {

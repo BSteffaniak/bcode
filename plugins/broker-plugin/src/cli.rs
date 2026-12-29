@@ -3,6 +3,7 @@ use crate::{
     access,
     at::{self, At, Told},
     keeper::{self, TO_BROKER},
+    keys::{DEFAULT, Held},
     own::Own,
     place::{self, Agreed, Applied, Found, Place},
     plugins::{Plugins, printable},
@@ -11,8 +12,8 @@ use crate::{
     service::Manager,
     settings::{self, Source, Wanted},
 };
-use bcode_auth_broker_provider_plugin::device::Device;
-use bcode_broker_models::{BrokerOffer, PlaceCost, offers, place as places_api};
+use bcode_auth_broker_provider_plugin::device::{Device, KeyLook};
+use bcode_broker_models::{BrokerOffer, PlaceCost, Refusal, offers, place as places_api, refusals};
 use bcode_machine_models::{contract, contract::client as machines_api, sleep};
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -106,9 +107,29 @@ enum Operation {
         /// Read a key from standard input.
         #[arg(long, requires = "name")]
         key_stdin: bool,
+        /// What to call a key beside others for the same. The broker goes on with the next one when
+        /// one is used up [default: default].
+        #[arg(long = "as", value_name = "KEY", requires = "name")]
+        key: Option<String>,
     },
     /// Delete a sign-in or a key from the broker. Machines cannot use it any more.
-    SignOut { name: String },
+    SignOut {
+        name: String,
+        /// Only the key of this name. Without it, all keys for NAME are deleted.
+        #[arg(long = "as", value_name = "KEY")]
+        key: Option<String>,
+        /// Do not ask before several keys are deleted.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List the keys by name, which one is used, and why others are not.
+    Keys {
+        /// What they are for, such as `anthropic`.
+        name: Option<String>,
+        /// Use them in this order from now on. Those that rest are tried again.
+        #[arg(long, value_name = "KEY,KEY", value_delimiter = ',', requires = "name")]
+        order: Vec<String>,
+    },
     /// Show what the broker wrote lately.
     Log,
     /// Used by Bcode where the broker runs.
@@ -166,8 +187,13 @@ async fn run(operation: Operation) -> Result<(), String> {
         Operation::Update { yes } => engine.update(yes).await,
         Operation::Down { yes, forget } => engine.down(yes, forget).await,
         Operation::Places => engine.places().await,
-        Operation::SignIn { name, key_stdin } => engine.sign_in(name, key_stdin).await,
-        Operation::SignOut { name } => engine.sign_out(&name).await,
+        Operation::SignIn {
+            name,
+            key_stdin,
+            key,
+        } => engine.sign_in(name, key_stdin, key.as_deref()).await,
+        Operation::SignOut { name, key, yes } => engine.sign_out(&name, key.as_deref(), yes).await,
+        Operation::Keys { name, order } => engine.keys(name.as_deref(), &order).await,
         Operation::Log => {
             let broker = engine.broker()?;
             println!("{}", engine.at(&broker.placed).log().await?);
@@ -349,6 +375,26 @@ impl Engine {
         found
     }
 
+    /// What services say about a key when they refuse a request, by offer. A plugin need not know.
+    async fn refusals(&self) -> BTreeMap<String, Vec<Refusal>> {
+        let mut found = BTreeMap::new();
+        for plugin_id in self.plugins.serving(refusals::INTERFACE_ID_STR) {
+            let answer = self
+                .plugins
+                .call::<refusals::client::RefusalsEndpoint>(plugin_id, &())
+                .await;
+            match answer {
+                Ok(list) => {
+                    for one in list.offers {
+                        found.entry(one.offer).or_insert(one.refusals);
+                    }
+                }
+                Err(error) => eprintln!("{plugin_id}: {}", printable(&error.message)),
+            }
+        }
+        found
+    }
+
     /// What is to run, with what it then offers.
     async fn wanted(
         &self,
@@ -363,9 +409,11 @@ impl Engine {
             owners: BTreeMap::from([(OWNER.to_owned(), owner.public_key()?)]),
             offers: self.offers().await,
             extra: self.own.extra()?,
+            refusals: self.refusals().await,
+            pools: self.own.pools.clone(),
         };
         // This also finds mistakes in the user's own settings before anything is made.
-        let (_, sources) = wanted.settings(std::path::Path::new("/"))?;
+        let (_, sources) = wanted.settings(std::path::Path::new("/"), &Held::default())?;
         let known = sources.into_iter().map(|(name, source)| {
             let order = wanted.offers.iter().position(|offer| offer.name == name);
             let offer = order.map(|order| &wanted.offers[order]);
@@ -374,7 +422,7 @@ impl Engine {
                 title: offer.map_or_else(|| name.clone(), |offer| printable(&offer.title)),
                 used_by: offer.map_or_else(used_by, |offer| offer.used_by.clone()),
                 given: match source {
-                    Source::Key(_) => Given::Key,
+                    Source::Key(_) | Source::Keys(_) => Given::Key,
                     Source::SignIn(..) => Given::SignIn,
                     Source::Own => Given::Settings,
                 },
@@ -619,7 +667,7 @@ impl Engine {
         eprintln!("\nWhat may machines use?");
         for (name, known) in missing {
             if agrees(&format!("{}?", known.title))
-                && let Err(error) = self.give(broker, name, None).await
+                && let Err(error) = self.give(broker, name, None, DEFAULT).await
             {
                 eprintln!("{error}. `bcode broker sign-in {name}` tries again.");
             }
@@ -628,7 +676,13 @@ impl Engine {
     }
 
     /// Give the broker one sign-in or key, and note that it has it. It must still be where it was.
-    async fn give(&self, broker: &Broker, name: &str, key: Option<String>) -> Result<(), String> {
+    async fn give(
+        &self,
+        broker: &Broker,
+        name: &str,
+        key: Option<String>,
+        called: &str,
+    ) -> Result<(), String> {
         let known = broker.offers.get(name).ok_or_else(|| {
             format!(
                 "the broker offers nothing called {name}. It can have: {}",
@@ -645,6 +699,12 @@ impl Engine {
                     "your own settings for the broker give it; change them there".to_owned(),
                 );
             }
+            (Given::SignIn, _) if called != DEFAULT => {
+                return Err(format!(
+                    "{} is a sign-in, of which there is one",
+                    known.title
+                ));
+            }
             (Given::SignIn, Some(_)) => {
                 return Err(format!("{} is a sign-in, not a key", known.title));
             }
@@ -659,14 +719,24 @@ impl Engine {
                 }
                 let locked = self.lock().await?;
                 self.unchanged(broker)?;
-                place.run(&["key", name], key.as_bytes()).await?;
+                let mut words = vec!["key", name];
+                // An older Bcode there knows only the usual one.
+                if called != DEFAULT {
+                    words.extend(["--as", called]);
+                }
+                place.run(&words, key.as_bytes()).await?;
                 locked
             }
         };
         self.note_sign_ins(&mut self.unchanged(broker)?).await
     }
 
-    async fn sign_in(&self, name: Option<String>, key_stdin: bool) -> Result<(), String> {
+    async fn sign_in(
+        &self,
+        name: Option<String>,
+        key_stdin: bool,
+        called: Option<&str>,
+    ) -> Result<(), String> {
         let broker = self.broker()?;
         let Some(name) = name else {
             if !is_there() {
@@ -683,7 +753,11 @@ impl Engine {
                     .map_err(|error| error.to_string())
             })
             .transpose()?;
-        self.give(&broker, &name, key).await?;
+        let called = called.unwrap_or(DEFAULT);
+        self.give(&broker, &name, key, called).await?;
+        if called != DEFAULT {
+            return self.keys(Some(&name), &[]).await;
+        }
         eprintln!(
             "Machines may use it once they are set up: `bcode machine setup NAME` for those that \
              you have."
@@ -691,14 +765,37 @@ impl Engine {
         Ok(())
     }
 
-    async fn sign_out(&self, name: &str) -> Result<(), String> {
+    async fn sign_out(&self, name: &str, key: Option<&str>, yes: bool) -> Result<(), String> {
+        let broker = self.broker()?;
+        let title = |broker: &Broker| broker.offers.get(name).map(|known| known.title.clone());
+        let mut words = vec!["sign-out", name];
+        if let Some(key) = key {
+            words.extend(["--as", key]);
+        } else {
+            let told = self.at(&broker.placed).state().await?;
+            let keys = told.keys.get(name).map_or(&[][..], Vec::as_slice);
+            if keys.len() > 1 {
+                eprintln!(
+                    "This deletes all {} keys for {} from the broker: {}. With `--as KEY`, only one \
+                     is deleted.",
+                    keys.len(),
+                    title(&broker).unwrap_or_else(|| name.to_owned()),
+                    names(keys)
+                );
+                agree("Delete all of them?", yes)?;
+            }
+        }
         let _locked = self.lock().await?;
-        let mut broker = self.broker()?;
-        self.at(&broker.placed)
-            .run(&["sign-out", name], &[])
-            .await?;
+        let mut broker = self.unchanged(&broker)?;
+        self.at(&broker.placed).run(&words, &[]).await?;
         self.note_sign_ins(&mut broker).await?;
-        if let Some(known) = broker.offers.get(name) {
+        if let Some(key) = key {
+            eprintln!(
+                "The broker does not have the key {} any more. It still counts at the service itself \
+                 until you end it there.",
+                printable(key)
+            );
+        } else if let Some(known) = broker.offers.get(name) {
             eprintln!(
                 "The broker does not have {} any more. A key or sign-in still counts at the \
                  service itself until you end it there.",
@@ -706,6 +803,76 @@ impl Engine {
             );
         }
         Ok(())
+    }
+
+    /// Show the keys, or change their order first.
+    async fn keys(&self, name: Option<&str>, order: &[String]) -> Result<(), String> {
+        let broker = self.broker()?;
+        if let Some(name) = name
+            && !broker.offers.contains_key(name)
+        {
+            return Err(format!("the broker offers nothing called {name}"));
+        }
+        let place = self.at(&broker.placed);
+        if let Some(name) = name.filter(|_| !order.is_empty()) {
+            let _locked = self.lock().await?;
+            self.unchanged(&broker)?;
+            let words = ["order", name]
+                .into_iter()
+                .chain(order.iter().map(|key| &**key));
+            place.run(&words.collect::<Vec<_>>(), &[]).await?;
+        }
+        let told = place.state().await?;
+        let looks = self.key_looks(&told.keys).await;
+        let mut is_any = false;
+        for (service, keys) in &looks {
+            if name.is_none_or(|name| name == service) {
+                is_any = true;
+                println!("{service}");
+                for key in keys {
+                    println!("  {}\t{}", printable(&key.name), key_state(key));
+                }
+            }
+        }
+        let known = self.refusals().await;
+        let is_older = |(service, keys): (&String, &Vec<KeyLook>)| {
+            keys.len() > 1 && known.contains_key(service) && !told.refusals.contains(service)
+        };
+        if looks.iter().any(is_older) {
+            eprintln!(
+                "The broker cannot tell yet when a key is used up. `bcode broker update` changes that."
+            );
+        }
+        if !is_any {
+            println!("The broker has no key for that. `bcode broker sign-in NAME` gives it one.");
+        }
+        Ok(())
+    }
+
+    /// How the keys are, by service. When the broker does not tell, only what there is.
+    async fn key_looks(&self, held: &KeyNames) -> BTreeMap<String, Vec<KeyLook>> {
+        let told = async { self.store.owner()?.keys().await.map_err(str::to_owned) };
+        let told = tokio::time::timeout(ANSWER_LIMIT, told).await;
+        let mut told = told.ok().and_then(Result::ok).unwrap_or_default();
+        (held.iter())
+            .map(|(service, names)| {
+                let mut told = told.remove(service).unwrap_or_default();
+                // It may only be starting again with what was changed just now.
+                let keys = names.iter().map(|name| {
+                    let known = told.iter().position(|key| key.name == *name);
+                    known.map_or_else(
+                        || KeyLook {
+                            name: name.clone(),
+                            state: "unknown".to_owned(),
+                            reason: None,
+                            cooldown_until_unix: None,
+                        },
+                        |at| told.swap_remove(at),
+                    )
+                });
+                (service.clone(), keys.collect())
+            })
+            .collect()
     }
 
     async fn update(&self, yes: bool) -> Result<(), String> {
@@ -1159,7 +1326,11 @@ impl Engine {
                     .collect()
             },
         );
+        let held = state
+            .as_ref()
+            .map_or_else(|_| BTreeMap::new(), |told| told.keys.clone());
         let look = Look {
+            keys: self.key_looks(&held).await,
             place: broker.placed.shown(),
             address: &broker.origin,
             answers: access.is_ok(),
@@ -1237,6 +1408,27 @@ impl Engine {
     }
 }
 
+/// The names of keys, by service.
+type KeyNames = BTreeMap<String, Vec<String>>;
+
+/// How a key is, for the user.
+fn key_state(key: &KeyLook) -> String {
+    let until = key.cooldown_until_unix.and_then(|until| {
+        let until = chrono::DateTime::from_timestamp(i64::try_from(until).ok()?, 0)?;
+        Some(until.format("%F %H:%M UTC").to_string())
+    });
+    match (&*key.state, until) {
+        ("used", _) => "is used now".to_owned(),
+        ("ready", _) => "is next when those before it are used up".to_owned(),
+        ("off", _) => "is not used, as switching is off".to_owned(),
+        ("rests", Some(until)) => format!(
+            "rests until {until}: {}",
+            printable(key.reason.as_deref().unwrap_or("used up"))
+        ),
+        _ => "is there; the broker does not tell more now".to_owned(),
+    }
+}
+
 /// What `status` tells.
 #[derive(Serialize)]
 struct Look<'a> {
@@ -1247,6 +1439,8 @@ struct Look<'a> {
     version: Option<String>,
     signed_in: BTreeSet<String>,
     can_have: BTreeSet<String>,
+    /// The keys by name, the preferred one first. Never any part of one.
+    keys: BTreeMap<String, Vec<KeyLook>>,
     machines: Vec<MachineLook>,
     /// How this computer gets to it, when it has no public address.
     link: Option<keeper::LinkState>,
@@ -1313,6 +1507,17 @@ impl Look<'_> {
         } else {
             line("Signed in", &titles(&self.signed_in));
         }
+        // One key that is simply used needs no words.
+        let telling = self
+            .keys
+            .iter()
+            .filter(|(_, keys)| keys.len() > 1 || keys.iter().any(|key| key.reason.is_some()));
+        for (service, keys) in telling {
+            for key in keys {
+                let name = format!("{service}/{}", printable(&key.name));
+                line("Key", &format!("{name}: {}", key_state(key)));
+            }
+        }
         if self.machines.is_empty() {
             line(
                 "Machines",
@@ -1370,5 +1575,35 @@ mod tests {
             cost(Some(&known)),
             "It costs up to 3.50 USD a month. Without traffic."
         );
+    }
+
+    #[test]
+    fn why_a_key_rests_and_until_when_is_told() {
+        let mut key = KeyLook {
+            name: "work".to_owned(),
+            state: "rests".to_owned(),
+            reason: Some("out of\u{1b} credit".to_owned()),
+            cooldown_until_unix: Some(1_798_761_600),
+        };
+        assert_eq!(
+            key_state(&key),
+            "rests until 2027-01-01 00:00 UTC: out of  credit"
+        );
+        // A newer broker may know more states.
+        key.state = "another".to_owned();
+        assert!(key_state(&key).contains("does not tell"));
+    }
+
+    #[test]
+    fn keys_are_named_on_the_command_line() {
+        let parse = |words: &[&str]| {
+            let words = std::iter::once(&"broker").chain(words);
+            Cli::try_parse_from(words).map(|cli| cli.command)
+        };
+        let order = parse(&["keys", "anthropic", "--order", "work,default"]);
+        assert!(matches!(order, Ok(Operation::Keys { order, .. }) if order == ["work", "default"]));
+        assert!(parse(&["sign-in", "anthropic", "--as", "work", "--key-stdin"]).is_ok());
+        assert!(parse(&["sign-in", "--as", "work"]).is_err());
+        assert!(parse(&["keys", "--order", "work"]).is_err());
     }
 }

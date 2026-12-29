@@ -13,6 +13,7 @@ mod cli;
 #[cfg(unix)]
 mod end;
 mod keeper;
+mod keys;
 mod link;
 mod own;
 mod place;

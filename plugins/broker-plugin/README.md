@@ -19,7 +19,9 @@ have. A machine gets only what it uses.
 | `bcode broker up [--on PLACE]` | Sets the broker up, or repairs the one that you have |
 | `bcode broker status` | Where it runs, what it can use, and which machines get to it |
 | `bcode broker sign-in [NAME]` | Gives it a sign-in or a key |
-| `bcode broker sign-out NAME` | Deletes one from it at once |
+| `bcode broker sign-in NAME --as KEY` | Gives it one more key for the same |
+| `bcode broker keys [NAME] [--order KEY,KEY]` | Lists the keys by name, or changes which one comes first |
+| `bcode broker sign-out NAME [--as KEY]` | Deletes a sign-in, all keys for it, or one key, at once |
 | `bcode broker move PLACE` | Moves it with its machines and keys |
 | `bcode broker update` | Runs it with this version of Bcode and your present settings |
 | `bcode broker down [--forget]` | Ends it and deletes everything of it, or only forgets one that is lost |
@@ -70,6 +72,55 @@ version of Bcode soon after it is installed. For a broker with a public address 
 connections, but the service still ends each access that could not be ended at once. The broker renews
 sign-ins ahead of time. If systemd does not let your services run while nobody is logged in, `up` says
 how to change that.
+
+## Several keys for one service
+
+```sh
+bcode broker sign-in anthropic              # the first, called `default`
+bcode broker sign-in anthropic --as work    # another one, used after it
+bcode broker keys                           # which there are, and how each is
+bcode broker keys anthropic --order work,default
+bcode broker sign-out anthropic --as work
+```
+
+Machines use the first key. When its organization is out of credit or at a spending limit, or the key was
+revoked or disabled, the broker repeats the same request with the next key before anything has reached
+the machine, and stays with that one. Machines need nothing for it: they are granted `anthropic`,
+whichever key that is.
+
+* **A key that is used up rests.** `bcode broker status` tells why and until when. The broker tries it
+  again at the time that the service names, such as the first of the next month, and otherwise after 5
+  minutes, then 10, and so on up to 6 hours. The first key is used again as soon as it works. After you
+  paid or raised a limit, `bcode broker keys anthropic --order …` tries all of them again at once, as
+  does every other change of the keys.
+* **When all rest**, machines get what the service answers, as with one key. Each request still tries one
+  key that is only used up, so a payment counts at once.
+* **A rate limit or an overloaded service changes no key.** Both pass within minutes, and the prompt
+  cache belongs to the organization of a key: another one pays for the whole conversation again. The
+  same happens once whenever the broker does change the key. An organization that Anthropic put on hold
+  for trust and safety changes no key either.
+* **A conversation goes on with another organization.** Newer models do not see their earlier thinking
+  then, and Anthropic says that Claude Code can get an error 403 for such a conversation. Start a new
+  one if that happens. Files, batches and the like that a machine made exist only for the key that made
+  them.
+* Keys of one organization share its credit and its limits, so give keys of different ones.
+
+A broker that an older Bcode set up needs `bcode broker update` once before it can tell when a key is
+used up; `bcode broker keys` says so.
+
+A change of the keys starts the broker again, which takes a few seconds. Only the very first key for a
+service does not.
+
+The strategies are those of Bcode's [auth pools](../../docs/shared-auth-pools.md). Nothing has to be set:
+
+```toml
+[plugins.config."bcode.broker".pools.anthropic]
+strategy = "failover"   # or "round_robin": each key in turn, which costs prompt caches
+switching = true        # false: only the first key is used, and its refusals are passed on
+```
+
+`bcode broker update` applies it. `sign-out anthropic` deletes all of its keys. It names them and asks
+first when there are several; `--yes` agrees.
 
 ## Moving it
 
@@ -133,5 +184,8 @@ that the broker cannot start with is not kept.
 * `broker-access/v1`, served here: whether there is a broker, what it can be used for now, and giving
   and ending a machine's access. Whether to use it is up to the caller.
 * `broker-offers/v1`: a plugin tells which sign-ins or keys of its service a broker can use.
+* `broker-refusals/v1`, optional beside it: what the refusals of the service say about a key, so that the
+  broker knows when to go on with another one. Without it, only a key that the service does not accept
+  at all (401) does that.
 * `broker-place/v1`: a plugin tells how a broker runs at its service. See
   [Where a broker runs](../../docs/broker-places.md).

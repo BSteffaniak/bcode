@@ -24,7 +24,8 @@ The same holds everywhere:
   of the disk for a while. Where a place is lost or was taken over, end them at their services.
 * No secret is an argument of a program, in a log, or in a description that is given to a place. A
   key goes from the terminal through a pipe to where the broker runs, and so do settings of the user's
-  own, as they could have one in them. In a move, keys are piped from
+  own, as they could have one in them. The names that the user gives to several keys for one service are
+  no secrets: they are arguments, and in what `bcode broker status` tells. In a move, keys are piped from
   the old place to the new one through this computer, and are not written here.
 
 | | This computer | A machine of yours | Fly.io |

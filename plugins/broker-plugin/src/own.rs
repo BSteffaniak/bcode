@@ -1,5 +1,5 @@
 //! `[plugins.config."bcode.broker"]`. Nothing there is needed.
-use crate::record::Broker;
+use crate::{record::Broker, settings::Pool};
 use bcode_broker_models::PlacePlan;
 use bcode_machines_plugin::there::{local_path, user_config};
 use serde::Deserialize;
@@ -27,6 +27,8 @@ pub struct Own {
     pub config: Option<PathBuf>,
     /// Which tool on machines uses which credential, by the credential's name.
     pub uses: BTreeMap<String, String>,
+    /// How the broker chooses among several keys, by the credential's name.
+    pub pools: BTreeMap<String, Pool>,
 }
 
 impl Own {

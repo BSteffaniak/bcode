@@ -1919,6 +1919,7 @@ dependencies = [
  "bcode_plugin_sdk",
  "bmux_plugin_sdk",
  "bytes 1.12.2",
+ "chrono",
  "clap",
  "futures-util",
  "h2 0.4.20",

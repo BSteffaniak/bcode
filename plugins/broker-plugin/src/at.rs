@@ -3,10 +3,11 @@
 //! Every place is used through these commands, whether they are run here, on a machine or at a
 //! service. Those that answer print [`MARK`] first, as a login shell may print greetings.
 use crate::{
+    keys::{self, DEFAULT, Held},
     record::{absent, private, read, write, write_bytes},
     serve,
     service::{Manager, Service, State},
-    settings::{Source, Wanted},
+    settings::{Source, Wanted, is_name},
 };
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,15 @@ enum Operation {
     /// Save the key on standard input.
     Key {
         name: String,
+        /// Its own name, beside other keys for the same.
+        #[arg(long = "as", default_value = DEFAULT)]
+        key: String,
+    },
+    /// Use the keys for one service in this order.
+    Order {
+        name: String,
+        #[arg(required = true)]
+        keys: Vec<String>,
     },
     /// Sign in to a service, in a terminal.
     SignIn {
@@ -69,6 +79,9 @@ enum Operation {
     /// Delete a key or a sign-in.
     SignOut {
         name: String,
+        /// Only the key of this name.
+        #[arg(long = "as")]
+        key: Option<String>,
     },
     /// Use the settings of the user's own on standard input, beside what is wanted.
     Settings,
@@ -123,6 +136,12 @@ pub struct Told {
     /// Everything that it could offer.
     #[serde(default)]
     pub offers: BTreeSet<String>,
+    /// The names of the keys that it has, by service, the preferred one first.
+    #[serde(default)]
+    pub keys: BTreeMap<String, Vec<String>>,
+    /// The services of which it knows how they say that a key is used up.
+    #[serde(default)]
+    pub refusals: BTreeSet<String>,
 }
 
 /// What one broker gives to the next. It holds keys, so it is only piped from one to the other.
@@ -130,7 +149,12 @@ pub struct Told {
 struct Handed {
     machines: Option<Value>,
     usage: Option<Value>,
+    /// Which keys are used up.
+    rests: Option<Value>,
+    /// By file.
     keys: BTreeMap<String, String>,
+    #[serde(default)]
+    order: BTreeMap<String, Vec<String>>,
 }
 
 /// The files of a broker, where it runs.
@@ -180,6 +204,19 @@ impl Files {
         self.directory.join("extra-untried.toml")
     }
 
+    fn keys(&self) -> PathBuf {
+        self.directory.join("keys")
+    }
+
+    /// The order that the user gave the keys.
+    fn order(&self) -> PathBuf {
+        self.directory.join("key-order.json")
+    }
+
+    fn held(&self) -> Result<Held, String> {
+        Held::look(&self.keys(), &self.order())
+    }
+
     /// Make the settings that are wanted. Returns where each thing on offer comes from.
     pub fn prepare(&self) -> Result<BTreeMap<String, Source>, String> {
         let mut wanted: Wanted = read(&self.wanted())?.ok_or("there is no broker here")?;
@@ -188,8 +225,8 @@ impl Files {
                 .or_else(|_| std::fs::read_to_string(self.extra()))
                 .ok();
         }
-        let (settings, sources) = wanted.settings(&self.directory)?;
-        private(&self.directory.join("keys"))?;
+        let (settings, sources) = wanted.settings(&self.directory, &self.held()?)?;
+        private(&self.keys())?;
         private(&self.state())?;
         write_bytes(&self.settings(), settings.as_bytes())?;
         Ok(sources)
@@ -209,9 +246,28 @@ impl Files {
         Ok(command)
     }
 
-    /// Has a running broker start again, and is deleted by it.
+    /// Has a running broker start again, and is deleted by it. It names the services whose keys are
+    /// all tried again then.
     pub fn again(&self) -> PathBuf {
         self.directory.join("start-again")
+    }
+
+    /// Whoever changes keys has the broker to itself, so nobody else adds to it now.
+    fn try_again(&self, service: &str) -> Result<(), String> {
+        let mut services = self.to_try_again();
+        services.push(service.to_owned());
+        write(&self.again(), &services)
+    }
+
+    fn to_try_again(&self) -> Vec<String> {
+        // It is empty when no key was changed.
+        read(&self.again()).ok().flatten().unwrap_or_default()
+    }
+
+    /// Before the broker starts: do what [`Self::again`] asks for.
+    pub fn begin_again(&self) -> Result<(), String> {
+        keys::forget_rests(&self.relay("keys.json"), &self.to_try_again())?;
+        absent(std::fs::remove_file(self.again())).map_err(|error| error.to_string())
     }
 
     fn handed(&self) -> PathBuf {
@@ -226,18 +282,29 @@ impl Files {
         for (name, value) in [
             ("machines.json", handed.machines),
             ("usage.json", handed.usage),
+            ("keys.json", handed.rests),
         ] {
             if let Some(value) = value {
                 write(&self.relay(name), &value)?;
             }
         }
-        for (name, key) in handed.keys {
-            if let Some(Source::Key(file)) = sources.get(&name)
-                // One that was given here is newer.
-                && !file.exists()
-            {
-                write_bytes(file, key.as_bytes())?;
+        for (file, key) in handed.keys {
+            let Some((service, name)) = keys::of_file(&file) else {
+                continue;
+            };
+            let is_taken = match sources.get(service) {
+                Some(Source::Keys(_)) => true,
+                Some(Source::Key(_)) => name == DEFAULT,
+                _ => false,
+            };
+            let file = self.keys().join(&file);
+            // One that was given here is newer.
+            if is_taken && !file.exists() {
+                write_bytes(&file, key.as_bytes())?;
             }
+        }
+        if !handed.order.is_empty() && !self.order().exists() {
+            write(&self.order(), &handed.order)?;
         }
         absent(std::fs::remove_file(self.handed())).map_err(|error| error.to_string())
     }
@@ -249,8 +316,10 @@ impl Files {
     /// What can be used of these.
     fn ready(&self, sources: &BTreeMap<String, Source>) -> Result<BTreeSet<String>, String> {
         let sign_ins = self.sign_ins()?;
+        let held = self.held()?;
         let ready = sources.iter().filter(|(name, source)| match source {
             Source::Key(file) => file.is_file(),
+            Source::Keys(_) => !held.of(name).is_empty(),
             Source::SignIn(..) => sign_ins.contains(*name),
             Source::Own => true,
         });
@@ -316,7 +385,7 @@ pub async fn run(at: At) -> Result<(), String> {
             let wanted: Wanted =
                 serde_json::from_str(&input()?).map_err(|error| error.to_string())?;
             // What cannot be used must not take the place of what runs.
-            wanted.settings(&files.directory)?;
+            wanted.settings(&files.directory, &files.held()?)?;
             write(&files.wanted(), &wanted)?;
             files.prepare()?;
             let note = if later {
@@ -353,21 +422,16 @@ pub async fn run(at: At) -> Result<(), String> {
             let log = Manager::here()?.log(&files.service()?.name, &files.log())?;
             answer(&json!({ "log": log }))
         }
-        Operation::Key { name } => {
-            let sources = files.prepare()?;
-            let Some(Source::Key(file)) = sources.get(&name) else {
-                return Err(format!("the broker takes no key called {name}"));
-            };
-            let key = input()?;
-            let key = key.trim();
-            if key.is_empty() || key.len() > MOST_KEY {
-                return Err("that is no key".to_owned());
-            }
-            write_bytes(file, key.as_bytes())?;
+        Operation::Key { name, key } => {
+            save_key(&files, &name, &key, &input()?)?;
+            answer(&json!({}))
+        }
+        Operation::Order { name, keys } => {
+            order_keys(&files, &name, keys)?;
             answer(&json!({}))
         }
         Operation::SignIn { name } => sign_in(&files, &name),
-        Operation::SignOut { name } => sign_out(&files, &name),
+        Operation::SignOut { name, key } => sign_out(&files, &name, key.as_deref()),
         Operation::Settings => {
             use_extra(&files, &input()?).await?;
             answer(&json!({}))
@@ -407,10 +471,10 @@ async fn use_extra(files: &Files, text: &str) -> Result<(), String> {
     }
     let mut wanted: Wanted = read(&files.wanted())?.ok_or("there is no broker here")?;
     wanted.extra = Some(text.to_owned());
-    wanted.settings(&files.directory)?;
+    wanted.settings(&files.directory, &files.held()?)?;
     // With settings that it does not start with, the broker ends. The next start forgets them.
     write_bytes(&files.untried_extra(), text.as_bytes())?;
-    write_bytes(&files.again(), &[])?;
+    write(&files.again(), &files.to_try_again())?;
     let begun = std::time::Instant::now();
     let mut runs_since = None;
     loop {
@@ -436,17 +500,25 @@ async fn use_extra(files: &Files, text: &str) -> Result<(), String> {
 /// What the broker in another place needs to go on with the same machines.
 fn handed(files: &Files) -> Result<Handed, String> {
     let mut keys = BTreeMap::new();
+    let held = files.held()?;
     for (name, source) in files.prepare()? {
-        if let Source::Key(file) = source
-            && let Ok(key) = std::fs::read_to_string(file)
-        {
-            keys.insert(name, key);
+        if !matches!(source, Source::Key(_) | Source::Keys(_)) {
+            continue;
+        }
+        for key in held.of(&name) {
+            let file = keys::file_name(&name, key);
+            if let Ok(key) = std::fs::read_to_string(files.keys().join(&file)) {
+                keys.insert(file, key);
+            }
         }
     }
     Ok(Handed {
         machines: read(&files.relay("machines.json"))?,
         usage: read(&files.relay("usage.json"))?,
+        // Without it, every key is only tried again.
+        rests: read(&files.relay("keys.json")).ok().flatten(),
         keys,
+        order: read(&files.order())?.unwrap_or_default(),
     })
 }
 
@@ -503,6 +575,10 @@ fn state(files: &Files) -> Result<Told, String> {
         version: running,
         detail,
         signed_in: files.ready(&sources)?,
+        keys: key_names(&sources, &files.held()?),
+        refusals: (read::<Wanted>(&files.wanted())?.into_iter())
+            .flat_map(|wanted| wanted.refusals.into_keys())
+            .collect(),
         offers: sources.into_keys().collect(),
     })
 }
@@ -525,8 +601,86 @@ fn sign_in(files: &Files, name: &str) -> Result<(), String> {
     write(&files.signed_in(), &sign_ins)
 }
 
-fn sign_out(files: &Files, name: &str) -> Result<(), String> {
+/// What is told of the keys that are there.
+fn key_names(sources: &BTreeMap<String, Source>, held: &Held) -> BTreeMap<String, Vec<String>> {
+    (sources.iter())
+        .filter(|(name, source)| matches!(source, Source::Keys(_)) && !held.of(name).is_empty())
+        .map(|(name, _)| (name.clone(), held.of(name).to_vec()))
+        .collect()
+}
+
+/// Save a key under a name of its own. A new one comes after those that are there.
+fn save_key(files: &Files, name: &str, key: &str, value: &str) -> Result<(), String> {
+    if !is_name(key) {
+        return Err(format!(
+            "a key cannot be called `{key}`; use letters, digits, `-` and `_`"
+        ));
+    }
     match files.prepare()?.get(name) {
+        Some(Source::Keys(_)) => {}
+        Some(Source::Key(_)) if key == DEFAULT => {}
+        Some(Source::Key(_)) => return Err(format!("the broker takes only one key for {name}")),
+        _ => return Err(format!("the broker takes no key called {name}")),
+    }
+    let value = value.trim();
+    if value.is_empty() || value.len() > MOST_KEY {
+        return Err("that is no key".to_owned());
+    }
+    let held = files.held()?;
+    let mut keys = held.of(name).to_vec();
+    let is_first = keys.is_empty();
+    write_bytes(
+        &files.keys().join(keys::file_name(name, key)),
+        value.as_bytes(),
+    )?;
+    if !keys.iter().any(|one| one == key) {
+        keys.push(key.to_owned());
+        held.save(&files.order(), name, keys)?;
+    }
+    // The first one is read when a machine needs it. Others are in the broker's settings, and one
+    // that is replaced may be in its memory or rest.
+    if is_first && key == DEFAULT {
+        return Ok(());
+    }
+    files.prepare()?;
+    files.try_again(name)
+}
+
+fn order_keys(files: &Files, name: &str, keys: Vec<String>) -> Result<(), String> {
+    let held = files.held()?;
+    let (has, wants): (BTreeSet<_>, BTreeSet<_>) =
+        (held.of(name).iter().collect(), keys.iter().collect());
+    if has != wants || wants.len() != keys.len() {
+        return Err(format!(
+            "name every key for {name} once: {}",
+            held.of(name).join(", ")
+        ));
+    }
+    held.save(&files.order(), name, keys)?;
+    files.prepare()?;
+    files.try_again(name)
+}
+
+/// Delete one key of these, or all of them.
+fn delete_keys(files: &Files, name: &str, key: Option<&str>) -> Result<(), String> {
+    let held = files.held()?;
+    let (gone, kept): (Vec<_>, Vec<_>) =
+        (held.of(name).iter().cloned()).partition(|one| key.is_none_or(|key| one == key));
+    if let Some(key) = key.filter(|_| gone.is_empty()) {
+        return Err(format!("the broker has no key called {key} for {name}"));
+    }
+    for key in gone {
+        let file = files.keys().join(keys::file_name(name, &key));
+        absent(std::fs::remove_file(file)).map_err(|error| error.to_string())?;
+    }
+    held.save(&files.order(), name, kept)?;
+    files.prepare().map(drop)
+}
+
+fn sign_out(files: &Files, name: &str, key: Option<&str>) -> Result<(), String> {
+    match files.prepare()?.get(name) {
+        Some(Source::Keys(_)) => delete_keys(files, name, key)?,
+        Some(_) if key.is_some() => return Err(format!("{name} has no keys of their own names")),
         Some(Source::Key(file)) => {
             absent(std::fs::remove_file(file)).map_err(|error| error.to_string())?;
         }
@@ -551,13 +705,142 @@ fn sign_out(files: &Files, name: &str) -> Result<(), String> {
         None => return Err(format!("the broker offers nothing called {name}")),
     }
     // The broker has it in memory, and starts without it.
-    write_bytes(&files.again(), &[])?;
+    files.try_again(name)?;
     answer(&json!({}))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::reason;
+    use super::*;
+    use bcode_broker_models::{BrokerOffer, OfferHeader};
+
+    /// A broker that takes keys for `ai`, and one for a GitHub App.
+    fn files() -> (tempfile::TempDir, Files) {
+        let directory = tempfile::tempdir().expect("directory");
+        let files = Files {
+            directory: directory.path().to_owned(),
+        };
+        let app = "[[plugins.config.\"bcode.auth-broker\".serve.relay.github_apps]]\n\
+                   name = \"app\"\nclient_id = \"x\"\ninstallation_id = 1";
+        let wanted = Wanted {
+            version: crate::settings::VERSION,
+            origin: "http://127.0.0.1:4000".to_owned(),
+            listen: "127.0.0.1:4000".to_owned(),
+            owners: BTreeMap::new(),
+            offers: vec![BrokerOffer {
+                name: "ai".to_owned(),
+                title: "AI".to_owned(),
+                used_by: "ai".to_owned(),
+                base_url: "https://api.example".to_owned(),
+                header: OfferHeader::ApiKey,
+                routes: Vec::new(),
+                sign_in: None,
+                note: None,
+            }],
+            extra: Some(app.to_owned()),
+            refusals: BTreeMap::new(),
+            pools: BTreeMap::new(),
+        };
+        write(&files.wanted(), &wanted).expect("wanted");
+        (directory, files)
+    }
+
+    fn names(files: &Files) -> Vec<String> {
+        files.held().expect("held").of("ai").to_vec()
+    }
+
+    #[test]
+    fn keys_are_added_ordered_and_deleted_by_name() {
+        let (_directory, files) = files();
+        save_key(&files, "ai", DEFAULT, "one\n").expect("saved");
+        // As with one key ever since, it is read when a machine needs it.
+        assert!(!files.again().exists());
+        for key in ["work", "home"] {
+            save_key(&files, "ai", key, key).expect("saved");
+        }
+        assert!(files.again().exists());
+        assert_eq!(names(&files), ["default", "work", "home"]);
+        assert!(
+            save_key(&files, "app", "work", "x").is_err(),
+            "an app has one"
+        );
+        for wrong in ["", "../x", "a b", "a+b"] {
+            assert!(save_key(&files, "ai", wrong, "x").is_err(), "{wrong}");
+        }
+
+        let order = |keys: &[&str]| {
+            order_keys(
+                &files,
+                "ai",
+                keys.iter().map(|&key| key.to_owned()).collect(),
+            )
+        };
+        assert!(order(&["home", "work"]).is_err(), "one is missing");
+        assert!(order(&["home", "work", "work"]).is_err());
+        order(&["home", "work", "default"]).expect("ordered");
+        // One that is replaced keeps its place.
+        save_key(&files, "ai", "work", "another").expect("replaced");
+        assert_eq!(names(&files), ["home", "work", "default"]);
+
+        assert!(delete_keys(&files, "ai", Some("gone")).is_err());
+        delete_keys(&files, "ai", Some("home")).expect("deleted");
+        assert_eq!(names(&files), ["work", "default"]);
+        delete_keys(&files, "ai", None).expect("deleted");
+        assert_eq!(names(&files), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_changed_key_is_tried_again_once_the_broker_starts() {
+        let (_directory, files) = files();
+        for key in [DEFAULT, "work"] {
+            save_key(&files, "ai", key, key).expect("saved");
+        }
+        let rests = files.relay("keys.json");
+        write(&rests, &json!({ "ai": { "work": 1 }, "app": {} })).expect("rests");
+        files.begin_again().expect("begins");
+        assert!(!files.again().exists());
+        let left: Value = read(&rests).expect("read").expect("there");
+        assert_eq!(left, json!({ "app": {} }));
+        // Other reasons to start again forget nothing.
+        write_bytes(&files.again(), &[]).expect("asked");
+        files.begin_again().expect("begins");
+        let same: Value = read(&rests).expect("read").expect("there");
+        assert_eq!(same, left);
+    }
+
+    #[test]
+    fn a_move_takes_every_key_its_order_and_what_rests_along() {
+        let (_from, old) = files();
+        for key in [DEFAULT, "work"] {
+            save_key(&old, "ai", key, key).expect("saved");
+        }
+        order_keys(&old, "ai", vec!["work".into(), DEFAULT.into()]).expect("ordered");
+        let rests = json!({ "ai": { "work": 1 } });
+        write(&old.relay("keys.json"), &rests).expect("rests");
+        let mut handed = serde_json::to_value(handed(&old).expect("handed")).expect("json");
+        handed["keys"]["ai+../x"] = json!("not a name");
+        handed["keys"]["app+work"] = json!("an app has one");
+
+        let (_to, new) = files();
+        write(&new.handed(), &handed).expect("handed");
+        new.adopt(&new.prepare().expect("sources"))
+            .expect("adopted");
+        assert_eq!(names(&new), ["work", "default"]);
+        let key = std::fs::read_to_string(new.keys().join("ai+work"));
+        assert_eq!(key.expect("key"), "work");
+        assert_eq!(new.held().expect("held").of("app"), Vec::<String>::new());
+        let kept: Value = read(&new.relay("keys.json")).expect("read").expect("there");
+        assert_eq!(kept, rests);
+
+        // An older Bcode hands over less.
+        let (_third, third) = files();
+        let less = json!({ "machines": null, "usage": null, "keys": { "ai": "one" } });
+        write(&third.handed(), &less).expect("handed");
+        third
+            .adopt(&third.prepare().expect("sources"))
+            .expect("adopted");
+        assert_eq!(names(&third), [DEFAULT]);
+    }
 
     #[test]
     fn the_reason_of_a_failure_is_found_behind_what_only_follows_from_it() {
