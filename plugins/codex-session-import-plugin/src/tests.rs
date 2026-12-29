@@ -39,7 +39,12 @@ fn load(settings: &Settings, path: &Path) -> Result<ImportableSession, ImportFai
 }
 
 fn discover(settings: &Settings) -> Vec<bcode_session_import::ImportableSessionSummary> {
-    jsonl::discover::<CodexLog>(settings, &DiscoverImportableSessionsRequest::default())
+    jsonl::Discovery::default()
+        .discover::<CodexLog>(
+            settings,
+            &DiscoverImportableSessionsRequest::default(),
+            || false,
+        )
         .unwrap()
         .sessions
 }

@@ -24,7 +24,9 @@ const MANIFEST: &str = include_str!("../bcode-plugin.toml");
 
 /// Claude Code session import provider plugin.
 #[derive(Default)]
-pub struct ClaudeCodeSessionImportPlugin;
+pub struct ClaudeCodeSessionImportPlugin {
+    discovery: jsonl::Discovery,
+}
 
 impl Plugin for ClaudeCodeSessionImportPlugin {
     fn declare(d: &mut Declarations<Self>) {
@@ -50,16 +52,21 @@ impl bcode_session_import::contract::v1::SessionImport for ClaudeCodeSessionImpo
     /// # Errors
     ///
     /// The inner result fails when the configuration cannot be loaded, and as documented for
-    /// [`jsonl::discover`]. The outer result is always `Ok`.
+    /// [`jsonl::Discovery::discover`]. The outer result is always `Ok`.
     fn discover_sessions(
         &self,
-        _cx: &Call,
+        cx: &Call,
         request: DiscoverImportableSessionsRequest,
     ) -> impl Future<
         Output = author::Result<Result<DiscoverImportableSessionsResponse, ImportFailure>>,
     > + Send {
+        let is_cancelled = || {
+            cx.cancellation()
+                .is_some_and(bmux_plugin_sdk::ServiceCancellation::is_cancelled)
+        };
         std::future::ready(Ok(log::settings().and_then(|settings| {
-            jsonl::discover::<ClaudeCodeLog>(&settings, &request)
+            self.discovery
+                .discover::<ClaudeCodeLog>(&settings, &request, is_cancelled)
         })))
     }
 

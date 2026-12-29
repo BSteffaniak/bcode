@@ -40,10 +40,14 @@ fn load(settings: &Settings, path: &std::path::Path) -> Result<ImportableSession
 fn discovery_finds_sessions_and_not_subagents() {
     let (_directory, settings, path) = projects();
     std::fs::copy(&path, path.with_file_name("agent-abc.jsonl")).unwrap();
-    let found =
-        jsonl::discover::<ClaudeCodeLog>(&settings, &DiscoverImportableSessionsRequest::default())
-            .unwrap()
-            .sessions;
+    let found = jsonl::Discovery::default()
+        .discover::<ClaudeCodeLog>(
+            &settings,
+            &DiscoverImportableSessionsRequest::default(),
+            || false,
+        )
+        .unwrap()
+        .sessions;
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].external_session_id, SESSION);
     assert_eq!(found[0].title.as_deref(), Some("Login test"));
@@ -55,10 +59,14 @@ fn discovery_finds_sessions_and_not_subagents() {
 
     let unnamed = include_str!("../fixtures/session.jsonl").replace("-title\"", "-other\"");
     std::fs::write(&path, unnamed).unwrap();
-    let found =
-        jsonl::discover::<ClaudeCodeLog>(&settings, &DiscoverImportableSessionsRequest::default())
-            .unwrap()
-            .sessions;
+    let found = jsonl::Discovery::default()
+        .discover::<ClaudeCodeLog>(
+            &settings,
+            &DiscoverImportableSessionsRequest::default(),
+            || false,
+        )
+        .unwrap()
+        .sessions;
     assert_eq!(found[0].title.as_deref(), Some("Fix the login test"));
 }
 

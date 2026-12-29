@@ -23,7 +23,9 @@ const MANIFEST: &str = include_str!("../bcode-plugin.toml");
 
 /// Codex session import provider plugin.
 #[derive(Default)]
-pub struct CodexSessionImportPlugin;
+pub struct CodexSessionImportPlugin {
+    discovery: jsonl::Discovery,
+}
 
 impl Plugin for CodexSessionImportPlugin {
     fn declare(d: &mut Declarations<Self>) {
@@ -49,17 +51,22 @@ impl bcode_session_import::contract::v1::SessionImport for CodexSessionImportPlu
     /// # Errors
     ///
     /// The inner result fails when the configuration cannot be loaded, and as documented for
-    /// [`jsonl::discover`]. The outer result is always `Ok`.
+    /// [`jsonl::Discovery::discover`]. The outer result is always `Ok`.
     fn discover_sessions(
         &self,
-        _cx: &Call,
+        cx: &Call,
         request: DiscoverImportableSessionsRequest,
     ) -> impl Future<
         Output = author::Result<Result<DiscoverImportableSessionsResponse, ImportFailure>>,
     > + Send {
-        std::future::ready(Ok(
-            log::settings().and_then(|settings| jsonl::discover::<CodexLog>(&settings, &request))
-        ))
+        let is_cancelled = || {
+            cx.cancellation()
+                .is_some_and(bmux_plugin_sdk::ServiceCancellation::is_cancelled)
+        };
+        std::future::ready(Ok(log::settings().and_then(|settings| {
+            self.discovery
+                .discover::<CodexLog>(&settings, &request, is_cancelled)
+        })))
     }
 
     /// Load one session for a one-time import.

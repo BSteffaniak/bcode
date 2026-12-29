@@ -8,7 +8,7 @@
 //! means. This crate does what every such importer needs:
 //!
 //! * finding the files below the configured roots, and refusing every other path;
-//! * discovery from a bounded part of each file;
+//! * discovery from a bounded part of each file, which is read again only after it changed;
 //! * reading a damaged file, or one that is still being written, as far as it is readable;
 //! * a [`Transcript`] in which every tool call is closed, so imported calls are only history.
 //!
@@ -22,7 +22,8 @@ mod transcript;
 
 pub use files::{HEAD_BYTES, MAX_LINE_BYTES, TAIL_BYTES};
 pub use log::{
-    LogReader, Preview, SessionLog, Settings, agent_directory, discover, list_sources, load,
+    Discovery, LogReader, MAX_NEW_LOGS, Preview, SessionLog, Settings, agent_directory,
+    list_sources, load,
 };
 pub use transcript::{NO_RESULT, Origin, Transcript};
 

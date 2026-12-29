@@ -9,11 +9,12 @@ use bcode_session_import::{
     ImportableSessionSummary, ListImportSourcesResponse, LoadImportableSessionRequest,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const TITLE_MAX_CHARS: usize = 120;
 
@@ -165,72 +166,176 @@ pub fn list_sources<S: SessionLog>() -> ListImportSourcesResponse {
     }
 }
 
-/// List the sessions below the configured roots, newest first.
+/// How many logs a list of one directory's sessions reads at most, beside those already known.
 ///
-/// At most [`crate::HEAD_BYTES`] and [`crate::TAIL_BYTES`] of each file are read. A file that
-/// cannot be read is left out, and so are subagent logs and logs without a conversation. Of
-/// several logs with one session identity the newest is listed. A source that is turned off
-/// has no sessions.
+/// The newest are read first. The next list goes on with the others.
+pub const MAX_NEW_LOGS: usize = 500;
+
+/// What a log said when it had this size and time.
+#[derive(Debug, Clone)]
+struct KnownLog {
+    length: u64,
+    modified: Option<SystemTime>,
+    summary: Option<ImportableSessionSummary>,
+}
+
+impl KnownLog {
+    fn is_of(&self, metadata: &fs::Metadata) -> bool {
+        // Without a time, a change that keeps the size could not be seen.
+        self.length == metadata.len()
+            && self.modified.is_some()
+            && self.modified == metadata.modified().ok()
+    }
+}
+
+/// Discovery that reads each log again only after it changed.
 ///
-/// A root that exists but cannot be read is skipped and gets a row with the status
-/// `Unavailable`. A missing root gets a row only when the request asks for diagnostics.
-///
-/// # Errors
-///
-/// Returns `discover_failed` when a root cannot be read and no other could be, unless the
-/// request asks for diagnostics; then only the root's row reports it.
-pub fn discover<S: SessionLog>(
-    settings: &Settings,
+/// An importer keeps one of these for as long as it is loaded.
+#[derive(Debug, Default)]
+pub struct Discovery {
+    known: Mutex<BTreeMap<PathBuf, KnownLog>>,
+}
+
+impl Discovery {
+    /// List the sessions below the configured roots, newest first.
+    ///
+    /// At most [`crate::HEAD_BYTES`] and [`crate::TAIL_BYTES`] of each file are read, and nothing
+    /// of a file whose size and time are as they were the last time. A request for one directory
+    /// reads at most [`MAX_NEW_LOGS`] others, so that a list is not held up by years of logs; a
+    /// request for all directories reads every log. A file that cannot be read is left out, and
+    /// so are subagent logs and logs without a conversation. Of several logs with one session
+    /// identity the newest is listed. A source that is turned off has no sessions.
+    ///
+    /// A root that exists but cannot be read is skipped and gets a row with the status
+    /// `Unavailable`. A missing root gets a row only when the request asks for diagnostics.
+    ///
+    /// `is_cancelled` is asked before each file. What was read until then stays known.
+    ///
+    /// # Errors
+    ///
+    /// * `cancelled` when `is_cancelled` returned `true`
+    /// * `discover_failed` when a root cannot be read and no other could be, unless the request
+    ///   asks for diagnostics; then only the root's row reports it
+    pub fn discover<S: SessionLog>(
+        &self,
+        settings: &Settings,
+        request: &DiscoverImportableSessionsRequest,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<DiscoverImportableSessionsResponse, ImportFailure> {
+        let roots = if settings.enabled {
+            settings.roots.as_slice()
+        } else {
+            &[]
+        };
+        let found = find::<S>(roots, request)?;
+        let in_directory = in_directory(request.working_directory.as_deref());
+        let limit = if request.working_directory.is_some() {
+            MAX_NEW_LOGS
+        } else {
+            usize::MAX
+        };
+        let mut sessions = BTreeMap::<String, ImportableSessionSummary>::new();
+        let mut read = 0;
+        for (path, metadata) in &found.logs {
+            if is_cancelled() {
+                return Err(ImportFailure::new(
+                    "cancelled",
+                    "nobody waits for this list",
+                ));
+            }
+            let summary = if let Some(known) = self.known(path, metadata) {
+                known.summary
+            } else if read < limit {
+                read += 1;
+                self.read::<S>(path, metadata)
+            } else {
+                continue;
+            };
+            // The newest log comes first.
+            if let Some(summary) = summary
+                && in_directory(&summary)
+            {
+                sessions
+                    .entry(summary.external_session_id.clone())
+                    .or_insert(summary);
+            }
+        }
+        self.forget_all_but(&found.logs);
+        let mut sessions = sessions
+            .into_values()
+            .chain(found.diagnostics)
+            .collect::<Vec<_>>();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at_ms));
+        Ok(DiscoverImportableSessionsResponse { sessions })
+    }
+
+    fn logs(&self) -> MutexGuard<'_, BTreeMap<PathBuf, KnownLog>> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn known(&self, path: &Path, metadata: &fs::Metadata) -> Option<KnownLog> {
+        self.logs()
+            .get(path)
+            .filter(|known| known.is_of(metadata))
+            .cloned()
+    }
+
+    fn read<S: SessionLog>(
+        &self,
+        path: &Path,
+        metadata: &fs::Metadata,
+    ) -> Option<ImportableSessionSummary> {
+        // A file that cannot be read now is tried again the next time.
+        let summary = summarize::<S>(path, metadata).ok()?;
+        let known = KnownLog {
+            length: metadata.len(),
+            modified: metadata.modified().ok(),
+            summary: summary.clone(),
+        };
+        self.logs().insert(path.to_owned(), known);
+        summary
+    }
+
+    /// Keep nothing of logs that are gone.
+    fn forget_all_but(&self, found: &[(PathBuf, fs::Metadata)]) {
+        let found: BTreeSet<_> = found.iter().map(|(path, _)| path).collect();
+        self.logs().retain(|path, _| found.contains(path));
+    }
+}
+
+/// The logs below the roots, and what is wrong with the roots.
+struct Found {
+    /// The newest first.
+    logs: Vec<(PathBuf, fs::Metadata)>,
+    diagnostics: Vec<ImportableSessionSummary>,
+}
+
+fn find<S: SessionLog>(
+    roots: &[PathBuf],
     request: &DiscoverImportableSessionsRequest,
-) -> Result<DiscoverImportableSessionsResponse, ImportFailure> {
-    let roots = if settings.enabled {
-        settings.roots.as_slice()
-    } else {
-        &[]
-    };
-    let directory = request
-        .working_directory
-        .as_deref()
-        .map(|directory| (directory, fs::canonicalize(directory).ok()));
-    let in_directory = |summary: &ImportableSessionSummary| {
-        directory.as_ref().is_none_or(|(plain, resolved)| {
-            summary
-                .working_directory
-                .as_deref()
-                .is_some_and(|own| own == *plain || resolved.as_deref() == Some(Path::new(own)))
-        })
-    };
-    let mut sessions = BTreeMap::<String, ImportableSessionSummary>::new();
+) -> Result<Found, ImportFailure> {
+    let mut logs = Vec::new();
     let mut diagnostics = Vec::new();
     let mut read_any = false;
     let mut failure = None;
     for root in roots {
-        let paths = match files::scan(root, S::DEPTH, &accepts::<S>) {
-            Ok(paths) => paths,
+        match files::scan(root, S::DEPTH, &accepts::<S>) {
+            Ok(paths) => {
+                read_any = true;
+                logs.extend(paths.into_iter().filter_map(|path| {
+                    let metadata = fs::metadata(&path).ok()?;
+                    Some((path, metadata))
+                }));
+            }
             // The other agent is not installed, or has not run yet.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if request.include_diagnostics {
                     diagnostics.push(diagnostic::<S>(root, &error));
                 }
-                continue;
             }
             Err(error) => {
                 diagnostics.push(diagnostic::<S>(root, &error));
                 failure = Some(error);
-                continue;
-            }
-        };
-        read_any = true;
-        for path in paths {
-            let Ok(Some(summary)) = summarize::<S>(&path) else {
-                continue;
-            };
-            if in_directory(&summary)
-                && sessions
-                    .get(&summary.external_session_id)
-                    .is_none_or(|known| known.updated_at_ms < summary.updated_at_ms)
-            {
-                sessions.insert(summary.external_session_id.clone(), summary);
             }
         }
     }
@@ -243,12 +348,19 @@ pub fn discover<S: SessionLog>(
             format!("cannot read {} sessions: {error}", S::DISPLAY_NAME),
         ));
     }
-    let mut sessions = sessions
-        .into_values()
-        .chain(diagnostics)
-        .collect::<Vec<_>>();
-    sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at_ms));
-    Ok(DiscoverImportableSessionsResponse { sessions })
+    logs.sort_by_cached_key(|(_, metadata)| std::cmp::Reverse(metadata.modified().ok()));
+    Ok(Found { logs, diagnostics })
+}
+
+/// Whether a session ran in `directory`, or `true` for every session without one.
+fn in_directory(directory: Option<&str>) -> impl Fn(&ImportableSessionSummary) -> bool {
+    let directory = directory.map(|directory| (directory, fs::canonicalize(directory).ok()));
+    move |summary| {
+        directory.as_ref().is_none_or(|(plain, resolved)| {
+            (summary.working_directory.as_deref())
+                .is_some_and(|own| own == *plain || resolved.as_deref() == Some(Path::new(own)))
+        })
+    }
 }
 
 /// Load one session's log.
@@ -290,7 +402,8 @@ pub fn load<S: SessionLog>(
         ));
     }
     let failed = |error: io::Error| ImportFailure::new("load_failed", error.to_string());
-    let summary = summarize::<S>(path)
+    let summary = fs::metadata(path)
+        .and_then(|metadata| summarize::<S>(path, &metadata))
         .map_err(failed)?
         .ok_or_else(|| ImportFailure::new("not_a_session", "the file holds no conversation"))?;
     if !request.external_session_id.is_empty()
@@ -340,8 +453,10 @@ const fn surveys<R: LogReader>(_reader: &R) -> bool {
 }
 
 /// Read a log's bounded preview; `None` when it is not a session to list.
-fn summarize<S: SessionLog>(path: &Path) -> io::Result<Option<ImportableSessionSummary>> {
-    let metadata = fs::metadata(path)?;
+fn summarize<S: SessionLog>(
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> io::Result<Option<ImportableSessionSummary>> {
     let mut preview = Preview::default();
     let whole = files::read_head(path, |entry| {
         S::preview(entry, &mut preview);
