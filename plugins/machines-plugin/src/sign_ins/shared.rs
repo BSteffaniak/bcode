@@ -156,14 +156,17 @@ pub async fn offer(
     if before.is_some() && !is_kept && !wanted {
         return Ok(());
     }
-    let instead = if is_kept {
-        ", in the place of the one that they share now"
+    let (instead, whose) = if is_kept {
+        (
+            ", in the place of the one that they share now",
+            " Bcode cannot tell whether it is of the same account.",
+        )
     } else {
-        ""
+        ("", "")
     };
     let question = format!(
         "{name}: may your other private machines use this sign-in too{instead}? Whoever gets at one of \
-         them can then use it until it is ended. {}.",
+         them can then use it until it is ended. {}.{whose}",
         share.risk
     );
     let mut kept = Kept {
