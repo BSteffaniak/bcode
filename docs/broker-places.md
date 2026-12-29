@@ -64,8 +64,8 @@ process on the machine holds the port, so that requests wait while the connectio
 It is a service of the system, and must not start the daemon that the user's sessions run in: on macOS
 that would be a program of its own, without the user's permissions for folders, and projects on an
 external drive would hang in it. So it asks the plugins of machines through a daemon that runs, and
-otherwise through one `bcode plugin invoke` for each question, which ends with its answer. The connections
-come up after a restart of the computer all the same.
+otherwise through one `bcode plugin invoke` for each question, which loads only that plugin and ends with
+its answer. The connections come up after a restart of the computer all the same.
 
 ## A place of your own
 

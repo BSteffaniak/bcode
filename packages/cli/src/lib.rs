@@ -12708,14 +12708,16 @@ fn plugin_service_host(
     )?)
 }
 
-/// The host behind `plugin invoke`. A plugin found in an explicit `--root` replaces the bundled
-/// plugin with its id, so the invocation reaches the library it names or fails: it never falls
-/// back to the bundled copy. Default roots keep native startup's precedence, where bundled
-/// plugins win.
+/// The host behind `plugin invoke`, with only the plugin that it names: activating another one could
+/// begin work that has nothing to do with this call. A plugin found in an explicit `--root`
+/// replaces the bundled plugin with its id, so the invocation reaches the library it names or
+/// fails: it never falls back to the bundled copy. Default roots keep native startup's precedence,
+/// where bundled plugins win.
 fn plugin_invoke_host(
     config: &bcode_config::BcodeConfig,
     roots: &[PathBuf],
     mut static_plugins: Vec<bcode_plugin::StaticBundledPlugin>,
+    plugin_id: &str,
 ) -> Result<bcode_plugin::PluginHost, CliError> {
     let discovered = discover_plugins_for_cli(roots)?;
     if !roots.is_empty() {
@@ -12731,7 +12733,19 @@ fn plugin_invoke_host(
         }
         static_plugins = bundled;
     }
-    plugin_service_host(config, discovered, &static_plugins)
+    let selected = plugin_selection_for_config(config);
+    let only = bcode_plugin::PluginSelection {
+        enabled: (selected.is_enabled(plugin_id).then(|| plugin_id.to_owned()))
+            .into_iter()
+            .collect(),
+        ..bcode_plugin::PluginSelection::default()
+    };
+    Ok(bcode_plugin_config::load_plugin_host(
+        &only,
+        discovered,
+        &static_plugins,
+        BTreeMap::new(),
+    )?)
 }
 
 async fn invoke_plugin_service(
@@ -12761,6 +12775,7 @@ async fn invoke_plugin_service(
         &bcode_config::load_config()?,
         roots,
         static_bundled_plugins(),
+        plugin_id,
     )?;
     let response = host.invoke_service_with_json(plugin_id, interface_id, operation, payload);
     let deactivation = host.deactivate_all();

@@ -2,6 +2,7 @@
 use super::*;
 use bcode_hello_plugin::contract::client::{EchoEndpoint, EchoRequest};
 
+const HELLO: &str = "example.hello";
 const HELLO_MANIFEST: &str = include_str!("../../../examples/hello-plugin/bcode-plugin.toml");
 
 fn hello() -> bcode_plugin::StaticBundledPlugin {
@@ -336,14 +337,40 @@ fn unwanted_hello() -> bcode_plugin::StaticBundledPlugin {
 #[test]
 fn plugin_invoke_uses_the_explicit_roots_plugin_over_the_bundled_one() {
     let root = hello_backend_root();
-    assert_echo(plugin_invoke_host(&hello_config(), &[root], vec![unwanted_hello()]).unwrap());
+    assert_echo(
+        plugin_invoke_host(&hello_config(), &[root], vec![unwanted_hello()], HELLO).unwrap(),
+    );
+}
+
+#[test]
+fn plugin_invoke_loads_no_other_plugin() {
+    let other = || {
+        bcode_plugin::StaticBundledPlugin::from_definition(LIFECYCLE_MANIFEST, || {
+            panic!("a plugin was loaded that the call does not name")
+        })
+    };
+    let empty = tempfile::tempdir().unwrap();
+    let roots = [empty.path().to_path_buf()];
+    let mut config = hello_config();
+    config
+        .plugins
+        .enabled
+        .insert("fixture.lifecycle".to_owned());
+    assert_echo(plugin_invoke_host(&config, &roots, vec![other(), hello()], HELLO).unwrap());
+    // One that is disabled is not loaded because a call names it.
+    config.plugins.disabled.insert(HELLO.to_owned());
+    let host = plugin_invoke_host(&config, &roots, vec![other(), unwanted_hello()], HELLO).unwrap();
+    assert!(
+        host.invoke_service_with_json(HELLO, "example-hello/v1", "echo", Vec::new())
+            .is_err()
+    );
 }
 
 #[test]
 fn plugin_invoke_keeps_bundled_plugins_the_explicit_root_lacks() {
     let empty = tempfile::tempdir().unwrap();
     let roots = [empty.path().to_path_buf()];
-    assert_echo(plugin_invoke_host(&hello_config(), &roots, vec![hello()]).unwrap());
+    assert_echo(plugin_invoke_host(&hello_config(), &roots, vec![hello()], HELLO).unwrap());
 }
 
 #[test]
@@ -374,7 +401,7 @@ fn plugin_invoke_does_not_fall_back_to_the_bundled_copy_of_a_broken_library() {
         1
     );
     let roots = [copy.path().to_path_buf()];
-    let served = plugin_invoke_host(&hello_config(), &roots, vec![hello()])
+    let served = plugin_invoke_host(&hello_config(), &roots, vec![hello()], HELLO)
         .is_ok_and(|host| echo(&host, "bundled").is_ok());
     assert!(
         !served,
