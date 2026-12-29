@@ -628,6 +628,15 @@ fn save_key(files: &Files, name: &str, key: &str, value: &str) -> Result<(), Str
     }
     let held = files.held()?;
     let mut keys = held.of(name).to_vec();
+    // Where file names do not tell cases apart, one key would silently take the place of the other.
+    let usual = [DEFAULT.to_owned()];
+    if let Some(like) =
+        (keys.iter().chain(&usual)).find(|one| *one != key && one.eq_ignore_ascii_case(key))
+    {
+        return Err(format!(
+            "`{key}` differs from the key `{like}` only by case; choose another name"
+        ));
+    }
     let is_first = keys.is_empty();
     write_bytes(
         &files.keys().join(keys::file_name(name, key)),
@@ -767,6 +776,10 @@ mod tests {
         for wrong in ["", "../x", "a b", "a+b"] {
             assert!(save_key(&files, "ai", wrong, "x").is_err(), "{wrong}");
         }
+        for like in ["Work", "DEFAULT"] {
+            assert!(save_key(&files, "ai", like, "x").is_err(), "{like}");
+        }
+        assert_eq!(names(&files), ["default", "work", "home"]);
 
         let order = |keys: &[&str]| {
             order_keys(
